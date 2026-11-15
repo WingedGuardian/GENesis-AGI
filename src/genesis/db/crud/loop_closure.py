@@ -442,6 +442,8 @@ async def miss_funnel(
     ``repeat_share`` is repeats over repeatable pairs (None when there are none),
     also split into hook refusals and everything else, since hook refusals are
     most of it and a reworded guard message mints new reasons by itself.
+    ``repeat_share_hook_script`` repeats the hook share keyed on the hook script
+    alone (unnamed hooks left out), which a rewording cannot move.
     """
     coverage_start = await _scalar_text(
         db, "SELECT MIN(recorded_at) FROM tool_call_outcomes WHERE recorded_at IS NOT NULL"
@@ -460,7 +462,9 @@ async def miss_funnel(
             "written before the class was stored)",
             "flagged and text-inferred failures are not told apart",
             "a reworded hook message starts a new reason, which lowers repeats "
-            "without any learning; read repeat_share_hook with that in mind",
+            "without any learning: repeat_share_hook_script keys hook refusals on "
+            "the script alone, so a drop in repeat_share_hook that it does not "
+            "share is a rewording",
         ],
         "verifications": await _verification_totals(db, since=since, until=until),
     }
@@ -482,6 +486,12 @@ async def miss_funnel(
 
     first_session: dict[str, str] = {}
     pairs: set[tuple[str, str]] = set()
+    # Hook refusals again, keyed on the hook script alone: rewording a guard's
+    # message cannot move this one, so a drop seen only in the message-level
+    # share is a rewording, not learning.
+    first_script_session: dict[str, str] = {}
+    script_pairs: set[tuple[str, str]] = set()
+    script_counts = [0, 0]  # [repeatable pairs, repeats]
     calls = misses = unknown = 0
     pair_counts = {"hook": [0, 0], "other": [0, 0]}  # [repeatable pairs, repeats]
     by_class: dict[str, int] = {}
@@ -497,6 +507,10 @@ async def miss_funnel(
         reason = miss_reason(tool or "unknown", error_class, snippet)
         known = not reason.endswith(f": {_UNKNOWN}")
         seen_in = first_session.setdefault(reason, sid) if known else sid
+        script = reason.split(":", 1)[0] if cls == "hook_block" and known else None
+        if script == "hook":  # no script name found; unnamed guards must not merge
+            script = None
+        script_seen_in = first_script_session.setdefault(script, sid) if script else sid
         if not in_window:
             continue
         calls += 1
@@ -516,6 +530,10 @@ async def miss_funnel(
         bucket = pair_counts["hook" if cls == "hook_block" else "other"]
         bucket[0] += 1
         bucket[1] += seen_in != sid
+        if script and (sid, script) not in script_pairs:
+            script_pairs.add((sid, script))
+            script_counts[0] += 1
+            script_counts[1] += script_seen_in != sid
 
     repeatable = pair_counts["hook"][0] + pair_counts["other"][0]
     repeats = pair_counts["hook"][1] + pair_counts["other"][1]
@@ -549,6 +567,7 @@ async def miss_funnel(
         "repeat_share": _share(repeats, repeatable),
         "repeat_share_hook": _share(pair_counts["hook"][1], pair_counts["hook"][0]),
         "repeat_share_other": _share(pair_counts["other"][1], pair_counts["other"][0]),
+        "repeat_share_hook_script": _share(script_counts[1], script_counts[0]),
         "distinct_reasons": len(reasons),
         "top_reasons": top,
         "seams": seams,

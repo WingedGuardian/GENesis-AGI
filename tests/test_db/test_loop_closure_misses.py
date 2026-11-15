@@ -142,6 +142,28 @@ async def test_hook_reasons_normalise_paths_and_numbers_and_become_a_seam(db):
 
 
 @pytest.mark.asyncio
+async def test_a_reworded_guard_shows_as_a_script_level_repeat(db):
+    """Session A meets a guard's old wording, session B the new wording. The
+    message-level share sees two different reasons; the script-level share
+    sees the same guard again."""
+    day = T0 + timedelta(days=1)
+    pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
+    await _row(db, sid="a", cls="hook_block", snippet=pfx + "BLOCKED: old words.", when=day)
+    await _row(db, sid="b", cls="hook_block", snippet=pfx + "BLOCKED: new words.",
+               when=day + timedelta(hours=1))
+    # A different guard in a third session is not a repeat of g.py.
+    await _row(db, sid="c", cls="hook_block",
+               snippet="PreToolUse:Bash hook error: [/h/hooks/other.py]: BLOCKED: x.",
+               when=day + timedelta(hours=2))
+    # An unnamed hook in two sessions is left out of the script-level share.
+    for i, sid in enumerate("de"):
+        await _row(db, sid=sid, cls="hook_block", snippet="Stop hook error: [x]: BLOCKED: y.",
+                   when=day + timedelta(hours=3 + i))
+    m = await _funnel(db)
+    assert m["repeat_share_hook"] == round(1 / 5, 4)  # only the unnamed pair repeats
+    assert m["repeat_share_hook_script"] == round(1 / 3, 4)
+
+@pytest.mark.asyncio
 async def test_an_unknown_reason_is_counted_but_never_a_repeat_or_a_seam(db):
     """With the scrubber down every snippet is withheld; one shared 'unknown'
     key must not read as the same failure recurring everywhere."""

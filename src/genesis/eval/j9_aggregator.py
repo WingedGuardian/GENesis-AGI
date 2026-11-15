@@ -987,6 +987,7 @@ async def _compute_misses(
         "repeat_share": m.get("repeat_share"),
         "repeat_share_hook": m.get("repeat_share_hook"),
         "repeat_share_other": m.get("repeat_share_other"),
+        "repeat_share_hook_script": m.get("repeat_share_hook_script"),
         "reason_unknown": m.get("reason_unknown", 0),
         "by_class": m.get("by_class", {}),
         "coverage_start": m["coverage_start"],
