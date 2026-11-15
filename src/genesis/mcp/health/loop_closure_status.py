@@ -27,6 +27,9 @@ from genesis.mcp.health import mcp
 
 logger = logging.getLogger(__name__)
 
+# Window and lookback for the tool-call miss block.
+_MISS_WINDOW_DAYS = 30
+
 
 async def _impl_loop_closure_status() -> dict:
     import genesis.mcp.health_mcp as health_mcp_mod
@@ -65,6 +68,30 @@ async def _impl_loop_closure_status() -> dict:
                 label = key.removeprefix("leak_").replace("_", " ")
                 open_seams.append(f"{f['artifact']}: {val} {label}")
 
+    # Tool-call misses (#4750): do the same failures keep coming back?
+    now = datetime.now(UTC)
+    try:
+        misses = await lc.miss_funnel(
+            db,
+            since=(now - timedelta(days=_MISS_WINDOW_DAYS)).isoformat(),
+            until=now.isoformat(),
+            lookback_days=_MISS_WINDOW_DAYS,
+        )
+    except Exception as exc:  # noqa: BLE001 - one block must not fail the whole tool
+        logger.warning("miss_funnel failed; misses block unavailable", exc_info=True)
+        misses = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+    seams = misses.get("seams", [])
+    for seam in seams[: lc.TOP_REASONS]:
+        open_seams.append(
+            f"tool_call: '{seam['reason']}' recurred in {seam['sessions']} sessions "
+            f"within {_MISS_WINDOW_DAYS}d"
+        )
+    if len(seams) > lc.TOP_REASONS:
+        open_seams.append(
+            f"tool_call: +{len(seams) - lc.TOP_REASONS} more recurring reasons "
+            "(see misses.seams)"
+        )
+
     # Subsumed: the Outcome Bus / calibration section (the "measured" layer for
     # outcome-bearing decisions). Reused, not duplicated.
     outcome_bus = await _impl_self_improvement_status()
@@ -72,6 +99,7 @@ async def _impl_loop_closure_status() -> dict:
     return {
         "status": "ok",
         "funnel": funnel,
+        "misses": misses,
         "open_seams": open_seams,
         "outcome_bus": outcome_bus,
         "note": (
@@ -79,7 +107,10 @@ async def _impl_loop_closure_status() -> dict:
             "measured per artifact; open_seams names what is leaking (captured "
             "but never acted on / measured). Read-only — does NOT change "
             f"behaviour. 'stale' = >{_STALE_DAYS}d un-actuated. Subsumes the "
-            "former self_improvement_status (now the outcome_bus section)."
+            "former self_improvement_status (now the outcome_bus section). "
+            f"misses = failed tool calls over {_MISS_WINDOW_DAYS}d and the share "
+            "that repeat a reason another session already hit; see its "
+            "reason_definition and limits."
         ),
     }
 
@@ -92,7 +123,8 @@ async def loop_closure_status() -> dict:
     Per-artifact funnel — captured → surfaced → actuated → measured → leak —
     across procedures, skills, observations, reflections, follow-ups and ego
     proposals, plus Outcome Bus health (signal tiers, per-domain success, ego
-    calibration ECE trend). ``open_seams`` names exactly what is captured but
+    calibration ECE trend), plus ``misses``: failed tool calls over 30 days and
+    the share that repeat a failure reason another session already hit. ``open_seams`` names exactly what is captured but
     never acted on or measured. Read-only; does NOT change behaviour.
     """
     return await _impl_loop_closure_status()
