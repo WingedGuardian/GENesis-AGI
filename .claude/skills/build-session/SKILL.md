@@ -2112,6 +2112,20 @@ every remote names another repo, or git said the directory is no repository or h
 "could not verify". The override is the way through. A heredoc body reads as commands here, so
 text that mentions a create goes through the Write tool.
 
+**A spec-named review is read too.** When a finished, tied `genesis-architect` run's last
+line is `Spec check: CONTRADICTS <spec>.md`, the create is refused with that run's
+`Contradicts:` lines until the owner answers ("Building from a spec") and either a new
+review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` on the
+create (logged; refused in a dispatched session). A run whose prompt names a spec in the
+install's spec folder and whose last line is no verdict is "could not verify" until a newer
+run's verdict names that spec, or a newer run whose prompt names it prints any verdict. A body whose `Spec:` line names a spec (a `.md` name, or one in the spec folder; a
+`Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
+`CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
+be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
+`--body` with no `$` or backtick). `# pr-review-waived` clears none of these. A re-review
+that clears a CONTRADICTS must name the branch or worktree in its prompt, and a create the
+gate cannot judge while such a run exists opens only with `# departure-approved`.
+
 **Not covered:** Codex CLI sessions (they do not run these hooks), a normal dispatched
 session (it runs outside any repo, so repo hooks never load), the server-side openers
 (`autonomy/executor/pr_open.py`, `contribution/pr_opener.py`), spellings the parser cannot

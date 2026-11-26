@@ -1470,6 +1470,9 @@ _KNOWN_SIGILS = (
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
     # conversation. Refused in a dispatched session; logged.
     "pr-review-waived",
+    # pr_open_review_gate: open a PR whose spec-named review graded a contradiction
+    # material, on the owner's yes to a question prompt. Refused when dispatched; logged.
+    "departure-approved",
     # Both were passed to has_trailing_override from the day they shipped but never
     # listed here, so the "kept in sync" claim above was false. The consequence is
     # silent and asymmetric: the sigil queried FOR ITSELF still matches, so nothing

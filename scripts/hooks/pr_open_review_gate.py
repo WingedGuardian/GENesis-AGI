@@ -17,6 +17,25 @@ GUARD AXIOMS
     inside a worktree does load it: it can run a reviewer, and the override is refused
     because nobody is there to give the yes.
 
+THE SPEC CHECK has its own axioms.
+  VERDICT: block, with a logged override (``# departure-approved``). The reason is an
+    owner ruling (690d49c6, b135a143, 6c0d0d59), not a measured harm: the three recorded
+    departures were against plans, and none had a spec; a graded reviewer caught both
+    known departures and passed both clean controls in a pre-registered test of 4 cases.
+  AUDIENCE: the agent. The refusal lists the material lines and the ways through.
+  BACKGROUND: a normal dispatch never loads the hook; a dispatch in a worktree can run
+    the reviewer, and the override is refused there.
+  WHAT IT READS: the last non-empty line of each finished, tied ``genesis-architect``
+    run (``Spec check: <CLEAN|CONTRADICTS|NOT GIVEN> <spec>.md``), that run's
+    ``Contradicts:`` lines, and the create's ``Spec:`` line through ``pr_body_reader``.
+    A spec-named run with no verdict, a ``Spec:`` line with no verdict, or an unreadable
+    body when a spec-named run exists is refused, and no sigil clears it: a reviewer run
+    clears the first two, a readable body (``--body-file`` or a quoted heredoc) the third. A
+    CONTRADICTS is replaced only by a run whose prompt names this branch or worktree. A
+    create that cannot be judged ("could not verify"), or whose records cannot be read in
+    time, while any architect run ends CONTRADICTS or names a spec without a verdict, opens
+    only with ``# departure-approved``: ``# pr-review-waived`` never skips the spec.
+
 WHY NOTHING IS STORED. Everything needed already exists when the question is asked, so
 this adds no marker, no receipt and nothing to retire. The threat model is autopilot,
 not an adversary: hooks run as the session's user, so a session could forge a file.
@@ -50,8 +69,9 @@ net refuses it, and a test pins that.
 
 A REVIEW COUNTS FOR THE BRANCH, not for a commit: review then fix is the normal flow,
 so later commits do not void it. A review of the branch's first commit therefore
-still passes after fifty more. What the reviewer concluded is not read, and neither is
-what it was asked: a finished reviewer tied to the branch counts, even one asked a design
+still passes after fifty more. What the reviewer concluded is not read, except a ``genesis-architect`` run's closing
+``Spec check:`` verdict and its ``Contradicts:`` lines (THE SPEC CHECK above). Nor is
+what it was asked, beyond a spec file it names: a finished reviewer tied to the branch counts, even one asked a design
 question, and a branch with no commits passes the same way. The tie is loose on purpose: a
 record's ``gitBranch`` is the SESSION's branch when the reviewer started, not the reviewer's
 own (equal in 940 of 943 reviewers), so a session on a branch ties any reviewer it runs.
@@ -91,11 +111,14 @@ except Exception:  # noqa: BLE001 — exit 1 is NON-blocking; see degraded_exit.
 _DEGRADED_GATED = r"\bgh\b[^\n]*\bpr\b[^\n]*\b(?:create|new)\b"
 
 try:
+    import pr_body_reader  # noqa: E402
     from hook_output import print_json_bounded  # noqa: E402
     from shell_parse import (  # noqa: E402
         _GH_FLAG_TABLE,
         _gh_option,
         analyze_checked,
+        excise_data_heredoc,
+        gh_option_values,
         gh_pr_subcommand,
         gh_requests_help,
         git_subcommand,
@@ -114,6 +137,17 @@ except Exception:  # noqa: BLE001 — the note is cosmetic; a failed import must
     discarded_write = None  # type: ignore[assignment]
 
 SIGIL = "pr-review-waived"
+#: The owner's yes to a departure a spec-named reviewer graded material (build-session,
+#: "Building from a spec"). Refused in a dispatched session; logged.
+DEPARTURE_SIGIL = "departure-approved"
+_ARCHITECT = "genesis-architect"
+#: A run's verdict line, after an optional leading and trailing `**` is removed.
+_VERDICT = re.compile(r"spec check:\s*(clean|contradicts|not given)(?:\s+(\S+))?", re.IGNORECASE)
+#: A line of the reviewer's final message that reports a material contradiction.
+_CONTRADICTS_LINE = re.compile(r"(?:- |\*\*)?contradicts:", re.IGNORECASE)
+#: A PR body's `Spec:` line, whose first word names the spec.
+_BODY_SPEC = re.compile(r"^Spec:[ \t]*(\S+)", re.MULTILINE)
+_BODY_OPTIONS = frozenset({"-b", "--body", "-F", "--body-file"})
 
 #: The whole word pair, read through `mentions` as `git_push_guard` reads it: a word split
 #: by quotes or a line break is still named, in the text the shell assembles.
@@ -389,6 +423,22 @@ def _is_reviewer(agent_type: str, prompt: str) -> bool:
     return agent_type == "general-purpose" and _CODE_REVIEW_RECIPE.match(prompt) is not None
 
 
+def _tied(first: dict, prompt: str, head, checkout, worktree, remotes, base_branch) -> bool:
+    """Whether a run whose first record is ``first`` is tied to ``head``."""
+    words = _prompt_words(prompt)
+    recorded = first.get("gitBranch")
+    # A directory ties only a session that was on this branch or the default one: a
+    # session on another feature branch may have reviewed that work here, before this
+    # worktree moved on. Naming the branch or worktree in the prompt still ties it.
+    held_then = recorded in (head, base_branch, "HEAD", None, "")
+    return bool(
+        recorded == head
+        or (checkout and held_then and _is_inside(first.get("cwd"), checkout))
+        or (_branch_is_distinctive(head) and _branch_named(words, head, remotes))
+        or (checkout and worktree and _worktree_named(words, checkout, worktree))
+    )
+
+
 def has_reviewer_evidence(
     transcript_path: str,
     head: str,
@@ -439,19 +489,7 @@ def has_reviewer_evidence(
             prompt = _prompt_text(first)
             if not _is_reviewer(agent_type, prompt):
                 continue
-            words = _prompt_words(prompt)
-            recorded = first.get("gitBranch")
-            # A directory ties only a session that was on this branch or the default one: a
-            # session on another feature branch may have reviewed that work here, before this
-            # worktree moved on. Naming the branch or worktree in the prompt still ties it.
-            held_then = recorded in (head, base_branch, "HEAD", None, "")
-            tied = (
-                recorded == head
-                or (checkout and held_then and _is_inside(first.get("cwd"), checkout))
-                or (_branch_is_distinctive(head) and _branch_named(words, head, remotes))
-                or (checkout and worktree and _worktree_named(words, checkout, worktree))
-            )
-            if not tied:
+            if not _tied(first, prompt, head, checkout, worktree, remotes, base_branch):
                 continue
             message = _final_message(transcript)
             if message is not None:
@@ -468,6 +506,169 @@ def has_reviewer_evidence(
     if ended and not keyed:
         raise _RecordsUnreadable("no subagent record says how its run ended")
     return False
+
+
+class SpecState(NamedTuple):
+    """What this session's spec-named reviews say, per spec file name."""
+
+    verdicts: dict[str, tuple[str, list[str]]]  # name -> (CLEAN|CONTRADICTS, Contradicts lines)
+    unreadable: frozenset[str]  # named in a prompt; the newest such run printed no verdict
+    spec_named: bool  # any run named a spec or gave a verdict naming one
+
+
+def _spec_name(word: str) -> str | None:
+    """A verdict's or a `Spec:` line's spec name: its basename, ending in `.md`."""
+    name = os.path.basename(word.strip("`'\"").rstrip(".,;:!?)`'\""))
+    return name if name.endswith(".md") and name != ".md" else None
+
+
+def _verdict(text: str) -> tuple[str, str | None] | None:
+    """``(CLEAN|CONTRADICTS|NOT GIVEN, spec name)`` from the last non-empty line, or None."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    last = lines[-1].removeprefix("**").removesuffix("**").strip()
+    match = _VERDICT.fullmatch(last)
+    if match is None:
+        return None
+    grade = match.group(1).upper()
+    if grade == "NOT GIVEN":
+        return grade, _spec_name(match.group(2)) if match.group(2) else None
+    name = _spec_name(match.group(2) or "")
+    return (grade, name) if name else None
+
+
+def _spec_folders() -> tuple[str, ...]:
+    """The spellings of the install's spec folder a prompt may use."""
+    home = os.environ.get("GENESIS_HOME") or "~/.genesis"
+    folder = os.path.join(os.path.expanduser(home), "output", "specs")
+    spellings = {folder, "$GENESIS_HOME/output/specs", "${GENESIS_HOME}/output/specs"}
+    user = os.path.expanduser("~")
+    if folder.startswith(user + "/"):
+        spellings.add("~" + folder[len(user) :])
+    return tuple(sorted(spellings))
+
+
+def _prompt_specs(prompt: str) -> frozenset[str]:
+    """The spec files a reviewer's first prompt names under the spec folder."""
+    names = set()
+    for folder in _spec_folders():
+        for match in re.finditer(re.escape(folder) + r"/([^\s`'\"<>()]+?\.md)(?![\w.-])", prompt):
+            names.add(os.path.basename(match.group(1)))
+    return frozenset(names)
+
+
+def _message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        str(b.get("text") or "")
+        for b in content or []
+        if isinstance(b, dict) and b.get("type") == "text"
+    )
+
+
+def spec_check_state(
+    transcript_path: str,
+    head: str,
+    checkout: str | None,
+    worktree: str | None,
+    remotes: frozenset[str] = frozenset(),
+    base_branch: str | None = None,
+    *,
+    tied_only: bool = True,
+) -> SpecState:
+    """The `Spec check:` verdicts of this session's finished, tied `genesis-architect` runs.
+
+    Runs count in the order they ended (their transcript's modification time). For each
+    spec name the newest CLEAN or CONTRADICTS verdict holds, except that a CONTRADICTS is
+    replaced only by a run whose prompt names this branch or worktree (AM-23); NOT GIVEN,
+    and a run that named no spec and printed no verdict, change nothing. A run whose first
+    prompt names a spec in the install's spec folder and whose last line is no valid
+    verdict leaves that name unreadable until a newer run's verdict names it, or a newer
+    run whose prompt names it prints any valid verdict (AM-24). Only the agent type is
+    read before a run is ruled out, so other agents' large transcripts are never read.
+    ``tied_only=False`` reads every finished architect run, for a create whose branch
+    could not be established.
+    """
+    empty = SpecState({}, frozenset(), False)
+    if not transcript_path or not transcript_path.endswith(".jsonl"):
+        return empty  # has_reviewer_evidence has already refused this
+    agents = Path(transcript_path[: -len(".jsonl")]) / "subagents"
+    if not agents.is_dir():
+        return empty
+    try:
+        metas = list(agents.glob("agent-*.meta.json"))
+    except OSError as exc:
+        raise _RecordsUnreadable(
+            f"the subagent records could not be listed ({type(exc).__name__})"
+        ) from exc
+    runs = []
+    for meta in metas:
+        _time_left()
+        try:
+            _require_regular(meta)
+            with open(meta) as f:
+                if json.loads(f.read(_META_MAX)).get("agentType") != _ARCHITECT:
+                    continue
+            transcript = meta.with_name(meta.name[: -len(".meta.json")] + ".jsonl")
+            first = _first_line(transcript)
+            prompt = _prompt_text(first)
+            if tied_only and not _tied(
+                first, prompt, head, checkout, worktree, remotes, base_branch
+            ):
+                continue
+            message = _final_message(transcript)
+            if not _finished(message):
+                continue
+            words = _prompt_words(prompt)
+            here = bool(
+                (head and _branch_is_distinctive(head) and _branch_named(words, head, remotes))
+                or (checkout and worktree and _worktree_named(words, checkout, worktree))
+            )
+            runs.append((transcript.stat().st_mtime, prompt, _message_text(message), here))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue  # one unreadable record is not evidence either way
+    verdicts: dict[str, tuple[str, list[str]]] = {}
+    unreadable: set[str] = set()
+    named = False
+    for _ended, prompt, text, here in sorted(runs, key=lambda run: run[0]):
+        specs = _prompt_specs(prompt)
+        verdict = _verdict(text)
+        named = named or bool(specs)
+        if verdict is None:
+            unreadable |= specs
+            continue
+        grade, name = verdict
+        unreadable -= specs  # AM-24: a valid verdict answers every spec its prompt names
+        if name is None:
+            continue
+        named = True
+        unreadable.discard(name)
+        if grade == "NOT GIVEN":
+            continue
+        if grade == "CLEAN" and not here and verdicts.get(name, ("",))[0] == "CONTRADICTS":
+            continue  # AM-23: a run that may have read another diff does not clear it
+        lines = [ln.strip() for ln in text.splitlines() if _CONTRADICTS_LINE.match(ln.strip())]
+        verdicts[name] = (grade, lines if grade == "CONTRADICTS" else [])
+    return SpecState(verdicts, frozenset(unreadable), named)
+
+
+def _body_spec(body: str) -> str | None:
+    """The spec a PR body's `Spec:` line names, normalized as a verdict's is."""
+    match = _BODY_SPEC.search(body)
+    if match is None:
+        return None
+    word = match.group(1).strip("`'\"").rstrip(".,;:!?)`'\"")
+    if word.endswith(".md"):
+        return _spec_name(word)
+    # AM-26: a bare name counts only when that spec exists, so a `Spec: <slug> T-<n>` slice
+    # line (piv-slice-epic) is not read as a spec.
+    name = _spec_name(word + ".md")
+    home = os.environ.get("GENESIS_HOME") or "~/.genesis"
+    folder = os.path.join(os.path.expanduser(home), "output", "specs")
+    return name if name and os.path.isfile(os.path.join(folder, name)) else None
 
 
 class _CreateFlags(NamedTuple):
@@ -761,6 +962,124 @@ def _branch_context(flags: _CreateFlags, cwd) -> tuple[str, str | None, str | No
     return head, checkout if worktree else None, worktree
 
 
+def _create_body(cmd: str, segs: list, seg, cwd) -> str | None:
+    """The body this create publishes, by ``pr_body_reader``'s rules, or None (unknown).
+
+    A quoted heredoc is cut out and the command parsed again, as the issue gate does; the
+    create is the same one by its place among the command's creates."""
+    excised = excise_data_heredoc(cmd)
+    heredoc = None
+    if excised is not None:
+        text, heredoc = excised
+        parsed, blind = analyze_checked(text)
+        if blind is not None or not parsed:
+            return None
+    else:
+        parsed = segs
+    before, after = _create_segments(segs), _create_segments(parsed)
+    nth = next((i for i, s in enumerate(before) if s is seg), None)
+    if nth is None or len(before) != len(after):
+        return None
+    create = after[nth]
+    k = next(i for i, s in enumerate(parsed) if s is create)
+    opts = gh_option_values(create.argv, _BODY_OPTIONS)
+    known = pr_body_reader.cwd_known(parsed, k, cwd)
+    found = pr_body_reader.body(opts, k, create, parsed, cmd, known, cwd, heredoc)
+    return None if found is None else found[0]
+
+
+class SpecVerdict(NamedTuple):
+    """What a create owes for its spec: a refusal no sigil clears, or departures to approve.
+
+    ``unverified``: the spec check could not be judged for this branch (AM-25), so only
+    the owner's ``# departure-approved`` opens it, never ``# pr-review-waived``."""
+
+    refusal: str | None
+    contradicts: list[str]
+    unverified: bool = False
+
+
+def _no_verdict_refusal(named: str) -> str:
+    return (
+        f"BLOCKED: the PR body says `Spec: {named}`, and no finished `genesis-architect` "
+        "review of this branch ends on a `Spec check:` verdict for it. Run "
+        "`genesis-architect` with the spec named, then retry."
+    )
+
+
+def _spec_fallback(transcript: str, body: str | None = None) -> SpecVerdict | None:
+    """For a create that could not be judged: what any finished architect run says (AM-25).
+
+    The branch is unknown here, so every finished ``genesis-architect`` run of the session
+    counts. A CONTRADICTS, a spec named with no verdict, or a read past the time budget
+    makes the spec check unverified."""
+    try:
+        state = spec_check_state(transcript, "", None, None, tied_only=False)
+    except _Unverifiable:
+        return SpecVerdict(None, [], True)
+    named = _body_spec(body) if body is not None else None
+    if named is not None and state.verdicts.get(named, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
+        return SpecVerdict(_no_verdict_refusal(named), [])
+    found = [g for g, _lines in state.verdicts.values() if g == "CONTRADICTS"]
+    if not (state.unreadable or found):
+        return None
+    lines = [ln for g, got in state.verdicts.values() if g == "CONTRADICTS" for ln in got]
+    return SpecVerdict(None, lines, True)
+
+
+def _spec_verdict(state: SpecState, body: str | None) -> SpecVerdict | None:
+    if state.unreadable:
+        names = ", ".join(sorted(state.unreadable))
+        return SpecVerdict(
+            "BLOCKED: could not verify the spec check: re-run `genesis-architect` with the "
+            f"spec named ({names}). Its last line must be the `Spec check:` verdict.",
+            [],
+        )
+    if body is None:
+        if state.spec_named:
+            return SpecVerdict(
+                "BLOCKED: could not read the PR body: pass it with --body-file or a quoted "
+                "heredoc. This session has a spec-named review, so the body's `Spec:` line "
+                "must be readable.",
+                [],
+            )
+        return None
+    named = _body_spec(body)
+    if named is not None and state.verdicts.get(named, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
+        return SpecVerdict(_no_verdict_refusal(named), [])
+    lines = [
+        ln for grade, found in state.verdicts.values() if grade == "CONTRADICTS" for ln in found
+    ]
+    contradicted = any(grade == "CONTRADICTS" for grade, _found in state.verdicts.values())
+    return SpecVerdict(None, lines) if contradicted else None
+
+
+def _departure_refusal(head: str, lines: list[str]) -> str:
+    listed = "\n".join(lines) if lines else "(the run graded a contradiction material)"
+    return (
+        f"BLOCKED: the spec-named review of '{head}' ends `Spec check: CONTRADICTS`, so its PR "
+        f"does not open without the owner's yes. The material lines:\n{listed}\n"
+        'Ask the owner about each line as build-session\'s "Building from a spec" says, record '
+        "each answer, and run `genesis-architect` again with the spec named and this branch's "
+        "name or worktree path in its prompt (only such a run clears it). Or, when the owner "
+        f"has answered the question prompt with a yes, append `# {DEPARTURE_SIGIL}` to the "
+        "create command (logged). A dispatched session cannot use it."
+    )
+
+
+def _unverified_refusal(head: str, lines: list[str]) -> str:
+    listed = "\n".join(lines)
+    return (
+        f"BLOCKED: could not verify the spec check for '{head}': this create could not be "
+        "judged, and this session holds a `genesis-architect` run that ends `Spec check: "
+        "CONTRADICTS` or names a spec without a verdict (or the records could not be read "
+        "in time)." + (f" The material lines:\n{listed}" if listed else "") + "\n"
+        "`# pr-review-waived` does not clear this. Fix what made the create unjudgeable and "
+        f"retry, or, on the owner's yes to a question prompt, append `# {DEPARTURE_SIGIL}` "
+        "(logged). A dispatched session cannot use it."
+    )
+
+
 def _refusal(head: str, reason: str | None) -> str:
     if reason:
         first = f"BLOCKED: could not verify a review of '{head}' before opening its PR: {reason}"
@@ -782,8 +1101,8 @@ def _refusal(head: str, reason: str | None) -> str:
 
 def _judge(
     guard, segs: list, seg, cmd: str, payload: dict, canonical: str
-) -> tuple[bool, str, str | None]:
-    """``(needs a yes, head to name, why it could not be verified)`` for one create."""
+) -> tuple[bool, str, str | None, SpecVerdict | None]:
+    """``(needs a yes, head to name, why it could not be verified, what the spec owes)``."""
     flags = _create_flags(seg.argv, has_heredoc="<<" in seg.raw)
     head = (flags.head or "").rsplit(":", 1)[-1] or "this branch"
     try:
@@ -799,7 +1118,7 @@ def _judge(
             named = flags.repo is not None or os.environ.get("GH_REPO")
             if not named and _cd_may_not_have_run(segs, seg):
                 raise _Unverifiable("a `cd` after another step may not have run; use --repo")
-            return False, head, None
+            return False, head, None, None
         if flags.head is None and (untracked or _moved_before(segs, seg)):
             raise _Unverifiable("an earlier step may change the branch; name it with --head")
         if sum(s.raw == seg.raw for s in segs) > 1:  # `_effective_cwd` stops at the first
@@ -809,13 +1128,34 @@ def _judge(
         head, tied_dir, worktree = _branch_context(flags, cwd)
         transcript = payload.get("transcript_path") if isinstance(payload, dict) else None
         remotes = frozenset((_git(cwd, "remote") or "").split())
-        if has_reviewer_evidence(
-            str(transcript or ""), head, tied_dir, worktree, remotes, _default_branch(cwd)
-        ):
-            return False, head, None
+        base = _default_branch(cwd)
+        reviewed = has_reviewer_evidence(
+            str(transcript or ""), head, tied_dir, worktree, remotes, base
+        )
+        # Read whether or not a review was found: a waived create still owes its spec.
+        state = spec_check_state(str(transcript or ""), head, tied_dir, worktree, remotes, base)
+        _time_left()
+        spec = _spec_verdict(state, _create_body(cmd, segs, seg, cwd))
     except _Unverifiable as exc:
-        return True, head, f"{exc}.\n{exc.remedy}"
-    return True, head, None
+        transcript = payload.get("transcript_path") if isinstance(payload, dict) else None
+        return (
+            True,
+            head,
+            f"{exc}.\n{exc.remedy}",
+            _spec_fallback(
+                str(transcript or ""), _body_best_effort(guard, segs, seg, cmd, payload)
+            ),
+        )
+    return not reviewed, head, None, spec
+
+
+def _body_best_effort(guard, segs: list, seg, cmd: str, payload: dict) -> str | None:
+    """The create's body for a create that could not be judged, or None."""
+    try:
+        cwd = guard._effective_cwd(cmd, payload, seg)
+    except _Unverifiable:
+        return None
+    return _create_body(cmd, segs, seg, cwd if isinstance(cwd, str) else None)
 
 
 def _head_sha(guard, cmd: str, payload: dict, seg) -> str | None:
@@ -892,25 +1232,52 @@ def main() -> int:
             "creates, too many to judge in time. Run them separately."
         )
     waived: list[tuple[str, str | None]] = []
+    departed: list[tuple[str, str | None]] = []
     for seg in creates:
-        needed, head, reason = _judge(guard, segs, seg, cmd, payload, canonical)
-        if not needed:
-            continue
-        if not has_trailing_override(seg.raw, SIGIL):
-            return _refuse(_refusal(head, reason))
-        if guard._is_dispatched():
-            return _refuse(
-                f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and a dispatched "
-                "session has nobody present to give it. Run a reviewer agent instead."
-            )
-        waived.append((head, _head_sha(guard, cmd, payload, seg)))
+        needed, head, reason, spec = _judge(guard, segs, seg, cmd, payload, canonical)
+        if spec is not None and spec.refusal:
+            return _refuse(spec.refusal)  # no sigil clears it
+        if (
+            spec is not None
+            and spec.unverified
+            and not has_trailing_override(seg.raw, DEPARTURE_SIGIL)
+        ):
+            return _refuse(_unverified_refusal(head, spec.contradicts))  # AM-25, before the waiver
+        if needed:
+            if not has_trailing_override(seg.raw, SIGIL):
+                return _refuse(_refusal(head, reason))
+            if guard._is_dispatched():
+                return _refuse(
+                    f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and a dispatched "
+                    "session has nobody present to give it. Run a reviewer agent instead."
+                )
+            waived.append((head, _head_sha(guard, cmd, payload, seg)))
+        if spec is not None:  # CONTRADICTS, or unverified: the owner's yes, or another review
+            if not has_trailing_override(seg.raw, DEPARTURE_SIGIL):
+                return _refuse(_departure_refusal(head, spec.contradicts))
+            if guard._is_dispatched():
+                return _refuse(
+                    f"BLOCKED: `# {DEPARTURE_SIGIL}` records the owner's answer to a question "
+                    "prompt, and a dispatched session has nobody present to give it."
+                )
+            departed.append((head, _head_sha(guard, cmd, payload, seg), spec.unverified))
     # Logged only now: a later create in the same command can still refuse the whole of it.
     for _head, sha in waived:
         guard._note_override(SIGIL, waived="pr-open-review", head=sha)
-    if waived:
+    for _head, sha, unverified in departed:
+        label = "spec-unverified" if unverified else "spec-departure"  # AM-27
+        guard._note_override(DEPARTURE_SIGIL, waived=label, head=sha)
+    if waived or departed:
         guard._flush_overrides("allowed")
+    notes = []
+    if waived:
         names = ", ".join(f"'{head}'" for head, _sha in waived)
-        _tell_session(f"NOTE: opening {names} unreviewed on the owner's yes (logged).")
+        notes.append(f"NOTE: opening {names} unreviewed on the owner's yes (logged).")
+    if departed:
+        names = ", ".join(f"'{head}'" for head, _sha, _unverified in departed)
+        notes.append(f"NOTE: opening {names} with a spec departure the owner approved (logged).")
+    if notes:
+        _tell_session("\n".join(notes))  # one JSON object: the harness reads one
     return 0
 
 
