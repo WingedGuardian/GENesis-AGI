@@ -225,6 +225,7 @@ try:
     )
     from review_findings import (
         enforced_logins,
+        is_reply_wrapper,
         is_substitute_candidate,
         primary_reviewer_login,
     )
@@ -257,6 +258,9 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
 
     def is_substitute_candidate(login, user_type):  # type: ignore[no-redef]
         return False
+
+    def is_reply_wrapper(state, body, top_level):  # type: ignore[no-redef]
+        return True  # no record counts as a review of its head
 
     def _cr_severity(body):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
@@ -4883,9 +4887,10 @@ def _check_inline_review_findings(
             # review login on the grounds that they are "already handled by
             # another path". They are not, for BODIES: `_check_pr_review_findings`
             # reads `issues/N/comments`, the inline scanner reads
-            # `pulls/N/comments`, and `_codex_reviews`'s jq projection keeps
-            # `{login, commit_id, state}` and discards `body` entirely. So NOTHING
-            # in this file reads a Codex or Advanced-Security review BODY, and
+            # `pulls/N/comments`, and `_codex_reviews` reads a body only to tell
+            # a thread-reply wrapper from a review (#5069), never for findings.
+            # So NOTHING in this file reads a Codex or Advanced-Security review
+            # BODY for findings, and
             # excluding them re-created a silent drop for the reviewers we trust
             # MOST — inside the change written to remove silent drops.
             #
@@ -5785,15 +5790,16 @@ def _pr_base_sha(pr_num: str, repo: str | None = None) -> str | None:
 
 
 def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY review record ``{login, type, commit_id, state, has_body}`` on the PR,
+    """EVERY review record ``{login, type, commit_id, state, has_body, body}`` on the PR,
     oldest-first, or
     None on any API/parse error. The one implementation behind both the Codex reader
     below and the substitute-review lookup, so they parse GitHub's answer the same
     way. It is NOT one fetch: the substitute path calls it again after the Codex
     check, which costs a second read on that path only. Same seam as before: ``_TEST_GH_CODEX_REVIEWS`` (one JSON object
-    per line, ``{login, commit_id[, state][, type]}``; missing ``state`` = active;
-    missing ``type`` reads as a Bot exactly when the login carries the ``[bot]``
-    suffix, which a human login cannot)."""
+    per line, ``{login, commit_id[, state][, type][, body]}``; missing ``state`` =
+    active; missing ``type`` reads as a Bot exactly when the login carries the
+    ``[bot]`` suffix, which a human login cannot; ``body`` is kept only when the
+    line carries the key, so a record without one is never read as blank)."""
     raw = os.environ.get("_TEST_GH_CODEX_REVIEWS")
     if raw is None:
         try:
@@ -5805,7 +5811,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, type: .user.type, commit_id: .commit_id, "
-                    "state: .state, has_body: (((.body // \"\") | length) > 0)}",
+                    "state: .state, has_body: (((.body // \"\") | length) > 0), body: .body}",
                 ],
                 capture_output=True,
                 text=True,
@@ -5846,11 +5852,13 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                 "has_body": bool(obj.get("has_body", True)),
             }
         )
+        if "body" in obj:
+            records[-1]["body"] = obj["body"]
     return records
 
 
 def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY Codex review record ``{commit_id, state}`` on the PR, oldest-first,
+    """EVERY Codex review record ``{commit_id, state, reply_wrapper}`` on the PR, oldest-first,
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
@@ -5861,13 +5869,24 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
     ``/pulls/N/reviews`` endpoint returns reviews oldest-first. Tests inject via
     ``_TEST_GH_CODEX_REVIEWS`` (one JSON object per line: ``{login,
     commit_id[, state]}``; missing ``state`` = active). Fail-safe: None on error.
+
+    ``reply_wrapper`` marks the record GitHub makes for a reply inside a thread
+    (#5069): ``review_findings.is_reply_wrapper``, the test the round counter
+    uses. This REST read has no comment list, and the predicate reads an absent
+    list as empty, so a COMMENTED review with a blank body is a wrapper. A real
+    Codex review always carries its body; reading one without as a wrapper can
+    only block. A record whose line has no ``body`` key is never a wrapper.
     """
     records = _pr_review_records(pr_num, repo=repo)
     primary = _primary_reviewer_login()
     if records is None or primary is None:
         return None
     return [
-        {"commit_id": r["commit_id"], "state": r["state"]}
+        {
+            "commit_id": r["commit_id"],
+            "state": r["state"],
+            "reply_wrapper": "body" in r and is_reply_wrapper(r["state"], r["body"], None),
+        }
         for r in records
         if r["login"] == primary
     ]
@@ -5877,14 +5896,19 @@ def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] 
     """NON-DISMISSED Codex review commit oids, oldest-first, or None on error.
 
     Freshness identity — a dismissed review vouches for no commit, so the #1366
-    reviewed-head gate must not treat its sha as reviewed. ROUND COUNTING
+    reviewed-head gate must not treat its sha as reviewed. Neither does a
+    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND COUNTING
     (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s, not
     this function's. Consumer: ``_latest_codex_reviewed_sha`` (last entry).
     """
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         return None
-    return [r["commit_id"] for r in reviews if r["state"] != "DISMISSED" and r["commit_id"]]
+    return [
+        r["commit_id"]
+        for r in reviews
+        if r["state"] != "DISMISSED" and not r["reply_wrapper"] and r["commit_id"]
+    ]
 
 
 def _latest_codex_reviewed_sha(pr_num: str, repo: str | None = None) -> str | None:
@@ -7643,8 +7667,8 @@ def _codex_clean_signal_at_head(
     - the comment is authored by the configured Codex login with ``type == "Bot"``;
     - its abbreviated id resolves repo-wide to exactly ``head``; a 422 (ambiguous or
       unknown) refuses it. Matching the head implies the commit is the PR's;
-    - NO Codex review object exists at ``head`` in any state (dismissed included),
-      and NO Codex issue comment on the PR carries findings — Codex usually files
+    - NO Codex review object exists at ``head`` in any state (dismissed included;
+      a thread-reply wrapper is none, #5069), and NO Codex issue comment on the PR carries findings — Codex usually files
       findings as a review object, but MEASURED on 2 of 339 PRs it posted them as a
       `💡` issue comment with no review object while the summary read Completed;
     - no non-Codex edit or deleted edit revision exists on any Codex comment;
@@ -7734,7 +7758,12 @@ def _codex_clean_signal_at_head(
     if reviews is None:
         note["reason"] = "Codex's reviews on this PR could not be read"
         return None
-    if any((r.get("commit_id") or "").lower() == head for r in reviews):
+    # A thread-reply wrapper is no review object: it carries no findings, and
+    # the freshness check above already ignores it (#5069).
+    if any(
+        (r.get("commit_id") or "").lower() == head and not r.get("reply_wrapper")
+        for r in reviews
+    ):
         note["reason"] = "a Codex review object (dismissed or pending) sits at the head"
         return None
     looked_up: set[str] = set()

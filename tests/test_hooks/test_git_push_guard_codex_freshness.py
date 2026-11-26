@@ -3615,3 +3615,119 @@ class TestDeadlineIsolationAcrossTests:
 
     def test_2_the_next_test_starts_disarmed(self):
         assert _mod._merge_deadline is None
+
+
+_CODEX = "chatgpt-codex-connector[bot]"
+
+
+def _review(commit_id, *, state="COMMENTED", body=""):
+    """A REST review record as the guard's projection reads it, body included."""
+    return json.dumps({"login": _CODEX, "commit_id": commit_id, "state": state, "body": body})
+
+
+_REAL_BODY = "### 💡 Codex Review\n\nSuggestions below.\n\n**Reviewed commit:** `0cd13afeb5`"
+
+
+class TestReplyWrapperIsNoReview:
+    """#5069: a Codex answer inside a review thread is recorded by GitHub as a review
+    object at the then-current head, with an empty body and no top-level comment.
+    Nobody reviewed that head, so it must not satisfy freshness. The test is the one
+    ``review_budget`` already applies (``review_findings.is_reply_wrapper``); the
+    guard's REST read carries no comment list, and an absent list reads as empty
+    there too, so a COMMENTED review with a blank body is a wrapper."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_pass_reason(self):
+        _mod._FRESHNESS_PASS.clear()
+        yield
+        _mod._FRESHNESS_PASS.clear()
+
+    def _head(self, monkeypatch, *records):
+        monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "\n".join(records))
+
+    @pytest.mark.parametrize("state", ["COMMENTED", "", "SOMETHING_NEW"])
+    @pytest.mark.parametrize("body", ["", "  \n", None])
+    def test_a_wrapper_alone_at_head_blocks(self, monkeypatch, state, body):
+        self._head(monkeypatch, _review(HEAD, state=state, body=body))
+        block, msg, verified = _mod._check_codex_reviewed_head("1")
+        assert block is True and verified is None
+        assert "no codex review" in msg.lower()
+
+    def test_a_wrapper_does_not_hide_the_stale_real_review(self, monkeypatch):
+        self._head(monkeypatch, _review(STALE, body=_REAL_BODY), _review(HEAD))
+        monkeypatch.setattr(_mod, "_classify_post_review_delta", lambda r, h, repo: "substantial")
+        monkeypatch.setattr(_mod, "_pr_base_sha", lambda n, repo=None: None)
+        block, msg, _ = _mod._check_codex_reviewed_head("1")
+        assert block is True
+        assert f"it reviewed {STALE[:12]}" in msg
+
+    def test_a_real_review_at_head_passes(self, monkeypatch):
+        self._head(monkeypatch, _review(HEAD, body=_REAL_BODY))
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+        assert _mod._FRESHNESS_PASS.get("reason") == "current"
+
+    @pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
+    def test_an_empty_body_verdict_still_counts(self, monkeypatch, state):
+        """The issue's wrong fix: an approval with no text is still a review."""
+        self._head(monkeypatch, _review(HEAD, state=state, body=""))
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+
+    def test_a_record_without_a_body_field_is_not_read_as_a_wrapper(self, monkeypatch):
+        """The seam and older projections omit the body; absence is not blankness."""
+        self._head(monkeypatch, json.dumps({"login": _CODEX, "commit_id": HEAD}))
+        assert _mod._check_codex_reviewed_head("1")[0] is False
+
+    def test_the_clean_comment_still_counts_beside_a_wrapper(self, monkeypatch):
+        """The wrapper is no review object for the clean signal's veto either: the
+        clean comment naming the head is what vouches, and the label says so."""
+        self._head(monkeypatch, _review(HEAD))
+        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal(_clean_node(HEAD[:10])))
+        _lookup(monkeypatch, _resolving(STALE, HEAD))
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+        assert _mod._FRESHNESS_PASS.get("reason") == "clean signal at head: comment"
+
+    def test_a_dismissed_blank_review_still_vetoes_the_clean_comment(self, monkeypatch):
+        self._head(monkeypatch, _review(HEAD, state="DISMISSED"))
+        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal(_clean_node(HEAD[:10])))
+        _lookup(monkeypatch, _resolving(STALE, HEAD))
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    def test_check_pr_reports_the_wrapper_as_a_block(self, monkeypatch, capsys):
+        monkeypatch.setattr(_mod, "_merge_deadline", None)
+        self._head(monkeypatch, _review(HEAD))
+        monkeypatch.setattr(_mod, "_check_mergeable", lambda n, repo=None: "MERGEABLE")
+        monkeypatch.setattr(_mod, "_pr_ci_status", lambda n, repo=None: ("green", []))
+        monkeypatch.setattr(_mod, "_check_base_is_default", lambda n, repo=None: (False, ""))
+        monkeypatch.setattr(
+            _mod, "_check_pr_review_findings", lambda n, repo=None, force=False: (False, "")
+        )
+        monkeypatch.setattr(
+            _mod,
+            "_check_inline_review_findings",
+            lambda n, repo=None, force=False, uncounted_out=None, head=None: (False, ""),
+        )
+        monkeypatch.setattr(_mod, "_substitute_reviewers_at_head", lambda n, h, repo=None: ([], []))
+        _mod.check_pr_report("1")
+        out = capsys.readouterr().out
+        assert "codex-at-head  : BLOCK" in out
+        assert "codex-at-head  : ok" not in out
+
+    def test_the_merge_arm_blocks_a_wrapper_at_head(self, monkeypatch, capsys):
+        rc = TestMainLevelIntegration._drive(
+            self,
+            monkeypatch,
+            f"gh pr merge 5 --squash --admin --match-head-commit {HEAD}",
+            reviews=_review(HEAD),
+        )
+        assert rc == 2
+        assert "no codex review" in capsys.readouterr().err.lower()
+
+    def test_the_merge_arm_still_passes_a_real_review(self, monkeypatch):
+        rc = TestMainLevelIntegration._drive(
+            self,
+            monkeypatch,
+            f"gh pr merge 5 --squash --admin --match-head-commit {HEAD}",
+            reviews=_review(HEAD, body=_REAL_BODY),
+        )
+        assert rc == 0
