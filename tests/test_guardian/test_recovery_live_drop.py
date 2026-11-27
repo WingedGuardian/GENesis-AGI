@@ -1318,7 +1318,7 @@ def test_the_fd_scan_sees_a_lock_whose_flock_helper_exited(tmp_path):
     locks.mkdir(parents=True)
     lock = locks / "update.lock"
     holder = subprocess.Popen(
-        ["bash", "-c", f'exec 9>"{lock}"; flock -n 9 || exit 1; exec sleep 30'],
+        ["bash", "-c", f'exec 9>"{lock}"; flock -w 10 9 || exit 1; exec sleep 30'],
         start_new_session=True,
     )
     try:
