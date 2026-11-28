@@ -90,6 +90,7 @@ class DraftStreamer:
         self.throttle_s = throttle_s
         self._prefix = prefix
         self._prefix_effort = prefix_effort
+        self._delivered_header = ""  # the header a real message last carried
         # Heal a shutdown-closed send client on draft sends; wired to the
         # adapter's stopping flag by the caller (default: never stopping).
         self._stopping = stopping or (lambda: False)
@@ -158,6 +159,22 @@ class DraftStreamer:
         if text:
             self._prefix = text
             self._prefix_effort = effort_label(effort)
+
+    @property
+    def owed_header(self) -> str:
+        """The header this turn's first model-written message still owes, or "".
+
+        A turn carries its header once, on the first real message the model
+        wrote: an interim progress message when one goes out, otherwise the
+        final reply or a rescue send. ``header_delivered`` settles the debt.
+        A retitle to another model after that (a failover peer's init) owes a
+        new header: the reply it writes must name the peer.
+        """
+        return "" if self._prefix == self._delivered_header else self._prefix
+
+    def header_delivered(self, header: str) -> None:
+        """A real message carrying ``header`` reached the chat."""
+        self._delivered_header = header
 
     @property
     def any_draft_sent(self) -> bool:

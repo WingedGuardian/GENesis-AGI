@@ -415,3 +415,86 @@ async def test_the_gap_rule_ignores_the_current_message_whenever_it_is_stored(mo
         await db.execute("INSERT INTO telegram_messages VALUES (1, 3, NULL, 'inbound', ?)", (now.isoformat(),))
         s = await _handler_messages._make_streamer(ctx, msg, SimpleNamespace(id=7), None)
         assert s._prefix == ""  # text: it is
+
+
+def test_the_header_goes_out_once_per_turn():
+    """#5144: the first model-written send takes the header; later ones do not."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    s = DraftStreamer(bot=None, chat_id=1, draft_id=1, prefix="[Opus 5.5 / High]")
+    assert _with_model_prefix(s, "First.") == "[Opus 5.5 / High]\nFirst."
+    assert _with_model_prefix(s, "Second.") == "Second."
+
+
+def test_an_empty_send_does_not_spend_the_header():
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    s = DraftStreamer(bot=None, chat_id=1, draft_id=1, prefix="[Opus 5.5 / High]")
+    assert _with_model_prefix(s, "") == ""
+    assert s.owed_header == "[Opus 5.5 / High]"
+
+
+@pytest.mark.asyncio
+async def test_the_header_rides_the_first_interim_message_not_the_final():
+    """#5144: in a turn that uses tools, the interim message the user sees first
+    carries the header, and the final reply does not repeat it."""
+    from genesis.channels.telegram._progress import TurnProgress
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    s = DraftStreamer(bot=bot, chat_id=1, draft_id=1, prefix="[Opus 5.5 / High]")
+    sent: list[str] = []
+
+    async def deliver(text: str) -> None:
+        sent.append(text)
+
+    p = TurnProgress(deliver, s, asyncio.Event())
+    p.start()
+    try:
+        interim = "I found the record you asked about; reading the rest now."
+        await p.on_event("text", interim)
+        await p.on_event("tool_use", None)
+        assert sent == ["[Opus 5.5 / High]\n" + interim]
+        final = p.final_reply(interim + "The rest of the answer.")
+        assert _with_model_prefix(s, final) == final
+    finally:
+        p.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_interim_send_leaves_the_header_owed():
+    from genesis.channels.telegram._progress import TurnProgress
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    s = DraftStreamer(bot=bot, chat_id=1, draft_id=1, prefix="[Opus 5.5 / High]")
+
+    async def deliver(text: str) -> None:
+        raise RuntimeError("send failed")
+
+    p = TurnProgress(deliver, s, asyncio.Event())
+    p.start()
+    try:
+        await p.on_event("text", "I found the record you asked about; reading the rest now.")
+        await p.on_event("tool_use", None)
+        assert s.owed_header == "[Opus 5.5 / High]"
+    finally:
+        p.stop()
+
+
+def test_a_failover_after_the_header_went_out_owes_the_peer_header():
+    """#5144: the home model's header rode an interim message, then a failover
+    peer answered; the final reply must name the peer."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    s = DraftStreamer(
+        bot=None, chat_id=1, draft_id=1, prefix="[Opus 5.5 / High]", prefix_effort="High"
+    )
+    assert _with_model_prefix(s, "Interim.") == "[Opus 5.5 / High]\nInterim."
+    s.set_running_model("claude-sonnet-5-5")
+    assert _with_model_prefix(s, "The peer's answer.") == (
+        "[Sonnet 5.5 / High]\nThe peer's answer."
+    )
+    assert _with_model_prefix(s, "More.") == "More."

@@ -125,12 +125,17 @@ def _with_model_prefix(streamer: DraftStreamer | None, response: str) -> str:
     reply the loop wrote itself (contingency, an error, a timeout, a parked
     turn) was not written by the named model, so it gets no prefix: a header
     above it would name a model that did not answer.
+
+    The header goes out once per turn, on the first model-written message: when
+    an interim progress message already carried it, the final reply and any
+    rescue send go without. Callers use this for every send of the model's own
+    text, rescues included.
     """
-    if not (streamer and streamer._prefix):
+    header = streamer.owed_header if streamer else ""
+    if not header or not response or is_non_model_reply(response):
         return response
-    if is_non_model_reply(response):
-        return response
-    return streamer._prefix + "\n" + response
+    streamer.header_delivered(header)
+    return header + "\n" + response
 
 
 async def _make_streamer(ctx: HandlerContext, msg, user, tid) -> DraftStreamer:
@@ -389,7 +394,7 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
         except Exception:
             log.error("Failed to send error reply to user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        rescued = _rescue_text(progress, streamer)
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
         if rescued or (progress is not None and progress.any_delivered):
             rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
@@ -574,7 +579,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
         except Exception:
             log.error("Failed to send error reply to voice user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        rescued = _rescue_text(progress, streamer)
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
         if rescued or (progress is not None and progress.any_delivered):
             rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
@@ -739,7 +744,7 @@ async def _handle_media_inner(
         except Exception:
             log.error("Failed to send error reply to media user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        rescued = _rescue_text(progress, streamer)
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
         if rescued or (progress is not None and progress.any_delivered):
             rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
