@@ -114,7 +114,7 @@
           <div style="padding:0.6rem; margin-bottom:0.75rem; border-radius:4px; background:rgba(240,173,78,0.12); color:#f0ad4e; font-size:0.72rem;">
             Refresh is FAILING — everything below is the last board that loaded
             <span x-show="$store.genesisDashboard.fetchState.zeroDrop.lastSuccess"
-                  x-text="'(' + Math.round((Date.now() - $store.genesisDashboard.fetchState.zeroDrop.lastSuccess) / 60000) + ' min ago)'"></span>,
+                  x-text="'(' + Math.round((($store.genesisDashboard.fetchState.zeroDrop.lastFailure ?? Date.now()) - $store.genesisDashboard.fetchState.zeroDrop.lastSuccess) / 60000) + ' min ago)'"></span>,
             not a current one.
           </div>
         </template>

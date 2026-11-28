@@ -143,3 +143,34 @@ def test_the_tab_template_never_shows_a_missing_number_as_zero():
     # every count goes through the one helper that renders null as "unknown"
     assert "boardNum(" in html and "boardWrites(" in html
     assert not re.search(r"x-text=\"[^\"]*\|\| *0", html), "a missing value must not fall back to 0"
+
+
+def test_a_failed_refresh_stamps_its_time_so_the_retained_age_advances():
+    """Codex, #4597 round 2: repeated identical failures changed neither the
+    error nor lastSuccess, and Date.now() is not reactive, so the banner's age
+    froze. failFetch stamps lastFailure on every failed attempt and the banner
+    reads it."""
+    body = _JS[_JS.index("        failFetch(name, message) {") :]
+    body = body[: body.index("\n        },\n")]
+    assert "state.lastFailure = Date.now();" in body
+    html = (_DASH / "templates" / "partials" / "tabs" / "board.html").read_text()
+    banner = html[html.index("refreshFailing('board')") :]
+    banner = banner[: banner.index("</template>")]
+    assert "fetchState.board.lastFailure" in banner
+
+
+def test_retained_counts_name_their_project_when_it_changed():
+    """Codex, #4597 round 2: after a project change whose read fails, the
+    summary keeps the previous project's counts while the header shows the new
+    project, so the counts must say which project they are from."""
+    html = (_DASH / "templates" / "partials" / "tabs" / "board.html").read_text()
+    assert "v.summary.project !== v.latest.project" in html
+    assert "the last project that loaded; the configured project is now" in html
+
+
+def test_the_zero_drop_retained_age_advances_too():
+    """Independent premise check, #4597 round 2: the zero-drop tab carried the
+    same frozen-age expression, so it reads the shared per-failure stamp too."""
+    html = (_DASH / "templates" / "partials" / "tabs" / "zero_drop.html").read_text()
+    assert "fetchState.zeroDrop.lastFailure" in html
+    assert "Math.round((Date.now() - $store.genesisDashboard.fetchState.zeroDrop" not in html

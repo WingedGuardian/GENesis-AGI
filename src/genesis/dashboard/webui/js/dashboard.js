@@ -3993,6 +3993,9 @@
           if (!state) return;
           state.state = state.lastSuccess ? "stale" : "error";
           state.error = message;
+          // Stamped on every failed attempt, so a panel that shows how old its
+          // retained state is re-renders each retry (Date.now() is not reactive).
+          state.lastFailure = Date.now();
         },
 
         panelState(name) {
