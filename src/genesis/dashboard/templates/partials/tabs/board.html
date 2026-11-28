@@ -32,8 +32,7 @@
           <div style="padding:0.6rem; margin-bottom:0.75rem; border-radius:4px; background:rgba(240,173,78,0.12); color:#f0ad4e; font-size:0.72rem;"
                x-text="'Refresh is failing (' + ($store.genesisDashboard.fetchState.board.error || 'unknown cause')
                        + '). Everything below is the last state that loaded ('
-                       + Math.round((($store.genesisDashboard.fetchState.board.lastFailure ?? Date.now())
-                                     - $store.genesisDashboard.fetchState.board.lastSuccess) / 60000)
+                       + $store.genesisDashboard.minutesSinceLoad('board')
                        + ' min ago), not a current one.'"></div>
         </template>
 
@@ -62,7 +61,7 @@
             <div>
               <div style="font-weight:700; font-size:0.7rem; text-transform:uppercase; color:var(--color-text-secondary);">Reconciler</div>
               <div x-text="(v.heartbeat?.status ?? 'unknown') + (v.latest?.paused ? ' (Genesis paused)' : '')
-                           + ', last pulse ' + d.boardAge(v.heartbeat?.age_seconds) + ' ago'
+                           + ', last pulse ' + d.boardAge(d.retainedAge('board', v.heartbeat?.age_seconds)) + ' ago'
                            + ' · mode ' + (v.latest?.mode ?? 'unknown')
                            + ' · project ' + (v.latest?.project ?? v.summary?.project ?? 'unknown')"></div>
               <div style="margin-top:0.3rem;"
@@ -80,10 +79,10 @@
             <template x-if="v.latest?.mode !== 'off' && v.summary != null">
               <div style="display:grid; gap:0.9rem;">
                 <!-- Freshness: a failing reconciler must never look current -->
-                <div x-text="'Counts as of ' + d.boardAge(v.summary.age_seconds) + ' ago'
+                <div x-text="'Counts as of ' + d.boardAge(d.retainedAge('board', v.summary.age_seconds)) + ' ago'
                              + ((typeof v.summary.age_seconds === 'number' && typeof v.heartbeat?.age_seconds === 'number'
                                  && v.summary.age_seconds - v.heartbeat.age_seconds > 60)
-                                ? ' (the newest pulse, ' + d.boardAge(v.heartbeat.age_seconds) + ' ago, did not read the board)'
+                                ? ' (the newest pulse, ' + d.boardAge(d.retainedAge('board', v.heartbeat.age_seconds)) + ' ago, did not read the board)'
                                 : '')"
                      :style="(v.summary.age_seconds - (v.heartbeat?.age_seconds ?? v.summary.age_seconds)) > 60 ? 'color:#f0ad4e;' : ''"></div>
                 <!-- Retained counts after a project change belong to the old project -->

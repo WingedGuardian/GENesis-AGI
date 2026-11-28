@@ -265,6 +265,27 @@ def test_a_failing_refresh_keeps_the_last_board_and_says_so(
     assert board_errors == []
 
 
+def test_retained_ages_keep_counting_while_refresh_fails(serve_dashboard, board_page, board_errors):
+    """#4597 round 3: with no retry running (a hidden tab, a hung request) the
+    banner and every retained age still advance, because they read the store
+    clock rather than the moment of the last failure."""
+    base = serve_dashboard(password=None)
+    _serve(board_page, [_ok(), 500])
+    _open_board(board_page, base)
+    _panel_text(board_page, "on the board")
+    board_page.evaluate("() => Alpine.store('genesisDashboard').fetchBoard()")
+    _panel_text(board_page, "Refresh is failing")
+    board_page.evaluate(
+        """() => {
+            const d = Alpine.store('genesisDashboard');
+            d.now = d.fetchState.board.lastSuccess + 5 * 60000;
+        }"""
+    )
+    text = _panel_text(board_page, "(5 min ago)")
+    assert "last pulse 6m ago" in text  # 42 s at load plus five minutes, rounded
+    assert board_errors == []
+
+
 def test_the_poller_stops_when_the_tab_is_left_and_refetches_on_return(
     serve_dashboard, board_page, board_errors
 ):

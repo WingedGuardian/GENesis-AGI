@@ -340,6 +340,10 @@
         readinessPanelOpen: true,    // in-memory; smart-defaulted in loadSetupStatus (auto-collapsed at T3)
         readinessPanelTouched: false, // set once the user toggles, so the smart default stops overriding
         setupStatusStale: false,     // last refresh failed → the shown snapshot may be out of date
+        // A reactive wall clock for retained-state ages: Date.now() in a template
+        // is not reactive, so a banner or an age that reads it freezes at first
+        // render. Ticks every 30 s and on returning to the page (init).
+        now: Date.now(),
 
         fetchState: {
           health: { state: "idle", lastSuccess: null, error: null },
@@ -758,6 +762,14 @@
             this.fetchObservationsSummary();
           }, 15000);
 
+          // The clock retained-state ages read (`now`, `retainedAge`). It ticks
+          // whatever the fetches do, because the banners it feeds describe the
+          // very outage in which no fetch succeeds.
+          this._clockInterval = setInterval(() => { this.now = Date.now(); }, 30000);
+          document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) this.now = Date.now();
+          });
+
           // Fire-and-forget: drives the page-top backup banner on every tab. Must
           // NOT gate initial paint — /backup/status shells out to git + systemctl,
           // and backupBanner() is null-safe until backupStatus resolves (the banner
@@ -774,6 +786,7 @@
         cleanup() {
           if (this._healthInterval) clearInterval(this._healthInterval);
           if (this._backupInterval) clearInterval(this._backupInterval);
+          if (this._clockInterval) clearInterval(this._clockInterval);
           // Every tab in the registry, not a hand-kept list beside it. The
           // literal here named eight of the sixteen, so half the panels — this
           // one included — kept polling through cleanup. It costs nothing on
@@ -1361,6 +1374,20 @@
           return "added " + n(w.added) + ", Status set " + n(w.status_set) + ", links set " + n(w.links_set)
             + ", failed " + n(w.failed) + " · budget left " + n(w.budget_left)
             + (w.stopped_on ? " · stopped on " + w.stopped_on : "");
+        },
+
+        // A server-reported age advanced by the time since that payload loaded,
+        // so an age retained through failing refreshes keeps counting.
+        retainedAge(name, seconds) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          if (typeof seconds !== "number" || !loaded) return seconds;
+          return seconds + Math.max(0, this.now - loaded) / 1000;
+        },
+
+        // Minutes since a panel's last good load, against the reactive clock.
+        minutesSinceLoad(name) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          return loaded ? Math.round(Math.max(0, this.now - loaded) / 60000) : null;
         },
 
         // Seconds as a short age ("42s", "7m", "3h"); unknown when absent.
@@ -3993,9 +4020,6 @@
           if (!state) return;
           state.state = state.lastSuccess ? "stale" : "error";
           state.error = message;
-          // Stamped on every failed attempt, so a panel that shows how old its
-          // retained state is re-renders each retry (Date.now() is not reactive).
-          state.lastFailure = Date.now();
         },
 
         panelState(name) {

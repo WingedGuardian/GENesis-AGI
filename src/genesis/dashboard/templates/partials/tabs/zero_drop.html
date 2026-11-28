@@ -114,7 +114,7 @@
           <div style="padding:0.6rem; margin-bottom:0.75rem; border-radius:4px; background:rgba(240,173,78,0.12); color:#f0ad4e; font-size:0.72rem;">
             Refresh is FAILING — everything below is the last board that loaded
             <span x-show="$store.genesisDashboard.fetchState.zeroDrop.lastSuccess"
-                  x-text="'(' + Math.round((($store.genesisDashboard.fetchState.zeroDrop.lastFailure ?? Date.now()) - $store.genesisDashboard.fetchState.zeroDrop.lastSuccess) / 60000) + ' min ago)'"></span>,
+                  x-text="'(' + $store.genesisDashboard.minutesSinceLoad('zeroDrop') + ' min ago)'"></span>,
             not a current one.
           </div>
         </template>
@@ -261,7 +261,7 @@
               </template>
               <div style="font-size:0.7rem; color:var(--color-text-secondary);"
                    x-show="$store.genesisDashboard.zeroDropView.pr_pipeline?.age_seconds != null"
-                   x-text="'cache age: ' + Math.round($store.genesisDashboard.zeroDropView.pr_pipeline.age_seconds / 3600) + 'h'"></div>
+                   x-text="'cache age: ' + Math.round($store.genesisDashboard.retainedAge('zeroDrop', $store.genesisDashboard.zeroDropView.pr_pipeline.age_seconds) / 3600) + 'h'"></div>
               <!-- WHICH repository this count belongs to. Without it the number
                    is scope-less: a retargeted remote or a renamed repository
                    leaves a still-fresh cache rendering a count for the previous

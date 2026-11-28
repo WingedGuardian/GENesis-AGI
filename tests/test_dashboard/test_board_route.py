@@ -145,18 +145,26 @@ def test_the_tab_template_never_shows_a_missing_number_as_zero():
     assert not re.search(r"x-text=\"[^\"]*\|\| *0", html), "a missing value must not fall back to 0"
 
 
-def test_a_failed_refresh_stamps_its_time_so_the_retained_age_advances():
-    """Codex, #4597 round 2: repeated identical failures changed neither the
-    error nor lastSuccess, and Date.now() is not reactive, so the banner's age
-    froze. failFetch stamps lastFailure on every failed attempt and the banner
-    reads it."""
-    body = _JS[_JS.index("        failFetch(name, message) {") :]
-    body = body[: body.index("\n        },\n")]
-    assert "state.lastFailure = Date.now();" in body
+def test_retained_ages_count_against_a_reactive_clock():
+    """#4597 rounds 2-3 (Codex, CodeRabbit, independent premise check): Date.now()
+    in a template is not reactive, so a retained-state age froze at first render,
+    and a per-failure stamp still froze while no retry ran (a hidden tab). The
+    store keeps a ticking `now`, and every retained age reads it."""
+    assert "        now: Date.now()," in _JS
+    assert "this._clockInterval = setInterval(() => { this.now = Date.now(); }, 30000);" in _JS
+    assert "if (this._clockInterval) clearInterval(this._clockInterval);" in _JS
+    assert "lastFailure" not in _JS, "one age source: the clock, not a per-failure stamp"
+    helper = _JS[_JS.index("        retainedAge(name, seconds) {") :]
+    helper = helper[: helper.index("\n        },\n")]
+    assert "this.now - loaded" in helper
     html = (_DASH / "templates" / "partials" / "tabs" / "board.html").read_text()
     banner = html[html.index("refreshFailing('board')") :]
     banner = banner[: banner.index("</template>")]
-    assert "fetchState.board.lastFailure" in banner
+    assert "minutesSinceLoad('board')" in banner
+    assert "Date.now()" not in html
+    # last pulse, counts-as-of and the newest-pulse parenthetical all advance
+    assert html.count("d.boardAge(d.retainedAge('board', ") == 3
+    assert "d.boardAge(v." not in html
 
 
 def test_retained_counts_name_their_project_when_it_changed():
@@ -168,9 +176,10 @@ def test_retained_counts_name_their_project_when_it_changed():
     assert "the last project that loaded; the configured project is now" in html
 
 
-def test_the_zero_drop_retained_age_advances_too():
-    """Independent premise check, #4597 round 2: the zero-drop tab carried the
-    same frozen-age expression, so it reads the shared per-failure stamp too."""
+def test_the_zero_drop_retained_ages_advance_too():
+    """Independent premise check, #4597 rounds 2-3: the zero-drop tab carried the
+    same frozen expressions (the stale banner and the PR-pipeline cache age)."""
     html = (_DASH / "templates" / "partials" / "tabs" / "zero_drop.html").read_text()
-    assert "fetchState.zeroDrop.lastFailure" in html
-    assert "Math.round((Date.now() - $store.genesisDashboard.fetchState.zeroDrop" not in html
+    assert "minutesSinceLoad('zeroDrop')" in html
+    assert "retainedAge('zeroDrop', $store.genesisDashboard.zeroDropView.pr_pipeline.age_seconds)" in html
+    assert "Date.now()" not in html
