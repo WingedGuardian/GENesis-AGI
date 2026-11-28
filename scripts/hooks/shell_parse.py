@@ -5287,6 +5287,10 @@ def _analyze_bounded(
     )
 
 
+#: The console entry points pytest ships. Both spellings run the same suite.
+_PYTEST_NAMES = frozenset({"pytest", "py.test"})
+
+
 def is_pytest_invocation(seg: Segment) -> bool:
     """Whether a parsed Segment IS a pytest run (not a mere textual mention).
 
@@ -5295,7 +5299,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
     quote-aware, a ``|pytest`` inside a quoted argument — e.g. ``grep 'a|pytest' f``
     — is NOT a pytest segment here, unlike a raw-regex scan of the command string.
     """
-    if seg.exe == "pytest":
+    if _basename(seg.exe) in _PYTEST_NAMES:
         return True
     if seg.exe.startswith("python"):
         argv = seg.argv
@@ -5303,7 +5307,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
         while i < len(argv):
             tok = argv[i]
             if tok == "-m":  # `python -m pytest …`
-                return i + 1 < len(argv) and argv[i + 1] == "pytest"
+                return i + 1 < len(argv) and argv[i + 1] in _PYTEST_NAMES
             if tok in ("-c", "-W", "-X"):  # flags that consume the next token
                 i += 2
                 continue
@@ -5313,7 +5317,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
             # First non-flag = the program python runs. Only a pytest console-script
             # entrypoint (a /path/.../pytest) is a pytest run; `python script.py …`
             # is NOT, even if `-m pytest` appears later as the SCRIPT's own args.
-            return "/" in tok and _basename(tok) == "pytest"
+            return "/" in tok and _basename(tok) in _PYTEST_NAMES
     return False
 
 
