@@ -39,7 +39,9 @@ Read both, in that order; they are not on-demand reference.
 
 **A session that writes code and a session that drives a PR to merge are
 different SESSION TYPES, not two phases of one session's life** (user decision,
-2026-09-02). Loading this skill makes you a **build session**.
+2026-09-02). Loading this skill does not make a session a build session:
+the core's router (`genesis-development`, "Which session are you?") decides a
+session's type, and this skill is for a session the router made one.
 
 - **A build session owns an item from Ready through opening its PR.** It runs
   the review the change EARNS — `/deep-review` for a substantial one, because
@@ -54,8 +56,8 @@ different SESSION TYPES, not two phases of one session's life** (user decision,
   pass to the closing session along with the PR; they do not lapse.
 - **A closing session owns the open-PR queue**, whichever session built each
   PR. Its unit of work is the queue, not the card. That is the
-  **`closing-session`** skill; load it instead when the job is "get the open PRs
-  merged".
+  **`closing-session`** skill, for a session the router (`genesis-development`,
+  "Which session are you?") makes a closing session.
 - **A cloud coding agent (Devin) is a third kind of builder.** It works from the
   public repo in its own VM, with no access to an install: no running Genesis, no
   `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only
@@ -2504,7 +2506,15 @@ Standard open-source workflow: PRs go directly to the public repo.
   banned, so a rebased pushed branch diverges from its remote with no way to
   publish the rewrite. A merge commit on a *branch* is fine — the squash erases
   it at PR merge; "squash only" above governs merging into main, not
-  reconciling a branch.
+  reconciling a branch. The same holds for a **stacked PR's base**: bring a
+  fixed base branch in with a merge (`--no-ff`), never `rebase --onto`. A
+  rebase also strands an open round's reflection: the commit gate credits it
+  only behind the reviewed head, which the rebase rewrites away, so every fix
+  commit is then refused.
+- **A gate that says "ask the owner" means ask.** Do it even when you caused
+  the block yourself and judge the block correct. Never rewrite history (reset,
+  re-merge, sigils) to get past the gate: that judgment is the one the message
+  reserves for the owner.
 - **In a reconciliation merge, the base wins on policy.** The merge commit may
   DELETE from your branch (a rule main superseded, a test that pinned your
   now-dead behavior); it may never re-litigate main. Scope, precisely: base
