@@ -113,10 +113,21 @@ async def test_outside_a_relay_nothing_is_read_or_refused():
 
 
 @pytest.mark.asyncio
-async def test_best_effort_a_missing_or_unreadable_control_is_allowed():
-    """Functionality first: the check refuses only on a positive match."""
+async def test_a_target_that_never_attaches_is_not_clicked_unread():
+    """The click would keep waiting after the check gave up, and click what
+    attaches later unread: so a relayed click on a target that has not appeared
+    stops here instead, with a refusal that says it can be retried."""
     with request_caller(RELAYED):
-        assert await browser._relay_purchase_refusal(_Page(_Target(count=0)), "#x") is None
+        result = await browser._relay_purchase_refusal(_Page(_Target(count=0)), "#x")
+    assert result is not None and result["code"] == "relay_target_missing"
+    assert "retry" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_best_effort_a_missing_or_unreadable_control_is_allowed():
+    """Functionality first: the check refuses only on a positive match, and a
+    target that is there but cannot be read is allowed."""
+    with request_caller(RELAYED):
         assert (
             await browser._relay_purchase_refusal(
                 _Page(_Target(error=RuntimeError("detached"))), "#x"
@@ -377,8 +388,21 @@ def real_page():
         (
             "<div role=option style='width:400px'>Pro plan <button style='width:60px'>Buy now</button></div>",
             "[role=option]",
-            False,
+            True,
         ),
+        # Any purchase control inside an exempt target is read: the humanized
+        # click lands anywhere in 20-80% of the box, not at its centre.
+        ("<div class=w><div contenteditable>notes</div><button>Buy now</button></div>", ".w", True),
+        ("<div class=w><div contenteditable>notes</div><button>Bold</button></div>", ".w", False),
+        (
+            "<label><input type=checkbox> Pro <input type=submit value='Place order'></label>",
+            "label",
+            True,
+        ),
+        ("<div role=option>Pro <input type=image alt='Buy now' src='data:,'></div>", "div", True),
+        # A menu container is a choice, and its "Buy now" item is read (item 2).
+        ("<ul role=menu><li role=menuitem>Buy now</li></ul>", "ul", True),
+        ("<ul role=menu><li role=menuitemcheckbox>Subscribe</li></ul>", "ul", False),
         # Still read: a choice inside a button or link, or a button in a label.
         ("<button>Buy now <input type=checkbox></button>", "input", True),
         ("<a href=#><span role=option>Checkout</span></a>", "span", True),
@@ -555,6 +579,25 @@ _COMBO = (
         (_COMBO.format(""), "#f", "enter", True),
         (_COMBO.format("aria-expanded=true aria-activedescendant=o"), "#f", "space", False),
         ("<div id=f role=link tabindex=0>Checkout</div>", "#f", "enter", True),
+        (
+            "<ul id=f role=menu tabindex=0 aria-activedescendant=b><li id=b role=menuitem>Buy now</li></ul>",
+            "#f",
+            "enter",
+            True,
+        ),
+        (
+            "<div id=f role=menubar tabindex=0 aria-activedescendant=b><a id=b role=menuitem>Buy now</a></div>",
+            "#f",
+            "enter",
+            True,
+        ),
+        (
+            "<ul id=f role=listbox tabindex=0 aria-activedescendant=b><li id=b role=option>Buy now plan</li></ul>",
+            "#f",
+            "enter",
+            False,
+        ),
+        ("<ul id=f role=menu tabindex=0><li role=menuitem>Buy now</li></ul>", "#f", "enter", False),
         ("<ul role=menu><li id=f role=menuitem tabindex=0>Buy now</li></ul>", "#f", "enter", True),
         (
             "<ul role=menu><li id=f role=menuitemcheckbox tabindex=0>Subscribe</li></ul>",
@@ -604,6 +647,9 @@ _SLOTTED = (
     "customElements.define('icon-btn', class extends HTMLElement {"
     " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
     " '<button>&#9733;</button>'; } });"
+    "customElements.define('checkout-panel', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button>Back</button><button>Apply coupon</button>'; } });"
     "customElements.define('my-app', class extends HTMLElement {"
     " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
     " '<button>Next</button><slot></slot>'; } });</script>"
@@ -617,6 +663,7 @@ _SLOTTED = (
         ("<icon-btn aria-label='Buy now'></icon-btn>", True),
         # A large component's own light text is not its inner button's label.
         ("<my-app>Buy now banner</my-app>", False),
+        ("<checkout-panel aria-label='Checkout'></checkout-panel>", False),
     ],
 )
 def test_a_web_component_button_is_read_with_its_slot_and_host(real_page, html, purchase):

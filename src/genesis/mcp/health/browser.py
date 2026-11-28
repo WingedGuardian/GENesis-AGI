@@ -3723,15 +3723,19 @@ _REFUSE_PURCHASE = (
     "Refused in a relayed session: this control looks like a purchase, and only the "
     "owner can buy. Prepare the purchase, stop here, and say what is ready."
 )
+_REFUSE_MISSING = (
+    "Not clicked in a relayed session: the control did not appear within 10 seconds, "
+    "so it could not be checked for a purchase. Retry once it is on the page."
+)
 _REFUSE_NEWLINE = (
     "Refused in a relayed session: a line break in this field would submit a form "
     "that reads as a purchase, and only the owner can buy."
 )
 # The words a control shows or announces, from itself, aria-labelledby, an image
 # inside it and the button, link or label around it. A <slot> shows the light
-# DOM text assigned to it, and a control in a shadow root is also named by its
-# host's aria-label or title (not the host's whole text, which for a component
-# that wraps an app is the page's).
+# DOM text assigned to it, and a control in a shadow root with no text of its
+# own is named by its host's aria-label or title (never the host's whole text,
+# which for a component that wraps an app is the page's).
 _LABEL_FN = r"""
 function label(n) {
   if (!n) return '';
@@ -3760,9 +3764,10 @@ function label(n) {
   };
   const host = n.closest && n.closest('button, a, [role=button], label');
   const root = n.getRootNode && n.getRootNode();
-  const shadowHost = root && root.host
-    ? ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ') : '';
-  return of(n) + (host && host !== n ? ' ' + of(host) : '') + ' ' + shadowHost;
+  const mine = of(n) + (host && host !== n ? ' ' + of(host) : '');
+  // A control with no readable text of its own (an icon button) is named by its host.
+  if (/[\p{L}\p{N}]/u.test(mine) || !(root && root.host)) return mine;
+  return ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ');
 }
 """
 # Roles a click or key picks or toggles with: none of them submits a form. A
@@ -3779,36 +3784,31 @@ const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitemcheckbox
 _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   // isContentEditable is inherited, so a button or link (or a field inside one)
   // is still read: clicking it acts.
-  const CLICKABLE = 'button, a[href], [role=button], [role=link]';
+  const CLICKABLE = 'button, a[href], [role=button], [role=link], [role=menuitem], '
+    + 'input[type=submit], input[type=button], input[type=image]';
   const clickable = el.closest && el.closest(CLICKABLE);
-  // An exempt target is still read where a click lands: a button or link
-  // inside it that covers its centre.
-  const atCentre = () => {
-    const r = el.getBoundingClientRect();
-    const x = r.left + r.width / 2, y = r.top + r.height / 2;
-    return [...el.querySelectorAll(CLICKABLE)].filter((c) => {
-      const b = c.getBoundingClientRect();
-      return b.left <= x && x <= b.right && b.top <= y && y <= b.bottom;
-    }).map((c) => label(c)).join(' ');
-  };
+  // An exempt target is still read for the controls inside it: the humanized
+  // click lands at a random point in 20-80% of the box (_PICK_POINT_JS), so
+  // any of them can be what it hits.
+  const controlsInside = () => [...el.querySelectorAll(CLICKABLE)].map((c) => label(c)).join(' ');
   const typingField = (x) => x.tagName === 'TEXTAREA' || x.isContentEditable
     || (x.tagName === 'INPUT' && !['button', 'submit', 'image', 'reset', 'checkbox',
       'radio'].includes(((x.getAttribute && x.getAttribute('type')) || '').toLowerCase()));
   // The container around an editor (a rich-text widget's wrapper) types too.
   const editor = [...el.querySelectorAll('[contenteditable]')].some((e) => e.isContentEditable);
-  if (!clickable && (typingField(el) || editor)) return atCentre();
+  if (!clickable && (typingField(el) || editor)) return controlsInside();
   // A checkbox, radio, switch, dropdown or list or menu option, unless it sits
   // inside a button or link. A click on a label acts on the control it labels,
   // a typing field included.
   const around = (x) => x.parentElement && x.parentElement.closest(CLICKABLE);
   const lab = !clickable && el.closest && el.closest('label');
   const target = (lab && lab.control) || el;
-  if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return atCentre();
+  if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return controlsInside();
   const t = ((target.getAttribute && target.getAttribute('type')) || '').toLowerCase();
   const choice = ['SELECT', 'OPTION'].includes(target.tagName)
     || (target.tagName === 'INPUT' && ['checkbox', 'radio'].includes(t))
     || CHOICE_ROLES.includes((target.getAttribute && target.getAttribute('role')) || '');
-  if (choice && !around(el) && !around(target)) return atCentre();
+  if (choice && !around(el) && !around(target)) return controlsInside();
   const inner = [];
   if (el.shadowRoot) {
     const walk = document.createTreeWalker(el.shadowRoot, NodeFilter.SHOW_TEXT);
@@ -3856,6 +3856,13 @@ _FOCUSED_LABEL_JS = "(kind) => {" + _LABEL_FN + _SUBMIT_FN + _CHOICE_ROLES_JS + 
     el = inner.activeElement;
   }
   if (!el || el === el.ownerDocument.body) return '';
+  // A focused menu, menubar or listbox acts on the item it names as active.
+  const composite = el.getAttribute && el.getAttribute('role');
+  const activeId = el.getAttribute && el.getAttribute('aria-activedescendant');
+  if (['menu', 'menubar', 'listbox'].includes(composite) && activeId) {
+    const item = el.getRootNode().getElementById(activeId);
+    if (item) el = item;
+  }
   const tag = el.tagName;
   const type = (el.getAttribute && (el.getAttribute('type') || '')).toLowerCase();
   const role = (el.getAttribute && el.getAttribute('role')) || '';
@@ -3903,13 +3910,22 @@ async def _relay_purchase_refusal(page, selector: str) -> dict | None:
         return None
     target = page.locator(selector).first
     try:
-        if not await asyncio.wait_for(target.count(), timeout=3.0):
-            # Not there yet: the click would wait for it, so the check waits as
-            # long, and reads what renders. Never attaching is allowed.
+        present = await asyncio.wait_for(target.count(), timeout=3.0)
+    except Exception:
+        return None  # best effort: what cannot be read is allowed
+    if not present:
+        # Not there yet: the check waits as long as the click would. A target
+        # still absent then is refused, not allowed: the click's own attempts
+        # keep waiting longer and would click whatever attaches later unread.
+        # A target that is there but cannot be read is still allowed (below).
+        try:
             await asyncio.wait_for(
                 target.wait_for(state="attached", timeout=_RELAY_ATTACH_MS),
                 timeout=_RELAY_ATTACH_MS / 1000 + 3.0,
             )
+        except Exception:
+            return {"error": _REFUSE_MISSING, "code": "relay_target_missing"}
+    try:
         text = await asyncio.wait_for(target.evaluate(_CONTROL_LABEL_JS), timeout=3.0)
     except Exception:
         return None  # best effort: what cannot be read is allowed

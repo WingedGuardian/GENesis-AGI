@@ -990,14 +990,14 @@ jobs:
         # actual systemd resource scope"; needs GENESIS_DREAM_NATIVE_E2E=1, which
         # no CI job sets). The only id new between main runs 45284169203 (607)
         # and 45291106068 (608), 607 -> 608.
-        # Relayed buy-block (#5023): 68 real-browser cases in
+        # Relayed buy-block (#5023): 79 real-browser cases in
         # test_browser_relay_purchase.py skip with "no Playwright Chromium" (this
         # job installs no browser; #4635). Measured locally with pytest -rs under
-        # the same skip: 68 skipped for the file. 608 + 68 = 676, to be re-measured
+        # the same skip: 79 skipped for the file. 608 + 79 = 687, to be re-measured
         # on this PR's own run.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 676
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 687
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on
