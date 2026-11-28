@@ -83,10 +83,13 @@ _IDENTITY_PATHS_PY = _IDENTITY_DIR / "paths.py"
 
 
 def _identity_notice(name: str, ipaths) -> str:
-    """The truncation notice for one identity file, naming every file it was read from."""
+    """The truncation notice for one identity file, naming every file it was read
+    from by absolute path: a session in a worktree cannot open the gitignored
+    local layers by a relative one, since they live only in the checkout this
+    hook reads."""
     read = " and ".join(
-        f"src/genesis/identity/{p.name}" for p in ipaths.effective_sources(name, _IDENTITY_DIR)
-    ) or f"src/genesis/identity/{name}"
+        str(p) for p in ipaths.effective_sources(name, _IDENTITY_DIR)
+    ) or str(_IDENTITY_DIR / name)
     return (
         f"\n\n_[{name} truncated at {{kept}} chars — the full file exceeds "
         f"this hook's stdout budget; read {read} directly.]_"
@@ -340,11 +343,11 @@ def _recovery_header(part: str, mirror: Path | None) -> str:
 def _conversation_pointer(ipaths) -> str:
     """The fallback for an elided conversation protocol, naming every file whose
     text is in force: the shipped file, its local layer, or the layer alone when
-    it replaces the shipped text. The reserve charges this same string."""
+    it replaces the shipped text, each by absolute path (see _identity_notice).
+    The reserve charges this same string."""
     files = [
-        f"`src/genesis/identity/{p.name}`"
-        for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
-    ] or ["`src/genesis/identity/CONVERSATION.md`"]
+        f"`{p}`" for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
+    ] or [f"`{_IDENTITY_DIR / 'CONVERSATION.md'}`"]
     return (
         "## Conversation protocol — omitted for size\n\n"
         f"This hook's output had no room for {' and '.join(files)} under the "
@@ -987,7 +990,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                 _emit(
                     "## GENESIS ALERT: the identity resolver could not be loaded\n\n"
                     f"`{type(exc).__name__}: {exc}` — every identity file is MISSING from "
-                    "this window. Tell the user; src/genesis/identity/paths.py is broken.",
+                    f"this window. Tell the user; {_IDENTITY_PATHS_PY} is broken.",
                     block="identity-error:paths.py",
                 )
                 first = False
@@ -1008,11 +1011,13 @@ def _emit_body() -> tuple[str, str, str] | None:
                     # contributes nothing is the failure this hook exists to
                     # make impossible, and "absent" and "unreadable" call for
                     # different fixes.
+                    # The file that failed may be the local layer, not *name*.
+                    failed = getattr(exc, "filename", None) or _IDENTITY_DIR / name
                     _emit(
-                        f"## GENESIS ALERT: `{name}` could not be read\n\n"
+                        f"## GENESIS ALERT: `{Path(failed).name}` could not be read\n\n"
                         f"`{type(exc).__name__}: {exc}` — that identity file is MISSING "
-                        "from this window. Read it directly if its content matters, and "
-                        "tell the user it is unreadable.",
+                        f"from this window. Read {failed} directly if its content matters, "
+                        "and tell the user it is unreadable.",
                         block=f"identity-error:{name}",
                     )
                     first = False
