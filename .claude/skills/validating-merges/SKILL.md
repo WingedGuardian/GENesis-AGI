@@ -132,6 +132,19 @@ risk, control and finding-routing rules still apply. Read
 Codex external profile retains its health/recall floor and cannot write memories
 or verification records merely because this skill is discoverable.
 
+Validators of both clients are meant to follow one rule set. The Codex-only
+rules below are a known gap against that, tracked in #5162. Until it lands they
+bind as written. Some of them are enforced: by the Codex adapter and
+`validator_role_guard.py` (deploys, service changes, push, merge, raw GitHub
+writes, the `cd … || exit` opener) and by the validator MCP profile. Others,
+such as the shell close writer and code edits made from the shell, rest on this
+text alone, so a command the adapter allows is not permission.
+
+A Codex probe run from a Claude shell needs `sandbox_mode` set to
+`danger-full-access`, in its configuration or as `-s danger-full-access`:
+where the container cannot create user namespaces, the other sandbox modes
+fail every command.
+
 The dedicated launcher's MCP server keys are `genesis_validator_health` and
 `genesis_validator_memory`. Codex tool names use
 `mcp__<server-key>__<tool-name>`:
@@ -705,6 +718,25 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
   through at a scratch location: `GENESIS_DB_PATH` for the counter, and `HOME`
   or `GENESIS_SESSIONS_DIR` for the advisor's fire log (`GENESIS_HOME` alone
   does not move that log). Read the hook for the variables it actually uses.
+- **Keep evidence where it survives an open row.** Evidence documents, scratch
+  databases and copies for a row that is still open go under
+  `~/.genesis/output/` (a `prv-<N>/` folder beside the `prv-<N>.json`
+  document), never under `~/tmp`. `scripts/disk_hygiene.sh` removes a direct
+  child of `~/tmp` once nothing inside it has changed for 7 days (fewer under
+  disk pressure), so a paused validation loses everything it kept there.
+- **A scratch database is built from a copy.** Make it with
+  `sqlite3 'file:<live db>?mode=ro' '.backup <scratch path>'`, the form both
+  clients' guards accept. The guards check the source, not the destination
+  (#5165), so name a destination under the evidence folder yourself, and call
+  the file `scratch.db`: a SQL word such as `update` in the path is refused. A
+  plain file copy of a database in WAL mode can miss committed writes. Delete
+  the copy when its row closes (`python -m genesis.trash put <path> --reason
+  …`; the Codex role guard does not admit it yet, #5162) and say so in the
+  evidence document; nothing else prunes it, and a copy of the live database
+  is gigabytes. The live Genesis database is written only
+  through CRUD modules or MCP tools, never by a script or SQL of your own,
+  and read with `python -m genesis db query`. The push guard's sqlite check is
+  a text match and does not enforce this rule.
 - **A delegated check gets your own check before it closes a row.** When a
   subagent or another session wrote the evidence document, re-derive at least
   one load-bearing claim yourself from ground truth before the real close. A
