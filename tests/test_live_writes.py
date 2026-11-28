@@ -47,11 +47,167 @@ def home(tmp_path, monkeypatch):
         audit._S, "credential_files", frozenset({os.path.join(root, "genesis", "secrets.env")})
     )
     monkeypatch.setattr(audit._S, "hits", {})
+    monkeypatch.setattr(audit._S, "faults", 0)
+    monkeypatch.setattr(audit._S, "credential_inodes", frozenset())
     return fake
 
 
 def _hits():
     return {(label, op, Path(path).name) for _node, label, op, path in audit._S.hits}
+
+
+@pytest.mark.parametrize("operation", ["remove", "rename", "mkdir", "rmdir", "rmtree", "link", "symlink"])
+def test_name_operations_resolve_symlink_parent_before_dotdot(home, operation):
+    live = home / ".genesis"
+    (live / "nested").mkdir()
+    allowed = home.parent / "allowed"
+    link = allowed / "link"
+    link.symlink_to(live / "nested", target_is_directory=True)
+    victim = live / "victim"
+    target = str(link / ".." / "victim")
+    source = allowed / "source"
+    source.write_bytes(b"owned")
+    if operation in {"remove", "rename"}:
+        victim.write_bytes(b"owned")
+    elif operation in {"rmdir", "rmtree"}:
+        victim.mkdir()
+    audit._S.hits.clear()
+
+    if operation == "remove":
+        os.remove(target)
+    elif operation == "rename":
+        os.rename(target, allowed / "renamed")
+    elif operation == "mkdir":
+        os.mkdir(target)
+    elif operation == "rmdir":
+        os.rmdir(target)
+    elif operation == "rmtree":
+        shutil.rmtree(target)
+    elif operation == "link":
+        os.link(source, target)
+    else:
+        os.symlink(source, target)
+
+    event = "shutil.rmtree" if operation == "rmtree" else f"os.{operation}"
+    assert ("~/.genesis", event, "victim") in _hits()
+    if operation in {"remove", "rename", "rmdir", "rmtree"}:
+        assert not victim.exists()
+    elif operation == "mkdir":
+        assert victim.is_dir()
+    else:
+        assert victim.read_bytes() == b"owned"
+
+
+def test_descriptor_truncate_records_its_protected_target(home):
+    target = home / ".genesis" / "descriptor"
+    target.write_bytes(b"owned")
+    with target.open("r+b") as handle:
+        audit._S.hits.clear()
+        os.ftruncate(handle.fileno(), 1)
+    assert target.read_bytes() == b"o"
+    assert ("~/.genesis", "os.truncate", "descriptor") in _hits()
+
+
+def test_valid_descriptor_without_proc_visibility_counts_uncertainty(home, monkeypatch):
+    target = home / ".genesis" / "hidden-descriptor"
+    target.write_bytes(b"owned")
+    with target.open("r+b") as handle:
+        descriptor = handle.fileno()
+        readlink = audit.os.readlink
+
+        def unavailable(path, *args, **kwargs):
+            if path == f"/proc/self/fd/{descriptor}":
+                raise FileNotFoundError(path)
+            return readlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(audit.os, "readlink", unavailable)
+        audit._S.hits.clear()
+        os.ftruncate(descriptor, 1)
+    assert target.read_bytes() == b"o"
+    assert [row[1:] for row in audit._S.hits] == [
+        ("observer fault", "os.truncate/judge/FileNotFoundError", "<not captured>")
+    ]
+    assert audit._S.faults == 1
+
+
+def test_invalid_descriptor_is_not_an_unknown_write(home):
+    audit._hook("os.truncate", (-1, 1))
+    assert not audit._S.hits
+    assert audit._S.faults == 0
+
+
+def test_hook_uses_private_os_and_transitive_path_bindings(home, monkeypatch):
+    directory = home / ".genesis" / "empty-dir"
+    directory.mkdir()
+    nested = home / ".genesis" / "nested"
+    nested.mkdir()
+    (home / ".genesis" / "pointer").symlink_to(nested, target_is_directory=True)
+    modules = {name: sys.modules[name] for name in ("os", "posixpath", "genericpath")}
+    names = ("stat", "lstat", "listdir", "getcwd", "readlink")
+    helpers = {name: getattr(os, name) for name in names}
+    audit._observer_os()
+    assert all(sys.modules[name] is module for name, module in modules.items())
+    assert all(getattr(os, name) is helper for name, helper in helpers.items())
+    monkeypatch.chdir(home / ".genesis")
+    audit._S.hits.clear()
+
+    def global_helper_reached(*args, **kwargs):
+        raise AssertionError("observer reached a mutable global OS helper")
+
+    with pytest.MonkeyPatch.context() as global_patch:
+        for name in names:
+            global_patch.setattr(os, name, global_helper_reached)
+        audit._hook("open", ("pointer/../private-os", "w", os.O_WRONLY))
+        audit._hook("os.rmdir", (str(directory), -1))
+        with pytest.raises(AssertionError, match="mutable global OS helper"):
+            os.getcwd()
+
+    assert ("~/.genesis", "write", "private-os") in _hits()
+    assert ("~/.genesis", "os.rmdir", "empty-dir") in _hits()
+    assert audit._S.faults == 0
+    assert all(getattr(os, name) is helper for name, helper in helpers.items())
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, pytest.fail.Exception])
+def test_judging_fault_is_counted_without_escaping(home, monkeypatch, failure):
+    monkeypatch.setattr(audit._S, "faults", 0, raising=False)
+
+    def broken(*args):
+        raise failure("owned judging fault")
+
+    with pytest.MonkeyPatch.context() as injection:
+        injection.setattr(audit, "_judge", broken)
+        audit._hook("os.mkdir", ("owned", 0o700, -1))
+    assert audit._S.faults == 1
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_hook_preserves_operator_interrupts(home, monkeypatch, signal):
+    def interrupted(*args):
+        raise signal()
+
+    monkeypatch.setattr(audit, "_judge", interrupted)
+    with pytest.raises(signal):
+        audit._hook("os.mkdir", ("owned", 0o700, -1))
+
+
+def test_fault_count_reaches_controller_and_summary(home, monkeypatch):
+    monkeypatch.setattr(audit._S, "faults", 3, raising=False)
+    monkeypatch.setattr(audit._S, "merged_workers", set())
+    monkeypatch.setattr(audit._S, "worker_status", {})
+    monkeypatch.setattr(audit._S, "unreported", [])
+    config = type("C", (), {"workeroutput": {}})()
+    audit.pytest_sessionfinish(type("S", (), {"config": config})(), 0)
+    audit._S.faults = 0
+    node = type("N", (), {"gateway": type("G", (), {"id": "gw0"})(), "workeroutput": config.workeroutput})()
+    audit.pytest_testnodedown(node, None)
+    assert audit._S.faults == 3
+    monkeypatch.setattr(audit._S, "hits", {})
+    monkeypatch.delenv("GENESIS_LIVE_WRITES_REPORT", raising=False)
+    lines = []
+    reporter = type("R", (), {"config": object(), "write_line": lambda self, line, **kw: lines.append(line)})()
+    audit.pytest_terminal_summary(reporter)
+    assert any("3 events could not be classified" in line for line in lines)
 
 
 def test_the_audit_is_armed():
@@ -160,14 +316,14 @@ def test_a_sqlite_file_is_a_write_but_read_only_and_memory_are_not(home):
 @pytest.mark.parametrize(
     ("query", "read_only"),
     [
-        # Measured against CPython's sqlite3: which of these opened without writing.
+        # Deliberately narrow recognized forms, not an engine boolean parser.
         ("mode=ro", True),
         ("mode=memory", True),
         ("immutable=1", True),
-        ("immutable=TRUE", True),
-        ("immutable=on", True),
-        ("immutable=2", True),
-        ("immutable=1&immutable=0", True),
+        ("immutable=TRUE", False),
+        ("immutable=on", False),
+        ("immutable=2", False),
+        ("immutable=1&immutable=0", False),
         ("journal_mode=rollback", False),
         ("cache=shared&nomode=ro", False),
         ("immutable=0", False),
@@ -180,6 +336,105 @@ def test_a_sqlite_file_is_a_write_but_read_only_and_memory_are_not(home):
 )
 def test_a_sqlite_uri_is_read_only_only_by_its_exact_parameters(query, read_only):
     assert audit._read_only_uri(query) is read_only
+
+
+
+@pytest.mark.parametrize("query", [
+    "immutable=256", "immutable=512", "immutable=4294967297", "immutable=2147483648",
+    "immutable=²", "immutable=١", "%69mmutable=0&immutable=1",
+])
+def test_writable_sqlite_query_is_not_silently_exempted(home, query):
+    target = home / ".genesis" / "query.db"
+    sqlite3.connect(target).close()
+    audit._S.hits.clear()
+    with sqlite3.connect(f"file:{target}?{query}", uri=True) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+        connection.execute("INSERT INTO owned VALUES (1)")
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as reader:
+        assert reader.execute("SELECT value FROM owned").fetchall() == [(1,)]
+    assert ("~/.genesis", "sqlite connect", str(target)) in {
+        (label, operation, path) for _node, label, operation, path in audit._S.hits
+    }
+    assert audit._S.faults == 0
+
+
+@pytest.mark.parametrize("suffix", ["extra", "é"])
+def test_memory_name_prefix_is_a_disk_file(home, monkeypatch, suffix):
+    directory = home / ".genesis"
+    monkeypatch.chdir(directory)
+    target = directory / f":memory:{suffix}"
+    audit._S.hits.clear()
+    with sqlite3.connect(f"file::memory:{suffix}", uri=True) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+    assert target.is_file()
+    assert ("~/.genesis", "sqlite connect", str(target)) in {
+        (label, operation, path) for _node, label, operation, path in audit._S.hits
+    }
+    assert audit._S.faults == 0
+
+
+def test_sqlite_fragment_cannot_supply_a_readonly_query(home):
+    target = home / ".genesis" / "fragment.db"
+    sqlite3.connect(target).close()
+    audit._S.hits.clear()
+    with sqlite3.connect(f"file:{target}#ignored?mode=ro", uri=True) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as reader:
+        assert reader.execute("SELECT name FROM sqlite_master").fetchall() == [("owned",)]
+    assert ("~/.genesis", "sqlite connect", str(target)) in {
+        (label, operation, path) for _node, label, operation, path in audit._S.hits
+    }
+
+
+@pytest.mark.parametrize("uri", [
+    "file::memory:", "file::memory:?cache=shared", "file::memory:#fragment",
+    "file::memory:#ignored?mode=rw",
+])
+def test_exact_memory_uri_never_changes_a_disk_target(home, monkeypatch, uri):
+    directory = home / ".genesis"
+    monkeypatch.chdir(directory)
+    audit._S.hits.clear()
+    with sqlite3.connect(uri, uri=True) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+        connection.execute("INSERT INTO owned VALUES (1)")
+        assert connection.execute("SELECT value FROM owned").fetchall() == [(1,)]
+        assert connection.execute("PRAGMA database_list").fetchone()[2] == ""
+    assert list(directory.iterdir()) == []
+    assert audit._S.hits == {}
+    assert audit._S.faults == 0
+
+
+
+@pytest.mark.parametrize("query", ["mode=ro", "immutable=1"])
+def test_plain_readonly_sqlite_form_refuses_disk_writes(home, query):
+    target = home / ".genesis" / "readonly.db"
+    with sqlite3.connect(target) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+    before = target.read_bytes()
+    audit._S.hits.clear()
+    with sqlite3.connect(f"file:{target}?{query}", uri=True) as connection:
+        with pytest.raises(sqlite3.OperationalError) as failure:
+            connection.execute("INSERT INTO owned VALUES (1)")
+        assert failure.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+    assert target.read_bytes() == before
+    assert audit._S.hits == {}
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_plain_memory_mode_uses_memory_even_for_a_disk_name(home, exists):
+    target = home / ".genesis" / "memory.db"
+    if exists:
+        with sqlite3.connect(target) as connection:
+            connection.execute("CREATE TABLE disk_only(value)")
+    before = target.read_bytes() if exists else None
+    audit._S.hits.clear()
+    with sqlite3.connect(f"file:{target}?mode=memory", uri=True) as connection:
+        connection.execute("CREATE TABLE owned(value)")
+        connection.execute("INSERT INTO owned VALUES (1)")
+        assert connection.execute("SELECT value FROM owned").fetchall() == [(1,)]
+        assert connection.execute("PRAGMA database_list").fetchone()[2] == ""
+    assert (target.read_bytes() if target.exists() else None) == before
+    assert audit._S.hits == {}
 
 
 def test_an_immutable_uri_to_a_missing_file_is_a_write(home):
@@ -324,6 +579,33 @@ def test_a_relative_os_open_that_only_reopens_an_existing_file_is_not_a_write(ho
     assert _hits() == set()
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 def test_a_credential_file_read_under_another_name_is_recorded(home, tmp_path, monkeypatch):
     """Through a symlink and a hard link whose names say nothing: recorded."""
     secrets = home / "genesis" / "secrets.env"
@@ -365,24 +647,6 @@ def test_a_fault_in_the_credential_lookup_never_breaks_a_read(home, tmp_path, mo
     os.close(fd)
 
 
-def test_install_records_the_credential_files_by_inode(tmp_path, monkeypatch):
-    """The inode set is what lets a read under another name be recognised."""
-    fake = tmp_path / "home"
-    (fake / "genesis").mkdir(parents=True)
-    (fake / "genesis" / "secrets.env").write_text("K=v\n")
-    st = os.stat(fake / "genesis" / "secrets.env")
-    from tests import _live_fence
-
-    monkeypatch.setattr(audit._S, "installed", False)
-    monkeypatch.setattr(audit.sys, "addaudithook", lambda hook: None)
-    monkeypatch.setattr(_live_fence._S, "installed", True)
-    monkeypatch.setattr(_live_fence._S, "real_home", str(fake))
-    for name in ("real_home", "allowed_roots", "allowed_files", "classes", "credential_files"):
-        monkeypatch.setattr(audit._S, name, getattr(audit._S, name))
-    monkeypatch.setattr(audit._S, "credential_inodes", frozenset())
-    config = type("C", (), {"option": type("O", (), {"basetemp": None})()})()
-    audit.install(config)
-    assert (st.st_dev, st.st_ino) in audit._S.credential_inodes
 
 
 def test_install_without_a_known_real_home_stays_disarmed(monkeypatch):
@@ -394,6 +658,10 @@ def test_install_without_a_known_real_home_stays_disarmed(monkeypatch):
     from tests import _live_fence
 
     hooks = []
+    monkeypatch.setattr(audit._S, "hits", {})
+    monkeypatch.setattr(audit._S, "faults", 0)
+    monkeypatch.setattr(audit._S, "unreported", [])
+    monkeypatch.delenv("GENESIS_LIVE_WRITES_REPORT", raising=False)
     monkeypatch.setattr(audit._S, "installed", False)
     monkeypatch.setattr(audit._S, "disarmed", "")
     monkeypatch.setattr(audit.sys, "addaudithook", hooks.append)
@@ -603,7 +871,7 @@ def test_an_xdist_run_reports_the_workers_writes(tmp_path):
         "test_one.py",
         "test_two.py",
     ], text
-    assert "live writes: writes outside the test's temp dirs" in text
+    assert "live writes: audit observations" in text
     assert "no report from xdist worker" not in text
 
 
@@ -619,6 +887,7 @@ def test_a_worker_hands_over_an_undecodable_path_intact(monkeypatch):
     sent = gateway_base.loads(gateway_base.dumps(config.workeroutput))  # the channel
     monkeypatch.setattr(audit._S, "hits", {})
     monkeypatch.setattr(audit._S, "merged_workers", set())
+    monkeypatch.setattr(audit._S, "worker_status", {})
     monkeypatch.setattr(audit._S, "unreported", [])
     gateway = type("G", (), {"id": "gw0"})()
     audit.pytest_testnodedown(type("N", (), {"gateway": gateway, "workeroutput": sent})(), None)
@@ -627,6 +896,7 @@ def test_a_worker_hands_over_an_undecodable_path_intact(monkeypatch):
 
 def test_a_worker_that_never_reported_is_named(monkeypatch):
     monkeypatch.setattr(audit._S, "merged_workers", set())
+    monkeypatch.setattr(audit._S, "worker_status", {})
     monkeypatch.setattr(audit._S, "unreported", [])
     monkeypatch.setattr(audit._S, "hits", {})
     gateway = type("G", (), {"id": "gw3"})()
@@ -694,6 +964,6 @@ def test_a_run_reports_writes_without_failing_the_test(tmp_path):
     )
     text = out.stdout + out.stderr
     assert out.returncode == 0, text
-    assert "writes outside the test's temp dirs (reported, not failed)" in text, text
+    assert "audit observations (reported, not failed)" in text, text
     lines = report.read_text().splitlines()
     assert any(line.endswith("/f") and "\twrite\t" in line for line in lines), lines

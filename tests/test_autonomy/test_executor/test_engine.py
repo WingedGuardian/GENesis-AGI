@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiosqlite
 import pytest
 
+from genesis.autonomy.executor import worktree_mgr
 from genesis.autonomy.executor.engine import MAX_REVIEW_ITERATIONS, CCSessionExecutor
 from genesis.autonomy.executor.review import PreMortemResult, ReviewResult, VerifyResult
 from genesis.autonomy.executor.types import (
@@ -99,17 +100,28 @@ def mock_subprocess(monkeypatch):
     proc.communicate = AsyncMock(return_value=(b"", b""))
     proc.returncode = 0
     create = AsyncMock(return_value=proc)
+
+    async def fresh_task(task_id, repo_root, worktree_base):
+        return worktree_mgr.task_locator(task_id, worktree_base)
+
+    async def create_worktree(task_id, repo_root, worktree_base, base=None):
+        return worktree_base / f"task-{task_id[:8]}"
+
+    worktree_create = AsyncMock(side_effect=create_worktree)
+    monkeypatch.setattr(worktree_mgr, "assert_fresh_task", fresh_task)
+    monkeypatch.setattr(worktree_mgr, "create_worktree", worktree_create)
+    create.worktree_create = worktree_create
     monkeypatch.setattr("asyncio.create_subprocess_exec", create)
     return create
 
 
-async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending"):
+async def _seed_task(db, task_id="t-001", plan_path="/tmp/plan.md", phase="pending", description="Test task"):
     """Insert a task row for testing."""
     token = await create_intake_token(db)
     await task_states.create(
         db,
         task_id=task_id,
-        description="Test task",
+        description=description,
         current_phase=phase,
         outputs=plan_path,
         intake_token=token,
@@ -125,6 +137,99 @@ def _make_engine(db, invoker, decomposer, reviewer, **kwargs):
         reviewer=reviewer,
         **kwargs,
     )
+
+
+@pytest.mark.asyncio
+class TestWorkerPromptContext:
+    @pytest.mark.parametrize("route", ["fresh", "resume", "workaround", "diligence", "research", "exit", "fixup"])
+    async def test_context_at_model_boundary_on_every_route(
+        self, route, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        from genesis.autonomy.executor.types import ResearchResult
+
+        goal = 'Task goal 日本語 {"literal": "{{task_description}}"}'
+        await _seed_task(
+            db, plan_path=plan_file, phase="executing" if route == "resume" else "pending",
+            description=goal,
+        )
+        expected_indexes = [0, 1, 2]
+        if route == "resume":
+            for step in mock_decomposer.decompose.return_value:
+                await task_steps.create_step(
+                    db, task_id="t-001", step_idx=step["idx"],
+                    step_type=step["type"], description=step["description"],
+                )
+            await task_steps.update_step(
+                db, "t-001", 0, status="completed",
+                result_json=json.dumps({"result": "Already researched", "artifacts": []}),
+            )
+            expected_indexes = [1, 2]
+        workaround = AsyncMock()
+        workaround.search.return_value = WorkaroundResult(found=False)
+        research = AsyncMock()
+        research.inline_due_diligence.return_value = None
+        research.research.return_value = ResearchResult(found=False)
+        if route == "workaround":
+            workaround.search.return_value = WorkaroundResult(found=True, approach="Procedural retry")
+        elif route == "diligence":
+            research.inline_due_diligence.return_value = "Diligence retry"
+        elif route == "research":
+            research.research.return_value = ResearchResult(found=True, approach="Research retry")
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround, research_searcher=research,
+        )
+        if route in ("workaround", "diligence", "research", "exit"):
+            mock_invoker.run.side_effect = [
+                FakeCCOutput(is_error=True, error_message="Transport failed"),
+                FakeCCOutput(), FakeCCOutput(), FakeCCOutput(),
+            ]
+            expected_indexes = [0, 0, 1, 2]
+        if route == "exit":
+            engine._challenge_failure = AsyncMock(return_value={
+                "verdict": "reject", "suggested_approach": "Exit retry",
+            })
+        if route == "fixup":
+            mock_reviewer.verify_deliverable.side_effect = [
+                VerifyResult(passed=False, fresh_eyes_feedback="Fix the bug"),
+                VerifyResult(passed=True),
+            ]
+            expected_indexes = [0, 1, 2, 3]
+
+        assert await engine.execute("t-001") is True
+        prompts = [c.args[0].prompt for c in mock_invoker.run.call_args_list]
+        assert len(prompts) == len(expected_indexes)
+        for prompt, idx in zip(prompts, expected_indexes, strict=True):
+            assert f"## Task\n{goal}\nPlanned step count: 3" in prompt
+            assert prompt.count(goal) == 1
+            assert f"## Step {idx}:" in prompt
+            assert "{{total_steps}}" not in prompt
+        if route == "resume":
+            mock_decomposer.decompose.assert_not_awaited()
+            assert "Step 0: completed -- Already researched" in prompts[0]
+        if route in ("workaround", "diligence", "research", "exit"):
+            assert "## Workaround Context" in prompts[1]
+            expected = {"workaround": "Procedural retry", "diligence": "Diligence retry",
+                        "research": "Research retry", "exit": "Exit retry"}[route]
+            assert expected in prompts[1]
+
+    async def test_task_context_does_not_leak_between_executions(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
+        for task_id, goal, count in [("first", "Unique alpha goal", 3), ("second", "Unique beta goal", 1)]:
+            await _seed_task(db, task_id=task_id, plan_path=plan_file, description=goal)
+            mock_decomposer.decompose.return_value = mock_decomposer.decompose.return_value[:count]
+            mock_invoker.run.reset_mock()
+            assert await engine.execute(task_id) is True
+            prompts = [c.args[0].prompt for c in mock_invoker.run.call_args_list]
+            assert len(prompts) == count
+            for prompt in prompts:
+                assert f"## Task\n{goal}\nPlanned step count: {count}" in prompt
+                other_goal = "Unique beta goal" if task_id == "first" else "Unique alpha goal"
+                assert other_goal not in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -366,13 +471,7 @@ class TestAmendment7Worktree:
 
         await engine.execute("t-001")
 
-        # Check that git worktree add was called
-        calls = mock_subprocess.call_args_list
-        add_calls = [
-            c for c in calls
-            if "worktree" in c.args and "add" in c.args
-        ]
-        assert len(add_calls) == 1
+        mock_subprocess.worktree_create.assert_awaited_once()
 
     async def test_no_worktree_for_research_only(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
@@ -388,10 +487,7 @@ class TestAmendment7Worktree:
 
         await engine.execute("t-001")
 
-        # No worktree add or remove calls
-        calls = mock_subprocess.call_args_list
-        wt_calls = [c for c in calls if "worktree" in c.args]
-        assert len(wt_calls) == 0
+        mock_subprocess.worktree_create.assert_not_awaited()
 
     async def test_worktree_cleaned_on_completion(
         self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
@@ -460,6 +556,11 @@ class TestAmendment7Worktree:
 
         monkeypatch.setattr(worktree_mgr, "is_registered_worktree", gone)
         monkeypatch.setattr(worktree_mgr, "create_worktree", refuse)
+        monkeypatch.setattr(
+            worktree_mgr,
+            "assert_fresh_task",
+            AsyncMock(return_value=("task/t-001", Path("/x/task-t-001"))),
+        )
         engine = _make_engine(db, mock_invoker, mock_decomposer, mock_reviewer)
         engine._resolve_and_record_base = AsyncMock(return_value=None)
         task = {"outputs": json.dumps({"worktree_path": "/x/task-t-001"})}

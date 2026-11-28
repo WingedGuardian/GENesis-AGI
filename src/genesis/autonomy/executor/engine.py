@@ -513,6 +513,8 @@ class CCSessionExecutor:
                     task_id, step, step_results,
                     worktree_path=self._worktree_paths.get(task_id),
                     model_override=model_override,
+                    task_description=description,
+                    planned_step_count=len(steps),
                 )
                 step_results.append(result)
 
@@ -545,6 +547,8 @@ class CCSessionExecutor:
                         task_id, step, result, step_results,
                         worktree_path=wt_path,
                         model_override=model_override,
+                        task_description=description,
+                        planned_step_count=len(steps),
                     )
                     if recovered is not None:
                         step_results[-1] = recovered
@@ -562,6 +566,8 @@ class CCSessionExecutor:
                             workaround=dd_context,
                             worktree_path=wt_path,
                             model_override=model_override,
+                            task_description=description,
+                            planned_step_count=len(steps),
                         )
                         if dd_retry.status == "completed":
                             step_results[-1] = dd_retry
@@ -584,6 +590,8 @@ class CCSessionExecutor:
                             due_diligence_results=dd_context,
                             worktree_path=wt_path,
                             model_override=model_override,
+                            task_description=description,
+                            planned_step_count=len(steps),
                         )
                     )
                     if researched is not None:
@@ -611,6 +619,8 @@ class CCSessionExecutor:
                                 workaround=suggested,
                                 worktree_path=wt_path,
                                 model_override=model_override,
+                                task_description=description,
+                                planned_step_count=len(steps),
                             )
                             if retry.status == "completed":
                                 step_results[-1] = retry
@@ -701,6 +711,8 @@ class CCSessionExecutor:
                         task_id, fixup, step_results,
                         worktree_path=self._worktree_paths.get(task_id),
                         model_override=model_override,
+                        task_description=description,
+                        planned_step_count=len(steps),
                     )
                     step_results.append(fixup_result)
                     deliverable = _dispatch.synthesize_deliverable(step_results)
@@ -1239,12 +1251,13 @@ class CCSessionExecutor:
 
     async def _create_worktree(self, task_id: str) -> Path:
         """Create a git worktree for code task isolation."""
+        await _worktree.assert_fresh_task(task_id, _REPO_ROOT, _WORKTREE_BASE)
         base = await self._resolve_and_record_base(task_id)
         wt_path = await _worktree.create_worktree(
             task_id, _REPO_ROOT, _WORKTREE_BASE, base=base,
         )
-        self._worktree_paths[task_id] = wt_path
         await self._set_output(task_id, "worktree_path", str(wt_path))
+        self._worktree_paths[task_id] = wt_path
         return wt_path
 
     async def _resolve_and_record_base(self, task_id: str) -> _worktree.BaseRef | None:
@@ -1319,14 +1332,9 @@ class CCSessionExecutor:
 
         # Worktree gone but branch might still exist — recreate
         try:
-            base = await self._resolve_and_record_base(task_id)
-            wt_path = await _worktree.create_worktree(
-                task_id, _REPO_ROOT, _WORKTREE_BASE, base=base,
-            )
-            self._worktree_paths[task_id] = wt_path
-            await self._set_output(task_id, "worktree_path", str(wt_path))
+            wt_path = await self._create_worktree(task_id)
             logger.info(
-                "Recreated worktree at %s for task %s (branch recovered)",
+                "Recreated worktree at %s for task %s after missing saved path",
                 wt_path, task_id,
             )
             return True
