@@ -59,7 +59,9 @@ def _hermetic_codex_comments(monkeypatch):
 
 
 def _reviews_jsonl(*commit_ids, login="chatgpt-codex-connector[bot]"):
-    """One JSON object per line, matching gh api .../reviews --jq '{login, commit_id}'."""
+    """One JSON object per line, in the shape of the reviews seam. These records
+    carry no ``body`` key, so they are never read as thread-reply wrappers; the
+    production read always projects ``body`` (#5069), and wrapper cases add it."""
     return "\n".join(json.dumps({"login": login, "commit_id": cid}) for cid in commit_ids)
 
 

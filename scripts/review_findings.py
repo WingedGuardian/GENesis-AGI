@@ -666,9 +666,10 @@ def is_reply_wrapper(state: object, body: object, top_level: object) -> bool:
     Such a record names the head at reply time, but nobody reviewed that head. It
     has no body and no top-level comment. A record with no comment list at all
     reads the same way, which can only make a head count as reviewed less often.
-    Only a COMMENTED review, or one whose state is missing or unknown, can be a
-    wrapper: an approval, a change request or a dismissed review with no text is
-    still a review of the head. The round counter (``review_budget``) and the
+    Any state other than APPROVED, CHANGES_REQUESTED or DISMISSED can be a
+    wrapper (COMMENTED, PENDING, a missing or unknown state): an approval, a
+    change request or a dismissed review with no text is still a review of the
+    head, and a blank PENDING review vouches for no head. The round counter (``review_budget``) and the
     merge gate's Codex freshness check both read this one definition.
     """
     return (

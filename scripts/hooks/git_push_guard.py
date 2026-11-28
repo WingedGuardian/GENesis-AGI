@@ -5876,8 +5876,10 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
     reads an absent list as empty, so here a COMMENTED review with a blank body
     is a wrapper even when it carries inline comments, which the round counter
     would count as a review (0 of 29 real Codex reviews had that shape,
-    2026-11-28). Here that can only block freshness; the inline-findings scan
-    still reads those comments. A record whose line has no ``body`` key is never
+    2026-11-28). For freshness that can only block. For the clean-signal veto
+    it drops the veto (an allow direction), which needs a blank-body review at
+    head beside a clean comment naming that head; the inline-findings scan still
+    reads its comments. A record whose line has no ``body`` key is never
     a wrapper.
     """
     records = _pr_review_records(pr_num, repo=repo)
