@@ -38,14 +38,16 @@ def test_purchase_words(label, purchase):
 
 
 class _Target:
-    def __init__(self, label="", count=1, error=None):
+    def __init__(self, label="", count=1, error=None, late=False):
         self.label, self.n, self.error, self.read = label, count, error, False
+        self.late, self.waited = late, None
 
     async def count(self):
         return self.n
 
     async def wait_for(self, state="attached", timeout=None):
-        if not self.n:
+        self.waited = timeout
+        if not self.n and not self.late:
             raise TimeoutError("not attached")
 
     async def evaluate(self, script):
@@ -74,6 +76,30 @@ async def test_a_relayed_click_on_a_purchase_control_is_refused():
         refused = await browser._relay_purchase_refusal(_Page(_Target("Place order")), "#go")
         allowed = await browser._relay_purchase_refusal(_Page(_Target("Sign in")), "#go")
     assert refused["code"] == "relay_purchase_refused" and allowed is None
+
+
+@pytest.mark.asyncio
+async def test_a_control_that_renders_late_is_still_read():
+    """The click waits for its target to attach, so the check waits too."""
+    target = _Target("Place order", count=0, late=True)
+    with request_caller(RELAYED):
+        refused = await browser._relay_purchase_refusal(_Page(target), "#go")
+    assert refused["code"] == "relay_purchase_refused"
+    assert target.waited == 10000  # the click's own attach timeout
+
+
+@pytest.mark.asyncio
+async def test_the_shadow_dom_fallback_reads_what_it_would_click():
+    from unittest.mock import AsyncMock, MagicMock
+
+    page = MagicMock(evaluate=AsyncMock(return_value="Place order"))
+    with request_caller(RELAYED), pytest.raises(browser.RelayPurchaseRefused):
+        await browser._click_in_shadow_dom(page, "button.go")
+    assert page.evaluate.await_count == 1  # read, never clicked
+    page.evaluate = AsyncMock(side_effect=["Continue", True])
+    with request_caller(RELAYED):
+        assert await browser._click_in_shadow_dom(page, "button.go") is True
+    assert page.evaluate.await_args.args[1] == ["button.go", False]
 
 
 @pytest.mark.asyncio
@@ -329,7 +355,30 @@ def real_page():
             "[role=option]",
             False,
         ),
-        ("<ul role=menu><li role=menuitem>Subscribe</li></ul>", "li", False),
+        # A plain menu item acts: saved-card and one-click sites buy from one.
+        ("<ul role=menu><li role=menuitem>Buy now</li></ul>", "li", True),
+        ("<ul role=menu><li role=menuitemcheckbox>Subscribe</li></ul>", "li", False),
+        ("<ul role=menu><li role=menuitemradio>Subscribe monthly</li></ul>", "li", False),
+        # A label on a typing field, and the container around an editor (#5023).
+        ("<label>Purchase order number <input></label>", "label", False),
+        ("<label for=p>Purchase order number</label><input id=p>", "label", False),
+        (
+            "<div class=ql-container><div contenteditable>Buy now for the team</div></div>",
+            "div",
+            False,
+        ),
+        # A choice whose click point lands on a Buy button inside it.
+        (
+            "<div role=option style='position:relative;width:300px;height:40px'>Pro plan"
+            "<button style='position:absolute;inset:0'>Buy now</button></div>",
+            "[role=option]",
+            True,
+        ),
+        (
+            "<div role=option style='width:400px'>Pro plan <button style='width:60px'>Buy now</button></div>",
+            "[role=option]",
+            False,
+        ),
         # Still read: a choice inside a button or link, or a button in a label.
         ("<button>Buy now <input type=checkbox></button>", "input", True),
         ("<a href=#><span role=option>Checkout</span></a>", "span", True),
@@ -505,6 +554,15 @@ _COMBO = (
         (_COMBO.format("aria-expanded=true aria-activedescendant=gone"), "#f", "enter", True),
         (_COMBO.format(""), "#f", "enter", True),
         (_COMBO.format("aria-expanded=true aria-activedescendant=o"), "#f", "space", False),
+        ("<div id=f role=link tabindex=0>Checkout</div>", "#f", "enter", True),
+        ("<ul role=menu><li id=f role=menuitem tabindex=0>Buy now</li></ul>", "#f", "enter", True),
+        (
+            "<ul role=menu><li id=f role=menuitemcheckbox tabindex=0>Subscribe</li></ul>",
+            "#f",
+            "enter",
+            False,
+        ),
+        ("<div id=f role=link tabindex=0>Checkout</div>", "#f", "space", False),
     ],
 )
 def test_what_a_key_press_would_activate(real_page, html, focus, kind, purchase):
@@ -537,3 +595,57 @@ async def test_a_fallback_refusal_reaches_the_caller_as_a_refusal(tool_page, mon
     with request_caller(RELAYED):
         result = await browser._impl_browser_click("#go")
     assert result["code"] == "relay_purchase_refused"
+
+
+_SLOTTED = (
+    "<script>customElements.define('buy-btn', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button><slot></slot></button>'; } });"
+    "customElements.define('icon-btn', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button>&#9733;</button>'; } });"
+    "customElements.define('my-app', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button>Next</button><slot></slot>'; } });</script>"
+)
+
+
+@pytest.mark.parametrize(
+    ("html", "purchase"),
+    [
+        ("<buy-btn>Buy now</buy-btn>", True),
+        ("<icon-btn aria-label='Buy now'></icon-btn>", True),
+        # A large component's own light text is not its inner button's label.
+        ("<my-app>Buy now banner</my-app>", False),
+    ],
+)
+def test_a_web_component_button_is_read_with_its_slot_and_host(real_page, html, purchase):
+    real_page.set_content(_SLOTTED + html)
+    button = real_page.locator("button").first
+    clicked = button.evaluate(browser._CONTROL_LABEL_JS)
+    button.focus()
+    pressed = real_page.evaluate(browser._FOCUSED_LABEL_JS, "enter")
+    assert bool(browser._PURCHASE_WORDS.search(clicked)) is purchase
+    assert bool(browser._PURCHASE_WORDS.search(pressed)) is purchase
+
+
+@pytest.mark.asyncio
+async def test_real_browser_a_button_inserted_after_a_delay_is_refused():
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        pytest.skip("playwright is not installed")
+    async with async_playwright() as p:
+        try:
+            chromium = await p.chromium.launch(headless=True)
+        except Exception as e:  # noqa: BLE001 - no browser binary here
+            pytest.skip(f"no Playwright Chromium ({type(e).__name__})")
+        page = await chromium.new_page()
+        await page.set_content(
+            "<div id=x></div><script>setTimeout(() => {"
+            " x.innerHTML = '<button id=go>Place order</button>'; }, 500)</script>"
+        )
+        with request_caller(RELAYED):
+            result = await browser._relay_purchase_refusal(page, "#go")
+        await chromium.close()
+    assert result is not None and result["code"] == "relay_purchase_refused"

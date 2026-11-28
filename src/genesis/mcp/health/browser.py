@@ -2333,8 +2333,25 @@ async def _click_in_shadow_dom(page, selector: str) -> bool:
     """
     is_text = selector.startswith("text=")
     search_value = selector[len("text="):] if is_text else selector
+    if _relayed():
+        # A relayed session reads the element this script would click first: the
+        # selector may only have rendered now, after every other attempt.
+        try:
+            text = await page.evaluate(_SHADOW_FIND_JS + _SHADOW_LABEL_JS, [search_value, is_text])
+        except Exception:
+            text = None  # best effort: what cannot be read is allowed
+        if _PURCHASE_WORDS.search(str(text or "")):
+            raise RelayPurchaseRefused()
+    try:
+        return await page.evaluate(_SHADOW_FIND_JS + _SHADOW_CLICK_JS, [search_value, is_text])
+    except Exception as exc:
+        logger.debug("Shadow DOM traversal failed for '%s': %s", selector, exc)
+        return False
 
-    js = """
+
+# The first element in the page or an open shadow root that matches the
+# selector, for _click_in_shadow_dom; the action follows it.
+_SHADOW_FIND_JS = """
     ([searchValue, isText]) => {
         function walk(root) {
             if (isText) {
@@ -2361,17 +2378,14 @@ async def _click_in_shadow_dom(page, selector: str) -> bool:
             return null;
         }
         const el = walk(document);
+"""
+_SHADOW_CLICK_JS = """
         if (!el) return false;
         el.scrollIntoView({block: 'center'});
         el.click();
         return true;
     }
-    """
-    try:
-        return await page.evaluate(js, [search_value, is_text])
-    except Exception as exc:
-        logger.debug("Shadow DOM traversal failed for '%s': %s", selector, exc)
-        return False
+"""
 
 
 # browser_fill has no overall deadline: a long value legitimately takes a long
@@ -3714,14 +3728,21 @@ _REFUSE_NEWLINE = (
     "that reads as a purchase, and only the owner can buy."
 )
 # The words a control shows or announces, from itself, aria-labelledby, an image
-# inside it and the button, link or label around it.
+# inside it and the button, link or label around it. A <slot> shows the light
+# DOM text assigned to it, and a control in a shadow root is also named by its
+# host's aria-label or title (not the host's whole text, which for a component
+# that wraps an app is the page's).
 _LABEL_FN = r"""
 function label(n) {
   if (!n) return '';
   const words = (x) => {
     const out = [];
-    const walk = (x.ownerDocument || document).createTreeWalker(x, NodeFilter.SHOW_TEXT);
-    while (walk.nextNode()) out.push(walk.currentNode.nodeValue);
+    const visit = (y) => {
+      if (y.nodeType === Node.TEXT_NODE) { out.push(y.nodeValue); return; }
+      const assigned = y.tagName === 'SLOT' ? y.assignedNodes({flatten: true}) : [];
+      for (const c of assigned.length ? assigned : y.childNodes) visit(c);
+    };
+    visit(x);
     return out.join(' ');
   };
   const own = (x) => [words(x), x.value, x.getAttribute && x.getAttribute('aria-label'),
@@ -3738,12 +3759,17 @@ function label(n) {
     return parts.join(' ');
   };
   const host = n.closest && n.closest('button, a, [role=button], label');
-  return of(n) + (host && host !== n ? ' ' + of(host) : '');
+  const root = n.getRootNode && n.getRootNode();
+  const shadowHost = root && root.host
+    ? ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ') : '';
+  return of(n) + (host && host !== n ? ' ' + of(host) : '') + ' ' + shadowHost;
 }
 """
-# Roles a click or key picks or toggles with: none of them submits a form.
+# Roles a click or key picks or toggles with: none of them submits a form. A
+# plain menuitem is not one: it runs a command, and a saved-card or one-click
+# site buys from a "Buy now" menu item with no card typed (owner, 2026-11-28).
 _CHOICE_ROLES_JS = r"""
-const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitem', 'menuitemcheckbox',
+const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitemcheckbox',
   'menuitemradio', 'checkbox', 'radio', 'switch'];
 """
 # An open shadow root's text is read as part of its host. A frame's contents
@@ -3751,24 +3777,38 @@ const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitem', 'menu
 # never a purchase control, and neither is a toggle or a choice (#5023): clicking
 # or filling one submits nothing, and its text is content or a choice, not an action.
 _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
-  const type = ((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
   // isContentEditable is inherited, so a button or link (or a field inside one)
   // is still read: clicking it acts.
   const CLICKABLE = 'button, a[href], [role=button], [role=link]';
   const clickable = el.closest && el.closest(CLICKABLE);
-  if (!clickable && (el.tagName === 'TEXTAREA' || el.isContentEditable
-      || (el.tagName === 'INPUT' && !['button', 'submit', 'image', 'reset', 'checkbox',
-        'radio'].includes(type)))) return '';
+  // An exempt target is still read where a click lands: a button or link
+  // inside it that covers its centre.
+  const atCentre = () => {
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return [...el.querySelectorAll(CLICKABLE)].filter((c) => {
+      const b = c.getBoundingClientRect();
+      return b.left <= x && x <= b.right && b.top <= y && y <= b.bottom;
+    }).map((c) => label(c)).join(' ');
+  };
+  const typingField = (x) => x.tagName === 'TEXTAREA' || x.isContentEditable
+    || (x.tagName === 'INPUT' && !['button', 'submit', 'image', 'reset', 'checkbox',
+      'radio'].includes(((x.getAttribute && x.getAttribute('type')) || '').toLowerCase()));
+  // The container around an editor (a rich-text widget's wrapper) types too.
+  const editor = [...el.querySelectorAll('[contenteditable]')].some((e) => e.isContentEditable);
+  if (!clickable && (typingField(el) || editor)) return atCentre();
   // A checkbox, radio, switch, dropdown or list or menu option, unless it sits
-  // inside a button or link. A click on a label acts on the control it labels.
+  // inside a button or link. A click on a label acts on the control it labels,
+  // a typing field included.
   const around = (x) => x.parentElement && x.parentElement.closest(CLICKABLE);
   const lab = !clickable && el.closest && el.closest('label');
   const target = (lab && lab.control) || el;
+  if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return atCentre();
   const t = ((target.getAttribute && target.getAttribute('type')) || '').toLowerCase();
   const choice = ['SELECT', 'OPTION'].includes(target.tagName)
     || (target.tagName === 'INPUT' && ['checkbox', 'radio'].includes(t))
     || CHOICE_ROLES.includes((target.getAttribute && target.getAttribute('role')) || '');
-  if (choice && !around(el) && !around(target)) return '';
+  if (choice && !around(el) && !around(target)) return atCentre();
   const inner = [];
   if (el.shadowRoot) {
     const walk = document.createTreeWalker(el.shadowRoot, NodeFilter.SHOW_TEXT);
@@ -3776,6 +3816,8 @@ _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   }
   return label(el) + ' ' + inner.join(' ');
 }"""
+# What _click_in_shadow_dom would click, read like a click target.
+_SHADOW_LABEL_JS = "\n        return el ? (" + _CONTROL_LABEL_JS + ")(el) : '';\n    }\n"
 # The submit control of el's form: Enter in a field submits through it.
 _SUBMIT_FN = r"""
 function submitOf(el) {
@@ -3833,11 +3875,11 @@ _FOCUSED_LABEL_JS = "(kind) => {" + _LABEL_FN + _SUBMIT_FN + _CHOICE_ROLES_JS + 
   }
   // Picking from a list or a menu never submits the form.
   if (tag === 'SELECT' || CHOICE_ROLES.includes(role)) return '';
-  // Space activates only a button; Enter also follows a link.
-  const button = tag === 'BUTTON' || role === 'button'
+  // Space activates only a button or a menu item; Enter also follows a link.
+  const button = tag === 'BUTTON' || role === 'button' || role === 'menuitem'
     || (tag === 'INPUT' && ['button', 'submit', 'image', 'reset'].includes(type));
   if (kind === 'space' && !button) return '';
-  return button || tag === 'A' ? label(el) : '';
+  return button || tag === 'A' || role === 'link' ? label(el) : '';
 }"""
 # What a line break typed into el would submit: nothing in a multi-line box.
 _NEWLINE_SUBMIT_LABEL_JS = "(el) => {" + _LABEL_FN + _SUBMIT_FN + r"""
@@ -3845,6 +3887,10 @@ _NEWLINE_SUBMIT_LABEL_JS = "(el) => {" + _LABEL_FN + _SUBMIT_FN + r"""
   return label(submitOf(el));
 }"""
 _SUBMIT_KEYS = frozenset({"Enter", "NumpadEnter", "Space", " ", "\n", "\r"})
+
+
+# The click's own attach wait (_stealth_click's default timeout).
+_RELAY_ATTACH_MS = 10000
 
 
 def _relayed() -> bool:
@@ -3858,7 +3904,12 @@ async def _relay_purchase_refusal(page, selector: str) -> dict | None:
     target = page.locator(selector).first
     try:
         if not await asyncio.wait_for(target.count(), timeout=3.0):
-            return None  # not there yet: the click waits and reports as usual
+            # Not there yet: the click would wait for it, so the check waits as
+            # long, and reads what renders. Never attaching is allowed.
+            await asyncio.wait_for(
+                target.wait_for(state="attached", timeout=_RELAY_ATTACH_MS),
+                timeout=_RELAY_ATTACH_MS / 1000 + 3.0,
+            )
         text = await asyncio.wait_for(target.evaluate(_CONTROL_LABEL_JS), timeout=3.0)
     except Exception:
         return None  # best effort: what cannot be read is allowed
