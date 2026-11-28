@@ -3765,9 +3765,16 @@ function label(n) {
   const host = n.closest && n.closest('button, a, [role=button], label');
   const root = n.getRootNode && n.getRootNode();
   const mine = of(n) + (host && host !== n ? ' ' + of(host) : '');
-  // A control with no readable text of its own (an icon button) is named by its host.
-  if (/[\p{L}\p{N}]/u.test(mine) || !(root && root.host)) return mine;
-  return ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ');
+  if (!(root && root.host)) return mine;
+  // A control with no readable text of its own (an icon button) is named by its
+  // host. An icon-font ligature (add_shopping_cart) is letters that name nothing:
+  // one lowercase token, with an underscore or in an element whose class names
+  // an icon font.
+  const token = mine.trim();
+  const ligature = /^[a-z0-9_]+$/.test(token) && (token.includes('_')
+    || (n.querySelector && n.querySelector('[class*=icon], [class*=symbol]')));
+  if (/[\p{L}\p{N}]/u.test(mine) && !ligature) return mine;
+  return mine + ' ' + ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ');
 }
 """
 # Roles a click or key picks or toggles with: none of them submits a form. A
@@ -3790,7 +3797,18 @@ _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   // An exempt target is still read for the controls inside it: the humanized
   // click lands at a random point in 20-80% of the box (_PICK_POINT_JS), so
   // any of them can be what it hits.
-  const controlsInside = () => [...el.querySelectorAll(CLICKABLE)].map((c) => label(c)).join(' ');
+  // Open shadow roots are walked as _SHADOW_FIND_JS walks them: the click point
+  // follows into them.
+  const controlsInside = () => {
+    const out = [];
+    const visit = (root) => {
+      for (const c of root.querySelectorAll(CLICKABLE)) out.push(label(c));
+      for (const x of root.querySelectorAll('*')) if (x.shadowRoot) visit(x.shadowRoot);
+    };
+    visit(el);
+    if (el.shadowRoot) visit(el.shadowRoot);
+    return out.join(' ');
+  };
   const typingField = (x) => x.tagName === 'TEXTAREA' || x.isContentEditable
     || (x.tagName === 'INPUT' && !['button', 'submit', 'image', 'reset', 'checkbox',
       'radio'].includes(((x.getAttribute && x.getAttribute('type')) || '').toLowerCase()));
@@ -3817,7 +3835,7 @@ _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   return label(el) + ' ' + inner.join(' ');
 }"""
 # What _click_in_shadow_dom would click, read like a click target.
-_SHADOW_LABEL_JS = "\n        return el ? (" + _CONTROL_LABEL_JS + ")(el) : '';\n    }\n"
+_SHADOW_LABEL_JS = "\n        return el ? (" + _CONTROL_LABEL_JS + ")(el) : null;\n    }\n"
 # The submit control of el's form: Enter in a field submits through it.
 _SUBMIT_FN = r"""
 function submitOf(el) {
@@ -3923,8 +3941,26 @@ async def _relay_purchase_refusal(page, selector: str) -> dict | None:
                 target.wait_for(state="attached", timeout=_RELAY_ATTACH_MS),
                 timeout=_RELAY_ATTACH_MS / 1000 + 3.0,
             )
-        except Exception:
-            return {"error": _REFUSE_MISSING, "code": "relay_target_missing"}
+        except Exception as e:
+            # Playwright's TimeoutError is its own class, not the builtin.
+            if type(e).__name__ != "TimeoutError":
+                return None  # best effort: what cannot be read is allowed
+            # The click's last fallback walks open shadow roots by script: a
+            # target only that walk finds is read here, as it is before it clicks.
+            is_text = selector.startswith("text=")
+            value = selector[len("text="):] if is_text else selector
+            try:
+                text = await asyncio.wait_for(
+                    page.evaluate(_SHADOW_FIND_JS + _SHADOW_LABEL_JS, [value, is_text]),
+                    timeout=3.0,
+                )
+            except Exception:
+                return None  # best effort: what cannot be read is allowed
+            if text is None:
+                return {"error": _REFUSE_MISSING, "code": "relay_target_missing"}
+            if _PURCHASE_WORDS.search(str(text)):
+                return {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
+            return None
     try:
         text = await asyncio.wait_for(target.evaluate(_CONTROL_LABEL_JS), timeout=3.0)
     except Exception:

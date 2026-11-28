@@ -38,15 +38,17 @@ def test_purchase_words(label, purchase):
 
 
 class _Target:
-    def __init__(self, label="", count=1, error=None, late=False):
+    def __init__(self, label="", count=1, error=None, late=False, wait_error=None):
         self.label, self.n, self.error, self.read = label, count, error, False
-        self.late, self.waited = late, None
+        self.late, self.waited, self.wait_error = late, None, wait_error
 
     async def count(self):
         return self.n
 
     async def wait_for(self, state="attached", timeout=None):
         self.waited = timeout
+        if self.wait_error:
+            raise self.wait_error
         if not self.n and not self.late:
             raise TimeoutError("not attached")
 
@@ -118,9 +120,52 @@ async def test_a_target_that_never_attaches_is_not_clicked_unread():
     attaches later unread: so a relayed click on a target that has not appeared
     stops here instead, with a refusal that says it can be retried."""
     with request_caller(RELAYED):
-        result = await browser._relay_purchase_refusal(_Page(_Target(count=0)), "#x")
+        # The shadow-DOM read finds nothing either (None).
+        result = await browser._relay_purchase_refusal(_Page(_Target(count=0), focused=None), "#x")
     assert result is not None and result["code"] == "relay_target_missing"
     assert "retry" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_fails_without_timing_out_is_allowed():
+    """Only a timeout means the target is missing; any other error is unreadable."""
+    target = _Target(count=0, wait_error=RuntimeError("page closed"))
+    with request_caller(RELAYED):
+        assert await browser._relay_purchase_refusal(_Page(target, focused=None), "#x") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shadow", "code"),
+    [
+        ("Place order", "relay_purchase_refused"),  # found by the shadow walk: read
+        ("Continue", None),  # found and benign: the shadow fallback may click it
+        (None, "relay_target_missing"),  # found nowhere
+        (RuntimeError("detached"), None),  # the walk failed: unreadable, allowed
+    ],
+)
+async def test_a_target_only_the_shadow_walk_finds_is_read(shadow, code):
+    with request_caller(RELAYED):
+        result = await browser._relay_purchase_refusal(
+            _Page(_Target(count=0), focused=shadow), "#x"
+        )
+    assert (result or {}).get("code") == code
+
+
+@pytest.mark.asyncio
+async def test_browser_fill_reads_a_target_only_the_shadow_walk_finds(tool_page, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    fill = AsyncMock(return_value={"filled": "#f"})
+    monkeypatch.setattr(browser, "_fill", fill)
+    page = tool_page(_tool_page(focused="Place order"))
+    target = page.locator.return_value.first
+    target.count = AsyncMock(return_value=0)
+    target.wait_for = AsyncMock(side_effect=TimeoutError("not attached"))
+    with request_caller(RELAYED):
+        result = await browser._impl_browser_fill("#f", "anything")
+    assert result["code"] == "relay_purchase_refused"
+    fill.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -650,6 +695,15 @@ _SLOTTED = (
     "customElements.define('checkout-panel', class extends HTMLElement {"
     " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
     " '<button>Back</button><button>Apply coupon</button>'; } });"
+    "customElements.define('cart-btn', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button><span>add_shopping_cart</span></button>'; } });"
+    "customElements.define('pay-btn', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button><span class=material-icons>payment</span></button>'; } });"
+    "customElements.define('next-btn', class extends HTMLElement {"
+    " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
+    " '<button>next</button>'; } });"
     "customElements.define('my-app', class extends HTMLElement {"
     " constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML ="
     " '<button>Next</button><slot></slot>'; } });</script>"
@@ -663,6 +717,10 @@ _SLOTTED = (
         ("<icon-btn aria-label='Buy now'></icon-btn>", True),
         # A large component's own light text is not its inner button's label.
         ("<my-app>Buy now banner</my-app>", False),
+        # B: an icon-font ligature is letters, but it names nothing.
+        ("<cart-btn aria-label='Buy now'></cart-btn>", True),
+        ("<pay-btn aria-label='Buy now'></pay-btn>", True),
+        ("<next-btn aria-label='Checkout'></next-btn>", False),
         ("<checkout-panel aria-label='Checkout'></checkout-panel>", False),
     ],
 )
@@ -696,3 +754,18 @@ async def test_real_browser_a_button_inserted_after_a_delay_is_refused():
             result = await browser._relay_purchase_refusal(page, "#go")
         await chromium.close()
     assert result is not None and result["code"] == "relay_purchase_refused"
+
+
+@pytest.mark.parametrize(
+    ("html", "purchase"),
+    [
+        ("<div role=option>Pro plan <buy-btn>Buy now</buy-btn></div>", True),
+        ("<div role=option>Pro plan <icon-btn aria-label='Buy now'></icon-btn></div>", True),
+        ("<div role=option>Pro plan <my-app>details</my-app></div>", False),
+    ],
+)
+def test_a_choice_is_read_through_the_shadow_roots_inside_it(real_page, html, purchase):
+    """A: the click point follows into a descendant's open shadow root."""
+    real_page.set_content(_SLOTTED + html)
+    text = real_page.locator("[role=option]").first.evaluate(browser._CONTROL_LABEL_JS)
+    assert bool(browser._PURCHASE_WORDS.search(text)) is purchase
