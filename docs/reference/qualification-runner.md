@@ -245,3 +245,34 @@ binds the shared grading evidence, including its source inventory,
 corpus, reference policy and rendered prompts. Freeze the candidate model,
 parameters, wire and screen implementation separately in any later paid plan.
 A zero exit confirms offline admission for this screen.
+
+## Guarded judge screen
+
+Pass the full reference inputs and a private `--screen-plan` to
+`screen-plan-check`, `screen-report`, or `screen-run`. These commands derive
+candidate parameters from the plan. Only `screen-run` accepts a plan-bound
+`--spending-approval` and submits completions.
+
+The `judge_screen_v1` plan freezes the source identity, shared admission
+and ordered sample digests, exact candidate manifests, pricing references,
+historical journal and expense references, and the combined allowance.
+`screen-plan-check` verifies the complete source and reference admission,
+one 30-case repetition per candidate, provider pins, request hashes, and
+funding of all 150 maxima together with retained liabilities. The author
+must independently verify allocations and exact provider and receipt
+identities before the owner approves the plan hash and attempt count.
+The draft check lists missing gateway proof. Execution requires a hash-bound
+standalone one-attempt capture with an independently approved probe plan and
+decision. Its journal must verify the original completion, selected routing,
+response headers and same-generation receipt for the exact pin.
+
+An exclusive launch directory owns five private attempt journals. An
+existing directory always prevents another launch. Each arm stops at two
+errors in a class or an invalid grade. A valid candidate improves the
+three target classes against the same matched Flash cases and passes the
+per-class floor and opposite-class checks. Unresolved billing or conflicting
+identity stops the whole study, leaving the reservation visible. Use
+`screen-report` to reconstruct the result from the owned journals and
+terminal record. A killed process, missing child or invalid prefix stays
+incomplete. This version has a read-only report path for interrupted studies
+and no screen-specific receipt reconciliation command.

@@ -19,7 +19,8 @@ def _study_arguments(command, name):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
-    for name in ("check", "run", "report", "study-check", "study-report", "study-run", "screen-check"):
+    for name in ("check", "run", "report", "study-check", "study-report", "study-run", "screen-check",
+                 "screen-plan-check", "screen-report", "screen-run"):
         command = commands.add_parser(name)
         for flag in ("corpus", "temp-root", "reference-policy", "current-reference-policy",
                      "reference-approval", "source-files", "params"):
@@ -28,6 +29,10 @@ def parser():
             _study_arguments(command, name)
         elif name == "screen-check":
             command.add_argument("--sample-sha256", required=True)
+        elif name.startswith("screen-"):
+            command.add_argument("--screen-plan", type=Path, required=True)
+            if name == "screen-run":
+                command.add_argument("--spending-approval", type=Path, required=True)
         else:
             command.add_argument("--alias", required=name != "check")
         if name in ("run", "report"):
@@ -88,7 +93,7 @@ async def admit(args, cases, configured, options):
 
 
 async def run(args):
-    if args.command != "study-run":
+    if args.command not in ("study-run", "screen-run", "screen-report", "screen-plan-check"):
         return await _run(args)
     from .execution import Input
 
@@ -135,13 +140,18 @@ async def _run(args, *, study_inputs=()):
             await preflight.prepare(cases, args.temp_root, reference_policy=policy)
         return {"status": "incomplete", "reason": "coverage_incomplete",
                 "corpus": corpus.counts(cases), "coverage_issues": issues}
-    configured = read("params")
-    if not isinstance(configured, dict) or not configured:
-        raise Incomplete("admission_inputs_missing")
     options = {
         "reference_policy": policy, "current_reference_policy": read("current_reference_policy"),
         "reference_approval": read("reference_approval"), "source_files": read("source_files"),
     }
+    if args.command.startswith("screen-") and args.command != "screen-check":
+        from .screen_acquisition import process
+
+        return await process(args.command, args.screen_plan, getattr(args, "spending_approval", None),
+                             cases, args.temp_root, options=options, input_descriptors=study_inputs)
+    configured = read("params")
+    if not isinstance(configured, dict) or not configured:
+        raise Incomplete("admission_inputs_missing")
     if args.command.startswith("study-"):
         if args.command == "study-run":
             from .continuation import execute
