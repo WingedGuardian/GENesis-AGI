@@ -2045,6 +2045,26 @@ _DEVIN_REPORT_PARTS = (
 #: bodies (PRs #2100-#3820) was 732 characters.
 _DEVIN_REPORT_MAX_CHARS = 2048
 _DEVIN_FOUND_RE = re.compile(r"\*\*Devin Review\*\* found (\d{1,4}) (?:new )?potential issues?")
+#: CodeRabbit's own count of the inline comments a review posted (the pattern
+#: ``review_findings`` keys its declares-findings test on).
+_CR_POSTED_RE = re.compile(r"\*\*Actionable comments posted: (\d{1,4})\*\*")
+
+
+def _stated_inline_count(login: str, body: str, devin: frozenset, coderabbit: frozenset) -> int | None:
+    """How many inline comments a review body says it posted, or None when it
+    states no single count. Read for Devin and CodeRabbit only, with no length
+    cap (unlike ``_is_settled_devin_report``): a long body still states a count.
+
+    MEASURED 2026-11-26 over 866 merged PRs: Devin 314 of 314 counted reviews
+    agree with the comments present; CodeRabbit 347 of 352 (5 short by one, one
+    of them a proven deletion). So a shortfall is a NOTE, never a block: the
+    review-body channel is advisory at every severity (owner ruling 2026-09-09).
+    """
+    rx = _DEVIN_FOUND_RE if login in devin else _CR_POSTED_RE if login in coderabbit else None
+    if rx is None:
+        return None
+    counts = rx.findall(body or "")
+    return int(counts[0]) if len(counts) == 1 else None
 
 
 def _is_settled_devin_report(body: str, posted: int) -> bool:
@@ -4823,6 +4843,21 @@ def _check_inline_review_findings(
         if not c.get("reply_to") and c.get("review_id") is not None:
             key = (c.get("login") or "", c.get("review_id"))
             posted_by_review[key] = posted_by_review.get(key, 0) + 1
+    # #5001: a review that says it posted more inline comments than are present
+    # had some deleted. Advisory only (see `_stated_inline_count`), and only on a
+    # complete inline read, where a shortfall cannot be a page that failed.
+    # Reviews are read after the comments, so a review posted in between can
+    # only add a spurious note, never a block.
+    possibly_deleted: list[tuple[str, object, int, int]] = []
+    if complete:
+        for review in reviews:
+            r_login = review.get("login") or ""
+            stated = _stated_inline_count(
+                r_login, review.get("body") or "", devin_logins, coderabbit_logins
+            )
+            present = posted_by_review.get((r_login, review.get("id")), 0)
+            if stated is not None and present < stated:
+                possibly_deleted.append((r_login, review.get("id"), stated, present))
     for review in reviews:
         # Same deadline discipline as the fetch loop this follows: the parse is
         # the one CPU-bound phase here, and a PR with many re-reviews multiplies
@@ -5052,6 +5087,19 @@ def _check_inline_review_findings(
         for bot_login, title in strangers[:_UNRECOGNISED_LISTED]:
             print(f"  [unrecognised reviewer: {bot_login}] {title}", file=sys.stderr)
         _print_listing_rest(len(strangers))
+    if possibly_deleted:
+        print(
+            f"NOTE: PR #{pr_num} — {len(possibly_deleted)} review(s) state more inline "
+            f"comments than are present, so some may have been deleted. NOT scored "
+            f"(advisory, #5001); read the review and ask who removed what:",
+            file=sys.stderr,
+        )
+        for r_login, r_id, stated, present in possibly_deleted[:5]:
+            print(
+                f"  [possibly deleted: {stated} stated, {present} present] review {r_id} "
+                f"({_one_safe_line(r_login)})",
+                file=sys.stderr,
+            )
     if unclassified_reviews:
         # The SECOND channel's version of the same silent drop. Logins only — no
         # body text: this NOTE's line 0 is not the one `check_pr_report` renders
