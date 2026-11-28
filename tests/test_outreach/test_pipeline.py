@@ -1668,7 +1668,7 @@ async def test_a_relay_alert_keeps_its_summary_unless_the_scan_would_block_it(
 
     pipe, smtp = _smtp_pipe(monkeypatch, config, db, None)
     pipe._recipients = {"email": "owner@example.com"}
-    head = "[abcd1234] Acted on your behalf via muse: used outreach_send; ended done."
+    head = "[abcd1234] Acted on your behalf via alpha: used outreach_send; ended done."
     result = await pipe.submit(OutreachRequest(
         category=OutreachCategory.ALERT, topic="t", email_subject=OWNER_RELAY_ALERT_SUBJECT,
         context=f'{head} Session said: "{summary}"', salience_score=1.0, channel="email",
