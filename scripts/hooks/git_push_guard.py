@@ -260,7 +260,7 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
         return False
 
     def is_reply_wrapper(state, body, top_level):  # type: ignore[no-redef]
-        return True  # no record counts as a review of its head
+        raise RuntimeError(_REVIEW_FINDINGS_ERROR)
 
     def _cr_severity(body):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
@@ -5871,11 +5871,14 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
     commit_id[, state]}``; missing ``state`` = active). Fail-safe: None on error.
 
     ``reply_wrapper`` marks the record GitHub makes for a reply inside a thread
-    (#5069): ``review_findings.is_reply_wrapper``, the test the round counter
-    uses. This REST read has no comment list, and the predicate reads an absent
-    list as empty, so a COMMENTED review with a blank body is a wrapper. A real
-    Codex review always carries its body; reading one without as a wrapper can
-    only block. A record whose line has no ``body`` key is never a wrapper.
+    (#5069): ``review_findings.is_reply_wrapper``, the predicate the round
+    counter also calls. This REST read has no comment list, and the predicate
+    reads an absent list as empty, so here a COMMENTED review with a blank body
+    is a wrapper even when it carries inline comments, which the round counter
+    would count as a review (0 of 29 real Codex reviews had that shape,
+    2026-11-28). Here that can only block freshness; the inline-findings scan
+    still reads those comments. A record whose line has no ``body`` key is never
+    a wrapper.
     """
     records = _pr_review_records(pr_num, repo=repo)
     primary = _primary_reviewer_login()
