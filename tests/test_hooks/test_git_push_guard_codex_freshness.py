@@ -453,11 +453,12 @@ class TestDismissedAndMalformedReviews:
         monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", _reviews_jsonl(HEAD))
         assert _mod._latest_codex_reviewed_sha("5") == HEAD
 
-    def test_non_dict_json_line_skipped(self, monkeypatch):
-        # A valid-JSON non-object line (`null`) must be SKIPPED, not raise
-        # AttributeError out of the "None on any parse error" contract.
+    def test_non_dict_json_line_makes_the_read_unreadable(self, monkeypatch):
+        # A valid-JSON non-object line (`null`) must not raise AttributeError, and
+        # is not skipped either: a record the read cannot parse makes the whole
+        # read unreadable (None), so a dropped review can never pass as absent.
         monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "null\n" + _reviews_jsonl(HEAD))
-        assert _mod._latest_codex_reviewed_sha("5") == HEAD
+        assert _mod._latest_codex_reviewed_sha("5") is None
 
 
 class TestPostReviewDeltaClassify:
@@ -3668,6 +3669,28 @@ class TestReplyWrapperIsNoReview:
         self._head(monkeypatch, _review(HEAD, body=_REAL_BODY))
         assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
         assert _mod._FRESHNESS_PASS.get("reason") == "current"
+
+    @pytest.mark.parametrize("sep", ["\u0085", "\u2028", "\u2029"])
+    def test_a_real_review_whose_body_holds_a_line_separator_still_counts(
+        self, monkeypatch, sep
+    ):
+        """Codex 4728176387: gh emits these separators literally inside the JSON
+        string; splitting the JSONL on them dropped the whole review."""
+        record = json.dumps(
+            {"login": _CODEX, "commit_id": HEAD, "state": "COMMENTED",
+             "body": f"{_REAL_BODY}{sep}tail"},
+            ensure_ascii=False,
+        )
+        assert sep in record
+        self._head(monkeypatch, record)
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+
+    @pytest.mark.parametrize("bad", ['{"login": "x", "commit_id"', "[1, 2]"])
+    def test_a_record_that_does_not_parse_makes_the_read_unreadable(self, monkeypatch, bad):
+        """CodeRabbit 4728192393: a skipped record could drop a dismissed review and
+        lift its veto; an unparseable line makes the whole read unknown instead."""
+        self._head(monkeypatch, _review(HEAD, state="DISMISSED"), bad)
+        assert _mod._codex_reviews("1") is None
 
     @pytest.mark.parametrize("state", ["APPROVED", "CHANGES_REQUESTED"])
     def test_an_empty_body_verdict_still_counts(self, monkeypatch, state):

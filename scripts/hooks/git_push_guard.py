@@ -5826,16 +5826,21 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
         except Exception:
             return None
     records: list[dict] = []
-    for line in (raw or "").splitlines():
+    # Split on "\n" only, as _fetch_comments_paged does: the body is projected now
+    # (#5069), and str.splitlines() also breaks on U+0085 and other separators gh
+    # emits literally inside a JSON string, which would drop the whole review.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
+        # A record that does not parse is an unreadable read, never a skipped one:
+        # dropping it could lift a dismissed review's veto (CodeRabbit, #5150).
         try:
             obj = json.loads(line)
         except Exception:
-            continue
+            return None
         if not isinstance(obj, dict):
-            continue
+            return None
         login = obj.get("login") or ""
         utype = obj.get("type")
         if not isinstance(utype, str):
@@ -5862,9 +5867,8 @@ def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
-    review vouches for NO commit); the escalation counter COUNTS them (a
-    dismissed round already RAN and consumed the review budget — #1385 round-5:
-    3 dismissed rounds must still trip the 3-round cap). Uses GitHub's
+    review vouches for NO commit). The round counter does not read this: it
+    counts rounds from review_budget's own query, dismissed ones included. Uses GitHub's
     authoritative per-review ``commit_id`` (immune to prefix grinding); the
     ``/pulls/N/reviews`` endpoint returns reviews oldest-first. Tests inject via
     ``_TEST_GH_CODEX_REVIEWS`` (one JSON object per line: ``{login,
@@ -9984,8 +9988,7 @@ def _scheduled_gate_applies(repo: str | None) -> bool:
 def _parse_scheduled_jsonl(raw: str | None) -> list[dict]:
     """Parse the ``{login, author_association, body}`` JSONL shape into a list of
     dicts, SKIPPING any malformed/non-object line (fail-closed: a dropped line can
-    only make a marker go UNSEEN → a false block, never a false pass). Mirrors
-    ``_codex_reviews``' per-line tolerance."""
+    only make a marker go UNSEEN → a false block, never a false pass)."""
     rows: list[dict] = []
     for line in (raw or "").splitlines():
         line = line.strip()
