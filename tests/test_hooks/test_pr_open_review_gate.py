@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1506,6 +1507,12 @@ class TestSpecCheck:
         # The prompt names no spec, so only the parsed verdict can refuse.
         _agent(box, prompt="Review the branch.", text="**Spec Check: CONTRADICTS x-design.md**")
         assert _srun(box).returncode == 2
+        # Only a parsed bold CLEAN opens: unparsed, AM-28 would read it as malformed.
+        _agent(box, prompt=HERE, text="**Spec Check: CLEAN x-design.md**", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 0, done.stderr
 
     def test_a_body_naming_a_spec_needs_its_verdict(self, box):
         _agent(box, text="All good.")  # names no spec, prints no verdict
@@ -1576,7 +1583,6 @@ class TestSpecCheck:
                 ("a1", CONTRA, NAMED),
                 ("a2", "Spec check: CLEAN ~/.genesis/output/specs/x-design.md", HERE),
             ],
-            [("a1", "Spec check: CONTRADICTS x-design.md\nthen more text", "Review.")],
             [("a1", "DONE", NAMED), ("a2", "Spec check: NOT GIVEN x-design.md", "Review.")],
             [("a1", "DONE", BOTH), ("a2", "Spec check: CLEAN x-design.md", BOTH)],
         ],
@@ -1584,7 +1590,6 @@ class TestSpecCheck:
             "newer-clean",
             "unreadable-then-clean",
             "normalized-name",
-            "mid-message",
             "not-given-names-it",
             "verdict-clears-its-prompt",
         ],
@@ -1628,20 +1633,6 @@ class TestSpecCheck:
         _ended(box, "agent-a2", 1_000_001)
         assert _srun(box).returncode == 2
 
-    def test_an_unjudgeable_create_owes_the_departure_yes_not_the_waiver(self, box):
-        _agent(box, prompt=NAMED, text=CONTRA)
-        cmd = f'gh pr create --title "t" --body "b" --bogus-flag x {SIGIL}'
-        done = _srun(box, cmd)
-        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
-        done = _srun(box, f"{cmd} departure-approved")
-        assert done.returncode == 0, done.stderr
-        assert sorted(r["sigil"] for r in _rows(box)) == ["departure-approved", "pr-review-waived"]
-
-    def test_an_unjudgeable_create_with_no_spec_run_keeps_todays_answer(self, box):
-        _agent(box, text="All good.")
-        cmd = f'gh pr create --title "t" --body "b" --bogus-flag x {SIGIL}'
-        assert _srun(box, cmd).returncode == 0
-
     @pytest.mark.parametrize(
         "cmd",
         [
@@ -1660,28 +1651,73 @@ class TestSpecCheck:
 
     BOGUS = 'gh pr create --title "t" --body "b" --bogus-flag x'
 
-    def test_an_unjudgeable_create_says_the_spec_check_first(self, box):
-        _agent(box, prompt=NAMED, text=CONTRA)
-        done = _srun(box, self.BOGUS)
-        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+    def _bogus_with_spec(self, box):
+        return _body_file(box, "Spec: x-design.md\n").replace(
+            "--body-file", "--bogus-flag x --body-file"
+        )
 
-    def test_an_unjudgeable_create_with_a_spec_named_run_and_no_verdict(self, box):
-        _agent(box, prompt=NAMED, text="DONE")
-        assert _srun(box, f"{self.BOGUS} {SIGIL}").returncode == 2
-        done = _srun(box, f"{self.BOGUS} {SIGIL} departure-approved")
+    def test_an_unjudgeable_create_is_not_held_by_an_unrelated_review(self, box):
+        """AM-30: with no Spec: line, a CONTRADICTS elsewhere in the session does not hold it."""
+        _agent(box, prompt=NAMED, text=CONTRA)
+        assert _srun(box, f"{self.BOGUS} {SIGIL}").returncode == 0
+        _agent(box, prompt=NAMED, text="DONE", name="agent-a2")
+        assert _srun(box, f"{self.BOGUS} {SIGIL}").returncode == 0
+
+    def test_an_unjudgeable_create_whose_spec_contradicts_needs_the_departure_yes(self, box):
+        _agent(box, prompt=NAMED, text=CONTRA)
+        cmd = self._bogus_with_spec(box)
+        done = _srun(box, f"{cmd} {SIGIL}")
+        assert done.returncode == 2 and DEPART in done.stderr
+        done = _srun(box, f"{cmd} {SIGIL} departure-approved")
         assert done.returncode == 0, done.stderr
         labels = sorted((r["sigil"], r["waived"]) for r in _rows(box))
         assert labels == [
-            ("departure-approved", "spec-unverified"),
+            ("departure-approved", "spec-departure"),
             ("pr-review-waived", "pr-open-review"),
         ]
 
-    def test_an_unjudgeable_create_still_reads_its_spec_line(self, box):
-        cmd = _body_file(box, "Spec: x-design.md\n").replace(
-            "--body-file", "--bogus-flag x --body-file"
-        )
-        done = _srun(box, f"{cmd} {SIGIL}")
+    def test_an_unjudgeable_create_whose_spec_has_no_verdict_is_refused(self, box):
+        _agent(box, prompt=NAMED, text="DONE")
+        done = _srun(box, f"{self._bogus_with_spec(box)} {SIGIL} departure-approved")
         assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
+
+    def test_a_verdict_written_mid_message_is_unverifiable(self, box):
+        """AM-31 (from AM-28): only the last line is a verdict, and a misplaced one refuses."""
+        _agent(box, prompt="Review.", text="Spec check: CONTRADICTS x-design.md\nthen more text")
+        done = _srun(box)
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+    def test_a_malformed_verdict_line_is_unverifiable(self, box):
+        """AM-28: a review whose last line tries a verdict and fails is not silently dropped."""
+        _agent(box, prompt="Review the branch.", text="Spec check: CONTRADICTS")
+        done = _srun(box)
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        _agent(box, prompt="Review the branch.", text="Spec check: NOT GIVEN", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        assert _srun(box).returncode == 0
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "**Spec:** x-design.md",
+            "**Spec**: x-design.md",
+            "- Spec: x-design.md",
+            "spec: x-design.md",
+            "* Spec: x-design.md",
+            "> Spec: x-design.md",
+        ],
+    )
+    def test_common_spec_label_forms_are_read(self, box, line):
+        """AM-29."""
+        _agent(box, text="All good.")
+        done = _srun(box, _body_file(box, f"What.\n{line}\n"))
+        assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
+
+    def test_a_spec_path_with_a_line_number_in_a_prompt_is_named(self, box):
+        """W3: the linear prompt scan still finds `<folder>/x-design.md:12`."""
+        _agent(box, prompt="See ~/.genesis/output/specs/x-design.md:12 for the rule.", text="DONE")
+        assert _srun(box).returncode == 2
 
     def test_a_slice_spec_line_is_not_a_spec(self, box):
         _agent(box, text="All good.")
@@ -1698,18 +1734,122 @@ class TestSpecCheck:
         done = _srun(box, cmd, extra_env=env)
         assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
 
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "@~/.genesis/output/specs/x-design.md",
+            "**~/.genesis/output/specs/x-design.md**",
+            "~/.genesis/output/specs/x-design.md#s6",
+        ],
+    )
+    def test_a_spec_path_inside_a_marked_up_word_is_named(self, box, spelling):
+        """SF-1: the scan finds the folder anywhere in a word."""
+        _agent(box, prompt=f"Review against {spelling} please.", text="DONE")
+        assert _srun(box).returncode == 2
 
-def test_a_read_past_the_budget_leaves_the_spec_check_unverified(tmp_path, monkeypatch):
-    """AM-25: when the records cannot be read in time, only the departure yes opens it."""
-    monkeypatch.syspath_prepend(str(HOOK.parent))
-    spec = importlib.util.spec_from_file_location("pr_gate_budget", HOOK)
-    gate = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gate)
-    transcript = tmp_path / "s.jsonl"
-    transcript.write_text("{}\n")
-    agents = tmp_path / "s" / "subagents"
-    agents.mkdir(parents=True)
-    (agents / "agent-a.meta.json").write_text('{"agentType": "genesis-architect"}')
-    monkeypatch.setattr(gate, "_deadline", gate.time.monotonic() - 1)
-    verdict = gate._spec_fallback(str(transcript))
-    assert verdict is not None and verdict.unverified
+    def test_the_first_spec_naming_line_counts_not_the_first_spec_line(self, box):
+        """SF-2: an earlier `Spec: none` does not hide the real line."""
+        _agent(box, text="All good.")
+        done = _srun(box, _body_file(box, "Spec: none\nSpec: x-design.md\n"))
+        assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
+
+    def test_an_unjudgeable_create_takes_the_newest_verdict(self, box):
+        """SF-3: in the fallback a newer CLEAN replaces an older CONTRADICTS (AM-30)."""
+        _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, f"{self._bogus_with_spec(box)} {SIGIL}")
+        assert done.returncode == 0, done.stderr
+
+    def test_an_unjudgeable_create_whose_spec_is_clean_gives_todays_answer(self, box):
+        """L-6: a CLEAN for the body's spec leaves the review waiver as the way through."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
+        assert _srun(box, f"{self._bogus_with_spec(box)} {SIGIL}").returncode == 0
+
+    def test_an_unjudgeable_create_with_an_unreadable_body(self, box):
+        """AM-33: refused when a spec-named run exists, today's answer otherwise."""
+        cmd = f'gh pr create --title "t" --body "$BODY" --bogus-flag x {SIGIL}'
+        _agent(box, text="All good.", name="agent-plain")
+        assert _srun(box, cmd).returncode == 0
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-spec")
+        done = _srun(box, cmd)
+        assert done.returncode == 2 and "could not read the PR body" in done.stderr
+
+
+def test_a_read_past_the_budget_needs_the_departure_yes(box):
+    """AM-25 and AM-27: a spent budget refuses with the spec check, the review waiver does not
+    clear it, and the departure yes is logged as spec-unverified."""
+    runner = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import pr_open_review_gate as g; "
+        "g._BUDGET_S = -1.0; from hook_input import run_guard; run_guard(g.main, 'pr_open_review_gate')"
+    )
+
+    def run(cmd):
+        env = {
+            **os.environ,
+            "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+            "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
+        }
+        env.pop("GENESIS_CC_SESSION", None)
+        payload = {
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+            "cwd": str(box.wt),
+            "session_id": "s1",
+            "transcript_path": str(box.transcript),
+        }
+        return subprocess.run(
+            [sys.executable, "-c", runner, str(HOOK.parent)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=box.tmp,
+        )
+
+    done = run(f"{CREATE} {SIGIL}")
+    assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+    done = run(f"{CREATE} {SIGIL} departure-approved")
+    assert done.returncode == 0, done.stderr
+    labels = sorted((r["sigil"], r["waived"]) for r in _rows(box))
+    assert labels == [
+        ("departure-approved", "spec-unverified"),
+        ("pr-review-waived", "pr-open-review"),
+    ]
+
+
+def test_a_read_that_blocks_past_the_budget_is_stopped(box):
+    """SF-5 (W3): the alarm ends a blocked read as AM-25, not as a hung hook."""
+    _agent(box)
+    runner = (
+        "import sys, time; sys.path.insert(0, sys.argv[1]); import pr_open_review_gate as g; "
+        "real = g._first_line\n"
+        "def slow(path):\n    time.sleep(30)\n    return real(path)\n"
+        "g._first_line = slow; g._BUDGET_S = 0.5\n"
+        "from hook_input import run_guard; run_guard(g.main, 'pr_open_review_gate')"
+    )
+    env = {
+        **os.environ,
+        "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
+    }
+    env.pop("GENESIS_CC_SESSION", None)
+    payload = {
+        "tool_name": "Bash",
+        "tool_input": {"command": f"{CREATE} {SIGIL}"},
+        "cwd": str(box.wt),
+        "session_id": "s1",
+        "transcript_path": str(box.transcript),
+    }
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-c", runner, str(HOOK.parent)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=box.tmp,
+    )
+    assert time.monotonic() - started < 15, "the alarm did not stop the blocked read"
+    assert done.returncode == 2 and "could not verify the spec check" in done.stderr

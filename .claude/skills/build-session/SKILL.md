@@ -2123,8 +2123,12 @@ run's verdict names that spec, or a newer run whose prompt names it prints any v
 `CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
 be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
 `--body` with no `$` or backtick). `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt, and a create the
-gate cannot judge while such a run exists opens only with `# departure-approved`.
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
+run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
+ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the
+records cannot be read in time, it needs `# departure-approved` together with
+`# pr-review-waived`, since no review was verified either.
 
 **Not covered:** Codex CLI sessions (they do not run these hooks), a normal dispatched
 session (it runs outside any repo, so repo hooks never load), the server-side openers

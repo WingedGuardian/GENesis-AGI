@@ -31,10 +31,15 @@ THE SPEC CHECK has its own axioms.
     A spec-named run with no verdict, a ``Spec:`` line with no verdict, or an unreadable
     body when a spec-named run exists is refused, and no sigil clears it: a reviewer run
     clears the first two, a readable body (``--body-file`` or a quoted heredoc) the third. A
-    CONTRADICTS is replaced only by a run whose prompt names this branch or worktree. A
-    create that cannot be judged ("could not verify"), or whose records cannot be read in
-    time, while any architect run ends CONTRADICTS or names a spec without a verdict, opens
-    only with ``# departure-approved``: ``# pr-review-waived`` never skips the spec.
+    CONTRADICTS is replaced only by a run whose prompt names this branch or worktree. A run
+    whose message mentions ``Spec check:`` but does not end on a valid verdict is "could not
+    verify" until a newer run prints one (AM-28, AM-32; an unreadable record stays no evidence
+    either way). A create that cannot be judged ("could not verify") is tied to a review only
+    through its body's ``Spec:`` line (AM-30);
+    when its body cannot be read either, any spec-named run refuses it (AM-33). When the
+    records cannot be read in time, it needs ``# departure-approved`` together with
+    ``# pr-review-waived`` (AM-25), since no review was verified either.
+    ``# pr-review-waived`` never skips the spec.
 
 WHY NOTHING IS STORED. Everything needed already exists when the question is asked, so
 this adds no marker, no receipt and nothing to retire. The threat model is autopilot,
@@ -83,6 +88,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -146,7 +152,14 @@ _VERDICT = re.compile(r"spec check:\s*(clean|contradicts|not given)(?:\s+(\S+))?
 #: A line of the reviewer's final message that reports a material contradiction.
 _CONTRADICTS_LINE = re.compile(r"(?:- |\*\*)?contradicts:", re.IGNORECASE)
 #: A PR body's `Spec:` line, whose first word names the spec.
-_BODY_SPEC = re.compile(r"^Spec:[ \t]*(\S+)", re.MULTILINE)
+_BODY_SPEC = re.compile(
+    r"^[ \t]*(?:[-*>][ \t]+)?(?:\*\*)?spec(?:\*\*)?:(?:\*\*)?[ \t]*(\S+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+#: The rest of a spec path after its folder, up to the `.md` that ends it.
+_SPEC_TAIL = re.compile(r"([^\s`'\"<>()*|#\[\]]+?\.md)(?![\w.-])")
+#: Splits a prompt into the words a path can be (W3: linear, unlike a pattern search).
+_PROMPT_SPLIT = re.compile(r"[\s`'\"<>()\[\]]+")
 _BODY_OPTIONS = frozenset({"-b", "--body", "-F", "--body-file"})
 
 #: The whole word pair, read through `mentions` as `git_push_guard` reads it: a word split
@@ -243,6 +256,12 @@ class _Unverifiable(Exception):
     )
 
 
+class _BudgetSpent(_Unverifiable):
+    """The hook's time budget ran out (AM-25: the departure yes, with the review waiver)."""
+
+    remedy = "Retry the create: a spent budget is usually a slow moment, not a lasting state."
+
+
 class _RecordsUnreadable(_Unverifiable):
     """The session's subagent records could not be read. A readable finished reviewer settles it."""
 
@@ -258,7 +277,7 @@ def _time_left() -> float:
         return _GIT_TIMEOUT_S
     left = _deadline - time.monotonic()
     if left <= 0:
-        raise _Unverifiable("the check ran past the hook's time budget")
+        raise _BudgetSpent("the check ran past the hook's time budget")
     return left
 
 
@@ -514,6 +533,7 @@ class SpecState(NamedTuple):
     verdicts: dict[str, tuple[str, list[str]]]  # name -> (CLEAN|CONTRADICTS, Contradicts lines)
     unreadable: frozenset[str]  # named in a prompt; the newest such run printed no verdict
     spec_named: bool  # any run named a spec or gave a verdict naming one
+    malformed: bool = False  # AM-28: the newest such run's verdict line could not be read
 
 
 def _spec_name(word: str) -> str | None:
@@ -551,10 +571,14 @@ def _spec_folders() -> tuple[str, ...]:
 
 def _prompt_specs(prompt: str) -> frozenset[str]:
     """The spec files a reviewer's first prompt names under the spec folder."""
+    folders = tuple(folder + "/" for folder in _spec_folders())
     names = set()
-    for folder in _spec_folders():
-        for match in re.finditer(re.escape(folder) + r"/([^\s`'\"<>()]+?\.md)(?![\w.-])", prompt):
-            names.add(os.path.basename(match.group(1)))
+    for word in _PROMPT_SPLIT.split(prompt):
+        for folder in folders:
+            at = word.find(folder)  # also inside `@path`, `**path**`, `file://path`
+            match = _SPEC_TAIL.match(word, at + len(folder)) if at >= 0 else None
+            if match:
+                names.add(os.path.basename(match.group(1)))
     return frozenset(names)
 
 
@@ -578,6 +602,7 @@ def spec_check_state(
     base_branch: str | None = None,
     *,
     tied_only: bool = True,
+    newest_wins: bool = False,
 ) -> SpecState:
     """The `Spec check:` verdicts of this session's finished, tied `genesis-architect` runs.
 
@@ -592,7 +617,7 @@ def spec_check_state(
     ``tied_only=False`` reads every finished architect run, for a create whose branch
     could not be established.
     """
-    empty = SpecState({}, frozenset(), False)
+    empty = SpecState({}, frozenset(), False, False)
     if not transcript_path or not transcript_path.endswith(".jsonl"):
         return empty  # has_reviewer_evidence has already refused this
     agents = Path(transcript_path[: -len(".jsonl")]) / "subagents"
@@ -612,7 +637,10 @@ def spec_check_state(
             with open(meta) as f:
                 if json.loads(f.read(_META_MAX)).get("agentType") != _ARCHITECT:
                     continue
-            transcript = meta.with_name(meta.name[: -len(".meta.json")] + ".jsonl")
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue  # not known to be an architect run
+        transcript = meta.with_name(meta.name[: -len(".meta.json")] + ".jsonl")
+        try:
             first = _first_line(transcript)
             prompt = _prompt_text(first)
             if tied_only and not _tied(
@@ -629,17 +657,21 @@ def spec_check_state(
             )
             runs.append((transcript.stat().st_mtime, prompt, _message_text(message), here))
         except (OSError, ValueError, AttributeError, TypeError):
-            continue  # one unreadable record is not evidence either way
+            continue  # one unreadable record is not evidence either way (AM-32)
     verdicts: dict[str, tuple[str, list[str]]] = {}
     unreadable: set[str] = set()
     named = False
+    malformed = False
     for _ended, prompt, text, here in sorted(runs, key=lambda run: run[0]):
         specs = _prompt_specs(prompt)
         verdict = _verdict(text)
         named = named or bool(specs)
         if verdict is None:
             unreadable |= specs
+            if "spec check:" in text.lower():
+                malformed = True  # AM-28: a verdict line that does not parse
             continue
+        malformed = False  # AM-28: a newer valid verdict
         grade, name = verdict
         unreadable -= specs  # AM-24: a valid verdict answers every spec its prompt names
         if name is None:
@@ -648,27 +680,30 @@ def spec_check_state(
         unreadable.discard(name)
         if grade == "NOT GIVEN":
             continue
-        if grade == "CLEAN" and not here and verdicts.get(name, ("",))[0] == "CONTRADICTS":
+        replaces = here or newest_wins
+        if grade == "CLEAN" and not replaces and verdicts.get(name, ("",))[0] == "CONTRADICTS":
             continue  # AM-23: a run that may have read another diff does not clear it
         lines = [ln.strip() for ln in text.splitlines() if _CONTRADICTS_LINE.match(ln.strip())]
         verdicts[name] = (grade, lines if grade == "CONTRADICTS" else [])
-    return SpecState(verdicts, frozenset(unreadable), named)
+    return SpecState(verdicts, frozenset(unreadable), named, malformed)
 
 
 def _body_spec(body: str) -> str | None:
-    """The spec a PR body's `Spec:` line names, normalized as a verdict's is."""
-    match = _BODY_SPEC.search(body)
-    if match is None:
-        return None
-    word = match.group(1).strip("`'\"").rstrip(".,;:!?)`'\"")
-    if word.endswith(".md"):
-        return _spec_name(word)
-    # AM-26: a bare name counts only when that spec exists, so a `Spec: <slug> T-<n>` slice
-    # line (piv-slice-epic) is not read as a spec.
-    name = _spec_name(word + ".md")
+    """The spec a PR body's first spec-naming `Spec:` line names, normalized as a verdict's is."""
     home = os.environ.get("GENESIS_HOME") or "~/.genesis"
     folder = os.path.join(os.path.expanduser(home), "output", "specs")
-    return name if name and os.path.isfile(os.path.join(folder, name)) else None
+    for match in _BODY_SPEC.finditer(body):
+        word = match.group(1).strip("`'\"").rstrip(".,;:!?)`'\"")
+        if word.endswith(".md"):
+            name = _spec_name(word)
+        else:
+            # AM-26: a bare name counts only when that spec exists, so a `Spec: <slug> T-<n>`
+            # slice line (piv-slice-epic) is not read as a spec.
+            name = _spec_name(word + ".md")
+            name = name if name and os.path.isfile(os.path.join(folder, name)) else None
+        if name:
+            return name
+    return None
 
 
 class _CreateFlags(NamedTuple):
@@ -999,6 +1034,12 @@ class SpecVerdict(NamedTuple):
     unverified: bool = False
 
 
+_UNREADABLE_BODY = (
+    "BLOCKED: could not read the PR body: pass it with --body-file or a quoted heredoc. "
+    "This session has a spec-named review, so the body's `Spec:` line must be readable."
+)
+
+
 def _no_verdict_refusal(named: str) -> str:
     return (
         f"BLOCKED: the PR body says `Spec: {named}`, and no finished `genesis-architect` "
@@ -1008,23 +1049,35 @@ def _no_verdict_refusal(named: str) -> str:
 
 
 def _spec_fallback(transcript: str, body: str | None = None) -> SpecVerdict | None:
-    """For a create that could not be judged: what any finished architect run says (AM-25).
+    """For a create that could not be judged, for a reason other than the budget (AM-30).
 
-    The branch is unknown here, so every finished ``genesis-architect`` run of the session
-    counts. A CONTRADICTS, a spec named with no verdict, or a read past the time budget
-    makes the spec check unverified."""
-    try:
-        state = spec_check_state(transcript, "", None, None, tied_only=False)
-    except _Unverifiable:
-        return SpecVerdict(None, [], True)
+    The branch is unknown here, so only the body's `Spec:` line ties a review to the
+    create, and the newest verdict for that spec decides: none refuses, a CONTRADICTS needs
+    the departure yes. A body that cannot be read refuses when any finished architect run
+    named a spec (AM-33). Otherwise today's answer stands."""
     named = _body_spec(body) if body is not None else None
-    if named is not None and state.verdicts.get(named, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
-        return SpecVerdict(_no_verdict_refusal(named), [])
-    found = [g for g, _lines in state.verdicts.values() if g == "CONTRADICTS"]
-    if not (state.unreadable or found):
+    if body is not None and named is None:
         return None
-    lines = [ln for g, got in state.verdicts.values() if g == "CONTRADICTS" for ln in got]
-    return SpecVerdict(None, lines, True)
+    try:
+        state = spec_check_state(transcript, "", None, None, tied_only=False, newest_wins=True)
+    except _BudgetSpent:
+        return SpecVerdict(None, [], True)  # AM-25
+    except _Unverifiable:
+        if named is None:
+            return None  # no Spec: line to check, and the records say nothing either way
+        return SpecVerdict(
+            f"BLOCKED: could not verify the spec check for `Spec: {named}`: this session's "
+            "subagent records could not be listed.",
+            [],
+        )
+    if named is None:  # AM-33: the body could not be read
+        return SpecVerdict(_UNREADABLE_BODY, []) if state.spec_named else None
+    grade, lines = state.verdicts.get(named, ("", []))
+    if grade == "CONTRADICTS":
+        return SpecVerdict(None, lines)
+    if grade != "CLEAN":
+        return SpecVerdict(_no_verdict_refusal(named), [])
+    return None
 
 
 def _spec_verdict(state: SpecState, body: str | None) -> SpecVerdict | None:
@@ -1035,14 +1088,16 @@ def _spec_verdict(state: SpecState, body: str | None) -> SpecVerdict | None:
             f"spec named ({names}). Its last line must be the `Spec check:` verdict.",
             [],
         )
+    if state.malformed:
+        return SpecVerdict(
+            "BLOCKED: could not verify the spec check: a finished `genesis-architect` review's "
+            "message mentions `Spec check:` but does not end on a valid verdict. Re-run "
+            "it so it ends on the verdict line.",
+            [],
+        )
     if body is None:
         if state.spec_named:
-            return SpecVerdict(
-                "BLOCKED: could not read the PR body: pass it with --body-file or a quoted "
-                "heredoc. This session has a spec-named review, so the body's `Spec:` line "
-                "must be readable.",
-                [],
-            )
+            return SpecVerdict(_UNREADABLE_BODY, [])
         return None
     named = _body_spec(body)
     if named is not None and state.verdicts.get(named, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
@@ -1068,15 +1123,12 @@ def _departure_refusal(head: str, lines: list[str]) -> str:
 
 
 def _unverified_refusal(head: str, lines: list[str]) -> str:
-    listed = "\n".join(lines)
     return (
-        f"BLOCKED: could not verify the spec check for '{head}': this create could not be "
-        "judged, and this session holds a `genesis-architect` run that ends `Spec check: "
-        "CONTRADICTS` or names a spec without a verdict (or the records could not be read "
-        "in time)." + (f" The material lines:\n{listed}" if listed else "") + "\n"
-        "`# pr-review-waived` does not clear this. Fix what made the create unjudgeable and "
-        f"retry, or, on the owner's yes to a question prompt, append `# {DEPARTURE_SIGIL}` "
-        "(logged). A dispatched session cannot use it."
+        f"BLOCKED: could not verify the spec check for '{head}': the session's review records "
+        "could not be read within the hook's time budget. `# pr-review-waived` alone does not "
+        "clear this. Retry; or, on the owner's yes to a question prompt, append "
+        f"`# {SIGIL} {DEPARTURE_SIGIL}` (both: no review could be verified either; logged). A "
+        "dispatched session cannot use it."
     )
 
 
@@ -1136,6 +1188,8 @@ def _judge(
         state = spec_check_state(str(transcript or ""), head, tied_dir, worktree, remotes, base)
         _time_left()
         spec = _spec_verdict(state, _create_body(cmd, segs, seg, cwd))
+    except _BudgetSpent as exc:
+        return True, head, f"{exc}.\n{exc.remedy}", SpecVerdict(None, [], True)  # AM-25
     except _Unverifiable as exc:
         transcript = payload.get("transcript_path") if isinstance(payload, dict) else None
         return (
@@ -1202,6 +1256,20 @@ def _refuse(text: str) -> int:
     return 2
 
 
+def _judge_in_budget(guard, segs, seg, cmd, payload, canonical):
+    """``_judge``, where a budget alarm landing outside its ``try`` still reads as AM-25."""
+    try:
+        return _judge(guard, segs, seg, cmd, payload, canonical)
+    except _BudgetSpent as exc:
+        return True, "this branch", f"{exc}.\n{exc.remedy}", SpecVerdict(None, [], True)
+
+
+def _on_budget_alarm(_signum, _frame):
+    """W3: a read blocked past the budget ends as "could not verify". It stops an
+    interruptible block (a FIFO, a FUSE mount); an uninterruptible (D-state) read is not."""
+    raise _BudgetSpent("the check ran past the hook's time budget")
+
+
 def main() -> int:
     global _deadline
     _deadline = time.monotonic() + _BUDGET_S
@@ -1232,9 +1300,17 @@ def main() -> int:
             "creates, too many to judge in time. Run them separately."
         )
     waived: list[tuple[str, str | None]] = []
-    departed: list[tuple[str, str | None]] = []
-    for seg in creates:
-        needed, head, reason, spec = _judge(guard, segs, seg, cmd, payload, canonical)
+    departed: list[tuple[str, str | None, bool]] = []
+    previous = signal.signal(signal.SIGALRM, _on_budget_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(_deadline - time.monotonic(), 0.01))
+    try:
+        judged = [
+            (seg, *_judge_in_budget(guard, segs, seg, cmd, payload, canonical)) for seg in creates
+        ]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    for seg, needed, head, reason, spec in judged:
         if spec is not None and spec.refusal:
             return _refuse(spec.refusal)  # no sigil clears it
         if (
