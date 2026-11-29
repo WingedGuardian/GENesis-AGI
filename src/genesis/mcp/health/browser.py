@@ -2464,6 +2464,11 @@ async def _no_stall(
     return result
 
 
+def _types_key_by_key() -> bool:
+    """Whether _human_type sends keystrokes (Camoufox, remote) or fills atomically."""
+    return _is_camoufox_active() or _is_remote_active()
+
+
 async def _human_type(page, selector: str, value: str) -> None:
     """Type text character-by-character with human-like timing.
 
@@ -2478,7 +2483,7 @@ async def _human_type(page, selector: str, value: str) -> None:
     Chromium fallback (dev/test): atomic page.fill() (no delay overhead).
     """
     layer = _layer_of(page)
-    if not _is_camoufox_active() and not _is_remote_active():
+    if not _types_key_by_key():
         await _no_stall(page.fill(selector, value, timeout=10000), "fill", layer)
         return
 
@@ -3737,6 +3742,11 @@ _REFUSE_NEWLINE = (
 # own is named by its host's aria-label or title (never the host's whole text,
 # which for a component that wraps an app is the page's).
 _LABEL_FN = r"""
+// Every control a click or key press acts through. The label's own ancestor
+// lookup, the click target's checks and the controls inside an exempt target
+// all read this one list, so a role cannot be missing from one of them.
+const CLICKABLE = 'button, a[href], [role=button], [role=link], [role=menuitem], '
+  + 'input[type=submit], input[type=button], input[type=image]';
 function label(n) {
   if (!n) return '';
   const words = (x) => {
@@ -3762,9 +3772,32 @@ function label(n) {
     if (x.querySelectorAll) for (const img of x.querySelectorAll('img[alt]')) parts.push(img.alt);
     return parts.join(' ');
   };
-  const host = n.closest && n.closest('button, a, [role=button], label');
+  // Every control around n names it, not only the nearest: a click on an inner
+  // menu item also activates the button it sits in (owner, 2026-11-28). When n is
+  // itself a control, each one around it gives only its name; when n is text or
+  // an icon, the nearest is read whole and the ones further out by name. An
+  // anchor with no href still frames its text, and a label names its control.
+  // closest() stops at the shadow root, as the rest of this walk does.
+  const named = (x) => {
+    const parts = ['aria-label', 'title'].map((a) => x.getAttribute(a) || '');
+    const ids = x.getAttribute('aria-labelledby');
+    if (ids) for (const id of ids.split(/\s+/)) {
+      const t = x.getRootNode().getElementById(id);
+      if (t) parts.push(words(t));
+    }
+    return parts.join(' ');
+  };
+  const around = [];
+  const sel = CLICKABLE + ', a, label';
+  let whole = !(n.matches && n.matches(CLICKABLE));
+  for (let x = n.closest && n.closest(sel); x; x = x.parentElement && x.parentElement.closest(sel)) {
+    if (x === n) continue;
+    around.push(whole ? of(x) : named(x));
+    // A bare <a> or <label> frames text but is not the nearest control.
+    if (x.matches(CLICKABLE)) whole = false;
+  }
   const root = n.getRootNode && n.getRootNode();
-  const mine = of(n) + (host && host !== n ? ' ' + of(host) : '');
+  const mine = [of(n), ...around].join(' ');
   if (!(root && root.host)) return mine;
   // A control with no readable text of its own (an icon button) is named by its
   // host. An icon-font ligature (add_shopping_cart) is letters that name nothing:
@@ -3791,18 +3824,27 @@ const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitemcheckbox
 _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   // isContentEditable is inherited, so a button or link (or a field inside one)
   // is still read: clicking it acts.
-  const CLICKABLE = 'button, a[href], [role=button], [role=link], [role=menuitem], '
-    + 'input[type=submit], input[type=button], input[type=image]';
   const clickable = el.closest && el.closest(CLICKABLE);
   // An exempt target is still read for the controls inside it: the humanized
   // click lands at a random point in 20-80% of the box (_PICK_POINT_JS), so
   // any of them can be what it hits.
   // Open shadow roots are walked as _SHADOW_FIND_JS walks them: the click point
   // follows into them.
+  // A button that submits its form is never a choice, whatever its role.
+  const submitsForm = (x) => x.form && ['submit', 'image'].includes(x.type);
+  const isChoice = (x) => {
+    if (submitsForm(x)) return false;
+    const xt = ((x.getAttribute && x.getAttribute('type')) || '').toLowerCase();
+    return ['SELECT', 'OPTION'].includes(x.tagName)
+      || (x.tagName === 'INPUT' && ['checkbox', 'radio'].includes(xt))
+      || CHOICE_ROLES.includes((x.getAttribute && x.getAttribute('role')) || '');
+  };
+  // A choice inside the target (a menu's checkbox item) is exempt as it is when
+  // clicked itself; a purchase control inside a choice is still its own control.
   const controlsInside = () => {
     const out = [];
     const visit = (root) => {
-      for (const c of root.querySelectorAll(CLICKABLE)) out.push(label(c));
+      for (const c of root.querySelectorAll(CLICKABLE)) if (!isChoice(c)) out.push(label(c));
       for (const x of root.querySelectorAll('*')) if (x.shadowRoot) visit(x.shadowRoot);
     };
     visit(el);
@@ -3822,17 +3864,16 @@ _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   const lab = !clickable && el.closest && el.closest('label');
   const target = (lab && lab.control) || el;
   if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return controlsInside();
-  const t = ((target.getAttribute && target.getAttribute('type')) || '').toLowerCase();
-  const choice = ['SELECT', 'OPTION'].includes(target.tagName)
-    || (target.tagName === 'INPUT' && ['checkbox', 'radio'].includes(t))
-    || CHOICE_ROLES.includes((target.getAttribute && target.getAttribute('role')) || '');
-  if (choice && !around(el) && !around(target)) return controlsInside();
+  if (isChoice(target) && !around(el) && !around(target)) return controlsInside();
   const inner = [];
   if (el.shadowRoot) {
     const walk = document.createTreeWalker(el.shadowRoot, NodeFilter.SHOW_TEXT);
     while (walk.nextNode()) inner.push(walk.currentNode.nodeValue);
   }
-  return label(el) + ' ' + inner.join(' ');
+  // A disabled control is not activated through its label.
+  const named = lab && lab.control && lab.control !== el && !lab.control.matches(':disabled')
+    ? ' ' + label(lab.control) : '';
+  return label(el) + named + ' ' + inner.join(' ');
 }"""
 # What _click_in_shadow_dom would click, read like a click target.
 _SHADOW_LABEL_JS = "\n        return el ? (" + _CONTROL_LABEL_JS + ")(el) : null;\n    }\n"
@@ -3855,6 +3896,9 @@ function submitOf(el) {
       || (e.tagName === 'BUTTON' && !e.getAttribute('type'))));
   // The browser submits through the first one in tree order.
   submits.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  // A disabled default activates nothing, and the browser does not move on to
+  // a later submit button (measured, Chromium).
+  if (submits[0] && submits[0].matches(':disabled')) return null;
   return submits[0] || null;
 }
 """
@@ -3899,8 +3943,12 @@ _FOCUSED_LABEL_JS = "(kind) => {" + _LABEL_FN + _SUBMIT_FN + _CHOICE_ROLES_JS + 
     return kind === 'enter' ? label(submitOf(el)) : '';
   }
   // Picking from a list or a menu never submits the form.
-  if (tag === 'SELECT' || CHOICE_ROLES.includes(role)) return '';
+  // A button that submits its form is not a choice, whatever its role.
+  const submits = el.form && ['submit', 'image'].includes(el.type);
+  if (tag === 'SELECT' || (CHOICE_ROLES.includes(role) && !submits)) return '';
   // Space activates only a button or a menu item; Enter also follows a link.
+  // The same controls as CLICKABLE, split by key (a reset input is kept: it
+  // submits nothing, and is never read as a purchase).
   const button = tag === 'BUTTON' || role === 'button' || role === 'menuitem'
     || (tag === 'INPUT' && ['button', 'submit', 'image', 'reset'].includes(type));
   if (kind === 'space' && !button) return '';
@@ -3988,6 +4036,8 @@ async def _relay_fill_refusal(page, selector: str, value: str) -> dict | None:
     """The refusal for a line break that would submit a purchase form, or None."""
     if not _relayed() or ("\n" not in value and "\r" not in value):
         return None
+    if not _types_key_by_key():
+        return None  # an atomic page.fill inserts the line break and presses no Enter
     try:
         text = await asyncio.wait_for(
             page.locator(selector).first.evaluate(_NEWLINE_SUBMIT_LABEL_JS), timeout=3.0
@@ -5077,7 +5127,7 @@ async def _impl_browser_press_key(key: str, count: int = 1) -> dict:
                 # Before every press: an Enter can move focus to the next control.
                 refusal = await _relay_key_refusal(page, key)
                 if refusal:
-                    return refusal
+                    return {**refusal, "pressed_before_refusal": i}
                 await page.keyboard.press(key)
             return {"pressed": key, "count": count, "url": page.url}
         except Exception as e:

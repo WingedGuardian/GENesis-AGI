@@ -217,8 +217,9 @@ async def test_a_relayed_submitting_key_press_on_a_purchase_form_is_refused(key,
     ],
 )
 async def test_a_relayed_line_break_is_refused_only_where_it_submits_a_purchase(
-    value, submits, refused
+    value, submits, refused, monkeypatch
 ):
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)  # typed key by key
     target = _Target(submits) if not isinstance(submits, Exception) else _Target(error=submits)
     with request_caller(RELAYED):
         result = await browser._relay_fill_refusal(_Page(target), "#f", value)
@@ -347,11 +348,14 @@ async def test_browser_press_key_checks_before_every_press(tool_page):
         result = await browser._impl_browser_press_key("Enter", count=2)
     assert result["code"] == "relay_purchase_refused"
     assert page.keyboard.press.await_count == 1
+    assert result["pressed_before_refusal"] == 1
 
 
 @pytest.mark.asyncio
 async def test_browser_fill_refuses_a_line_break_that_submits_a_purchase(tool_page, monkeypatch):
     from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)  # typed key by key
 
     fill = AsyncMock(return_value={"filled": "#f"})
     monkeypatch.setattr(browser, "_fill", fill)
@@ -448,6 +452,69 @@ def real_page():
         # A menu container is a choice, and its "Buy now" item is read (item 2).
         ("<ul role=menu><li role=menuitem>Buy now</li></ul>", "ul", True),
         ("<ul role=menu><li role=menuitemcheckbox>Subscribe</li></ul>", "ul", False),
+        # The control around the target names it, for every role a click acts on.
+        ("<div role=link aria-label='Buy now'><span>&rarr;</span></div>", "span", True),
+        ("<div role=menuitem aria-label='Buy now'><span>&rarr;</span></div>", "span", True),
+        ("<input type=submit value='Place order'>", "input", True),
+        # Every control around the target, not only the nearest (round-1 audit).
+        (
+            "<button aria-label='Buy now'><div role=menuitem><span id=t>&rarr;</span></div></button>",
+            "#t",
+            True,
+        ),
+        (
+            "<a href=# aria-label='Buy now'><span role=link><span id=t>&rarr;</span></span></a>",
+            "#t",
+            True,
+        ),
+        (
+            "<button aria-label='Save'><div role=menuitem><span id=t>Edit</span></div></button>",
+            "#t",
+            False,
+        ),
+        # A control inside a control: the outer ones give only their names.
+        ("<a href=#>Widget $9 Buy now <button id=t>Add to wishlist</button></a>", "#t", False),
+        # Text inside a control: the nearest is read whole, the rest by name.
+        ("<button>Buy now <span id=t>x</span></button>", "#t", True),
+        ("<button>Buy now <a><span id=t>x</span></a></button>", "#t", True),
+        ("<label for=b>Continue</label><button id=b>Buy now</button>", "label", True),
+        ("<label for=b>Continue</label><button id=b>Next</button>", "label", False),
+        ("<label for=b>Continue</label><button id=b disabled>Buy now</button>", "label", False),
+        # A button that submits its form is not a choice, whatever its role.
+        ("<form><button role=menuitemcheckbox>Buy now</button></form>", "button", True),
+        (
+            "<form><ul role=menu><li><button role=menuitemcheckbox>Buy now</button></li></ul></form>",
+            "ul",
+            True,
+        ),
+        (
+            "<form><ul role=menu><li><button type=button role=menuitemcheckbox>Buy now</button>"
+            "</li></ul></form>",
+            "ul",
+            False,
+        ),
+        (
+            "<ul role=menu><li><button role=menuitemcheckbox>Subscribe</button></li></ul>",
+            "ul",
+            False,
+        ),
+        (
+            "<ul role=menu><li><button role=menuitemcheckbox>Subscribe</button></li>"
+            "<li role=menuitem>Buy now</li></ul>",
+            "ul",
+            True,
+        ),
+        ("<button>Buy now <label><span id=t>x</span></label></button>", "#t", True),
+        (
+            "<div role=button aria-label='Card'><a href=#>Buy now <span id=t>x</span></a></div>",
+            "#t",
+            True,
+        ),
+        (
+            "<div role=button>Buy now plans <a href=#>Details <span id=t>x</span></a></div>",
+            "#t",
+            False,
+        ),
         # Still read: a choice inside a button or link, or a button in a label.
         ("<button>Buy now <input type=checkbox></button>", "input", True),
         ("<a href=#><span role=option>Checkout</span></a>", "span", True),
@@ -624,6 +691,20 @@ _COMBO = (
         (_COMBO.format(""), "#f", "enter", True),
         (_COMBO.format("aria-expanded=true aria-activedescendant=o"), "#f", "space", False),
         ("<div id=f role=link tabindex=0>Checkout</div>", "#f", "enter", True),
+        ("<form><button id=f role=menuitemcheckbox>Buy now</button></form>", "#f", "space", True),
+        ("<button id=f type=button role=menuitemcheckbox>Buy now</button>", "#f", "space", False),
+        (
+            "<form><input id=f><button disabled>Pay now</button><button>Save</button></form>",
+            "#f",
+            "enter",
+            False,
+        ),
+        (
+            "<form><input id=f><button disabled>Save</button><button>Pay now</button></form>",
+            "#f",
+            "enter",
+            False,
+        ),
         (
             "<ul id=f role=menu tabindex=0 aria-activedescendant=b><li id=b role=menuitem>Buy now</li></ul>",
             "#f",
@@ -769,3 +850,39 @@ def test_a_choice_is_read_through_the_shadow_roots_inside_it(real_page, html, pu
     real_page.set_content(_SLOTTED + html)
     text = real_page.locator("[role=option]").first.evaluate(browser._CONTROL_LABEL_JS)
     assert bool(browser._PURCHASE_WORDS.search(text)) is purchase
+
+
+def test_the_label_and_the_click_share_one_control_set():
+    """The ancestor that names a target and the controls a click acts on are one
+    list (Codex, #5167 round 1): a role missing from either lets a click through."""
+    assert "const CLICKABLE = " in browser._LABEL_FN
+    assert "const sel = CLICKABLE + " in browser._LABEL_FN
+    # Every control ancestor is read, not only the nearest (round-1 audit).
+    assert "x.parentElement.closest(sel)" in browser._LABEL_FN
+    for script in (browser._CONTROL_LABEL_JS, browser._FOCUSED_LABEL_JS):
+        assert script.count("const CLICKABLE = ") == 1
+    for role in ("[role=button]", "[role=link]", "[role=menuitem]", "input[type=submit]"):
+        assert role in browser._LABEL_FN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("per_key", "refused"), [(False, False), (True, True)])
+async def test_a_line_break_is_checked_only_where_the_fill_types_key_by_key(
+    per_key, refused, monkeypatch
+):
+    """Chromium's atomic page.fill inserts a line break and presses no Enter."""
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: per_key)
+    monkeypatch.setattr(browser, "_is_remote_active", lambda: False)
+    with request_caller(RELAYED):
+        result = await browser._relay_fill_refusal(_Page(_Target("Pay now")), "#f", "Alice\n")
+    assert (result is not None) is refused
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_before_any_press_says_none_went_through(tool_page):
+    page = tool_page(_tool_page())
+    with request_caller(RELAYED):
+        result = await browser._impl_browser_press_key("Enter", count=2)
+    assert result["code"] == "relay_purchase_refused"
+    assert result["pressed_before_refusal"] == 0
+    page.keyboard.press.assert_not_awaited()
