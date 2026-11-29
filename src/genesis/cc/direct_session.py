@@ -1026,6 +1026,9 @@ class DirectSessionRunner:
         self._closing = False
         # Managed sessions whose runner slot is held through finalization.
         self._managed_slots: set[str] = set()
+        # Managed runs whose child process spawned, kept in memory so a failed
+        # execution_started write cannot hide a launch from _finalize.
+        self._spawned_sessions: set[str] = set()
         self._protected_paths: object | None = None
         self._auditor: object | None = None
 
@@ -1315,6 +1318,7 @@ class DirectSessionRunner:
 
     def release_managed_slot(self, session_id: str) -> None:
         """Free the slot a managed run took, once its receipt is persisted."""
+        self._spawned_sessions.discard(session_id)
         if session_id in self._managed_slots:
             self._managed_slots.discard(session_id)
             self._semaphore.release()

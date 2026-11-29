@@ -85,9 +85,19 @@ leads the text. A retried finalization never queues a second alert.
 The alert is queued before the session's terminal status commits, at
 finalization and at boot alike, so a restart between the two cannot lose it.
 A failed insert is retried with the other finalization writes; at boot, an
-orphan whose alert cannot be queued stays active until the next boot.
+orphan whose alert cannot be queued stays active until the next boot. The idle
+reaper queues the same alert before it expires a relayed session. A session that
+was prepared but never launched sends none, at boot or from the reaper, since
+nothing ran.
 
-Every peer session, granted or not, is also told to look a name, address,
+The alert goes only by Telegram or email, never by the agent channel or a
+Discord webhook. When the alert channel is anything else, or has no adapter or
+recipient on the install, the alert goes by whichever of Telegram or email has
+one, and the log says so when neither does. Other alerts keep their channel. When the outbound content scan would block it, the alert is
+sent without the session's summary, and if that is still blocked, as a fixed
+line carrying only the session id.
+
+Every same-owner peer session, granted or not, is also told to look a name, address,
 account or fact up (`memory_recall`, `reference_lookup`) before refusing or
 doubting a request because it does not match what the session knows.
 
