@@ -15,8 +15,13 @@ the five ``## Verification`` answers for one labelled ``bug`` and created before
 ``FORM_EPOCH`` (the hook stamps the current time, so from the epoch a ``bug``
 create owes the Problem block too). The block names the
 missing section and numbers, shows the format, and points at ``python3
-scripts/premise_gate.py check <number>``. It asks for work, never for approval, so
-the agent can satisfy it alone.
+scripts/premise_gate.py check <number>``. It also BLOCKS a body with no summary
+ahead of its form, ``premise_gate.summary_short``: fewer than ``SUMMARY_MIN_CHARS``
+characters of rendered prose before its ``## Premise checks`` or ``##
+Verification`` section (owner, 2026-11-20: an issue opens with a plain-words
+summary; the form supports it). A bug-form body is exempt and an unparseable one
+passes, as on the server, which labels the same bodies ``summary-missing``. It
+asks for work, never for approval, so the agent can satisfy it alone.
 
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
 ``needs_user.is_dispatched`` reads) exits 0 before anything else runs, a broken
@@ -214,9 +219,26 @@ def _on_alarm(_signum, _frame):
     raise _ParseTimeout
 
 
-def _bounded_owed_message(issue: dict) -> str | None:
-    """``pg.owed_message(issue)``, parsing each text once and within what is left of
-    ``_PARSE_LIMIT_S``; None when the clock ran out (could not check).
+def _summary_message(chars: int) -> str:
+    """The fix for a body whose summary is missing or too short, for the agent."""
+    return (
+        f"The body has {chars} characters of prose before its premise or verification "
+        f"section (all of it, when it has neither); an issue opens with a summary of at "
+        f"least {pg.SUMMARY_MIN_CHARS}.\n"
+        "Start the body with a plain-words summary: what is wrong or wanted, who or what "
+        "it affects, and what fixing it looks like, in a sentence or a short paragraph "
+        "or two. The premise answers support the issue; they are not the issue, and "
+        "anything the form has no slot for is lost without the summary. A `## Summary` "
+        "heading over it is fine. The body's shape: `## Summary`, `## What happens`, "
+        "`## Expected`, then `## Premise checks` (.claude/docs/premise-check.md, \"An "
+        "issue opens with a summary\").\n"
+    )
+
+
+def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None] | None:
+    """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body))``, parsing each text once and
+    within what is left of ``_PARSE_LIMIT_S``; None when the clock ran out (could not
+    check).
 
     SIGALRM: the hook runs in the main thread, and markdown-it is pure Python, so the
     signal lands between bytecodes. The timer is cancelled and the previous handler
@@ -231,7 +253,8 @@ def _bounded_owed_message(issue: dict) -> str | None:
         try:
             signal.setitimer(signal.ITIMER_REAL, left)
             with plan_doc.reuse_parses():
-                return pg.owed_message(issue)
+                body = issue.get("body") or ""
+                return pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _ParseTimeout:
@@ -421,8 +444,8 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
         "labels": labels,
         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    message = _bounded_owed_message(issue)
-    if message is None:
+    read = _bounded_owed_message(issue)
+    if read is None:
         _unchecked.append(
             f"Premise check did not run for `gh issue {inv.subcommand}` (segment {k + 1} of "
             f"{len(segments)} in this command): reading the answers in the body (from "
@@ -432,17 +455,27 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             "what it reads."
         )
         return None
-    if not message:
+    message, short, chars = read
+    if not message and not short:
         return None
-    return (
-        f"BLOCKED (issue premise check): `gh issue {inv.subcommand}` (segment {k + 1} of "
-        f"{len(segments)} in this command) would publish an issue without the answers the "
-        f"premise gate requires; it labels such an issue `{pg.MISSING_LABEL}` (body read "
-        f"from {found[1]}):\n"
-        + message
-        + "After filing, `python3 scripts/premise_gate.py check <number>` shows what the "
-        "gate reads."
-    )
+    where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
+    parts = []
+    if message:
+        parts.append(
+            f"BLOCKED (issue premise check): {where} would publish an issue without the "
+            f"answers the premise gate requires; it labels such an issue "
+            f"`{pg.MISSING_LABEL}` (body read from {found[1]}):\n"
+            + message
+            + "After filing, `python3 scripts/premise_gate.py check <number>` shows what "
+            "the gate reads."
+        )
+    if short:
+        parts.append(
+            f"BLOCKED (issue summary first): {where} would publish an issue with no "
+            f"summary ahead of its form (body read from {found[1]}).\n"
+            + _summary_message(chars)
+        )
+    return "\n\n".join(parts)
 
 
 def _judge(command: str, cwd) -> list[str]:

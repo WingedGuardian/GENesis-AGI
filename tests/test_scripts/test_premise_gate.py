@@ -680,3 +680,63 @@ def test_view_treats_a_missing_gh_as_unreadable(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(gate.subprocess, "run", no_gh)
     assert gate._view(7) is None
+
+
+# -- the summary-missing label (owner, 2026-11-20) -----------------------------
+
+_SUMMARY_NEW = "2026-11-29T00:00:00Z"  # created after SUMMARY_EPOCH
+_LONG_SUMMARY = (
+    "The guard in `scripts/x.py` compares against the wrong base, so a migration merged "
+    "after checkout is reported as deleted and an unrelated PR is blocked. Fixing it "
+    "means comparing against the merge base, so only a real deletion is reported.\n\n"
+)
+_NINE_SUMMARISED = _NINE.replace("Do the thing in `scripts/x.py`.\n", _LONG_SUMMARY)
+
+
+def test_a_new_issue_without_a_summary_gets_the_label() -> None:
+    plan = gate.decide(_event("opened", _NINE, created=_SUMMARY_NEW))
+    assert gate.SUMMARY_LABEL in plan.add
+
+
+def test_a_new_issue_with_a_summary_gets_no_summary_label() -> None:
+    plan = gate.decide(_event("opened", _NINE_SUMMARISED, created=_SUMMARY_NEW))
+    assert gate.SUMMARY_LABEL not in plan.add
+
+
+def test_adding_a_summary_removes_the_label() -> None:
+    plan = gate.decide(
+        _event("edited", _NINE_SUMMARISED, labels=[gate.SUMMARY_LABEL], created=_SUMMARY_NEW)
+    )
+    assert gate.SUMMARY_LABEL in plan.remove
+
+
+def test_an_issue_from_before_the_summary_epoch_is_never_newly_labelled() -> None:
+    plan = gate.decide(_event("edited", _NINE, created=_NEW))
+    assert gate.SUMMARY_LABEL not in plan.add
+
+
+def test_an_old_issue_still_loses_the_label_once_it_has_a_summary() -> None:
+    plan = gate.decide(
+        _event("edited", _NINE_SUMMARISED, labels=[gate.SUMMARY_LABEL], created=_OLD)
+    )
+    assert gate.SUMMARY_LABEL in plan.remove
+
+
+def test_a_bug_form_report_is_exempt_from_the_summary_label() -> None:
+    headings = gate._bug_form_headings()
+    body = "\n\n".join(f"{h}\n\nshort" for h in headings) + "\n"
+    assert gate.is_bug_form(body)
+    plan = gate.decide(_event("opened", body, created=_SUMMARY_NEW))
+    assert gate.SUMMARY_LABEL not in plan.add
+
+
+def test_the_summary_label_is_created_before_it_is_added() -> None:
+    assert gate.SUMMARY_LABEL in gate._LABEL_DEFS
+
+
+def test_summary_chars_stops_at_the_form_and_skips_headings() -> None:
+    body = "## Summary\n\nOne two three.\n\n## Premise checks\n1. Observed: x\n\nLater prose."
+    assert gate.summary_chars(body) == len("One two three.")
+    assert gate.summary_chars("> quoted\n- item\n\n## Verification\n") == len("quoted") + len(
+        "item"
+    )
