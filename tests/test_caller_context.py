@@ -383,7 +383,8 @@ def test_a_child_of_a_shared_service_is_refused_at_the_human_gate(shared_service
         "from genesis.memory.provenance import session_origin_from_env as o;"
         "from genesis.security.immunity_shadow import DispatchGateRefused, guard_human_gate;"
         "x = c();"
-        "print(x.dispatched, x.supervised, x.session_id, x.transcript_id, o());\n"
+        # owner_relay: the child reads the lost-scope caller's relayed state (#5023).
+        "print(x.dispatched, x.supervised, x.session_id, x.transcript_id, o(), x.owner_relay);\n"
         "try:\n guard_human_gate('probe'); print('passed')\n"
         "except DispatchGateRefused: print('refused')"
     )
@@ -391,7 +392,7 @@ def test_a_child_of_a_shared_service_is_refused_at_the_human_gate(shared_service
     out = subprocess.run(
         [sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True
     ).stdout.split("\n")
-    assert out[:2] == ["True False None None external_untrusted", "refused"]
+    assert out[:2] == ["True False None None external_untrusted True", "refused"]
 
 
 def test_a_lost_scope_read_names_its_site_once(shared_service, caplog):
@@ -651,6 +652,7 @@ def test_env_writer_allowlist_has_no_stale_entries():
 _CONSTANT_USERS = {
     "memory/provenance.py": "names the origin variable in one log message",
     "routing/standalone.py": "clears external identity and excludes it from file imports; never reads caller identity",
+    "cc/direct_session.py": "sets the owner-relay flag on the child it starts; never reads caller identity",
 }
 _EXPORTED_NAMES = _ACCESSOR_CONSTANTS | {"IDENTITY_ENV_VARS", "EXTERNAL_IDENTITY_ENV_VARS"}
 
