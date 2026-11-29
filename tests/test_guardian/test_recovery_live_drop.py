@@ -1712,7 +1712,7 @@ async def test_a_restore_that_stopped_the_container_still_retries(monkeypatch):
     assert snaps.restore.await_count == 2
 
 
-_CLEAR = ("sudo -n find /tmp", "drop_caches", "--no-block genesis-server")
+_CLEAR = ("find /tmp", "drop_caches", "--no-block genesis-server")
 
 
 def _recorded(inner):
@@ -1740,7 +1740,7 @@ async def test_armed_resource_clear_is_one_exec_under_update_lock():
         ok, _ = await _engine()._resource_clear("genesis")
     ran = [a[-1] for a in seen if any(n in a[-1] for n in _CLEAR)]
     assert ok and len(ran) == 1 and all(n in ran[0] for n in _CLEAR)
-    assert ran[0].startswith(_UNDER_LOCK("").rstrip())
+    assert ran[0].startswith(_UNDER_LOCK("", hold=True).rstrip())
     assert not _root_execs(seen)  # no exec as root outside the lock
 
 
@@ -1849,3 +1849,213 @@ async def test_io_triage_kills_the_sampled_process_only(monkeypatch):
     with _patched(LockBox()):
         await _engine()._io_triage("genesis")
     assert kill.await_args.kwargs["expect_start"] is None
+
+
+# ── #5182 round 1 ────────────────────────────────────────────────────────────
+
+
+def test_the_armed_cleanup_is_bounded_inside_the_container():
+    """A stall the host timeout cannot end (it kills only the incus client):
+    each cleanup command carries its own bound, and says its status."""
+    from genesis.guardian import recovery
+
+    cmd = recovery._clear_cmd()
+    # timeout outside sudo: a narrow sudoers rule for the command still matches
+    assert "timeout -k 5 30 sudo -n find /tmp" in cmd
+    assert "timeout -k 5 10 sudo -n sh -c 'sync && echo 1 > /proc/sys/vm/drop_caches'" in cmd
+    # waited on in the background for at most both bounds and their kill margins
+    assert ") </dev/null >/dev/null 2>&1 & c=$!" in cmd and "[ $n -lt 50 ]" in cmd
+    assert "cleanup_rc=unfinished" in cmd and "cleanup_rc=$?" in cmd
+
+
+_STUBS = {
+    "sudo": '[ "$1" = -n ] && shift\nexec "$@"',
+    "find": "exec sleep 60",  # a cleanup that never ends on its own
+    # `timeout` stuck on a child in uninterruptible I/O never returns
+    "stuck-timeout": "exec sleep 60",
+    "sync": "exit 0",
+    "systemctl": 'case "$*" in *--no-block*) echo "$*" >> "$HOME/queued"; exit 0;; esac\nexit 1',
+}
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+async def test_a_stalled_cleanup_still_reaches_the_queued_restart(tmp_path, monkeypatch, stuck):
+    """The REAL resolver on a scratch HOME, `incus exec` replaced by a local
+    bash that, like incus, leaves the command running when its client times
+    out. The cleanup's bounds (shrunk to 1 s) end the stall in the container:
+    the restart is queued, the lock released, and the failure said."""
+    import os
+    import signal
+    import time
+
+    from genesis.guardian import recovery
+
+    (tmp_path / "bin").mkdir()
+    for name, body in _STUBS.items():
+        if name == "stuck-timeout":
+            if not stuck:
+                continue
+            name = "timeout"  # shadows coreutils' timeout: it waits forever
+        (tmp_path / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (tmp_path / "bin" / name).chmod(0o755)
+    home = tmp_path / "user"
+    (home / ".genesis" / "locks").mkdir(parents=True)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "GENESIS_HOME")
+    }
+    env.update(
+        HOME=str(home),
+        GENESIS_LOCK_SCAN_UNDER=str(tmp_path),
+        PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+    )
+    monkeypatch.setattr(recovery, "_CLEAR_FIND_S", 1, raising=False)
+    monkeypatch.setattr(recovery, "_CLEAR_SYNC_S", 1, raising=False)
+    monkeypatch.setattr(recovery, "_CLEAR_KILL_S", 1, raising=False)  # waited on 4 s at most
+    box, procs = LockBox(), []
+
+    async def container(*args, timeout=10.0, **kw):
+        if args[:2] != ("incus", "exec") or "--no-block genesis-server" not in args[-1]:
+            return await box(*args, timeout=timeout, **kw)
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", args[-1], env=env, start_new_session=True,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        procs.append(proc)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), min(timeout, 8.0))
+        except TimeoutError:
+            return -1, "", "timeout"  # as incus: the container command runs on
+        box.restarts += (home / "queued").exists()
+        return proc.returncode, out.decode(), err.decode()
+
+    t0 = time.monotonic()
+    try:
+        with _patched(container):
+            ok, detail = await _engine()._resource_clear("genesis")
+    finally:
+        for proc in procs:
+            if proc.returncode is None and proc.pid > 1:  # never killpg(1)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+    assert (home / "queued").exists(), "the stalled cleanup never reached the restart"
+    assert ok and "the cleanup failed" in detail, detail
+    assert time.monotonic() - t0 < 8
+    assert _sh(live_drop._LOCK_PROBE, home / ".genesis").returncode == 0  # released
+
+
+@pytest.mark.parametrize("rc", ["0", "1", "unfinished"])
+async def test_a_failed_cleanup_is_said_even_when_the_restart_succeeds(caplog, rc):
+    """The cleanup's own status (its marker line), not the restart's exit."""
+    box = LockBox()
+
+    async def container(*args, timeout=10.0, **kw):
+        got = await box(*args, timeout=timeout, **kw)
+        if "drop_caches" in args[-1]:
+            return got[0], f"a banner\ncleanup_rc={rc}", got[2]
+        return got
+
+    with _patched(container), caplog.at_level(logging.WARNING):
+        ok, detail = await _engine()._resource_clear("genesis")
+    assert ok
+    if rc == "0":
+        assert detail == "genesis-server started"
+    else:
+        assert detail.startswith("genesis-server started; the cleanup failed"), detail
+        assert any("cleanup failed" in r.getMessage() for r in caplog.records)
+
+
+def _statuses(*said):
+    """container_status' successive answers, the last repeating."""
+    said = list(said)
+    return AsyncMock(side_effect=lambda _c: said.pop(0) if len(said) > 1 else said[0])
+
+
+@pytest.mark.parametrize(
+    "said,retries", [(("stopped", "running"), False), (("stopped",), True)]
+)
+async def test_an_armed_rollback_with_no_holder_of_ours_retries_only_while_stopped(
+    monkeypatch, said, retries
+):
+    """Unreadable at hold time with the container stopped: no holder of ours,
+    so the retry asks the container's status (not a hold that was never held)."""
+    monkeypatch.setattr(live_drop, "_spawn", _holder("exit 74"))
+    monkeypatch.setattr(live_drop, "container_status", _statuses(*said))
+    engine = _engine()
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+    with _patched(LockBox()):
+        ok, detail = await engine._snapshot_rollback()
+    assert ok is retries, detail
+    assert snaps.restore.await_count == 1 + retries
+    assert snaps.delete.await_count == int(retries)
+
+
+async def test_an_owner_approved_unreadable_rollback_retries_as_before(monkeypatch):
+    """The owner approved acting on an unreadable lock: no hold is meant, so the
+    retry goes on with the container running, as before this PR."""
+    monkeypatch.setattr(live_drop, "_spawn", _holder("exit 74"))
+    monkeypatch.setattr(live_drop, "container_status", _statuses("running"))
+    engine = _engine()
+    engine._approved = True
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+    with _patched(LockBox()):
+        ok, detail = await engine._snapshot_rollback()
+    assert ok, detail
+    assert snaps.restore.await_count == 2 and snaps.delete.await_count == 1
+
+
+async def test_flag_off_a_rollback_retries_without_reading_the_status(monkeypatch):
+    spawn, status = AsyncMock(), _statuses("running")
+    monkeypatch.setattr(live_drop, "_spawn", spawn)
+    monkeypatch.setattr(live_drop, "container_status", status)
+    engine = _engine(armed=False)
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+    with _patched(LockBox()):
+        ok, _ = await engine._snapshot_rollback()
+    assert ok and snaps.restore.await_count == 2
+    spawn.assert_not_awaited()
+    status.assert_not_awaited()
+
+
+async def test_a_hold_lost_between_two_deletes_stops_the_batch(monkeypatch):
+    engine = _engine()
+    snaps = _rollback_snapshots(
+        engine, restore=[False, True], listed=("guardian-n2", "guardian-n1", "guardian-h")
+    )
+
+    class Lost(live_drop.Hold):
+        def still_held(self) -> bool:
+            return snaps.delete.await_count == 0  # ends during the first delete
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        yield Lost()
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    monkeypatch.setattr(live_drop, "container_status", _statuses("running"))
+    ok, detail = await engine._snapshot_rollback()
+    assert not ok and "the update.lock hold ended" in detail
+    snaps.delete.assert_awaited_once_with("guardian-n2")
+    assert snaps.restore.await_count == 1
+
+
+async def test_a_last_moment_check_that_raises_restores_the_checkpoint(tmp_path):
+    engine, path, before = _episode(tmp_path)
+    ran = AsyncMock()
+
+    async def still_stands():
+        raise RuntimeError("the pause state could not be read")
+
+    with (
+        _patched(LockBox()),
+        patch.object(engine, "_execute_action", ran),
+        patch.object(engine._snapshots, "safe_to_snapshot", AsyncMock(return_value=False)),
+        pytest.raises(RuntimeError, match="pause state"),
+    ):
+        await engine.execute(
+            _drop_diagnosis(RecoveryAction.RESTART_CONTAINER), still_stands=still_stands
+        )
+    ran.assert_not_awaited()
+    assert _on_disk(path) == before == engine._sm.state.to_dict()

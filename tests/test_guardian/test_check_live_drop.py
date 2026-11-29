@@ -1875,3 +1875,24 @@ async def test_a_kept_approval_that_crosses_2_h_before_it_runs_runs_nothing(monk
     assert any("expired before it could run" in t for t in _texts(channel)), _texts(channel)
     assert sm.state.frozen_approved_at is None and sm.state.recovery_attempts == 0
     assert sm.state.waiting_on_update_lock is True
+
+
+@pytest.mark.parametrize("read_takes_it_past,want", [(True, "expired"), (False, "stands")])
+async def test_a_kept_approval_is_judged_again_after_the_last_health_read(
+    monkeypatch, read_takes_it_past, want
+):
+    """Round 1: 1 s left when the last-moment check begins; a health read
+    that outlasts it (the limit lowered inside the read: no real sleep) leaves
+    an expired approval, which never runs. One still valid after it runs."""
+    from genesis.guardian import check
+
+    monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7200)
+
+    async def verdict(_config):
+        if read_takes_it_past:
+            monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7197)
+        return "stands", MagicMock()
+
+    monkeypatch.setattr(check, "_approval_verdict", verdict)
+    last = check._LastMoment(_armed(), _ago(7199))
+    assert await last() == want and last.verdict == want

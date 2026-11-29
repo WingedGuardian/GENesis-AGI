@@ -83,11 +83,34 @@ _REPAIR_LINE = (
 _UNDER_LOCK = live_drop.under_lock
 #: RESOURCE_CLEAR on `live`: the cleanup runs as root in the queued restart's
 #: exec (sudo -n), so the lock is taken once, with no gap before the restart.
-_CLEAR_CMD = (
-    "sudo -n find /tmp -type f -not -name '*.sock' -mmin +5 -delete; "  # noqa: S108 - container /tmp hygiene
-    "sudo -n sh -c 'sync && echo 1 > /proc/sys/vm/drop_caches'"
-)
-_CLEAR_TIMEOUT_S = 40.0  # the two root execs' own timeouts off `live` (30 + 10 s)
+#: Each command is bounded in the container (the host's timeout ends only its
+#: incus client, never the command), and the cleanup runs in the background,
+#: waited on for at most _clear_wait_s(): `timeout` itself waits for a child
+#: stuck in uninterruptible I/O even after KILL, and an abandoned child holds
+#: no lock (the resolver's fds are not inherited). So the restart is queued and
+#: the lock released whatever the cleanup does; its own status is the
+#: `cleanup_rc=` line (`unfinished` when abandoned), since the exec's exit is
+#: the restart's. Off `live` the same bounds are the two root execs' timeouts.
+_CLEAR_FIND_S, _CLEAR_SYNC_S, _CLEAR_KILL_S = 30, 10, 5
+
+
+def _clear_wait_s() -> int:
+    return _CLEAR_FIND_S + _CLEAR_SYNC_S + 2 * _CLEAR_KILL_S
+
+
+def _clear_cmd() -> str:
+    work = (
+        f"timeout -k {_CLEAR_KILL_S} {_CLEAR_FIND_S} sudo -n "
+        "find /tmp -type f -not -name '*.sock' -mmin +5 -delete; a=$?; "  # noqa: S108 - container /tmp hygiene
+        f"timeout -k {_CLEAR_KILL_S} {_CLEAR_SYNC_S} sudo -n "
+        "sh -c 'sync && echo 1 > /proc/sys/vm/drop_caches'; b=$?; exit $((a | b))"
+    )
+    return (
+        f"( {work} ) </dev/null >/dev/null 2>&1 & c=$!; n=0; "
+        f"while kill -0 $c 2>/dev/null && [ $n -lt {_clear_wait_s()} ]; do sleep 1; n=$((n+1)); done; "
+        "if kill -0 $c 2>/dev/null; then echo cleanup_rc=unfinished; "
+        "else wait $c; echo cleanup_rc=$?; fi"
+    )
 #: The update.lock hold's bound for a container restart: `incus restart` and
 #: the fallback `incus start` (60 s each), plus a margin.
 _RESTART_HOLD_S = 150
@@ -304,7 +327,12 @@ class RecoveryEngine:
         # The approval judged last (#5058): health or a stand-down may have come
         # back since check.py's own check. The state goes back first, as it was
         # before the checkpoint; check.py then applies the verdict (SF-1).
-        verdict = await still_stands() if still_stands is not None else "stands"
+        try:
+            verdict = await still_stands() if still_stands is not None else "stands"
+        except BaseException:  # nothing ran: as a stand-down, then the error goes on
+            self._restore()
+            self._sm.persist()
+            raise
         if verdict != "stands":
             logger.warning("Approved %s not run: its approval no longer stands (%s)", action, verdict)
             self._restore()
@@ -494,18 +522,22 @@ class RecoveryEngine:
         else:
             verb = "start" if state in ("failed", "inactive") else "restart"
             cmd, old = f"systemctl --user {verb} --no-block genesis-server", before
+        cleaned = ""
         if cmd or first:
             # E: confirmed off `live`, main's plain command; the lock is not read.
             armed = bool(first) or (
                 self._config.recovery.live_engine and await container_on_live(container)
             )
             if first:
-                run = _UNDER_LOCK("sh -c " + shlex.quote("; ".join(c for c in (first, cmd) if c)))
+                # hold mode: a home with no locks/ dir gets one, so the cleanup is never unlocked
+                run = _UNDER_LOCK(
+                    "sh -c " + shlex.quote("; ".join(c for c in (first, cmd) if c)), hold=True,
+                )
             else:
                 run = _UNDER_LOCK(cmd) if armed else cmd
-            rc, _out, stderr = await _run_subprocess(
+            rc, out, stderr = await _run_subprocess(
                 "incus", "exec", container, "--", "su", "-", "ubuntu", "-c", run,
-                timeout=30.0 + (_CLEAR_TIMEOUT_S if first else 0.0),
+                timeout=30.0 + (_clear_wait_s() + 5.0 if first else 0.0),
             )
             # Held, a failed lookup (74), or flock unable to open the lock file
             # (66 EX_NOINPUT, 73 EX_CANTCREAT): never run without it, and a wait.
@@ -519,6 +551,13 @@ class RecoveryEngine:
             if rc != 0 and not (rc == -1 and stderr == "timeout"):
                 what = f"systemctl {cmd.split()[2]}" if cmd else "the cleanup"
                 return False, f"{what} failed: {stderr}"
+            if first and "cleanup_rc=0" not in (ln.strip() for ln in out.splitlines()):
+                # Reported, never fatal: the old path only logged its errors.
+                cleaned = (
+                    "; the cleanup failed or could not be confirmed (sudo -n refused, a "
+                    "command failed or timed out, or its status did not come back)"
+                )
+                logger.warning("RESOURCE_CLEAR on `live`: %s", cleaned[2:])
         old_id = (old or {}).get("InvocationID")
         last, unread = before or {}, 0
         # A clock bound (each read can take its 30 s timeout) and a poll bound
@@ -542,7 +581,7 @@ class RecoveryEngine:
             if old_id and cur.get("InvocationID") == old_id:
                 continue  # the old process, or the start has not run yet
             if cur.get("ActiveState") == "active":
-                return True, "genesis-server started"
+                return True, "genesis-server started" + cleaned
             if cur.get("ActiveState") == "failed":
                 break
         _rc, lines = await _in_container(container, _REPAIR_LINE)
@@ -641,7 +680,7 @@ class RecoveryEngine:
         """Clear /tmp and reclaim page cache, then restart services. On `live`
         with recovery.live_engine on, in the restart's own exec under update.lock."""
         if self._config.recovery.live_engine and await container_on_live(container):
-            return await self._restart_services(container, first=_CLEAR_CMD)
+            return await self._restart_services(container, first=_clear_cmd())
         # Clear /tmp (preserve essential sockets)
         rc, _, stderr = await _run_subprocess(
             "incus", "exec", container, "--",
@@ -921,7 +960,8 @@ class RecoveryEngine:
             if not ok and newer:
                 # Never retried unheld (SF-4); a restore that stopped the
                 # container ended the holder with it, and a stopped container
-                # can run no deploy, so that retry goes on.
+                # can run no deploy, so that retry goes on. Armed with no
+                # holder of ours, still_held() is False: the status decides.
                 async def unheld() -> bool:
                     return not hold.still_held() and (
                         await live_drop.container_status(self._config.container_name) != "stopped"
@@ -934,7 +974,9 @@ class RecoveryEngine:
                     "deleting %s and retrying once",
                     healthy, ", ".join(newer),
                 )
-                for name in newer:
+                for i, name in enumerate(newer):
+                    if i and await unheld():  # each delete under the hold
+                        return False, ended
                     await self._snapshots.delete(name)
                 if await unheld():
                     return False, ended

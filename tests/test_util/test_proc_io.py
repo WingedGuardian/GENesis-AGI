@@ -480,3 +480,27 @@ def test_each_ranked_entry_carries_the_starttime_it_was_matched_by(
     monkeypatch.setattr(proc_io.time, "sleep", _sleep)
     rates, _r, _t, _c = proc_io.rank_by_io_rate([5, 6], sample_interval_s=1.0)
     assert {r["pid"]: r["starttime"] for r in rates} == {5: 1000, 6: 3000}
+
+
+@pytest.mark.parametrize("source", [False, True])
+def test_a_pid_reused_between_its_counter_and_identity_reads_is_dropped(
+    fake_proc: Path, monkeypatch: pytest.MonkeyPatch, source: bool
+) -> None:
+    """Round 1: each counter read is bracketed by a starttime read before and
+    after it; a changed identity means the counters may be the old process's,
+    so the sample is dropped, never ranked under the replacement's identity."""
+    _proc(fake_proc, 5, read=0, write=0)
+    # pid 5: the first sample's read, then the second sample's two (a reuse
+    # lands between them). pid 7 (pid_source): its two reads, reused between.
+    said = {5: [1000, 1000, 2000], 7: [3000, 4000]}
+    monkeypatch.setattr(proc_io, "read_starttime", lambda pid: said[pid].pop(0))
+
+    def _sleep(_s: float) -> None:
+        _proc(fake_proc, 5, read=0, write=1_000_000, comm="new")
+        _proc(fake_proc, 7, read=0, write=1_000_000)
+
+    monkeypatch.setattr(proc_io.time, "sleep", _sleep)
+    rates, _r, total, _c = proc_io.rank_by_io_rate(
+        [5], sample_interval_s=1.0, pid_source=(lambda: [5, 7]) if source else None
+    )
+    assert rates == [] and total == 0.0

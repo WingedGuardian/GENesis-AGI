@@ -2141,14 +2141,20 @@ class _LastMoment:
         self._config, self._since = config, since
         self.verdict, self.snapshot = "stands", None
 
+    def _expired(self) -> bool:
+        if self._since is None:
+            return False
+        now = datetime.now(UTC)
+        given = _usable(self._since, now)
+        return given is None or (now - given).total_seconds() > _KEPT_APPROVAL_MAX_S
+
     async def __call__(self) -> str:
-        if self._since is not None:
-            now = datetime.now(UTC)
-            given = _usable(self._since, now)
-            if given is None or (now - given).total_seconds() > _KEPT_APPROVAL_MAX_S:
-                self.verdict = "expired"
-                return self.verdict
+        if self._expired():
+            self.verdict = "expired"
+            return self.verdict
         self.verdict, self.snapshot = await _approval_verdict(self._config)
+        if self.verdict == "stands" and self._expired():  # the health read takes time
+            self.verdict = "expired"
         return self.verdict
 
     async def apply(self, result, sm, channel, action: str) -> bool:

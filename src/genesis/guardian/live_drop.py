@@ -116,8 +116,11 @@ HALF_DONE_DROP = "half_done_drop"
 #: restart keeps more than 20 s. Exit 0
 #: free (then the arguments, if any, run holding every lock it found: never
 #: inherited by what they start), 75 held (its inode and the deploy marker's
-#: pid printed), 74 unreadable. Residual: a deploy whose GENESIS_HOME comes
-#: from none of these sources, with its lock not yet taken, is not seen.
+#: pid printed), 74 unreadable. GENESIS_LOCK_HOLD=1 (hold() and the armed
+#: cleanup, never the bare queued restart or the probe) makes an absent locks/
+#: dir in an existing home and takes its lock; a run that finds no Genesis home
+#: at all reads free, as the probe does. Residual: a deploy whose GENESIS_HOME
+#: comes from none of these sources, with its lock not yet taken, is not seen.
 _RESOLVER = r"""
 import fcntl, os, re, subprocess, sys, time
 failed = []
@@ -216,9 +219,19 @@ def held(path):
     except OSError:
         pass
     sys.exit(75)
+hold = os.environ.pop("GENESIS_LOCK_HOLD", "") == "1"
 fds, seen = [], set()
 for g in dict.fromkeys(h for h in homes if h):
-    if absent(g + "/locks") is not False:
+    gone = absent(g + "/locks")
+    if gone and hold and absent(g) is False:
+        try:
+            os.mkdir(g + "/locks", 0o755)
+        except FileExistsError:
+            pass
+        except OSError as e:
+            failed.append(f"{g}/locks: {e.strerror}")
+            continue
+    elif gone is not False:
         continue
     path = g + "/locks/update.lock"
     try:
@@ -247,10 +260,14 @@ sys.exit(subprocess.run(sys.argv[1:]).returncode if sys.argv[1:] else 0)
 """
 
 
-def under_lock(cmd: str) -> str:
+def under_lock(cmd: str, *, hold: bool = False) -> str:
     """``cmd`` (shell words) run holding every update.lock _RESOLVER finds;
-    exit 75 when one is held, 74 when a lookup failed: never without its lock."""
-    return f"exec python3 -I -S -c {shlex.quote(_RESOLVER)} {cmd}"
+    exit 75 when one is held, 74 when a lookup failed: never without its lock.
+    ``hold``: a Genesis home with no locks/ dir gets one and its lock is
+    taken, so a deploy cannot create it after the scan; no home at all
+    reads free, as the probe does."""
+    run = f"exec python3 -I -S -c {shlex.quote(_RESOLVER)} {cmd}"
+    return "GENESIS_LOCK_HOLD=1 " + run if hold else run
 
 
 #: The lock probe: exit 0 free, 75 held, anything else (74: a failed lookup;
@@ -554,16 +571,21 @@ _spawn = asyncio.create_subprocess_exec
 
 class Hold:
     """What hold() yields: ``kind``/``why`` as lock_blocks returns them (a
-    blocking verdict: nothing may run), and still_held()."""
+    blocking verdict: nothing may run), and still_held(). ``armed``: hold()
+    tried to take the lock, so with no holder of ours (``end`` 0) nothing is
+    held; unarmed, nothing was meant to be."""
 
-    def __init__(self, kind: str = "", why: str = "", client=None, end: float = 0.0) -> None:
-        self.kind, self.why = kind, why
-        self._client, self._end = client, end  # _end 0: no hold of ours to lose
+    def __init__(
+        self, kind: str = "", why: str = "", client=None, end: float = 0.0, armed: bool = False,
+    ) -> None:
+        self.kind, self.why, self._armed = kind, why, armed
+        self._client, self._end = client, end
 
     def still_held(self) -> bool:
-        """False once a hold we took ended (its client gone, or past max_s)."""
+        """False once a hold we took ended (its client gone, or past max_s),
+        and armed with no holder of ours (a caller then asks the container)."""
         if not self._end:
-            return True
+            return not self._armed
         return self._client.returncode is None and asyncio.get_running_loop().time() < self._end
 
 
@@ -594,7 +616,7 @@ async def hold(config, *, approved: bool, max_s: float):
     if not config.recovery.live_engine or not await container_on_live(container):
         yield Hold()
         return
-    cmd = under_lock(_HOLDER.format(max_s=max(1, int(max_s))))
+    cmd = under_lock(_HOLDER.format(max_s=max(1, int(max_s))), hold=True)
     try:
         client = await _spawn(
             "incus", "exec", container, "--", "su", "-", "ubuntu", "-c", cmd,
@@ -625,13 +647,15 @@ async def hold(config, *, approved: bool, max_s: float):
         if rc == _LOCK_HELD:
             pid = vals.get("pid", "").strip()
             who = f"the deploy marker names pid {pid}" if pid.isascii() and pid.isdigit() else ""
-            yield Hold(*_blocking(HELD, who), client=None)
+            yield Hold(*_blocking(HELD, who), armed=True)
             return
         logger.warning("update.lock hold unreadable: %s", shown(vals.get("unreadable", rc)))
         if approved or await container_status(container) == "stopped":
-            yield Hold(client=client)
+            # Owner-approved: acted on without the lock, as before (unarmed);
+            # stopped: no holder of ours, so a retry asks the container again.
+            yield Hold(client=client, armed=not approved)
         else:
-            yield Hold(*_blocking(UNREADABLE, ""), client=client)
+            yield Hold(*_blocking(UNREADABLE, ""), client=client, armed=True)
     finally:
         if client is not None and client.returncode is None:
             if asyncio.current_task().cancelling():

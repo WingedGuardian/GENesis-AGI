@@ -2987,22 +2987,42 @@ verified: 204c69c1f 2026-11-22
   resolver holds every update.lock it found while a holder child prints a
   handshake line and waits on its stdin; the host releases it by closing that
   stdin (bounded by the action's own timeouts: 150 s for a restart, the
-  restore timeout x (2 + newer snapshots) + 60 for a rollback, which does not
-  retry once the hold ended). A container stop ends the holder with it. Exit
-  75 is a held lock, any other end without the handshake is unreadable (it
-  waits unless the owner approved the frozen gate or incus reports the
-  container stopped); nothing runs then. While held, a queueing deploy
+  restore timeout x (2 + newer snapshots) + 60 for a rollback, which checks
+  the hold before each newer-snapshot delete and before its retry, and stops
+  once the hold ended). A container stop ends the holder with it. In the
+  hold's own mode the resolver makes an absent `locks/` dir in an existing
+  Genesis home and takes its lock, so a deploy cannot create it after the
+  scan; a run that finds no Genesis home at all reads free, as the probe
+  does. The bare queued restart's command and the probe are unchanged.
+  Exit 75 is a held lock, any other end without the handshake is unreadable
+  (it waits unless the owner approved the frozen gate or incus reports the
+  container stopped); nothing runs then. Stopped at hold time, there is no
+  holder of ours, so a rollback's delete or retry goes on only while incus
+  still reports the container stopped; owner-approved on an unreadable lock,
+  the action runs without the lock, as before. While held, a queueing deploy
   (`deploy_code_only.sh`, `deploy_candidates`) waits and a `flock -n` one
   (`update.sh`, `restore.sh`, `bootstrap.sh`) refuses at once; a tick killed
   mid-hold leaves the holder up to that bound, and the next tick reads the
   lock held. RESOURCE_CLEAR on `live` runs its cleanup (`sudo -n`) in the
-  queued restart's own exec, so the lock is taken once. An approved action's
-  approval is judged again right before it runs (after the snapshot): health
-  back, a stand-down, or a kept frozen-gate approval past 2 h (#5099) runs
-  nothing, the state goes back as before the checkpoint, and then the usual
-  effects apply. The I/O-triage kill checks the sampled process's starttime
-  right before `sudo kill` (the cumulative fallback keeps the cgroup check
-  only). A wait where nothing ran costs no attempt (counters, backoff stamp
+  queued restart's own exec (in the hold's mode), so the lock is taken once.
+  Each cleanup command is bounded by coreutils `timeout` (30 s for the `find`,
+  10 s for the sync and cache drop, each killed 5 s later), and the cleanup
+  runs in the background, waited on for at most 50 s: `timeout` itself waits
+  on a child stuck in uninterruptible I/O, and an abandoned child holds no
+  lock. So the restart is queued and the lock freed whatever the cleanup
+  does. The cleanup's own status is a `cleanup_rc=` line (`unfinished` when
+  abandoned): a failed or unconfirmed one (no sudo rule, a command that failed
+  or timed out) is logged and named in the restart's detail, and a restart
+  that worked still succeeds. An approved action's approval is judged again right before it
+  runs (after the snapshot): health back, a stand-down, or a kept
+  frozen-gate approval past 2 h (#5099, its age read again after the health
+  read) runs nothing, the state goes back as before the checkpoint, and then
+  the usual effects apply; a verdict read that raises puts the state back
+  too, then raises. The I/O-triage kill checks the sampled process's
+  starttime right before `sudo kill` (the cumulative fallback keeps the
+  cgroup check only); the rate sampler reads the starttime on both sides of
+  each later counter read and drops a sample whose identity changed between
+  them. A wait where nothing ran costs no attempt (counters, backoff stamp
   and drop record put back); one where work ran first (a drop that changed
   `live`) keeps it, its backoff counted from the end of that work. A waiting episode is CONFIRMED_DEAD
   with persisted fields (`waiting_on_update_lock`, `waiting_since`,
