@@ -210,7 +210,9 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   `disk_limits_detail`), and capacity is unaffected.
 - **Disk IO limits posture:** the infrastructure profile's `hypervisor_disks`
   section carries those maps, and the hourly posture check raises
-  `hypervisor_disks_unlimited` when a disk has none, naming the disks. Set
+  `hypervisor_disks_unlimited` when a disk has no ceiling in force (no `iops*`,
+  `mbps*` or `bps*` rate that Proxmox turns into a non-zero throttle: a zero
+  value or a burst key alone sets none), naming the disks. Set
   ceilings above normal use in the Proxmox GUI (VM > Hardware > Hard Disk >
   Bandwidth), then take a profile refresh. A change in any value surfaces as
   ordinary infrastructure drift. No ceilings on purpose? Create

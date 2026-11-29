@@ -84,7 +84,8 @@ def disabled() -> bool:
 def warning_detail() -> str:
     """The static detail text for the posture alert (disk names are appended)."""
     return (
-        "a VM disk has no Proxmox IO limits in its current config, so a burst from "
+        "a VM disk has no Proxmox IO ceiling in force (no iops, mbps or bps rate "
+        "that Proxmox turns into a non-zero throttle), so a burst from "
         "this VM can stall every VM sharing its storage pool. Set ceilings above "
         "normal use in the Proxmox GUI (VM > Hardware > Hard Disk > Bandwidth), "
         "then take a profile refresh (`infrastructure_profile(refresh=true)`). "
@@ -163,12 +164,52 @@ def section_from_status(status: Any) -> SectionResult:
     return SectionResult(name=SECTION, plane=PLANE_HOST, facts={"disks": disks})
 
 
+# The keys that put a ceiling on a disk, judged the way Proxmox applies them
+# (qemu-server, read 2026-11-29). Drive.pm parse_drive first rewrites the
+# deprecated bps/bps_rd/bps_wr byte forms as mbps* at three decimals; then
+# Blockdev.pm generate_throttle_group emits a QEMU throttle limit only for a
+# value that is non-zero after int(): iops* as given, mbps* times 1048576. So
+# iops=0 or a value that rounds to zero caps nothing, and a *_max burst key alone
+# caps nothing either (QEMU refuses a burst limit without its base rate).
+_CEILING_KEYS = (
+    "iops", "iops_rd", "iops_wr", "mbps", "mbps_rd", "mbps_wr", "bps", "bps_rd", "bps_wr",
+)
+_MIB = 1024 * 1024
+
+
+def _effective(key: str, raw: Any) -> int:
+    """The throttle value Proxmox would emit for one base rate key."""
+    value = float(raw)
+    if key.startswith("bps"):
+        key, value = "m" + key, round(value / _MIB, 3)
+    return int(value * _MIB) if key.startswith("mbps") else int(value)
+
+
+def _has_ceiling(keys: dict) -> bool:
+    """True when at least one base rate key becomes a non-zero throttle limit."""
+    for key in _CEILING_KEYS:
+        if key not in keys:
+            continue
+        try:
+            if _effective(key, keys[key]) > 0:
+                return True
+        except (TypeError, ValueError, OverflowError):
+            continue  # Proxmox validates these on write; an unreadable one caps nothing here
+    return False
+
+
 def unlimited_disks(facts: Any) -> list[str]:
-    """Sorted names of the disks with no limit key at all."""
+    """Sorted names of the disks with no effective IO ceiling (#5161).
+
+    Key presence is not enough: ``iops=0``, a value that rounds to zero, or a
+    burst key alone sets no throttle (see ``_CEILING_KEYS``).
+    """
     disks = facts.get("disks") if isinstance(facts, dict) else None
     if not isinstance(disks, dict):
         return []
-    return sorted(name for name, keys in disks.items() if isinstance(keys, dict) and not keys)
+    return sorted(
+        name for name, keys in disks.items() if isinstance(keys, dict) and not _has_ceiling(keys)
+    )
 
 
 def could_alert(section: dict) -> bool:

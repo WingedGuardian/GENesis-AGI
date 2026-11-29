@@ -963,7 +963,7 @@ def _infra_missing_protections(profile: dict) -> list[str]:
     # stays silent, per this function's contract.
     if codebase_mcp_needs_setup(_facts("codebase_mcp")) is True:
         missing.append(_CODEBASE_MCP_SLUG)
-    # A Proxmox VM disk with no IO limit key in its in-force config, unless the
+    # A Proxmox VM disk with no IO ceiling in its in-force config, unless the
     # owner switched the rule off with its kill-switch file.
     if not _hypervisor_disks.disabled() and _hypervisor_disks.unlimited_disks(
         _facts(_hypervisor_disks.SECTION)

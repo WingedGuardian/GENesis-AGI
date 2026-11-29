@@ -232,3 +232,48 @@ async def test_failed_section_beside_another_real_finding_names_it_unverifiable(
         assert "unverifiable" in row["content"] and "hypervisor_disks" in row["content"]
     finally:
         await db.close()
+
+
+# ── effective ceiling, not key presence (#5161) ─────────────────────────────
+# Proxmox emits a throttle limit only for a value that is non-zero after int()
+# (qemu-server Blockdev.pm, generate_throttle_group), from the iops*/mbps* keys;
+# parse_drive (Drive.pm) first converts the deprecated bps* forms to mbps* at
+# three decimals. QEMU refuses a burst limit without its base rate.
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"iops": "0"},
+        {"mbps": "0"},
+        {"mbps_rd": "0.0", "iops_wr": "0"},
+        {"iops_rd_max": "1000", "iops_rd_max_length": "60"},
+        {"mbps_wr_max": "120"},
+        {"iops_rd": "0.5"},  # int() -> 0
+        {"mbps_rd": "0.0000001"},  # int(0.1 bytes/s) -> 0
+        {"bps_rd": "100"},  # 100 B/s -> 0.000 MB/s at three decimals -> 0
+        {"iops_rd": "not-a-number"},
+    ],
+)
+def test_keys_that_cap_nothing_read_as_unlimited(keys):
+    facts = {"disks": {"scsi0": keys, "scsi1": {"iops_rd": "500"}}}
+    assert hv.unlimited_disks(facts) == ["scsi0"]
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [{"iops": "800"}, {"iops_rd": "500"}, {"iops_wr": "1"}, {"mbps": "200"},
+     {"mbps_rd": "0.5"}, {"mbps_rd": "0.0001"}, {"mbps_wr": "90", "mbps_wr_max": "120"},
+     {"bps_rd": "1048576"}, {"bps": "104857600"}],
+)
+def test_a_positive_base_rate_is_a_ceiling(keys):
+    assert hv.unlimited_disks({"disks": {"scsi0": keys}}) == []
+
+
+async def test_zero_valued_limits_raise_the_alert(monkeypatch):
+    db = await _setup()
+    try:
+        _use_profile(monkeypatch, _with_hv({"disks": {"scsi0": {"iops": "0", "mbps": "0"}}}))
+        await _check_infra_protection_posture(db)
+        [row] = _open(await _alerts(db))
+        assert "Disks: scsi0" in row["content"]
+    finally:
+        await db.close()

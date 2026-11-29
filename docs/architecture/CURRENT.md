@@ -3387,7 +3387,9 @@ verified: 41c7343b3 2026-11-15
   built from the guardian's `provision-status`, whose capacity read adds a
   `current=1` Proxmox config read for the in-force values) feeds
   `hypervisor_disks_unlimited`: a real alert naming every VM disk with no IO
-  limit key. The disk names are folded into the alert key (`slug[a,b]`, via
+  ceiling in force (no base rate that Proxmox turns into a non-zero throttle;
+  zero values and burst keys alone set none, and the deprecated `bps*` forms
+  count after Proxmox's own conversion to `mbps*`). The disk names are folded into the alert key (`slug[a,b]`, via
   `_infra_posture_subjects`), so a change in which disks are unlimited
   re-raises; slugs without subjects keep their bare key. A kill-switch file
   (`~/.genesis/hypervisor-disk-limits.disabled`, or the absolute path
