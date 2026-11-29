@@ -1651,7 +1651,8 @@ async def test_flag_off_or_off_live_restart_and_rollback_start_no_hold(
 
 async def test_each_hold_is_bounded_by_its_own_actions_timeouts(monkeypatch):
     """SF-4: restart 60 + 60 s + 30; rollback = the restore timeout x (2 + the
-    newer snapshots it may delete) + 60."""
+    newer snapshots it may delete) + 60; each plus the in-hold verdict's bound."""
+    from genesis.guardian.recovery import _verdict_s
     from genesis.guardian.snapshots import RESTORE_TIMEOUT_S
 
     bounds = []
@@ -1667,7 +1668,9 @@ async def test_each_hold_is_bounded_by_its_own_actions_timeouts(monkeypatch):
     with _patched(LockBox()):
         await engine._restart_container("genesis")
         await engine._snapshot_rollback()
-    assert bounds == [150, RESTORE_TIMEOUT_S * 4 + 60]
+    verdict = _verdict_s(engine._config)
+    assert verdict == 61  # at the ProbeConfig defaults
+    assert bounds == [150 + verdict, RESTORE_TIMEOUT_S * 4 + 60 + verdict]
 
 
 @pytest.mark.parametrize("status", ["running", ""])
@@ -1773,8 +1776,9 @@ def _episode(tmp_path):
 async def test_an_approval_that_no_longer_stands_at_the_last_moment_runs_nothing(
     tmp_path, verdict
 ):
-    """SF-1: the verdict is read after the snapshot, right before the action;
-    the engine puts the state back first (counters, stamp, state, drop record),
+    """SF-1: the verdict is read after the snapshot, right before the action
+    (in execute() for every action but the two judged inside their hold); the
+    engine puts the state back first (counters, stamp, state, drop record),
     and check.py then applies the verdict's effects."""
     engine, path, before = _episode(tmp_path)
     order = []
@@ -1792,7 +1796,7 @@ async def test_an_approval_that_no_longer_stands_at_the_last_moment_runs_nothing
         patch.object(engine._snapshots, "take", take),
     ):
         result = await engine.execute(
-            _drop_diagnosis(RecoveryAction.RESTART_CONTAINER), still_stands=still_stands
+            _drop_diagnosis(RecoveryAction.RESTART_SERVICES), still_stands=still_stands
         )
     ran.assert_not_awaited()
     assert order == ["snapshot", "verdict"]
@@ -1936,10 +1940,13 @@ async def test_a_stalled_cleanup_still_reaches_the_queued_restart(tmp_path, monk
             ok, detail = await _engine()._resource_clear("genesis")
     finally:
         for proc in procs:
-            if proc.returncode is None and proc.pid > 1:  # never killpg(1)
+            # The whole group, even once bash has exited: an abandoned cleanup
+            # (by design) outlives it in the same group and must not outlive
+            # the test.
+            if proc.pid > 1:  # never killpg(1)
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
+            await proc.wait()
     assert (home / "queued").exists(), "the stalled cleanup never reached the restart"
     assert ok and "the cleanup failed" in detail, detail
     assert time.monotonic() - t0 < 8
@@ -2055,7 +2062,201 @@ async def test_a_last_moment_check_that_raises_restores_the_checkpoint(tmp_path)
         pytest.raises(RuntimeError, match="pause state"),
     ):
         await engine.execute(
-            _drop_diagnosis(RecoveryAction.RESTART_CONTAINER), still_stands=still_stands
+            _drop_diagnosis(RecoveryAction.RESTART_SERVICES), still_stands=still_stands
         )
     ran.assert_not_awaited()
     assert _on_disk(path) == before == engine._sm.state.to_dict()
+
+
+# ── #5182 round 2: the two held actions judge the approval inside the hold ────
+
+_IN_HOLD = [RecoveryAction.RESTART_CONTAINER, RecoveryAction.SNAPSHOT_ROLLBACK]
+
+
+def _spawn_seen(monkeypatch, order):
+    """The conftest holder, recording when the hold's client starts."""
+    local = live_drop._spawn
+
+    async def spawn(*args, **kw):
+        order.append("hold")
+        return await local(*args, **kw)
+
+    monkeypatch.setattr(live_drop, "_spawn", spawn)
+
+
+def _back():
+    """The probe after a successful action: Genesis is back (no real probes)."""
+    return patch(
+        "genesis.guardian.recovery.collect_all_signals",
+        AsyncMock(return_value=MagicMock(all_alive=True)),
+    )
+
+
+def _acted(box, snaps) -> bool:
+    return bool(box.sent("incus restart") or box.sent("incus start")) or snaps.restore.await_count > 0
+
+
+@pytest.mark.parametrize("action", _IN_HOLD)
+async def test_genesis_recovering_during_the_hold_handshake_runs_nothing(
+    tmp_path, monkeypatch, action
+):
+    """The verdict reads "stands" until the hold's client starts, then Genesis
+    is back: nothing reaches incus, and the end state is a DENY's (the counters
+    as before the APPROVE, the latch clear once check.py applies it)."""
+    from genesis.guardian import check
+
+    order = []
+    _spawn_seen(monkeypatch, order)
+    snap = MagicMock()
+    snap.pause_state.paused = False
+
+    async def verdict(_config):
+        order.append("verdict")
+        return ("stood_down" if "hold" in order else "stands"), snap
+
+    monkeypatch.setattr(check, "_approval_verdict", verdict)
+    engine, path, before = _episode(tmp_path)
+    snaps = _rollback_snapshots(engine)
+    last = check._LastMoment(engine._config)
+    box = LockBox()
+    with _patched(box):
+        result = await engine.execute(_drop_diagnosis(action), still_stands=last)
+    assert not _acted(box, snaps), box.calls
+    assert result.stood_down and not result.waiting and result.detail == "stood_down"
+    assert _on_disk(path) == before == engine._sm.state.to_dict()
+    assert await last.apply(result, engine._sm, AsyncMock(), action.value)
+    assert engine._sm.state.down_alert_sent is False
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("action", _IN_HOLD)
+async def test_a_verdict_that_raises_inside_the_hold_restores_and_propagates(
+    tmp_path, monkeypatch, action, error
+):
+    """Condition C: raised inside the action, it is neither swallowed into
+    "Recovery failed" nor counted; the checkpoint is put back first."""
+    order = []
+    _spawn_seen(monkeypatch, order)
+
+    async def still_stands():
+        if "hold" in order:
+            raise error("the pause state could not be read")
+        return "stands"
+
+    engine, path, before = _episode(tmp_path)
+    snaps = _rollback_snapshots(engine)
+    sent = AsyncMock(return_value=True)
+    box = LockBox()
+    with (
+        _patched(box),
+        patch.object(engine._dispatcher, "send", sent),
+        pytest.raises(error, match="pause state"),
+    ):
+        await engine.execute(_drop_diagnosis(action), still_stands=still_stands)
+    assert not _acted(box, snaps), box.calls
+    assert not any("Recovery failed" in c.args[0].title for c in sent.await_args_list)
+    assert _on_disk(path) == before == engine._sm.state.to_dict()
+
+
+@pytest.mark.parametrize("action", _IN_HOLD)
+async def test_a_verdict_that_outlives_the_hold_runs_nothing(tmp_path, monkeypatch, action):
+    """Condition B: the hold lapsed during a slow verdict that still stands,
+    with the container running: nothing runs unheld, and nothing is counted."""
+    judged = []
+
+    class Lapsing(live_drop.Hold):
+        def still_held(self) -> bool:
+            return not judged
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        yield Lapsing()
+
+    async def still_stands():
+        judged.append(1)
+        return "stands"
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    monkeypatch.setattr(live_drop, "container_status", _statuses("running"))
+    engine, path = _loaded_engine(tmp_path)
+    snaps = _rollback_snapshots(engine)
+    box = LockBox()
+    with _patched(box):
+        result = await engine.execute(_drop_diagnosis(action), still_stands=still_stands)
+    assert judged and not _acted(box, snaps), box.calls
+    assert result.waiting and "the update.lock hold ended" in result.detail
+    saved = _on_disk(path)
+    assert saved["recovery_attempts"] == 0 and saved["last_recovery_at"] is None
+
+
+@pytest.mark.parametrize("action", _IN_HOLD)
+async def test_the_held_actions_are_judged_once_inside_the_hold(monkeypatch, action):
+    order = []
+    _spawn_seen(monkeypatch, order)
+
+    async def still_stands():
+        order.append("verdict")
+        return "stands"
+
+    engine = _engine()
+    snaps = _rollback_snapshots(engine)
+    snaps.restore.side_effect = lambda _n: order.append("act") or True
+    box = LockBox()
+    with _patched(box), _back():
+        result = await engine.execute(_drop_diagnosis(action), still_stands=still_stands)
+    if box.sent("incus restart"):
+        order.append("act")
+    assert order == ["hold", "verdict", "act"] and not result.stood_down
+
+
+@pytest.mark.parametrize("action", [a for a in _EVERY if a not in _IN_HOLD])
+async def test_every_other_action_is_judged_once_before_it_runs(action):
+    engine = _engine()
+    order = []
+
+    async def still_stands():
+        order.append("verdict")
+        return "stands"
+
+    ran = AsyncMock(side_effect=lambda *_a: order.append("act") or (False, "x"))
+    with _patched(LockBox()), patch.object(engine, "_execute_action", ran):
+        await engine.execute(_drop_diagnosis(action), still_stands=still_stands)
+    assert order == ["verdict", "act"]
+
+
+async def test_an_earlier_runs_verdict_is_never_used_again(monkeypatch):
+    """still_stands lives for one execute(): a later run given none runs
+    without judging, never on the earlier run's verdict."""
+    calls = []
+
+    async def first():
+        calls.append(1)
+        return "stands"
+
+    engine = _engine()
+    _rollback_snapshots(engine)
+    box = LockBox()
+    with _patched(box), _back():
+        await engine.execute(
+            _drop_diagnosis(RecoveryAction.RESTART_CONTAINER), still_stands=first
+        )
+        engine._sm.state.recovery_attempts, engine._sm.state.last_recovery_at = 0, None
+        await engine.execute(_drop_diagnosis(RecoveryAction.RESTART_CONTAINER))
+    assert calls == [1] and len(box.sent("incus restart")) == 2
+
+
+@pytest.mark.parametrize("verdict,stood", [("recovered", True), ("stands", False)])
+async def test_a_rollback_with_no_healthy_snapshot_is_judged_before_it_fails(verdict, stood):
+    """Round 2 review: nothing to restore must not count a failure for an
+    approval that no longer stands; it stands down as at the hold."""
+    from genesis.guardian import recovery
+
+    engine = _engine()
+    snaps = _rollback_snapshots(engine)
+    snaps.get_latest_healthy = AsyncMock(return_value=None)
+    engine._still_stands = AsyncMock(return_value=verdict)
+    ok, detail = await engine._snapshot_rollback()
+    assert not ok
+    assert isinstance(detail, recovery._StoodDown) is stood, detail
+    assert (detail == "recovered") if stood else detail.startswith("No healthy snapshot")
+    snaps.restore.assert_not_awaited()
