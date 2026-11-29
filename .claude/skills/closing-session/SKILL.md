@@ -2476,6 +2476,11 @@ The review-findings gate specifically:
    edited finding is listed, never scored. A reviewer's reply edited by someone else
    (one rewritten into "Resolved") is ignored: it withdraws nothing and supplies no
    fix sha. A history it cannot read gives one block: retry.
+   **A deleted finding (#5001).** A deleted finding is simply gone from what the
+   gate reads, so no agent deletes, edits or minimizes a comment on an open PR (the
+   push guard refuses it, #5065). A review whose body states more inline
+   comments than are present (CodeRabbit, Devin) is listed `[possibly deleted]`:
+   advisory, never a block, like every review-body finding.
    It is a RULE because it used to be an ACCIDENT: before the lanes existed the
    single threshold was 1.0 and a P1 scores exactly 1.0, so the floor held by
    arithmetic, unnamed and untested — and raising any threshold would have
