@@ -92,8 +92,10 @@ does not affect message body files passed to the authorized scanned filer.
 
 Patches use their native cwd for relative paths; they are never rebased into a
 different scratch directory. Every source and move destination must pass the
-existing patch policy under `~/tmp/validator/`, `~/.genesis/output/prv-*/` or
-`~/.genesis/output/validator-runs/`. Symlinked scratch roots are refused as well
+existing patch policy under `~/.genesis/output/validator-runs/`,
+`~/.genesis/output/prv-*/` or the shared held-verdict folder
+`~/.genesis/output/pr-verifications/awaiting-review/`. None of these is under
+`~/tmp`, which disk hygiene prunes. Symlinked scratch roots are refused as well
 as the existing symlink, hardlink, special-file, traversal and trusted-config
 checks. One refused target rejects the whole patch. Synthetic file events run
 only the main-checkout file guard and secrets-access guard: there are no Bash
