@@ -96,6 +96,19 @@ def _identity_notice(name: str, ipaths) -> str:
     )
 
 
+def _undecodable_source(ipaths, name: str) -> Path:
+    """The source of *name* that is not valid UTF-8: a decode error names no file,
+    and the shipped file is usually the readable one."""
+    for path in ipaths.sources(name, _IDENTITY_DIR):
+        try:
+            path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return path
+        except OSError:
+            continue
+    return _IDENTITY_DIR / name
+
+
 def _identity_paths():
     """The stdlib-only identity resolver, loaded by path like the secrets one."""
     import importlib.util
@@ -1012,7 +1025,9 @@ def _emit_body() -> tuple[str, str, str] | None:
                     # make impossible, and "absent" and "unreadable" call for
                     # different fixes.
                     # The file that failed may be the local layer, not *name*.
-                    failed = getattr(exc, "filename", None) or _IDENTITY_DIR / name
+                    failed = getattr(exc, "filename", None) or _undecodable_source(
+                        _ipaths, name
+                    )
                     _emit(
                         f"## GENESIS ALERT: `{Path(failed).name}` could not be read\n\n"
                         f"`{type(exc).__name__}: {exc}` — that identity file is MISSING "

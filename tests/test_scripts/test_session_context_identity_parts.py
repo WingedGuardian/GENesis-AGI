@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from tests.test_scripts.test_context_injection_budget import _ctx, _direct_part
 
 # ── the identity resolver (#2862) ────────────────────────────────────────
@@ -156,3 +158,24 @@ def test_a_broken_resolver_alert_names_the_file_by_absolute_path(monkeypatch, ca
     out = _direct_part(monkeypatch, capsys, ident, "steering")
     assert f"Tell the user; {_ctx._IDENTITY_PATHS_PY} is broken." in out
     assert Path(str(_ctx._IDENTITY_PATHS_PY)).is_absolute()
+
+
+@pytest.mark.parametrize(
+    ("bad", "others"),
+    [
+        ("STEERING.local.md", {"STEERING.md": "# Steering"}),
+        ("SOUL.md.example", {}),
+    ],
+)
+def test_a_decode_error_names_the_file_that_failed(monkeypatch, capsys, tmp_path, bad, others):
+    """A UnicodeDecodeError carries no filename; the alert must still name the
+    undecodable file, not the readable shipped one."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    for fname, text in others.items():
+        (ident / fname).write_text(text)
+    (ident / bad).write_bytes(b"rule \xff\xfe\n")
+    part = "steering" if bad.startswith("STEERING") else "soul"
+    out = _direct_part(monkeypatch, capsys, ident, part)
+    assert f"`{bad}` could not be read" in out, out[-600:]
+    assert f"Read {ident / bad} directly" in out
