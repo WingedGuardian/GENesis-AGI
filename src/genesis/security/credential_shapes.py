@@ -53,12 +53,8 @@ ESCAPE_BOUNDARY = (
     r"|(?<=%[0-9A-Fa-f]{2})"
     r"|(?<=\x1b[0-9A-Za-z])"  # a two-character escape (ESC 7)
     r"|(?<=\x1b[\x20-\x2f][0-9A-Za-z])"  # charset select (ESC ( B)
+    r"|(?<=\\[0-7])|(?<=\\[0-7]{2})|(?<=\\[0-7]{3})"  # an octal escape (\0, \033)
 )
-
-# A prefix must not continue a longer alphanumeric run, unless an escape ends
-# right before it. ``-`` is deliberately allowed before it: a token on a diff
-# line arrives as ``-<token>``.
-PREFIX_ANCHOR = r"(?:(?<![A-Za-z0-9_])|" + ESCAPE_BOUNDARY + ")"
 
 # Vendor key prefixes: the whole match is the secret. Order is the scrubber's
 # alternation order and is part of the pinned parity.
@@ -88,6 +84,16 @@ KEY_PREFIX_SHAPES: tuple[tuple[str, str], ...] = (
     ("npm", r"npm_[A-Za-z0-9]{30,}"),
     ("pypi", r"pypi-[A-Za-z0-9_\-]{40,}"),
 )
+
+# A prefix must not continue a longer alphanumeric run, unless an escape ends
+# right before it. ``-`` is deliberately allowed before it: a token on a diff
+# line arrives as ``-<token>``.
+# Every key shape starts with one of these letters. Checking for one first
+# means the lookbehinds above run only where a key can start: without it,
+# they ran at every position, and a 1 MiB outbound scan took 2.5x as long.
+# Derived from the shapes, so a new shape cannot fall outside it.
+KEY_FIRST_LETTERS = "".join(sorted({fragment[0] for _, fragment in KEY_PREFIX_SHAPES}))
+PREFIX_ANCHOR = r"(?=[" + KEY_FIRST_LETTERS + r"])(?:(?<![A-Za-z0-9_])|" + ESCAPE_BOUNDARY + ")"
 
 # Credentials identified by structure, with no vendor prefix: the secret is a
 # positional part of a URL or an ``<id>:<secret>`` pair.

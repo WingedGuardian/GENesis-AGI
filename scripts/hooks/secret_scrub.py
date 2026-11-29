@@ -74,6 +74,7 @@ _REDACTED = "[REDACTED]"
 # (Python ``re``), so the colour sequence is read by its last two characters;
 # the measured cost of that width is beside ``ESCAPE_BOUNDARY`` in the table.
 _KNOWN_KEY_PREFIX_PATTERN = re.compile(
+    r"(?=[Acdefghnprstx])"  # every prefix below starts with one of these
     r"(?:(?<![A-Za-z0-9_])"
     r"|(?<=[0-9;?\[][A-Za-z])"
     r"|(?<=\\[A-Za-z])"
@@ -81,7 +82,8 @@ _KNOWN_KEY_PREFIX_PATTERN = re.compile(
     r"|(?<=\\x[0-9A-Fa-f]{2})"
     r"|(?<=%[0-9A-Fa-f]{2})"
     r"|(?<=\x1b[0-9A-Za-z])"
-    r"|(?<=\x1b[\x20-\x2f][0-9A-Za-z]))"
+    r"|(?<=\x1b[\x20-\x2f][0-9A-Za-z])"
+    r"|(?<=\\[0-7])|(?<=\\[0-7]{2})|(?<=\\[0-7]{3}))"
     r"(?:"
     r"gh[pousr]_[A-Za-z0-9]{30,}"  # GitHub PAT / OAuth / user / server / refresh
     r"|github_pat_[A-Za-z0-9_]{30,}"  # GitHub fine-grained PAT

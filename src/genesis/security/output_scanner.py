@@ -65,7 +65,7 @@ class ScanResult:
 
 # The start of a key in this module's own key families: a word boundary, or an
 # escape that ends right before the key (``ESCAPE_BOUNDARY`` in the shared table).
-_KEY_START = r"(?:\b|" + ESCAPE_BOUNDARY + ")"
+_KEY_START = r"(?=[gs])(?:\b|" + ESCAPE_BOUNDARY + ")"  # all four families start g or s
 
 # This module's own patterns: high-confidence shapes that almost certainly
 # indicate sensitive data leakage. Intentionally conservative to minimize
@@ -138,7 +138,12 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # one key under two names and bring in the table's wider floors.
 _LOCAL_FAMILIES = frozenset({"github", "github_fine_grained", "openai_compatible", "groq"})
 _SHARED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (f"credential_{name}", re.compile(anchor + "(?:" + fragment + ")"))
+    # A key shape also checks its own first letter first, so its pass runs the
+    # anchor's lookbehinds only where that shape can start.
+    (
+        f"credential_{name}",
+        re.compile(("(?=" + fragment[0] + ")" if anchor else "") + anchor + "(?:" + fragment + ")"),
+    )
     for shapes, anchor in ((KEY_PREFIX_SHAPES, PREFIX_ANCHOR), (STRUCTURED_SHAPES, ""))
     for name, fragment in shapes
     if name not in _LOCAL_FAMILIES

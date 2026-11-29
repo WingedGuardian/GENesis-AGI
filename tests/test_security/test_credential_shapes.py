@@ -125,6 +125,8 @@ _ESCAPE_PREFIXES = {
     "percent_space": "a%20",
     "two_char_escape": _ESC + "7",
     "charset_select": _ESC + "(B",
+    "octal_escape": "\\033",
+    "octal_nul": "\\0",
 }
 # A key that continues a word, a digit run or an identifier is still not a key.
 _CONTROL_PREFIXES = {"word": "abc", "word_digit": "abc1", "identifier": "x_", "hex_run": "deadbeef"}
@@ -171,4 +173,14 @@ def test_the_escape_boundary_is_a_fragment_not_a_third_pattern():
     holds exactly its two compiled patterns, and the anchor still starts with
     the plain word-run guard."""
     assert isinstance(shapes.ESCAPE_BOUNDARY, str)
-    assert shapes.PREFIX_ANCHOR == "(?:(?<![A-Za-z0-9_])|" + shapes.ESCAPE_BOUNDARY + ")"
+    assert shapes.PREFIX_ANCHOR == (
+        "(?=[" + shapes.KEY_FIRST_LETTERS + "])(?:(?<![A-Za-z0-9_])|" + shapes.ESCAPE_BOUNDARY + ")"
+    )
+
+
+def test_the_first_letter_check_admits_every_shape():
+    """The lookahead only spares the lookbehinds work; it must never refuse a
+    shape. Each shape's own first letter is in the class."""
+    for name, fragment in shapes.KEY_PREFIX_SHAPES:
+        assert fragment[0] in shapes.KEY_FIRST_LETTERS, name
+        assert fragment[0].isalpha(), name  # a literal letter, not a class or escape
