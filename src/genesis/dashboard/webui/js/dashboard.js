@@ -3831,14 +3831,20 @@
             if (resp?.ok) {
               const saved = await resp.json().catch(() => ({}));
               this.configModal.version = saved.version || null;
-              // A layered file comes back as it now resolves (the resolver may add
-              // a `---` before the added text); show that, not what was typed.
-              if (typeof saved.content === "string" && saved.content !== content) {
-                this._configEditor.setValue(saved.content, -1);
+              const resolved = typeof saved.content === "string" ? saved.content : content;
+              this.configModal.content = resolved;
+              if (this._configEditor.getValue() === content) {
+                // A layered file comes back as it now resolves (the resolver may
+                // add a `---` before the added text); show that, not what was typed.
+                if (resolved !== content) this._configEditor.setValue(resolved, -1);
+                this.configModal.dirty = false;
+              } else {
+                // Typed while the save was pending: keep it, and keep it unsaved.
+                this.configModal.dirty = true;
               }
-              this.configModal.dirty = false;
-              this.configModal.content = typeof saved.content === "string" ? saved.content : content;
-              this.configModal.saveMessage = saved.replaced
+              this.configModal.saveMessage = this.configModal.dirty
+                ? "Saved; your newer edits are not saved yet"
+                : saved.replaced
                 ? "Saved to this install's local file (it now replaces the shipped text)"
                 : "Saved";
             } else {

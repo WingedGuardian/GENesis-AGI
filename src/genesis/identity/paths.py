@@ -16,12 +16,13 @@ Three policies (#2862):
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
+import re
 import stat
-import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 SEED = "seed"
@@ -61,10 +62,37 @@ def local_path(name: str, identity_dir: Path) -> Path:
     return identity_dir / f"{Path(name).stem}.local.md"
 
 
+def _read_bytes(path: Path, flags: int) -> bytes:
+    """The bytes of *path*, opened without blocking with extra *flags*; a FIFO, a
+    directory or any other non-file raises OSError, and the descriptor is
+    closed on every path."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | flags)
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(errno.EISDIR, "Is a directory", str(path))
+        if not stat.S_ISREG(mode):
+            raise OSError(f"{path} is not a regular file")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        return handle.read()
+
+
+def _read_text(path: Path) -> str:
+    """The text of *path* as ``Path.read_text`` gave it (UTF-8, CRLF and CR read
+    as LF), opened without blocking: a FIFO or other non-file raises OSError
+    instead of hanging the reader (the reflection bridge calls this inside the
+    event loop). Symlinks are followed, as before."""
+    text = _read_bytes(path, 0).decode("utf-8")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _replaces(local: Path) -> bool:
     """Whether *local* opens with the replace marker (first line, BOM ignored)."""
-    with local.open(encoding="utf-8") as stream:
-        first = stream.readline()
+    first = _read_text(local).partition("\n")[0]
     return first.lstrip("\ufeff").strip() == REPLACE_MARKER
 
 
@@ -95,12 +123,12 @@ def read_identity(name: str, identity_dir: Path) -> str | None:
     if not found:
         return None
     if POLICY.get(name) != LAYER or found[-1].name == name:
-        return found[0].read_text(encoding="utf-8")
-    local = found[-1].read_text(encoding="utf-8")
+        return _read_text(found[0])
+    local = _read_text(found[-1])
     # Under a replace layer the shipped file is never opened: it may be
     # unreadable, and its text is not in force.
     replace = local.lstrip("\ufeff").partition("\n")[0].strip() == REPLACE_MARKER
-    default = None if len(found) == 1 else ("" if replace else found[0].read_text(encoding="utf-8"))
+    default = None if len(found) == 1 else ("" if replace else _read_text(found[0]))
     return compose(name, default, local)
 
 
@@ -127,7 +155,9 @@ def compose(name: str, default: str | None, local: str | None) -> str | None:
         return default
     if default is None or not default.strip():
         return local
-    body = local.strip()
+    # Blank lines only: a layer that opens with an indented line (a code block,
+    # a nested list item) keeps that indentation.
+    body = re.sub(r"\A(?:[ \t]*\n)+", "", local).rstrip()
     # A local file that already opens with the separator needs no second one.
     sep = "\n\n" if body.partition("\n")[0].strip() == "---" else _LAYER_SEPARATOR
     return default.rstrip() + sep + body + "\n"
@@ -143,34 +173,36 @@ def layer_for(name: str, default: str | None, effective: str) -> str:
     the shipped file gives "". Empty text over a shipped file raises
     ValueError: an empty replace layer would drop every shipped line.
     """
-    effective = effective.lstrip("\ufeff").replace("\r\n", "\n")
+    effective = effective.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     note = _replace_note(name)
     if effective.startswith(note):
         effective = effective[len(note):].lstrip("\n")
     if default is None:
         return effective
-    default = default.lstrip("\ufeff").replace("\r\n", "\n")
+    default = default.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if effective.strip() == default.strip():
         return ""
     if not effective.strip():
         raise ValueError(f"an empty {name} would drop every shipped line; remove text selectively")
-    prefix = default.rstrip()
-    if effective.startswith(prefix):
-        rest = effective[len(prefix):].strip()
-        typed_separator = rest.partition("\n")[0].strip() == "---"
-        layer = (rest if typed_separator else "---\n\n" + rest) + "\n"
-        composed = (compose(name, default, layer) or "").strip()
-        # The resolver puts a `---` between the shipped text and the layer, so an
-        # addition typed without one comes back with it: still the same addition.
-        # Only an addition that starts on a new line: text added to the shipped
-        # text's last line changes that line, and is not an addition after it.
-        on_new_line = effective[len(prefix):].startswith("\n")
-        if composed == effective.strip() or (
-            not typed_separator
-            and on_new_line
-            and composed == f"{prefix}{_LAYER_SEPARATOR}{rest}".strip()
-        ):
-            return layer
+    # An append: every shipped line unchanged (trailing whitespace aside), then
+    # new lines after it. A `---` the owner typed before the addition, however
+    # it is spaced or indented, is the separator the resolver adds anyway.
+    shipped = default.rstrip().split("\n")
+    edited = effective.split("\n")
+    if len(edited) > len(shipped) and all(
+        a.rstrip() == b.rstrip() for a, b in zip(shipped, edited, strict=False)
+    ):
+        added = edited[len(shipped):]
+        while added and not added[0].strip():
+            added.pop(0)
+        if added and added[0].strip() == "---":
+            added.pop(0)
+            while added and not added[0].strip():
+                added.pop(0)
+        body = "\n".join(added).rstrip()
+        if not body:
+            return ""
+        return "---\n\n" + body + "\n"
     return f"{REPLACE_MARKER}\n{effective}"
 
 
@@ -188,24 +220,44 @@ def locked(identity_dir: Path) -> Iterator[None]:
 def read_regular(path: Path) -> str | None:
     """The text of *path*, None when absent; never through a symlink or a non-file."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        return _read_bytes(path, os.O_NOFOLLOW).decode("utf-8")
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise OSError(f"{path} is not a regular file")
-        return handle.read().decode("utf-8")
+
+
+#: Where write_atomic stages: inside the identity directory (same filesystem, so
+#: the swap is atomic), gitignored, and never listed by the identity backup,
+#: which reads only the directory's own files.
+STAGING_DIR = ".staging"
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Swap in *text* as a fresh 0600 file made under a random name, fsynced."""
-    tmp_fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".", suffix="." + path.name)
+    """Swap in *text* as a 0600 file, fsynced, staged in the private STAGING_DIR.
+
+    The staging name is fixed per target, so a file left by a killed write is
+    overwritten by the next one and nothing has to be swept. Callers hold
+    ``locked``, so no two writes share a staging file.
+    """
+    staging = path.parent / STAGING_DIR
+    with suppress(FileExistsError):
+        staging.mkdir(mode=0o700)
+    if not stat.S_ISDIR(staging.lstat().st_mode):
+        raise OSError(f"{staging} is not a directory")
+    tmp = staging / (path.name + ".tmp")
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            os.fchmod(out.fileno(), 0o600)  # a leftover keeps its old mode through O_TRUNC
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    finally:
+        # Gone after a successful replace; a failed write leaves nothing behind.
+        with suppress(OSError):
+            os.unlink(tmp)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)

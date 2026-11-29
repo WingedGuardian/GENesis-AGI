@@ -320,8 +320,10 @@ def _save_layer(name: str, content: str, version: object):
                 }), 409
             try:
                 layer = identity_paths.layer_for(name, default, content)
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 422
+            except ValueError:
+                return jsonify({
+                    "error": f"an empty {name} would drop every shipped line; remove text selectively",
+                }), 422
             if layer or existing is not None:
                 identity_paths.write_atomic(local, layer)
             saved = identity_paths.read_identity(name, _IDENTITY_DIR)
@@ -416,6 +418,8 @@ def _resolve_file(name: str) -> tuple[Path | None, str]:
         if not search_dir.is_dir():
             continue
         for p in search_dir.rglob(basename):
+            if identity_paths.STAGING_DIR in p.relative_to(search_dir).parts:
+                continue  # write_atomic's private scratch, never a file to open
             if p.is_file() and p.name == basename and p.resolve().is_relative_to(search_dir.resolve()):
                 return p, "markdown"
 
