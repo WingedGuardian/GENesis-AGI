@@ -73,8 +73,23 @@ def _count(db):
 
 
 def _transcript(tmp_path, records):
+    # Each answer is preceded by the assistant record that made the AskUserQuestion
+    # call, as in a real transcript: capture keeps only results of such a call.
+    lines = []
+    for r in records:
+        tid = r["message"]["content"][0]["tool_use_id"]
+        call = {
+            "type": "assistant",
+            "isSidechain": False,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {}}],
+            },
+        }
+        lines.append(json.dumps(call, separators=(",", ":")))
+        lines.append(json.dumps(r))
     path = tmp_path / "sess-hook.jsonl"
-    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    path.write_text("".join(line + "\n" for line in lines))
     return path
 
 
