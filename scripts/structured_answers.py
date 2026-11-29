@@ -156,9 +156,19 @@ def _unresolved_refs(anchors: list) -> list:
 
 
 def candidates_from_record(
-    rec: dict, session_hint: str | None = None, stats: dict | None = None
+    rec: dict,
+    session_hint: str | None = None,
+    stats: dict | None = None,
+    *,
+    asked: set[str] | frozenset[str] | None = None,
 ) -> list[dict]:
-    """One dict per answered question in an owner's AskUserQuestion result record."""
+    """One dict per answered question in an owner's AskUserQuestion result record.
+
+    ``asked`` holds the ids of the AskUserQuestion calls seen in the same
+    transcript; a result whose ``tool_use_id`` is not among them came from some
+    other tool (an answer-shaped result from a web fetch, say) and is dropped.
+    ``scan_file`` always passes it; None means the caller already checked.
+    """
     if not isinstance(rec, dict) or rec.get("isSidechain") is True:
         return []
     result = rec.get("toolUseResult")
@@ -175,6 +185,10 @@ def candidates_from_record(
         return []
     tid = _tool_use_id(rec)
     if tid is None:
+        return []
+    if asked is not None and tid not in asked:
+        if stats is not None:
+            stats["not_asked"] = stats.get("not_asked", 0) + 1
         return []
     notes = result.get("annotations") if isinstance(result.get("annotations"), dict) else {}
     rows, seen = [], set()
@@ -224,6 +238,30 @@ def candidates_from_record(
     return rows
 
 
+_ASK_TOOL_USE = b'"name":"AskUserQuestion"'
+
+
+def _ask_ids(line: bytes) -> set[str]:
+    """Ids of AskUserQuestion tool calls in one assistant record (main session only)."""
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return set()
+    if not isinstance(rec, dict) or rec.get("isSidechain") is True:
+        return set()
+    content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
+    if not isinstance(content, list):
+        return set()
+    return {
+        item["id"]
+        for item in content
+        if isinstance(item, dict)
+        and item.get("type") == "tool_use"
+        and item.get("name") == "AskUserQuestion"
+        and isinstance(item.get("id"), str)
+    }
+
+
 def scan_file(
     path: Path, *, max_bytes: int | None = None, session_hint: str | None = None
 ) -> tuple[list[dict], dict]:
@@ -234,8 +272,9 @@ def scan_file(
     line that cannot hold an answer is never decoded.
     """
     path = Path(path)
-    stats = {"records": 0, "unparseable": 0, "no_answers": 0, "not_owner": 0, "duplicate_text": 0}
+    stats = {"records": 0, "unparseable": 0, "no_answers": 0, "not_owner": 0, "duplicate_text": 0, "not_asked": 0}
     rows: list[dict] = []
+    asked: set[str] = set()
     hint = session_hint or path.stem
     with path.open("rb") as fh:
         size = path.stat().st_size
@@ -244,6 +283,11 @@ def scan_file(
             fh.seek(size - max_bytes - 1)
             fh.readline()
         for line in fh:
+            if _ASK_TOOL_USE in line:
+                # The assistant record that made the call: its id is what a
+                # genuine answer's tool_use_id names (it always comes first).
+                asked.update(_ask_ids(line))
+                continue
             if b'"toolUseResult"' not in line or b'"questions"' not in line:
                 continue
             if not line.endswith(b"\n"):
@@ -255,7 +299,7 @@ def scan_file(
                 stats["unparseable"] += 1
                 continue
             stats["records"] += 1
-            rows.extend(candidates_from_record(rec, hint, stats))
+            rows.extend(candidates_from_record(rec, hint, stats, asked=asked))
     return rows, stats
 
 
