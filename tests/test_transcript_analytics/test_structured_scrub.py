@@ -214,3 +214,49 @@ def test_boundary_probe_runs_after_the_prose_pass_so_it_cannot_eat_a_label():
     text, failed = scrub.scrub_text(raw)
     assert not failed
     assert token not in text and "SECRETNEXTLINE9" not in text
+
+
+_SWALLOW_TOKEN = "sk-" + "Ab1" * 10  # synthetic, built from parts
+
+
+@pytest.mark.parametrize(
+    "raw, kept",
+    [
+        # #4641: the prose pass swallows the only protected span; nothing is left to
+        # probe, so the redacted text is stored instead of withheld whole.
+        (f'Authorization: "{_SWALLOW_TOKEN}" then more text', "Authorization:"),
+        (f'password: "{_SWALLOW_TOKEN}"\nsecond line', "second line"),
+        (f'Cookie: "x {_SWALLOW_TOKEN}" next', "Cookie:"),
+    ],
+)
+def test_a_text_whose_only_span_was_swallowed_is_stored(raw, kept):
+    text, failed = scrub.scrub_text(raw)
+    assert not failed and text is not None
+    assert _SWALLOW_TOKEN not in text and kept in text
+
+
+@pytest.mark.parametrize("extra_span", ["", f'echo "{_SWALLOW_TOKEN}" ok '])
+@pytest.mark.parametrize(
+    "label, separator",
+    [
+        (" session_cookie", " = "),
+        # The quoted-key arm reads line breaks between the label's quote and `=`.
+        (" 'password", "\n="),
+        (" 'password", "\r="),
+        (" 'password", "\r\n= "),
+        (" 'password", "\t\n="),
+        (' \\"password', "\n="),
+    ],
+)
+def test_a_swallowed_span_ending_in_a_label_never_exposes_the_value_after_it(
+    extra_span, label, separator
+):
+    # #5164: an arm takes the quoted span as PASSWORD's value, so the span's own
+    # trailing label never gets its boundary probe. The plain scrubber redacts the
+    # value; the adapter must not store it. With an extra span main stored it
+    # visibly; alone, main withheld it only through the #4641 crash.
+    raw = f'{extra_span}PASSWORD="{_SWALLOW_TOKEN}{label}"{separator}SWALLOWEDSECRET9'
+    assert "SWALLOWEDSECRET9" not in scrub._scrub(raw)  # control: plain policy redacts it
+    text, failed = scrub.scrub_text(raw)
+    assert text is None or "SWALLOWEDSECRET9" not in text
+    assert failed and text is None

@@ -77,6 +77,51 @@ records. It reports debt for manual classification and never rewrites closed
 evidence. Search existing issues first; historical missing structured links are
 not proof that no issue exists.
 
+## Rules for every validator, Claude or Codex
+
+These bind every validating session: Claude Code or Codex, standing or one-off.
+
+**Only the owner starts a validator.** A validating session starts only when the
+owner types its start command in a terminal. No session starts one for the
+owner: not by typing into another slot (`tmux send-keys`), not through
+`direct_session_run`, not through a workflow tool. A post-merge test of a
+validator feature asks the owner to start the validator. No keepalive, boot
+restore or schedule starts or re-arms one. A resumed session whose first message
+is a validator's `/loop` does not continue that loop without a fresh
+instruction from the owner. And any session that launches any other session
+names, in its approval question, the slot it will create and leave behind
+(`.claude/docs/background-sessions.md` carries this for the sessions that
+launch).
+
+**Hold every closing verdict.** A closed record is permanent. MEASURED
+2026-11-08, 9 of 9 documents the earlier writer accepted were incomplete. The
+writer now requires an independent completeness receipt (#4180). Route the
+concerns and send any derived closing verdict (`pass-mechanical` or
+`pass-with-measured-gaps`) for independent review, including a verdict printed
+with a preview refusal. Record open verdicts as usual and save a closing
+document as
+`~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
+instead. The sealed Codex validator cannot write there (its writable roots are
+`~/tmp/validator`, `~/.genesis/output/validator-runs` and `prv-*` outputs), so
+it saves the document as
+`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json` and
+names it in the run log. The owner, or a validating session after the owner has
+reviewed the saved document and said to, closes the row with it and deletes the
+file.
+
+**Write commands that no guard refuses or asks about.** The credentials guard
+expands a `*` it cannot prove is literal, quoted or not, so a raw `sqlite3` or
+`python -c` query with `count(*)` run from the checkout reads as touching the
+credentials file. Prefer `python -m genesis db query "<sql>"`, which is exempt;
+otherwise write `count(1)`, name columns and use explicit paths. A command whose
+prose names the credentials file trips the same guard. The box-wide pytest lock
+is a refusal, not a guard denial: another session holds it. Wait on it with
+`python3 scripts/pytest_lock_wait.py` (in the background if other rows can be
+worked), and never stop the run or kill the holder because of it. In an
+unattended slot, a hook that asks for approval waits forever: rephrase so it
+does not ask, and if it asks anyway, end the run and report the command rather
+than leaving it waiting.
+
 ## Running under Codex
 
 This section applies to the separately qualified interactive Codex validator.
@@ -149,16 +194,9 @@ native one in the 2026-11-06 calibration. Do not write stores under test or run
 migrations on live data. Discovery of this skill does not qualify or activate the
 launcher, and it does not authorize PR6.
 
-Write commands so that the most common false denials never fire; once a command
-is denied, the paragraph above governs. The credentials guard expands a `*` it
-cannot prove is literal, quoted or not, so a raw `sqlite3` or `python -c` query
-with `count(*)` run from the checkout is read as touching the credentials file.
-Prefer `python -m genesis db query "<sql>"`, which is exempt; otherwise write
-`count(1)`, name columns and use explicit paths. A command whose prose names the
-credentials file trips the same guard. Separately, the box-wide pytest lock is a
-refusal, not a guard denial: another session holds it. Wait on it with
-`python3 scripts/pytest_lock_wait.py` (run in the background if you have other
-rows to work), and never stop the run or kill the holder because of it.
+Write commands so that the most common false denials never fire ("Rules for
+every validator" lists them); once a command is denied, the paragraph above
+governs.
 
 ## Load Gate
 
@@ -168,11 +206,11 @@ Three session types touch a PR and they are not phases of one life:
 |---|---|---|
 | **build** | an item from Ready until its PR exists | `build-session` |
 | **closing** | the open-PR queue, until merged | `closing-session` |
-| **validator** | the MERGED PR, until its obligation is discharged | this one |
+| **validating** | the MERGED PR, until its obligation is discharged | this one |
 
-If the job is "make the change", you are a build session. If it is "get the PRs
-merged", you are a closing session. If it is "did the merged thing actually
-work", you are here.
+For a foreground session, a job does not decide the type: the core's router (`genesis-development`, "Which session are you?") decides a
+session's type. A validating
+session asks whether the merged thing actually works.
 
 ---
 
@@ -197,6 +235,10 @@ and record what you concluded with
     --evidence-file ~/.genesis/output/prv-<N>.json [--note "..."] [--dry-run] \
     [--verdict <what you expect>] [--park]
 ```
+
+A closing verdict is held, not recorded ("Hold every closing verdict", in "Rules
+for every validator"): run with `--dry-run` first to learn which verdict the
+document derives.
 
 Read back what was decided, and on what evidence, with
 
@@ -231,6 +273,11 @@ from the main checkout, or pass `--db-path` and the main checkout's interpreter 
 absolute path. The message says so, but the diagnosis is not the one you would
 guess.
 
+Both CLI `close --dry-run` and `recheck --dry-run` open an admitted read-only
+connection that reads committed WAL data without checkpointing the database.
+SQLite may still coordinate shared-memory sidecars and locks. Ordinary recording
+retains the admitted writer connection.
+
 The backlog is PER INSTALL — each box's worker fills its own ledger against its
 own deploy state, so two installs hold different open sets and neither one's
 count says anything about the other.
@@ -240,9 +287,11 @@ count says anything about the other.
 ## Standing mode (Claude Code only)
 
 **Only the owner starts one.** A session never starts or restarts a standing
-loop on its own: not from an earlier yes, a plan step or a ledger row, and not
-after the loop stops. Each start needs the owner's explicit instruction at that
-moment. Once started, the loop paces itself until a stop rule below ends it.
+loop on its own: not from an earlier yes, a plan step or a ledger row, not after
+the loop stops, and not because a resumed session's first message is the loop's
+`/loop`. Each start needs the owner's explicit instruction at that moment ("Rules
+for every validator" has the rest). Once started, the loop paces itself until a
+stop rule below ends it.
 
 A standing validator is a session the owner starts, in a tmux slot, to work the
 backlog one PR at a time. The owner starts it with `/loop` (no interval) so it can pace
@@ -290,6 +339,8 @@ loop's end.
    A pick can take minutes: the picker has no scan budget yet (#3839).
 2. **Check it is not already waiting for the owner.** If
    `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
+   or the Codex validator's
+   `~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`
    exists, read the row's `"status"` in `--verification-log --pr <N>` (the
    scoped log lists the PR's rows open and closed alike). `closed`: the file is
    stale; delete it and carry on. `open`: the row is still waiting; do not verify
@@ -306,20 +357,21 @@ loop's end.
    - **An open verdict** (`fail-intent`, `cannot-verify`, `not-yet-done`): record
      it for real now. It closes nothing; with tracking still pending the tool
      stores the measurement, keeps the row open and exits 4.
-   - **A closing verdict** (`pass-mechanical`, `pass-with-measured-gaps`, the dry
-     run saying it "CLOSES the row"): do NOT record it. Save the document as
+   - **A closing verdict** (`pass-mechanical` or `pass-with-measured-gaps`):
+     do NOT record it. A refused preview can print `Derived verdict` and exit 2
+     when the receipt is still missing. Save the document as
      `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
-     now. A closed record is permanent, and the tool checks a record's form, not
-     whether it covers every claim the PR made: MEASURED 2026-11-08, 9 of 9
-     documents it accepted were incomplete. Until an independent completeness
-     check exists (#4180), the owner or a validating session reviews the
-     document, closes the row with it, and deletes the file.
+     now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
    `scripts/file_tracker_issue.py` (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and
    run `.venv/bin/python scripts/validator_checkpoint.py checkpoint --repo <repo> --pr <N> --db-path <the record: line's path>`;
-   for a closing verdict, dry-run again until it exits 0 and re-save the file.
+   for a closing verdict, preview again after routing. A missing completeness
+   receipt is expected before review. Resolve any pending route or other close
+   refusal before handing off the routed file. The receipt binds the final
+   evidence, including `tracking`. After review and before an authorized
+   close, dry-run with the current receipt and require exit 0 and "CLOSES the row".
 6. **Report and stop where due:**
    - an open `fail-intent`: tell the owner in the session, or once with
      `outreach_send` if they are not attached. **Never end a pass on a
@@ -452,7 +504,7 @@ to it" is never CANNOT-VERIFY.* Ask: **could I have done this with the access an
 the time I actually had?** If yes, it is NOT-YET-DONE — do it, or record each step
 as a `not_yet_done` gap with its `command`, which derives `not-yet-done`: the row
 stays open with the command at the head of its note, where the next validator
-starts. Measured instance, the first validator session's own first PR: a
+starts. Measured instance, the first validating session's own first PR: a
 sub-claim was labelled unverifiable when it was reachable on that very box with a
 throwaway venv; it had been skipped for cost. If CANNOT-VERIFY becomes the
 routine escape, `closed` degrades to "we looked at it" and the word stops
@@ -518,7 +570,7 @@ author's hint from when they knew most — read it first. It is not the boundary
 of the job: **assume an E2E is owed and hunt for the real effect.** A bare
 `E2E: none` on a code PR is a reason to look harder, not a release.
 
-Two things follow, both measured on the first validator session's pilots:
+Two things follow, both measured on the first validating session's pilots:
 
 - **Roughly half the backlog carries no declaration at all**, so deriving the
   verification from the diff is the common mode, not the exception.
@@ -703,9 +755,28 @@ deterministic rule could catch only a few (measured 2026-11-14).
   before arm in its measurement; a claim citing tests from two or more test
   modules (two claims folded into one?); an `accepted_limit` resting on a pass
   count. Once the verdict is derived, the CLI prints them as `pr_verification:
-  check:` lines (dry run, open record or close), and MCP returns them as `prompts`. They change no verdict and are not stored, so
+  check:` lines (dry run, open record or close), and MCP returns them as `prompts`
+  in successful responses. They change no verdict and are not stored, so
   **answer each one on the dry run, before the real close**: fix the document, or
   judge that it does not apply. A close is permanent.
+
+### Independent completeness receipt
+
+For the two-stage source/evidence review and its typed receipt, read
+`references/completeness-review.md`. Stage A inventories the full source packet
+before the reviewer sees the candidate. Stage B audits that retained inventory,
+every claim/gap/control, and every file disposition against the evidence. Retain
+the actual fresh-context execution; JSON alone does not prove independence.
+
+The CLI and MCP require the receipt for any result that would close an
+obligation with complete tracking. Both verify it against a fresh PR source
+snapshot and then refresh tracking before deciding whether to close. A
+refused preview exposes the derived verdict and leaves the row untouched. A
+successful offline `check` establishes binding to the supplied packet. Keep
+installed qualification and the owner's explicit HOLD release as
+separate steps. Historical documents
+without the field still parse; omit malformed/incomplete output when recording
+a legitimate open attempt and retain the raw review separately.
 
 The evidence document is validated by a strict model
 (`genesis.session_awareness.pr_evidence`): every prose field must be a non-blank
@@ -739,6 +810,13 @@ because each pilot broke a field the obvious version would have had:
   neighbour, because `pass-mechanical` asserts that nothing was left out. A claim
   this install cannot reach is `NOT_VERIFIABLE_HERE`. A claim you could have run
   but did not is a `not_yet_done` gap with its `command`, which keeps the row open.
+  **A PR built from a spec (its body carries a `Spec:` line) is verified against
+  the spec first:** read the spec's `Definition of Verified` section before the
+  PR's own claims, list each of its `A-n` and `V-n` items that the PR's plan parts
+  name as its own claim, with the item's id at the start of the claim text
+  (`V-2: ...`). The PR's `<met>/<total>` is then the count of those claims that
+  pass over the count listed; say it in your report. A PR that cites no spec is
+  verified against its own claims, as above.
 - **`e2e[]`** — explicit coverage of the PR's declared E2E work. Each entry has
   `step` (the exact declaration text without the `E2E:` prefix) and exactly one
   zero-based `claim` or `gap` index into `claims[]` or `gaps[]`, for example:
