@@ -14,6 +14,7 @@ fake that answers each command the Guardian sends by what it contains."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import shlex
@@ -939,10 +940,11 @@ async def test_drop_exit_200_and_the_deploy_marker_are_waits_that_cost_nothing(t
     assert saved["current_state"] == "confirmed_dead"  # never RECOVERED: nothing ran
 
 
-@pytest.mark.parametrize("action", [RecoveryAction.REVERT_CODE, RecoveryAction.RESOURCE_CLEAR])
+@pytest.mark.parametrize("action", [RecoveryAction.REVERT_CODE])
 async def test_a_restart_held_after_work_ran_keeps_the_attempt(tmp_path, action):
-    """A drop that changed `live` (exit 4: dropped, restart not queued), or
-    RESOURCE_CLEAR's cleanup, ran before the restart was held."""
+    """A drop that changed `live` (exit 4: dropped, restart not queued) ran
+    before the restart was held. (RESOURCE_CLEAR's cleanup now runs in the
+    same exec as its queued restart: held, nothing ran; see below.)"""
     engine, path = _loaded_engine(tmp_path)
     old = "2000-01-01T00:00:00+00:00"
 
@@ -1580,3 +1582,270 @@ async def test_io_triage_held_at_the_kill_waits_with_no_attempt_counted(tmp_path
     kill.assert_not_awaited()
     saved = _on_disk(path)
     assert result.waiting and saved["io_triage_attempts"] == 0 and saved["waiting_on_update_lock"]
+
+
+# ── #5058: update.lock held across the action, the approval re-read last ─────
+
+
+def _holder(cmd: str):
+    """live_drop's holder client, as a local shell answering ``cmd``."""
+
+    async def spawn(*_args, **kw):
+        return await asyncio.create_subprocess_exec("sh", "-c", cmd, **kw)
+
+    return spawn
+
+
+_HELD_BY_A_DEPLOY = "echo inode=77; echo pid=4242; exit 75"
+
+
+def _rollback_snapshots(engine, *, restore=True, listed=("guardian-h",)):
+    snaps = engine._snapshots
+    snaps.get_latest_healthy = AsyncMock(return_value="guardian-h")
+    snaps.list_snapshots = AsyncMock(return_value=list(listed))
+    snaps.restore = AsyncMock(side_effect=restore if isinstance(restore, list) else None,
+                              return_value=restore)
+    snaps.delete = AsyncMock(return_value=True)
+    snaps.safe_to_snapshot = AsyncMock(return_value=False)
+    return snaps
+
+
+@pytest.mark.parametrize(
+    "action", [RecoveryAction.RESTART_CONTAINER, RecoveryAction.SNAPSHOT_ROLLBACK]
+)
+async def test_a_lock_taken_after_the_last_read_holds_restart_and_rollback(
+    tmp_path, monkeypatch, action
+):
+    """The lock reads free at C3 and after the snapshot; a deploy takes it
+    before the action: the hold sees it, nothing runs and nothing is counted."""
+    monkeypatch.setattr(live_drop, "_spawn", _holder(_HELD_BY_A_DEPLOY))
+    engine, path = _loaded_engine(tmp_path)
+    snaps = _rollback_snapshots(engine)
+    sent = AsyncMock(return_value=True)
+    box = LockBox(lock=(0,))
+    with _patched(box), patch.object(engine._dispatcher, "send", sent):
+        result = await engine.execute(_drop_diagnosis(action))
+    assert not box.sent("incus restart") and not box.sent("incus start")
+    snaps.restore.assert_not_awaited()
+    saved = _on_disk(path)
+    assert result.waiting and saved["recovery_attempts"] == 0 and saved["last_recovery_at"] is None
+    assert saved["current_state"] == "confirmed_dead" and saved["waiting_on_update_lock"] is True
+    assert sent.await_args.args[0].title == "Genesis down — waiting for a deploy to finish"
+
+
+@pytest.mark.parametrize("armed,on_live", [(False, True), (True, False)])
+async def test_flag_off_or_off_live_restart_and_rollback_start_no_hold(
+    monkeypatch, armed, on_live
+):
+    spawn = AsyncMock()
+    monkeypatch.setattr(live_drop, "_spawn", spawn)
+    engine = _engine(armed=armed)
+    _rollback_snapshots(engine)
+    box = LockBox(on_live=on_live)
+    with _patched(box):
+        assert (await engine._restart_container("genesis"))[0]
+        assert (await engine._snapshot_rollback())[0]
+    assert box.sent("incus restart genesis")
+    spawn.assert_not_awaited()
+
+
+async def test_each_hold_is_bounded_by_its_own_actions_timeouts(monkeypatch):
+    """SF-4: restart 60 + 60 s + 30; rollback = the restore timeout x (2 + the
+    newer snapshots it may delete) + 60."""
+    from genesis.guardian.snapshots import RESTORE_TIMEOUT_S
+
+    bounds = []
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        bounds.append(max_s)
+        yield live_drop.Hold()
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    engine = _engine()
+    _rollback_snapshots(engine, listed=("guardian-n2", "guardian-n1", "guardian-h"))
+    with _patched(LockBox()):
+        await engine._restart_container("genesis")
+        await engine._snapshot_rollback()
+    assert bounds == [150, RESTORE_TIMEOUT_S * 4 + 60]
+
+
+@pytest.mark.parametrize("status", ["running", ""])
+async def test_a_rollback_whose_hold_ended_does_not_retry(monkeypatch, status):
+    class Ended(live_drop.Hold):
+        def still_held(self) -> bool:
+            return False
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        yield Ended()
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    monkeypatch.setattr(live_drop, "container_status", AsyncMock(return_value=status))
+    engine = _engine()
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+    ok, detail = await engine._snapshot_rollback()
+    assert not ok and "the update.lock hold ended" in detail and "retry did not run" in detail
+    snaps.delete.assert_not_awaited()
+    assert snaps.restore.await_count == 1
+
+
+async def test_a_restore_that_stopped_the_container_still_retries(monkeypatch):
+    """The first restore stopped the container (ending the holder with it):
+    a stopped container runs no deploy, so the delete-and-retry goes on."""
+
+    class Ended(live_drop.Hold):
+        def still_held(self) -> bool:
+            return False
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        yield Ended()
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    monkeypatch.setattr(live_drop, "container_status", AsyncMock(return_value="stopped"))
+    engine = _engine()
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+    ok, detail = await engine._snapshot_rollback()
+    assert ok, detail
+    snaps.delete.assert_awaited_once_with("guardian-n")
+    assert snaps.restore.await_count == 2
+
+
+_CLEAR = ("sudo -n find /tmp", "drop_caches", "--no-block genesis-server")
+
+
+def _recorded(inner):
+    """``inner``, also recording every call's full argv."""
+    seen = []
+
+    async def box(*args, **kw):
+        seen.append(args)
+        return await inner(*args, **kw)
+
+    box.inner = inner
+    return box, seen
+
+
+def _root_execs(seen):
+    return [a for a in seen if a[:2] == ("incus", "exec") and a[3:4] == ("--",) and a[4] != "su"]
+
+
+async def test_armed_resource_clear_is_one_exec_under_update_lock():
+    """SF-5: the cleanup and the queued restart take the lock once, no gap."""
+    from genesis.guardian.recovery import _UNDER_LOCK
+
+    box, seen = _recorded(LockBox())
+    with _patched(box):
+        ok, _ = await _engine()._resource_clear("genesis")
+    ran = [a[-1] for a in seen if any(n in a[-1] for n in _CLEAR)]
+    assert ok and len(ran) == 1 and all(n in ran[0] for n in _CLEAR)
+    assert ran[0].startswith(_UNDER_LOCK("").rstrip())
+    assert not _root_execs(seen)  # no exec as root outside the lock
+
+
+@pytest.mark.parametrize("armed,on_live", [(False, True), (True, False)])
+async def test_flag_off_or_off_live_resource_clear_is_unchanged(armed, on_live):
+    box, seen = _recorded(LockBox(on_live=on_live))
+    with _patched(box):
+        await _engine(armed=armed)._resource_clear("genesis")
+    assert [a[4] for a in _root_execs(seen)] == ["find", "bash"]
+    assert box.inner.sent("--no-block") == [_RESTART]
+
+
+async def test_a_held_resource_clear_ran_nothing_and_costs_nothing(tmp_path):
+    engine, path = _loaded_engine(tmp_path)
+    with _patched(LockBox(queue=75)):
+        result = await engine.execute(_drop_diagnosis(RecoveryAction.RESOURCE_CLEAR))
+    saved = _on_disk(path)
+    assert result.waiting and saved["recovery_attempts"] == 0 and saved["last_recovery_at"] is None
+
+
+def _episode(tmp_path):
+    engine, path = _loaded_engine(tmp_path, _PRIOR)
+    st = engine._sm.state
+    st.recovery_attempts, st.last_recovery_at = 2, "2026-11-20T09:00:00+00:00"
+    st.down_alert_sent = True
+    return engine, path, dict(st.to_dict())
+
+
+@pytest.mark.parametrize("verdict", ["recovered", "stood_down", "expired"])
+async def test_an_approval_that_no_longer_stands_at_the_last_moment_runs_nothing(
+    tmp_path, verdict
+):
+    """SF-1: the verdict is read after the snapshot, right before the action;
+    the engine puts the state back first (counters, stamp, state, drop record),
+    and check.py then applies the verdict's effects."""
+    engine, path, before = _episode(tmp_path)
+    order = []
+    take = AsyncMock(side_effect=lambda **_k: order.append("snapshot") or "pre-recovery-1")
+    ran = AsyncMock()
+
+    async def still_stands():
+        order.append("verdict")
+        return verdict
+
+    with (
+        _patched(LockBox()),
+        patch.object(engine, "_execute_action", ran),
+        patch.object(engine._snapshots, "safe_to_snapshot", AsyncMock(return_value=True)),
+        patch.object(engine._snapshots, "take", take),
+    ):
+        result = await engine.execute(
+            _drop_diagnosis(RecoveryAction.RESTART_CONTAINER), still_stands=still_stands
+        )
+    ran.assert_not_awaited()
+    assert order == ["snapshot", "verdict"]
+    assert result.stood_down and not result.success and not result.waiting
+    assert result.detail == verdict
+    assert _on_disk(path) == before == engine._sm.state.to_dict()
+
+
+async def test_an_approval_that_stands_at_the_last_moment_runs():
+    engine = _engine()
+    ran = AsyncMock(return_value=(False, "x"))
+    with _patched(LockBox()), patch.object(engine, "_execute_action", ran):
+        result = await engine.execute(
+            _drop_diagnosis(RecoveryAction.RESTART_SERVICES),
+            still_stands=AsyncMock(return_value="stands"),
+        )
+    ran.assert_awaited_once()
+    assert not result.stood_down
+
+
+# ── #5099 item 3: the I/O-triage kill names one process, not a pid number ────
+
+
+@pytest.mark.parametrize(
+    "now,killed", [(1000, True), (2000, False), (None, False)]
+)
+async def test_kill_pid_refuses_a_pid_whose_starttime_changed(monkeypatch, now, killed):
+    sudo = AsyncMock(return_value=(0, "", ""))
+    monkeypatch.setattr(cgroup_ops, "list_container_pids", lambda _c: [4242])
+    monkeypatch.setattr(cgroup_ops, "read_starttime", lambda _pid: now)
+    monkeypatch.setattr(cgroup_ops, "_run_subprocess", sudo)
+    assert await cgroup_ops.kill_pid(4242, container="genesis", expect_start=1000) is killed
+    assert sudo.await_count == int(killed)
+
+
+async def test_io_triage_kills_the_sampled_process_only(monkeypatch):
+    kill = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        cgroup_ops, "find_top_io_pids_rate",
+        lambda *_a: [{"pid": 4242, "comm": "w", "total_rate": 9e6, "starttime": 1000}],
+    )
+    monkeypatch.setattr(cgroup_ops, "read_io_pressure", lambda *_a: None)
+    monkeypatch.setattr(cgroup_ops, "kill_pid", kill)
+    with _patched(LockBox()):
+        await _engine()._io_triage("genesis")
+    assert kill.await_args.kwargs["expect_start"] == 1000
+    # The cumulative fallback has no starttime: today's cgroup check only.
+    monkeypatch.setattr(cgroup_ops, "find_top_io_pids_rate", lambda *_a: [])
+    monkeypatch.setattr(
+        cgroup_ops, "find_top_io_pids",
+        lambda *_a, **_k: [{"pid": 7, "comm": "w", "read_bytes": 1, "write_bytes": 1,
+                            "total_bytes": 2}],
+    )
+    with _patched(LockBox()):
+        await _engine()._io_triage("genesis")
+    assert kill.await_args.kwargs["expect_start"] is None

@@ -223,7 +223,8 @@ def rank_by_io_rate(
 
     Returns ``(rates, readable, total_rate, churn)``: the top ``top_n`` entries
     (keys pid, comm, read_rate, write_rate, total_rate in bytes/s,
-    read_bytes_cumulative, write_bytes_cumulative); how many of ``pids`` had a
+    read_bytes_cumulative, write_bytes_cumulative, and starttime: the identity
+    the second sample read, None when unreadable); how many of ``pids`` had a
     readable first sample; the summed rate over ALL measured pids, not just the
     top ones (the denominator a reader needs: a stall with a small total was
     caused by something this caller cannot see); and ``churn`` =
@@ -268,7 +269,9 @@ def rank_by_io_rate(
     begun = time.monotonic()
     time.sleep(sample_interval_s)
 
-    def _rate(pid: int, after: dict, before: dict | None, since: float) -> dict:
+    def _rate(
+        pid: int, after: dict, before: dict | None, since: float, started_at: int | None
+    ) -> dict:
         elapsed = max(time.monotonic() - since, sample_interval_s)
         delta_read = max(0, after["read_bytes"] - (before["read_bytes"] if before else 0))
         delta_write = max(0, after["write_bytes"] - (before["write_bytes"] if before else 0))
@@ -280,6 +283,7 @@ def rank_by_io_rate(
             "total_rate": (delta_read + delta_write) / elapsed,
             "read_bytes_cumulative": after["read_bytes"],
             "write_bytes_cumulative": after["write_bytes"],
+            "starttime": started_at,
         }
 
     rates: list[dict] = []
@@ -290,21 +294,22 @@ def rank_by_io_rate(
             continue
         now_started_at = read_starttime(pid)
         if now_started_at == started_at:
-            rates.append(_rate(pid, after, before, read_at))
+            rates.append(_rate(pid, after, before, read_at, now_started_at))
             continue
         churn["exited"] += 1  # the first process is gone; its pid was reused
         if started_at is not None and now_started_at is not None:
             churn["started"] += 1  # a new process, all of its I/O within the interval
-            rates.append(_rate(pid, after, None, begun))
+            rates.append(_rate(pid, after, None, begun, now_started_at))
     if pid_source is not None:
         known = set(pids)
         for pid in pid_source():
             if pid in known:
                 continue
+            started_at = read_starttime(pid)
             after = read_proc_io(pid)
             if after is not None:
                 churn["started"] += 1
-                rates.append(_rate(pid, after, None, begun))
+                rates.append(_rate(pid, after, None, begun, started_at))
 
     rates.sort(key=lambda x: x["total_rate"], reverse=True)
     return rates[:top_n], len(t0), sum(r["total_rate"] for r in rates), churn

@@ -2982,10 +2982,29 @@ verified: 204c69c1f 2026-11-22
   lock itself; exit 75, a failed lookup (74) or a lock file flock cannot
   open (66, 73), like the drop's exit 200 or its deploy-marker refusal, is
   a wait too. Confirmed off `live` it is main's
-  plain command. A wait where nothing ran costs no attempt (counters, backoff stamp
+  plain command. **Held across the action (#5058):** RESTART_CONTAINER and
+  SNAPSHOT_ROLLBACK run inside `live_drop.hold`, one `incus exec` whose
+  resolver holds every update.lock it found while a holder child prints a
+  handshake line and waits on its stdin; the host releases it by closing that
+  stdin (bounded by the action's own timeouts: 150 s for a restart, the
+  restore timeout x (2 + newer snapshots) + 60 for a rollback, which does not
+  retry once the hold ended). A container stop ends the holder with it. Exit
+  75 is a held lock, any other end without the handshake is unreadable (it
+  waits unless the owner approved the frozen gate or incus reports the
+  container stopped); nothing runs then. While held, a queueing deploy
+  (`deploy_code_only.sh`, `deploy_candidates`) waits and a `flock -n` one
+  (`update.sh`, `restore.sh`, `bootstrap.sh`) refuses at once; a tick killed
+  mid-hold leaves the holder up to that bound, and the next tick reads the
+  lock held. RESOURCE_CLEAR on `live` runs its cleanup (`sudo -n`) in the
+  queued restart's own exec, so the lock is taken once. An approved action's
+  approval is judged again right before it runs (after the snapshot): health
+  back, a stand-down, or a kept frozen-gate approval past 2 h (#5099) runs
+  nothing, the state goes back as before the checkpoint, and then the usual
+  effects apply. The I/O-triage kill checks the sampled process's starttime
+  right before `sudo kill` (the cumulative fallback keeps the cgroup check
+  only). A wait where nothing ran costs no attempt (counters, backoff stamp
   and drop record put back); one where work ran first (a drop that changed
-  `live`, RESOURCE_CLEAR's cleanup) keeps it, its backoff counted from the
-  end of that work. A waiting episode is CONFIRMED_DEAD
+  `live`) keeps it, its backoff counted from the end of that work. A waiting episode is CONFIRMED_DEAD
   with persisted fields (`waiting_on_update_lock`, `waiting_since`,
   `last_alert_at`, the last written only by `stamp_alert`; `gate_attempt_at`,
   a frozen gate that could not be delivered, so a held alert never delays a
@@ -2994,8 +3013,8 @@ verified: 204c69c1f 2026-11-22
   latched: off `live` the wait ends quietly; on it, free, or the container
   stopped, reopens it into a fresh diagnosis
   and both gates; held sends one EMERGENCY every 2 h and restarts nothing (the
-  first alert says what already ran when a drop or RESOURCE_CLEAR's clean-up
-  ran before the held restart); unreadable on a running container gets no
+  first alert says what already ran when a drop ran before the held
+  restart); unreadable on a running container gets no
   plain alert: its first message, at the next tick, and then one every 2 h, is
   an APPROVE gate for a container restart. A wait that began held gets its
   gate at its first unreadable read, at most once per wait (a persisted

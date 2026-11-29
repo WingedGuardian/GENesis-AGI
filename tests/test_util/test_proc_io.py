@@ -460,3 +460,23 @@ def test_probe_stat_reads_the_kernel_thread_flag_and_exit_state(fake_proc: Path)
     assert k.comm == "k w" and k.pgid == 4250 and k.starttime == 42500
     assert not leader.exited and dead.exited
 
+
+
+def test_each_ranked_entry_carries_the_starttime_it_was_matched_by(
+    fake_proc: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5099 item 3: the Guardian's kill checks (pid, starttime) right before
+    `sudo kill`; the identity is the one the second sample read."""
+    _proc(fake_proc, 5, read=0, write=0)
+    _starttime(fake_proc, 5, 1000)
+    _proc(fake_proc, 6, read=0, write=0, comm="old")
+    _starttime(fake_proc, 6, 1000)
+
+    def _sleep(_s: float) -> None:
+        _proc(fake_proc, 5, read=0, write=1_000_000)
+        _proc(fake_proc, 6, read=0, write=2_000_000, comm="new")
+        _starttime(fake_proc, 6, 3000)  # pid 6 reused within the interval
+
+    monkeypatch.setattr(proc_io.time, "sleep", _sleep)
+    rates, _r, _t, _c = proc_io.rank_by_io_rate([5, 6], sample_interval_s=1.0)
+    assert {r["pid"]: r["starttime"] for r in rates} == {5: 1000, 6: 3000}

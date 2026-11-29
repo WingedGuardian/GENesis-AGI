@@ -16,6 +16,10 @@ Each step: pre-alert → pre-snapshot → execute → wait → verify → post-a
 With recovery.live_engine on and the checkout on `live`, no action runs while
 update.lock blocks (live_drop.lock_blocks): execute() reads it before anything
 is counted, again after the snapshot, and the restart is queued under it (B2).
+RESTART_CONTAINER and SNAPSHOT_ROLLBACK run inside live_drop.hold, which holds
+update.lock for them (a deploy cannot take it between the read and the action,
+#5058); RESOURCE_CLEAR's cleanup runs in the queued restart's own exec. An
+approved action's approval is judged again right before it runs (still_stands).
 """
 
 from __future__ import annotations
@@ -45,7 +49,7 @@ from genesis.guardian.live_drop import (
     settled,
     shown,
 )
-from genesis.guardian.snapshots import PRE_RECOVERY_LABEL, SnapshotManager
+from genesis.guardian.snapshots import PRE_RECOVERY_LABEL, RESTORE_TIMEOUT_S, SnapshotManager
 from genesis.guardian.state_machine import ConfirmationStateMachine
 
 logger = logging.getLogger(__name__)
@@ -77,6 +81,16 @@ _REPAIR_LINE = (
 #: BOOT_BUDGET_S, 60 s). Exit 75: held; 74: a lock lookup failed; a confirmed
 #: absent lock dir: nothing holds it. Only on `live` (or a branch it cannot read).
 _UNDER_LOCK = live_drop.under_lock
+#: RESOURCE_CLEAR on `live`: the cleanup runs as root in the queued restart's
+#: exec (sudo -n), so the lock is taken once, with no gap before the restart.
+_CLEAR_CMD = (
+    "sudo -n find /tmp -type f -not -name '*.sock' -mmin +5 -delete; "  # noqa: S108 - container /tmp hygiene
+    "sudo -n sh -c 'sync && echo 1 > /proc/sys/vm/drop_caches'"
+)
+_CLEAR_TIMEOUT_S = 40.0  # the two root execs' own timeouts off `live` (30 + 10 s)
+#: The update.lock hold's bound for a container restart: `incus restart` and
+#: the fallback `incus start` (60 s each), plus a margin.
+_RESTART_HOLD_S = 150
 
 
 class _Held(str):
@@ -157,6 +171,7 @@ class RecoveryResult:
     duration_s: float
     deferred: bool = False  # approved, but held back by the backoff: nothing ran
     waiting: bool = False  # held back by update.lock on `live` (B2): the episode waits
+    stood_down: bool = False  # the approval no longer stood right before the action: nothing ran
 
 
 class RecoveryEngine:
@@ -177,12 +192,16 @@ class RecoveryEngine:
         # that a clean refusal (the drop record), a lock deferral and a failed
         # checkpoint (all of it) restore from.
         self._before: tuple = (0, 0, None, None, None)
+        self._approved = False
 
     async def execute(
         self, diagnosis: DiagnosisResult, *, owner_approved_unreadable: bool = False,
+        still_stands=None,
     ) -> RecoveryResult:
         """Execute the recommended recovery action. ``owner_approved_unreadable``:
-        the owner approved the frozen gate, so only a lock read HELD holds it."""
+        the owner approved the frozen gate, so only a lock read HELD holds it.
+        ``still_stands``: an approved action's verdict, awaited right before
+        the action ("stands", or why nothing runs: check.py applies it)."""
         action = diagnosis.recommended_action
         t0 = datetime.now(UTC)
 
@@ -210,7 +229,7 @@ class RecoveryEngine:
             )
 
         # C3 (B2): before anything is counted, alerted, snapshotted or saved.
-        approved = owner_approved_unreadable
+        approved = self._approved = owner_approved_unreadable
         kind, why = await live_drop.lock_blocks(self._config, owner_approved_unreadable=approved)
         if kind:
             return await self._lock_deferred(action, kind, why)
@@ -281,6 +300,16 @@ class RecoveryEngine:
                 logger.info("Pre-recovery snapshot: %s", snap_name)
             if held := await self._reread(action, approved):  # a snapshot takes minutes
                 return held
+
+        # The approval judged last (#5058): health or a stand-down may have come
+        # back since check.py's own check. The state goes back first, as it was
+        # before the checkpoint; check.py then applies the verdict (SF-1).
+        verdict = await still_stands() if still_stands is not None else "stands"
+        if verdict != "stands":
+            logger.warning("Approved %s not run: its approval no longer stands (%s)", action, verdict)
+            self._restore()
+            self._sm.persist()
+            return RecoveryResult(action, False, verdict, 0.0, stood_down=True)
 
         # Execute the action
         try:
@@ -446,8 +475,10 @@ class RecoveryEngine:
         else:
             return False, f"Unknown action: {action}"
 
-    async def _restart_services(self, container: str) -> tuple[bool, str]:
+    async def _restart_services(self, container: str, first: str = "") -> tuple[bool, str]:
         """Restart genesis-server inside the container, judged by the unit itself.
+        ``first``: shell run first in the same exec under update.lock (a caller
+        that found the checkout on `live` with recovery.live_engine on).
 
         A start in progress is left to finish: the boot repair heals the
         checkout in the unit's start step, and a restart would SIGTERM it
@@ -463,23 +494,31 @@ class RecoveryEngine:
         else:
             verb = "start" if state in ("failed", "inactive") else "restart"
             cmd, old = f"systemctl --user {verb} --no-block genesis-server", before
-        if cmd:
+        if cmd or first:
             # E: confirmed off `live`, main's plain command; the lock is not read.
-            armed = self._config.recovery.live_engine and await container_on_live(container)
-            run = _UNDER_LOCK(cmd) if armed else cmd
+            armed = bool(first) or (
+                self._config.recovery.live_engine and await container_on_live(container)
+            )
+            if first:
+                run = _UNDER_LOCK("sh -c " + shlex.quote("; ".join(c for c in (first, cmd) if c)))
+            else:
+                run = _UNDER_LOCK(cmd) if armed else cmd
             rc, _out, stderr = await _run_subprocess(
-                "incus", "exec", container, "--", "su", "-", "ubuntu", "-c", run, timeout=30.0,
+                "incus", "exec", container, "--", "su", "-", "ubuntu", "-c", run,
+                timeout=30.0 + (_CLEAR_TIMEOUT_S if first else 0.0),
             )
             # Held, a failed lookup (74), or flock unable to open the lock file
             # (66 EX_NOINPUT, 73 EX_CANTCREAT): never run without it, and a wait.
             if armed and rc in (_LOCK_HELD, 74, 66, 73):
                 return False, _held(
                     "genesis-server was not restarted: update.lock is held on `live` (or "
-                    "its lookup failed). The Guardian diagnoses again once it is free"
+                    "its lookup failed). The Guardian diagnoses again once it is free",
+                    clean=bool(first),  # nothing in that exec ran
                 )
             # A client timeout is not the result: the unit's own state decides.
             if rc != 0 and not (rc == -1 and stderr == "timeout"):
-                return False, f"systemctl {cmd.split()[2]} failed: {stderr}"
+                what = f"systemctl {cmd.split()[2]}" if cmd else "the cleanup"
+                return False, f"{what} failed: {stderr}"
         old_id = (old or {}).get("InvocationID")
         last, unread = before or {}, 0
         # A clock bound (each read can take its 30 s timeout) and a poll bound
@@ -577,7 +616,11 @@ class RecoveryEngine:
         if kind:
             return False, _held(f"nothing was killed: {why}", clean=True, kind=kind)
         target = top_pids[0]
-        killed = await kill_pid(target["pid"], container=container)
+        # The sampled process only (#5099 item 3): its starttime is checked
+        # again right before the kill. The cumulative fallback carries none.
+        killed = await kill_pid(
+            target["pid"], container=container, expect_start=target.get("starttime"),
+        )
         if not killed:
             return False, (
                 f"Failed to kill PID {target['pid']} ({target['comm']})"
@@ -595,7 +638,10 @@ class RecoveryEngine:
         )
 
     async def _resource_clear(self, container: str) -> tuple[bool, str]:
-        """Clear /tmp and reclaim page cache, then restart services."""
+        """Clear /tmp and reclaim page cache, then restart services. On `live`
+        with recovery.live_engine on, in the restart's own exec under update.lock."""
+        if self._config.recovery.live_engine and await container_on_live(container):
+            return await self._restart_services(container, first=_CLEAR_CMD)
         # Clear /tmp (preserve essential sockets)
         rc, _, stderr = await _run_subprocess(
             "incus", "exec", container, "--",
@@ -822,21 +868,28 @@ class RecoveryEngine:
         failure, fall back to `incus start`: if the container was merely
         stopped, start brings it back; if it was running (restart failed for
         another reason), start fails too and the original error is reported.
+        On `live`, under live_drop.hold: a deploy cannot take update.lock until
+        the restart stops the container (which ends the holder with it).
         """
-        rc, stdout, stderr = await _run_subprocess(
-            "incus", "restart", container, "--timeout", "30",
-            timeout=60.0,
-        )
-        if rc == 0:
-            return True, "Container restarted"
+        async with live_drop.hold(
+            self._config, approved=self._approved, max_s=_RESTART_HOLD_S,
+        ) as hold:
+            if hold.kind:
+                return False, _held(f"the container was not restarted: {hold.why}", True, hold.kind)
+            rc, stdout, stderr = await _run_subprocess(
+                "incus", "restart", container, "--timeout", "30",
+                timeout=60.0,
+            )
+            if rc == 0:
+                return True, "Container restarted"
 
-        start_rc, _, start_err = await _run_subprocess(
-            "incus", "start", container,
-            timeout=60.0,
-        )
-        if start_rc == 0:
-            return True, "Container started (was stopped — restart cannot start a stopped instance)"
-        return False, f"incus restart failed: {stderr}"
+            start_rc, _, start_err = await _run_subprocess(
+                "incus", "start", container,
+                timeout=60.0,
+            )
+            if start_rc == 0:
+                return True, "Container started (was stopped — restart cannot start a stopped instance)"
+            return False, f"incus restart failed: {stderr}"
 
     async def _snapshot_rollback(self) -> tuple[bool, str]:
         """Rollback to the last healthy snapshot.
@@ -850,15 +903,32 @@ class RecoveryEngine:
         healthy = await self._snapshots.get_latest_healthy()
         if not healthy:
             return False, "No healthy snapshot available for rollback"
+        # list_snapshots() is newest-first by incus's created_at (never by
+        # name string), and get_latest_healthy() reads the same order, so
+        # everything listed before the healthy snapshot is newer. Read first:
+        # the hold is bounded by two restores and a delete for each (SF-4).
+        names = await self._snapshots.list_snapshots()
+        newer = names[: names.index(healthy)] if healthy in names else []
+        bound = RESTORE_TIMEOUT_S * (2 + len(newer)) + 60
+        async with live_drop.hold(self._config, approved=self._approved, max_s=bound) as hold:
+            if hold.kind:
+                return False, _held(f"the snapshot was not restored: {hold.why}", True, hold.kind)
+            ok = await self._snapshots.restore(healthy)
+            ended = (
+                f"Failed to restore snapshot {healthy}; the update.lock hold ended, so the "
+                "retry did not run"
+            )
+            if not ok and newer:
+                # Never retried unheld (SF-4); a restore that stopped the
+                # container ended the holder with it, and a stopped container
+                # can run no deploy, so that retry goes on.
+                async def unheld() -> bool:
+                    return not hold.still_held() and (
+                        await live_drop.container_status(self._config.container_name) != "stopped"
+                    )
 
-        ok = await self._snapshots.restore(healthy)
-        if not ok:
-            # list_snapshots() is newest-first by incus's created_at (never by
-            # name string), and get_latest_healthy() reads the same order, so
-            # everything listed before the healthy snapshot is newer.
-            names = await self._snapshots.list_snapshots()
-            newer = names[: names.index(healthy)] if healthy in names else []
-            if newer:
+                if await unheld():
+                    return False, ended
                 logger.warning(
                     "Restore of %s failed with newer snapshots present — "
                     "deleting %s and retrying once",
@@ -866,6 +936,8 @@ class RecoveryEngine:
                 )
                 for name in newer:
                     await self._snapshots.delete(name)
+                if await unheld():
+                    return False, ended
                 ok = await self._snapshots.restore(healthy)
         if not ok:
             return False, f"Failed to restore snapshot {healthy}"
