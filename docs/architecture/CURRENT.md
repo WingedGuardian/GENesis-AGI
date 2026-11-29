@@ -5640,7 +5640,9 @@ logger or unrelated exceptions with copied text and no provenance.
   and required component inventory structure,
   and interrupted retirement resumes through fenced tombstones. Identical legacy
   copies collapse; distinct decoded copies require an explicit encoding choice.
-  Reader support precedes new-format capture;
+  The standalone transcript capture helper reports an incomplete capture if
+  inspection of a selected project fails. A missing optional project is an
+  empty input. Reader support precedes new-format capture;
   persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),
   `process_lock` (the reason bare `python -m genesis serve` blocks systemd),
