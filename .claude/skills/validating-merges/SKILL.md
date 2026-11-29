@@ -339,9 +339,12 @@ loop's end.
    A pick can take minutes: the picker has no scan budget yet (#3839).
 2. **Check it is not already waiting for the owner.** First, if a document for
    this PR is still under the old Codex name
-   (`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`),
-   move it to the shared folder below; either client may (Codex with an
-   apply_patch move). Then, if
+   (`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`)
+   and the shared folder below has none for it, move it there; either client
+   may (Codex with an apply_patch move). If both exist, move nothing: the
+   shared one stands, and the owner is told the old-name copy exists. A held
+   document is only ever written for the PR under verification, never another
+   PR's. Then, if
    `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
    exists, read the row's `"status"` in `--verification-log --pr <N>` (the
    scoped log lists the PR's rows open and closed alike). `closed`: the file is
