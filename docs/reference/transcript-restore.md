@@ -40,12 +40,6 @@ files replace their destinations. Pool manifests are authenticated on each
 invocation; ciphertext objects are checked against the selected manifest's
 digest and size before reuse. Missing or corrupt objects are fetched atomically.
 
-Backup retains existing dated off-site snapshots while historical transcript
-coverage is being verified. An older date may hold the only backup of a
-transcript. Off-site storage can grow during this period. Successful core
-backups report zero pruned snapshots and report the complete snapshot count
-when the inventory scan succeeds within its time budget.
-
 Where legacy and v2 archives conflict for a transcript, choose explicitly with
 the repeatable
 `--transcript-preference RELATIVE_PATH=legacy|legacy-plain|legacy-encrypted|v2`
@@ -70,3 +64,11 @@ Reserved analytics dataset archives are reported unavailable until their
 settings-aware decoder is installed. For recovery runtime requirements and
 credential handling, see
 [recovery and portability](recovery-and-portability-workflow.md).
+
+## Historical snapshot retention
+
+Backup retains existing dated off-site snapshots while historical transcript
+coverage is being verified. An older date may hold the only backup of a
+transcript. Off-site storage can grow during this period. Successful core
+backups report zero pruned snapshots and report the complete snapshot count
+when the inventory scan succeeds within its time budget.
