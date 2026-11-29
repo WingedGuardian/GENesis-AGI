@@ -426,3 +426,21 @@ def test_backfill_writes_at_most_batch_rows_per_transaction(tmp_path, db, monkey
     assert bf.main(["--projects-root", str(root), "--db", str(db), "--apply", "--batch", "2"]) == 0
     assert sizes == [2, 2, 1] and len(_rows_in(db)) == 5
 
+
+@pytest.mark.parametrize("separators", [(",", ":"), (", ", ": ")])
+def test_call_records_are_recognised_in_any_json_spacing(sa, tmp_path, separators):
+    # Compact (what Claude Code writes today) and json.dumps's default spacing.
+    t = tmp_path / "s.jsonl"
+    rec = _record([_q("A?", ["x"])], {"A?": "x"})
+    t.write_text(json.dumps(_call("toolu_fake1"), separators=separators) + "\n" + json.dumps(rec) + "\n")
+    rows, stats = sa.scan_file(t)
+    assert len(rows) == 1 and stats["not_asked"] == 0
+
+
+def test_an_answer_whose_text_names_the_tool_is_still_captured(sa, tmp_path):
+    t = tmp_path / "s.jsonl"
+    rec = _record([_q("Use AskUserQuestion here?", ["Yes"])], {"Use AskUserQuestion here?": "Yes"})
+    _write_transcript(t, [rec])
+    rows, _ = sa.scan_file(t)
+    assert len(rows) == 1
+
