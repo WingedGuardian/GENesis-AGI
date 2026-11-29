@@ -1743,6 +1743,25 @@ class TestSpecCheck:
         done = _srun(box, cmd, extra_env=env)
         assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
 
+    def test_a_verdict_name_without_md_counts_only_when_that_spec_exists(self, box):
+        """AM-35: reviewers drop the `.md` (2 of 4 measured runs)."""
+        home = box.tmp / "gh"
+        env = {"GENESIS_HOME": str(home)}
+        for text in ("Spec check: CLEAN x-design", "Spec check: CONTRADICTS `x-design`"):
+            _agent(box, prompt="Review.", text=text)
+            done = _srun(box, extra_env=env)
+            assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "x-design.md").write_text("# x\n")
+        done = _srun(box, extra_env=env)
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert _srun(box, f"{CREATE} {DEPART}", extra_env=env).returncode == 0
+        _agent(box, prompt=HERE, text="Spec check: CLEAN x-design", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"), extra_env=env)
+        assert done.returncode == 0, done.stderr
+
     @pytest.mark.parametrize(
         "spelling",
         [
