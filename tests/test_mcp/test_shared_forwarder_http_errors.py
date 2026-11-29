@@ -150,6 +150,18 @@ async def test_typed_business_error_keeps_code_message_and_data(monkeypatch, sta
     assert error.data == business["data"]
 
 
+@pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize"])
+async def test_business_parse_error_is_not_mistaken_for_transport(monkeypatch, method):
+    business = {"code": -32700, "message": "fixture business error", "data": {"fixture": 7}}
+    posts, error = await exchange(monkeypatch, lambda body: httpx2.Response(200, json={
+        "jsonrpc": "2.0", "id": body["id"], "error": business,
+    }), method)
+    assert len(posts) == 1 and posts[0]["body"]["id"] == "original"
+    assert isinstance(error, MCPError)
+    assert error.code == business["code"] and error.message == business["message"]
+    assert error.data == business["data"]
+
+
 async def test_reserved_backend_error_signature_gets_safe_diagnostic(monkeypatch):
     business = {"code": -32700, "message": "Failed to parse JSON response: fixture",
                 "data": {"fixture": 7}}

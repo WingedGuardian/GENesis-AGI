@@ -533,30 +533,6 @@ async def test_modern_initialize_refusal_does_not_release_queued_tools(tmp_path,
         assert await asyncio.wait_for(frontend.wait(), 10) == 0
 
 
-@pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize"])
-async def test_business_parse_error_is_not_mistaken_for_transport(method):
-    from types import SimpleNamespace
-
-    from mcp.shared.exceptions import MCPError
-
-    from genesis.mcp.shared_client._connection import RemotePeer
-
-    class Dispatcher:
-        async def send_raw_request(self, *args, **kwargs):
-            raise MCPError(-32700, "fixture business error", data={"fixture": 7})
-
-    peer = RemotePeer(None, None, None)
-
-    async def generation():
-        return SimpleNamespace(dispatcher=Dispatcher(), session_missing=False)
-
-    peer._get = generation
-    with pytest.raises(MCPError) as caught:
-        await peer.request(SimpleNamespace(request_id="original"), method, {})
-    assert caught.value.code == -32700 and caught.value.message == "fixture business error"
-    assert caught.value.data == {"fixture": 7}
-
-
 @pytest.mark.parametrize("service", ["health"])
 @pytest.mark.parametrize("era", [MODERN, LEGACY])
 @pytest.mark.parametrize("kind", ["redirect-307", "redirect-308", "accepted", "content-type"])
