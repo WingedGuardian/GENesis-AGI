@@ -249,7 +249,7 @@ def test_known_values_and_patterns_are_redacted_in_every_text_column(sa, db, mon
 
 
 def test_insert_refuses_a_fenced_database(sa, db, monkeypatch):
-    monkeypatch.setattr(sa, "_fenced", lambda _p: True)
+    monkeypatch.setattr(sa, "_db_fenced", lambda _p: True)
     rows = _rows(sa, _record([_q("A?", ["x"])], {"A?": "x"}))
     assert sa.insert(db, rows, source="hook", redaction="full") is None
     assert _rows_in(db) == []

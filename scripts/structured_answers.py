@@ -259,7 +259,7 @@ def scan_file(
     return rows, stats
 
 
-def _fenced(db_path: Path) -> bool:
+def _db_fenced(db_path: Path) -> bool:
     if str(_HOOKS) not in sys.path:
         sys.path.insert(0, str(_HOOKS))
     try:
@@ -309,7 +309,7 @@ def insert(db_path: Path, rows: list[dict], *, source: str, redaction: str) -> i
     try:
         # mode=rw never creates a database where none exists (mid-restore, wrong
         # path), including one deleted between the check and the open.
-        if not Path(db_path).is_file() or _fenced(Path(db_path)):
+        if not Path(db_path).is_file() or _db_fenced(Path(db_path)):
             return None
         conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=rw", uri=True, timeout=2)
         try:
