@@ -10,6 +10,9 @@ from genesis.eval.qualification.evidence import Incomplete, digest
 from tests.test_eval.qualification_fixtures import small_corpus
 
 
+FROZEN_FIXTURE_DIGEST = "ecc0426ed92f33a4efa84180bb0cab694ff44bd6ddfbd0e96987464b5584976c"
+
+
 @pytest.fixture
 def checked_corpus():
     cases = small_corpus(per_class=6)
@@ -29,9 +32,17 @@ def test_selection_reproduces_frozen_rank(checked_corpus):
     for name in screen.CONTRACTS:
         for label in (False, True):
             assert sum((c.contract, c.label) == (name, label) for c in picked) == 5
-    report = screen.check(cases, checked, screen.sample_digest(picked))
+    report = screen.check(cases, checked, FROZEN_FIXTURE_DIGEST)
     assert report["status"] == "pass" and report["selected_cases"] == 30
     assert all(c.case_id not in str(report) for c in picked)
+
+
+def test_check_rejects_reordered_contracts(checked_corpus, monkeypatch):
+    cases, checked = checked_corpus
+    first, second, third = screen.CONTRACTS
+    monkeypatch.setattr(screen, "CONTRACTS", (first, third, second))
+    with pytest.raises(Incomplete, match="sample changed"):
+        screen.check(cases, checked, FROZEN_FIXTURE_DIGEST)
 
 
 def test_check_rejects_changed_render_or_reference(checked_corpus):
