@@ -13,7 +13,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from genesis.cc.exceptions import CCError
-from genesis.cc.model_names import effort_label, header_text
+from genesis.cc.model_names import effort_label, header_text, model_name_supports_effort
 from genesis.cc.types import ChannelType
 from genesis.channels import stt
 from genesis.channels.telegram._handler_helpers import (
@@ -197,7 +197,15 @@ async def _make_streamer(ctx: HandlerContext, msg, user, tid) -> DraftStreamer:
                 )
                 if session:
                     model = session.get("model") or "sonnet"
-                    effort = effort_label(session.get("effort") or "medium")
+                    # The row stores the session's effort, but a model that
+                    # takes no effort setting never runs with one: keep it out
+                    # of the stored effort, or the next model to answer regains
+                    # it when the init retitles the header (#5151).
+                    effort = (
+                        effort_label(session.get("effort") or "medium")
+                        if model_name_supports_effort(model)
+                        else ""
+                    )
                     prefix = header_text(model, effort)
         except Exception:
             log.debug("Could not resolve model/effort prefix", exc_info=True)
@@ -348,8 +356,11 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
             # Always send text first — voice is additional, never a replacement
             if progress is not None:
                 response = progress.final_reply(response or "")
+            # The header is text-only: TTS reads the reply, not the label (#5151).
+            spoken = response or ""
             if response:
                 response = response.lstrip("\n")
+                spoken = response
                 response = _with_model_prefix(streamer, response)
                 sent_msg = await _reply_formatted(msg, response)
 
@@ -359,7 +370,7 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
                     await ctx.voice_helper.synthesize_and_deliver(
                         ctx.adapter,
                         str(msg.chat.id),
-                        response,
+                        spoken,
                         reply_to_message_id=str(msg.message_id),
                     )
                 except Exception:
@@ -526,8 +537,11 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
             # Send response first — voice and transcription echo follow separately
             if progress is not None:
                 response = progress.final_reply(response or "")
+            # The header is text-only: TTS reads the reply, not the label (#5151).
+            spoken = response or ""
             if response:
                 response = response.lstrip("\n")
+                spoken = response
                 response = _with_model_prefix(streamer, response)
             if response or not (progress and progress.any_delivered):
                 sent_msg = await _reply_formatted(msg, response or "(no response)")
@@ -538,7 +552,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
                     await ctx.voice_helper.synthesize_and_deliver(
                         ctx.adapter,
                         str(msg.chat.id),
-                        response,
+                        spoken,
                         reply_to_message_id=str(msg.message_id),
                     )
                 except Exception:

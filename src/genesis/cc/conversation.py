@@ -42,6 +42,7 @@ from genesis.cc.types import (
     StreamEvent,
     is_owner_attended_channel,
     model_name_supports_effort,
+    model_supports_effort,
     origin_delivery_supported,
     session_origin_for_channel,
     task_detected_origin,
@@ -186,9 +187,18 @@ def _settings_confirmation(model: CCModel | None, effort: EffortLevel | None) ->
 
 
 def is_non_model_reply(text: str) -> bool:
-    """True for a reply the loop wrote itself, which carries no model header."""
-    return text.startswith(NON_MODEL_REPLY_PREFIXES) or bool(
-        _SETTINGS_CONFIRMATION.fullmatch(text)
+    """True for a reply the loop wrote itself, which carries no model header.
+
+    A notice can also start a LATER paragraph (#5151): ``final_reply`` puts
+    held model text in front of a loop notice, so the reply no longer starts
+    with it — but the notice is still the loop's, not the model's, and a
+    header over it would name a model that did not write it.
+    """
+    if _SETTINGS_CONFIRMATION.fullmatch(text):
+        return True
+    return any(
+        text.startswith(prefix) or f"\n\n{prefix}" in text
+        for prefix in NON_MODEL_REPLY_PREFIXES
     )
 
 # Delimiters of the recap a FRESH turn carries in its system prompt. The home
@@ -470,16 +480,28 @@ def _session_control_block(
     )
 
 
+def _dispatched_effort(model: CCModel, effort: EffortLevel) -> EffortLevel | str:
+    """The effort a run actually runs with: "" for a model that takes none.
+
+    The invoker omits --effort for such a model, so the announced header must
+    not name the stored effort — the run never used it (#5151).
+    """
+    return effort if model_supports_effort(model) else ""
+
+
 async def _announce_session_opened(
     on_event: Callable[[StreamEvent], Awaitable[None]] | None,
     model: CCModel | str,
-    effort: EffortLevel,
+    effort: EffortLevel | str,
 ) -> None:
     """Tell the caller this run OPENS a CC session rather than resuming one,
     or hands the turn to a failover peer.
 
     Telegram prints its own model/effort header on such a reply, because the
     session is told not to write one. Callers that do not know the event ignore it.
+
+    ``effort`` is the effort actually dispatched — "" when the model takes
+    none — so the header never names an effort the run did not use (#5151).
     """
     if on_event:
         await on_event(StreamEvent(
@@ -1457,7 +1479,7 @@ class ConversationLoop:
     ) -> tuple[Any, dict]:
         """Streaming variant of _try_invoke with resume-failure recovery."""
         if not was_resume:
-            await _announce_session_opened(on_event, model, effort)
+            await _announce_session_opened(on_event, model, _dispatched_effort(model, effort))
         try:
             output = await self._invoker.run_streaming(invocation, on_event=on_event)
             return output, session
@@ -1493,7 +1515,7 @@ class ConversationLoop:
                 session_id=session["id"], session_key=invocation.session_key,
                 channel=channel,
             )
-            await _announce_session_opened(on_event, model, effort)
+            await _announce_session_opened(on_event, model, _dispatched_effort(model, effort))
             output = await self._invoker.run_streaming(fresh_inv, on_event=on_event)
             return output, session
 
@@ -1654,7 +1676,9 @@ class ConversationLoop:
         # peer's init event then names the exact model.
         if on_event is not None:
             await _announce_session_opened(
-                on_event, peer_inv.model_id_override or peer_name, peer_inv.effort,
+                on_event,
+                peer_inv.model_id_override or peer_name,
+                _dispatched_effort(peer_inv.model, peer_inv.effort),
             )
         if (
             sticky
