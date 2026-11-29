@@ -124,7 +124,6 @@ try:
         _gh_option,
         analyze_checked,
         excise_data_heredoc,
-        gh_option_values,
         gh_pr_subcommand,
         gh_requests_help,
         git_subcommand,
@@ -711,6 +710,9 @@ class _CreateFlags(NamedTuple):
     head: str | None
     dry_run: bool
     unknown: bool  # a token no table knows, or an expansion: nothing read after it holds
+    #: ``(name, value)`` of each body option in argv order, the shape ``pr_body_reader.body``
+    #: takes: read here so `-db x` is `-d -b x`, as gh reads it.
+    bodies: tuple[tuple[str, str], ...] = ()
 
 
 def _option_parts(tok: str, values: frozenset[str]) -> list[tuple[str, str | None]]:
@@ -748,6 +750,7 @@ def _create_flags(argv: list[str], *, has_heredoc: bool = False) -> _CreateFlags
     row_values, row_bools = _GH_FLAG_TABLE[("pr", "create")]
     repo = head = None
     dry_run = unknown = False
+    bodies: list[tuple[str, str]] = []
     i = 1
     while i < len(argv):
         tok = argv[i]
@@ -769,6 +772,8 @@ def _create_flags(argv: list[str], *, has_heredoc: bool = False) -> _CreateFlags
                     repo = value
                 elif name in ("-H", "--head"):
                     head = value
+                elif name in _BODY_OPTIONS:
+                    bodies.append((name, value))
             elif name in row_bools:
                 # pflag: `--dry-run=false` is a real create, and only a true value skips it.
                 if name == "--dry-run":
@@ -776,7 +781,7 @@ def _create_flags(argv: list[str], *, has_heredoc: bool = False) -> _CreateFlags
             else:
                 unknown = True
         i += step
-    return _CreateFlags(repo, head, dry_run, unknown)
+    return _CreateFlags(repo, head, dry_run, unknown, tuple(bodies))
 
 
 def _create_segments(segs: list) -> list:
@@ -1017,7 +1022,7 @@ def _create_body(cmd: str, segs: list, seg, cwd) -> str | None:
         return None
     create = after[nth]
     k = next(i for i, s in enumerate(parsed) if s is create)
-    opts = gh_option_values(create.argv, _BODY_OPTIONS)
+    opts = list(_create_flags(create.argv).bodies)
     known = pr_body_reader.cwd_known(parsed, k, cwd)
     found = pr_body_reader.body(opts, k, create, parsed, cmd, known, cwd, heredoc)
     return None if found is None else found[0]
@@ -1053,7 +1058,7 @@ def _spec_fallback(transcript: str, body: str | None = None) -> SpecVerdict | No
 
     The branch is unknown here, so only the body's `Spec:` line ties a review to the
     create, and the newest verdict for that spec decides: none refuses, a CONTRADICTS needs
-    the departure yes. A body that cannot be read refuses when any finished architect run
+    the departure yes, and a newer run naming it with no valid verdict refuses (AM-34). A body that cannot be read refuses when any finished architect run
     named a spec (AM-33). Otherwise today's answer stands."""
     named = _body_spec(body) if body is not None else None
     if body is not None and named is None:
@@ -1072,6 +1077,15 @@ def _spec_fallback(transcript: str, body: str | None = None) -> SpecVerdict | No
         )
     if named is None:  # AM-33: the body could not be read
         return SpecVerdict(_UNREADABLE_BODY, []) if state.spec_named else None
+    # AM-34: a newer run naming this spec left no valid verdict (AM-24). The malformed flag is
+    # session-wide here, so it would let a review of another branch hold this create.
+    if named in state.unreadable:
+        return SpecVerdict(
+            f"BLOCKED: could not verify the spec check for `Spec: {named}`: a newer "
+            "`genesis-architect` review naming it does not end on a valid `Spec check:` "
+            "verdict. Re-run it with the spec named; its last line must be the verdict.",
+            [],
+        )
     grade, lines = state.verdicts.get(named, ("", []))
     if grade == "CONTRADICTS":
         return SpecVerdict(None, lines)

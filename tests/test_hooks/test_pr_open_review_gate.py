@@ -1676,10 +1676,19 @@ class TestSpecCheck:
             ("pr-review-waived", "pr-open-review"),
         ]
 
-    def test_an_unjudgeable_create_whose_spec_has_no_verdict_is_refused(self, box):
-        _agent(box, prompt=NAMED, text="DONE")
+    @pytest.mark.parametrize(
+        ("prompt", "says"),
+        [
+            (NAMED, "could not verify the spec check"),
+            ("Review.", "no finished `genesis-architect`"),
+        ],
+        ids=["spec-named-run", "no-run-names-it"],
+    )
+    def test_an_unjudgeable_create_whose_spec_has_no_verdict_is_refused(self, box, prompt, says):
+        _agent(box, prompt=prompt, text="DONE")
         done = _srun(box, f"{self._bogus_with_spec(box)} {SIGIL} departure-approved")
         assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
+        assert says in done.stderr
 
     def test_a_verdict_written_mid_message_is_unverifiable(self, box):
         """AM-31 (from AM-28): only the last line is a verdict, and a misplaced one refuses."""
@@ -1775,6 +1784,42 @@ class TestSpecCheck:
         _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-spec")
         done = _srun(box, cmd)
         assert done.returncode == 2 and "could not read the PR body" in done.stderr
+
+    def test_an_unjudgeable_create_does_not_take_a_clean_a_newer_run_left_unverified(self, box):
+        """AM-34: a newer run naming the spec with no valid verdict holds an older CLEAN."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-a1")
+        _agent(box, prompt=NAMED, text="Spec check: CONTRADICTS", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        cmd = f"{self._bogus_with_spec(box)} {SIGIL}"
+        done = _srun(box, cmd)
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-a3")
+        _ended(box, "agent-a3", 1_000_002)
+        assert _srun(box, cmd).returncode == 0
+
+    def test_an_unjudgeable_create_is_not_held_by_an_unrelated_malformed_line(self, box):
+        """AM-34: the fallback reads every run, so a malformed line naming no spec does not hold."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-a1")
+        _agent(box, prompt="Review the branch.", text="Spec check: CONTRADICTS", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, f"{self._bogus_with_spec(box)} {SIGIL}")
+        assert done.returncode == 0, done.stderr
+
+    @pytest.mark.parametrize(
+        "flags",
+        ["-db 'Spec: x-design.md'", "'-dbSpec: x-design.md'", "-dF {path}", "-dF{path}"],
+        ids=["cluster", "cluster-glued", "cluster-file", "cluster-file-glued"],
+    )
+    def test_a_body_inside_a_short_option_cluster_is_read(self, box, flags):
+        """Round 1: gh reads `-db x` as `-d -b x`, so the body's Spec: line is read there too."""
+        _agent(box, text="All good.")
+        path = box.tmp / "body.md"
+        path.write_text("Spec: x-design.md\n")
+        flags = flags.format(path=path)
+        done = _srun(box, f'gh pr create --title "t" {flags}')
+        assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
 
 
 def test_a_read_past_the_budget_needs_the_departure_yes(box):
