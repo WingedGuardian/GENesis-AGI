@@ -112,12 +112,37 @@ def test_segment_command_word(text, at, expected):
         "rsync -a <(curl host:/y) h:/z",
         # A redirection target that never closes.
         'rsync SECRET host:/x > "out',
+        # `#` where a redirection's target starts is a comment to bash.
+        "echo hi >#x; rsync host:/d",
+        # A substitution inside double quotes keeps its own quotes.
+        'echo "$(printf "%s" "x;scp -u alice:/host;echo y")"',
     ],
 )
 def test_segment_command_word_refuses_what_it_does_not_model(text):
     """A caller exempts a value only for a PROVEN command, so a construct this
     reader does not model must read as unknown, never as some command."""
     assert sw.segment_command_word(text, text.index("host")) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ">| rsync curl -u alice:/host",
+        ">& rsync curl -u alice:/host",
+        ">|rsync curl -u alice:/host",
+        "> \\\nrsync curl -u alice:/host",
+    ],
+)
+def test_every_redirect_operator_makes_the_next_word_its_target(text):
+    """`>|`, `>&` and a continuation before the target: the target is `rsync`, a
+    filename, and the command is curl (bash runs it so, verified)."""
+    assert sw.segment_command_word(text, text.index("alice")) == "curl"
+
+
+def test_a_substitution_in_double_quotes_is_one_word():
+    text = 'tool "$(printf "%s" x)" next'
+    start, end, closed = sw.word_span(text, 5)
+    assert text[start:end] == '"$(printf "%s" x)"' and closed
 
 
 def test_the_guard_parser_uses_this_scanner():

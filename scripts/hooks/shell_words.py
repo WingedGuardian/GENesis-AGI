@@ -74,7 +74,13 @@ def _command_sub_end(command: str, i: int, n: int, *, state: list | None = None)
 
 
 def _redirect_target_end(
-    command: str, j0: int, n: int, *, ansi_c: bool = False, state: list | None = None
+    command: str,
+    j0: int,
+    n: int,
+    *,
+    ansi_c: bool = False,
+    nested: bool = False,
+    state: list | None = None,
 ) -> int:
     """Index just past ONE complete redirect-target word starting at ``command[j0]``.
 
@@ -103,6 +109,16 @@ def _redirect_target_end(
         if wq is not None:
             if wq in ('"', "$'") and ch == "\\" and j + 1 < n:
                 j += 2
+                continue
+            if nested and wq == '"' and ch == "$" and j + 1 < n and command[j + 1] == "(":
+                sub: list = []
+                j = _command_sub_end(command, j, n, state=sub)
+                closed = closed and not sub
+                continue
+            if nested and wq == '"' and ch == "`":
+                close = command.find("`", j + 1)
+                closed = closed and close != -1
+                j = close + 1 if close != -1 else n
                 continue
             if ch == wq[-1]:
                 wq = None
@@ -175,7 +191,7 @@ def word_span(text: str, start: int, *, ansi_c: bool = False) -> tuple[int, int,
     when a quote or substitution the word opened never closes, and the word then
     runs to the end of the text."""
     state: list = []
-    end = _redirect_target_end(text, start, len(text), ansi_c=ansi_c, state=state)
+    end = _redirect_target_end(text, start, len(text), ansi_c=ansi_c, nested=True, state=state)
     return start, end, state[0]
 
 
@@ -240,12 +256,17 @@ def command_words(text: str) -> list[tuple[int, int, str | None]]:
         if ch in _SEGMENT_UNMODELLED or ch == "|" or heredoc:
             segments.append((seg_start, n, None))
             return segments
+        target = False  # the word below is a redirection's target, never the command
         if ch in "<>":
             while i < n and text[i] in "<>&|":
                 i += 1
             i = skip_blanks(text, i)
             if i >= n:
                 break
+            if text[i] in _SEGMENT_UNMODELLED:  # `>#x`: bash reads a comment there
+                segments.append((seg_start, n, None))
+                return segments
+            target = True
         start = i
         _, i, closed = word_span(text, start, ansi_c=True)
         if i == start or not closed:
@@ -254,23 +275,10 @@ def command_words(text: str) -> list[tuple[int, int, str | None]]:
         word = text[start:i]
         if any(mark in word for mark in _SUBSTITUTIONS):
             refused = True
-        if (
-            first is None
-            and text[start - 1 : start] not in ("<", ">")
-            and not _after_redirect(text, start)
-        ):
+        if first is None and not target:
             first = word
     segments.append((seg_start, n, None if refused else first))
     return segments
-
-
-def _after_redirect(text: str, start: int) -> bool:
-    """Whether the word at ``start`` is a redirection's target (a redirect
-    operator, then only blanks, comes right before it)."""
-    j = start
-    while j > 0 and text[j - 1] in " \t":
-        j -= 1
-    return j > 0 and text[j - 1] in "<>"
 
 
 def segment_command_word(
