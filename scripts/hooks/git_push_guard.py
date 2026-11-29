@@ -123,6 +123,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from typing import Literal, NamedTuple
+from urllib.parse import urlsplit
 
 # Self-locate so `from hook_input import …` resolves both when CC runs this as a
 # script (sys.path[0] is this dir) AND when it is imported as a module for tests
@@ -534,6 +535,30 @@ try:
 except Exception:  # noqa: BLE001 — same rationale: an unguarded import failure would
     # abort module load → exit 1 → CC reads non-2 as NON-blocking → the push RUNS.
     discarded_write = None
+
+# F-S2's readers for curl/wget, interpreter code and carriers (#5155), reused from
+# builder_guard rather than copied. A soft import of its own: outside the gh_merge
+# block, because a builder_guard defect there would degrade every git command
+# closed. On failure `_bg_norm` is None, those routes allow, and no other gate
+# changes.
+try:
+    from builder_guard import (  # noqa: E402
+        _CARRIERS as _BG_CARRIERS,
+    )
+    from builder_guard import (
+        _INTERPRETER as _BG_INTERPRETER,
+    )
+    from builder_guard import (
+        _SHORT_VALUE as _BG_SHORT_VALUE,
+    )
+    from builder_guard import (
+        _inline_code as _bg_inline_code,
+    )
+    from builder_guard import (
+        _norm as _bg_norm,
+    )
+except Exception:  # noqa: BLE001 — see the soft-import rule above.
+    _bg_norm = None
 
 # Sentinel: the effective cwd cannot be confidently resolved (a cd into a
 # variable/command-substitution, a subshell, or a target nested at depth>0).
@@ -7134,6 +7159,141 @@ def _route_target(seg, verb: str) -> tuple[str | None, str | None] | None:
     return (num.group(1), repo) if num else (url.group(2), repo or url.group(1))
 
 
+# F-S2's other routes (#5155): curl/wget, interpreter inline code and carriers.
+# A comment path in text, end-anchored so a reaction path does not match.
+_COMMENT_PATH_TEXT_RE = re.compile(
+    r"""repos/[^/\s'"]+/[^/\s'"]+/(?:issues|pulls)/comments/\d+/?(?![\w/])"""
+)
+# A delete or edit in text. A bare word is uppercase only, so prose does not
+# match; after a method flag any case counts, as gh reads it (spec AM-4); and a
+# library call.
+_REWRITE_METHOD_TEXT_RE = re.compile(
+    r"""(?:-X\s*|--request\s+|--method[=\s]+)['"]?(?i:DELETE|PATCH)\b"""
+    r"""|\b(?:DELETE|PATCH)\b|\.(?:delete|patch)\s*\("""
+)
+# Code reaches GitHub only through one of these.
+_HTTP_RUNNER_RE = re.compile(r"gh\s+api|curl|wget|requests\.|urllib|http\.client|fetch\(")
+# A lookup on these routes starts only while the shared deadline has room for it
+# (two reads at `_gh_timeout(8)`) plus 15 s kept for the gates after F-S2 (owner
+# rulings 2729ff468d25434d, spec AM-4). MEASURED 2026-11-29: one lookup takes
+# 0.4-1.1 s, so this binds only when GitHub hangs.
+_LOOKUP_RESERVE_S = 15.0
+_LOOKUP_MAX_S = 16.0
+
+
+def _room_to_look() -> bool:
+    return (
+        _merge_deadline is None
+        or _merge_deadline - time.monotonic() >= _LOOKUP_RESERVE_S + _LOOKUP_MAX_S
+    )
+
+
+def _open_comment(path: str, cwd_of: Callable[[], str | None]) -> bool:
+    return _room_to_look() and _pr_is_open("comment", path, None, cwd_of())
+
+
+def _http_groups(argv: list[str], prog: str) -> list[tuple[set[str], list[str]]]:
+    """``(methods, words)`` for each curl ``--next``/``-:`` group of a curl or wget
+    argv. ``methods`` is EVERY method value read in the group, uppercased: curl
+    ``-X``/``--request`` (a separate word; a short group's value is its rest or
+    the next word, by ``_SHORT_VALUE``), wget ``--method`` and its prefixes down
+    to ``--meth``. Every one counts, not the last, because which word is an
+    option's value is not modelled: a value spelled like an option (``-H -XGET``)
+    must not hide the DELETE curl sends."""
+    groups, methods, words = [], set(), []
+    i = 1
+    while i < len(argv):
+        tok, nxt = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
+        i += 1
+        if prog == "curl" and tok in ("--next", "-:"):
+            groups.append((methods, words))
+            methods, words = set(), []
+            continue
+        words.append(tok)
+        opt, eq, val = tok.partition("=")
+        if prog == "wget" and tok.startswith("--meth") and "--method".startswith(opt):
+            methods.add((val if eq else nxt).upper())
+        elif prog == "curl" and tok == "--request":
+            methods.add(nxt.upper())
+        elif prog == "curl" and tok.startswith("-") and not tok.startswith("--"):
+            for k, ch in enumerate(tok[1:], start=1):
+                if ch in _BG_SHORT_VALUE["curl"]:
+                    if ch == "X":
+                        methods.add((tok[k + 1 :] or nxt).upper())
+                    break
+    groups.append((methods, words))
+    return groups
+
+
+def _http_comment_rewrite(argv: list[str], prog: str, cwd_of: Callable[[], str | None]) -> bool:
+    for methods, words in _http_groups(argv, prog):
+        if not methods & {"DELETE", "PATCH"}:
+            continue
+        for word in words + [w.partition("=")[2] for w in words if "=" in w]:
+            bare = word.startswith(("repos/", "/repos/"))
+            try:
+                parts = urlsplit(word if "://" in word or bare else f"https://{word}")
+            except ValueError:
+                continue
+            host = (parts.hostname or "").rstrip(".").lower()
+            path = _bg_norm(parts.path)
+            if (
+                (bare or host == "api.github.com")
+                and _API_COMMENT_RE.match(path)
+                and _open_comment(path, cwd_of)
+            ):
+                return True
+    return False
+
+
+def _text_comment_rewrite(text: str, cwd_of: Callable[[], str | None]) -> bool:
+    """Interpreter code or a carrier's text that deletes or edits a comment on an
+    open PR: a comment path beside a delete/edit word, each distinct path looked
+    up. Strings are not blanked: in code the request sits in one. There is no
+    GraphQL arm on these routes: spec A-6's replay found it refusing an ordinary
+    document write under real lookups, which by owner ruling drops it (spec AM-7)."""
+    if not _REWRITE_METHOD_TEXT_RE.search(text):
+        return False
+    found = (_bg_norm(m.group(0)) for m in _COMMENT_PATH_TEXT_RE.finditer(text))
+    return any(_open_comment(path, cwd_of) for path in dict.fromkeys(found))
+
+
+def _other_route_rewrite(seg, cmd: str, payload: dict) -> str | None:
+    """F-S2's refusal for a curl/wget, interpreter or carrier segment, or None.
+    Best effort (D5): a failed import, an unreadable value, a failed lookup or a
+    reader defect allows."""
+    if _bg_norm is None or not seg.argv:
+        return None
+    try:
+        prog = seg.exe
+        interpreter = _BG_INTERPRETER.fullmatch(os.path.basename(seg.argv[0]))
+        carrier = prog in _BG_CARRIERS or prog in _REPARSE_CARRIERS or seg.verb_unresolved
+        if prog not in ("curl", "wget") and not interpreter and not carrier:
+            return None
+        # The cwd is resolved only when a lookup is about to run: `_effective_cwd`
+        # re-parses the whole command, so calling it for every carrier segment (a
+        # heredoc's body lines among them) made the cost quadratic. MEASURED
+        # 2026-11-29: a 300-line heredoc took 21 s in the hook, against 0.5 s on main.
+        memo: list[str | None] = []
+
+        def cwd_of() -> str | None:
+            if not memo:
+                found = _effective_cwd(cmd, payload, seg=seg)
+                memo.append(found if isinstance(found, str) else None)
+            return memo[0]
+
+        if prog in ("curl", "wget"):
+            hit = _http_comment_rewrite(seg.argv, prog, cwd_of)
+        elif interpreter:
+            code = _bg_inline_code(seg.argv) or ""
+            hit = bool(_HTTP_RUNNER_RE.search(code)) and _text_comment_rewrite(code, cwd_of)
+        else:
+            hit = _text_comment_rewrite(seg.raw, cwd_of)
+        return _comment_rewrite_text(seg.raw, cwd_of()) if hit else None
+    except Exception:  # noqa: BLE001 - best effort, by owner ruling: a reader defect allows
+        return None
+
+
 def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
     """The refusal for a route that opens a round on, moves, or rewrites the record
     of a pull request, or None:
@@ -7151,7 +7311,34 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
       round count, and a pin lives in a comment. A bare comment id costs two API
       reads to find its PR; a failed read allows (best effort, owner ruling). The
       GraphQL comment mutations (``_GRAPHQL_COMMENT_REWRITE_RE``) are denied while the
-      repo has any open PR, one read.
+      repo has any open PR, one read. The REST refusal also covers curl and wget,
+      an interpreter's inline code (``python3 -c``, ``perl -e``, ``node -e``,
+      ``ruby -e``) and a carrier's text (``eval``, ``find -exec``, ``su -c``,
+      ``systemd-run`` and the rest of builder_guard's and shell_parse's carrier sets,
+      and a segment whose verb is unresolved), read with builder_guard's own readers
+      (``_other_route_rewrite``, #5155). Their lookups keep ``_LOOKUP_RESERVE_S`` of
+      the shared deadline for the gates after this one. Stated residuals: a GraphQL
+      comment mutation through any of those routes (a replay found that arm
+      refusing an ordinary document write, so by owner ruling it is not judged); a shell
+      variable or placeholder id; interpreter code from a heredoc or a script file;
+      httpie and xh; wget options abbreviated below ``--meth``, ``--post-data`` or
+      ``--body-data``; interpreter code reaching GitHub with no runner word
+      (``_HTTP_RUNNER_RE``: a split-argv ``subprocess`` list, ``httpx``, node's
+      ``https.request``, perl and ruby HTTP libraries); a lowercase method string
+      in a library call (``requests.request("delete", …)``); a method or URL set
+      other than by a literal ``-X``/``--request``/``--method`` and URL word (curl
+      ``-K``/``--config`` and ``.curlrc``, ``--variable``/``--expand-*``, wget
+      ``-e``/``--execute``/``-i``, a URL read from stdin);
+      curl URL globbing (``comments/{123}``); a ``Host:``
+      header or ``--connect-to`` aimed at GitHub, and ``/repositories/<id>/``
+      paths; other programs that run code (``awk 'BEGIN{system(…)}'``, php, bun,
+      deno, a ``git -c alias.x='!…'``); an edit of a whole review through these
+      routes (the gh route covers it; #5202); ``gh alias`` and ``gh extension``; ssh and
+      docker. Stated false refusals, each only when the comment named is on an open
+      PR: carrier text or interpreter code that names a comment path beside a
+      delete/edit word without making that request (a ``find -exec grep`` pattern, a
+      heredoc line read as a segment, a ``python3 -c`` that GETs and mentions
+      ``PATCH``), and a curl DELETE elsewhere whose option values name the comment URL.
 
     A target or repo that cannot be read literally is no match (``_route_target``).
     With no PR number the current branch's PR is resolved, and with no explicit repo
@@ -7161,7 +7348,12 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
     is read as its path."""
     for seg in segs:
         inv = gh_command(seg.argv) if seg.exe == "gh" else None
-        if inv is None or gh_requests_help(seg.argv):
+        if inv is None:
+            other = _other_route_rewrite(seg, cmd, payload)
+            if other is not None:
+                return other
+            continue
+        if gh_requests_help(seg.argv):
             continue
         cwd = _effective_cwd(cmd, payload, seg=seg)
         cwd = cwd if isinstance(cwd, str) else None
