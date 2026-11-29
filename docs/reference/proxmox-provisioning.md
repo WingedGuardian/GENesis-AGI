@@ -203,7 +203,20 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
 
 - **Read capacity:** `provision_grow` is not needed — the guardian gateway
   `provision-status` verb (or `python -m genesis.guardian --provision-status`)
-  prints host capacity JSON.
+  prints host capacity JSON. Its `disk_limits` field lists each disk's IO
+  limit keys (`iops_rd`, `mbps_wr`, their burst forms…) **in force**, read
+  with the audit token and `current=1` so a limit that is only pending does not
+  read as set; `null` means that read failed (the reason is in
+  `disk_limits_detail`), and capacity is unaffected.
+- **Disk IO limits posture:** the infrastructure profile's `hypervisor_disks`
+  section carries those maps, and the hourly posture check raises
+  `hypervisor_disks_unlimited` when a disk has none, naming the disks. Set
+  ceilings above normal use in the Proxmox GUI (VM > Hardware > Hard Disk >
+  Bandwidth), then take a profile refresh. A change in any value surfaces as
+  ordinary infrastructure drift. No ceilings on purpose? Create
+  `~/.genesis/hypervisor-disk-limits.disabled` (or the absolute path
+  `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names in the server's
+  environment) and the alert stops at the next posture run.
 - **Grow disk (online):** the `provision_grow` MCP tool (`kind="disk"`) — asks
   you to APPROVE, then grows the disk and runs `storage-expand` to absorb it
   per substrate (LVM-thin: pvresize → autoextend profile threshold 80 /
