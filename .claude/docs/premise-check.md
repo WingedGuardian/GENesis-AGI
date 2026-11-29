@@ -47,6 +47,37 @@ nine answers are there. Another wording that admits no citation, such as
 `none — new behaviour`, is not read as one (owner ruling 2026-11-15): only the
 word the form names.
 
+**An issue opens with a summary** (owner, 2026-11-20). Before its premise section,
+the body says in plain words what is wrong or wanted, who or what it affects, and
+what fixing it looks like. The form is supporting material for that summary, not a
+replacement for it: a body that is only the form leaves out whatever the form has no
+slot for, and readers skip what is not in the fixed shape. The pre-filing hook
+(`scripts/hooks/issue_premise_gate.py`) refuses a body with fewer than 200
+characters of prose before its `## Premise checks` or `## Verification` section;
+headings are not counted, so a `## Summary` heading over the paragraph is fine, and
+text after the form does not count. The server label job applies the same rule as
+the `summary-missing` label: added to an issue created from 2026-11-28 that lacks a
+summary (bug-form reports exempt), and removed once a summary is there.
+
+The shape every issue body takes, in this order:
+
+```markdown
+## Summary
+<what is wrong or wanted, who or what it affects, what fixing it looks like>
+
+## What happens
+<the behaviour, with the command, output and commit; symbols, not line numbers>
+
+## Expected
+<what should happen instead, and where that is stated>
+
+## Premise checks
+1. Observed: ...
+```
+
+The narrative sections carry what the form has no slot for; the form makes the
+claims checkable.
+
 **Who owes what.** An issue owes the Problem block, and the Change block too if
 any of it is written. A plan, and an issue handed to Devin (`devin-ready`), owe
 all nine. A plan or a PR body whose issue already answers the Problem block may
