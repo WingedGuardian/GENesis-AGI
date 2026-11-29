@@ -3,14 +3,22 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
 
 import pytest
 
-from tests.test_scripts.test_restore_offsite_pull import _NEW, _run, _snapshot
+from tests.test_scripts.test_restore_offsite_pull import (
+    _NEW,
+    _db_value,
+    _extra_archive,
+    _run,
+    _snapshot,
+)
 from tests.test_scripts.test_restore_offsite_pull import sandbox as sandbox
 
 SPEC = importlib.util.spec_from_file_location(
@@ -247,31 +255,159 @@ def test_incomparable_legacy_v2_is_conflict_even_force(tmp_path, monkeypatch, ca
     assert not archive.restore_set(cipher, root, 'p', scratch, b'p', preferences=['p/a.jsonl=legacy'])
     assert (root / 'p/a.jsonl').read_bytes() == b'legacy'
 
-def test_shell_pooled_snapshot_restores_matching_formats_without_preference(sandbox, tmp_path, legacy_pair):
+@pytest.mark.parametrize(
+    "pool_version,scenario",
+    [
+        (1, "recover"),
+        (1, "recover legacy marker"),
+        (2, "recover"),
+        (2, "legacy objects"),
+        (2, "wrong generation"),
+        (2, "corrupt objects"),
+        (2, "no declaration"),
+        (2, "bad declaration"),
+        (2, "bad snapshot format"),
+    ],
+)
+def test_shell_reads_bound_pool_without_confusing_formats(
+    sandbox, tmp_path, legacy_pair, pool_version, scenario,
+):
     host = sandbox['offsite'] / 'Genesis/archive-host'
     _snapshot(sandbox, 'archive-host', _NEW)
     offsite = host / _NEW
-    (offsite / 'COMPLETE').write_text('genesis-snapshot 1\ntranscript-pool 1\n')
+    marker = 'genesis-snapshot 1\ntranscript-pool 1\n'
     (offsite / 'transcripts').mkdir()
-    (host / 'transcript-objects').mkdir()
     _root, staging, scratch, password, plain, _encrypted = legacy_pair(password=b'testpass')
     project = str(sandbox['gd']).replace('/', '-')
     capture, name = payload(tmp_path, relative=f'{project}/a.jsonl', content=plain)
     archive.crypt(capture, staging / name, password)
-    manifest = offsite / 'transcripts/manifest-v1.json.gpg'
-    rows = archive.pool_manifest(
-        staging, manifest, f'Genesis/archive-host/{_NEW}', scratch, password
-    )
+    snapshot = f'Genesis/archive-host/{_NEW}'
+    if pool_version == 1:
+        objects = host / 'transcript-objects'
+        manifest = offsite / 'transcripts/manifest-v1.json.gpg'
+        rows = archive.pool_manifest(staging, manifest, snapshot, scratch, password)
+        if scenario == 'recover legacy marker':
+            marker = 'genesis-snapshot 1\r\ntranscript-pool 1\r\ntranscript-pool 1\r\n'
+    else:
+        generation = '1' * 32
+        marker += f'transcript-pool-format 2\ntranscript-pool-generation {generation}\n'
+        objects = host / 'transcript-verified' / generation / 'objects'
+        manifest = offsite / 'transcripts/manifest-v2.json.gpg'
+        rows = archive.pool_manifest(staging, tmp_path / 'unused-v1.gpg', snapshot, scratch, password)
+        document = {
+            'version': 2, 'snapshot': snapshot, 'host': 'Genesis/archive-host',
+            'generation': generation, 'captures': rows,
+        }
+        if scenario == 'wrong generation':
+            document['generation'] = '2' * 32
+        unencrypted = tmp_path / 'verified-manifest.json'
+        unencrypted.write_text(json.dumps(document))
+        archive.crypt(unencrypted, manifest, password)
+        if scenario == 'no declaration':
+            marker = 'genesis-snapshot 1\n'
+        elif scenario == 'bad declaration':
+            marker = marker.replace('transcript-pool-format 2', 'transcript-pool-format 3')
+            _extra_archive(sandbox, offsite / 'extra/extra-11111111.tar.gpg', 'extra/kept.txt', b'other data')
+            marker += 'extra extra-11111111.tar.gpg\n'
+        elif scenario == 'bad snapshot format':
+            marker = marker.replace('genesis-snapshot 1', 'genesis-snapshot 2')
+        if scenario in {'no declaration', 'bad declaration', 'bad snapshot format'}:
+            (offsite / 'transcripts' / 'a.jsonl.gpg').write_bytes(
+                (staging / 'a.jsonl.gpg').read_bytes(),
+            )
+    (offsite / 'COMPLETE').write_text(marker)
+    objects.mkdir(parents=True)
+    if scenario == 'legacy objects':
+        objects = host / 'transcript-objects'
+        objects.mkdir()
     assert {capture_name for capture_name, _object_id, _size in rows} == {'a.jsonl.gpg', name}
     for capture_name, object_id, _size in rows:
-        (host / 'transcript-objects' / object_id).write_bytes((staging / capture_name).read_bytes())
+        cipher_bytes = (staging / capture_name).read_bytes()
+        if scenario == 'corrupt objects':
+            cipher_bytes = cipher_bytes[:-1] + bytes([cipher_bytes[-1] ^ 1])
+        (objects / object_id).write_bytes(cipher_bytes)
 
     result = _run(sandbox, host_override='archive-host')
+    target = sandbox['home'] / '.claude/projects' / project / 'a.jsonl'
+    assert _db_value(sandbox) == '99', result.stdout + result.stderr
+    if not scenario.startswith('recover'):
+        expected = {
+            'legacy objects': 'missing or corrupt object',
+            'corrupt objects': 'missing or corrupt object',
+            'wrong generation': 'invalid or mismatched transcript manifest',
+            'no declaration': 'verified transcript manifest has no matching COMPLETE declaration',
+            'bad declaration': 'invalid transcript pool declaration',
+            'bad snapshot format': 'invalid transcript pool declaration',
+        }
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert expected[scenario] in result.stdout + result.stderr
+        assert not target.exists()
+        if scenario == 'bad declaration':
+            assert (sandbox['home'] / 'extra/kept.txt').read_bytes() == b'other data'
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'transcript restore incomplete' not in result.stdout + result.stderr
-    target = sandbox['home'] / '.claude/projects' / project / 'a.jsonl'
     assert target.read_bytes() == plain
     assert target.stat().st_mtime_ns == 1234567890000000000
+    if pool_version == 2:
+        root = sandbox['home'] / 'backups/.genesis-restore'
+        (cache,) = root.glob('*/cache/transcripts-v2-*')
+        assert cache.name == 'transcripts-v2-' + generation
+        assert {item.name for item in cache.glob('*.gpg')} == {row[1] for row in rows}
+        moved = sandbox['offsite'].rename(tmp_path / 'unavailable')
+        target.unlink()
+        retry = _run(sandbox, host_override='archive-host')
+        assert retry.returncode == 0, retry.stdout + retry.stderr
+        assert 'using authenticated cached snapshot manifest' in retry.stderr
+        assert target.read_bytes() == plain
+        target.unlink()
+        (cached_manifest,) = cache.glob('manifest-*.enc')
+        cached_manifest.write_bytes((tmp_path / 'unused-v1.gpg').read_bytes())
+        wrong_cache = _run(sandbox, host_override='archive-host')
+        assert wrong_cache.returncode != 0
+        assert 'invalid or mismatched transcript manifest' in wrong_cache.stderr
+        assert not target.exists()
+
+        sandbox['offsite'] = tmp_path / 'copied-backend'
+        shutil.copytree(moved, sandbox['offsite'])
+        copied = _run(sandbox, host_override='archive-host', extra_args=('--refresh-snapshot',))
+        assert copied.returncode == 0, copied.stdout + copied.stderr
+        assert target.read_bytes() == plain
+        assert not cache.exists()
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "transcript-pool 1\ntranscript-pool-format 2\n",
+        "transcript-pool 1\ntranscript-pool-format 3\n",
+        "transcript-pool 1\ntranscript-pool-format 2\ntranscript-pool-generation ..\n",
+        "transcript-pool 1\ntranscript-pool-format 2\ntranscript-pool-format 2\n",
+        "transcript-pool-format 2\ntranscript-pool-generation " + "1" * 32 + "\n",
+    ],
+)
+def test_invalid_pool_declarations_are_refused(declaration):
+    with pytest.raises(ValueError, match="transcript pool declaration"):
+        archive.pool_marker_generation(("genesis-snapshot 1\n" + declaration).encode())
+
+
+@pytest.mark.parametrize("field,value", [
+    ("version", 1),
+    ("snapshot", "Genesis/archive-host/20250101T000000Z"),
+    ("host", "Genesis/other-host"),
+    ("generation", "2" * 32),
+])
+def test_verified_manifest_requires_exact_marker_and_selection_binding(field, value):
+    generation = "1" * 32
+    snapshot = f"Genesis/archive-host/{_NEW}"
+    manifest = {
+        "version": 2, "snapshot": snapshot, "host": "Genesis/archive-host",
+        "generation": generation, "captures": [],
+    }
+    assert archive.pool_rows(manifest, snapshot, generation=generation) == []
+    manifest[field] = value
+    with pytest.raises(ValueError, match="invalid or mismatched transcript manifest"):
+        archive.pool_rows(manifest, snapshot, generation=generation)
 
 
 def test_freshness_uses_recorded_mtime_not_cipher_mtime(tmp_path, monkeypatch):
