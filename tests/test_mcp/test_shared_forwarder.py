@@ -6,11 +6,13 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 import asyncio
 import io
 import json
+import os
 import signal
 import sys
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
+import anyio
 import httpx
 import pytest
 
@@ -38,6 +40,22 @@ async def receive(child):
     raw = await asyncio.wait_for(child.stdout.readline(), 30)
     assert raw, ("frontend exited", child.returncode)
     return json.loads(raw)
+
+
+async def stop_child(child):
+    if child is None:
+        return
+    if child.returncode is None:
+        with suppress(ProcessLookupError):
+            child.terminate()
+    if stdout := child._transport.get_pipe_transport(1):
+        stdout.close()
+    try:
+        await asyncio.wait_for(child.wait(), 30)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            child.kill()
+        await asyncio.wait_for(child.wait(), 10)
 
 
 def seeded(payload, service, observation):
@@ -111,12 +129,10 @@ async def test_actual_cli_preserves_full_catalog_seed_ids_and_eof(tmp_path, serv
                 frontend.stdin.close()
                 assert await asyncio.wait_for(frontend.wait(), 30) == 0
         finally:
-            if frontend is not None and frontend.returncode is None:
-                frontend.terminate()
-                await frontend.wait()
-            if backend is not None and backend.returncode is None:
-                backend.send_signal(signal.SIGTERM)
-                await asyncio.wait_for(backend.wait(), 60)
+            try:
+                await stop_child(frontend)
+            finally:
+                await stop_child(backend)
     diagnostics = (tmp_path / "frontend.stderr").read_text()
     assert "FIXTURE_STRAY_STDOUT" in diagnostics
     assert "FIXTURE_SENSITIVE_SDK_DIAGNOSTIC" not in diagnostics
@@ -190,20 +206,13 @@ async def synthetic(tmp_path, install):
             # Release instrument gates before joining the owned children.
             for name in ("init", "delete"):
                 (tmp_path / ("release-" + name)).touch()
-            for child in reversed(children):
-                if child.returncode is None:
-                    child.terminate()
-                    try:
-                        await asyncio.wait_for(child.wait(), 30)
-                    except TimeoutError:
-                        child.kill()
-                        # An intentionally unread/full asyncio pipe must be drained
-                        # before its transport's wait completes, even after OS exit.
-                        if child.stdout:
-                            await child.stdout.read()
-                        await child.wait()
-            for stream in streams:
-                stream.close()
+            try:
+                async with asyncio.TaskGroup() as cleanup:
+                    for child in reversed(children):
+                        cleanup.create_task(stop_child(child))
+            finally:
+                for stream in streams:
+                    stream.close()
 
 
 async def initialize(child, era):
@@ -252,7 +261,9 @@ async def test_real_pipe_cancellation_and_unknown_outcome_never_replay(
             assert failed["error"]["message"] == "Outcome unknown; not resent"
             await start_backend()
             await send(frontend, call("later", "later", era))
-            assert (await receive(frontend))["result"]["structuredContent"]["marker"] == "later"
+            recovered = await receive(frontend)
+            assert "result" in recovered, (recovered, effects(tmp_path))
+            assert recovered["result"]["structuredContent"]["marker"] == "later"
         assert sum(row["event"] == "entered" and row.get("marker") == "effect"
                    for row in effects(tmp_path)) == 1
         if frontend.returncode is None:
@@ -311,6 +322,26 @@ async def test_held_initialization_and_queued_calls_do_not_hide_eof(
 
 
 @pytest.mark.parametrize("service", ["health"])
+async def test_concurrent_initialize_refusal_keeps_original_id(tmp_path, service, shared_install):
+    (tmp_path / "hold-init").touch()
+    async with synthetic(tmp_path, shared_install) as (start_backend, start_frontend):
+        await start_backend()
+        frontend = await start_frontend()
+        request = {"jsonrpc": "2.0", "id": "first", "method": "initialize", "params": {
+            "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}}}
+        await send(frontend, request)
+        await observed(tmp_path, "initialize-entered")
+        await send(frontend, {**request, "id": "second"})
+        refused = await receive(frontend)
+        assert refused["id"] == "second" and refused["error"]["code"] == -32600
+        (tmp_path / "release-init").touch()
+        initialized = await receive(frontend)
+        assert initialized["id"] == "first" and initialized["result"]["protocolVersion"] == LEGACY
+        frontend.stdin.close()
+        assert await asyncio.wait_for(frontend.wait(), 10) == 0
+
+
+@pytest.mark.parametrize("service", ["health"])
 @pytest.mark.parametrize("era", [MODERN, LEGACY])
 @pytest.mark.parametrize("invalid", [None,
     b'{"jsonrpc":"2.0","id":true,"method":"tools/list"}',
@@ -331,7 +362,7 @@ async def test_full_output_pipe_does_not_block_eof(tmp_path, service, era, inval
                 await asyncio.sleep(.01)
         assert len(frontend.stdout._buffer) > 1024  # Prove backpressure before ending input.
         if invalid is not None:
-            frontend.stdin.write(invalid + b"\n")
+            frontend.stdin.write((invalid + b"\n") * 80)
             await frontend.stdin.drain()
         frontend.stdin.close()
         async with asyncio.timeout(10):
@@ -340,6 +371,34 @@ async def test_full_output_pipe_does_not_block_eof(tmp_path, service, era, inval
         assert frontend.returncode == 0
         await frontend.stdout.read()  # Reap asyncio's pipe transport after observing OS exit.
         await frontend.wait()
+
+
+@pytest.mark.parametrize("service", ["health"])
+async def test_full_refusal_queue_retires_frontend_for_correlated_reply(tmp_path, service, shared_install):
+    async with synthetic(tmp_path, shared_install) as (start_backend, start_frontend):
+        await start_backend()
+        frontend = await start_frontend(limit=1024)
+        await initialize(frontend, LEGACY)
+        await send(frontend, call("large", "large", LEGACY, payload_bytes=1_200_000))
+        await observed(tmp_path, "entered", marker="large")
+        async with asyncio.timeout(10):
+            while not frontend.stdout._paused:
+                await asyncio.sleep(.01)
+
+        (tmp_path / "hold-init").touch()
+        request = {"jsonrpc": "2.0", "id": "held", "method": "initialize", "params": {
+            "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}}}
+        await send(frontend, request)
+        await observed(tmp_path, "post", method="initialize", request_id="held")
+        burst = b"".join(json.dumps({**request, "id": i}).encode() + b"\n" for i in range(80))
+        frontend.stdin.write(burst)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            await frontend.stdin.drain()
+        async with asyncio.timeout(10):
+            while frontend.returncode is None:
+                await asyncio.sleep(.01)
+        assert frontend.returncode != 0
+        assert "Shared MCP refusal queue is full" in (tmp_path / "frontend-1.stderr").read_text()
 
 
 @pytest.mark.parametrize("service", ["health"])
@@ -365,6 +424,38 @@ async def test_input_reader_preserves_line_boundaries_across_reads(tmp_path):
     with source.open("rb") as stream:
         received = [line async for line in _pipe_lines(stream.fileno())]
     assert received == io.BytesIO(payload).readlines()
+
+
+async def test_input_reader_cancels_before_emitting_another_buffered_line(tmp_path):
+    from genesis.mcp.shared_client._stdio import _pipe_lines
+
+    source = tmp_path / "input"
+    source.write_bytes(b"one\ntwo\n")
+    with source.open("rb") as stream, anyio.CancelScope() as scope:
+        lines = _pipe_lines(stream.fileno())
+        assert await anext(lines) == b"one\n"
+        scope.cancel()
+        await anext(lines)
+        pytest.fail("read a buffered line after cancellation")
+    assert scope.cancelled_caught
+
+
+def test_owned_stdio_claim_closes_private_descriptor_on_release(tmp_path):
+    from genesis.mcp.shared_client._stdio import _claim_pipe
+
+    source = tmp_path / "input"
+    source.write_text("wire")
+    with source.open() as stream:
+        fd = stream.fileno()
+        for _ in range(2):
+            with ExitStack() as cleanup:
+                private = _claim_pipe(cleanup, fd, stream, "rb", lambda: os.open(os.devnull, os.O_RDONLY))
+                assert private != fd and not os.get_blocking(private)
+                assert os.read(fd, 4) == b""
+            with pytest.raises(OSError):
+                os.fstat(private)
+            assert os.get_blocking(fd)
+        assert stream.read() == "wire"
 
 
 @pytest.mark.parametrize("service", ["health"])

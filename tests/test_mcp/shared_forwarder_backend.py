@@ -105,6 +105,10 @@ async def main():
 
         async def observe(message):
             nonlocal sent, sse
+            if (message["type"] == "http.response.start" and scope["method"] == "GET"
+                    and scope["path"] == "/mcp"):
+                accept = dict(scope["headers"]).get(b"accept", b"").decode("latin-1")
+                record("get-response", accept=accept, status=message["status"])
             if fault and message["type"] == "http.response.start":
                 # Legacy headers can precede dispatch. Prove the effect happened
                 # before exposing the abnormal response, rather than racing it.

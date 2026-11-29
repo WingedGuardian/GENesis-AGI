@@ -80,20 +80,29 @@ Request HTTP 202, unexpected content types and unfollowed redirects also produce
 safe transport failures, with the same unknown wording for tool calls. Redirects
 are disabled through the owned client's public `max_redirects=0` setting: the
 qualified SDK otherwise follows some redirects by resending the original POST,
-independently of the client's `follow_redirects` setting. Real backend JSON-RPC
-errors keep their code, message and data; classification uses qualified SDK
-code/message pairs, rather than treating every refusal code as a lost outcome.
+independently of the client's `follow_redirects` setting. Backend JSON-RPC
+errors keep their code, message and data except for the qualified SDK's
+reserved transport signatures. The SDK exposes the same fields for both error
+sources. A backend error matching one of those code/message signatures gets
+the same safe diagnostic and drops the original message and data. An
+individual SSE response loss does not by itself cancel other requests.
 
 An idle legacy session can first return `Session not found`; that request is
-not replayed. A subsequent request can establish a fresh session. There is no
-adapter retry timer or background reconnect loop.
+not replayed. A subsequent request can establish a fresh session. After an
+uncertain legacy transport result, the next outgoing request first checks for
+the canonical missing-session reply without opening another callback stream.
+A confirmed missing session is replaced before dispatch. There is no adapter
+retry timer or background reconnect loop.
 
 Tool reads have no added HTTP deadline. Connection/write/pool operations use the
 SDK's named default. The public SSE event-size limit is disabled to preserve
 existing stdio response capability; the shared service's configured request-body,
 session and concurrency limits still apply.
 
-Stdin EOF cancels local handlers and retires the connection. The HTTP writer
+Stdin EOF cancels local handlers and retires the connection. The owner also
+retires the frontend if blocked stdout prevents queuing a refusal with a valid
+request ID. Diagnostic replies to malformed envelopes can be dropped once the
+bounded refusal queue fills. The HTTP writer
 stays alive during the bounded control-only DELETE attempt, allowing queued
 legacy courtesy cancellation to arrive. That attempt reads the existing service
 `shutdown_grace_s`; zero gives no delivery confirmation. Failed cleanup does not

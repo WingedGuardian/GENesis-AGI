@@ -3,6 +3,7 @@
 import copy
 import json
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 import anyio
@@ -17,8 +18,7 @@ from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, INVALID_REQUEST, PARSE_
 logger = logging.getLogger(__name__)
 
 
-def _connection_lost(error):
-    # Qualified SDK transport sentinels: -32000 alone also means P4 busy.
+def _connection_error_signature(error):
     return error.code == CONNECTION_CLOSED and (error.message in {
         "Connection closed", "SSE stream ended without a response",
         "SSE stream ended and reconnection attempts were exhausted",
@@ -32,7 +32,9 @@ def _parser_failure(error):
 
 
 def _unknown_outcome(error):
-    return (_connection_lost(error)
+    # The SDK does not carry transport provenance through MCPError. Reserve its
+    # diagnostic signatures so a parser excerpt cannot reach the frontend.
+    return (_connection_error_signature(error)
             or _parser_failure(error)
             or (error.code == INTERNAL_ERROR and error.message == "Server returned an error response")
             or (error.code == INVALID_REQUEST and (
@@ -41,16 +43,37 @@ def _unknown_outcome(error):
             )))
 
 
+def _http_field_value(value):
+    # HTTP field values allow internal spaces and tabs, but no other control
+    # characters or surrounding whitespace. httpx2 requires ASCII strings.
+    return (isinstance(value, str) and value.isascii() and value == value.strip()
+            and value.replace("\t", " ").isprintable())
+
+
+def _negotiated_version(reply):
+    version = reply.get("protocolVersion")
+    if not version or not _http_field_value(version):
+        raise MCPError(INVALID_REQUEST, "Invalid shared MCP initialization")
+    return version
+
+
 @dataclass(eq=False)
 class _Generation:
     dispatcher: JSONRPCDispatcher
+    client: httpx2.AsyncClient
     stop: anyio.Event = field(default_factory=anyio.Event)
     done: anyio.Event = field(default_factory=anyio.Event)
     failed: bool = False
     session_id: str | None = None
     version: str | None = None
     session_missing: bool = False
+    recheck_session: bool = False
     cleanup_attempted: bool = False
+
+    @property
+    def retired(self):
+        # The pinned dispatcher marks closure before waking request waiters.
+        return self.failed or self.session_missing or self.dispatcher._closed
 
 
 @dataclass
@@ -92,22 +115,19 @@ class RemotePeer:
                    if isinstance(meta, dict) else version or self.version)
         if isinstance(version, str):
             headers["mcp-protocol-version"] = version
-        # httpx2 needs ASCII strings. HTTP field values allow internal spaces
-        # and tabs, but no other control characters or surrounding whitespace.
-        if any(not value.isascii() or value != value.strip()
-               or not value.replace("\t", " ").isprintable() for value in headers.values()):
+        if not all(_http_field_value(value) for value in headers.values()):
             raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers")
         return headers
 
     async def _get(self):
         async with self.lock:
-            if self.current is not None:
-                if self.current.session_missing:
-                    self.current.failed = True
-                    self.current.stop.set()
-                if not self.current.failed and not self.current.done.is_set():
-                    return self._compatible(self.current)
-                await self.current.done.wait()
+            if (current := self.current) is not None:
+                if current.recheck_session and not current.retired:
+                    await self._confirm_session(current)
+                if not current.retired:
+                    return self._compatible(current)
+                current.stop.set()
+                await current.done.wait()
             generation = await self.group.start(self._run_generation)
             self.current = generation
             return self._compatible(generation)
@@ -119,15 +139,32 @@ class RemotePeer:
             raise MCPError(INVALID_REQUEST, "Shared MCP protocol changed; restart this client")
         return generation
 
+    def _session_headers(self, generation):
+        headers = {"mcp-session-id": generation.session_id}
+        if version := generation.version or self.version:
+            headers["mcp-protocol-version"] = version
+        return headers
+
+    async def _confirm_session(self, generation):
+        generation.recheck_session = False
+        headers = {**self._session_headers(generation), "accept": "application/json"}
+        # An uncertain legacy response can arrive before the SDK's separate
+        # GET notices a restart. The session manager resolves the ID before the
+        # Accept check. JSON-only Accept avoids opening a second SSE stream.
+        try:
+            with anyio.move_on_after(MCP_DEFAULT_TIMEOUT), suppress(httpx2.HTTPError):
+                async with generation.client.stream("GET", self.settings.http.url, headers=headers):
+                    pass
+        except anyio.get_cancelled_exc_class():
+            generation.recheck_session = True
+            raise
+
     async def _cleanup(self, generation, client):
         if generation.session_id and not generation.cleanup_attempted:
             generation.cleanup_attempted = True
             try:
                 with anyio.fail_after(self.settings.shutdown_grace_s):
-                    headers = {"mcp-session-id": generation.session_id}
-                    if version := generation.version or self.version:
-                        headers["mcp-protocol-version"] = version
-                    response = await client.delete(self.settings.http.url, headers=headers)
+                    response = await client.delete(self.settings.http.url, headers=self._session_headers(generation))
                     if response.status_code not in {200, 204, 404}:
                         logger.warning("Shared MCP session cleanup refused (%s)", response.status_code)
             except Exception as error:
@@ -141,17 +178,30 @@ class RemotePeer:
             if generation is None:
                 return
             method = response.request.method
+            request_body = json.loads(response.request.content) if method == "POST" else {}
+            content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
             if (response.status_code == 404 and generation.session_id
-                    and response.request.headers.get("mcp-session-id") == generation.session_id):
-                try:
-                    body = json.loads(await response.aread())
-                    if body.get("error", {}).get("message") == "Session not found":
-                        generation.session_missing = True
-                except (ValueError, AttributeError, httpx2.StreamError):
-                    pass
-            if (method == "POST" and response.status_code < 400
-                    and json.loads(response.request.content).get("method") == "initialize"):
+                    and response.request.headers.get("mcp-session-id") == generation.session_id
+                    and content_type == "application/json"
+                    and (method == "GET" or {"id", "method"} <= request_body.keys())):
+                with anyio.move_on_after(MCP_DEFAULT_TIMEOUT):
+                    try:
+                        body = json.loads(await response.aread())
+                        if body == {"jsonrpc": "2.0", "id": None, "error": {
+                            "code": INVALID_REQUEST, "message": "Session not found",
+                        }}:
+                            generation.session_missing = True
+                    except (ValueError, httpx2.StreamError):
+                        pass
+            if response.status_code < 400 and request_body.get("method") == "initialize":
                 generation.session_id = response.headers.get("mcp-session-id")
+
+        async def run_dispatcher(*, task_status):
+            try:
+                await generation.dispatcher.run(self.remote_request, self.remote_notify, task_status=task_status)
+            finally:
+                generation.failed = True
+                generation.stop.set()
 
         try:
             headers = self.header_factory()
@@ -164,9 +214,9 @@ class RemotePeer:
                     self.settings.http.url, http_client=client,
                     terminate_on_close=False, max_sse_event_size=None,
                 ) as (incoming, outgoing):
-                    generation = _Generation(JSONRPCDispatcher(incoming, outgoing))
+                    generation = _Generation(JSONRPCDispatcher(incoming, outgoing), client)
                     async with anyio.create_task_group() as active:
-                        await active.start(generation.dispatcher.run, self.remote_request, self.remote_notify)
+                        await active.start(run_dispatcher)
                         if self.initialization is not None:
                             request_id, params = self.initialization
                             reply = await generation.dispatcher.send_raw_request(
@@ -174,7 +224,7 @@ class RemotePeer:
                                 {"request_id": request_id, "headers": self._stamp("initialize", params),
                                  "cancel_on_abandon": False},
                             )
-                            generation.version = reply.get("protocolVersion")
+                            generation.version = _negotiated_version(reply)
                             if self.initialized:
                                 await generation.dispatcher.notify(
                                     "notifications/initialized", None,
@@ -215,19 +265,25 @@ class RemotePeer:
                 "cancel_on_abandon": method != "initialize",
             })
             if method == "initialize":
-                version = reply.get("protocolVersion")
-                if not isinstance(version, str):
-                    raise MCPError(INVALID_REQUEST, "Invalid shared MCP initialization")
+                try:
+                    version = _negotiated_version(reply)
+                except MCPError:
+                    generation.failed = True
+                    generation.stop.set()
+                    raise
                 self.initialization = (context.request_id, copy.deepcopy(params))
                 self.version = generation.version = version
                 if gate is not None:
                     gate.succeeded = True
             return reply
         except MCPError as error:
-            if generation is not None and (_connection_lost(error) or generation.session_missing):
-                generation.failed = True
-                generation.stop.set()
-            if _unknown_outcome(error):
+            uncertain = _unknown_outcome(error)
+            if generation is not None:
+                if generation.retired:
+                    generation.stop.set()
+                elif generation.session_id and uncertain:
+                    generation.recheck_session = True
+            if uncertain:
                 message = "Outcome unknown; not resent" if method == "tools/call" else "Invalid shared MCP response"
                 raise MCPError(error.code, message,
                                data={"transport_error_code": error.code}) from None
