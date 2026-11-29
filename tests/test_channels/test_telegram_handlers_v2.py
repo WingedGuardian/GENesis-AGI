@@ -1285,6 +1285,7 @@ async def test_truncation_notice_does_not_discard_the_streamed_answer(
     fake_streamer = MagicMock()
     fake_streamer.accumulated_text = streamed_answer
     fake_streamer._prefix = ""
+    fake_streamer.owed_header = ""
     fake_streamer.disable = MagicMock()
     fake_streamer.flush = AsyncMock()
 
@@ -1321,6 +1322,7 @@ async def test_an_ordinary_response_is_not_concatenated_with_the_draft(
     fake_streamer = MagicMock()
     fake_streamer.accumulated_text = "Partial ans"
     fake_streamer._prefix = ""
+    fake_streamer.owed_header = ""
     fake_streamer.disable = MagicMock()
     fake_streamer.flush = AsyncMock()
 
@@ -1340,3 +1342,30 @@ async def test_an_ordinary_response_is_not_concatenated_with_the_draft(
     assert sent.count("Partial ans") == 1, (
         f"the draft was concatenated onto the final answer, duplicating it: {sent!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_rescued_answer_carries_the_header_it_still_owes(
+    handlers, mock_loop, monkeypatch
+):
+    """#5144: the session is told not to write a header, so a fresh-session
+    answer rescued after a connection error gets the relay's header, once."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    streamer = DraftStreamer(bot=None, chat_id=456, draft_id=1, prefix="[Opus 5.5 / High]")
+    streamer.disable()
+    streamer._text = "Half of the answer the user was reading."
+    monkeypatch.setattr(
+        "genesis.channels.telegram._handler_messages._make_streamer",
+        AsyncMock(return_value=streamer),
+    )
+    mock_loop.handle_message_streaming = AsyncMock(side_effect=ConnectionError("lost"))
+
+    update = _make_update(text="a question whose connection dropped")
+    await handlers["text"](update, _make_context())
+
+    sent = [str(c[0][0]) for c in update.message.reply_text.call_args_list if c[0]]
+    assert sent and sent[-1].startswith(
+        "[Opus 5.5 / High]\nHalf of the answer"
+    ), sent
+    assert streamer.owed_header == ""

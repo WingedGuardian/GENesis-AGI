@@ -265,7 +265,8 @@ async def test_snapshot_is_skipped_once_progress_was_delivered(monkeypatch):
         await p.on_event("text", LONG)
         await p.on_event("tool_use", None)
         await asyncio.sleep(0.05)
-        assert sent == [LONG]
+        # The first model-written message carries the turn's header (#5144).
+        assert sent == ["[Sonnet / High]\n" + LONG]
     finally:
         p.stop()
 
