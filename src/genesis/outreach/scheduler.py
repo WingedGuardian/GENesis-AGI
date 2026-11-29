@@ -920,9 +920,13 @@ class OutreachScheduler:
                 row.get("id") or f"rowid:{row.get('rowid')}",
                 channel,
             )
-            # Never the agent channel: there the drain would decode the alert as a
-            # peer envelope and fail on every cycle. The pipeline ends it instead.
-            return ("telegram" if channel == "agent" else channel), message
+            # Always Telegram: a Discord webhook or voice would carry the alert
+            # elsewhere, and the agent channel would fail its envelope decode every
+            # drain. Telegram has no adapter here, so the pipeline ends the row as
+            # IGNORED; the error is logged above.
+            if channel == "email":
+                message = html.escape(message, quote=False)
+            return "telegram", message
         if channel != "email" and target == "email":
             message = html.unescape(message)
         elif channel == "email" and target != "email":

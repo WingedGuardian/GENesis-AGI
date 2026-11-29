@@ -841,9 +841,19 @@ async def test_drain_falls_back_to_any_configured_owner_channel_for_a_relay_aler
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("queued", "sent"), [("email", "email"), ("agent", "telegram")])
+@pytest.mark.parametrize(
+    ("queued", "configured", "sent"),
+    [
+        ("email", set(), "telegram"),
+        ("agent", set(), "telegram"),
+        # Never the Discord webhook or voice, even with nowhere else to go.
+        ("discord", {"discord"}, "telegram"),
+        ("announcements", {"discord"}, "telegram"),
+        ("voice", set(), "telegram"),
+    ],
+)
 async def test_drain_logs_a_relay_alert_with_no_owner_channel_at_all(
-    config, db, caplog, queued, sent
+    config, db, caplog, queued, configured, sent
 ):
     from genesis.db.crud import pending_outreach
     from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
@@ -853,8 +863,8 @@ async def test_drain_logs_a_relay_alert_with_no_owner_channel_at_all(
         email_subject=OWNER_RELAY_ALERT_SUBJECT,
     )
     pipeline = _drain_pipeline(OutreachStatus.IGNORED)
-    # Only the agent channel is reachable, and an owner alert never goes there.
-    pipeline.channel_configured = lambda name: name == "agent"
+    # Neither owner channel is reachable; the agent channel never takes an alert.
+    pipeline.channel_configured = lambda name: name == "agent" or name in configured
     scheduler = OutreachScheduler(pipeline, AsyncMock(), AsyncMock(), config, db)
 
     with caplog.at_level("ERROR", logger="genesis.outreach.scheduler"):
