@@ -813,6 +813,10 @@ async def test_drain_sends_a_relay_alert_by_email_where_telegram_is_absent(
         ("voice", "a &amp; b", {"telegram", "email"}, "telegram", "a &amp; b"),
         # The preference is configured: never rerouted.
         ("email", "a & b", {"telegram", "email"}, "email", "a & b"),
+        # Discord is a public webhook: a relay alert never goes there, even
+        # where it is configured (owner ruling 2026-11-28).
+        ("discord", "a &amp; b", {"discord", "email"}, "email", "a & b"),
+        ("discord", "a &amp; b", {"discord", "telegram", "email"}, "telegram", "a &amp; b"),
     ],
 )
 async def test_drain_falls_back_to_any_configured_owner_channel_for_a_relay_alert(

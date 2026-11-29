@@ -90,10 +90,10 @@ reaper queues the same alert before it expires a relayed session. A session that
 was prepared but never launched sends none, at boot or from the reaper, since
 nothing ran.
 
-The alert never goes to the agent channel. A configured alert channel is used as
-it is. When it has no adapter or recipient on the install, the alert goes by
-whichever of Telegram or email has one, and the log says so when neither does.
-Voice registers no recipient, so a voice preference always falls back. When the outbound content scan would block it, the alert is
+The alert goes only by Telegram or email, never by the agent channel or a
+Discord webhook. When the alert channel is anything else, or has no adapter or
+recipient on the install, the alert goes by whichever of Telegram or email has
+one, and the log says so when neither does. Other alerts keep their channel. When the outbound content scan would block it, the alert is
 sent without the session's summary, and if that is still blocked, as a fixed
 line carrying only the session id.
 

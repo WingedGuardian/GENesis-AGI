@@ -30,11 +30,10 @@ from genesis.outreach.types import (
 
 logger = logging.getLogger(__name__)
 
-# The owner channels a relay alert may fall back to, in order. Discord is a public
-# community webhook and the agent channel carries peer envelopes, so neither is a
-# fallback. A configured preference is kept as it is (Discord included, as the
-# install chose it). Voice registers no recipient, so a voice preference always
-# falls back, as does a Discord sub-channel name (its adapter is "discord").
+# The only channels a relay alert goes out on, in fallback order (owner ruling
+# 2026-11-28). Discord is a public community webhook and the agent channel carries
+# peer envelopes, so a preference for either, or for voice, counts as unconfigured
+# and the alert falls back to the first of these that is configured.
 _RELAY_ALERT_CHANNELS = ("telegram", "email")
 
 
@@ -905,13 +904,13 @@ class OutreachScheduler:
     def _relay_alert_route(self, channel: str, message: str, row: dict) -> tuple[str, str]:
         """The channel a relay alert goes out on, with its message re-encoded.
 
-        A relay alert must reach the owner. When the channel it was queued for has
-        no adapter or recipient here, it goes by the first configured owner channel
-        instead, and never by the agent channel. It was queued escaped for HTML
+        A relay alert must reach the owner, and only the owner: it goes by
+        Telegram or email. When the channel it was queued for is neither, or has no
+        adapter or recipient here, it goes by the first configured of the two. It was queued escaped for HTML
         except on email, so a move to or from email re-encodes it.
         """
         configured = self._pipeline.channel_configured
-        if channel != "agent" and configured(channel):
+        if channel in _RELAY_ALERT_CHANNELS and configured(channel):
             return channel, message
         target = next((c for c in _RELAY_ALERT_CHANNELS if c != channel and configured(c)), None)
         if target is None:
@@ -929,7 +928,7 @@ class OutreachScheduler:
         elif channel == "email" and target != "email":
             message = html.escape(message, quote=False)
         logger.warning(
-            "Relay alert %s rerouted from unconfigured %s to %s",
+            "Relay alert %s rerouted from %s (not an available owner channel) to %s",
             row.get("id") or f"rowid:{row.get('rowid')}",
             channel,
             target,
