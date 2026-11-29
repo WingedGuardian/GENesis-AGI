@@ -116,6 +116,13 @@ def test_segment_command_word(text, at, expected):
         "echo hi >#x; rsync host:/d",
         # A substitution inside double quotes keeps its own quotes.
         'echo "$(printf "%s" "x;scp -u alice:/host;echo y")"',
+        # A parameter expansion, a comment inside a substitution, and an escaped
+        # backtick inside backticks all hold separators this reader cannot place.
+        "echo ${x:-a;scp -u alice:/host;echo y}",
+        "[[ -n x && scp == host:/d ]]",
+        'echo "${x:-"a;scp -u alice:/host;echo y"}"',
+        "echo x$(echo # )\nscp f host:/d\n)",
+        "echo x`echo \\`printf x\\`;scp f host:/d;echo y`",
     ],
 )
 def test_segment_command_word_refuses_what_it_does_not_model(text):

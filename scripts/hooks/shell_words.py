@@ -214,9 +214,13 @@ def skip_blanks(text: str, i: int) -> int:
 # lone `&` (background), `|&`, a subshell or group, a backtick, a comment, and a
 # here-doc (`<<`, not the here-string `<<<`), whose body lines are data.
 _SEGMENT_UNMODELLED = frozenset("&()`{}#")
-# A word holding one of these runs a nested command, whose own words this reader
-# does not split out; the segment it sits in names no command.
-_SUBSTITUTIONS = ("$(", "<(", ">(", "`")
+# A CLOSED set: a word holding any of these characters may hold an expansion, a
+# substitution, a comment or a group (`${x:-a;b}`, `$( # ) )`, an escaped backtick
+# inside backticks), whose inner separators this reader cannot place. So the first
+# such word ends modelling: from its segment to the end of the text, no command is
+# named. This refuses more than bash would, never less, and only a proven command
+# word is ever used to exempt anything.
+_WORD_UNMODELLED = frozenset("$`#{}()")
 
 
 def command_words(text: str) -> list[tuple[int, int, str | None]]:
@@ -235,22 +239,21 @@ def command_words(text: str) -> list[tuple[int, int, str | None]]:
     segments: list[tuple[int, int, str | None]] = []
     seg_start = 0
     first: str | None = None
-    refused = False
     i = 0
     while i < n:
         i = skip_blanks(text, i)
         if i >= n:
             break
         if text.startswith(("&&", "||"), i):
-            segments.append((seg_start, i, None if refused else first))
+            segments.append((seg_start, i, first))
             i += 2
-            seg_start, first, refused = i, None, False
+            seg_start, first = i, None
             continue
         ch = text[i]
         if ch in ";\n" or (ch == "|" and not text.startswith("|&", i)):
-            segments.append((seg_start, i, None if refused else first))
+            segments.append((seg_start, i, first))
             i += 1
-            seg_start, first, refused = i, None, False
+            seg_start, first = i, None
             continue
         heredoc = text.startswith("<<", i) and not text.startswith("<<<", i)
         if ch in _SEGMENT_UNMODELLED or ch == "|" or heredoc:
@@ -273,11 +276,12 @@ def command_words(text: str) -> list[tuple[int, int, str | None]]:
             segments.append((seg_start, n, None))
             return segments
         word = text[start:i]
-        if any(mark in word for mark in _SUBSTITUTIONS):
-            refused = True
+        if not _WORD_UNMODELLED.isdisjoint(word) or word == "[[":  # `[[` holds `&&` and `||`
+            segments.append((seg_start, n, None))
+            return segments
         if first is None and not target:
             first = word
-    segments.append((seg_start, n, None if refused else first))
+    segments.append((seg_start, n, first))
     return segments
 
 
