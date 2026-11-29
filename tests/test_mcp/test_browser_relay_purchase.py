@@ -479,6 +479,26 @@ def real_page():
         ("<button>Buy now <a><span id=t>x</span></a></button>", "#t", True),
         ("<label for=b>Continue</label><button id=b>Buy now</button>", "label", True),
         ("<label for=b>Continue</label><button id=b>Next</button>", "label", False),
+        # Text or an icon inside a choice is that choice (Codex, #5167 round 2).
+        ("<button type=button role=switch><span id=t>Subscribe</span></button>", "#t", False),
+        ("<div role=option><span id=t>Subscribe &amp; save</span></div>", "#t", False),
+        (
+            "<ul role=menu><li role=menuitemcheckbox><span id=t>Subscribe</span></li></ul>",
+            "#t",
+            False,
+        ),
+        ("<div role=option><a href=#><span id=t>Buy now</span></a></div>", "#t", True),
+        ("<ul role=menu><li><span id=t>Buy now</span></li></ul>", "#t", True),
+        ("<ul role=listbox><li><span id=t>Buy now</span></li></ul>", "#t", True),
+        (
+            "<a href=# aria-label='Buy now'><div role=option><span id=t>Pro</span></div></a>",
+            "#t",
+            True,
+        ),
+        ("<form><button role=switch><span id=t>Buy now</span></button></form>", "#t", True),
+        # A control's HTML labels name it.
+        ("<label for=b>Buy now</label><button id=b>&rarr;</button>", "#b", True),
+        ("<label for=c>Subscribe</label><input type=checkbox id=c>", "#c", False),
         ("<label for=b>Continue</label><button id=b disabled>Buy now</button>", "label", False),
         # A button that submits its form is not a choice, whatever its role.
         ("<form><button role=menuitemcheckbox>Buy now</button></form>", "button", True),
@@ -691,6 +711,13 @@ _COMBO = (
         (_COMBO.format(""), "#f", "enter", True),
         (_COMBO.format("aria-expanded=true aria-activedescendant=o"), "#f", "space", False),
         ("<div id=f role=link tabindex=0>Checkout</div>", "#f", "enter", True),
+        ("<label for=f>Buy now</label><button id=f>&rarr;</button>", "#f", "enter", True),
+        (
+            "<form><input id=f><label for=s>Place order</label><button id=s>&rarr;</button></form>",
+            "#f",
+            "enter",
+            True,
+        ),
         ("<form><button id=f role=menuitemcheckbox>Buy now</button></form>", "#f", "space", True),
         ("<button id=f type=button role=menuitemcheckbox>Buy now</button>", "#f", "space", False),
         (

@@ -3770,6 +3770,8 @@ function label(n) {
       if (t) parts.push(words(t));
     }
     if (x.querySelectorAll) for (const img of x.querySelectorAll('img[alt]')) parts.push(img.alt);
+    // Its HTML labels (<label for>, or one wrapping it) name it too.
+    if (x.labels) for (const l of x.labels) parts.push(words(l));
     return parts.join(' ');
   };
   // Every control around n names it, not only the nearest: a click on an inner
@@ -3862,9 +3864,18 @@ _CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
   // a typing field included.
   const around = (x) => x.parentElement && x.parentElement.closest(CLICKABLE);
   const lab = !clickable && el.closest && el.closest('label');
-  const target = (lab && lab.control) || el;
+  // Text or an icon inside a choice is that choice: the nearest control or
+  // choice around el is what the click activates.
+  // Items only: a menu, listbox or combobox container holds unroled items too,
+  // and a "Buy now" item in one is not a choice.
+  const CHOICES = 'select, option, input[type=checkbox], input[type=radio], '
+    + CHOICE_ROLES.filter((r) => !['menu', 'listbox', 'combobox'].includes(r))
+      .map((r) => '[role=' + r + ']').join(', ');
+  const owner = !lab && el.closest && el.closest(CLICKABLE + ', ' + CHOICES);
+  const inChoice = owner && owner !== el && isChoice(owner);
+  const target = (lab && lab.control) || (inChoice ? owner : el);
   if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return controlsInside();
-  if (isChoice(target) && !around(el) && !around(target)) return controlsInside();
+  if (isChoice(target) && !around(target) && (inChoice || !around(el))) return controlsInside();
   const inner = [];
   if (el.shadowRoot) {
     const walk = document.createTreeWalker(el.shadowRoot, NodeFilter.SHOW_TEXT);
