@@ -110,6 +110,23 @@ def _owner_alert_channel() -> str:
     return channel
 
 
+def never_launched(meta: dict) -> bool:
+    """A prepared receipt that never reached _execute: no child ran, so nothing
+    acted. Read by the paths that end a session without finalizing it (the idle
+    reaper, boot reconciliation); _execute moves the state off pending before it
+    invokes the child, and a spawn marks execution_started.
+
+    Still pending, or marked not_started: an adoption that failed before its task
+    existed writes that state first and the row's status second, so a lost second
+    write leaves it active. A cancel between start_prepared and "running" leaves
+    "cancelling" and still alerts at boot, the safe side."""
+    if meta.get("execution_started"):
+        return False
+    return meta.get("native_state") == "pending" or (
+        meta.get("native_state") == "failed" and meta.get("error") == "not_started"
+    )
+
+
 def _failure_outcome(partial, error) -> tuple[str, str | None]:
     """The (outcome, reason) a failed run records; one rule for _finalize and boot.
 
@@ -227,7 +244,7 @@ async def reconcile_orphans(db) -> int:
         # is queued before the status leaves active: if it cannot be queued, the
         # row stays active and the next boot tries again, rather than losing it.
         try:
-            if meta.get("owner_relay"):
+            if meta.get("owner_relay") and not never_launched(meta):
                 # The outcome update_status is about to store, its default included.
                 status = finished or "failed"
                 await _notify_owner_relay(

@@ -279,10 +279,13 @@ class SessionManager:
 
     async def _relay_alert_before_expiry(self, row) -> bool:
         """Queue the owner alert a relayed session owes; False when it could not be."""
-        from genesis.cc.managed_session import _notify_owner_relay, metadata
+        from genesis.cc.managed_session import _notify_owner_relay, metadata, never_launched
 
-        if row.get("source_tag") != "agent_api" or not metadata(row).get("owner_relay"):
+        meta = metadata(row)
+        if row.get("source_tag") != "agent_api" or not meta.get("owner_relay"):
             return True
+        if never_launched(meta):
+            return True  # Prepared and never launched: nothing ran to act.
         try:
             await _notify_owner_relay(
                 self._db, row["id"], uncertain=True, ended="expired", reason="expired_idle"

@@ -16,6 +16,9 @@ from genesis.cc.session_manager import SessionManager
 from genesis.cc.types import CCInvocation, CCOutput
 from genesis.db.crud import cc_sessions
 
+# The receipt state of a run whose child process spawned before the server stopped.
+LAUNCHED = {"native_state": "running", "execution_started": True}
+
 
 def output(**kwargs):
     defaults = dict(
@@ -1285,7 +1288,7 @@ async def test_usage_is_written_with_the_terminal_state(db, native, monkeypatch)
     await settled(runner, sid)
 
 
-async def _relay_run(db, native, tool_names, **changes):
+async def _relay_run(db, native, tool_names, *, report=None, **changes):
     from genesis.cc.types import StreamEvent
 
     runner, _, invoker = native
@@ -1299,7 +1302,7 @@ async def _relay_run(db, native, tool_names, **changes):
     async def execute(invocation, on_event=None):
         if tool_names:
             await on_event(StreamEvent.from_raw(raw))
-        return output()
+        return output(final_status=report)
 
     invoker.run_streaming.side_effect = execute
     req = request()
@@ -1396,7 +1399,7 @@ async def test_an_orphan_whose_alert_fails_stays_for_the_next_boot(db, monkeypat
     cannot be queued keeps the row active, and the next boot queues it."""
     from genesis.cc import managed_session
 
-    sid = await prepare(db, request(), peer_id="alpha", owner_relay=True)
+    sid = await prepare(db, request(), peer_id="alpha", owner_relay=True, **LAUNCHED)
     real = managed_session._notify_owner_relay
 
     async def broken(*args, **kwargs):
@@ -1534,7 +1537,7 @@ async def test_send_after_one_hundred_reads_still_alerts(db, native):
 @pytest.mark.parametrize("relayed", [True, False])
 async def test_restart_orphan_of_relayed_session_warns_it_may_have_acted(db, relayed):
     changes = {"owner_relay": True} if relayed else {}
-    sid = await prepare(db, request(), peer_id="alpha", **changes)
+    sid = await prepare(db, request(), peer_id="alpha", **LAUNCHED, **changes)
     assert await reconcile_orphans(db) == 1
     assert await reconcile_orphans(db) == 0
     rows = await (await db.execute("SELECT message, category FROM pending_outreach")).fetchall()
@@ -1643,12 +1646,22 @@ async def test_an_email_owner_alert_carries_the_relay_subject(db, native, monkey
         "load_outreach_config",
         lambda *a, **k: type(real)(**{**real.__dict__, "channel_preferences": prefs}),
     )
-    await _relay_run(db, native, ["mcp__genesis-outreach__outreach_send"], owner_relay=True)
+    from genesis.cc.final_status import FinalStatus
+
+    await _relay_run(
+        db,
+        native,
+        ["mcp__genesis-outreach__outreach_send"],
+        report=FinalStatus("completed", "Sent the note & filed it"),
+        owner_relay=True,
+    )
     row = await (
         await db.execute("SELECT channel, email_subject, message FROM pending_outreach")
     ).fetchone()
     assert row["channel"] == "email" and row["email_subject"] == OWNER_RELAY_ALERT_SUBJECT
-    assert "Session said" in row["message"] or "No summary recorded." in row["message"]
+    # The queue keeps the session's whole summary, unescaped for email: only the
+    # pipeline may drop it, and only when the content scan would block it.
+    assert row["message"].endswith(' Session said: "Sent the note & filed it"'), row["message"]
 
 
 async def test_a_relayed_session_cancelled_before_launch_sends_no_owner_alert(db, native):
@@ -1681,13 +1694,32 @@ async def test_a_relayed_run_that_failed_before_its_child_spawned_sends_no_alert
     assert rows == []
 
 
-async def test_the_idle_reaper_queues_an_owed_relay_alert_before_expiring(db, native):
-    """A relayed session the reaper expires never reaches boot reconciliation
-    again, so its "may have acted" alert is queued first (#5014 review)."""
+@pytest.mark.parametrize(
+    ("state", "launched"),
+    [
+        (LAUNCHED, True),
+        ({}, False),  # still pending: never adopted
+        # A failed adoption wrote its state, then lost the status write.
+        ({"native_state": "failed", "error": "not_started"}, False),
+    ],
+    ids=["launched", "pending", "not_started"],
+)
+@pytest.mark.parametrize("path", ["reaper", "boot"])
+async def test_an_orphaned_relayed_session_alerts_once_only_if_it_launched(
+    db, native, path, state, launched
+):
+    """The idle reaper and boot reconciliation both take a relayed session out of
+    active without finalizing it. One whose child launched may have acted, so its
+    alert is queued first, once (#5014 review). One that was prepared and never
+    launched cannot have acted, so it sends none."""
     _, manager, _ = native
-    req = request()
-    sid = await prepare(db, req, peer_id="alpha", owner_relay=True)
-    assert await manager.cleanup_stale(max_idle_minutes=-5) == 1
-    assert (await cc_sessions.get_by_id(db, sid))["status"] == "expired"
+    sid = await prepare(db, request(), peer_id="alpha", owner_relay=True, **state)
+    for _ in range(2):
+        if path == "reaper":
+            await manager.cleanup_stale(max_idle_minutes=-5)
+        else:
+            await reconcile_orphans(db)
+    assert (await cc_sessions.get_by_id(db, sid))["status"] in ("expired", "failed")
     rows = await (await db.execute("SELECT message FROM pending_outreach")).fetchall()
-    assert len(rows) == 1 and "may have acted" in rows[0]["message"]
+    assert len(rows) == int(launched)
+    assert all("may have acted" in row["message"] for row in rows)

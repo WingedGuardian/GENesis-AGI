@@ -1677,3 +1677,28 @@ async def test_a_relay_alert_keeps_its_summary_unless_the_scan_would_block_it(
     assert result.status == OutreachStatus.DELIVERED
     body = smtp.send_message.call_args.args[0].get_content()
     assert head in body and (summary in body) is sent_summary
+
+
+@pytest.mark.asyncio
+async def test_a_relay_alert_the_scan_blocks_even_without_its_summary_goes_as_a_fixed_notice(
+    config, db, monkeypatch,
+):
+    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+
+    pipe, smtp = _smtp_pipe(monkeypatch, config, db, None)
+    pipe._recipients = {"email": "owner@example.com"}
+    # The head itself carries what the scan blocks (here, in the peer's name).
+    head = (
+        "[abcd1234] Acted on your behalf via /home/someone/private/notes.txt: "
+        "used outreach_send; ended done."
+    )
+    result = await pipe.submit(OutreachRequest(
+        category=OutreachCategory.ALERT, topic="t", email_subject=OWNER_RELAY_ALERT_SUBJECT,
+        context=f'{head} Session said: "Booked it"', salience_score=1.0, channel="email",
+        verbatim=True,
+    ))
+    assert result.status == OutreachStatus.DELIVERED
+    body = smtp.send_message.call_args.args[0].get_content().strip()
+    assert body == (
+        "[abcd1234] A relayed session may have acted; details withheld by the content scan."
+    )

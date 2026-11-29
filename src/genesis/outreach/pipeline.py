@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -79,6 +80,17 @@ def _relay_alert_without_summary(text: str) -> str:
     """The relay alert's head line, without the session's quoted summary."""
     head = text.split(" Session said: ", 1)[0]
     return head.split(" No summary recorded.", 1)[0]
+
+
+_RELAY_ALERT_SID = re.compile(r"\A\[([0-9a-f]{8})\]")
+
+
+def _relay_alert_fixed_notice(text: str) -> str:
+    """The relay alert as a fixed line carrying only its session id, for when the
+    content scan blocks even its head (the peer's name and tool names are not ours)."""
+    match = _RELAY_ALERT_SID.match(text)
+    prefix = f"[{match.group(1)}] " if match else ""
+    return f"{prefix}A relayed session may have acted; details withheld by the content scan."
 
 
 class OutreachPipeline:
@@ -775,16 +787,23 @@ class OutreachPipeline:
                 )
             if egress.quarantined and _is_relay_alert(request):
                 # The owner must hear that a relayed session acted: send the alert
-                # without the session's own summary rather than not at all.
-                head = _relay_alert_without_summary(formatted.text)
-                retry = gate(head, channel=channel, category=request.category.value)
-                if not retry.quarantined:
-                    logger.warning(
-                        "Relay alert summary dropped by the content scan: %s",
-                        egress.scan.detected,
-                    )
-                    egress = retry
-                    formatted = replace(formatted, text=head)
+                # without the session's own summary, then as a fixed line with only
+                # its session id, rather than not at all. A FAILED result would be
+                # retried every drain until the 24h age-out drops it unsent.
+                for reduced, what in (
+                    (_relay_alert_without_summary(formatted.text), "summary"),
+                    (_relay_alert_fixed_notice(formatted.text), "details"),
+                ):
+                    retry = gate(reduced, channel=channel, category=request.category.value)
+                    if not retry.quarantined:
+                        logger.warning(
+                            "Relay alert %s withheld by the content scan: %s",
+                            what,
+                            egress.scan.detected,
+                        )
+                        egress = retry
+                        formatted = replace(formatted, text=reduced)
+                        break
             if egress.quarantined:
                 logger.warning(
                     "Outbound %s quarantined: %s patterns %s",

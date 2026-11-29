@@ -800,3 +800,62 @@ async def test_drain_sends_a_relay_alert_by_email_where_telegram_is_absent(
     assert req.channel == channel and req.context == text
     # A rerouted alert has one retry owner, its queue row.
     assert req.defer_retry is not subject.startswith("relay")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued", "message", "configured", "channel", "text"),
+    [
+        # Queued plain for email, which this install cannot reach.
+        ("email", "a & b", {"telegram"}, "telegram", "a &amp; b"),
+        # Queued escaped for a channel this install has no owner route on.
+        ("discord", "a &amp; b", {"email"}, "email", "a & b"),
+        ("voice", "a &amp; b", {"telegram", "email"}, "telegram", "a &amp; b"),
+        # The preference is configured: never rerouted.
+        ("email", "a & b", {"telegram", "email"}, "email", "a & b"),
+    ],
+)
+async def test_drain_falls_back_to_any_configured_owner_channel_for_a_relay_alert(
+    config, db, queued, message, configured, channel, text
+):
+    from genesis.db.crud import pending_outreach
+    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+
+    await pending_outreach.enqueue(
+        db, message=message, category="alert", channel=queued,
+        email_subject=OWNER_RELAY_ALERT_SUBJECT,
+    )
+    pipeline = _drain_pipeline(OutreachStatus.DELIVERED)
+    pipeline.channel_configured = lambda name: name in configured
+    scheduler = OutreachScheduler(pipeline, AsyncMock(), AsyncMock(), config, db)
+
+    await scheduler._drain_pending_job()
+
+    req = pipeline.submit.call_args[0][0]
+    assert req.channel == channel and req.context == text
+    assert req.channel != "agent" and req.defer_retry is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("queued", "sent"), [("email", "email"), ("agent", "telegram")])
+async def test_drain_logs_a_relay_alert_with_no_owner_channel_at_all(
+    config, db, caplog, queued, sent
+):
+    from genesis.db.crud import pending_outreach
+    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+
+    await pending_outreach.enqueue(
+        db, message="a &amp; b", category="alert", channel=queued,
+        email_subject=OWNER_RELAY_ALERT_SUBJECT,
+    )
+    pipeline = _drain_pipeline(OutreachStatus.IGNORED)
+    # Only the agent channel is reachable, and an owner alert never goes there.
+    pipeline.channel_configured = lambda name: name == "agent"
+    scheduler = OutreachScheduler(pipeline, AsyncMock(), AsyncMock(), config, db)
+
+    with caplog.at_level("ERROR", logger="genesis.outreach.scheduler"):
+        await scheduler._drain_pending_job()
+
+    # Never the agent channel, which would fail its envelope decode every drain.
+    assert pipeline.submit.call_args[0][0].channel == sent
+    assert any("no configured owner channel" in r.getMessage() for r in caplog.records)
