@@ -47,8 +47,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--projects-root", type=Path, default=Path.home() / ".claude" / "projects")
     ap.add_argument("--db", type=Path, default=Path.home() / "genesis" / "data" / "genesis.db")
     ap.add_argument("--apply", action="store_true", help="write rows (default: count only)")
-    ap.add_argument("--batch", type=int, default=200)
+    ap.add_argument("--batch", type=int, default=200, help="rows per write transaction (at least 1)")
     args = ap.parse_args(argv)
+    if args.batch < 1:
+        ap.error("--batch must be at least 1")
 
     redaction = sa.redaction_status()
     if args.apply and redaction != "full":
@@ -63,11 +65,16 @@ def main(argv: list[str] | None = None) -> int:
     pending: list[dict] = []
 
     def flush() -> bool:
-        written = sa.insert(args.db, pending, source="backfill", redaction=redaction)
-        pending.clear()
-        if written is None:
-            return False
-        totals["written"] += written
+        # One transaction per --batch rows at most, however many rows one
+        # transcript produced, so the server's writer is never held long.
+        while pending:
+            chunk = pending[: args.batch]
+            written = sa.insert(args.db, chunk, source="backfill", redaction=redaction)
+            if written is None:
+                pending.clear()
+                return False
+            del pending[: args.batch]
+            totals["written"] += written
         return True
 
     for path in _transcripts(args.projects_root):
