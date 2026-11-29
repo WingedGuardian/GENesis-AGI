@@ -225,6 +225,7 @@ try:
     )
     from review_findings import (
         enforced_logins,
+        is_reply_wrapper,
         is_substitute_candidate,
         primary_reviewer_login,
     )
@@ -257,6 +258,9 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
 
     def is_substitute_candidate(login, user_type):  # type: ignore[no-redef]
         return False
+
+    def is_reply_wrapper(state, body, top_level):  # type: ignore[no-redef]
+        raise RuntimeError(_REVIEW_FINDINGS_ERROR)
 
     def _cr_severity(body):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
@@ -2045,6 +2049,26 @@ _DEVIN_REPORT_PARTS = (
 #: bodies (PRs #2100-#3820) was 732 characters.
 _DEVIN_REPORT_MAX_CHARS = 2048
 _DEVIN_FOUND_RE = re.compile(r"\*\*Devin Review\*\* found (\d{1,4}) (?:new )?potential issues?")
+#: CodeRabbit's own count of the inline comments a review posted (the pattern
+#: ``review_findings`` keys its declares-findings test on).
+_CR_POSTED_RE = re.compile(r"\*\*Actionable comments posted: (\d{1,4})\*\*")
+
+
+def _stated_inline_count(login: str, body: str, devin: frozenset, coderabbit: frozenset) -> int | None:
+    """How many inline comments a review body says it posted, or None when it
+    states no single count. Read for Devin and CodeRabbit only, with no length
+    cap (unlike ``_is_settled_devin_report``): a long body still states a count.
+
+    MEASURED 2026-11-26 over 866 merged PRs: Devin 314 of 314 counted reviews
+    agree with the comments present; CodeRabbit 347 of 352 (5 short by one, one
+    of them a proven deletion). So a shortfall is a NOTE, never a block: the
+    review-body channel is advisory at every severity (owner ruling 2026-09-09).
+    """
+    rx = _DEVIN_FOUND_RE if login in devin else _CR_POSTED_RE if login in coderabbit else None
+    if rx is None:
+        return None
+    counts = rx.findall(body or "")
+    return int(counts[0]) if len(counts) == 1 else None
 
 
 def _is_settled_devin_report(body: str, posted: int) -> bool:
@@ -4823,6 +4847,21 @@ def _check_inline_review_findings(
         if not c.get("reply_to") and c.get("review_id") is not None:
             key = (c.get("login") or "", c.get("review_id"))
             posted_by_review[key] = posted_by_review.get(key, 0) + 1
+    # #5001: a review that says it posted more inline comments than are present
+    # had some deleted. Advisory only (see `_stated_inline_count`), and only on a
+    # complete inline read, where a shortfall cannot be a page that failed.
+    # Reviews are read after the comments, so a review posted in between can
+    # only add a spurious note, never a block.
+    possibly_deleted: list[tuple[str, object, int, int]] = []
+    if complete:
+        for review in reviews:
+            r_login = review.get("login") or ""
+            stated = _stated_inline_count(
+                r_login, review.get("body") or "", devin_logins, coderabbit_logins
+            )
+            present = posted_by_review.get((r_login, review.get("id")), 0)
+            if stated is not None and present < stated:
+                possibly_deleted.append((r_login, review.get("id"), stated, present))
     for review in reviews:
         # Same deadline discipline as the fetch loop this follows: the parse is
         # the one CPU-bound phase here, and a PR with many re-reviews multiplies
@@ -4883,9 +4922,10 @@ def _check_inline_review_findings(
             # review login on the grounds that they are "already handled by
             # another path". They are not, for BODIES: `_check_pr_review_findings`
             # reads `issues/N/comments`, the inline scanner reads
-            # `pulls/N/comments`, and `_codex_reviews`'s jq projection keeps
-            # `{login, commit_id, state}` and discards `body` entirely. So NOTHING
-            # in this file reads a Codex or Advanced-Security review BODY, and
+            # `pulls/N/comments`, and `_codex_reviews` reads a body only to tell
+            # a thread-reply wrapper from a review (#5069), never for findings.
+            # So NOTHING in this file reads a Codex or Advanced-Security review
+            # BODY for findings, and
             # excluding them re-created a silent drop for the reviewers we trust
             # MOST — inside the change written to remove silent drops.
             #
@@ -5052,6 +5092,19 @@ def _check_inline_review_findings(
         for bot_login, title in strangers[:_UNRECOGNISED_LISTED]:
             print(f"  [unrecognised reviewer: {bot_login}] {title}", file=sys.stderr)
         _print_listing_rest(len(strangers))
+    if possibly_deleted:
+        print(
+            f"NOTE: PR #{pr_num} — {len(possibly_deleted)} review(s) state more inline "
+            f"comments than are present, so some may have been deleted. NOT scored "
+            f"(advisory, #5001); read the review and ask who removed what:",
+            file=sys.stderr,
+        )
+        for r_login, r_id, stated, present in possibly_deleted[:5]:
+            print(
+                f"  [possibly deleted: {stated} stated, {present} present] review {r_id} "
+                f"({_one_safe_line(r_login)})",
+                file=sys.stderr,
+            )
     if unclassified_reviews:
         # The SECOND channel's version of the same silent drop. Logins only — no
         # body text: this NOTE's line 0 is not the one `check_pr_report` renders
@@ -5785,15 +5838,16 @@ def _pr_base_sha(pr_num: str, repo: str | None = None) -> str | None:
 
 
 def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY review record ``{login, type, commit_id, state, has_body}`` on the PR,
+    """EVERY review record ``{login, type, commit_id, state, has_body, body}`` on the PR,
     oldest-first, or
     None on any API/parse error. The one implementation behind both the Codex reader
     below and the substitute-review lookup, so they parse GitHub's answer the same
     way. It is NOT one fetch: the substitute path calls it again after the Codex
     check, which costs a second read on that path only. Same seam as before: ``_TEST_GH_CODEX_REVIEWS`` (one JSON object
-    per line, ``{login, commit_id[, state][, type]}``; missing ``state`` = active;
-    missing ``type`` reads as a Bot exactly when the login carries the ``[bot]``
-    suffix, which a human login cannot)."""
+    per line, ``{login, commit_id[, state][, type][, body]}``; missing ``state`` =
+    active; missing ``type`` reads as a Bot exactly when the login carries the
+    ``[bot]`` suffix, which a human login cannot; ``body`` is kept only when the
+    line carries the key, so a record without one is never read as blank)."""
     raw = os.environ.get("_TEST_GH_CODEX_REVIEWS")
     if raw is None:
         try:
@@ -5805,7 +5859,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, type: .user.type, commit_id: .commit_id, "
-                    "state: .state, has_body: (((.body // \"\") | length) > 0)}",
+                    "state: .state, has_body: (((.body // \"\") | length) > 0), body: .body}",
                 ],
                 capture_output=True,
                 text=True,
@@ -5820,16 +5874,21 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
         except Exception:
             return None
     records: list[dict] = []
-    for line in (raw or "").splitlines():
+    # Split on "\n" only, as _fetch_comments_paged does: the body is projected now
+    # (#5069), and str.splitlines() also breaks on U+0085 and other separators gh
+    # emits literally inside a JSON string, which would drop the whole review.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
+        # A record that does not parse is an unreadable read, never a skipped one:
+        # dropping it could lift a dismissed review's veto (CodeRabbit, #5150).
         try:
             obj = json.loads(line)
         except Exception:
-            continue
+            return None
         if not isinstance(obj, dict):
-            continue
+            return None
         login = obj.get("login") or ""
         utype = obj.get("type")
         if not isinstance(utype, str):
@@ -5846,28 +5905,45 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                 "has_body": bool(obj.get("has_body", True)),
             }
         )
+        if "body" in obj:
+            records[-1]["body"] = obj["body"]
     return records
 
 
 def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY Codex review record ``{commit_id, state}`` on the PR, oldest-first,
+    """EVERY Codex review record ``{commit_id, state, reply_wrapper}`` on the PR, oldest-first,
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
-    review vouches for NO commit); the escalation counter COUNTS them (a
-    dismissed round already RAN and consumed the review budget — #1385 round-5:
-    3 dismissed rounds must still trip the 3-round cap). Uses GitHub's
+    review vouches for NO commit). The round counter does not read this: it
+    counts rounds from review_budget's own query, dismissed ones included. Uses GitHub's
     authoritative per-review ``commit_id`` (immune to prefix grinding); the
     ``/pulls/N/reviews`` endpoint returns reviews oldest-first. Tests inject via
     ``_TEST_GH_CODEX_REVIEWS`` (one JSON object per line: ``{login,
     commit_id[, state]}``; missing ``state`` = active). Fail-safe: None on error.
+
+    ``reply_wrapper`` marks the record GitHub makes for a reply inside a thread
+    (#5069): ``review_findings.is_reply_wrapper``, the predicate the round
+    counter also calls. This REST read has no comment list, and the predicate
+    reads an absent list as empty, so here a COMMENTED review with a blank body
+    is a wrapper even when it carries inline comments, which the round counter
+    would count as a review (0 of 29 real Codex reviews had that shape,
+    2026-11-28). For freshness that can only block. For the clean-signal veto
+    it drops the veto (an allow direction), which needs a blank-body review at
+    head beside a clean comment naming that head; the inline-findings scan still
+    reads its comments. A record whose line has no ``body`` key is never
+    a wrapper.
     """
     records = _pr_review_records(pr_num, repo=repo)
     primary = _primary_reviewer_login()
     if records is None or primary is None:
         return None
     return [
-        {"commit_id": r["commit_id"], "state": r["state"]}
+        {
+            "commit_id": r["commit_id"],
+            "state": r["state"],
+            "reply_wrapper": "body" in r and is_reply_wrapper(r["state"], r["body"], None),
+        }
         for r in records
         if r["login"] == primary
     ]
@@ -5877,14 +5953,19 @@ def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] 
     """NON-DISMISSED Codex review commit oids, oldest-first, or None on error.
 
     Freshness identity — a dismissed review vouches for no commit, so the #1366
-    reviewed-head gate must not treat its sha as reviewed. ROUND COUNTING
+    reviewed-head gate must not treat its sha as reviewed. Neither does a
+    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND COUNTING
     (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s, not
     this function's. Consumer: ``_latest_codex_reviewed_sha`` (last entry).
     """
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         return None
-    return [r["commit_id"] for r in reviews if r["state"] != "DISMISSED" and r["commit_id"]]
+    return [
+        r["commit_id"]
+        for r in reviews
+        if r["state"] != "DISMISSED" and not r["reply_wrapper"] and r["commit_id"]
+    ]
 
 
 def _latest_codex_reviewed_sha(pr_num: str, repo: str | None = None) -> str | None:
@@ -7669,8 +7750,8 @@ def _codex_clean_signal_at_head(
     - the comment is authored by the configured Codex login with ``type == "Bot"``;
     - its abbreviated id resolves repo-wide to exactly ``head``; a 422 (ambiguous or
       unknown) refuses it. Matching the head implies the commit is the PR's;
-    - NO Codex review object exists at ``head`` in any state (dismissed included),
-      and NO Codex issue comment on the PR carries findings — Codex usually files
+    - NO Codex review object exists at ``head`` in any state (dismissed included;
+      a thread-reply wrapper is none, #5069), and NO Codex issue comment on the PR carries findings — Codex usually files
       findings as a review object, but MEASURED on 2 of 339 PRs it posted them as a
       `💡` issue comment with no review object while the summary read Completed;
     - no non-Codex edit or deleted edit revision exists on any Codex comment;
@@ -7760,7 +7841,12 @@ def _codex_clean_signal_at_head(
     if reviews is None:
         note["reason"] = "Codex's reviews on this PR could not be read"
         return None
-    if any((r.get("commit_id") or "").lower() == head for r in reviews):
+    # A thread-reply wrapper is no review object: it carries no findings, and
+    # the freshness check above already ignores it (#5069).
+    if any(
+        (r.get("commit_id") or "").lower() == head and not r.get("reply_wrapper")
+        for r in reviews
+    ):
         note["reason"] = "a Codex review object (dismissed or pending) sits at the head"
         return None
     looked_up: set[str] = set()
@@ -9974,22 +10060,28 @@ def _scheduled_gate_applies(repo: str | None) -> bool:
     return target.strip().lower() == canonical.strip().lower()
 
 
-def _parse_scheduled_jsonl(raw: str | None) -> list[dict]:
+def _parse_scheduled_jsonl(raw: str | None) -> list[dict] | None:
     """Parse the ``{login, author_association, body}`` JSONL shape into a list of
-    dicts, SKIPPING any malformed/non-object line (fail-closed: a dropped line can
-    only make a marker go UNSEEN → a false block, never a false pass). Mirrors
-    ``_codex_reviews``' per-line tolerance."""
+    dicts, or None when any record does not parse as an object (#5163).
+
+    Records split on "\n" only: jq escapes a newline inside a string but emits U+0085,
+    U+2028 and U+2029 literally, and ``str.splitlines()`` breaks on them, so a body
+    holding one was cut into fragments that were dropped. A dropped row is not a safe
+    loss here: the scan keeps the owner's LAST decisive statement, so losing a later
+    refusal lets an earlier clean verdict stand. An unparseable record therefore makes
+    the whole read unreadable, which the gate refuses."""
     rows: list[dict] = []
-    for line in (raw or "").splitlines():
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except Exception:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+            return None
+        if not isinstance(obj, dict):
+            return None
+        rows.append(obj)
     return rows
 
 
@@ -10040,7 +10132,10 @@ def _scheduled_review_rows(pr_num: str, repo: str | None = None) -> list[dict] |
                 return None
         except Exception:
             return None
-        rows.extend(_parse_scheduled_jsonl(result.stdout))
+        parsed = _parse_scheduled_jsonl(result.stdout)
+        if parsed is None:
+            return None
+        rows.extend(parsed)
     return rows
 
 

@@ -156,13 +156,15 @@ def _check_run(name: str, conclusion: str, run_id: int, workflow: str = "CI") ->
 
 
 def _codex_review(commit: str, review_id: int = 7001) -> dict:
+    # A real review carries its body. A COMMENTED review with an empty one is the
+    # wrapper GitHub makes for a thread reply, which counts as no review (#5069).
     return {
         "id": review_id,
         "user": _user(CODEX, "Bot"),
         "author_association": "NONE",
         "commit_id": commit,
         "state": "COMMENTED",
-        "body": "",
+        "body": f"Codex review.\n\n**Reviewed commit:** `{commit[:10]}`",
         "submitted_at": "2026-01-02T03:04:05Z",
     }
 
@@ -386,6 +388,18 @@ def _stale_review_state() -> dict:
     """Codex reviewed an older commit, and the branch changed code since."""
     state = _green_state()
     state["api"][f"pulls/{PR}/reviews"] = [_codex_review(STALE)]
+    # The no-change note reads the reviewed commit and walks back from the head.
+    # Their trees differ and the head has no parent here, so the walk ends with no note.
+    state["api"][f"commits/{STALE}"] = {
+        "sha": STALE,
+        "commit": {"tree": {"sha": "5" * 40}},
+        "parents": [{"sha": BASE_TIP}],
+    }
+    state["api"][f"commits/{HEAD}"] = {
+        "sha": HEAD,
+        "commit": {"tree": {"sha": "6" * 40}},
+        "parents": [],
+    }
     state["graphql"]["codex_signal"] = _codex_thread([])
     state["graphql"]["base_ref"] = {"data": {"repository": {"ref": {"target": {"oid": BASE_TIP}}}}}
     state["api"][f"compare/{STALE}...{HEAD}"] = _compare(STALE, "6" * 40, 60)
@@ -583,6 +597,7 @@ def _answered_p1_state() -> dict:
     }
     owner_review = {
         **_codex_review(HEAD, review_id=7101),
+        "body": "",
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
         "submitted_at": "2026-01-02T05:00:00Z",
