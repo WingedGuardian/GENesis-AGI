@@ -73,10 +73,10 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: e063fcd73 2026-11-25
+verified: 6a96fe673 2026-11-28
 ```
 
-The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
 verification covers weekly dream centrality. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
@@ -663,6 +663,25 @@ conversation reset, and a process's newest `cc_sessions` row can be a background
 agent's. Attribution is per process: one Claude Code process's conversations and
 agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
+
+**Ruling candidates (2026-11-28, memory spec Amendment A PR 2a: dark until its
+capture hook ships)** — `scripts/structured_answers.py` reads answered
+`AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
+the answer record) into the `ruling_candidates` table, one row per answered
+question: the question, its options, the answer, the labels it chose, any free
+text, notes, code/PR anchors (`entity_anchors`), session, branch and time. Only
+`entrypoint == "cli"` records count (an SDK harness can answer the tool itself;
+sub-agent records are skipped). Every stored text passes the known-values
+redaction then the pattern scrub, after the label match; `redaction` records
+`patterns_only` when the known values did not load. Rows are keyed by
+(`tool_use_id`, question index), so re-reads and resumed copies add nothing.
+These are RAW captures, not rulings: nothing that reads rulings
+(`ego_directives` and its readers) selects from this table, and a later judge
+decides which become rulings. `scripts/backfill_structured_answers.py` fills it
+from past transcripts (dry run by default; `--apply` refused unless the known
+values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
+questions in 14 days on a live install), so no prune: the rows are the history a
+judge and a lapse job read.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis
