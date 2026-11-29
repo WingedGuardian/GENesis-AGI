@@ -15,6 +15,7 @@ Key behaviors:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 import time
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING
 
 import telegram
 
+from genesis.cc.model_names import effort_label, header_text
 from genesis.channels.telegram.transport.send import send_with_client_heal
 
 if TYPE_CHECKING:
@@ -31,7 +33,10 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_LENGTH = 4096
 _MAX_TOOL_LINES = 10
-_DEFAULT_THROTTLE_S = 0.5
+# Drafts share messages.setTyping's per-chat limit (20 calls / 5 s, 40 / 30 s;
+# Telegram "AI features for bots") with the 4 s typing keepalive: 1.5 s keeps
+# drafts at 20 / 30 s plus typing's 7.5, under 40.
+_DEFAULT_THROTTLE_S = 1.5
 
 
 def generate_draft_id() -> int:
@@ -76,6 +81,7 @@ class DraftStreamer:
         throttle_s: float = _DEFAULT_THROTTLE_S,
         prefix: str = "",
         stopping: Callable[[], bool] | None = None,
+        prefix_effort: str = "",
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -83,6 +89,8 @@ class DraftStreamer:
         self.message_thread_id = message_thread_id
         self.throttle_s = throttle_s
         self._prefix = prefix
+        self._prefix_effort = prefix_effort
+        self._delivered_header = ""  # the header a real message last carried
         # Heal a shutdown-closed send client on draft sends; wired to the
         # adapter's stopping flag by the caller (default: never stopping).
         self._stopping = stopping or (lambda: False)
@@ -90,15 +98,35 @@ class DraftStreamer:
         self._tool_lines: list[str] = []
         self._text = ""
         self._thinking = False
+        self._now = time.monotonic  # a seam for tests that control the clock
         self._last_send_time = 0.0
+        self._content_at = self._now()  # when the draft's content last changed
+        self._send_lock = asyncio.Lock()  # one draft request in flight at a time
         self._enabled = True
         self._any_draft_sent = False
         self._last_draft_text = ""
         self._consecutive_failures = 0
+        self._waiting_s: float | None = None
+        self._failure_logged = False
 
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    def quiet_s(self) -> float:
+        """Seconds since the draft was last sent: how long it has gone without an
+        update, which is what Telegram's ~30 s draft lifetime counts. Zero before
+        the first draft, when there is nothing on screen to keep."""
+        if not self._any_draft_sent:
+            return 0.0
+        return self._now() - self._last_send_time
+
+    def message_sent(self) -> None:
+        """A real message just reached the chat. Telegram removes the live draft
+        when one arrives ("AI features for bots"), so the next update is sent at
+        once, unthrottled and undeduplicated."""
+        self._last_send_time = 0.0
+        self._last_draft_text = ""
 
     def disable(self) -> None:
         """Permanently disable this streamer.
@@ -107,6 +135,54 @@ class DraftStreamer:
         ephemeral drafts from appearing alongside (or instead of) real messages.
         """
         self._enabled = False
+
+    def set_running_model(self, model_id: str, effort: str | None = None) -> None:
+        """Name the model Claude Code reports it is running in the prefix (#4850).
+
+        The prefix is built from the session row before the turn starts; the row
+        can name a different model than the one that answers. The effort is
+        rechecked for that model (``header_text``): a run handed to a model that
+        takes no effort setting shows none.
+
+        ``effort`` is the effort the run was actually dispatched with, carried
+        on the init event by the invoker (#5151). ``None`` keeps the stored
+        effort — an init that says nothing about effort — while a value,
+        including "", replaces it, so a Haiku run or a roster peer that took
+        no effort does not regain the stored one on retitle.
+        """
+        if effort is not None:
+            self._prefix_effort = effort_label(effort)
+        if self._prefix and model_id:
+            self._prefix = header_text(model_id, self._prefix_effort) or self._prefix
+
+    def show_header(self, model_id: str, effort: str) -> None:
+        """Set the prefix for a run that opens a CC session or hands to a peer.
+
+        It REPLACES any prefix already set (the gap rule's, read from the session
+        row before the turn), taking the effort the run was dispatched with, so a
+        reply still carries one header. ``set_running_model`` then retitles it
+        from the init event.
+        """
+        text = header_text(model_id, effort)
+        if text:
+            self._prefix = text
+            self._prefix_effort = effort_label(effort)
+
+    @property
+    def owed_header(self) -> str:
+        """The header this turn's first model-written message still owes, or "".
+
+        A turn carries its header once, on the first real message the model
+        wrote: an interim progress message when one goes out, otherwise the
+        final reply or a rescue send. ``header_delivered`` settles the debt.
+        A retitle to another model after that (a failover peer's init) owes a
+        new header: the reply it writes must name the peer.
+        """
+        return "" if self._prefix == self._delivered_header else self._prefix
+
+    def header_delivered(self, header: str) -> None:
+        """A real message carrying ``header`` reached the chat."""
+        self._delivered_header = header
 
     @property
     def any_draft_sent(self) -> bool:
@@ -121,8 +197,10 @@ class DraftStreamer:
         """Handle CC thinking event — show thinking indicator."""
         if not self._enabled:
             return
+        self._waiting_s = None
         if not self._thinking:
             self._thinking = True
+            self._content_at = self._now()
             await self._maybe_send_draft()
 
     async def on_text(self, text: str) -> None:
@@ -130,7 +208,9 @@ class DraftStreamer:
         if not self._enabled or not text:
             return
         self._thinking = False
+        self._waiting_s = None
         self._text += text
+        self._content_at = self._now()
         await self._maybe_send_draft()
 
     async def on_tool_use(self, tool_name: str, tool_input: str = "") -> None:
@@ -144,7 +224,36 @@ class DraftStreamer:
             preview = tool_input[:60].replace("\n", " ")
             line += f"  {preview}"
         self._tool_lines.append(line)
+        self._waiting_s = None
+        self._content_at = self._now()
         await self._maybe_send_draft()
+
+    async def keepalive(self, *, after_s: float = 0.0) -> None:
+        """Re-send the draft once it has gone ``after_s`` without a send, with how
+        long its content has gone unchanged.
+
+        Telegram drops a live draft about 30 s after its last update, so a long
+        thinking stretch otherwise leaves nothing on screen. It also carries any
+        update the throttle dropped. The send is forced: a refresh exists to
+        reach Telegram, so the content dedup must not swallow it. The decision is
+        made under the send lock, so a send that finished while this one waited
+        cancels it.
+        """
+        async with self._send_lock:
+            if not self._enabled or self.quiet_s() < after_s:
+                return
+            self._waiting_s = self._now() - self._content_at
+            await self._send_draft_now(force=True)
+
+    def status_body(self) -> str:
+        """The tool activity so far, for a status message: empty when there is
+        none. Text is left out, because the final reply carries it."""
+        if not self._tool_lines:
+            return ""
+        visible = self._tool_lines[-_MAX_TOOL_LINES:]
+        overflow = len(self._tool_lines) - len(visible)
+        lines = [f"... +{overflow} more"] if overflow else []
+        return "Working on it:\n" + "\n".join(lines + visible)
 
     async def flush(self) -> None:
         """Force-send current accumulated content as a draft."""
@@ -173,22 +282,33 @@ class DraftStreamer:
                 parts.append("")  # blank separator
             parts.append(self._text)
 
+        if self._waiting_s is not None:
+            parts.append(f"\n\u23f3 still working ({int(self._waiting_s)} s)")
+
         return "\n".join(parts)
 
     async def _maybe_send_draft(self) -> None:
         """Send draft if throttle interval has elapsed."""
-        now = time.monotonic()
+        now = self._now()
         if (now - self._last_send_time) >= self.throttle_s:
             await self._send_draft()
 
-    async def _send_draft(self) -> None:
-        """Send the composed draft via send_message_draft."""
+    async def _send_draft(self, *, force: bool = False) -> None:
+        """Send the composed draft via send_message_draft, one request at a time:
+        a keepalive and a text update in flight together can land out of order
+        and leave the older draft on screen."""
+        async with self._send_lock:
+            await self._send_draft_now(force=force)
+
+    async def _send_draft_now(self, *, force: bool) -> None:
+        if not self._enabled:
+            return  # disabled (a halt, the final reply) while this send waited
         draft_text = self._compose_draft()
         if not draft_text.strip():
             return
 
         # Content dedup — skip if identical to last draft
-        if draft_text == self._last_draft_text:
+        if draft_text == self._last_draft_text and not force:
             return
 
         # Tail-truncation for Telegram limit
@@ -208,7 +328,7 @@ class DraftStreamer:
                 lambda: self.bot.send_message_draft(**kwargs),
                 stopping=self._stopping,
             )
-            self._last_send_time = time.monotonic()
+            self._last_send_time = self._now()
             self._last_draft_text = draft_text
             self._any_draft_sent = True
             self._consecutive_failures = 0
@@ -220,6 +340,16 @@ class DraftStreamer:
                     self._consecutive_failures, self.chat_id, exc_info=True,
                 )
                 self._enabled = False
+            elif not self._failure_logged:
+                # The first failure of a turn is logged with its cause: a flood
+                # wait here was invisible while every failure logged at debug.
+                self._failure_logged = True
+                logger.info(
+                    "Draft send failed (attempt %d/3) for chat %s",
+                    self._consecutive_failures,
+                    self.chat_id,
+                    exc_info=True,
+                )
             else:
                 logger.debug(
                     "Draft send failed (attempt %d/3) for chat %s",

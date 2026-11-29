@@ -24,6 +24,11 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    grandfathered, and bug reports filed through the bug-report form are exempt
    (owner ruling). For both, the label is never ADDED, though a label an issue
    already carries is still removed once its answers are complete.
+   The same event also brings ``summary-missing`` in line: an issue opens with a
+   plain-words summary of what is wrong or wanted, at least ``SUMMARY_MIN_CHARS``
+   of prose before its form section (owner, 2026-11-20). It is added only to an
+   issue created from ``SUMMARY_EPOCH``, never to a bug-form report, and removed
+   once a summary is there.
 2. **Guard.** When ``devin-ready`` is applied to an issue without ALL its
    premise answers (all nine, now that ``FORM_EPOCH`` is set), it is removed and
    a comment names the missing ones. Devin builds a change, so it always needs
@@ -81,6 +86,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+import plan_doc as _plan_doc  # noqa: E402
 import plan_premise_gate as _plan_gate  # noqa: E402
 from plan_doc import premise_answers, strip_quoted  # noqa: E402
 from plan_premise_gate import _QUESTIONS, _empty, _problem  # noqa: E402
@@ -89,12 +95,26 @@ MISSING_LABEL = "premises-missing"
 #: Answer 2 says ``Stated: nowhere``: nothing states the behaviour the issue asks
 #: for, so it is a proposal, not a fix (``plan_premise_gate.is_proposal``).
 PROPOSAL_LABEL = "proposal"
+#: The body has no summary ahead of its form (``summary_chars``).
+SUMMARY_LABEL = "summary-missing"
+#: An issue opens with a plain-words summary of what is wrong or wanted (owner,
+#: 2026-11-20: "every issue gives a summary of the actual problem first"). The
+#: premise form is supporting material, not the issue: a body that is only the
+#: form leaves out whatever the form has no slot for. 200 is a judgement: of one
+#: week's 272 issues with a premise section, 24 had less before their first heading.
+SUMMARY_MIN_CHARS = 200
+#: Issues created before this are never newly labelled ``summary-missing``.
+SUMMARY_EPOCH = "2026-11-28T00:00:00Z"
 #: The labels this gate adds, created before each add (``apply``).
 _LABEL_DEFS = {
     MISSING_LABEL: ("D93F0B", "Premise answers missing; see .claude/docs/premise-check.md"),
     PROPOSAL_LABEL: (
         "C5DEF5",
         "Nothing states the intended behaviour (Stated: nowhere); see .claude/docs/premise-check.md",
+    ),
+    SUMMARY_LABEL: (
+        "D93F0B",
+        "No summary before the premise section; see .claude/docs/premise-check.md",
     ),
 }
 DEVIN_LABEL = "devin-ready"
@@ -291,6 +311,51 @@ def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:
         plan.remove.append(PROPOSAL_LABEL)
 
 
+def summary_chars(body: str) -> int | None:
+    """Characters of rendered prose before ``body``'s first form section
+    (``## Premise checks`` or ``## Verification``; the whole body when it has
+    neither), or None without a parser. Headings are not counted, so a
+    ``## Summary`` heading over the paragraph is fine; paragraphs, list items
+    and quotes count as they render. Text after the form does not count."""
+    parsed = _plan_doc._blocks(body or "")
+    if parsed is None:
+        return None
+    _, _, tokens = parsed
+    count = 0
+    for i, tok in enumerate(tokens):
+        if tok.type == "heading_open":
+            title = _plan_doc._visible_text(tokens[i + 1]).strip() if i + 1 < len(tokens) else ""
+            if tok.level == 0 and (
+                _plan_doc._PREMISE_TITLE.match(title) or VERIFICATION_TITLE.match(title)
+            ):
+                return count
+        elif tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
+            count += len(_plan_doc._rendered_text(tok).strip())
+    return count
+
+
+def summary_short(issue: dict) -> bool:
+    """Whether ``issue`` lacks its summary: fewer than ``SUMMARY_MIN_CHARS`` of
+    prose before its form. A bug-form report is exempt (its Description field is
+    the summary), and an unreadable body is never called short."""
+    body = issue.get("body") or ""
+    if is_bug_form(body):
+        return False
+    chars = summary_chars(body)
+    return chars is not None and chars < SUMMARY_MIN_CHARS
+
+
+def _sync_summary_label(plan: Plan, issue: dict, labels: set[str]) -> None:
+    """Bring ``summary-missing`` in line with the body: added only to an issue
+    created from ``SUMMARY_EPOCH``, removed from any issue once it has one."""
+    short = summary_short(issue)
+    new = (issue.get("created_at") or "") >= SUMMARY_EPOCH
+    if short and new and SUMMARY_LABEL not in labels:
+        plan.add.append(SUMMARY_LABEL)
+    elif not short and SUMMARY_LABEL in labels:
+        plan.remove.append(SUMMARY_LABEL)
+
+
 def paid_build_refusal(body: str) -> tuple[tuple[str, ...], list[int], dict[int, str], bool]:
     """``(questions, missing, why, proposal)``: why a paid build (``devin-ready``)
     is refused on ``body``, if it is. The guard and ``check`` both read this, so
@@ -408,6 +473,7 @@ def decide(event: dict) -> Plan:
             plan.comment = _comment(build_missing, questions, why, note, proposal=proposal)
         _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
         _sync_proposal_label(plan, issue, labels)
+        _sync_summary_label(plan, issue, labels)
         return plan
 
     relabelled_bug = action in ("labeled", "unlabeled") and changed == BUG_LABEL
@@ -415,6 +481,7 @@ def decide(event: dict) -> Plan:
         return plan
     _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
     _sync_proposal_label(plan, issue, labels)
+    _sync_summary_label(plan, issue, labels)
     return plan
 
 

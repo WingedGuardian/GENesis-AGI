@@ -64,7 +64,8 @@ _OLD_SIX = """1. n/a — no outside behaviour.
 
 
 def _issue(answers: str) -> str:
-    return f"## Summary\nDo the thing in `scripts/x.py`.\n\n## Premise checks\n{answers}"
+    #: Every issue opens with a summary (``premise_gate.SUMMARY_MIN_CHARS``).
+    return f"## Summary\nThe guard in `scripts/x.py` compares against the wrong base, so a migration merged after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means comparing against the merge base, so only a real deletion is reported.\n\n## Premise checks\n{answers}"
 
 
 def _event(action, body, *, labels=(), label=None, created=_NEW):
@@ -448,7 +449,10 @@ def test_the_label_strip_takes_only_a_leading_run():
 _SHIPPED = gate._plan_gate.FORM_EPOCH
 _BEFORE_SHIP = "2026-11-16T00:00:00Z"
 _AFTER_SHIP = "2026-12-01T00:00:00Z"
-_VERIFIED = """## Verification
+_VERIFIED = """## Problem
+Running `genesis status` on a fresh main crashes with a KeyError instead of printing the status, so nobody can read the install's health from the command line. It should print the status; the reproduction and the causes ruled out are under Verification.
+
+## Verification
 1. Reproduced on main at abc123 with `genesis status`.
 2. It printed `KeyError: 'x'`.
 3. Ruled out: config is the default, the install is current.

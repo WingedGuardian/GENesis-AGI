@@ -76,6 +76,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -116,6 +117,41 @@ Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 #: Compiled per home value. The home cannot change within a process run in
 #: practice, but caching is keyed by value rather than assumed-constant.
 _HOME_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def premise_refusal(body: str) -> str:
+    """Why ``body`` may not be filed as a new issue, or "": the premise answers the
+    server gate would label ``premises-missing``, and the summary it would label
+    ``summary-missing`` (``premise_gate.owed_message``, ``summary_short``).
+
+    The pre-filing hook (``hooks/issue_premise_gate.py``) checks a ``gh issue
+    create`` command; this script calls gh from Python, which no hook sees, so it
+    applies the same rule itself. The issue is new, so it is judged as created now.
+    An unreadable rule (no parser, an import error) passes: the server label
+    still applies after filing.
+    """
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import premise_gate  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - the server label is the backstop
+        return ""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    issue = {"body": body, "labels": [], "created_at": now}
+    reasons = []
+    owed = premise_gate.owed_message(issue)
+    if owed:
+        reasons.append(owed)
+    if premise_gate.summary_short(issue):
+        chars = premise_gate.summary_chars(body)
+        reasons.append(
+            f"The body has {chars} characters of prose before its premise section; an "
+            f"issue opens with a plain-words summary of at least "
+            f"{premise_gate.SUMMARY_MIN_CHARS} (.claude/docs/premise-check.md, \"An "
+            "issue opens with a summary\")."
+        )
+    return "\n".join(reasons)
 
 
 def _redact_home(text: str) -> str:
@@ -1063,6 +1099,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         # resolve_tracker would spend API calls to learn where not to post.
         for warning in privacy_scan(title, body):
             _warn(f"privacy scan: {warning}")
+        # After the privacy scan, so a leak is still the refusal reported first.
+        refusal = premise_refusal(body)
+        if refusal:
+            raise Refused("the body is not ready to file:\n" + refusal)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.
