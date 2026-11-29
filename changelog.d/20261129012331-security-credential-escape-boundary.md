@@ -1,0 +1,1 @@
+- Credential redaction and the outbound credential check now recognise a vendor key that directly follows a terminal colour or erase sequence, a serialized escape such as `\n` or `"`, or a percent-escape such as `%3D`. Before, a key printed in colour, or sitting in raw JSON text after an escaped newline, could pass through whole.

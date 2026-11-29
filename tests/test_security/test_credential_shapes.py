@@ -102,3 +102,73 @@ def test_the_three_run_shape_keeps_bounded_repeats():
     jwt = dict(ALL_SHAPES)["jwt"]
     assert not re.search(r"\{\d+,\}|(?<!\\)[*+]", jwt)
     assert len(re.findall(r"\{\d+,\d+\}", jwt)) == 3
+
+
+# What may end right before a key with no separator (``ESCAPE_BOUNDARY``). The
+# ESC byte and every key below are built from parts.
+_ESC = chr(27)
+_ESCAPE_PREFIXES = {
+    "colour": _ESC + "[31m",
+    "colour_256": _ESC + "[38;5;196m",
+    "colour_rgb": _ESC + "[38;2;255;0;0m",
+    "reset": _ESC + "[0m",
+    "erase_line": _ESC + "[2K",
+    "erase_bare": _ESC + "[K",
+    "colour_as_u_escape": "\\u001b[31m",
+    "colour_as_x_escape": "\\x1b[1;32m",
+    "colour_as_octal": "\\033[0m",
+    "newline_escape": "abc\\n",
+    "tab_escape": "\\t",
+    "u_escape": "\\u0022",
+    "x_escape": "\\x22",
+    "percent_escape": "token%3D",
+    "percent_space": "a%20",
+    "two_char_escape": _ESC + "7",
+    "charset_select": _ESC + "(B",
+}
+# A key that continues a word, a digit run or an identifier is still not a key.
+_CONTROL_PREFIXES = {"word": "abc", "word_digit": "abc1", "identifier": "x_", "hex_run": "deadbeef"}
+_KEYS = {
+    "openai_compatible": "sk-" + "Qw7" * 9,
+    "github": "ghp_" + "a1B" * 12,
+    "groq": "gsk_" + "b2C" * 8,
+    "aws_access_key": "AKIA" + "Q7" * 8,
+}
+
+
+def _hook():
+    return private_module("_escape_anchor_secret_scrub", HOOK)
+
+
+@pytest.mark.parametrize("prefix", sorted(_ESCAPE_PREFIXES))
+@pytest.mark.parametrize("key", sorted(_KEYS))
+def test_a_key_right_after_an_escape_is_matched_everywhere(prefix, key):
+    """The table, the hook scrubber and the outbound scanner all see a key that an
+    escape ends right before (a key printed in colour, or after ``\\n`` in raw
+    JSON text). Before the escape boundary, each came back whole."""
+    from genesis.security.output_scanner import redact_credentials, scan_outbound
+
+    text = _ESCAPE_PREFIXES[prefix] + _KEYS[key] + " tail"
+    assert shapes.KNOWN_KEY_PREFIX_PATTERN.search(text)
+    assert _KEYS[key] not in _hook().scrub(text)
+    assert not scan_outbound(text).safe
+    assert _KEYS[key] not in redact_credentials(text)[0]
+
+
+@pytest.mark.parametrize("prefix", sorted(_CONTROL_PREFIXES))
+@pytest.mark.parametrize("key", sorted(_KEYS))
+def test_a_key_continuing_a_word_is_still_not_matched(prefix, key):
+    text = _CONTROL_PREFIXES[prefix] + _KEYS[key]
+    assert not shapes.KNOWN_KEY_PREFIX_PATTERN.search(text)
+    assert _hook().scrub(text) == text
+    from genesis.security.output_scanner import scan_outbound
+
+    assert scan_outbound(text).safe
+
+
+def test_the_escape_boundary_is_a_fragment_not_a_third_pattern():
+    """``ESCAPE_BOUNDARY`` is a string the anchor composes, so the table still
+    holds exactly its two compiled patterns, and the anchor still starts with
+    the plain word-run guard."""
+    assert isinstance(shapes.ESCAPE_BOUNDARY, str)
+    assert shapes.PREFIX_ANCHOR == "(?:(?<![A-Za-z0-9_])|" + shapes.ESCAPE_BOUNDARY + ")"
