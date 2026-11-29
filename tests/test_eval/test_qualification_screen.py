@@ -9,7 +9,6 @@ from genesis.eval.qualification.__main__ import parser
 from genesis.eval.qualification.evidence import Incomplete, digest
 from tests.test_eval.qualification_fixtures import small_corpus
 
-
 FROZEN_FIXTURE_DIGEST = "ecc0426ed92f33a4efa84180bb0cab694ff44bd6ddfbd0e96987464b5584976c"
 
 
