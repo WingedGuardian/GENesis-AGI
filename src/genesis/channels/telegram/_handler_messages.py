@@ -13,6 +13,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from genesis.cc.exceptions import CCError
+from genesis.cc.model_names import effort_label, header_text
 from genesis.cc.types import ChannelType
 from genesis.channels import stt
 from genesis.channels.telegram._handler_helpers import (
@@ -20,6 +21,7 @@ from genesis.channels.telegram._handler_helpers import (
     _reply_formatted,
     interrupt_key,
 )
+from genesis.channels.telegram._progress import PROGRESS_SENDER, TurnProgress
 from genesis.channels.telegram.transport.streaming import DraftStreamer, generate_draft_id
 from genesis.channels.telegram.transport.update_dedupe import message_key
 from genesis.util.approval_words import phrase_decision, scoped_decision
@@ -29,7 +31,7 @@ if TYPE_CHECKING:
 
 #: Imported rather than re-spelled: comparing against a copied string is
 #: how the rescue below silently stops firing when the notice is reworded.
-from genesis.cc.conversation import _TRUNCATION_NOTICE, CONTINGENCY_HEADER_PREFIX
+from genesis.cc.conversation import _TRUNCATION_NOTICE, is_non_model_reply
 
 log = logging.getLogger(__name__)
 
@@ -118,47 +120,59 @@ _MODEL_PREFIX_GAP_S = 3600  # Show model/effort prefix after 1h of silence
 def _with_model_prefix(streamer: DraftStreamer | None, response: str) -> str:
     """Prepend the streamer's ``[Model / Effort]`` prefix to the final reply.
 
-    The prefix names the HOME session's model, read before the turn ran. A
-    contingency reply was not written by that model and carries its own
-    ``[Contingency mode via <provider> ...]`` label, so it gets no prefix:
-    stacking both told the reader two different models answered.
+    The relay owns this header: a Telegram session is told not to write its own
+    (``_session_control_block``), so the reply body is never edited here. A
+    reply the loop wrote itself (contingency, an error, a timeout, a parked
+    turn) was not written by the named model, so it gets no prefix: a header
+    above it would name a model that did not answer.
+
+    The header goes out once per turn, on the first model-written message: when
+    an interim progress message already carried it, the final reply and any
+    rescue send go without. Callers use this for every send of the model's own
+    text, rescues included.
     """
-    if not (streamer and streamer._prefix):
+    header = streamer.owed_header if streamer else ""
+    if not header or not response or is_non_model_reply(response):
         return response
-    if response.startswith(CONTINGENCY_HEADER_PREFIX):
-        return response
-    return streamer._prefix + "\n" + response
+    streamer.header_delivered(header)
+    return header + "\n" + response
 
 
-async def _make_streamer(ctx: HandlerContext, msg, user, tid) -> DraftStreamer | None:
-    """Create a draft streamer if conditions are met.
+async def _make_streamer(ctx: HandlerContext, msg, user, tid) -> DraftStreamer:
+    """Create the reply's streamer: it carries the header state on every chat.
 
     Seeds the streamer with a model/effort prefix and flushes immediately
     so the user sees what model they're talking to before inference starts.
-    Only shows the prefix when >1h has elapsed since the user's last message
-    in this private chat (i.e. when coming back cold).
+    Shows the prefix when >1h has elapsed since the last inbound message in this
+    chat and topic (coming back cold), in direct, group and topic chats alike. A
+    reply that opens a CC session gets it too, from the ``session_opened`` event
+    (``HandlerContext.make_on_event``).
+
+    Where drafts cannot be sent (a group or topic chat, drafts turned off, no
+    bot) the streamer is built DISABLED rather than skipped: it sends nothing,
+    but it still records the header, and the session was told not to write one.
     """
-    if not (
-        ctx.draft_streaming_enabled
-        and ctx.adapter
-        and ctx.adapter._app
-        and msg.chat.type == "private"
-    ):
-        return None
+    app = ctx.adapter._app if ctx.adapter else None
+    drafts = bool(ctx.draft_streaming_enabled and app and msg.chat.type == "private")
 
     # Determine whether to show model/effort prefix based on message gap
     prefix = ""
+    effort = ""
     if ctx.db:
         try:
             from genesis.db.crud import cc_sessions
 
-            # Check time since last inbound message in this chat
+            # Time since the last inbound message in this chat and topic (a group's
+            # topics are separate conversations; NULL is the chat outside topics).
+            # The current message is excluded by id, not by OFFSET: text stores it
+            # before this runs, voice and media only after.
             show_prefix = False
             row = await ctx.db.execute(
                 """SELECT timestamp FROM telegram_messages
-                   WHERE chat_id = ? AND direction = 'inbound'
-                   ORDER BY timestamp DESC LIMIT 1 OFFSET 1""",
-                (msg.chat.id,),
+                   WHERE chat_id = ? AND thread_id IS ? AND direction = 'inbound'
+                     AND message_id != ?
+                   ORDER BY timestamp DESC LIMIT 1""",
+                (msg.chat.id, int(tid) if tid else None, msg.message_id),
             )
             prev = await row.fetchone()
             if prev is None:
@@ -182,27 +196,62 @@ async def _make_streamer(ctx: HandlerContext, msg, user, tid) -> DraftStreamer |
                     thread_id=tid,
                 )
                 if session:
-                    model = (session.get("model") or "sonnet").title()
-                    effort_raw = session.get("effort") or "medium"
-                    effort = "xHigh" if effort_raw == "xhigh" else effort_raw.title()
-                    prefix = f"[{model} / {effort}]"
+                    model = session.get("model") or "sonnet"
+                    effort = effort_label(session.get("effort") or "medium")
+                    prefix = header_text(model, effort)
         except Exception:
             log.debug("Could not resolve model/effort prefix", exc_info=True)
 
     streamer = DraftStreamer(
-        bot=ctx.adapter._app.bot,
+        bot=app.bot if app else None,
         chat_id=msg.chat.id,
         draft_id=generate_draft_id(),
         message_thread_id=msg.message_thread_id,
         prefix=prefix,
         stopping=lambda: getattr(ctx.adapter, "_stopping", False),
+        prefix_effort=effort if prefix else "",
     )
 
-    # Flush immediately — user sees prefix before inference starts
+    if not drafts:
+        streamer.disable()
+    # Flush immediately — user sees prefix before inference starts (a no-op
+    # on a disabled streamer)
     if prefix:
         await streamer.flush()
 
     return streamer
+
+
+def _rescue_text(progress: TurnProgress | None, streamer: DraftStreamer | None) -> str:
+    """What a rescue may still send: everything streamed and not yet delivered."""
+    if progress is not None and progress.saw_text:
+        return progress.pending()
+    return streamer.accumulated_text if streamer else ""
+
+
+def _make_progress(
+    ctx: HandlerContext, msg, tid, streamer: DraftStreamer | None, interrupt: asyncio.Event
+) -> TurnProgress | None:
+    """Interim delivery for a private chat (#4849); groups and topics get none."""
+    if msg.chat.type != "private":
+        return None
+
+    async def deliver(text: str) -> None:
+        sent = await _reply_formatted(msg, text)
+        if sent:
+            await _persist_tg_message(
+                ctx,
+                msg.chat.id,
+                sent.message_id,
+                PROGRESS_SENDER,
+                text,
+                thread_id=tid,
+                direction="outbound",
+            )
+
+    progress = TurnProgress(deliver, streamer, interrupt)
+    progress.start()
+    return progress
 
 
 async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
@@ -214,23 +263,9 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
     ctx.active_interrupts[ikey] = interrupt_event
 
     streamer = await _make_streamer(ctx, msg, user, tid)
-    on_event = ctx.make_on_event(interrupt_event, streamer)
+    progress = _make_progress(ctx, msg, tid, streamer, interrupt_event)
+    on_event = ctx.make_on_event(interrupt_event, streamer, progress)
     typing_ka = _TypingKeepAliveV2(msg.chat, ctx.typing_breaker_instance)
-
-    # One-shot status snapshot: if CC takes >60s, persist draft as real message
-    async def _status_snapshot() -> None:
-        await asyncio.sleep(60)
-        if streamer and streamer.any_draft_sent and not interrupt_event.is_set():
-            draft_text = streamer._compose_draft()
-            if draft_text.strip():
-                try:
-                    await msg.reply_text(draft_text)
-                except Exception:
-                    log.debug("Status snapshot send failed", exc_info=True)
-
-    from genesis.util.tasks import tracked_task
-
-    status_task = tracked_task(_status_snapshot(), name="status-snapshot")
 
     try:
         await _send_typing_safe(ctx, msg.chat)
@@ -247,23 +282,26 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
             if len(replied) > 2000:
                 replied = replied[:2000] + "…"
             prompt_text = (
-                f"[User replied to this message:]\n{replied}\n\n"
-                f"[User's reply:]\n{msg.text}"
+                f"[User replied to this message:]\n{replied}\n\n[User's reply:]\n{msg.text}"
             )
 
-        response = await ctx.loop.handle_message_streaming(
-            prompt_text,
-            user_id=f"tg-{user.id}",
-            channel=ChannelType.TELEGRAM,
-            on_event=on_event,
-            thread_id=tid,
-            session_key=interrupt_key(*ikey),
-            chat_id=str(msg.chat.id),
-            # WS-3: on a quote-reply the prompt is a composite (quoted bot text +
-            # owner reply); the quoted text can relay external content, so scan
-            # slash intents (/task, /model, …) from the OWNER's reply only.
-            intent_text=msg.text if composite else None,
-        )
+        try:
+            response = await ctx.loop.handle_message_streaming(
+                prompt_text,
+                user_id=f"tg-{user.id}",
+                channel=ChannelType.TELEGRAM,
+                on_event=on_event,
+                thread_id=tid,
+                session_key=interrupt_key(*ikey),
+                chat_id=str(msg.chat.id),
+                # WS-3: on a quote-reply the prompt is a composite (quoted bot text +
+                # owner reply); the quoted text can relay external content, so scan
+                # slash intents (/task, /model, …) from the OWNER's reply only.
+                intent_text=msg.text if composite else None,
+            )
+        finally:
+            if progress is not None:
+                progress.finish()
         log.info("Response to %s (%d chars)", user.id, len(response or ""))
 
         await _apply_pending_settings(ctx, user.id, tid)
@@ -295,20 +333,21 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
             # authoritative final text and the accumulated draft is a prefix of
             # it — concatenating there would duplicate the answer.
             if (
-                streamer
-                and streamer.accumulated_text
+                _rescue_text(progress, streamer)
                 and response
                 and response.strip() == _TRUNCATION_NOTICE
             ):
                 log.warning(
                     "Truncation notice would have replaced %d streamed chars "
                     "for user %s — delivering both",
-                    len(streamer.accumulated_text),
+                    len(_rescue_text(progress, streamer)),
                     user.id,
                 )
-                response = f"{streamer.accumulated_text}\n\n{response}"
+                response = f"{_rescue_text(progress, streamer)}\n\n{response}"
 
             # Always send text first — voice is additional, never a replacement
+            if progress is not None:
+                response = progress.final_reply(response or "")
             if response:
                 response = response.lstrip("\n")
                 response = _with_model_prefix(streamer, response)
@@ -355,21 +394,23 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
         except Exception:
             log.error("Failed to send error reply to user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        if streamer and streamer.accumulated_text:
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
+        if rescued or (progress is not None and progress.any_delivered):
+            rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
                 "Connection error for user %s after streaming %d chars — delivering accumulated text",
                 user.id,
-                len(streamer.accumulated_text),
+                len(rescued),
             )
             try:
-                sent = await _reply_formatted(msg, streamer.accumulated_text)
+                sent = await _reply_formatted(msg, rescued)
                 if sent:
                     await _persist_tg_message(
                         ctx,
                         msg.chat.id,
                         sent.message_id,
                         "genesis",
-                        streamer.accumulated_text,
+                        rescued,
                         thread_id=tid,
                         direction="outbound",
                     )
@@ -415,7 +456,8 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
             log.error("Failed to send error reply to user %s", user.id, exc_info=True)
     finally:
         await typing_ka.stop()
-        status_task.cancel()
+        if progress is not None:
+            progress.stop()
         ctx.active_interrupts.pop(ikey, None)
 
 
@@ -429,23 +471,9 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
     ctx.active_interrupts[ikey] = interrupt_event
 
     streamer = await _make_streamer(ctx, msg, user, tid)
-    on_event = ctx.make_on_event(interrupt_event, streamer)
+    progress = _make_progress(ctx, msg, tid, streamer, interrupt_event)
+    on_event = ctx.make_on_event(interrupt_event, streamer, progress)
     typing_ka = _TypingKeepAliveV2(msg.chat, ctx.typing_breaker_instance)
-
-    # One-shot status snapshot: if CC takes >60s, persist draft as real message
-    async def _status_snapshot() -> None:
-        await asyncio.sleep(60)
-        if streamer and streamer.any_draft_sent and not interrupt_event.is_set():
-            draft_text = streamer._compose_draft()
-            if draft_text.strip():
-                try:
-                    await msg.reply_text(draft_text)
-                except Exception:
-                    log.debug("Status snapshot send failed", exc_info=True)
-
-    from genesis.util.tasks import tracked_task
-
-    status_task = tracked_task(_status_snapshot(), name="voice-status-snapshot")
 
     try:
         await _send_typing_safe(ctx, msg.chat)
@@ -469,15 +497,19 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
 
         typing_ka.start()
 
-        response = await ctx.loop.handle_message_streaming(
-            text,
-            user_id=f"tg-{user.id}",
-            channel=ChannelType.TELEGRAM,
-            on_event=on_event,
-            thread_id=tid,
-            session_key=interrupt_key(*ikey),
-            chat_id=str(msg.chat.id),
-        )
+        try:
+            response = await ctx.loop.handle_message_streaming(
+                text,
+                user_id=f"tg-{user.id}",
+                channel=ChannelType.TELEGRAM,
+                on_event=on_event,
+                thread_id=tid,
+                session_key=interrupt_key(*ikey),
+                chat_id=str(msg.chat.id),
+            )
+        finally:
+            if progress is not None:
+                progress.finish()
         log.info("Voice response to %s (%d chars)", user.id, len(response or ""))
 
         await _apply_pending_settings(ctx, user.id, tid)
@@ -492,10 +524,13 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
             if streamer:
                 streamer.disable()
             # Send response first — voice and transcription echo follow separately
+            if progress is not None:
+                response = progress.final_reply(response or "")
             if response:
                 response = response.lstrip("\n")
                 response = _with_model_prefix(streamer, response)
-            sent_msg = await _reply_formatted(msg, response or "(no response)")
+            if response or not (progress and progress.any_delivered):
+                sent_msg = await _reply_formatted(msg, response or "(no response)")
 
             # Then send voice if wanted (text already delivered; TTS failure is non-fatal)
             if ctx.want_voice(msg.chat.id, input_was_voice=True) and response and ctx.adapter:
@@ -544,21 +579,23 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
         except Exception:
             log.error("Failed to send error reply to voice user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        if streamer and streamer.accumulated_text:
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
+        if rescued or (progress is not None and progress.any_delivered):
+            rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
                 "Connection error for voice %s after streaming %d chars — delivering accumulated text",
                 user.id,
-                len(streamer.accumulated_text),
+                len(rescued),
             )
             try:
-                sent = await _reply_formatted(msg, streamer.accumulated_text)
+                sent = await _reply_formatted(msg, rescued)
                 if sent:
                     await _persist_tg_message(
                         ctx,
                         msg.chat.id,
                         sent.message_id,
                         "genesis",
-                        streamer.accumulated_text,
+                        rescued,
                         thread_id=tid,
                         direction="outbound",
                     )
@@ -606,7 +643,8 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
             log.error("Failed to send error reply to voice user %s", user.id, exc_info=True)
     finally:
         await typing_ka.stop()
-        status_task.cancel()
+        if progress is not None:
+            progress.stop()
         ctx.active_interrupts.pop(ikey, None)
 
 
@@ -627,22 +665,9 @@ async def _handle_media_inner(
     ctx.active_interrupts[ikey] = interrupt_event
 
     streamer = await _make_streamer(ctx, msg, user, tid)
-    on_event = ctx.make_on_event(interrupt_event, streamer)
+    progress = _make_progress(ctx, msg, tid, streamer, interrupt_event)
+    on_event = ctx.make_on_event(interrupt_event, streamer, progress)
     typing_ka = _TypingKeepAliveV2(msg.chat, ctx.typing_breaker_instance)
-
-    async def _status_snapshot() -> None:
-        await asyncio.sleep(60)
-        if streamer and streamer.any_draft_sent and not interrupt_event.is_set():
-            draft_text = streamer._compose_draft()
-            if draft_text.strip():
-                try:
-                    await msg.reply_text(draft_text)
-                except Exception:
-                    log.debug("Status snapshot send failed", exc_info=True)
-
-    from genesis.util.tasks import tracked_task
-
-    status_task = tracked_task(_status_snapshot(), name="media-status-snapshot")
 
     # Build prompt — CC's Read tool will open the file (images, PDFs)
     if caption:
@@ -657,15 +682,19 @@ async def _handle_media_inner(
         await _send_typing_safe(ctx, msg.chat)
         typing_ka.start()
 
-        response = await ctx.loop.handle_message_streaming(
-            prompt,
-            user_id=f"tg-{user.id}",
-            channel=ChannelType.TELEGRAM,
-            on_event=on_event,
-            thread_id=tid,
-            session_key=interrupt_key(*ikey),
-            chat_id=str(msg.chat.id),
-        )
+        try:
+            response = await ctx.loop.handle_message_streaming(
+                prompt,
+                user_id=f"tg-{user.id}",
+                channel=ChannelType.TELEGRAM,
+                on_event=on_event,
+                thread_id=tid,
+                session_key=interrupt_key(*ikey),
+                chat_id=str(msg.chat.id),
+            )
+        finally:
+            if progress is not None:
+                progress.finish()
         log.info("Media response to %s (%d chars)", user.id, len(response or ""))
 
         await _apply_pending_settings(ctx, user.id, tid)
@@ -679,6 +708,8 @@ async def _handle_media_inner(
         else:
             if streamer:
                 streamer.disable()
+            if progress is not None:
+                response = progress.final_reply(response or "")
             if response:
                 response = response.lstrip("\n")
                 response = _with_model_prefix(streamer, response)
@@ -713,21 +744,23 @@ async def _handle_media_inner(
         except Exception:
             log.error("Failed to send error reply to media user %s", user.id, exc_info=True)
     except (TimeoutError, ConnectionError, OSError):
-        if streamer and streamer.accumulated_text:
+        rescued = _with_model_prefix(streamer, _rescue_text(progress, streamer))
+        if rescued or (progress is not None and progress.any_delivered):
+            rescued = rescued or "(the connection dropped after the messages above)"
             log.warning(
                 "Connection error for media %s after streaming %d chars — delivering accumulated text",
                 user.id,
-                len(streamer.accumulated_text),
+                len(rescued),
             )
             try:
-                sent = await _reply_formatted(msg, streamer.accumulated_text)
+                sent = await _reply_formatted(msg, rescued)
                 if sent:
                     await _persist_tg_message(
                         ctx,
                         msg.chat.id,
                         sent.message_id,
                         "genesis",
-                        streamer.accumulated_text,
+                        rescued,
                         thread_id=tid,
                         direction="outbound",
                     )
@@ -775,7 +808,8 @@ async def _handle_media_inner(
             log.error("Failed to send error reply to media user %s", user.id, exc_info=True)
     finally:
         await typing_ka.stop()
-        status_task.cancel()
+        if progress is not None:
+            progress.stop()
         ctx.active_interrupts.pop(ikey, None)
         try:
             file_path.unlink(missing_ok=True)

@@ -27,9 +27,15 @@ from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
 
+from genesis.guardian import live_drop
 from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
-from genesis.guardian.alert.telegram import CONFLICT_SENTINEL, TelegramAlertChannel
+from genesis.guardian.alert.telegram import (
+    CONFLICT_SENTINEL,
+    TelegramAlertChannel,
+    _cut,
+    _utf16_units,
+)
 from genesis.guardian.collector import collect_diagnostics
 from genesis.guardian.config import GuardianConfig, load_config, load_secrets
 from genesis.guardian.deletion_window import resolve_window
@@ -38,10 +44,17 @@ from genesis.guardian.diagnosis_writer import write_diagnosis_result
 from genesis.guardian.dialogue import DialogueStatus, build_request, send_dialogue
 from genesis.guardian.health_signals import collect_all_signals
 from genesis.guardian.pool import (
+    _TIER_RANK as _POOL_TIER_RANK,
+)
+from genesis.guardian.pool import (
     TIER_CRIT,
     TIER_OK,
+    AlertDecision,
     decide_alert,
+    exit_margin_points,
     measure_storage_pool,
+    pool_axis_tiers,
+    worst_of,
     worst_tier,
 )
 from genesis.guardian.recovery import RecoveryEngine
@@ -60,6 +73,10 @@ logger = logging.getLogger(__name__)
 
 _STARTED_AT = datetime.now(UTC)
 
+# Host-local stamps carry their UTC offset, so a line stays unambiguous when
+# the gateway's set-timezone verb moves the host clock off UTC.
+_LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S%z"
+
 
 def _setup_logging() -> None:
     """Configure logging for Guardian — journald + persistent file.
@@ -72,7 +89,7 @@ def _setup_logging() -> None:
     from pathlib import Path
 
     log_format = "%(asctime)s [guardian] %(levelname)s %(name)s: %(message)s"
-    datefmt = "%Y-%m-%dT%H:%M:%S"
+    datefmt = _LOG_DATEFMT
 
     logging.basicConfig(
         level=logging.INFO,
@@ -580,6 +597,18 @@ async def run_check(config: GuardianConfig | None = None) -> None:
         # published bundle to a host-only dir + WARN if the archived bundle goes
         # stale. Host-side file ops only, independent of the container verdict.
         await _check_repo_bundle_and_alert(config, dispatcher)
+        # Daily auth canary for the recovery brain: only on a tick whose probe
+        # found Genesis healthy (during an outage the diagnosis itself takes
+        # this path). It runs LAST, so its call (up to a few minutes) never
+        # delays the heartbeat or a check, and never widens the gap between the
+        # probe and the healthy snapshot that probe_healthy authorises.
+        if probe_healthy:
+            try:
+                from genesis.guardian.cc_canary import maybe_run_cc_canary
+
+                await maybe_run_cc_canary(config, diagnosis_engine, dispatcher)
+            except Exception:
+                logger.warning("recovery-brain auth canary failed to run", exc_info=True)
     finally:
         # Always save state, even on error
         sm.save_state(state_path)
@@ -667,8 +696,16 @@ async def _check_cycle(
 
     elif state == GuardianState.CONFIRMED_DEAD:
         if transition.action_needed:
+            # RECOVERED's one transition here, after an action that ran with a
+            # `live` drop attempt this episode (#2978): its outcome still needs
+            # a decision, so it passes the episode's alert latch once.
+            after_action = (
+                transition.old_state == GuardianState.RECOVERED
+                and _drop_attempt(config, sm) is not None
+            )
             await _handle_confirmed_dead(
                 config, sm, dispatcher, diagnosis_engine, recovery_engine,
+                after_action=after_action,
             )
 
     elif state == GuardianState.PAUSED:
@@ -1374,30 +1411,68 @@ async def _check_storage_pool_and_alert(
     if not status.detected:
         logger.debug("storage-pool not measurable: %s", status.detail)
         return
-
-    tier = worst_tier(status, cfg)
+    # A report with no readable percentage carries no reading: tiering it would
+    # read every axis as ``ok``, clear the held tier, and re-page the next tick.
+    if status.data_pct is None and status.metadata_pct is None and status.pool_used_pct is None:
+        logger.debug("storage-pool has no readable percentage: %s", status.detail)
+        return
 
     state_file = config.state_path / "pool_alert_state.json"
     last_tier = TIER_OK
     last_alert_at: datetime | None = None
+    # ``stored_axes``: the per-axis tiers this file actually holds. The margin
+    # reads ``prior_axes``, which falls back to the recorded tier when none are
+    # stored; the rise check and the write use only what was stored.
+    stored_axes: dict[str, str] = {}
     if state_file.exists():
         try:
             data = json.loads(state_file.read_text())
             last_tier = data.get("tier", TIER_OK)
             raw_at = data.get("last_alert_at")
             last_alert_at = datetime.fromisoformat(raw_at) if raw_at else None
-        except (ValueError, OSError):
+            raw_axes = data.get("axes")
+            if isinstance(raw_axes, dict):
+                stored_axes = {
+                    k: v for k, v in raw_axes.items() if isinstance(v, str) and v in _POOL_TIER_RANK
+                }
+        except (ValueError, OSError, AttributeError, TypeError):
             pass
+    if not isinstance(last_tier, str) or last_tier not in _POOL_TIER_RANK:
+        last_tier = TIER_OK
+    # A state file from before per-axis tiers: every axis starts at the
+    # recorded tier, so an upgrade neither pages nor clears by itself.
+    prior_axes = stored_axes or {"data": last_tier, "metadata": last_tier, "pool_used": last_tier}
+
+    # ``tier`` is held by the exit margin (a reading at a line pages once);
+    # ``measured`` is the reading alone, and sets severity, the exhaustion
+    # warning and the provisioning rung: a pool held at a tier by the margin
+    # is not that full.
+    axes = pool_axis_tiers(status, cfg, prior_axes)
+    tier = worst_of(axes)
+    measured = worst_tier(status, cfg)
 
     now = datetime.now(UTC)
     decision = decide_alert(tier, last_tier, last_alert_at, now, cfg.realert_hours)
+    if not decision.should_alert:
+        # One axis held at a tier must not hide another axis rising to it: a
+        # rise on any axis is news even when the worst held tier is unchanged.
+        # Only an axis that had a tier counts: when ``lvs`` fails, an LVM pool
+        # reads as ``pool_used`` alone for a tick, and the data and metadata
+        # axes coming back are not a rise.
+        for axis, new in axes.items():
+            old_tier = stored_axes.get(axis)
+            if old_tier is None:
+                continue
+            if _POOL_TIER_RANK[new] > _POOL_TIER_RANK.get(old_tier, 0):
+                decision = AlertDecision(True, tier, f"{axis} rose {old_tier}→{new}")
+                break
 
     if decision.should_alert:
         if decision.is_resolution:
             severity = AlertSeverity.INFO
             title = "Storage pool recovered"
         else:
-            severity = _POOL_TIER_SEVERITY.get(tier, AlertSeverity.WARNING)
+            severity = _POOL_TIER_SEVERITY.get(measured, AlertSeverity.WARNING)
             title = f"Storage pool {tier.upper()}"
         parts = []
         if status.data_pct is not None:
@@ -1409,7 +1484,13 @@ async def _check_storage_pool_and_alert(
         if status.pool_used_pct is not None:
             parts.append(f"pool used {status.pool_used_pct:.0f}%")
         body = f"{decision.reason}. " + ", ".join(parts)
-        if tier == TIER_CRIT:
+        if measured != tier and not decision.is_resolution:
+            margin = exit_margin_points(cfg.exit_margin_pct, "storage_pool.exit_margin_pct")
+            body += (
+                f" (measured {measured}; held at {tier} until the reading falls "
+                f"{margin:g} points below the {tier} line)"
+            )
+        if measured == TIER_CRIT:
             pool_kind = "Thin pool" if status.data_pct is not None else "Storage pool"
             body += (
                 f"\n{pool_kind} near exhaustion — add space or free allocation "
@@ -1428,6 +1509,9 @@ async def _check_storage_pool_and_alert(
         state_file.parent.mkdir(parents=True, exist_ok=True)
         state_file.write_text(json.dumps({
             "tier": tier,
+            # The axes not read this tick keep their tier, so a tick on the
+            # other axis set (a failed ``lvs``) does not erase the margin.
+            "axes": {**stored_axes, **axes},
             "last_alert_at": new_alert_at.isoformat() if new_alert_at else None,
         }))
     except OSError:
@@ -1438,7 +1522,7 @@ async def _check_storage_pool_and_alert(
     # uncontended — the outage-recovery path). When Genesis is up, the container
     # owns any grow; here we only alerted. The min_repropose_hours damper inside
     # maybe_propose_pool_grow prevents re-offering every tick.
-    if tier == TIER_CRIT and genesis_down:
+    if measured == TIER_CRIT and genesis_down:
         await _maybe_propose_provisioning(config, dispatcher)
 
 
@@ -1611,6 +1695,12 @@ async def _handle_awaiting_self_heal(
     )
 
 
+def _drop_attempt(config: GuardianConfig, sm: ConfirmationStateMachine) -> dict | None:
+    """The state's record of the last drop on `live`, read only with
+    recovery.live_engine on (#2978)."""
+    return sm.state.live_drop_attempt if config.recovery.live_engine else None
+
+
 async def _proceed_to_diagnosis(
     config: GuardianConfig,
     sm: ConfirmationStateMachine,
@@ -1629,7 +1719,7 @@ async def _proceed_to_diagnosis(
     # CONFIRMED_DEAD ticks must NOT re-diagnose/re-alert (no 30s storm).
     sm.mark_down_alert_sent()
 
-    diagnostic = await collect_diagnostics(config)
+    diagnostic = await collect_diagnostics(config, _drop_attempt(config, sm))
     signal_summary = json.dumps(sm.state.signal_history[-5:], indent=2)
     diagnosis = await diagnosis_engine.diagnose(diagnostic, signal_summary)
 
@@ -1735,6 +1825,7 @@ async def _handle_confirmed_dead(
     dispatcher: AlertDispatcher,
     diagnosis_engine: DiagnosisEngine,
     recovery_engine: RecoveryEngine,
+    after_action: bool = False,
 ) -> None:
     """Handle confirmed dead state — re-diagnose and attempt recovery."""
     # GUARD-R2-01: alert once per down-episode. If we already notified the user
@@ -1742,7 +1833,13 @@ async def _handle_confirmed_dead(
     # recovery retry, no re-alert — until genuine recovery (which clears the flag
     # and sends a single "restored" ping). Recovery detection is unaffected: it
     # happens in state_machine.process() via the cheap signal probes, not here.
-    if sm.state.down_alert_sent:
+    # One exception: ``after_action``, the next decision after an action that
+    # ran with a `live` drop attempt (#2978), so a drop's outcome never goes silent.
+    # B2: an episode waiting for update.lock on `live` reads the lock instead.
+    waiting = sm.state.waiting_on_update_lock is True
+    if sm.state.down_alert_sent and not after_action and not (
+        waiting and await _wait_tick(config, sm, dispatcher, recovery_engine)
+    ):
         logger.info(
             "Down alert already sent this episode — staying quiet until recovery "
             "(no re-diagnosis/re-alert)",
@@ -1754,7 +1851,7 @@ async def _handle_confirmed_dead(
     sm.mark_down_alert_sent()
 
     try:
-        diagnostic = await collect_diagnostics(config)
+        diagnostic = await collect_diagnostics(config, _drop_attempt(config, sm))
         signal_summary = json.dumps(sm.state.signal_history[-5:], indent=2)
         diagnosis = await diagnosis_engine.diagnose(diagnostic, signal_summary)
     except Exception:
@@ -1763,54 +1860,370 @@ async def _handle_confirmed_dead(
         sm.clear_down_alert_sent()
         raise
 
-    # Persist re-diagnosis to shared mount
-    first_failure = sm.state.first_failure_at or datetime.now(UTC).isoformat()
+    # Everything after the diagnosis runs under the after-action alert below.
     try:
-        outage_s = (datetime.now(UTC) - datetime.fromisoformat(first_failure)).total_seconds()
-    except (ValueError, TypeError):
-        outage_s = 0.0
-    write_diagnosis_result(diagnosis, config, outage_duration_s=outage_s)
+        # Persist re-diagnosis to shared mount
+        first_failure = sm.state.first_failure_at or datetime.now(UTC).isoformat()
+        try:
+            outage_s = (datetime.now(UTC) - datetime.fromisoformat(first_failure)).total_seconds()
+        except (ValueError, TypeError):
+            outage_s = 0.0
+        write_diagnosis_result(diagnosis, config, outage_duration_s=outage_s)
 
-    # Track CC availability transitions
-    if diagnosis.source == "cc_unavailable":
-        sm.set_cc_unavailable()
-        sm.record_cc_unavailable_alert()
-        logger.warning(
-            "CC unavailable — routing through approval gate with fallback diagnosis",
+        # Track CC availability transitions
+        if diagnosis.source == "cc_unavailable":
+            sm.set_cc_unavailable()
+            sm.record_cc_unavailable_alert()
+            logger.warning(
+                "CC unavailable — routing through approval gate with fallback diagnosis",
+            )
+            # Don't return early — fall through to approval gate. The approval
+            # server blocks for token_expiry_s (default 86400s = 24h), and the
+            # Guardian is a oneshot service so the timer won't overlap. This
+            # effectively throttles to one approval cycle per token_expiry_s.
+            # NOTE: if token_expiry_s is changed, this implicit throttle changes too.
+        elif diagnosis.source == "cc":
+            if sm.state.cc_unavailable_since:
+                logger.info("CC recovered — proceeding with CC diagnosis")
+            sm.clear_cc_unavailable()
+
+        # CC-driven recovery: if CC already resolved, verify and report
+        if diagnosis.outcome == "resolved":
+            logger.info("CC resolved the issue on re-diagnosis — verifying")
+            await _handle_cc_resolved(config, sm, dispatcher, diagnosis, recovery_engine)
+            return
+
+        diagnosis = _escalated_if_spent(sm, diagnosis)
+
+        await _execute_recovery_with_approval(
+            config, sm, dispatcher, recovery_engine, diagnosis,
         )
-        # Don't return early — fall through to approval gate. The approval
-        # server blocks for token_expiry_s (default 86400s = 24h), and the
-        # Guardian is a oneshot service so the timer won't overlap. This
-        # effectively throttles to one approval cycle per token_expiry_s.
-        # NOTE: if token_expiry_s is changed, this implicit throttle changes too.
-    elif diagnosis.source == "cc":
-        if sm.state.cc_unavailable_since:
-            logger.info("CC recovered — proceeding with CC diagnosis")
-        sm.clear_cc_unavailable()
+    except Exception:
+        # The latch stays set (clearing it would re-prompt every tick), so this
+        # is the owner's one word that the decision after the action broke.
+        if after_action:
+            await dispatcher.send(Alert(
+                severity=AlertSeverity.CRITICAL,
+                title="Genesis down — the decision after a recovery action failed",
+                body=(
+                    "The Guardian's approval flow raised after a recovery action on `live`; "
+                    "it prompts nothing more this episode unless the episode auto-resets. "
+                    "See the Guardian log."
+                ),
+            ))
+        raise
 
-    # CC-driven recovery: if CC already resolved, verify and report
-    if diagnosis.outcome == "resolved":
-        logger.info("CC resolved the issue on re-diagnosis — verifying")
-        await _handle_cc_resolved(config, sm, dispatcher, diagnosis, recovery_engine)
-        return
 
-    if sm.should_escalate():
-        diagnosis = diagnosis.__class__(
-            likely_cause=diagnosis.likely_cause,
-            confidence_pct=diagnosis.confidence_pct,
-            evidence=diagnosis.evidence,
-            recommended_action="ESCALATE",
-            actions_taken=diagnosis.actions_taken,
-            outcome=diagnosis.outcome,
-            reasoning=f"Max recovery attempts ({sm.state.recovery_attempts}) exceeded. "
-                      + diagnosis.reasoning,
-            source=diagnosis.source,
-            cc_failure_reason=diagnosis.cc_failure_reason,
-        )
+async def _wait_tick(
+    config: GuardianConfig,
+    sm: ConfirmationStateMachine,
+    dispatcher: AlertDispatcher,
+    recovery_engine: RecoveryEngine,
+) -> bool:
+    """One tick of a wait for update.lock (B2): True reopens the episode (lock
+    free, or the container stopped) into a fresh diagnosis and both gates.
+    Held: an alert every 2 h, nothing restarted. Unreadable on a running
+    container: the frozen gate every 2 h, or the restart an earlier APPROVE
+    kept through its backoff. Flag off or off `live`: the wait ends and main's
+    quiet latch applies (SF4)."""
+    from genesis.guardian.recovery import container_on_live
 
-    await _execute_recovery_with_approval(
-        config, sm, dispatcher, recovery_engine, diagnosis,
+    cname = config.container_name
+    state, who, inode = (
+        await live_drop.lock_state(cname) if config.recovery.live_engine else ("", "", "")
     )
+    if not state or not await container_on_live(cname):  # G: before any reopen
+        await _drop_kept(sm, dispatcher, "the Guardian no longer waits on `live`")
+        sm.end_wait()
+        return False
+    status = await live_drop.container_status(cname) if state == live_drop.UNREADABLE else ""
+    if state == live_drop.FREE or status == "stopped":
+        logger.info("update.lock is free or the container stopped: reopening this episode")
+        await _drop_kept(
+            sm, dispatcher, "update.lock now reads free (or the container stopped), so the "
+            "Guardian diagnoses again and asks you again",
+        )
+        sm.clear_down_alert_sent()
+        return True
+    kept = ""
+    if sm.state.frozen_approved_at is not None:
+        done, kept = await _kept_approval(config, sm, dispatcher, recovery_engine, state)
+        if done:
+            return False
+    # An unreadable lock's first gate in this wait is due at once, even when the
+    # wait began held (owner ruling 91998f4f); after it, every 2 h, flips or not.
+    if state == live_drop.UNREADABLE:
+        due = sm.gate_due(_GATE_RETRY_S) or (
+            sm.state.frozen_gate_sent and sm.realert_due(live_drop.WAIT_REALERT_S)
+        )
+    else:
+        due = sm.realert_due(live_drop.WAIT_REALERT_S)
+    if not due:
+        return False
+    hours = _waited(sm)
+    hint = await live_drop.host_hint(cname, inode)
+    if state == live_drop.UNREADABLE and kept:  # 953ca5ee: re-alerted, never asked again
+        await live_drop.send_wait_alert(
+            sm, dispatcher, f"Genesis still down — update.lock unreadable for {hours}",
+            f"incus reports the container {status or 'in an unknown state'} (not stopped), and "
+            "update.lock cannot be read: the Guardian cannot tell whether a deploy is running. "
+            + (f"{hint} " if hint else "") + f"{kept} You hear again in 2 h.",
+        )
+        return False
+    if state == live_drop.UNREADABLE:
+        return await _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, hint)
+    await live_drop.send_wait_alert(
+        sm, dispatcher, f"Genesis still down — the Guardian has waited {hours} for update.lock",
+        "update.lock on `live` is held" + (f" ({who})" if who else "") + ". "
+        + (f"{hint} " if hint else "") + "The deploy scripts give up waiting for it after 2 h, so the run holding it is likely hung. The "
+        "Guardian keeps waiting and restarts nothing on its own: end that run, and it "
+        "diagnoses again at the next tick. You hear again in 2 h.",
+    )
+    return False
+
+
+#: The frozen gate waits this long for a reply, inside the unit's
+#: TimeoutStartSec (3900 s) with room for an approved restart; then the tick
+#: ends and the wait goes on (2 h).
+_FROZEN_GATE_WAIT_S = 3000.0
+#: A frozen gate (or its stand-in) that could not be delivered retries this
+#: often, not every tick.
+_GATE_RETRY_S = 600.0
+#: An APPROVE that met a backoff is kept for the next ticks, never waited out
+#: inside this one: the reply can come at _FROZEN_GATE_WAIT_S, and the
+#: post-approval path's own exec timeouts take most of what TimeoutStartSec
+#: leaves. Kept longer than this, it expires and the gate asks again.
+_KEPT_APPROVAL_MAX_S = live_drop.WAIT_REALERT_S
+
+
+def _owner_clock(when: datetime) -> str:
+    """``when`` as the owner reads it ("9:40 PM JST"), in the user timezone
+    the deletion window also resolves on the host (genesis.env.user_timezone(),
+    imported lazily; UTC, so labelled, where none can be resolved)."""
+    from genesis.guardian.deletion_window import _resolve_tz
+
+    tz, _name, _source = _resolve_tz(None)
+    return when.astimezone(tz).strftime("%I:%M %p %Z").lstrip("0")
+
+
+def _waited(sm: ConfirmationStateMachine) -> str:
+    waited = sm.waited_s()
+    return f"{waited / 3600:.1f} h" if waited is not None else "an unknown time"
+
+
+def _frozen_restart_diagnosis(hours: str):
+    from genesis.guardian.diagnosis import DiagnosisResult, RecoveryAction
+
+    return DiagnosisResult(
+        likely_cause=f"update.lock unreadable on `live` for {hours}; the owner approved a "
+        "container restart", confidence_pct=0, evidence=[],
+        recommended_action=RecoveryAction.RESTART_CONTAINER,
+    )
+
+
+async def _drop_kept(sm: ConfirmationStateMachine, dispatcher, why: str) -> None:
+    """A kept frozen-gate approval that no longer stands: removed, and said."""
+    if sm.take_approval() is None:
+        return
+    sm.persist()
+    channel = _find_telegram_channel(dispatcher)
+    if channel is not None:
+        await channel.send_text(
+            f"Your kept approval of a container restart is dropped, nothing was run: {why}."
+        )
+
+
+async def _kept_approval(
+    config, sm, dispatcher, recovery_engine, state: str
+) -> tuple[bool, str]:
+    """The tick of a kept APPROVE (c4701689631): (True, "") when it was acted
+    on now; else the wait's own cadence applies (owner ruling 953ca5ee: a kept
+    approval never pauses the 2 h re-alert), with the sentence its re-alert
+    adds while the backoff still holds it, or "" once it was dropped (said)."""
+    from genesis.guardian.diagnosis import RecoveryAction
+
+    channel = _find_telegram_channel(dispatcher)
+    age = sm.kept_approval_s()
+    wait_s = sm.recovery_backoff_remaining_s(RecoveryAction.RESTART_CONTAINER.value)
+    if state == live_drop.HELD:
+        why = "update.lock now reads held (a deploy is running)"
+    elif age is None or age > _KEPT_APPROVAL_MAX_S:
+        why = "it expired (kept over 2 h); the Guardian asks again"
+    elif wait_s == float("inf"):
+        why = "the recovery budget is spent"
+    elif channel is None:
+        why = "no Telegram channel is left to report on it"
+    else:
+        if wait_s > 0:
+            at = _owner_clock(datetime.now(UTC) + timedelta(seconds=wait_s))
+            return False, (
+                "Your approved container restart is waiting for the recovery cooldown "
+                f"and runs at about {at} (in about "
+                f"{max(1, round(wait_s / 60))} min), unless Genesis is back, the Guardian "
+                "stands down, or update.lock no longer reads unreadable."
+            )
+        since = sm.take_approval()
+        await _frozen_restart(config, sm, recovery_engine, channel, _waited(sm), since)
+        return True, ""
+    await _drop_kept(sm, dispatcher, why)
+    return False, ""
+
+
+def _stood_down(config: GuardianConfig, snapshot) -> bool:
+    """The tick's own stand-downs (run_check) and Genesis's pause."""
+    return bool(
+        snapshot.pause_state.paused
+        or Path(config.maintenance_file).exists()
+        or _gateway_pause_active(config)
+    )
+
+
+async def _approval_stands(config, sm, channel, action: str) -> bool:
+    """After an APPROVE, before any action runs (Gate 2, its deferred wait and
+    the frozen gate; owner rulings eb751244, b5dff1b1): signals read again. A
+    stand-down (maintenance, gateway pause, Genesis paused) holds it, and a
+    healthy Genesis (all_alive, the predicate process() and the deferred wait
+    use; the gate wait's `not failed_signals` is the same test) stands down.
+    Either way nothing runs and the next check decides."""
+    snapshot = await collect_all_signals(config)
+    if _stood_down(config, snapshot):
+        await channel.send_text(
+            f"Approved {action} did not run: Genesis was paused (or the Guardian "
+            "stood down) during the wait — standing down, no action taken"
+        )
+        if snapshot.pause_state.paused:
+            sm.process(snapshot)  # PAUSED; a stand-down leaves the state as it is
+        sm.clear_down_alert_sent()  # nothing ran: the next check decides (as DENY)
+        return False
+    if snapshot.all_alive:
+        await channel.send_text("✅ Genesis recovered on its own — standing down, no action taken")
+        sm.process(snapshot)
+        sm.clear_down_alert_sent()
+        return False
+    return True
+
+
+async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, hint) -> bool:
+    """The alert of a wait on an unreadable lock, as an APPROVE gate for a
+    container restart, its reply awaited at most _FROZEN_GATE_WAIT_S (a reply
+    read after it is not acted on, and said). An APPROVE goes to
+    _frozen_restart, which reads every state it was given on again."""
+    from genesis.guardian.diagnosis import RecoveryAction
+
+    restart = _frozen_restart_diagnosis(hours)
+    title = f"Genesis still down — update.lock unreadable for {hours}"
+    if _escalated_if_spent(sm, restart).recommended_action == RecoveryAction.ESCALATE:  # SF5
+        await live_drop.send_wait_alert(
+            sm, dispatcher, title, "The recovery budget is spent, so the Guardian cannot "
+            "restart the container: manual intervention needed. It keeps waiting.",
+            frozen=True,  # this wait's gate: the next in 2 h, never every tick
+        )
+        return False
+    channel = _find_telegram_channel(dispatcher)
+    body = (
+        f"incus reports the container {status or 'in an unknown state'} (not stopped), and "
+        "update.lock cannot be read: the Guardian cannot tell whether a deploy is running. "
+        + (f"{hint} " if hint else "")
+        + "A restart during a deploy is healed by the boot repair, where one is installed "
+        "(#3492). Reply APPROVE "
+        "(within about 1 h) to restart the container; DENY, or no reply, keeps waiting, "
+        "and the Guardian asks again in 2 h."
+    )
+    plain = body.split(" Reply APPROVE")[0] + (
+        " The approval prompt could not be sent; the Guardian keeps waiting and tries again."
+        if channel is not None
+        else " No Telegram channel can read an approval reply; the Guardian keeps waiting."
+    )
+    gate = await live_drop.send_wait_alert(sm, dispatcher, title, body, gate=channel, plain=plain)
+    if channel is None or gate is None:
+        return False
+    kw = await _wait_for_gate_keyword(
+        config, sm, dispatcher, channel, gate, "frozen-lock gate", deadline_s=_FROZEN_GATE_WAIT_S,
+    )
+    if kw is None:  # no reply in time: the wait goes on, its next gate in 2 h
+        return False
+    if kw == "__LATE__":  # c4701698294
+        await channel.send_text(
+            "Your reply came after the approval window closed, so it is not acted on; the "
+            "Guardian keeps waiting and asks again in 2 h."
+        )
+    elif kw == "__RECOVERED__":
+        await channel.send_text("✅ Genesis recovered on its own — standing down, no action taken")
+        sm.process(await collect_all_signals(config))
+        sm.clear_down_alert_sent()
+    elif kw != "APPROVE":
+        await channel.send_text("Not restarted; the Guardian keeps waiting and asks again in 2 h.")
+    else:
+        await _frozen_restart(config, sm, recovery_engine, channel, hours)
+    return False
+
+
+async def _frozen_restart(config, sm, recovery_engine, channel, hours: str, since=None) -> None:
+    """A frozen-gate APPROVE, given now or kept from an earlier tick (dated
+    ``since``): every state it was given on is read again before it acts. A
+    stand-down or a healthy Genesis holds it; a free lock or a stopped
+    container, or a checkout no longer on `live` (c4701698285), declines it and
+    the next tick decides afresh; a held lock refuses it (execute). Held by the
+    backoff, it is kept for the first tick after it, never asked again."""
+    from genesis.guardian.recovery import container_on_live
+
+    if not await _approval_stands(config, sm, channel, "RESTART_CONTAINER"):
+        return
+    cname = config.container_name
+    state, _who, _inode = await live_drop.lock_state(cname)
+    stopped = state == live_drop.UNREADABLE and (
+        await live_drop.container_status(cname) == "stopped"
+    )
+    if state == live_drop.FREE or stopped:
+        await channel.send_text(
+            "update.lock now reads free (or the container stopped), so the approval is "
+            "not acted on: the Guardian diagnoses again at the next check and asks you again."
+        )
+        sm.clear_down_alert_sent()  # the next tick reopens, with its full time budget
+        return
+    if state == live_drop.UNREADABLE and not await container_on_live(cname):
+        await channel.send_text(
+            "The checkout is no longer on `live`, so the approval (given for an unreadable "
+            "update.lock on `live`) is not acted on: the Guardian diagnoses again at the next "
+            "check and asks you again."
+        )
+        sm.clear_down_alert_sent()
+        return
+    restart = _frozen_restart_diagnosis(hours)
+    result = await recovery_engine.execute(restart, owner_approved_unreadable=True)
+    if getattr(result, "deferred", False) is True:
+        sm.keep_approval(since)
+        sm.persist()
+        await channel.send_text(
+            f"Approved RESTART_CONTAINER did not run yet: {result.detail}. Your approval is "
+            "kept: the Guardian runs it at the first check after that, unless Genesis is back, "
+            "the Guardian stands down, or update.lock no longer reads unreadable."
+        )
+
+
+def _escalated_if_spent(sm: ConfirmationStateMachine, diagnosis: object) -> object:
+    """The proposal as ESCALATE when its action's own budget is spent (#5007),
+    before a gate asks the owner to approve an action that cannot run."""
+    from dataclasses import replace
+
+    from genesis.guardian.diagnosis import RecoveryAction
+
+    action = getattr(diagnosis.recommended_action, "value", diagnosis.recommended_action)
+    if action == "ESCALATE" or not sm.should_escalate(str(action)):
+        return diagnosis
+    return replace(
+        diagnosis,
+        recommended_action=RecoveryAction.ESCALATE,
+        reasoning=f"Max recovery attempts for {action} (main {sm.state.recovery_attempts}, "
+                  f"IO_TRIAGE {sm.state.io_triage_attempts}) exceeded. " + diagnosis.reasoning,
+    )
+
+
+#: The longest backoff a deferred approved action is waited out for inside the
+#: tick (#5007). With the default budgets the waits that occur are 100 s and
+#: 300 s (main ladder) and 30-240 s (IO_TRIAGE); the cap keeps a raised
+#: max_escalations inside the unit's TimeoutStartSec. Longer is reported as not run.
+_DEFERRED_WAIT_MAX_S = 900.0
 
 
 def _find_telegram_channel(
@@ -1849,6 +2262,7 @@ async def _wait_for_gate_keyword(
     telegram_channel: TelegramAlertChannel,
     gate_msg_id: int,
     gate_label: str,
+    deadline_s: float | None = None,
 ) -> str | None:
     """Block until the user replies APPROVE/DENY to the gate message.
 
@@ -1862,11 +2276,15 @@ async def _wait_for_gate_keyword(
          bot appears alive (can't confirm Genesis is down), then back off.
     """
     keywords = frozenset({"APPROVE", "DENY"})
+    end = asyncio.get_running_loop().time() + (deadline_s or 0.0)
     consecutive_conflicts = 0
     waited_s = 0.0
     last_liveness_log = 0.0
 
     while True:
+        # A deadline (the frozen gate) holds on every path, 409s included.
+        if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+            return None
         # 1. Self-cancel on genuine recovery (no fixed timeout — only health
         #    recovery ends the wait, per spec).
         recheck = await collect_all_signals(config)
@@ -1903,6 +2321,9 @@ async def _wait_for_gate_keyword(
         consecutive_conflicts = 0
 
         if kw in ("APPROVE", "DENY"):
+            # A reply read after the deadline, from a poll begun before it.
+            if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+                return "__LATE__"
             return kw
 
         # No reply this window — loop. Account ~25s poll for liveness logging.
@@ -1914,6 +2335,36 @@ async def _wait_for_gate_keyword(
                 gate_label, waited_s / 60.0,
             )
             last_liveness_log = waited_s
+
+
+#: Telegram refuses a message over 4,096 UTF-16 units of parsed text, and an
+#: undelivered Gate 2 runs no recovery.
+_GATE2_LIMIT = 4096
+_SNAPSHOT_WARNING = (
+    "Snapshot rollback also restores saved peer permissions, jobs and consent. "
+    "APPROVE explicitly reauthorizes those saved peers."
+)
+
+
+def _gate2_text(diagnosis: object, snapshot: bool) -> str:
+    """Gate 2, deliverable: the identity section (what the approval acts on,
+    #2978) whole, and the diagnosis in what remains, marked when cut. Counted on
+    the parsed text, where tags drop out and each escape is one character."""
+    action = diagnosis.recommended_action.value
+    identity = f"{diagnosis.gate2_identity}\n\n" if diagnosis.gate2_identity else ""
+    warning = f"{_SNAPSHOT_WARNING}\n\n" if snapshot else ""
+    rest = (
+        f" ({diagnosis.confidence_pct}%).\nProposed: {action}.\n\n{identity}{warning}"
+        "Reply APPROVE to execute, or DENY."
+    )
+    room = _GATE2_LIMIT - _utf16_units("Diagnosed: " + rest + " … (cut)")
+    cause = _cut(diagnosis.likely_cause, max(room, 0))
+    return (
+        f"Diagnosed: {html_escape(cause)} ({diagnosis.confidence_pct}%).\n"
+        f"Proposed: <b>{html_escape(action)}</b>.\n\n{html_escape(identity)}"
+        + (f"<b>{_SNAPSHOT_WARNING}</b>\n\n" if snapshot else "")
+        + "<b>Reply</b> APPROVE to execute, or DENY."
+    )
 
 
 async def _execute_recovery_with_approval(
@@ -1936,6 +2387,7 @@ async def _execute_recovery_with_approval(
     """
     from genesis.guardian.diagnosis import RecoveryAction
 
+    diagnosis = await live_drop.hold_for_lock(config, diagnosis)  # C1 (B2): every route
     if diagnosis.recommended_action == RecoveryAction.ESCALATE:
         # ESCALATE is not an automated action — it means "all automated
         # recovery options exhausted, alert the user." No approval gate
@@ -2032,7 +2484,7 @@ async def _execute_recovery_with_approval(
     await telegram_channel.send_text("\U0001f50d Diagnosing…")
 
     diagnosis_engine = DiagnosisEngine(config)
-    diagnostic = await collect_diagnostics(config)
+    diagnostic = await collect_diagnostics(config, _drop_attempt(config, sm))
     signal_summary = json.dumps(sm.state.signal_history[-5:], indent=2)
     diagnosis = await diagnosis_engine.diagnose(diagnostic, signal_summary)
 
@@ -2071,19 +2523,27 @@ async def _execute_recovery_with_approval(
                 ),
             )
         elif await container_on_live(config.container_name):
-            logger.warning("REVERT_CODE proposed on `live` — proposing RESTART_CONTAINER")
-            diagnosis = replace(
-                diagnosis,
-                recommended_action=RecoveryAction.RESTART_CONTAINER,
-                likely_cause=(
-                    diagnosis.likely_cause
-                    + " — the checkout is on `live` (or could not be shown not to be), where "
-                    "a code revert never runs. Proposing a container restart: it ends lock "
-                    "holders and lets a boot repair run where one is installed. A bad "
-                    "candidate is removed with `scripts/deploy_candidates drop <branch>`"
-                ),
-            )
+            if config.recovery.live_engine:
+                # The drop of the newest candidate, named before Gate 2 (#2978).
+                diagnosis = await live_drop.live_revert_proposal(
+                    config.container_name, diagnosis, sm.state.live_drop_attempt,
+                )
+            else:
+                logger.warning("REVERT_CODE proposed on `live` — proposing RESTART_CONTAINER")
+                diagnosis = replace(
+                    diagnosis,
+                    recommended_action=RecoveryAction.RESTART_CONTAINER,
+                    likely_cause=(
+                        diagnosis.likely_cause
+                        + " — the checkout is on `live` (or could not be shown not to be), where "
+                        "a code revert never runs. Proposing a container restart: it ends lock "
+                        "holders and lets a boot repair run where one is installed. A bad "
+                        "candidate is removed with `scripts/deploy_candidates drop <branch>`"
+                    ),
+                )
 
+    # C2 (B2): the new proposal, after the live one is built; Gate 1 can wait for hours.
+    diagnosis = await live_drop.hold_for_lock(config, diagnosis)
     logger.info(
         "Gate-1 approved; diagnosis: %s (confidence=%d%%, action=%s, source=%s)",
         diagnosis.likely_cause, diagnosis.confidence_pct,
@@ -2097,29 +2557,34 @@ async def _execute_recovery_with_approval(
     except (ValueError, TypeError):
         outage_s = 0.0
     write_diagnosis_result(diagnosis, config, outage_duration_s=outage_s)
+    # A container restart or rollback while a drop may still run says so (#2978).
+    diagnosis = await live_drop.interrupt_warning(
+        config.container_name, diagnosis, _drop_attempt(config, sm),
+    )
+    diagnosis = _escalated_if_spent(sm, diagnosis)  # this proposal's own budget (#5007)
 
     if diagnosis.recommended_action == RecoveryAction.ESCALATE:
-        # Investigation concluded there is no safe automated action — escalate
-        # (the recovery engine sends a manual-intervention alert).
-        await telegram_channel.send_text(
-            "Investigation complete — no safe automated recovery available. "
-            "Escalating for manual intervention."
-        )
+        if diagnosis.escalation in live_drop.WAITS:
+            pass  # SF1: the escalation's wait alert is the one message (#4898 item 2)
+        elif diagnosis.escalation == live_drop.HALF_DONE_DROP:  # (#2978)
+            await telegram_channel.send_text(
+                "Genesis is down and `live` still runs a candidate a drop removed from the "
+                "manifest. `scripts/deploy_candidates rebuild` finishes the drop; then "
+                "restart genesis-server."
+            )
+        else:
+            # Investigation concluded there is no safe automated action — escalate
+            # (the recovery engine sends a manual-intervention alert).
+            await telegram_channel.send_text(
+                "Investigation complete — no safe automated recovery available. "
+                "Escalating for manual intervention."
+            )
         await recovery_engine.execute(diagnosis)
         return
 
     # ── Gate 2: authorize the specific action ─────────────────────────────
-    snapshot_warning = (
-        "<b>Snapshot rollback also restores saved peer permissions, jobs and consent. "
-        "APPROVE explicitly reauthorizes those saved peers.</b>\n\n"
-        if diagnosis.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK else ""
-    )
-    gate2_text = (
-        f"Diagnosed: {html_escape(diagnosis.likely_cause)} "
-        f"({diagnosis.confidence_pct}%).\n"
-        f"Proposed: <b>{html_escape(diagnosis.recommended_action.value)}</b>.\n\n"
-        f"{snapshot_warning}"
-        "<b>Reply</b> APPROVE to execute, or DENY."
+    gate2_text = _gate2_text(
+        diagnosis, diagnosis.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK,
     )
     gate2_msg_id = await telegram_channel.send_text(gate2_text)
     if gate2_msg_id is None:
@@ -2161,9 +2626,30 @@ async def _execute_recovery_with_approval(
         sm.clear_down_alert_sent()
         return
 
-    # kw2 == "APPROVE" → execute the approved action.
+    # kw2 == "APPROVE" → execute the approved action, unless it no longer stands.
+    if not await _approval_stands(config, sm, telegram_channel, diagnosis.recommended_action.value):
+        return
     logger.info(
         "Gate-2 approved — executing recovery action %s",
         diagnosis.recommended_action.value,
     )
-    await recovery_engine.execute(diagnosis)
+    result = await recovery_engine.execute(diagnosis)
+    action = diagnosis.recommended_action.value
+    wait_s = sm.recovery_backoff_remaining_s(action)
+    if getattr(result, "deferred", False) is True and wait_s <= _DEFERRED_WAIT_MAX_S:
+        # Both gates approved, held by its own backoff (#5007): wait it out here,
+        # then run it unless Genesis came back; no second diagnosis or prompt.
+        await telegram_channel.send_text(
+            f"Approved {action} did not run yet: {result.detail}. The Guardian waits it "
+            "out, then runs it unless Genesis is back by then"
+            + (" and if update.lock allows." if config.recovery.live_engine else ".")
+        )
+        if wait_s > 0:  # 0: it ran out between execute()'s read and this one
+            await asyncio.sleep(wait_s + 1)
+        # The tick's own stand-downs (run_check) and Genesis's pause, begun
+        # during the wait, hold the approved action as they hold a new tick.
+        if not await _approval_stands(config, sm, telegram_channel, action):
+            return
+        result = await recovery_engine.execute(diagnosis)
+    if getattr(result, "deferred", False) is True:  # both gates approved, nothing ran
+        await telegram_channel.send_text(f"Approved {action} did not run: {result.detail}")

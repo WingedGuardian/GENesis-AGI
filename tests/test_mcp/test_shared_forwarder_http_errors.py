@@ -5,11 +5,13 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 # isort: split
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx2
 import pytest
 from mcp.shared.exceptions import MCPError
+from mcp.shared.inbound import decode_header_value
 
 from genesis.mcp.shared_client import _connection
 
@@ -48,6 +50,45 @@ async def exchange(monkeypatch, response, method="tools/call"):
             await peer.close()
             owners.cancel_scope.cancel()
     return posts, reply
+
+
+@pytest.mark.parametrize(("method", "params"), [
+    ("extension/état", {}),
+    ("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "préversion"}}),
+    ("tools/call", {"name": chr(0xD800)}),
+])
+async def test_unrepresentable_request_headers_refuse_before_connecting(method, params):
+    peer = _connection.RemotePeer(None, None, None)
+    with pytest.raises(MCPError) as caught:
+        await peer.request(SimpleNamespace(request_id="original"), method, params)
+    assert caught.value.code == -32600
+    assert caught.value.message == "Invalid shared MCP request headers"
+
+
+@pytest.mark.parametrize(("method", "key"), [
+    ("tools/call", "name"), ("prompts/get", "name"), ("resources/read", "uri"),
+])
+@pytest.mark.parametrize("name", ["ordinary", "café", "=?base64?YWJj?="])
+def test_name_headers_round_trip_through_sdk(method, key, name):
+    peer = _connection.RemotePeer(None, None, None)
+    headers = peer._stamp(method, {key: name})
+    assert headers["mcp-name"].isascii()
+    assert decode_header_value(headers["mcp-name"]) == name
+
+
+async def test_initial_notification_is_recorded_only_after_dispatch(monkeypatch):
+    peer = _connection.RemotePeer(None, None, None)
+
+    async def dispatch(*_):
+        assert not peer.initialized
+
+    async def get_generation():
+        assert not peer.initialized
+        return SimpleNamespace(dispatcher=SimpleNamespace(notify=AsyncMock(side_effect=dispatch)))
+
+    monkeypatch.setattr(peer, "_get", get_generation)
+    await peer.notify(None, "notifications/initialized", None)
+    assert peer.initialized
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])

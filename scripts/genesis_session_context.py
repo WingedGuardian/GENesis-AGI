@@ -53,12 +53,20 @@ def _db_is_fenced(db_path) -> bool:
 
 # Load secrets.env so USER_TIMEZONE and other env vars are available
 # before any genesis module imports (which may read os.environ at import time).
-# SECRETS_PATH wins, as in genesis.env.secrets_path() (not importable yet here).
-_SECRETS_PATH = (
-    Path(os.environ["SECRETS_PATH"]).expanduser()
-    if os.environ.get("SECRETS_PATH")
-    else Path(__file__).resolve().parent.parent / "secrets.env"
-)
+# Resolved as genesis.env.secrets_path() resolves it, by loading the stdlib-only
+# resolver module by path (the genesis package is not importable yet here).
+def _resolve_secrets_file(repo: Path) -> Path:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_genesis_secrets_location", repo / "src" / "genesis" / "secrets_location.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.resolve(environ=os.environ, repo_root=repo)
+
+
+_SECRETS_PATH = _resolve_secrets_file(Path(__file__).resolve().parent.parent)
 if _SECRETS_PATH.is_file():
     try:
         from dotenv import load_dotenv
@@ -70,6 +78,31 @@ if _SECRETS_PATH.is_file():
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _SETUP_COMPLETE = Path.home() / ".genesis" / "setup-complete"
 _IDENTITY_DIR = Path(__file__).resolve().parent.parent / "src" / "genesis" / "identity"
+# The resolver's own location, fixed: tests point _IDENTITY_DIR at a scratch dir.
+_IDENTITY_PATHS_PY = _IDENTITY_DIR / "paths.py"
+
+
+def _identity_notice(name: str, ipaths) -> str:
+    """The truncation notice for one identity file, naming every file it was read from."""
+    read = " and ".join(
+        f"src/genesis/identity/{p.name}" for p in ipaths.effective_sources(name, _IDENTITY_DIR)
+    ) or f"src/genesis/identity/{name}"
+    return (
+        f"\n\n_[{name} truncated at {{kept}} chars — the full file exceeds "
+        f"this hook's stdout budget; read {read} directly.]_"
+    )
+
+
+def _identity_paths():
+    """The stdlib-only identity resolver, loaded by path like the secrets one."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_genesis_identity_paths", _IDENTITY_PATHS_PY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 # Which identity files ride which part. Split across two hook entries because
 # each entry gets its own harness budget (see the cap block below).
 _IDENTITY_PARTS = {
@@ -292,16 +325,25 @@ def _recovery_header(part: str, mirror: Path | None) -> str:
     )
 
 
-_CONVERSATION_POINTER = (
-    "## Conversation protocol — omitted for size\n\n"
-    "USER.md left this hook's output no room for "
-    "`src/genesis/identity/CONVERSATION.md` under the harness's per-hook stdout "
-    "cap (over it, the WHOLE output is filed away behind a 2 KB preview). Read "
-    "that file directly when conversation protocol matters."
-)
+def _conversation_pointer(ipaths) -> str:
+    """The fallback for an elided conversation protocol, naming every file whose
+    text is in force: the shipped file, its local layer, or the layer alone when
+    it replaces the shipped text. The reserve charges this same string."""
+    files = [
+        f"`src/genesis/identity/{p.name}`"
+        for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
+    ] or ["`src/genesis/identity/CONVERSATION.md`"]
+    return (
+        "## Conversation protocol — omitted for size\n\n"
+        f"This hook's output had no room for {' and '.join(files)} under the "
+        "harness's per-hook stdout cap (over it, the WHOLE output is filed away "
+        f"behind a 2 KB preview). Read {'that file' if len(files) == 1 else 'both, in that order,'} "
+        "directly when conversation protocol matters."
+    )
 
 #: The tail a truncated identity file appends (see the truncation branch). Sized
-#: generously; only its LENGTH is used, as a reserve.
+#: generously; only its LENGTH is used, as the reserve's floor (a notice naming a
+#: local layer as well is longer, and is reserved at its own length).
 _TRUNCATION_NOTICE_TAIL = (
     "\n\n_[CONVERSATION.md truncated at 99999 chars — the full file exceeds this "
     "hook's stdout budget; read src/genesis/identity/CONVERSATION.md directly.]_"
@@ -557,7 +599,9 @@ def _cached_session_model(session_id: str) -> str:
     return ""
 
 
-def _session_config_block(effort: str, hook_model: str, roster_model: str) -> str:
+def _session_config_block(
+    effort: str, hook_model: str, roster_model: str, *, output_surface: str = "terminal",
+) -> str:
     """Top Session Configuration block: effort + first-reply status-header directive.
 
     Model-identity precedence (highest first):
@@ -576,6 +620,15 @@ def _session_config_block(effort: str, hook_model: str, roster_model: str) -> st
     injected can't be captured here — the precedence note covers it ("a /model
     switch after this message wins").
     """
+    if output_surface == "speech":
+        model = roster_model or _model_display_name(hook_model) or hook_model or "not reported"
+        return (
+            f"## Session Configuration\n\n- Thinking effort: {effort}\n"
+            f"- Current model: {model}\n- Output surface: speech\n\n"
+            "Do not emit or speak a model/effort status header, including after "
+            "resume or context compaction. Respond directly to the request. "
+            "The model and effort above are session facts, not spoken boilerplate."
+        )
     tmpl = (
         "Begin your first reply of this session with a one-line status header "
         f"on its own line — `[{{model}} / {effort}]` — then your normal reply."
@@ -859,7 +912,8 @@ def _emit_body() -> tuple[str, str, str] | None:
                 print(f"[session_context] Failed to read session config: {exc}", file=sys.stderr)
         _emit(
             _session_config_block(
-                effort, _hook_model, os.environ.get("GENESIS_ROSTER_MODEL", "") or ""
+                effort, _hook_model, os.environ.get("GENESIS_ROSTER_MODEL", "") or "",
+                output_surface=os.environ.get("GENESIS_OUTPUT_SURFACE", "terminal"),
             )
         )
         first = False
@@ -889,21 +943,36 @@ def _emit_body() -> tuple[str, str, str] | None:
 
     # 1. Identity files (disk, always available, no external deps), split
     # across two PARTS so each rides its own 10 K hook budget:
-    #   identity-core: SOUL + STEERING (tracked; CI ceilings pin their sizes)
-    #   identity-user: USER + CONVERSATION (USER is install-local — CI cannot
-    #     see it, so the guard is runtime: CONVERSATION degrades to a pointer
-    #     when USER leaves it no room, and an oversized USER itself truncates
-    #     LOUDLY rather than silently taking the part over the cliff).
+    #   identity-core: SOUL + STEERING (CI ceilings pin the SHIPPED files only;
+    #     a STEERING.local.md layer is install-local, so its size is guarded at
+    #     runtime by truncating LOUDLY)
+    #   identity-user: USER + CONVERSATION (USER and CONVERSATION.local.md are
+    #     install-local — CI cannot see them, so the guard is runtime:
+    #     CONVERSATION degrades to a pointer naming the files in force when there
+    #     is no room, and an oversized USER itself truncates LOUDLY rather than
+    #     silently taking the part over the cliff).
     if not is_genesis_session:
+        try:
+            _ipaths = _identity_paths()
+        except Exception as exc:
+            _ipaths = None
+            if any(_in(p) for p in _IDENTITY_PARTS):
+                _emit(
+                    "## GENESIS ALERT: the identity resolver could not be loaded\n\n"
+                    f"`{type(exc).__name__}: {exc}` — every identity file is MISSING from "
+                    "this window. Tell the user; src/genesis/identity/paths.py is broken.",
+                    block="identity-error:paths.py",
+                )
+                first = False
         for _pname, _files in _IDENTITY_PARTS.items():
-            if not _in(_pname):
+            if _ipaths is None or not _in(_pname):
                 continue
             for _idx, name in enumerate(_files):
-                path = _IDENTITY_DIR / name
-                if not path.exists():
-                    continue
                 try:
-                    content = path.read_text(encoding="utf-8").strip()
+                    content = _ipaths.read_identity(name, _IDENTITY_DIR)
+                    if content is None:
+                        continue
+                    content = content.strip()
                 except (OSError, UnicodeDecodeError) as exc:
                     # One damaged file must not cost the whole part. Say WHICH
                     # file and why, in-band: an identity file that silently
@@ -942,16 +1011,25 @@ def _emit_body() -> tuple[str, str, str] | None:
                 # exists to protect.
                 # `utf16_len`, not `len`, for the same reason `emit_cost` is used
                 # beside it: this reserve is compared against a budget billed in
-                # code units. Both operands are ASCII constants today, so the two
-                # agree exactly and nothing changes now — but a reserve that
+                # code units. The pointer is generated per install (it names the
+                # files in force) but is BMP-only text, so `len` and `utf16_len`
+                # agree today; `emit_cost` keeps that true if that changes — a reserve that
                 # measures in one unit what it protects in another is the defect
                 # this file already paid for once, and leaving two of the three
                 # branches on `len` would leave the comment above true of only
                 # one of them.
                 _reserve = (
-                    emit_cost(_CONVERSATION_POINTER) + utf16_len("\n\n---\n\n")
+                    emit_cost(_conversation_pointer(_ipaths)) + utf16_len("\n\n---\n\n")
                     if _next == "CONVERSATION.md"
-                    else utf16_len(_TRUNCATION_NOTICE_TAIL)
+                    # The next file's own notice at its widest, charged like the
+                    # pointer above (emit cost plus the divider ahead of it), and
+                    # never below the fixed tail: a notice naming a local layer is
+                    # longer than the tail, which only covered the divider by slack.
+                    else max(
+                        utf16_len(_TRUNCATION_NOTICE_TAIL),
+                        emit_cost(_identity_notice(_next, _ipaths).replace("{kept}", "99999"))
+                        + utf16_len("\n\n---\n\n"),
+                    )
                     if _next
                     else 0
                 )
@@ -961,12 +1039,8 @@ def _emit_body() -> tuple[str, str, str] | None:
                     divider="" if first else "\n\n---\n\n",
                     # CONVERSATION.md is the one identity file with a pointer to
                     # fall back to; the rest are never elided, only truncated.
-                    pointer=_CONVERSATION_POINTER if name == "CONVERSATION.md" else "",
-                    notice=(
-                        f"\n\n_[{name} truncated at {{kept}} chars — the full file exceeds "
-                        f"this hook's stdout budget; read src/genesis/identity/{name} "
-                        "directly.]_"
-                    ),
+                    pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
+                    notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
                 )
                 first = False
@@ -1094,8 +1168,8 @@ def _emit_body() -> tuple[str, str, str] | None:
                 )
                 first = False
 
-        # In-flight working state (advisory): active autonomy tasks, live
-        # worktrees, and recently-touched plan files — computed fresh here
+        # In-flight working state (advisory): live sessions, active autonomy
+        # tasks, live worktrees, and recently-touched plan files — computed fresh here
         # because they change far faster than the L1 essential-knowledge
         # regeneration cadence. Folds directly UNDER Essential Knowledge with
         # NO "---" divider so it reads as session context for recollection, not
@@ -1103,7 +1177,7 @@ def _emit_body() -> tuple[str, str, str] | None:
         # the non-genesis-session branch). Writer: genesis.memory.open_loops.
         if _in("knowledge"):
             try:
-                _inflight = _load_inflight_block()
+                _inflight = _load_inflight_block(_hook_session_id)
                 for _chunk in _inflight_emission_chunks(
                     _inflight, ek_emitted=_ek_emitted, first=first
                 ):
@@ -1696,7 +1770,7 @@ def _inflight_emission_chunks(inflight: str, *, ek_emitted: bool, first: bool) -
     return chunks
 
 
-def _load_inflight_block() -> str:
+def _load_inflight_block(own_session_id: str = "") -> str:
     """Fresh in-flight working-state block for the foreground session context.
 
     Opens its own short-timeout connection (mirroring the "2.6 Codebase L0"
@@ -1718,7 +1792,10 @@ def _load_inflight_block() -> str:
 
             async with aiosqlite.connect(str(db_path), timeout=2) as db:
                 db.row_factory = aiosqlite.Row
-                return await build_inflight_block(db, repo_root=repo_root, plans_dir=plans_dir)
+                return await build_inflight_block(
+                    db, repo_root=repo_root, plans_dir=plans_dir,
+                    own_session_id=own_session_id,
+                )
 
         return asyncio.run(_run())
     except Exception:

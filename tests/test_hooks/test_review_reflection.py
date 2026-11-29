@@ -10,6 +10,7 @@ behaviours.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -48,6 +49,7 @@ def _reflection(
         f"Premise: {premise}",
         "Premise-why: the change routes around an existing helper that already exists",
         "Impossible: route every call through one checked helper and delete the rest",
+        "Alternative: none found: searched scripts/ for an existing checked helper",
         *[f"Scope: {s}" for s in scopes],
         f"Decision: {decision}",
         "Decision-why: the same mistake appears twice in two different files",
@@ -447,8 +449,10 @@ def _covered(path, head, **kw):
     kw.setdefault("round_number", 1)
     kw.setdefault("gate_lane", False)
     kw.setdefault("prior_heads", [])
+    kw.setdefault("key_rounds", {})
     kw.setdefault("acceptance", None)
     kw.setdefault("round_started", T0 - timedelta(days=3650))
+    kw.setdefault("round_records", None)
     return rr.covered_keys(str(path), head, **kw)
 
 
@@ -730,8 +734,10 @@ def _smuggled_is_a_fix(path: Path, tmp_path: Path, head: str, cwd: Path | None =
         round_number=1,
         gate_lane=False,
         prior_heads=[],
+        key_rounds={},
         acceptance=None,
         round_started=T0 - timedelta(days=3650),
+        round_records=None,
         reviewed_at={"c1": _at(0), "c2": _at(0)},
     )
     assert got == set()
@@ -1118,7 +1124,7 @@ def test_a_stray_reflection_cannot_stand_in_for_the_previous_round(repo, tmp_pat
     second = _git(path, "rev-parse", "HEAD").strip()
     decoy = _reflection(head="0" * 40, classes=("decoy class = 1",))
     _commit_reflection(path, tmp_path, decoy)
-    assert rr.previous_class_labels(str(path), [first]) == ["unchecked subprocess result"]
+    assert _labels(path, [first]) == ["unchecked subprocess result"]
     owed = _round_two(tmp_path)
     sound = "SOUND-BUT-INFERIOR"
     repeat = _reflection(head=second, premise=sound, decision="fix-instances", extra=owed)
@@ -1138,7 +1144,180 @@ def test_a_class_from_any_earlier_round_recurs(repo, tmp_path):
     _fix(path, "two\n")
     second = _git(path, "rev-parse", "HEAD").strip()
     _commit_reflection(path, tmp_path, _reflection(head=second, classes=("beta = 1",)))
-    assert sorted(rr.previous_class_labels(str(path), [first, second])) == ["alpha", "beta"]
+    assert sorted(_labels(path, [first, second])) == ["alpha", "beta"]
+
+
+def _labels(path, prior_heads):
+    return rr._class_labels(rr._log_reflections(str(path)), prior_heads)
+
+
+def _repeat_at(path, tmp_path, second, decision):
+    owed = _round_two(tmp_path)
+    text = _reflection(
+        keys=("c4",), head=second, premise="SOUND-BUT-INFERIOR", decision=decision, extra=owed
+    )
+    _commit_reflection(path, tmp_path, text)
+
+
+def test_an_answer_at_a_fix_head_counts_for_its_keys_round(repo, tmp_path):
+    """#4310, main's late-key path: a late finding c3 on round head H, answered
+    after the fix F moved the tip, so the answer names F, no round head. It
+    belongs to H by its key, so round 2 repeating its class with
+    fix-instances is refused (it was dropped from round 2's history)."""
+    path, first = repo
+    _fix(path, "fix\n")
+    fixed = _git(path, "rev-parse", "HEAD").strip()
+    _commit_reflection(path, tmp_path, _reflection(keys=("c3",), head=fixed))
+    _fix(path, "two\n")
+    second = _git(path, "rev-parse", "HEAD").strip()
+    owners = {"c3": frozenset({first}), "c4": frozenset({second})}
+    kw = dict(round_number=2, prior_heads=[first], key_rounds=owners)
+    _repeat_at(path, tmp_path, second, "fix-instances")
+    assert _covered(path, second, **kw) == set()
+    _repeat_at(path, tmp_path, second, "close-class")
+    assert _covered(path, second, **kw) == {"c4"}
+
+
+def test_an_answer_at_a_head_that_later_opens_a_round_stays_its_keys_round(repo, tmp_path):
+    """Pre-PR audit SF1: the late answer at F names F, and F's own review then
+    makes F round 2's head. The answer still answers H's key c3, so it is
+    round 1's history, and round 2 repeating its class with fix-instances is
+    refused."""
+    path, first = repo
+    _fix(path, "fix\n")
+    fixed = _git(path, "rev-parse", "HEAD").strip()
+    _commit_reflection(path, tmp_path, _reflection(keys=("c3",), head=fixed))
+    owners = {"c3": frozenset({first}), "c4": frozenset({fixed})}
+    kw = dict(round_number=2, prior_heads=[first], key_rounds=owners)
+    _repeat_at(path, tmp_path, fixed, "fix-instances")
+    assert _covered(path, fixed, **kw) == set()
+    _repeat_at(path, tmp_path, fixed, "close-class")
+    assert _covered(path, fixed, **kw) == {"c4"}
+
+
+def test_an_answer_at_a_merge_of_main_counts_for_the_held_round(repo, tmp_path):
+    """#4310, the held-round path: H's only answer names the merge of main M,
+    which is no round head. Its key c1 is H's, so its class is earlier
+    history for the round after the fix."""
+    path, first = repo
+    _git(path, "checkout", "-q", "main")
+    (path / "g.txt").write_text("main\n")
+    _git(path, "add", "g.txt")
+    _git(path, "commit", "-q", "-m", "main moves")
+    _git(path, "checkout", "-q", "feat/x")
+    _git(path, "merge", "-q", "--no-ff", "--no-edit", "main")
+    merged = _git(path, "rev-parse", "HEAD").strip()
+    _commit_reflection(path, tmp_path, _reflection(keys=("c1",), head=merged))
+    _fix(path, "two\n")
+    second = _git(path, "rev-parse", "HEAD").strip()
+    owners = {"c1": frozenset({first}), "c4": frozenset({second})}
+    _repeat_at(path, tmp_path, second, "fix-instances")
+    assert _covered(path, second, round_number=2, prior_heads=[first], key_rounds=owners) == set()
+
+
+def test_a_reflection_made_after_the_answer_is_not_its_history(repo, tmp_path):
+    """The ancestor filter now on this path too: an answer for round 1 made
+    AFTER round 2's answer is not that answer's history, so it cannot turn a
+    credited fix-instances answer into a recurrence. On the old path it did,
+    so owed can go down on an open PR; that relaxation is intended (#4133)."""
+    path, first = repo
+    _fix(path, "two\n")
+    second = _git(path, "rev-parse", "HEAD").strip()
+    _repeat_at(path, tmp_path, second, "fix-instances")
+    owners = {"c4": frozenset({second})}
+    kw = dict(round_number=2, prior_heads=[first], key_rounds=owners)
+    assert _covered(path, second, **kw) == {"c4"}
+    _commit_reflection(path, tmp_path, _reflection(head=first))
+    assert _covered(path, second, **kw) == {"c4"}
+
+
+def test_an_answer_owning_current_keys_is_not_earlier_history(repo, tmp_path):
+    """Control: a reflection naming no round head belongs to the NEWEST round
+    its keys own. With one key of round 1 and one of round 2 it is round 2's,
+    the round judged, so its class is never earlier history."""
+    path, first = repo
+    _fix(path, "two\n")
+    second = _git(path, "rev-parse", "HEAD").strip()
+    _commit_reflection(path, tmp_path, _reflection(keys=("c3", "c4"), head="0" * 40))
+    owners = {"c3": frozenset({first}), "c4": frozenset({second})}
+    _repeat_at(path, tmp_path, second, "fix-instances")
+    assert _covered(path, second, round_number=2, prior_heads=[first], key_rounds=owners) == {"c4"}
+
+
+def test_owed_from_budget_reads_the_keys_rounds_from_the_budget(repo, tmp_path):
+    """End to end on the open path: the round 1 answer at the fix F names no
+    round head; the budget's round 1 review owns its key c3, so round 2's
+    fix-instances repeat answers nothing and c4 stays owed."""
+    path, first = repo
+    _fix(path, "fix\n")
+    fixed = _git(path, "rev-parse", "HEAD").strip()
+    _commit_reflection(path, tmp_path, _reflection(keys=("c3",), head=fixed))
+    _fix(path, "two\n")
+    second = _git(path, "rev-parse", "HEAD").strip()
+    rounds = [
+        {"head": first, "reviews": [{"submitted_at": T0.isoformat(), "finding_keys": ["c3"]}]},
+        {
+            "head": second,
+            "reviews": [
+                {
+                    "submitted_at": (T0 + timedelta(minutes=5)).isoformat(),
+                    "finding_keys": ["c4"],
+                }
+            ],
+        },
+    ]
+    budget = _budget(current_head=second, count=2, open_keys=["c4"], rounds=rounds, body="")
+
+    def owed():
+        later = T0 + timedelta(hours=1)
+        return rr.owed_from_budget(str(path), budget, "o/r", 7, now=later, cutover=None)["owed"]
+
+    _repeat_at(path, tmp_path, second, "fix-instances")
+    assert owed() == ["c4"]
+    _repeat_at(path, tmp_path, second, "close-class")
+    assert owed() == []
+
+
+def test_class_history_never_counts_the_judged_reflection(repo, tmp_path):
+    """Audit note 3: a reflection owning an earlier round's key is history for
+    every later one, but never for itself."""
+    path, first = repo
+    sha = _commit_reflection(path, tmp_path, _reflection(keys=("c3",), head="0" * 40))
+    log, owners = rr._log_reflections(str(path)), {"c3": frozenset({first})}
+    kw = dict(owners=owners, cwd=str(path))
+    assert rr._class_labels(log, [first], **kw) == ["unchecked subprocess result"]
+    assert rr._class_labels(log, [first], judged=sha, **kw) == []
+    with pytest.raises(ValueError):
+        rr._class_labels(log, [first], owners=owners, judged=sha)
+
+
+def test_class_history_probes_only_rows_sharing_a_judged_class(repo, tmp_path, monkeypatch):
+    """Audit SF2: the recurring rule reads only the overlap with the judged
+    reflection's classes, so a row sharing none is skipped without a git probe."""
+    path, first = repo
+    _commit_reflection(path, tmp_path, _reflection(head=first, classes=("alpha = 1",)))
+    _commit_reflection(path, tmp_path, _reflection(head=first, classes=("beta = 1",)))
+    judged = _commit_reflection(path, tmp_path, _reflection(head=first, classes=("beta = 1",)))
+    probes = []
+    real = rr._is_ancestor
+    monkeypatch.setattr(rr, "_is_ancestor", lambda *a: probes.append(a) or real(*a))
+    log = rr._log_reflections(str(path))
+    got = rr._class_labels(log, [first], judged=judged, cwd=str(path), relevant=["beta"])
+    assert got == ["beta"] and len(probes) == 1
+
+
+def test_key_rounds_reads_round_reviews_and_joined_findings():
+    budget = {
+        "rounds": [{"head": "a" * 40, "reviews": [{"finding_keys": ["c1", 7]}]}],
+        "findings": [
+            {"keys": ["c2"], "round_head": "b" * 40},
+            {"keys": ["c3"], "round_head": None},
+        ],
+    }
+    assert rr.key_rounds(budget) == {
+        "c1": frozenset({"a" * 40}),
+        "c2": frozenset({"b" * 40}),
+    }
 
 
 def test_an_invalid_or_content_reflection_adds_no_previous_class(repo, tmp_path):
@@ -1150,7 +1329,7 @@ def test_an_invalid_or_content_reflection_adds_no_previous_class(repo, tmp_path)
     _commit_reflection(path, tmp_path, draft)
     content = _reflection(head=first, classes=("loaded = 1",))
     _commit_reflection(path, tmp_path, content, empty=False)
-    assert rr.previous_class_labels(str(path), [first]) == []
+    assert _labels(path, [first]) == []
 
 
 def test_a_control_byte_in_the_prose_cannot_hide_an_escalation(repo, tmp_path):
@@ -1237,7 +1416,7 @@ def test_only_reflection_commits_count_toward_the_cap(repo, tmp_path, monkeypatc
     for n in range(5):
         _git(path, "commit", "-q", "--allow-empty", "-m", f"ordinary {n}")
     _commit_reflection(path, tmp_path, _reflection(head=head))
-    assert rr.previous_class_labels(str(path), [head]) == ["unchecked subprocess result"]
+    assert _labels(path, [head]) == ["unchecked subprocess result"]
 
 
 def test_git_replace_cannot_swap_out_a_fix(repo, tmp_path):
@@ -1267,7 +1446,7 @@ def test_the_previous_round_combines_every_reflection_on_its_head(repo, tmp_path
     _commit_reflection(path, tmp_path, one)
     _commit_reflection(path, tmp_path, two)
     _fix(path, "fix\n")
-    labels = rr.previous_class_labels(str(path), [first])
+    labels = _labels(path, [first])
     assert sorted(labels) == ["alpha", "beta"]
 
 
@@ -1280,10 +1459,10 @@ def test_previous_classes_come_only_from_the_named_earlier_heads(repo, tmp_path)
     _git(path, "checkout", "-q", "feat/x")
     _git(path, "rebase", "-q", "main")
     head = _git(path, "rev-parse", "HEAD").strip()
-    assert rr.previous_class_labels(str(path), [head]) == []
+    assert _labels(path, [head]) == []
     _commit_reflection(path, tmp_path, _reflection(head="b" * 40, classes=("old class = 1",)))
     _commit_reflection(path, tmp_path, _reflection(head=head, classes=("this round = 1",)))
-    assert rr.previous_class_labels(str(path), ["b" * 40]) == ["old class"]
+    assert _labels(path, ["b" * 40]) == ["old class"]
 
 
 def test_cited_audit_evidence_is_checked(repo, tmp_path):
@@ -2067,8 +2246,10 @@ def test_unreadable_git_is_refused_never_nothing_owed(tmp_path):
             round_number=1,
             gate_lane=False,
             prior_heads=[],
+            key_rounds={},
             acceptance=None,
             round_started=T0,
+            round_records=None,
         )
 
 
@@ -2086,6 +2267,133 @@ def test_validate_exit_codes(tmp_path):
     assert rr.main(["validate", str(bad)]) == 1
     assert rr.main(["validate", str(tmp_path / "absent.md")]) == 2
     assert rr.main(["validate", str(binary)]) == 2
+
+
+# -- the Alternative line (spec 5.8) ------------------------------------------
+
+_ALT = "Alternative: none found: searched scripts/ for an existing checked helper\n"
+_CUT = "2026-11-23T00:00:00+00:00"
+_BEFORE = datetime(2026, 11, 22, 23, 59, tzinfo=UTC)
+_AFTER = datetime(2026, 11, 23, 0, 0, tzinfo=UTC)
+
+
+def test_the_shipped_alternative_cutover():
+    assert rr.ALTERNATIVE_CUTOVER_ISO == _CUT
+
+
+@pytest.mark.parametrize(
+    "made_at, lacks_line, fixes_now, owed",
+    [
+        (_BEFORE, True, True, False),  # acceptance 8: committed before, no line, valid
+        (_AFTER, True, True, True),  # at the cutover itself it is owed
+        (_AFTER, False, True, False),
+        (_AFTER, True, False, False),  # no fix-now: nothing to name
+        ("2026-11-24T00:00:00Z", True, True, True),  # the ISO form a commit log gives
+    ],
+)
+def test_alternative_problem(made_at, lacks_line, fixes_now, owed):
+    keys = ("c1", "c2")
+    dispositions = None if fixes_now else [f"Disposition: {k} file issue=#12" for k in keys]
+    text = _reflection(keys, dispositions=dispositions)
+    if lacks_line:
+        text = text.replace(_ALT, "")
+    parsed = rr.parse(text)
+    assert parsed.ok, parsed.problems  # the grammar never requires the line
+    problem = rr.alternative_problem(parsed, made_at, cutover=_CUT)
+    assert (problem == rr.ALTERNATIVE_MISSING) is owed
+
+
+@pytest.mark.parametrize("made_at", [None, "not a time", datetime(2026, 11, 24)])
+def test_an_absent_or_unreadable_time_is_judged_as_now(made_at):
+    """None (a reflection being committed), an unreadable time and a naive one
+    all mean now: owed when the cutover is past, not before it. The cutovers
+    sit far from the wall clock either way, so the test never flips by date."""
+    parsed = rr.parse(_reflection().replace(_ALT, ""))
+    assert rr.alternative_problem(parsed, made_at, cutover="2026-01-01T00:00:00+00:00")
+    assert rr.alternative_problem(parsed, made_at, cutover="2099-01-01T00:00:00+00:00") is None
+
+
+def test_an_unreadable_cutover_owes_the_line():
+    parsed = rr.parse(_reflection().replace(_ALT, ""))
+    assert rr.alternative_problem(parsed, _BEFORE, cutover="garbage") == rr.ALTERNATIVE_MISSING
+
+
+def test_no_cutover_owes_the_line_never():
+    parsed = rr.parse(_reflection().replace(_ALT, ""))
+    assert rr.alternative_problem(parsed, _AFTER, cutover=None) is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Alternative: none found",  # names no search
+        "Alternative: None found anywhere at all",  # any case
+        "Alternative: NONE FOUND: searched x y z",
+        "Alternative: nothing found in scripts/",
+        "Alternative: n/a - no helper exists",
+        "Alternative: N/A, nothing like it",
+        "Alternative: none found, searched scripts/",  # the one spelling is ': searched'
+        "Alternative: none found: searched",
+        "Alternative: none found: searched x",  # under the 10-character floor
+        "Alternative: short",
+        "Alternative:  leading space here",
+    ],
+)
+def test_an_alternative_line_out_of_grammar_is_refused(line):
+    parsed = rr.parse(_reflection().replace(_ALT, line + "\n"))
+    assert any(
+        "not a recognised field" in p and "'none found: searched <what>'" in p
+        for p in parsed.problems
+    ), parsed.problems
+
+
+def test_the_none_found_form_reaches_the_300_character_cap():
+    head = "Alternative: "
+    for length, ok in ((300, True), (301, False)):
+        value = "none found: searched " + "x" * (length - 21)
+        assert len(value) == length
+        assert bool(rr.FIELDS["Alternative"][0].match(head + value)) is ok
+
+
+def test_a_named_alternative_that_merely_contains_none_parses():
+    text = _reflection().replace(_ALT, "Alternative: rr._run, which leaves none unchecked\n")
+    assert rr.parse(text).ok
+
+
+def test_every_shared_reflection_builder_carries_the_line():
+    """Each shared fixture builder in the reflection test files passes the rule
+    with the cutover in the past, so no suite turns red on the cutover date."""
+    from tests.test_hooks import test_reflection_gate as gate_t
+    from tests.test_hooks import test_review_late as late_t
+
+    past = "2026-01-01T00:00:00+00:00"
+    for text in (_reflection(), late_t._block(["c9"], HEAD), gate_t._reflection(HEAD)):
+        parsed = rr.parse(text)
+        assert parsed.ok and any(d.kind == "fix-now" for d in parsed.dispositions.values())
+        assert rr.alternative_problem(parsed, None, cutover=past) is None
+
+
+def test_two_alternative_lines_are_refused():
+    parsed = rr.parse(_reflection().replace(_ALT, _ALT + "Alternative: review_late.py's checked helper\n"))
+    assert "'Alternative:' appears 2 times (at most 1)" in parsed.problems
+
+
+def test_a_named_alternative_parses():
+    text = _reflection().replace(_ALT, "Alternative: rr._run already checks every git call's exit\n")
+    parsed = rr.parse(text)
+    assert parsed.ok and parsed.alternative == "rr._run already checks every git call's exit"
+
+
+def test_validate_judges_the_alternative_line_at_its_time(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(rr, "ALTERNATIVE_CUTOVER_ISO", _CUT)
+    lacking = tmp_path / "lacking.md"
+    lacking.write_text(_reflection().replace(_ALT, ""))
+    after = "2099-01-01T00:00:00+00:00"
+    assert rr.main(["validate", str(lacking), "--round", "1", "--at", after]) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == f"- {rr.ALTERNATIVE_MISSING}"  # first: the gate keeps five
+    assert rr.main(["validate", str(lacking), "--round", "1", "--at", "2026-01-01T00:00:00Z"]) == 0
+    assert rr.main(["validate", str(lacking), "--at", "not a time"]) == 2
 
 
 def test_an_unexpected_error_in_status_is_cannot_check_not_invalid(monkeypatch):
@@ -2165,3 +2473,144 @@ def test_a_complete_round_names_no_round_head():
     open there is no head-owned round to name."""
     got = rr.owed_state(_budget(round_state="complete"), [], now=T0)
     assert got["round_head"] is None and got["owed"] == []
+
+
+@pytest.mark.parametrize("key,citation", [("c1", "reply=9"), ("r20:2", "comment=9"), ("i30", "comment=9")])
+def test_no_defect_grammar_retains_typed_disposition(key, citation):
+    parsed = rr.parse(_reflection(keys=[key], decision="acknowledge",
+                                 dispositions=[f"Disposition: {key} no-defect {citation}"]))
+    assert parsed.ok, parsed.problems
+    assert parsed.dispositions[key].kind == "no-defect"
+    assert parsed.dispositions[key].citation == 9
+
+
+@pytest.mark.parametrize("key,citation", [("c1", "comment=9"), ("r20:2", "reply=9"), ("i30", "reply=9")])
+def test_no_defect_citation_kind_matches_finding(key, citation):
+    assert not rr.parse(_reflection(keys=[key], dispositions=[f"Disposition: {key} no-defect {citation}"])).ok
+
+
+def test_acknowledge_cannot_cover_a_fix_or_filed_issue():
+    assert not rr.parse(_reflection(decision="acknowledge")).ok
+
+
+@pytest.mark.parametrize("key", ["c1", "r20:2", "i30"])
+@pytest.mark.parametrize("fault", [None, "author", "pr", "target", "empty", "future", "unreadable", "missing", "crlf", "case"])
+def test_no_defect_coverage_validates_cited_record(repo, tmp_path, monkeypatch, key, fault):
+    path, head = repo
+    kind = "reply" if key.startswith("c") else "comment"
+    _commit_reflection(path, tmp_path, _reflection(keys=[key], head=head, decision="acknowledge",
+        dispositions=[f"Disposition: {key} no-defect {kind}=9"]))
+    record = dict(id=9, author_association="OWNER", created_at="2026-01-01T00:00:00Z",
+                  updated_at="2026-01-01T00:00:00Z", body=f"No-defect: {key}\nEvidence: existing behavior is correct.",
+                  in_reply_to_id=1, pull_request_url="https://api.github.com/repos/o/r/pulls/8",
+                  issue_url="https://api.github.com/repos/o/r/issues/8")
+    if fault == "author":
+        record["author_association"] = "CONTRIBUTOR"
+    if fault == "pr":
+        record["pull_request_url"] += "9"
+        record["issue_url"] += "9"
+    if fault == "target":
+        record["in_reply_to_id"] = 2
+        record["body"] = "No-defect: i99\nEvidence: unrelated"
+    if fault == "empty":
+        record["body"] = "" if key.startswith("c") else f"No-defect: {key}\n"
+    if fault == "future":
+        record["updated_at"] = "2099-01-01T00:00:00Z"
+    if fault == "crlf":
+        record["body"] = record["body"].replace("\n", "\r\n")
+    if fault == "case":
+        record["pull_request_url"] = record["pull_request_url"].replace("o/r/", "O/R/")
+        record["issue_url"] = record["issue_url"].replace("o/r/", "O/R/")
+    original = rr._run
+    calls = []
+    def run(argv, **kwargs):
+        if argv[0] != "gh":
+            return original(argv, **kwargs)
+        calls.append(argv)
+        if fault == "missing":
+            return 1, json.dumps({"message": "Not Found", "status": "404"}), ""
+        return (1, "", "unavailable") if fault == "unreadable" else (0, json.dumps(record), "")
+    monkeypatch.setattr(rr, "_run", run)
+    if fault == "unreadable":
+        with pytest.raises(rr.Refused):
+            _covered(path, head, repo="o/r", number=8)
+    else:
+        assert _covered(path, head, repo="o/r", number=8) == ({key} if fault in (None, "crlf", "case") else set())
+    assert len(calls) == 1
+
+
+def test_superseded_normal_citation_is_not_fetched(repo, tmp_path, monkeypatch):
+    path, head = repo
+    for citation in (8, 9):
+        _commit_reflection(path, tmp_path, _reflection(keys=["c1"], head=head,
+            dispositions=[f"Disposition: c1 no-defect reply={citation}"]))
+    record = dict(id=9, author_association="OWNER", in_reply_to_id=1, body="Already covered.",
+                  pull_request_url="https://api.github.com/repos/o/r/pulls/8",
+                  created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z")
+    original = rr._run
+    calls = []
+    def run(argv, **kw):
+        if argv[0] != "gh":
+            return original(argv, **kw)
+        calls.append(argv[-1])
+        if argv[-1].endswith("/8"):
+            return 1, "", "unavailable superseded citation"
+        return 0, json.dumps(record), ""
+    monkeypatch.setattr(rr, "_run", run)
+    assert _covered(path, head, repo="o/r", number=8) == {"c1"}
+    assert calls == ["repos/o/r/pulls/comments/9"]
+
+
+def test_open_coverage_applies_the_past_round_four_rules_under_the_heads_round(
+    repo, tmp_path, monkeypatch
+):
+    """Open coverage judges the reflection under the round of the head it
+    names (``round_records[head]``): round 5, no floor finding, so a fix-now of
+    its keys credits nothing; with the rules off it credits both."""
+    import review_past_terminal as pt
+
+    path, head = repo
+    # The PR-wide lines are present, so only the head's own round (E) refuses.
+    lines = (
+        "Prediction: merges at round 6 because the class is closed in one place",
+        "Confidence: 97% falsified-by any new finding in that class",
+        "Prediction-held: no the last round drew a minor finding again",
+    )
+    _commit_reflection(path, tmp_path, _reflection(head=head, extra=lines))
+    opened = T0 - timedelta(days=3)
+    record = pt.RoundRecord(head, 5, opened, ((opened, False, "c1"), (opened, False, "c2")))
+    records = {head: record}
+    for i in range(1, 5):
+        records[f"{i:040x}"] = pt.RoundRecord(f"{i:040x}", i, opened - timedelta(hours=i), ())
+    monkeypatch.setattr(pt, "PAST_TERMINAL_CUTOVER_ISO", (opened - timedelta(days=1)).isoformat())
+    assert _covered(path, head, round_records=records) == set()
+    assert _covered(path, head, round_records=None) == {"c1", "c2"}
+
+
+def test_the_production_open_coverage_path_passes_the_round_records(
+    repo, tmp_path, monkeypatch
+):
+    """``_open_covered`` (what ``owed_from_budget`` calls) hands coverage the
+    budget's round records; with the head's round at 5 and no floor finding a
+    fix-now credits nothing, and without records it credits both keys."""
+    import review_past_terminal as pt
+
+    path, head = repo
+    lines = (
+        "Prediction: merges at round 6 because the class is closed in one place",
+        "Confidence: 97% falsified-by any new finding in that class",
+        "Prediction-held: no the last round drew a minor finding again",
+    )
+    _commit_reflection(path, tmp_path, _reflection(head=head, extra=lines))
+    opened = T0 - timedelta(days=3)
+    records = {head: pt.RoundRecord(head, 5, opened, ((opened, False, "c1"), (opened, False, "c2")))}
+    for i in range(1, 5):
+        records[f"{i:040x}"] = pt.RoundRecord(f"{i:040x}", i, opened - timedelta(hours=i), ())
+    monkeypatch.setattr(pt, "PAST_TERMINAL_CUTOVER_ISO", (opened - timedelta(days=1)).isoformat())
+    budget = {"rounds": [], "current_head": head}
+    # Round 1 for the grammar (no evidence owed); the records place it at 5.
+    state = {"head": head, "round": 1, "gate_lane": False, "round_started": T0 - timedelta(days=3650)}
+    monkeypatch.setattr(rr, "_round_records", lambda b: records)
+    assert rr._open_covered(str(path), budget, state, None) == set()
+    monkeypatch.setattr(rr, "_round_records", lambda b: None)
+    assert rr._open_covered(str(path), budget, state, None) == {"c1", "c2"}

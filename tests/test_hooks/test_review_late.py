@@ -13,6 +13,7 @@ the fix-time rule are git behaviours.
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import subprocess
 import sys
@@ -96,6 +97,7 @@ def _block(keys, head, *, extra=()):
         "Premise: LEAD",
         "Premise-why: the change routes around an existing helper that already exists",
         "Impossible: route every call through one checked helper and delete the rest",
+        "Alternative: none found: searched scripts/ for an existing checked helper",
         "Scope: covered: the key round-trips (tests/test_x.py)",
         "Decision: close-class",
         "Decision-why: the same mistake appears twice in two different files",
@@ -318,8 +320,8 @@ def test_rounds_are_numbered_by_when_they_opened_not_by_list_order():
     budget = _produce(commits, [_rv(right, _at(0), 2), _rv(left, _at(10), 1)], current=left)
     assert [r["head"] for r in budget["rounds"]] == [left, right]  # list order: commits
     later = T0 + timedelta(hours=1)
-    assert rl.round_context(budget, right, later) == rl.RoundContext(1, _at(0), ())
-    assert rl.round_context(budget, left, later) == rl.RoundContext(2, _at(10), (right,))
+    assert rl.round_context(budget, right, later) == rl.RoundContext(1, _at(0), (), right)
+    assert rl.round_context(budget, left, later) == rl.RoundContext(2, _at(10), (right,), left)
     # As of a time before it opened, a round has no context yet.
     assert rl.round_context(budget, left, T0 + timedelta(minutes=5)) is None
     assert rl.round_context(budget, H5, later) is None
@@ -337,8 +339,8 @@ def test_a_non_primary_pre_cutover_review_is_no_legacy_opening():
     ]
     budget = _produce(_dag(H1, H2), reviews, current=H2)
     later = T0 + timedelta(hours=1)
-    assert rl.round_context(budget, H1, later) == rl.RoundContext(1, old.isoformat(), ())
-    assert rl.round_context(budget, H2, later) == rl.RoundContext(2, _at(0), (H1,))
+    assert rl.round_context(budget, H1, later) == rl.RoundContext(1, old.isoformat(), (), H1)
+    assert rl.round_context(budget, H2, later) == rl.RoundContext(2, _at(0), (H1,), H2)
 
 
 def test_an_untimed_legacy_round_sorts_before_every_post_cutover_round():
@@ -356,7 +358,7 @@ def test_an_untimed_legacy_round_sorts_before_every_post_cutover_round():
     budget = _produce(_dag(H1, H2, H3), reviews, current=H3)
     assert budget["rounds"][0]["opened_at"] is None
     later = T0 + timedelta(hours=1)
-    assert rl.round_context(budget, H2, later) == rl.RoundContext(2, _at(0), (H1,))
+    assert rl.round_context(budget, H2, later) == rl.RoundContext(2, _at(0), (H1,), H2)
     assert rl.round_context(budget, H1, later) is None
     assert _owed(budget, fix=None)["owed"] == ["c9"]
     # A late key of the untimed round itself cannot be placed: unknown.
@@ -586,6 +588,94 @@ def test_round_zero_still_refuses_an_escalating_reflection(pr, tmp_path):
     escalating = _block(["c9"], fix).replace("Escalate: no", "Escalate: yes")
     _reflect(path, tmp_path, escalating, T0 + timedelta(minutes=120))
     assert _credit(path, budget) == set()
+
+
+_NO_ALTERNATIVE = "Alternative: none found: searched scripts/ for an existing checked helper\n"
+
+
+@pytest.mark.parametrize("round_zero", [True, False])
+@pytest.mark.parametrize("committed_after_cutover", [True, False])
+def test_a_fix_now_answer_owes_its_alternative_line_from_the_cutover(
+    pr, tmp_path, monkeypatch, round_zero, committed_after_cutover
+):
+    """Spec 5.8 and acceptance 8: a fix-now reflection committed at or after
+    ``ALTERNATIVE_CUTOVER_ISO`` without an ``Alternative:`` line answers nothing,
+    in round 0 as in a round of its own; one committed before it still does,
+    judged by its commit time, never by the time coverage runs."""
+    path, base, head, fix = pr
+    if round_zero:
+        budget = _round_zero(path, base, head, fix)
+    else:
+        budget = _late_budget(path, base, fix, [_rv(head, _at(0), 1), _rv(head, _at(90), 9)])
+    made = T0 + timedelta(minutes=120)
+    cut = made - timedelta(minutes=1) if committed_after_cutover else made + timedelta(minutes=1)
+    monkeypatch.setattr(rr, "ALTERNATIVE_CUTOVER_ISO", cut.isoformat())
+    text = _block(["c9"], fix).replace(_NO_ALTERNATIVE, "")
+    assert "Alternative:" not in text
+    _reflect(path, tmp_path, text, made)
+    assert _credit(path, budget) == (set() if committed_after_cutover else {"c9"})
+
+
+def test_a_fix_now_answer_with_its_alternative_line_is_credited_after_the_cutover(
+    pr, tmp_path, monkeypatch
+):
+    path, base, head, fix = pr
+    budget = _round_zero(path, base, head, fix)
+    monkeypatch.setattr(rr, "ALTERNATIVE_CUTOVER_ISO", T0.isoformat())
+    _reflect(path, tmp_path, _block(["c9"], fix), T0 + timedelta(minutes=120))
+    assert _credit(path, budget) == {"c9"}
+
+
+def test_round_zero_applies_the_past_round_four_rules_about_the_whole_pr(
+    pr, tmp_path, monkeypatch
+):
+    """Spec item 7 (#4396's open row): a round-0 answer on a PR past round 4
+    under the rules owes the Prediction lines like any fix-now."""
+    import review_past_terminal as pt
+
+    path, base, head, fix = pr
+    budget = _round_zero(path, base, head, fix)
+    placed = {
+        f"{i:040x}": pt.RoundRecord(
+            f"{i:040x}", i, T0 - timedelta(hours=10 - i), ((T0, False, f"c{i}"),)
+        )
+        for i in range(1, 5)
+    }
+    monkeypatch.setattr(pt, "PAST_TERMINAL_CUTOVER_ISO", (T0 - timedelta(days=1)).isoformat())
+    monkeypatch.setattr(rr, "_round_records", lambda b: placed)
+    _reflect(path, tmp_path, _block(["c9"], fix), T0 + timedelta(minutes=120))
+    assert _credit(path, budget) == set()
+    lines = [
+        "Prediction: merges at round 5 because the class is closed in one place",
+        "Confidence: 97% falsified-by any new finding in that class",
+    ]
+    _reflect(path, tmp_path, _block(["c9"], fix, extra=lines), T0 + timedelta(minutes=130))
+    assert _credit(path, budget) == {"c9"}
+
+
+def test_a_late_key_is_judged_under_its_own_rounds_record(pr, tmp_path, monkeypatch):
+    """A late finding on round head H is judged under H's record, found by H
+    (``RoundContext.round_head``): H is round 5 with no floor finding, so a
+    fix-now of c9 credits nothing, even with the Prediction lines."""
+    import review_past_terminal as pt
+
+    path, base, head, fix = pr
+    budget = _late_budget(path, base, fix, [_rv(head, _at(0), 1), _rv(head, _at(90), 9)])
+    opened = T0 - timedelta(hours=1)
+    placed = {head: pt.RoundRecord(head, 5, opened, ((opened, False, "c1"), (T0 + timedelta(minutes=90), False, "c9")))}
+    for i in range(1, 5):
+        placed[f"{i:040x}"] = pt.RoundRecord(f"{i:040x}", i, opened - timedelta(hours=i), ())
+    monkeypatch.setattr(pt, "PAST_TERMINAL_CUTOVER_ISO", (T0 - timedelta(days=1)).isoformat())
+    monkeypatch.setattr(rr, "_round_records", lambda b: placed)
+    lines = [
+        "Prediction: merges at round 6 because the class is closed in one place",
+        "Confidence: 97% falsified-by any new finding in that class",
+        "Prediction-held: no the last round drew a minor finding again",
+    ]
+    _reflect(path, tmp_path, _block(["c9"], fix, extra=lines), T0 + timedelta(minutes=120))
+    assert _credit(path, budget) == set()
+    monkeypatch.setattr(rr, "_round_records", lambda b: None)
+    assert _credit(path, budget) == {"c9"}
 
 
 def test_unknown_ancestry_credits_nothing(pr, tmp_path):
@@ -1284,6 +1374,30 @@ def test_a_reflection_merged_in_after_the_answer_never_counts(pr, tmp_path):
     assert _credit(path, budget) == set()
 
 
+def test_a_reflection_naming_no_round_head_counts_for_its_keys_round(pr, tmp_path):
+    """#4310: a round-1 answer naming G (no round head, as an answer after a
+    fix or at a merge of main must) belongs to the round of its key c1, so its
+    class is earlier history and the round-2 fix-instances answer is refused.
+    It used to count only when its head was a round head, so it was dropped."""
+    path, base, head, fix = pr
+    budget, second, answer = _two_round_answer(path, tmp_path, base, head, fix)
+    _reflect(path, tmp_path, _block(["c1"], second), T0 + timedelta(minutes=116))
+    _reflect(path, tmp_path, answer, T0 + timedelta(minutes=120))
+    assert _credit(path, budget) == set()
+
+
+def test_a_correction_in_the_same_round_is_not_earlier_history(pr, tmp_path):
+    """Plan BLOCKER 1: a first answer to round 2's key c9 that fails its full
+    check (no premise evidence) belongs to round 2, the round being judged, so
+    its class never makes the corrected second answer a recurrence."""
+    path, base, head, fix = pr
+    budget, second, answer = _two_round_answer(path, tmp_path, base, head, fix)
+    first_try = _block(["c9"], second).replace("Decision: close-class", "Decision: fix-instances")
+    _reflect(path, tmp_path, first_try, T0 + timedelta(minutes=116))
+    _reflect(path, tmp_path, answer, T0 + timedelta(minutes=120))
+    assert _credit(path, budget) == {"c9"}
+
+
 def test_an_unreadable_ancestry_probe_refuses(monkeypatch):
     """S3: git's exit 0 is an ancestor, 1 is not; anything else is unknown."""
     monkeypatch.setattr(rr, "_run", lambda argv, cwd=None: (128, "", "fatal"))
@@ -1357,3 +1471,47 @@ def test_status_never_lets_the_open_rounds_coverage_clear_a_late_key(pr, monkeyp
     monkeypatch.setattr(rr, "covered_keys", lambda *a, **k: {"c2", "c9"})
     monkeypatch.setattr(rl, "covered_late_keys", lambda *a, **k: set())
     assert rr.status(str(path), now=T0, cutover=CUT)["owed"] == ["c9"]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_round_zero_no_defect_validates_the_reply(pr, tmp_path, monkeypatch, valid):
+    import json
+    path, base, head, fix = pr
+    budget = _round_zero(path, base, head, fix)
+    body = _block(["c9"], fix).replace("Disposition: c9 fix-now test=1", "Disposition: c9 no-defect reply=99")
+    _reflect(path, tmp_path, body, T0 + timedelta(minutes=120))
+    record = dict(id=99, in_reply_to_id=9, author_association="OWNER" if valid else "NONE",
+                  pull_request_url="https://api.github.com/repos/o/r/pulls/8", body="The existing path covers this.",
+                  created_at=_at(100), updated_at=_at(100))
+    original = rr._run
+    def run(argv, **kw):
+        return (0, json.dumps(record), "") if argv[0] == "gh" else original(argv, **kw)
+    monkeypatch.setattr(rr, "_run", run)
+    late = rl.late_findings(budget, CUT, rl.fix_time_reader(str(path), str(budget["current_head"])))
+    assert rl.covered_late_keys(str(path), budget, late, gate_lane=False, acceptance=None,
+                                repo="o/r", number=8) == ({"c9"} if valid else set())
+
+
+def test_superseded_late_citation_is_not_fetched(pr, tmp_path, monkeypatch):
+    path, base, head, fix = pr
+    budget = _round_zero(path, base, head, fix)
+    for citation, minute in ((98, 110), (99, 120)):
+        body = _block(["c9"], fix).replace("Disposition: c9 fix-now test=1", f"Disposition: c9 no-defect reply={citation}")
+        _reflect(path, tmp_path, body, T0 + timedelta(minutes=minute))
+    record = dict(id=99, in_reply_to_id=9, author_association="OWNER", body="Already covered.",
+                  pull_request_url="https://api.github.com/repos/o/r/pulls/8",
+                  created_at=_at(100), updated_at=_at(100))
+    original = rr._run
+    calls = []
+    def run(argv, **kw):
+        if argv[0] != "gh":
+            return original(argv, **kw)
+        calls.append(argv[-1])
+        if argv[-1].endswith("/98"):
+            return 1, "", "unavailable superseded citation"
+        return 0, json.dumps(record), ""
+    monkeypatch.setattr(rr, "_run", run)
+    late = rl.late_findings(budget, CUT, rl.fix_time_reader(str(path), str(budget["current_head"])))
+    assert rl.covered_late_keys(str(path), budget, late, gate_lane=False, acceptance=None,
+                                repo="o/r", number=8) == {"c9"}
+    assert calls == ["repos/o/r/pulls/comments/99"]

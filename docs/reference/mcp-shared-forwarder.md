@@ -51,9 +51,10 @@ restart policy; this adds no hot-reload or credential-rotation command.
 
 The qualified SDK owns JSON framing, request correlation and HTTP transport. Raw
 admission and strict UTF-8 run before its decoder, preserving the shared edge's
-duplicate-field, unsafe-ID and task-augmentation refusals. Integer/string IDs
-remain unchanged in both directions. Valid payload values and nested metadata
-are forwarded; optional empty/null fields and trace propagation follow SDK
+duplicate-field, unsafe-ID and task-augmentation refusals. The forwarder preserves
+integer and string request IDs and trusts its configured loopback service to return
+reply IDs that correspond to the originating requests. Valid payload values and
+nested metadata are forwarded. Optional empty/null fields and trace propagation follow SDK
 normalization rather than a byte-identical framing promise.
 
 Legacy initialization uses one completion/outcome gate while the receive loop
@@ -98,12 +99,12 @@ legacy courtesy cancellation to arrive. That attempt reads the existing service
 `shutdown_grace_s`; zero gives no delivery confirmation. Failed cleanup does not
 claim the remote session was deleted. Remote idle expiry remains server-owned.
 
-For native POSIX pipes, nonblocking output and explicit stdio cancellation let
-EOF retire a frontend whose stdout reader stays open but stops consuming. A
-partially written final frame may be abandoned after input ends. This is not a
-guarantee of a complete reply to a departed caller or cancellability of a stalled
-host kernel/storage operation. SDK fd0/fd1 claim/diversion helpers are pinned
-compatibility seams; their original blocking state and descriptors are restored.
+For native POSIX pipes, nonblocking I/O lets EOF retire a frontend whose stdout
+reader stops consuming. Transport cancellation also retires an idle stdin read
+after stdout closes. A partially written final frame may be abandoned after
+input ends. Stalled kernel or storage operations remain outside this guarantee.
+The pinned SDK supplies the fd0/fd1 claim and diversion helpers. Cleanup restores
+the original blocking flags before releasing both descriptors.
 Raw refusal writes belong to the existing task group so they cannot stop the
 input reader from seeing EOF behind a full output pipe. This bounds their
 lifetime; it adds no numeric client task-admission limit.

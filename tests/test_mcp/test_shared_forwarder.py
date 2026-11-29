@@ -4,6 +4,7 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 
 # isort: split
 import asyncio
+import io
 import json
 import signal
 import sys
@@ -342,6 +343,31 @@ async def test_full_output_pipe_does_not_block_eof(tmp_path, service, era, inval
 
 
 @pytest.mark.parametrize("service", ["health"])
+async def test_closed_output_retires_frontend_with_stdin_open(tmp_path, service, shared_install):
+    async with synthetic(tmp_path, shared_install) as (start_backend, start_frontend):
+        await start_backend()
+        frontend = await start_frontend()
+        await initialize(frontend, LEGACY)
+        stdout = frontend._transport.get_pipe_transport(1)
+        assert stdout is not None
+        stdout.close()
+        await send(frontend, call(1, "seed", LEGACY))
+        assert not frontend.stdin.is_closing()
+        await asyncio.wait_for(frontend.wait(), 5)
+
+
+async def test_input_reader_preserves_line_boundaries_across_reads(tmp_path):
+    from genesis.mcp.shared_client._stdio import _pipe_lines
+
+    payload = b"one\r\n\n" + b"x" * 130_000 + b"\nunterminated"
+    source = tmp_path / "input"
+    source.write_bytes(payload)
+    with source.open("rb") as stream:
+        received = [line async for line in _pipe_lines(stream.fileno())]
+    assert received == io.BytesIO(payload).readlines()
+
+
+@pytest.mark.parametrize("service", ["health"])
 @pytest.mark.parametrize("grace", [0, .25])
 async def test_hung_delete_obeys_configured_grace(tmp_path, service, grace, shared_install):
     path = Path(shared_install.env["GENESIS_HOME"]) / "config/mcp_shared.json"
@@ -356,9 +382,11 @@ async def test_hung_delete_obeys_configured_grace(tmp_path, service, grace, shar
         await send(frontend, call(1, "seed", LEGACY))
         assert (await receive(frontend))["result"]["structuredContent"]["seed"] == 7
         frontend.stdin.close()
-        assert await asyncio.wait_for(frontend.wait(), 10) == 0
+        assert await asyncio.wait_for(frontend.wait(), 3 + grace) == 0
         if grace:
             await observed(tmp_path, "delete-entered")
+        else:
+            assert not any(row["event"] == "delete-entered" for row in effects(tmp_path))
 
 
 @pytest.mark.parametrize("service", ["health"])

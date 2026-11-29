@@ -9,11 +9,19 @@ body, so this hook asks for it at the one moment it is cheap.
 
 PreToolUse: Bash. It BLOCKS (stderr + exit 2) a foreground ``gh issue create`` (or
 its alias ``new``) when the server gate's own rule, ``premise_gate.owed_answers``,
-says the body owes answers: the six ``## Premise checks`` answers for a work issue,
-the five ``## Verification`` answers for one labelled ``bug``. The block names the
+says the body owes answers: the ``## Premise checks`` answers for a work issue (the
+six, or the nine-item form's Problem block; ``premise_gate.premise_gaps``),
+the five ``## Verification`` answers for one labelled ``bug`` and created before
+``FORM_EPOCH`` (the hook stamps the current time, so from the epoch a ``bug``
+create owes the Problem block too). The block names the
 missing section and numbers, shows the format, and points at ``python3
-scripts/premise_gate.py check <number>``. It asks for work, never for approval, so
-the agent can satisfy it alone.
+scripts/premise_gate.py check <number>``. It also BLOCKS a body with no summary
+ahead of its form, ``premise_gate.summary_short``: fewer than ``SUMMARY_MIN_CHARS``
+characters of rendered prose before its ``## Premise checks`` or ``##
+Verification`` section (owner, 2026-11-20: an issue opens with a plain-words
+summary; the form supports it). A bug-form body is exempt and an unparseable one
+passes, as on the server, which labels the same bodies ``summary-missing``. It
+asks for work, never for approval, so the agent can satisfy it alone.
 
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
 ``needs_user.is_dispatched`` reads) exits 0 before anything else runs, a broken
@@ -46,7 +54,8 @@ of these hold:
   remote``/``git config``/``gh repo`` step, or a wrapper before ``gh`` each make
   the target unknown; an earlier function or alias definition makes ``gh`` itself
   unknown;
-* the body is known: ``--body-file`` beats ``--body`` and the last of each wins (as
+* the body is known, by the rules in ``pr_body_reader``, a module other gates
+  can share: ``--body-file`` beats ``--body`` and the last of each wins (as
   gh reads them). A file is read only if it is regular, at most 256 KB (a bound on
   the READ; GitHub's own body limit fits) and UTF-8, the raw command has no
   ``<(``/``>(``, and either the create is the command's FIRST step or every earlier
@@ -116,9 +125,7 @@ import io
 import json
 import os
 import re
-import shlex
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -166,17 +173,6 @@ _PREFILTER = (
 _DEGRADED_GATED = r"\bissue\s+(?:create|new)\b"
 #: A heredoc opener (`<<`, `<<-`), never a here-string (`<<<`).
 _HEREDOC_OPENER = re.compile(r"(?<!<)<<(?!<)")
-#: The `"$(cat <<'EOF'` idiom's value as the parser leaves it once the heredoc is
-#: excised. Matched whole, so text concatenated after its `)"` is never dropped.
-_IDIOM_VALUE = re.compile(r"\$\(cat <<'[A-Za-z_][A-Za-z0-9_]*'\n\)")
-_CWD_CHANGERS = frozenset({"cd", "pushd", "popd"})
-#: The most of a body file this hook reads. GitHub refuses an issue body over 65,536
-#: characters, which is at most 262,144 bytes of UTF-8, so a real body fits, and
-#: anything larger passes unread. It bounds the READ (and the memory it takes), NOT
-#: the parse time: 64 KB of hostile markdown already outlasts the hook's budget (see
-#: ``_PARSE_LIMIT_S``), and that limit is what keeps the parse inside it. Deliberately
-#: not the plan gate's 8 MB cap.
-_MAX_BODY_BYTES = 256 * 1024
 #: The parse's own clock, in seconds. The hook is registered with a 10 s timeout
 #: (.claude/settings.json), and a killed hook lets the create through with no word.
 #: MEASURED 2026-11-03 on 65,536-byte bodies, before the single-parse change (four
@@ -189,19 +185,6 @@ _PARSE_LIMIT_S = 4.0
 #: blocks it forever (MEASURED in review). 3 s bounds that well inside the hook's 10 s
 #: registration timeout, so a hung read costs 3 s and passes, not the full 10 s.
 _GIT_CONFIG_TIMEOUT_S = 3
-#: The CLOSED allow-list of programs an earlier step may run and still leave a body
-#: file readable (owner ruling): none of them can write a file. Deliberately not `rg`
-#: or `ag` (`--pre` runs a program), nor any other read-only tool: unlisted passes.
-_INERT = frozenset({"cd", "echo", "grep", "true", "test", "["})
-_TEE = re.compile(r"(?<![\w-])tee(?![\w-])")
-#: The only `>` spellings the rule above exempts, each matched as a WHOLE
-#: whitespace-delimited token of the raw command: neither can write the body file.
-#: Any other token with a `>` (`2>f`, `2>/dev/nullx`, `>/dev/null`, `&>`, `2>>`) counts.
-_STDERR_TOKENS = frozenset({"2>&1", "2>/dev/null"})
-#: Tokens end at whitespace and at the list separators `;`, `&&` and `||`, so
-#: `2>&1;` is the exempt token followed by a separator. Never `|` or `&` alone:
-#: `2>|f` writes, and `&` is part of `2>&1`.
-_TOKEN_SPLIT = re.compile(r"\s+|;|&&|\|\|")
 #: Steps that can make `gh` mean something else later in the same command.
 _REDEFINERS = frozenset({"alias", "unalias", "function", "hash", "enable"})
 #: An in-command assignment that can move gh's target (GIT_DIR, GH_REPO, GH_HOST, …).
@@ -220,7 +203,7 @@ _OPTIONS = (
     | _TITLE
 )
 
-sp = pg = plan_doc = discarded_write = None  # bound by _load()
+sp = pg = plan_doc = discarded_write = pr_body_reader = None  # bound by _load()
 #: Parse seconds spent so far, and the creates the clock stopped (reset per call).
 _parse_spent = 0.0
 _unchecked: list[str] = []
@@ -236,9 +219,26 @@ def _on_alarm(_signum, _frame):
     raise _ParseTimeout
 
 
-def _bounded_owed_message(issue: dict) -> str | None:
-    """``pg.owed_message(issue)``, parsing each text once and within what is left of
-    ``_PARSE_LIMIT_S``; None when the clock ran out (could not check).
+def _summary_message(chars: int) -> str:
+    """The fix for a body whose summary is missing or too short, for the agent."""
+    return (
+        f"The body has {chars} characters of prose before its premise or verification "
+        f"section (all of it, when it has neither); an issue opens with a summary of at "
+        f"least {pg.SUMMARY_MIN_CHARS}.\n"
+        "Start the body with a plain-words summary: what is wrong or wanted, who or what "
+        "it affects, and what fixing it looks like, in a sentence or a short paragraph "
+        "or two. The premise answers support the issue; they are not the issue, and "
+        "anything the form has no slot for is lost without the summary. A `## Summary` "
+        "heading over it is fine. The body's shape: `## Summary`, `## What happens`, "
+        "`## Expected`, then `## Premise checks` (.claude/docs/premise-check.md, \"An "
+        "issue opens with a summary\").\n"
+    )
+
+
+def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None] | None:
+    """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body))``, parsing each text once and
+    within what is left of ``_PARSE_LIMIT_S``; None when the clock ran out (could not
+    check).
 
     SIGALRM: the hook runs in the main thread, and markdown-it is pure Python, so the
     signal lands between bytecodes. The timer is cancelled and the previous handler
@@ -253,7 +253,8 @@ def _bounded_owed_message(issue: dict) -> str | None:
         try:
             signal.setitimer(signal.ITIMER_REAL, left)
             with plan_doc.reuse_parses():
-                return pg.owed_message(issue)
+                body = issue.get("body") or ""
+                return pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _ParseTimeout:
@@ -264,8 +265,9 @@ def _bounded_owed_message(issue: dict) -> str | None:
 
 
 def _load() -> None:
-    global sp, pg, plan_doc, discarded_write  # noqa: PLW0603
+    global sp, pg, plan_doc, discarded_write, pr_body_reader  # noqa: PLW0603
     import plan_doc as _plan_doc  # noqa: PLC0415
+    import pr_body_reader as _pr_body_reader  # noqa: PLC0415
     import shell_parse as _sp  # noqa: PLC0415
 
     scripts = os.path.dirname(_HOOKS)
@@ -273,11 +275,24 @@ def _load() -> None:
         sys.path.append(scripts)  # after the hooks dir, so sibling names stay hooks'
     import premise_gate as _pg  # noqa: PLC0415
 
-    sp, pg, plan_doc = _sp, _pg, _plan_doc
+    sp, pg, plan_doc, pr_body_reader = _sp, _pg, _plan_doc, _pr_body_reader
     try:  # binds the module global (declared above)
         import discarded_write  # noqa: PLC0415
     except Exception:  # noqa: BLE001 — the note is cosmetic; the block must still land
         discarded_write = None
+
+
+def __getattr__(name: str):
+    """The body reader's cap and file reader, read through this module as before.
+
+    The reader loads lazily (``_load``), like the parsers, so a broken copy of it
+    degrades only a named create; these two names stay readable here for callers
+    that read them from this module."""
+    if name in ("_MAX_BODY_BYTES", "_read_body"):
+        import pr_body_reader as _pr_body_reader  # noqa: PLC0415
+
+        return getattr(_pr_body_reader, name)
+    raise AttributeError(name)
 
 
 def _canonical() -> str | None:
@@ -372,125 +387,6 @@ def _positions(text: str, segments) -> list[int | None]:
     return out
 
 
-def _ancestors(segments, k: int) -> set[int]:
-    out, depth = set(), segments[k].depth
-    for i in range(k - 1, -1, -1):
-        if segments[i].depth < depth:
-            out.add(i)
-            depth = segments[i].depth
-    return out
-
-
-def _children(segments, k: int) -> list:
-    out = []
-    for seg in segments[k + 1 :]:
-        if seg.depth <= segments[k].depth:
-            break
-        out.append(seg)
-    return out
-
-
-def _unwrapped(seg) -> bool:
-    """The segment runs its program directly: only ``NAME=value`` words before it."""
-    try:
-        words = shlex.split(seg.raw.lstrip("({! \t"), comments=True)
-    except ValueError:
-        return False
-    words = [w for w in words if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w)] or [""]
-    return os.path.basename(words[0]) == seg.exe
-
-
-def _read_body(path: str) -> str | None:
-    """The file's text, or None: not a regular file, over ``_MAX_BODY_BYTES``, or not
-    UTF-8. The read itself is bounded (procfs reports ``st_size`` 0), and the open
-    never blocks on a FIFO."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        data = b""
-        while len(data) <= _MAX_BODY_BYTES:
-            chunk = os.read(fd, _MAX_BODY_BYTES + 1 - len(data))
-            if not chunk:
-                break
-            data += chunk
-        return None if len(data) > _MAX_BODY_BYTES else data.decode("utf-8")
-    except (OSError, ValueError):  # ValueError includes UnicodeDecodeError
-        return None
-    finally:
-        os.close(fd)
-
-
-def _inert(seg) -> bool:
-    """The segment runs a program on ``_INERT`` directly: its first raw word is that
-    program (no ``NAME=value`` before it, no wrapper), and a grep has no ``--pre*``."""
-    if seg.exe not in _INERT:
-        return False
-    try:
-        words = shlex.split(seg.raw.lstrip("({! \t"), comments=True)
-    except ValueError:
-        return False
-    if not words or os.path.basename(words[0]) != seg.exe:
-        return False
-    return not (seg.exe == "grep" and any(w.startswith("--pre") for w in seg.argv[1:]))
-
-
-def _writes_nothing_before(earlier, raw: str) -> bool:
-    """No earlier step can have written the body file: each runs an ``_INERT``
-    program, and the raw command has no ``>`` (quoted or not) outside the two exempt
-    whole tokens in ``_STDERR_TOKENS``, and no ``tee``."""
-    words = _TOKEN_SPLIT.split(raw)
-    if any(">" in w and w not in _STDERR_TOKENS for w in words) or _TEE.search(raw):
-        return False
-    return all(_inert(s) for s in earlier)
-
-
-def _body_file(value, k, seg, segments, raw, cwd_known, cwd, heredoc):
-    """(body, where it was read from), or None when the body cannot be known."""
-    if value == "-":
-        if heredoc is not None and k == 0 and seg.depth == 0:
-            return heredoc, "the heredoc"
-        return None
-    if not value or "$" in value or "`" in value or any(c in value for c in "*?["):
-        return None
-    if "<(" in raw or ">(" in raw:
-        return None  # a process substitution runs with no segment of its own
-    if k and not _writes_nothing_before(segments[:k], raw):
-        return None  # an earlier step may write it: the file now is stale
-    path = os.path.expanduser(value)
-    if not os.path.isabs(path):
-        if not cwd_known or not cwd:
-            return None
-        path = os.path.join(cwd, path)
-    body = _read_body(path)
-    return None if body is None else (body, path)
-
-
-def _body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc):
-    # A substitution inside the create runs before gh reads the body, and may write
-    # its file or build its text: unknown, except the `$(cat <<'EOF'` idiom's own cat.
-    children = _children(segments, k)
-    files = [v for n, v in opts if n in ("-F", "--body-file")]
-    if files:
-        if children:
-            return None
-        return _body_file(files[-1], k, seg, segments, raw, cwd_known, cwd, heredoc)
-    bodies = [v for n, v in opts if n in ("-b", "--body")]
-    if not bodies:
-        return None  # gh needs a terminal to ask for one
-    value = bodies[-1] or ""
-    if heredoc is not None and k == 0 and seg.depth == 0 and _IDIOM_VALUE.fullmatch(value):
-        return heredoc, "the heredoc"
-    # The argv is past quote removal, so whether bash expanded a `$` or a backtick
-    # cannot be read from it: any one makes the body unknown, as for a -F path.
-    if "$" in value or "`" in value or children:
-        return None
-    return value, "the --body argument"
-
-
 def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd, raw):
     """The block reason for one create segment, or None (pass)."""
     pos = positions[k]
@@ -511,12 +407,7 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
     earlier = segments[:k]
     if any(s.exe in _REDEFINERS or s.exe.endswith("()") for s in earlier):
         return None  # `gh` may be a function or an alias by now
-    cwd_known = (
-        isinstance(cwd, str)
-        and os.path.isabs(cwd)
-        and not any(s.exe in _CWD_CHANGERS for s in earlier)
-        and all(_unwrapped(segments[i]) for i in (*_ancestors(segments, k), k))
-    )
+    cwd_known = pr_body_reader.cwd_known(segments, k, cwd)
     repos = [v for n, v in opts if n in ("-R", "--repo")]
     if repos:
         if _slug(repos[-1] or "") != canonical:
@@ -532,7 +423,7 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             return None
         if not _cwd_targets(cwd, canonical):
             return None
-    found = _body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc)
+    found = pr_body_reader.body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc)
     if found is None:
         return None
     labels: list[str] = []
@@ -553,8 +444,8 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
         "labels": labels,
         "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    message = _bounded_owed_message(issue)
-    if message is None:
+    read = _bounded_owed_message(issue)
+    if read is None:
         _unchecked.append(
             f"Premise check did not run for `gh issue {inv.subcommand}` (segment {k + 1} of "
             f"{len(segments)} in this command): reading the answers in the body (from "
@@ -564,17 +455,27 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             "what it reads."
         )
         return None
-    if not message:
+    message, short, chars = read
+    if not message and not short:
         return None
-    return (
-        f"BLOCKED (issue premise check): `gh issue {inv.subcommand}` (segment {k + 1} of "
-        f"{len(segments)} in this command) would publish an issue without the answers the "
-        f"premise gate requires; it labels such an issue `{pg.MISSING_LABEL}` (body read "
-        f"from {found[1]}):\n"
-        + message
-        + "After filing, `python3 scripts/premise_gate.py check <number>` shows what the "
-        "gate reads."
-    )
+    where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
+    parts = []
+    if message:
+        parts.append(
+            f"BLOCKED (issue premise check): {where} would publish an issue without the "
+            f"answers the premise gate requires; it labels such an issue "
+            f"`{pg.MISSING_LABEL}` (body read from {found[1]}):\n"
+            + message
+            + "After filing, `python3 scripts/premise_gate.py check <number>` shows what "
+            "the gate reads."
+        )
+    if short:
+        parts.append(
+            f"BLOCKED (issue summary first): {where} would publish an issue with no "
+            f"summary ahead of its form (body read from {found[1]}).\n"
+            + _summary_message(chars)
+        )
+    return "\n\n".join(parts)
 
 
 def _judge(command: str, cwd) -> list[str]:

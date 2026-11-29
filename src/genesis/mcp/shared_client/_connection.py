@@ -10,6 +10,7 @@ import httpx2
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT
 from mcp.shared.exceptions import MCPError
+from mcp.shared.inbound import NAME_BEARING_METHODS, encode_header_value
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR
 
@@ -80,13 +81,22 @@ class RemotePeer:
     def _stamp(self, method, params, version=None):
         headers = {"mcp-method": method}
         params = params or {}
-        if method == "tools/call" and isinstance(params.get("name"), str):
-            headers["mcp-name"] = params["name"]
+        name_param = NAME_BEARING_METHODS.get(method)
+        if name_param is not None and isinstance(name := params.get(name_param), str):
+            try:
+                headers["mcp-name"] = encode_header_value(name)
+            except UnicodeError:
+                raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers") from None
         meta = params.get("_meta")
         version = (meta.get("io.modelcontextprotocol/protocolVersion", version or self.version)
                    if isinstance(meta, dict) else version or self.version)
         if isinstance(version, str):
             headers["mcp-protocol-version"] = version
+        # httpx2 needs ASCII strings. HTTP field values allow internal spaces
+        # and tabs, but no other control characters or surrounding whitespace.
+        if any(not value.isascii() or value != value.strip()
+               or not value.replace("\t", " ").isprintable() for value in headers.values()):
+            raise MCPError(INVALID_REQUEST, "Invalid shared MCP request headers")
         return headers
 
     async def _get(self):
@@ -198,9 +208,10 @@ class RemotePeer:
         try:
             if method != "initialize":
                 await self._wait_initialize()
+            headers = self._stamp(method, params)
             generation = await self._get()
             reply = await generation.dispatcher.send_raw_request(method, params, {
-                "request_id": context.request_id, "headers": self._stamp(method, params),
+                "request_id": context.request_id, "headers": headers,
                 "cancel_on_abandon": method != "initialize",
             })
             if method == "initialize":
@@ -229,12 +240,13 @@ class RemotePeer:
         if method == "notifications/cancelled":
             return  # SDK cancellation already cancels request() and emits its courtesy.
         await self._wait_initialize()
-        if method == "notifications/initialized":
-            self.initialized = True
+        headers = self._stamp(method, params)
         generation = await self._get()
         await generation.dispatcher.notify(method, params, {
-            "headers": self._stamp(method, params, generation.version),
+            "headers": headers,
         })
+        if method == "notifications/initialized":
+            self.initialized = True
 
     async def remote_request(self, context, method, params):
         return await self.front.send_raw_request(method, params, {"request_id": context.request_id})

@@ -45,7 +45,7 @@ def _load():
 
 
 _scrub, _label_kind, _VERSION = _load()
-_ADAPTER_VERSION = "scoped-json-4"
+_ADAPTER_VERSION = "scoped-json-6"
 
 
 def version() -> str | None:
@@ -130,7 +130,9 @@ def _scrub_text(text, depth, budget):
             pieces.extend(
                 (
                     text[cursor:start],
-                    (replacement, isinstance(value, str)) if protected else replacement,
+                    (replacement, isinstance(value, str), text[start:end])
+                    if protected
+                    else replacement,
                 )
             )
             cursor = end
@@ -162,22 +164,113 @@ def _scrub_spans(text, pieces):
     rendered, replacements = [], []
     for index, piece in enumerate(pieces):
         if isinstance(piece, tuple):
-            replacement, quoted = piece
+            replacement, quoted, _original = piece
             marker = f"{prefix}{index}{anchor}"
             if quoted:
                 marker = f'"{marker}"'
             rendered.append(marker)
-            replacements.append((marker, replacement))
+            replacements.append((marker, replacement, _original))
         else:
             rendered.append(piece)
-    out = _scrub("".join(rendered))
+    rendered = "".join(rendered)
+    out = _scrub(rendered)
     if not isinstance(out, str) or out == _PLACEHOLDER:
         raise ValueError("shared scrubber failed")
-    for marker, replacement in replacements:
+    out = _scrub_span_boundaries(out, [(m, o) for m, _r, o in replacements], rendered, text)
+    for marker, replacement, _original in replacements:
         out = out.replace(marker, replacement)
     if prefix in out or out.count(anchor) > counts[anchor]:
         raise ValueError("protected JSON marker altered")
     return out
+
+
+#: How much of a protected span's ORIGINAL text the boundary probe keeps: enough
+#: for a credential label, its quotes and escapes.
+_BOUNDARY_TAIL = 64
+#: The separators main's label arms read after a label and its closing quote.
+_BOUNDARY_SEPARATOR = re.compile(r"[ \t]*[:=]")
+
+
+def _scrub_span_boundaries(out, markers, rendered, text):
+    """Redact a value that follows a protected span and a separator on its line.
+
+    ``out`` is the prose pass's output with the span markers still in place;
+    ``markers`` is ``(marker, original span text)`` per protected span, and
+    ``rendered`` is the prose pass's input. The marker hid any credential label
+    that ENDS its span ('"... cookie"=VALUE') from the arm that would redact
+    VALUE. Probe the span's original tail plus the rest of its line (up to the
+    next marker) and keep the probe's redaction of that trailing text. This runs
+    AFTER the prose pass and only removes text from its output, so it can add
+    redaction and never take any away. When the probe's output cannot be split
+    at the span boundary, the trailing text is withheld.
+
+    A marker the prose pass swallowed (an arm took it as another label's value)
+    has no place in ``out`` to split at. So the policy itself decides: if the
+    span's original tail changes how the rest of ``rendered`` up to the next
+    marker is scrubbed, a label in the span owns text there, and the whole text
+    is withheld (#5164). No separator is modelled here: the quoted-key arm, for
+    one, accepts line breaks before its ``=``. Otherwise the span needs no probe.
+    With no marker left, the prose output is stored when it equals the plain
+    policy's output for the raw text (#4641), and withheld otherwise: the plain
+    policy can reach across a swallowed span in ways no local probe sees.
+    ``text`` is that raw text. Windows are disjoint, so the cost is linear.
+    """
+    starts = sorted(rendered.find(marker) for marker, _original in markers)
+    found = []
+    for marker, original in markers:
+        at = out.find(marker)
+        if at >= 0:
+            found.append((at, marker, original))
+            continue
+        start = rendered.find(marker) + len(marker)
+        stop = next((s for s in starts if s >= start), len(rendered))
+        window = rendered[start:stop]
+        alone = _scrub(window)
+        probed = _scrub(original[-_BOUNDARY_TAIL:] + window)
+        if not (isinstance(alone, str) and isinstance(probed, str)) or _PLACEHOLDER in (
+            alone,
+            probed,
+        ):
+            raise ValueError("shared scrubber failed")
+        if not probed.endswith(alone):
+            raise ValueError("a swallowed span's label owns text after it")
+    if not found:
+        # Nothing of the protected spans is left, so the protection bought
+        # nothing: store only what the plain policy stores for the raw text.
+        if out != _scrub(text):
+            raise ValueError("every span was swallowed and the output is not the plain policy's")
+        return out
+    found.sort()
+    ends = [at for at, _, _ in found[1:]] + [len(out)]
+    for (at, marker, original), stop in reversed(list(zip(found, ends, strict=True))):
+        start = at + len(marker)
+        newline = out.find("\n", start, stop)
+        end = stop if newline < 0 else newline
+        window = out[start:end]
+        if not _BOUNDARY_SEPARATOR.match(window):
+            continue
+        tail = original[-_BOUNDARY_TAIL:]
+        probed = _scrub(tail + window)
+        if not isinstance(probed, str) or probed == _PLACEHOLDER:
+            raise ValueError("shared scrubber failed")
+        if probed == tail + window:
+            continue
+        head = next(
+            (h for h in (tail, _scrub(tail)) if isinstance(h, str) and probed.startswith(h)),
+            None,
+        )
+        kept = probed[len(head) :] if head is not None else None
+        if kept is None or not _is_subsequence(kept.replace("[REDACTED]", ""), window):
+            kept = "[REDACTED]"
+        out = out[:start] + kept + out[end:]
+    return out
+
+
+def _is_subsequence(needle, haystack):
+    """True when every character of ``needle`` appears in ``haystack`` in order:
+    the kept text came from the window, never from the span's original."""
+    chars = iter(haystack)
+    return all(char in chars for char in needle)
 
 
 _IDENTITY_ROOT = frozenset({"uuid", "parentUuid", "sessionId", "agentId", "requestId"})

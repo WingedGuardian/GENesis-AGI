@@ -1,8 +1,8 @@
-"""Qualified raw admission and cancellable POSIX pipe output; SDK owns framing."""
+"""Qualified raw admission and cancellable POSIX pipe I/O; SDK owns framing."""
 
 import os
 import sys
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 
 import anyio
 from mcp.server.stdio import _claim_fd, _open_stdin_diversion, _open_stdout_diversion, stdio_server
@@ -13,6 +13,30 @@ from mcp_types import INVALID_REQUEST, ErrorData, JSONRPCError, jsonrpc_message_
 from genesis.mcp.shared_http._admission import validate_envelope
 
 from ._connection import RemotePeer
+
+
+async def _pipe_lines(fd):
+    pending = bytearray()
+    while True:
+        await anyio.lowlevel.checkpoint()
+        try:
+            chunk = os.read(fd, 65_536)
+        except BlockingIOError:
+            await anyio.wait_readable(fd)
+            continue
+        if not chunk:
+            if pending:
+                yield bytes(pending)
+            return
+        lines = chunk.split(b"\n")
+        pending.extend(lines[0])
+        if len(lines) == 1:
+            continue
+        pending.append(10)
+        yield bytes(pending)
+        for line in lines[1:-1]:
+            yield line + b"\n"
+        pending = bytearray(lines[-1])
 
 
 class _PipeTextOutput:
@@ -50,7 +74,7 @@ async def serve(settings, header_factory):
 
     class RawInput:
         async def __aiter__(self):
-            async for raw in anyio.wrap_file(input_buffer):
+            async for raw in _pipe_lines(input_fd):
                 try:
                     body = validate_envelope(raw)
                     text = raw.decode("utf-8", "strict")
@@ -68,15 +92,19 @@ async def serve(settings, header_factory):
                     continue
                 yield text
 
-    input_buffer, restore_input = _claim_fd(0, sys.stdin, "rb", _open_stdin_diversion)
-    output_buffer = restore_output = old_blocking = None
-    try:
+    with ExitStack() as cleanup:
+        input_buffer, restore_input = _claim_fd(0, sys.stdin, "rb", _open_stdin_diversion)
+        if restore_input is not None:
+            cleanup.callback(restore_input)
         output_buffer, restore_output = _claim_fd(1, sys.stdout, "wb", _open_stdout_diversion)
-        if input_buffer.fileno() == 0 or output_buffer.fileno() == 1:
+        if restore_output is not None:
+            cleanup.callback(restore_output)
+        input_fd, output_fd = input_buffer.fileno(), output_buffer.fileno()
+        if restore_input is None or restore_output is None or input_fd == 0 or output_fd == 1:
             raise RuntimeError("Shared MCP requires owned stdio descriptors")
-        output_fd = output_buffer.fileno()
-        old_blocking = os.get_blocking(output_fd)
-        os.set_blocking(output_fd, False)
+        for fd in (input_fd, output_fd):
+            cleanup.callback(os.set_blocking, fd, os.get_blocking(fd))
+            os.set_blocking(fd, False)
         with anyio.CancelScope() as stdio_owner:
             async with stdio_server(stdin=RawInput(), stdout=_PipeTextOutput(output_fd)) as (incoming, outgoing):
                 output = outgoing
@@ -91,10 +119,3 @@ async def serve(settings, header_factory):
                             await peer.close()
                     owners.cancel_scope.cancel()
                 stdio_owner.cancel()
-    finally:
-        if old_blocking is not None:
-            os.set_blocking(output_buffer.fileno(), old_blocking)
-        if restore_output is not None:
-            restore_output()
-        if restore_input is not None:
-            restore_input()

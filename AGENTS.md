@@ -4,13 +4,16 @@ Cross-tool agent entry point (Codex, Cursor, OpenCode, …). The canonical
 project instructions live in **CLAUDE.md** — read it first; everything below
 is supplementary.
 
-## Codex external-client boundary
+## Codex and Genesis
 
-Codex connects to Genesis through the project `.codex/config.toml` as an
-external MCP client. It can request Genesis capabilities on demand, but it is
-not a Genesis foreground or background session: never register its transcript,
-create a charter for it, send its identifiers to session tools, or add lifecycle
-hooks that make Genesis manage the conversation. See
+Codex connects to Genesis through the project `.codex/config.toml`. An
+owner-operated Codex session gets the same Genesis MCP servers and tools a
+Claude Code session gets (owner ruling); read tools run without a prompt and
+anything that writes, sends, spends or spawns asks first. Its calls are
+recorded as client `codex`. A Codex run Genesis starts unattended keeps a
+restricted read floor. Codex is not yet a registered Genesis session: do not
+register its transcript, create a charter for it, send its identifiers to
+session tools, or add lifecycle hooks; that is a later phase. See
 `.agents/skills/genesis-external-client/SKILL.md` when working through Codex.
 
 ## Deploy and working-tree boundary
@@ -141,6 +144,29 @@ not to confirm:
   rank by real severity: **P1** (bug/security/data-loss) · **P2** (wrong under edge
   conditions, missing handling) · **P3** (quality/nit). Generic advice ("validate
   input") without a specific code path is not P1.
+- **Three kinds of finding are P1 whatever their size**, because the merge gate's
+  always-fix floor reads the severity label (Codex P1, CodeRabbit Critical or Major, Devin
+  severe), not what the finding is. The finding shows that the code:
+  - **leaks:** the change exposes data that is actually private (personal data, a
+    secret, a credential) to an audience beyond the one it is meant for, such as a
+    commit, a PR, an issue, a public log or a published file;
+  - **destroys:** it deletes or overwrites user data, or runs an irreversible operation
+    nobody asked for, with no trash, backup or confirmation to recover from;
+  - **fails open:** a check whose job is to stop data loss, credential exposure,
+    deletion or an unreviewed merge lets the action through when it errors, times out or
+    cannot read its input.
+
+  Not every fail-open qualifies. A fail-open the code documents as deliberate (an
+  advisory hook that must never wedge a session, for example) and a deliberate
+  multi-step evasion of an accident-prevention guard are notes at most; the threat-model
+  bullet below governs them.
+
+  Put one line naming the kind, exactly `Kind: leak`, `Kind: destructive` or
+  `Kind: fail-open`, as the first line of the finding's description: after your own
+  severity header or badge, never ahead of it. The gate reads the label from the
+  comment's first line, so a line ahead of the header hides the label.
+  Other reviewers' labels for this level: CodeRabbit **Critical**, Devin **severe**
+  (`REVIEW.md`).
 - **Check the fix does not REMOVE constraints** (validation, guards, type enforcement)
   and does not break existing behavior; a finding whose "fix" regresses something is
   itself a finding. Verify claims against the code — a stated mechanism can be wrong
@@ -278,6 +304,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **gitnexus-guide** (`.claude/skills/gitnexus/gitnexus-guide/SKILL.md`) — Use when the user asks about GitNexus itself — available tools, how to query the knowledge graph, MCP resources, graph schema, or workflow reference. Examples: "What GitNexus tools are available?", "How do I use GitNexus?"
 - **gitnexus-impact-analysis** (`.claude/skills/gitnexus/gitnexus-impact-analysis/SKILL.md`) — Use when the user wants to know what will break if they change something, or needs safety analysis before editing code. Examples: "Is it safe to change X?", "What depends on this?", "What will break?"
 - **gitnexus-refactoring** (`.claude/skills/gitnexus/gitnexus-refactoring/SKILL.md`) — Use when the user wants to rename, extract, split, move, or restructure code safely. Examples: "Rename this function", "Extract this into a module", "Refactor this class", "Move this to a separate file"
+- **inbox-review** (`.claude/skills/inbox-review/SKILL.md`) — Review inbox evaluations with the owner on an explicit request, present evidence-grounded grouped cards, and record the owner's actual dispositions.
 - **integrate-module** (`src/genesis/skills/integrate-module/SKILL.md`) — Turn any external program into a Genesis module via structured discovery, connection mapping, config generation, and verification.
 - **lead-generation** (`src/genesis/skills/lead-generation/SKILL.md`) — Prospect discovery, enrichment, scoring, and reporting against an Ideal Customer Profile
 - **linkedin-comment-strategy** (`src/genesis/skills/linkedin-comment-strategy/SKILL.md`) — This skill should be used when the user asks to "write a comment for this LinkedIn post", "help me respond to this post", "what should I comment on this", "craft a LinkedIn comment", or when Genesis identifies high-value posts in the user's network worth engaging with. Also triggered by "how should I engage on LinkedIn" or "help me be more visible on LinkedIn".
@@ -286,6 +313,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **linkedin-hook-writer** (`src/genesis/skills/linkedin-hook-writer/SKILL.md`) — This skill should be used when the user asks to "write a hook for my post", "give me opening lines", "help me start this LinkedIn post", "I need a better opener", or when the linkedin-post-writer skill needs strong opening options. Also triggered by "my posts aren't getting clicks" or "how do I get people to read my posts".
 - **linkedin-post-writer** (`src/genesis/skills/linkedin-post-writer/SKILL.md`) — This skill should be used when the user asks to "write a LinkedIn post", "draft a post about", "help me post on LinkedIn", "create LinkedIn content", or when Genesis proactively generates post ideas during surplus compute. Also triggered by content calendar execution or when the user shares a topic they want to write about.
 - **linkedin-profile-optimizer** (`src/genesis/skills/linkedin-profile-optimizer/SKILL.md`) — This skill should be used when the user asks to "optimize my LinkedIn profile", "update my LinkedIn headline", "rewrite my LinkedIn summary", "improve my LinkedIn about section", or when Genesis identifies that the user's profile doesn't align with their current goals or target audience.
+- **model-validation** (`src/genesis/skills/model-validation/SKILL.md`) — Qualify a Genesis routing model or compare a candidate against an incumbent using the isolated qualification runner, approved references and retained billing evidence. Use for model qualification and a qualification campaign; not ordinary routing edits, generic product comparisons or a request to select a model from advertised benchmarks.
 - **obstacle-resolution** (`src/genesis/skills/obstacle-resolution/SKILL.md`) — Resolve obstacles using fallback chains — use when an approach fails, a dependency is unavailable, an API returns errors, or a task is blocked and needs an alternative path forward
 - **onboarding** (`src/genesis/skills/onboarding/SKILL.md`) — First-run onboarding — guides new users through Genesis setup on their first CC session. Configures user profile, essential API keys, Telegram, GitHub backup, and service verification. Triggered automatically while the install is not yet FUNCTIONAL (the setup floor — Claude Code login + an LLM key + an embedding key — is unmet), not merely while ~/.genesis/setup-complete is absent. Re-runnable by asking Genesis to "run setup" or "reconfigure [section]".
 - **osint** (`src/genesis/skills/osint/SKILL.md`) — OSINT investigation — discover, track, and report on people, companies, and technologies
@@ -293,7 +321,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **research** (`src/genesis/skills/research/SKILL.md`) — Deep research on a topic — use when investigating unfamiliar domains, answering complex questions requiring multiple sources, or when an evaluation flags something for deeper analysis
 - **retrospective** (`src/genesis/skills/retrospective/SKILL.md`) — Post-interaction retrospective analysis — use after completing a significant task, conversation, or phase to extract lessons, identify process improvements, and update procedures
 - **shelve** (`.claude/skills/shelve/SKILL.md`) — Shelve the current session — create a bookmark so you can find and resume it later with /unshelve.
-- **spec-session** (`.claude/skills/spec-session/SKILL.md`) — This skill should be used when a session SPECIFIES a Genesis change before it is planned or built: shaping the problem, the PRD, the architecture and the tickets a build session will take. Load `genesis-development` (the shared core) first. Do NOT load it for building (`build-session`), closing open PRs (`closing-session`), or post-merge verification (`validating-merges`).
+- **spec-session** (`.claude/skills/spec-session/SKILL.md`) — This skill should be used when a session SPECIFIES a Genesis change before it is planned or built: shaping the problem, the PRD, the architecture and the tickets a build session will take. It is the default for a foreground development session whose type the owner did not state. Load `genesis-development` (the shared core) first. Do NOT load it for building (`build-session`), closing open PRs (`closing-session`), or post-merge verification (`validating-merges`).
 - **stealth-browser** (`src/genesis/skills/stealth-browser/SKILL.md`) — Anti-detection behaviour for Genesis browser automation - what the Camoufox tools already do, what the agent must still do, Cloudflare Turnstile handling, and per-site notes for bot-hostile sites
 - **subsystem-map** (`.claude/skills/subsystem-map/SKILL.md`) — This skill should be used before answering "does Genesis have X", "does Genesis lack X", auditing Genesis capabilities, comparing Genesis to an external system, or reviewing/summarizing the architecture. It routes to the canonical judgment-layer subsystem map so audits start from the map, not from a cold grep. Also fires after changing a subsystem's capabilities, to keep the map current.
 - **taste** (`.claude/skills/taste/SKILL.md`) — Use before generating, editing, or reviewing any user interface — a dashboard panel, a landing page, an email, a slide, an app screen. Sets three deliberate design dials (variance, motion, density) BEFORE generation so the output has a point of view instead of defaulting to the timid, uniform look that reads as "AI made this". Applies to Genesis's OWN dashboard UI, not only things built for others.
@@ -318,13 +346,13 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 
 - `board_item` — One issue or PR on the work board: its column and Genesis status (a live read), what blocks it (GitHub's blocked-by list, flagged when truncated), unverified open questions blocking it, and whether it was promoted from a private record.
 - `board_promote` — Propose turning a private ledger row or follow-up into a PUBLIC GitHub issue on the work board. Held for the owner's approval; nothing is posted by this call.
-- `board_status` — The work board as the reconciler last read it: counts by column, by Genesis status and by kind, coverage (open repo issues and PRs on the board against the repo's open total), drags logged, and whether the reconciler is alive. Reads stored heartbeats only, never GitHub, so it is cheap and safe.
+- `board_status` — The work board as the reconciler last read it: counts by column, by Genesis status and by kind, coverage (open repo issues and PRs on the board against the repo's open total), drags logged, what the last tick wrote (or would have written, outside ``live``), and whether the reconciler is alive. Reads stored heartbeats only, never GitHub, so it is cheap and safe.
 - `bootstrap_manifest` — Which subsystems initialized successfully, failed, or degraded at startup.
 - `browser_clear_domain` — Clear cookies for a domain and its subdomains (selective logout).
 - `browser_click` — Click an element on the current page by CSS selector or text.
 - `browser_collaborate` — Toggle collaborative timing mode.
 - `browser_fill` — Fill a form field on the current page.
-- `browser_fill_card` — Pay with a vault card on the Camoufox checkout page now open, after the owner approves this payment with a Telegram tap. Card values never reach you.
+- `browser_fill_card` — Pay with a vault card on the open Camoufox checkout after the owner's Telegram tap; fills in a separate window and clicks Pay itself. Card values never reach you. Usage and limits: the browser-automation skill, "Money".
 - `browser_navigate` — Navigate to a URL and return an accessibility tree snapshot.
 - `browser_press_key` — Press a keyboard key on the current page.
 - `browser_run_js` — Execute JavaScript in the browser's console on the current page.
@@ -402,7 +430,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `outreach_poll` — Create a Discord poll via webhook. Returns JSON with message_id.
 - `outreach_preferences` — Get/set user channel preferences and quiet hours.
 - `outreach_queue` — List the 20 most recent SENT outreach messages, newest first.
-- `outreach_send` — Queue a message for delivery. Returns outreach_id.
+- `outreach_send` — Queue a message for delivery. Returns outreach_id or a queued status.
 - `outreach_send_and_wait` — Send a message and wait for user reply. Returns JSON with reply or timeout.
 - `provision_grow` — Grow this VM's or container's capacity — approval-gated.
 - `provision_vzdump` — Take a hypervisor backup (vzdump) of the host VM — approval-gated.

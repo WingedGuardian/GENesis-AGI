@@ -31,8 +31,8 @@ grown to 16 with 6 unnamed here, and nothing marked the list partial.)
 
 **Absence from this file is never absence in Genesis.** The map is deliberately
 incomplete. Verify by enumeration before any "Genesis lacks X" claim — the
-audit-by-enumeration protocol in the spec-session skill ("Auditing Existing
-Capabilities").
+audit-by-enumeration protocol in
+`.claude/skills/spec-session/references/existing-capabilities.md`.
 
 **How this file stays honest.** Every entry claims its top-level
 `src/genesis` modules in a fenced `yaml subsystem-map` block and carries a
@@ -73,11 +73,13 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 5a3de4eee 2026-11-07
+verified: 6a96fe673 2026-11-28
 ```
 
-The 2026-11-07 verification covers the request-owned memory thread boundaries
-below; other memory descriptions retain their individually cited verification dates.
+The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
+verification covers weekly dream centrality. The 2026-11-07
+verification covers the request-owned memory thread boundaries below.
+Other memory descriptions retain their individually cited verification dates.
 
 **Shared-owner prerequisite (not activated):** nine thread boundaries in
 `memory/store.py`, `retrieval.py`, `intent.py` and `proactive.py` retain actual
@@ -149,6 +151,112 @@ Easy-to-forget mechanisms:
   (`memory/corrective.py`), which runs inside those tools — so the internal
   runtime stack and the hermetic LongMemEval harness (both pass explicit
   `rerank` kwargs) are unaffected.
+- **A credential reference's value and description are held out of its own
+  indexes** (#2426). For `reference.credentials`, `ingest_knowledge_unit` (the
+  one chokepoint every reference writer passes) indexes only the header (the
+  identifier), `[description held in the reference secret store]`,
+  `Value: [held in the reference secret store; read it with reference_lookup]`
+  and one Tags line (`reference_ops.split_secret`), so the unit's
+  knowledge_units and knowledge_fts rows, its memory_fts row, the Qdrant payload
+  and the embedding never see the value or the free-text description (no
+  scrub of free text: owner ruling, every spelling was another way through).
+  The value is
+  probed whole and by its fragments: percent-decoded, NFKC-normalised, split on
+  whitespace and `: / @ ? & = # ; , | \ < > " ' ( ) { } [ ]` (so a URL, DSN,
+  key=value, XML or pipe-separated password is a fragment of its own), leaving out host names, URL schemes and ports, and keeping each
+  secret-shaped fragment; matching is normalised (NFKC, format characters
+  removed, casefolded) and percent-decoded. Nothing is refused to keep a
+  secret out of the index. The caller's other fields (authority, provenance,
+  purpose, ingestion source, relationships, caveats, and the identifier and tags
+  as given) are held with the value in `reference_secrets.meta`, never indexed,
+  and returned by a reveal (`reference_ops.reveal_meta`). The chokepoint BUILDS
+  the indexed body (header, placeholders, one Tags line); no caller text after
+  the header is indexed. The identifier and the tags, the only indexed fields,
+  have every span of the value masked as `[held]` before they are capped
+  (`reference_masks.ValueMask`), with probes from the value, the value it
+  replaces, and every value and recorded masked span of the entries the name
+  resolves to. A term-shaped probe is skipped only when every source it comes
+  from was free prose (an upload's or a distilled unit's text, recorded as
+  `value_is_prose`); a known held value or a recorded span is always masked. A
+  missing identifier is named `credential` and always makes a new entry. Stated limits: a
+  secret that reads as a plain word (all letters, or under four characters) is
+  matched only as the whole value, and so is a fragment that is all digits or
+  shaped like a host name (dotted labels ending in letters). A credential's memory class becomes an
+  indexed tag, so one that is not a known class (`classification.CLASS_WEIGHTS`) is stored as `fact`.
+  The value and the description (`detail`)
+  go to one insert-only `reference_secrets` row under a fresh random id, and ONE statement
+  then writes the unit naming it in `knowledge_units.secret_ref`, so a body and
+  the secret it names are always one writer's pair on a connection that
+  serializes statements, not transactions. The `knowledge_units_secret_ref_*`
+  triggers refuse a credential unit naming no stored secret and delete the
+  secret a unit stops naming (repointed or deleted);
+  `knowledge_crud.sweep_orphan_secrets` (after every delete, and at boot)
+  removes secrets older than an hour that an interrupted upsert left unnamed.
+  **A credential's key is opaque and its identity is the hash of its name.**
+  A new credential is stored under `concept = cred-<12 hex>`
+  (`secrets.token_hex(6)`, checked absent), never derived from the name or the
+  value. The full name is held in `reference_secrets.meta` (`identifier`);
+  the body's header line carries it masked and capped (512 characters), and a
+  name that differs from the identifier given is returned as
+  ` (stored as: <name>)`. `knowledge_units.name_hash`
+  (`reference_ops.name_hash`: card-redacted, NFKC, format characters removed,
+  casefolded, whitespace collapsed, sha256) and `name_origin` (`trusted`,
+  `untrusted`, `carded`) are written by the INSERT and never changed by an
+  update. A trusted write by name updates the earliest trusted entry with that
+  hash, else an entry with no hash yet whose recorded name matches (the
+  identifier its meta records, else a legacy plain key by its exact text), which that write gives
+  the hash; else it mints a new key. A partial unique index
+  (`idx_knowledge_units_name_hash`, trusted rows with a 64-character hash) makes
+  concurrent first saves of a name one entry. `entry_key=` (trusted callers,
+  credentials only; `reference_store(entry_key=...)`) writes to an existing
+  entry by key and keeps its recorded name; an unknown key is refused with
+  nothing written, and text that reads like a key passed as an identifier is a
+  name. Any update keeps the full name the entry records in its meta. An
+  insert-only write (uploads and distillation, through
+  `ingest_untrusted_credential`) returns an untrusted entry under that hash with
+  the same name, value and description (`knowledge_crud.same_untrusted`), else
+  adds a new entry; it never updates one, and a trusted write never adopts one. A card-redacted name
+  reuses an entry only when it holds the same value. Migration
+  `20261115060803_credential_name_hash` backfills existing credentials; of
+  legacy names differing only in case the earliest keeps the hash, and each
+  later one gets one the index leaves out (still stored, revealable,
+  deletable). The dashboard list and `reference_lookup` show the name
+  (`reference_ops.display_name`); lookup results carry the key as `concept`.
+  Two `knowledge_units` triggers refuse a
+  credential body without exactly one placeholder line, whichever process
+  writes it (text on a later line only the Python check sees).
+  A re-ingest carrying a placeholder keeps what the key already holds for it:
+  both placeholders keep the secret row; a new description with the value
+  placeholder writes a new row with the stored value; a new value with the
+  description placeholder keeps the stored description. A credential write never shares a vector point
+  (`MemoryStore.store(..., dedup=False)`), and a point it created that no unit
+  names when the write ends (refused, failed or cancelled) is deleted, so no
+  stale-point cleanup can delete a point a unit names. The credential upsert
+  is a compare-and-swap against the ingest's own earlier read of the key
+  (`knowledge_crud.KeyObservation`: absent, or the secret and point it named),
+  checked inside the one statement that writes the unit, so a same-key writer
+  in another process that commits in between makes it write nothing
+  (`CredentialKeyChanged`); the ingest then re-reads and runs again, up to five
+  times, so every writer in a race lands, and a sixth change reaches the caller.
+  The write's plan (its masks, target entry, sameness and a new entry's
+  candidates) is built from a read of the name's entries before the knowledge
+  writer lock, a file lock every ingest takes, and read again under it; when
+  those entries or the key changed, the plan is built again under the lock
+  (`_credential_plan`), so the value of a same-name write that committed in
+  between is masked in this write's name and tags.
+  Only `reference_ops` reads the secret row: `compose_body` puts the value and
+  the description back for `reference_lookup` (behind its audit log),
+  `reveal_reference` returns both for the dashboard's reveal, and
+  `resolve_value` the value alone. When a unit was repointed after its row was
+  read, they re-read the unit's current body, value and description with one
+  statement (`knowledge_crud.get_reference_pair`), so a body never comes back
+  beside another write's secret. A credential is therefore found by its
+  name and tags only; the dashboard list shows the description placeholder. Identifier kinds (url, network,
+  account, fact) keep their value in the body, because it is what their lookups
+  search for. NOT covered yet: the episodic memory the extraction job stores
+  for the same conversation text, which still carries an auto-captured value.
+  Credentials stored before this change keep their value inline until the
+  follow-up migration rewrites them; both readers parse those as before.
 - **`drift_recall`** (`memory/drift.py`) is the degraded-mode fallback; its
   FTS drilldown searches every collection in `source_collections`,
   rank-merged across collections.
@@ -204,7 +312,14 @@ Easy-to-forget mechanisms:
   not apply); `live` would apply new-pair merges via `merge_entity` unattended,
   but is FENCED (runs as `propose_only`, settings lever refuses it) until
   issue #2742 adds a merge-time check on durable pair state. A cursor-managed reconcile sweep
-  rediscovers historical fuzzy pairs. Settings lever `entity_adjudication`
+  rediscovers historical fuzzy pairs. Both fuzzy scans (the sweep and resolution's
+  `_closest`) go through `entity_registry.fuzzy_ratio_at_least`, which skips pairs
+  whose cheap difflib bounds cannot reach the threshold (same matches, about 8x less
+  CPU). The sweep's scan runs in a fresh single-worker spawn process per run (a
+  thread held the GIL and slowed the server's other sqlite queries about 100x, #4877);
+  a crash or a 2-hour timeout fails the job and leaves the cursor, so the slice
+  retries next hour. The child imports the module from disk, so it runs pulled code
+  before the server restarts. `_closest` still runs in a thread. Settings lever `entity_adjudication`
   (off/propose_only/live) + `GENESIS_ENTITY_ADJUDICATION_DISABLED`. Distinct from
   `memory/entity_resolution.py`, which is near-duplicate memory-PAIR dedup.
   **Human-approval apply gate** (`entity_adjudication_approve`/`_apply`/`_reject`
@@ -229,7 +344,25 @@ weekly clustering (Sun 4am) persists a value-ranked worklist to
 **shadow-hardwired** (`dry_run=True`) — the live flip is a separate user-gated
 change (#892). `_CapacityBreaker` aborts on consecutive provider exhaustion.
 `_cross_wing_scan` writes `memory_links` even under dry_run — intentional
-additive layer, not a leak.
+additive layer, not a leak. Weekly betweenness scoring also runs in dry runs.
+`dream_centrality_worker.py` snapshots the primary database in one admitted
+read-only transaction, closes it, then builds and scores the NetworkX graph
+in a separate user scope. The worker budget is 5% of effective memory and
+half the effective CPU capacity, up to one core and 80% of the configured
+resource-budget CPU allowance. A two-hour deadline bounds a hung worker.
+The worker verifies its own kernel limits before reading the database. The
+parent publishes the full nonzero ranking in an owned transaction after
+validating the complete result. Failure before commit leaves the last good
+cache available to the importance shield. `GENESIS_DREAM_CENTRALITY_DISABLED=1`
+skips the worker and records the phase as unavailable.
+
+The scheduled weekly report distinguishes complete, partial and aborted runs.
+Only a complete run advances job health's last success. A failed phase or
+preflight records a bounded problem summary. A discovery exception continues
+through the scheduler's typed failure and reflex path, even after a semantic
+partial result. Job-health counters count the current disposition. Failed
+worklist inserts are counted as a partial result. Worklist replacement still
+follows the existing weekly scan policy.
 
 **Importance shield (Phase 2c)** — `memory/dream_shield.py` +
 `memory/dream_shield_config.py` (config: `config/dream_shield.yaml` + local
@@ -242,11 +375,11 @@ centrality ≥ the nonzero percentile. Thresholds freeze into each slice; the
 drain re-checks live members via `shield_filter_live` (catches salience that
 rose mid-week) and counts `shield_missing_thresholds` — which must be 0 before
 any live flip. Centrality persistence widened from top-500 to all-nonzero
-(`dream_centrality.py`, `graph.centrality_scores(top_n=None)`) so the shield has
+(`dream_centrality.py`) so the shield has
 a real bridge-node population; `centrality_cache` gains its first reader.
 
-**Graph backend is a SEAM (`memory/graphstore.py`)** — traversal and centrality
-run through a `GraphStore` protocol with two implementations: the default
+**Graph backend is a SEAM (`memory/graphstore.py`)** — interactive traversal and
+centrality run through a `GraphStore` protocol with two implementations: the default
 `NetworkxGraphStore` (the in-process MultiDiGraph projection of `memory_links`)
 and `FalkorGraphStore` (below);
 opt-in `RequestDatabase` traversal declines NetworkX before projection and uses
@@ -271,8 +404,29 @@ snapshot is fixed at the first SELECT step, so stamping afterwards can pin a
 projection that is missing a mid-load commit (MEASURED 2026-09-06). That preparation is now
 used: `graphstore_falkor.FalkorGraphStore` is the second implementation, a
 long-lived FalkorDB server reached over a unix socket, selected by
-`config/graphstore.yaml` (`mode: networkx|falkordb`, default **networkx**, so
-the lever is inert until moved). It carries its own projection of
+`config/graphstore.yaml` (`mode: networkx|falkordb`, shipped default
+**falkordb** since the cutover bar was met: 14 days on a live install with zero
+fallbacks). The default applies **where present only**:
+`graphstore_config.selection()` keeps reads on NetworkX QUIETLY when `falkordb`
+comes from the shipped file alone (no overlay sets `mode`) and no
+`genesis-falkordb.service` unit is rendered and enabled (its `default.target.wants` link), publishing the selection with
+`quiet_reason="engine_not_provisioned"` and no error, so the telemetry row is
+neither a fallback nor a clock break (`graph_cutover.is_quiet_row`; a row only
+partly quiet still breaks). An overlay `mode: falkordb`, and a unit that exists
+but is stopped or failed, stay loud. `probe_falkordb` joins the steady-state
+critical-failure probes when the unit is enabled or the selection says
+falkordb, an overlay choice included (`runtime/init/learning.py`, decided at
+server start). Bootstrap and install
+arm the unit after rendering it from a verified engine (`falkordb_enable_unit`):
+`enable --now` when it is inactive or failed, a plain `enable` when it is
+running and disabled (a running engine is never started or restarted), nothing
+when masked or listed in `~/.genesis/config/disabled_timers`; a failed start is
+one WARNING line, never a failed bootstrap. The graphstore dashboard save
+writes only the keys that changed, so an unrelated save never pins `mode`
+into the overlay: the editor sends back what it showed (`__shown`) and a key
+is written when it differs from that, type included; a client with no
+snapshot is compared against the merged config (`routes/settings.py`
+`_changed_keys`). It carries its own projection of
 `memory_links` and applies the SAME visibility predicate — but at QUERY time,
 over mirrored `invalid_epoch`/`deprecated` node properties, which closes the
 future-`invalid_at` gap the NetworkX store states below. That closes the TIME
@@ -314,9 +468,19 @@ then rolls back when bootstrap refuses). The unit is `Type=simple` with a PING r
 poll, because the wheel's redis has no libsystemd to notify with, and a deploy
 moves an engine onto a different module only when systemd reports it inactive
 or failed (a running engine, or one whose state cannot be read, keeps its unit)
-or `GENESIS_FALKORDB_SWITCH=1` asks for it.
+or `GENESIS_FALKORDB_SWITCH=1` asks for it (on a running install through
+`update.sh --take-template genesis-falkordb.service`, since bootstrap refuses
+under a live server; then restart the unit).
 The FalkorDB projection is rebuilt hourly by `genesis-graph-project.timer`
-(`memory/graphstore_project.py`); that schedule is its staleness bound. The
+(`memory/graphstore_project.py`); that schedule is its staleness bound. Because
+`install.sh` starts the engine before genesis-server has created the database
+(bootstrap seeds it first), `install.sh` projects once after it starts the
+server, when the engine is active: it waits up to 120 s for the two tables
+the projector reads, then starts `genesis-graph-project.service`; a timeout
+leaves it to the hourly run. The graph-engine probe membership is decided at
+server start, so a
+`mode` change made live joins or leaves the critical-failure probes at the
+next restart. The
 engine keeps no data on disk, so its unit also (re)starts the projector on
 every start, restarts included; a projection already running against the
 engine that just died is stopped and run again (`ExecStartPost`, issue #3035): a restarted engine is
@@ -375,7 +539,12 @@ commit the main checkout has held since it started (read by
 on a reflog gap, a move in the start second, a clock step back or git's expiry
 cutoff), whether ALL of them contain the telemetry module (a module imported
 after start loads whatever is on disk then), plus whether HEAD has the module
-and whether `src/genesis/memory/` is dirty. Git runs with `--no-optional-locks`,
+and whether the graph-read path is dirty (`graph_census._RUNTIME_PATHS`: the
+graph and graph-store modules, their callers, direct pressure/DB telemetry
+helpers, the environment and config
+loaders, `config/graphstore.yaml` and the two entry scripts; owner ruling
+47bd37e025174c66 narrowed it from all of `src/`, so an early local run of
+unrelated code does not cost the clock). Git runs with `--no-optional-locks`,
 so the hourly read never takes the index lock a deploy needs. Since schema 2
 ("conservative unknowns", rules in `memory/graph_census_proof.py`) a server's row
 is clean only when three more things are PROVEN, each derived the way that
@@ -396,7 +565,13 @@ census does not read is carried: each row records `secrets_digest`, a hash of
 the six keys it reads, and the next census proves a changed file whose current
 values hash the same for the same pid and start (`carried: true`; the latest
 census row only; never when the file names `SECRETS_PATH` or
-`GENESIS_REPO_ROOT`)), and its database
+`GENESIS_REPO_ROOT`); the file is the one the resolver picks now, and a
+fallback past an absent `~/.config/genesis/secrets.env` counts only when that
+directory and every symlink on its path are unchanged by ctime since the server
+started, since a changed one may have held the file it loaded (#4278), and a
+fallback from another checkout's file to `~/genesis/secrets.env` is unknown;
+nothing else in `~/.config` is read),
+and its database
 scope (the primary database is fixed at import from the exec env or the root
 default, and a path in the file becomes a second one; `foreign` only when every
 one of them differs from the live database by `(st_dev, st_ino)`, no symlink on
@@ -418,7 +593,11 @@ only memory servers:
   loaded;
 - any other python process on main's venv (found by its absolute interpreter
   path, or by resolving a bare `python` through its own PATH): history and
-  database scope only (owner ruling);
+  database scope only (owner ruling). One that is unprovable only because it
+  runs under another Genesis home or its interpreter cannot be resolved
+  (another session's test run or one-off job) does not hold the clock while
+  its reported start is at least 2s inside the 2h30m history lookback (owner ruling
+  9931626424ee4c6c); an older one still does;
 - replay, listed as excluded because it is not live traffic (owner ruling);
 - another bridge or server beside the host, always dirty.
 
@@ -457,6 +636,52 @@ ignores `valid_at` (the bake-off oracle's as-of shape would hide the 5.7% of
 rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
+
+**Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
+`memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
+`similar`, an untyped FalkorDB edge as `linked`, a typed edge as its type;
+depth 2 as `via <relation>`, the type of the path's last edge) and, where the
+text may be shown, a `label`: a few words of the neighbour's own text
+(`memory/neighbour_labels.py`: indexed SQLite lookups decide what may be
+labelled, then one batched Qdrant `retrieve` off the loop reads the text; the
+hook runs only the SQLite half on its pooled read connection). The proactive hook's breadcrumbs get the same labels
+(`→ id:x (six words)`, `related_ids` unchanged). No label for a credential entry
+(the reference store's row test, plus the point's own credential header or tag:
+older entries still hold the value in their text), external or unknown-origin
+text (the injection gate's predicate, stored origin first; no origin at all
+counts as unknown), garbage, a missing point, or a hidden memory the caller did not
+ask for; the hook never labels a hidden one. A failed credential, origin or
+(without opt-in) visibility read withholds every label in the response. An expand
+records its launch-time Claude Code session id, its nearest `claude` process pid
+and that process's start time (`claude_pid`, `claude_started`) on its
+`recall_used` event, and the hook's recall trace records the hint ids shown
+(`hints`). Nothing reads them together yet: the followed-link read (a one-off
+query, 14 days after deploy) can join the two on the process, since
+`cc_sessions.pid` maps each traced conversation to it, and falls back to the
+session id where a row has no pid. The session id alone goes stale after a
+conversation reset, and a process's newest `cc_sessions` row can be a background
+agent's. Attribution is per process: one Claude Code process's conversations and
+agents count together. MEASURED on a live install: hook
+label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
+
+**Ruling candidates (2026-11-28, memory spec Amendment A PR 2a: dark until its
+capture hook ships)** — `scripts/structured_answers.py` reads answered
+`AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
+the answer record) into the `ruling_candidates` table, one row per answered
+question: the question, its options, the answer, the labels it chose, any free
+text, notes, code/PR anchors (`entity_anchors`), session, branch and time. Only
+`entrypoint == "cli"` records count (an SDK harness can answer the tool itself;
+sub-agent records are skipped). Every stored text passes the known-values
+redaction then the pattern scrub, after the label match; `redaction` records
+`patterns_only` when the known values did not load. Rows are keyed by
+(`tool_use_id`, question index), so re-reads and resumed copies add nothing.
+These are RAW captures, not rulings: nothing that reads rulings
+(`ego_directives` and its readers) selects from this table, and a later judge
+decides which become rulings. `scripts/backfill_structured_answers.py` fills it
+from past transcripts (dry run by default; `--apply` refused unless the known
+values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
+questions in 14 days on a live install), so no prune: the rows are the history a
+judge and a lapse job read.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis
@@ -551,16 +776,35 @@ shares the OAuth-compatible readiness helper. `cc_fallback` is a non-routing
 **Fallback** observation in the neural monitor for conversations and managed
 turns; actual committed outcomes, not readiness alone, establish success.
 
+Contained native peer requests take a separate public-context constructor before
+private profile/identity/MCP builders. Explicit tools-free and exact-facade
+invocation modes share owned scopes, helper processes and the receipt deadline.
+The complete managed operation isolates provider observations and private
+diagnostics, while ordinary same-owner work keeps its current behavior. Failed
+drain retains native ownership; no contained transcript pointer is fabricated.
+This primitive does not grant foreign admission; the native conversation binding
+selects it only after explicit shared authorization and immutable trust checks.
+See `docs/reference/peer-execution.md`.
+
 Ordinary streaming and readiness share final-effective quota classification:
 allowed/warning and explicitly usable overage are not refusals, and a later
 allowed event supersedes a rejection. Result and no-result streaming paths
 preserve usable answers, real refusal health and dropped-output replay guards.
 
+
 ```yaml subsystem-map
 entry: execution-cc
 modules: [cc]
-verified: a8fa35a35 2026-10-23
+verified: 37e124b54 2026-11-08
 ```
+
+Verification refresh is limited to advisory CLI identity below; other execution
+evidence retains its dated basis. Structured-result classification can retain
+`CCError.cc_session_id` without changing error/replay policy. Existing invoker
+spans expose reported identity/source and wrapper return state as optional
+attributes, separate from the Genesis `session_id` column; private execution
+omits the new attributes. Missing metadata is unknown, never acquisition or
+complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
 
 - **Foreground model billing routes** (`scripts/gmodel`, `cc/gmodel_routes.py`,
   `cc/gmodel_settings.py`): Kimi K3 and MiMo V2.6 Pro select subscription, native
@@ -616,6 +860,24 @@ verified: a8fa35a35 2026-10-23
   per-binary hardening, which made an every-session claim depend on an invocation
   shape that, once no profile declares an allowlist, never occurs: the pin was
   written by the builder and verified by nothing.
+  **"Every dispatch" means every `CCInvoker` dispatch, plus the dashboard's
+  update sessions** (`dashboard/routes/updates.py`), which start `claude -p`
+  outside the invoker and import its set and gate instead of keeping a second
+  list. Tier 3 (`_spawn_detached_cc`) sets the four names empty as the last
+  change to the environment and passes `_assert_no_gh_credentials` before the
+  session's log is opened or a process starts; a refusal raises. Tiers 1/2 are
+  started by the generated orchestrator script, which cannot import genesis
+  while an update is replacing it: `_apply_supervised` substitutes the invoker's
+  set into the script (`GH_CREDENTIAL_ENV`) and `spawn_cc` sets those names empty
+  after the inherited environment. The orchestrator process itself keeps the
+  server's environment, and so does `update.sh` on the direct path
+  (`_apply_direct`, which starts no session); an `update.sh` a tier session runs
+  inherits that session's pins. Two limits: these sessions pass no
+  `--settings`, so the settings-level pin above does not apply to them, and the
+  script's `spawn_cc` sets the names but does not run the gate
+  (`tests/test_dashboard/test_update_template.py` runs the written script and
+  applies the gate to what the session received). A session started outside
+  both the invoker and the update routes does not go through this gate.
   **"`gh` holds no credential" is the claim; "the session is unauthenticated" is
   NOT** — tool scope decides the second, and a profile permitting `Read` with an
   outbound tool can still reach a credential FILE, which no env pin touches.
@@ -715,6 +977,38 @@ verified: a8fa35a35 2026-10-23
   took the predecessor design through 7 review rounds is retired by
   construction. Forbidden mechanisms are test-pinned (no send-keys /
   respawn-pane / set-environment; exactly one new-session invocation).
+- **The slot door has a builder mode, for code with nobody at the terminal**
+  (`scripts/cc-slot.sh launch --issue N --key K --session-id UUID [--resume]
+  [--slot N] --prompt-file F`; spec E, E3). It creates the slot through the same
+  single create invocation, DETACHED (`-d`, never `-A`), and never prompts.
+  - **Slot:** the caller's `--slot N`, refused (75) when taken and never
+    swapped, so the launcher can record it before launching. Without it, the
+    lowest free slot.
+  - **Capacity:** SSH variables are cleared first, so the gate answers ALLOW or
+    DENY, never an interactive reclaim.
+  - **Exit codes:** 0 when the session is still there a few seconds after the
+    create (a claude that exits at once is reported as a failure); 75 for a taken
+    slot or a capacity refusal (retry later); 64 for bad input, including a pane
+    command past tmux's client limit (MEASURED on tmux 3.4: 16300 bytes accepted,
+    16340 refused); any other non-zero for a failure.
+  - **OAuth:** the fallback token is never injected, because Remote Control
+    cannot run on it.
+  - **Environment:** the pane rebuilds claude's environment with `env -i`, from
+    the variable names a manual slot carries plus `GENESIS_BUILDER_KEY`, so no
+    other pane's identity, `GENESIS_CC_SESSION`, API key or token reaches it. The
+    key is also pinned on the tmux session, so `tmux show-environment -t cc-N`
+    maps a builder to its slot. Values are POSIX single-quoted, not `printf %q`,
+    so the pane command does not depend on bash.
+  - **claude:** starts with Remote Control (`build #N`), a fixed `--session-id`
+    (or `-r` to resume), `--model opus` (Claude Code's alias for the latest Opus,
+    so no version is pinned and a saved `/model` default cannot change it), the
+    interactive slots' permission mode, and `config/builder_settings.json` for
+    its subagent caps. A missing or malformed caps file refuses the launch.
+  - **Attach:** builders share the slot numbers, so an operator's
+    `ssh <host>-N` joins a running builder in `cc-N` (the intended attach path).
+
+  Nothing calls it yet: the board launcher (E3a) will. `config/BUILDER_PROMPT.md`
+  is the builder's first-message template, rendered by that launcher.
 - **Roster peer availability is OBSERVATION, never a gate** (`cc/peer_availability.py`,
   recorded from the failover loop in `cc/conversation.py`). `roster.failover_chain`
   admits a peer on CREDENTIAL PRESENCE — "is `auth_env` set" — so a quota-blocked
@@ -818,9 +1112,13 @@ verified: a8fa35a35 2026-10-23
   decontextualised in yours. `model` comes from the SessionStart cache with
   `GENESIS_ROSTER_MODEL` taking precedence, NOT from `cc_sessions.model` — on a
   live install that column is dominated by the literal string `unknown`.
-  Liveness comes ONLY from `session_heartbeats`: `cc_sessions.pid` is unset for
-  most rows and its `status`/`last_activity_at` go stale on running sessions, so
-  it must never be used to decide who is alive. **Every rendered field is
+  Liveness comes ONLY from `session_heartbeats`. `cc_sessions.pid` is set on
+  foreground rows since #1706 (MEASURED 2026-11-13 over rows started in the last
+  three days: 91 of 91 checkpointed and 4 of 4 active rows carry one, 0 of 7
+  completed rows do), but one process can carry several session rows (one pid
+  on 2 rows after a `/clear`, another on 4), and the row's
+  `status`/`last_activity_at` go stale on running sessions, so it must never be
+  used to decide who is alive. **Every rendered field is
   peer-authored, so all pass through `sanitize_detail`** — a newline in any of
   them forges an extra `[Concurrent | …]` line in the reader's context. The
   writers are partial by design (each knows a different subset), so the upsert
@@ -852,6 +1150,27 @@ verified: a8fa35a35 2026-10-23
   `python -m genesis session-address <id>` (whose `--check` compares it with
   `claude agents --json`, Claude Code's supported listing) and the
   `session_address` MCP tool.
+  **And the worktrees the peer holds** — the tag's body opens with
+  `in <worktree> on <branch> (+N more claimed)`, from the worktree-ownership
+  claims (`scripts/hooks/worktree_claim.py` `claims_by_session`), taken on a
+  session's first edit in a worktree and owned by its PROCESS. A claim is
+  matched by the peer's live pid, the one the address lookup above verified
+  against the registry and the process start time, and failing that by the
+  session id the claim recorded: `/clear` starts a new id in the same process,
+  so an id-only join loses every claim made before it (MEASURED 2026-11-13: 4
+  of 18 live claims). Locks are read raw from `<common dir>/worktrees/*/locked`
+  (never porcelain), with a byte test for the namespace before any parse, one
+  entry at a time so a malformed lock skips only itself. A claim shows only on
+  positive identity (`claim_is_live`: start time matches, not a zombie); an
+  unknown is not shown. The worktree named is the most recently CLAIMED one
+  (the lock file's mtime: a lock is never overwritten), which is where the peer
+  last first-edited, not proof of where it is now; the rest are counted. Names
+  are allowlisted (`[A-Za-z0-9._/+-]`) and omitted when outside it, so the
+  suffix can neither forge a field nor cost more than one budget unit a
+  character. A peer with no claim shows no suffix. The scan costs 22-38 ms over
+  638 admin dirs (MEASURED 2026-11-13, 5 runs, `claims_by_session` alone), is
+  skipped once the hook's deadline has passed and checks it during the scan;
+  an unfinished scan or any failure renders the line as before.
 
 - **Slot environment pinning + usable temp directories.**
   LIVE. `tmux new-session` builds a new session's environment from the tmux
@@ -953,8 +1272,9 @@ verified: a8fa35a35 2026-10-23
   `emit_bugfix_audit`) stamp origin inline. Migration 0085 backfills historical rows. On the
   READ side, the LAUNDERING-CRITICAL surfaces now EXCLUDE external/unknown-origin content
   (fail-closed: `origin_class IN ('owner','first_party')`, NULL excluded) —
-  `essential_knowledge._recent_decisions` + `_active_session_pivots` (the always-loaded L1
-  file), `reflection.gather_evaluation_context` (×4) + `_recent_observations` +
+  `essential_knowledge._recent_decisions` (the always-loaded L1 file; its old
+  `_active_session_pivots` reader is gone, since live sessions are now shown only in the
+  session-start in-flight block, `memory/open_loops.py`, which skips external-origin rows), `reflection.gather_evaluation_context` (×4) + `_recent_observations` +
   `gather_for_calibration`, and `perception.context._build_memory_hits` + `_build_light_chain`
   (the deep-reflection/perception prompt pipeline) — severing the external→reflection→
   `first_party`-stamped-delta laundering path, with a deep-reflection prompt-rule belt and a
@@ -1072,6 +1392,33 @@ verified: a8fa35a35 2026-10-23
 - `cc/context_injector.py` (memory→session injection) lives HERE, not in
   memory. GROUNDWORK: `reflection_bridge/_bridge.py` (v4-executor),
   `session_config.py` (hook-inheritance).
+- **Light-reflection topic repeats (development candidate)**: Light is the
+  system thinking about what code cannot settle. The Light prompt carries a
+  "Changes since the previous Light finding" table computed by code
+  (`awareness/signal_format.light_signal_changes`): each signal's previous and
+  current value, labelled as a counter, an alarm started or cleared, or a band
+  crossing. The model sets `material_change` from that and its own judgment of
+  moves that cross no line. The bridge stores every reflection output, then
+  suppresses the Light-topic summary (or posts a periodic stub) only when the
+  model sets `material_change` false AND code finds no condition change
+  (`light_condition_changes`: an alarm started or cleared, a fixed-level
+  alarm rose, an active alarm crossed its own threshold, a band crossed, a signal appeared or went away) between the run behind the last full
+  post and this run; when code does find one, the summary is posted with those
+  changes listed. That check covers the alarm signals and the signals whose
+  collector sets thresholds (`container_memory_pct` only); every other value is
+  the model's to judge. Wording is not compared. An absent or true flag, a multi-message
+  summary that differs, parse fallbacks and an unknown baseline all post. The
+  previous values come from the awareness tick whose corpus row was written up
+  to 60 s before the finding or post (`reflection_corpus.tick_written_before`);
+  two runs in that window, or a reading that failed in that run, count as
+  unknown and post.
+  `genesis_version_changed` is left out of Light's signal list, change table
+  and condition check (`LIGHT_HIDDEN_SIGNALS`).
+  A manager-local Light-topic lock spans history through send persistence;
+  unrelated categories retain their independent delivery. History uses
+  insertion order so a current stub supersedes an older future-dated row. Deep and
+  strategic topic delivery retain their direct path. Installed verification is
+  still outstanding.
 - **Background-wait ceiling ownership** (invoker.py): the CLI's headless
   `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (default 600s) SIGKILLs a dispatched
   Workflow/subagent mid-run with a partial result. `CCInvocation.bg_wait_ceiling_ms`
@@ -1280,7 +1627,30 @@ verified: 0164dd1f0 2026-10-14
   MUST be a curated, non-opted-out `marketing_prospects` row (authorization is
   DECOUPLED from send-lifecycle status, so a `contacted` follow-up still sends) —
   an unknown / opted-out recipient trips (`recipient_not_curated` / `opted_out`)
-  → demote + hold (fail-closed). Graduation for the BULK cell rides the generic
+  → demote + hold (fail-closed). **Marketing-recipient posture (any GRANTED class):** the gate
+  looks the recipient up in `marketing_prospects`
+  (`marketing_prospects.find_in_recipient`: bare addresses out of a
+  `Name <addr>` or list form) and HOLDS without demoting when (1) the recipient
+  is a prospect and the thread has inbound mail — a reply to a prospect is the
+  owner's to approve in every mode, decided BEFORE the scope guards (g1's
+  exact-match on the stored `From` header would otherwise demote the reply cell
+  for a send that was held anyway); then, after the scope guards, (2) the
+  recipient is an opted-out prospect, whatever the class (g2 covers BULK only);
+  (3) the send is BULK or goes to a prospect and the `marketing_outreach` lever
+  is not `live` — so the IDENTITY follow-up on an unanswered prospect thread is
+  held in `off`/`observe`, like the BULK first touch. Keyed on DB state, never on
+  the caller-supplied `labeled_surplus`. A cold IDENTITY send to a non-prospect
+  is untouched. The owner REJECTING such a hold keeps the grant
+  (`email_gate_watcher._is_posture_hold`: curated prospect + cell still
+  GRANTED); every other rejection stays a correction. At delivery the drain's
+  kill-switch re-check covers every approved hold that is BULK or goes to a
+  prospect, whatever its class (`email_gate_watcher._is_prospect_send`; a lookup
+  error pauses), and both delivery paths stamp every prospect the recipient
+  string names (`marketing_prospects.mark_contacted_in_recipient`), so a
+  `Name <addr>` recipient counts as contacted. Known limit: in `live`, a
+  follow-up on a second, unanswered thread to a prospect who replied on another
+  thread is not a "reply" and sends.
+  Graduation for the BULK cell rides the generic
   capability-promotion path (`capability_grants.detect_promotable_cells` →
   `email:send:bulk` qualifies once it has ≥5 owner-approved successes +
   posterior ≥0.70). That path is scoped by
@@ -1300,7 +1670,8 @@ verified: 0164dd1f0 2026-10-14
   that converts per-action approval into a standing grant; a denylist would hand
   that conversion to every new capability by default. **Contact-stamping (loop-fix):** on a CONFIRMED
   delivery a matching prospect is advanced active → `contacted` via one
-  active-guarded CRUD (`marketing_prospects.mark_contacted_by_email`) called from
+  active-guarded CRUD (`marketing_prospects.mark_contacted_in_recipient`, which
+  stamps every prospect the recipient string names) called from
   BOTH delivery paths — the email-gate drain (`email_gate_watcher`) for a HELD →
   owner-approved send, AND `pipeline._deliver` for a GRANTED-cell autonomous send
   (which delivers inline and never touches the drain, so the fix survives
@@ -1323,7 +1694,10 @@ verified: 0164dd1f0 2026-10-14
   recorded in `outreach_history`/`email_threads`). Attacker-controlled reply
   fields are HTML-escaped + control-char-stripped (`_sanitize_ping_field`) because
   the outreach telegram path delivers with `parse_mode="HTML"` unescaped. The
-  autonomous `ReplyHandler` auto-reply path is unchanged by this.
+  `ReplyHandler` still dispatches a session that drafts the reply; the draft
+  reaches `EmailAutonomyGate`, which holds it for the owner (the posture gate
+  above) whenever the thread it answers has inbound mail and its recipient is a
+  curated prospect.
 - **`content/egress.py gate()` is LIVE** in the pipeline: anti-slop scrub +
   PII scan for EXTERNAL channels and `content`-category drafts only. Never
   applied to owner channels — don't add them.
@@ -1424,29 +1798,68 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: b0867170e 2026-10-02
+verified: f62608045437 2026-11-09
 ```
+
+Verification refresh is limited to the inbox trace parent: the existing retry
+await has an advisory `inbox.evaluate` span linking observed child attempts by
+batch/row ID. Its returned state describes that await, not delivery, baseline
+completion or source acquisition. Existing execution decisions remain separate;
+other intake evidence retains its dated basis.
 
 - **knowledge/**: orchestrator + manifest + tree index. Content-hash gate
   (`has_unchanged_source`) makes re-ingest of changed sources re-distill;
   `remove_unit` tombstones a source when its last unit is deleted (invariant:
   only that method may tombstone). The conversational path
   (`knowledge_ingest_source` MCP) requires explicit user confirmation —
-  contrast the intake bypass in entry 4.
+  contrast the intake bypass in entry 4. A distilled batch's credential units
+  go through the credential chokepoint; its other units are stored as written
+  (uploaded documents are not redacted, owner ruling 2026-11-23).
 - **inbox/**: file-drop monitor with approval-gated dispatch.
+  Explicit owner-requested disposition review uses the manual-only Tier-1
+  `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.
+  Its read-only `scripts/inbox_review_rulings.py` helper enumerates exact-tagged
+  retained FTS history in a snapshot, including uncertain metadata, without
+  ranking, authority adjudication or writes. The workflow uses existing memory
+  and per-review outcomes documents; it adds no ledger or automatic evaluation.
+  Activation prerequisites and deterministic/native validation limits are in
+  `docs/reference/owner-inbox-review.md` (verified: 2026-11-09).
   `monitor.py` owns scanning, approval, retries and baseline writes;
   `batch_runner.py` executes one approved batch and post-processes its output,
-  reached through the monitor's `_run_one_batch` forwarding method. Before any
+  reached through the monitor's `_run_one_batch` forwarding method. Its manager
+  session scopes only the invoker/retry await, stamping child environment and
+  invocation-failure attribution. The prior task context is restored before
+  handlers, postprocessing and detached work; explicit follow-up transcript IDs
+  retain their namespace. This does not grant supervision or change external
+  provenance, approvals or replay policy. See `docs/reference/inbox-session-attribution.md`.
+  Before any
   DB, approval, response, or baseline mutation, it composes and validates one
   deterministic system prompt from `INBOX_EVALUATE.md`, the complete
   `evaluate` skill, the complete `user_evaluate` skill, and an explicit
   precedence footer. A missing, unreadable, or empty component fails the scan
   closed without caching a partial prompt; a successful composite is reused
   byte-for-byte by the approval route, CC invocation, and prompt-version hash.
+  Evaluations request one model-reported Evidence section per item, preserving
+  source claims, acquired quotations or acquisition limits, current mechanism/
+  user evidence, and labelled uncertainty. The existing optional output-memory
+  extractor is unchanged and may still lose qualifications or introduce an
+  unsupported claim; evaluator evidence is not mechanical source grounding or
+  a guarantee of memory correctness. Reuse and
+  deliverable-backed BUILD/adoption boundaries are described in
+  `docs/reference/inbox-evaluation-quality.md`.
+  ADAPT output requests an explicit `why_not_adopt` explanation; the parser
+  preserves its optional string and warns on missing usable rationale without
+  changing existing recommendation routing or build ownership.
   The phase order is prompt preflight → recover pending → resume approval →
   detect → create → dispatch;
   `approval_key_stable=True` (ONE
-  site-level approval key). The refresh path folds parked files into the
+  site-level approval key). Resume consumes an approved grant before releasing
+  its awaiting row. Resume state transitions require the row to retain its
+  original `processing` status and exact awaiting-approval marker; a concurrent
+  claim, completion, supersession or new approval marker wins over the stale
+  transition. A lookup/retirement failure preserves that row and defers
+  all new/modified/retry site work for the scan, while healthy approved siblings
+  can resume after successful consumption. The refresh path folds parked files into the
   batch so approvals fire once (#914). A pending approval is HELD until the
   user resolves it (no re-ask, no age-based cancel) and is auto-cancelled only
   when *orphaned* — no live inbox row (`awaiting_approval:`/`dispatching:`)
@@ -1454,11 +1867,27 @@ verified: b0867170e 2026-10-02
   4h staleness cancel that re-detected unchanged files and nagged. Three checks
   sit between a response and the baseline: a coherence check (annotates, never
   blocks), a give-up-LANGUAGE URL-failure check, and a URL-COVERAGE check
-  requiring every scanner-recognized input URL's parsed identity to appear in
+  requiring every recognized input URL occurrence's parsed identity to appear in
   the response — that last one catches SILENT omission, which the language
   check cannot see by construction. Scheme and host case plus one leading
   `www.` are presentation variants; authority, path, query, and fragment
-  identity remain exact. Coverage
+  identity remain exact. Prompt and coverage share source-aware URL occurrences:
+  only matching unmatched wrappers in the same-line source context justify
+  removing closing delimiters, including prose parentheticals, quoted links
+  and matching backtick runs. Literal terminal punctuation and repeated tokens in different
+  contexts retain their own identities. The read-only coverage report retains
+  these occurrences too; it does not reconstruct coverage from normalized URLs.
+  It separately reports stored input, baseline-only membership, whole logical
+  items, response presence and Source/mention evidence; strict decoding rejects
+  corrupt v2 inputs as a whole. These are retained-evidence facts, not proof of
+  source acquisition or model judgment; see `docs/reference/inbox-coverage-evidence.md`.
+  Its output guard protects every inbox file the monitor may evaluate (any type), retained response targets and the
+  database and its SQLite companions by resolved path and existing file identity, independently of report
+  selection; an existing output directory receives a generated report filename.
+  An ordered proof finds the first source-frame closure; ambiguous tokens stay
+  raw and cannot supply wrapper context for later URLs.
+  The wrapper correction is scoped to this URL path; the entry's existing
+  verification stamp remains the basis for its other claims. Coverage
   is ENFORCED by default (`url_coverage_mode`, `config/inbox_monitor.yaml`;
   `shadow` observes without acting): an uncovered URL re-queues its item
   through the bounded retry lane, logging only stable opaque URL ids. It
@@ -1472,7 +1901,8 @@ verified: b0867170e 2026-10-02
   can carry share tokens — while a storm alert names the file only. The retry-lane storm site
   abandons only URL-failure rows. An approval that ends unanswered (`approval_ended:`)
   does not spend a retry and leaves the row an ordinary retriable failure, so
-  the same row is asked about again; with `resilience.parking_mode:
+  an identifiable unchanged batch keeps its retry budget when asked about again;
+  with `resilience.parking_mode:
   live`, a network outage (`CCNetworkOfflineError`) does not spend retries. Follow-up and
   build-lane durable writes finish before the completed baseline commits, so a
   cancellation cannot permanently hide their absence. On restart every
@@ -1480,6 +1910,12 @@ verified: b0867170e 2026-10-02
   complete outstanding work is re-derived from the current source and completed
   baseline, so a crash during multi-row creation cannot silently lose the
   never-created tail or leave pending rows suppressing the file forever.
+  Retry reuse matches the complete ordered logical batch, with the queue's
+  existing tracking normalization and preserved annotations. Missing, corrupt
+  or regrouped identities get fresh bounded rows through normal approval while
+  old history remains. Both creation and reuse atomically reject newly ineligible
+  selected history, including unmatched rows; lost writes discard the whole
+  in-memory drop, leaving partial durable rows for restart recovery.
   Replay-unsafe batches persist a hold independent of the retry cap; readable
   held blocks are excluded from future deltas without becoming completed
   baseline content, while unreadable holds block their source file. The
@@ -1620,7 +2056,7 @@ Every surface a human (or host process) talks to Genesis through.
 ```yaml subsystem-map
 entry: channels-interfaces
 modules: [channels, dashboard, mcp, hosting, browser, mail, peers, live_agent]
-verified: e34ba4e4f 2026-11-08
+verified: d70924fb5 2026-11-15
 ```
 
 Scoped verification covers `mcp/shared_http` composition. It receives
@@ -1634,7 +2070,9 @@ bind, skipping a stopping startup; notification failure uses the existing
 listener/SDK/registry cleanup path. Both installers render four inert
 `Type=notify` templates without enabling them. Actual manager readiness, measured
 start/stop settings, native clients and rollout remain separate. Ordinary session
-selection remains unchanged. See `docs/reference/shared-mcp-http.md`.
+selection remains unchanged. See `docs/reference/shared-mcp-http.md`. That scoped check
+(5a3de4eee, 2026-11-08) does not requalify the other channels/interfaces subsystems.
+
 The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
 credentials and forwards shared-only RPC through the qualified SDK dispatcher.
 It preserves request IDs, reports uncertain outcomes without resending tools,
@@ -1643,8 +2081,6 @@ cancellable pipe output. This remains inert groundwork: caller-path integration,
 the local/bookmark union, per-tool stages, native-client checks and matched
 measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
-This stamp does not
-requalify the other channels/interfaces subsystems.
 
 The neural monitor includes the non-routing **Fallback** observation, and the
 dashboard labels the shared fallback indicator as last successful/observed use.
@@ -1673,13 +2109,19 @@ the shared banner is not an assertion about all concurrent sessions.
   outage/recovery Telegram notices. Unknown readings preserve an open incident;
   deliberate disablement closes it quietly. Incident/phase delivery history
   supplies durable retry deduplication without a second queue.
-  `peers/conversation.py` serves same-owner asynchronous A2A conversations on the
+  `peers/conversation.py` serves enrolled asynchronous A2A conversations on the
   existing Flask/runtime loop: it atomically persists native receipts, binds
   contexts and retries to relationship epochs, and admits at most two
   outstanding peer turns globally and per peer, without a daily submission
-  quota. Fresh native turns use Genesis identity/cognition, available memory
-  enrichment, observe/interact tools, external unattended provenance and the
-  native background ceiling. Result heads and full artifacts have bounded
+  quota. Same-owner turns use Genesis identity/cognition, available memory
+  enrichment and observe/interact tools. Cross-owner turns require an additional
+  explicit conversation_shared grant, use only public identity and mode-bound
+  shared history, and select contained tools-free native execution before private
+  builders. Saved receipt trust/epoch prevents reclassification from exposing old
+  context. An atomic fixed pending-outreach owner notice is informational; an
+  owner action starts a new ordinary workflow, never promotes the foreign turn.
+  Foreign proactive outbox sends and approval-description reads remain refused.
+  Both modes retain external unattended provenance and the native background ceiling. Result heads and full artifacts have bounded
   disclosure checks. Approval attribution survives notification updates; the API
   lists pending owner actions and never resolves them.
   Native receipts record their public-state clock through transactional native
@@ -1769,11 +2211,34 @@ the shared banner is not an assertion about all concurrent sessions.
   isolation is the primary control — see
   `SECURITY.md`, which is authoritative for the threat model. Consult this
   before concluding a route is protected because a password exists.
+  One open read reduces its own body: `GET /api/genesis/health` answers every
+  network (`auth._OPEN_FROM_ANY_NETWORK`), and for a caller with neither the
+  internal bearer nor a verified session (`has_verified_credential`, never true
+  without a password) `routes/health.redact_for_untrusted` drops each call
+  site's `last_response` (the text its last model call returned; a site that
+  had one carries `last_response_hidden: true`), the deploy checkout's file
+  names and probe error, and all of `live_repairs` but its counts, then
+  reduces the rest to an allow-list (`_withhold_free_text`): numbers,
+  booleans and nulls stay, a string stays only under a key listed as a
+  status, name, id, commit or timestamp and only while it has that shape, and
+  every other string (error, reason, message, detail text) is replaced by
+  `<field>_hidden: true`, with `free_text_hidden: true` on the response. A
+  string field a producer adds later is therefore withheld until listed. The
+  Agent Zero adapter's own copy of that route (`az_plugins/genesis/api_health.py`)
+  calls the same function. The in-process readers of the snapshot (the health
+  MCP tools, ego context) are not affected. Both monitor pages show a note in
+  place of a withheld Last Response and of a discarded item's reason or
+  error, plus a page-level note; the dashboard header shows the same note.
+  That is every browser on an install with no dashboard password.
 - **mcp/**: 5 Genesis MCP servers (health, memory, outreach, recon,
   discord-bot) + external codebase-memory; profile→server allowlist lives in
   `cc/session_config._MCP_PROFILES`. `genesis-health` is the big one (~35 tool
   modules). `standalone_health.py` serves from `~/.genesis/status.json` when no
-  live runtime (stale-but-functional).
+  live runtime (stale-but-functional). Surplus liveness there comes from the
+  server's in-memory `surplus_dispatch` success pulse, which the status writer
+  carries in `liveness_pulses` (verified 2026-11-08): it is trusted only while the
+  file is at most 300s old (`snapshots/surplus.py` `STATUS_FILE_MAX_AGE_S`), and
+  any stale, future-dated or mistyped field reads `liveness_error`, never green.
   The optional fixed-main Serena services qualify provider 2.1.0 and MCP 2.2
   readiness; they select classic tools and reject switching or REPL capability.
   Their existing locking, per-profile limits and native stdio worktree routing
@@ -1782,6 +2247,14 @@ the shared banner is not an assertion about all concurrent sessions.
   `docs/reference/serena-shared-main.md`.
   External Codebase has pinned configuration staging/diagnostics and bounded
   native query unit entry points in `scripts/codebase_managed.py`.
+  The captured worker's immutable release records select an exact configured
+  build across staging, managed execution, queue source identity and worker argv.
+  Only v0.11.0 is currently qualified; future releases require their own reviewed
+  record and native acceptance. A different supported binary at the configured
+  path still refuses; policy updates do not update existing settings or consent.
+  Scoped CBM verification uses isolated configuration and captured-owner execution
+  through the stock adapter to harmless children; installed-provider and real
+  kernel containment qualification remain separate.
   Status separately observes conditional queue initialization-lock prerequisites
   without opening the queue or changing current-schema availability.
   Install and bootstrap render disabled query/client-slice templates without
@@ -1792,6 +2265,51 @@ the shared banner is not an assertion about all concurrent sessions.
   locks. This does not activate the service or establish production capacity
   or unattended resource-failure readiness. See
   `docs/reference/codebase-managed.md`.
+  The prepared typed timer tail calls the captured original owner and accepts
+  only complete, context-bound native outcomes. GitNexus selection captures
+  Node/package metadata before reservation and confirms the pinned installation
+  only after original scope registration and admission. It uses the shared
+  native-intent seam; imported vendor files remain trusted installed inputs.
+  This wiring preserves negative readiness and does not activate indexing.
+  Initial owner admission observes the complete known managed-scope namespace
+  before reservation, rechecking terminal identities and recursive population.
+  This point-in-time census is not global physical exclusion. Standalone manual
+  indexing retains its existing policy; physical exclusion remains a gate.
+  `scripts/lib/code_intel_supervisor.py` wires exact-context explicit owner-loss
+  reconciliation through the captured runner and canonical locks. It preserves
+  orphaned uncertainty, original physical obligations and one-time accounting.
+  Matching terminal leader states alone do not prove controller process end.
+  The same-connection final drain observes callback-created evidence before
+  commit. The acknowledgement grants no retry or acceptance. The captured runner
+  sweeps unresolved original owners before claiming after strict readiness.
+  Unproved ownership stays held. Cutover, native qualification and production
+  capacity remain separate gates.
+  Explicit request/revoke/status operations use the existing provider-state
+  grant and bind actual work, retained debt, evidence, provider and runner/
+  watchdog source, policy, boot and bounded dual-clock deadlines. Invalid grant
+  metadata is observable and exactly revocable without clearing independent
+  holds. Retained selected trials settle once; failed-origin work cannot become
+  automatic pending work, and missing/corrupt bindings preserve work and retain
+  uncertainty. Captured `claim-selected` atomically consumes one current grant;
+  only its first committed reply reaches the same original actual owner. Spent
+  or lost replies cannot reconstruct runtime authority. Ordinary owner admission
+  still refuses selected provenance. GN binds ordinary versus selected recovery
+  argv to actual durable origin before owner construction and during source
+  recapture. Captured `accept-retry` publishes explicit metadata for a clean,
+  already-settled selected trial after exact source/policy, debt and physical/
+  control checks. It never settles accounting, retires an inflight pointer or
+  launches a provider. Immutable replay recovers a lost acceptance reply without
+  resend; current drain annotations allow only older known retained provider
+  evidence to use the acceptance watermark. Trial/newer hazards and physical
+  obligations remain independent holds. Cutover and automatic readiness remain
+  separate gates.
+  Selected acknowledgements recheck repository-wide physical/control holds after
+  their final drain. A transient same-transaction fresh proof binds the original
+  lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
+  override and leaves provider quarantine independent.
+  Recovery evidence refuses partial zero-watermark acceptance receipts, matching
+  ordinary admission; invalid positive receipts remain explicit safety evidence.
+  The retained retry helper participates in existing server restart detection.
   The queue's `scripts/lib/index_marker_legacy.py` isolates malformed legacy
   artifacts in retained import receipts without replacing business failures;
   real filesystem/SQLite errors remain visible. Schema 3 atomically fans requests
@@ -1806,7 +2324,7 @@ the shared banner is not an assertion about all concurrent sessions.
   fences every automatic reconciliation/claim/launch until the later protocol
   completes. There is no readiness setter. Behind that fence, the checked
   consumer validates complete NUL list/claim/escalation acknowledgements and
-  actual child status, dispatches one provider from its authoritative claim and
+  transport status, dispatches one provider from its authoritative typed claim and
   settles the complete context. Entrypoint and freeze repository normalization
   preserve trailing newlines and collapse Linux root aliases before lock hashing.
   Retained terminal decisions replay without
@@ -1837,15 +2355,61 @@ the shared banner is not an assertion about all concurrent sessions.
   original ancestor chain. Collector read failures retain the affected physical
   hold without aborting unrelated reconciliation; publication failures propagate.
   Intent callback RuntimeError refuses child creation
-  with private diagnostics. Automatic readiness stays fenced; actual scope creation, watchdog/
-  runner wiring and recovery remain unfinished. Synthetic fixtures do not
+  with private diagnostics. Automatic readiness stays fenced; native kernel
+  and production acceptance remain unqualified. Synthetic fixtures do not
   establish native kernel or production acceptance.
   `scripts/lib/code_intel_source.py` provides explicit captured-source diagnostics
   and a finite assembly API: Python and shell buffers match one immutable Git
   tree, and Python compilation/hashing use those same bytes with original origins.
   Private sealed handoff checks its caller-bound digest before entry compilation;
-  cached local modules refuse. This is not yet the queued shell/watchdog caller
-  and supplies no new launch, recovery or automatic-readiness authority.
+  cached local modules refuse. Service startup enters captured runner and
+  entry helpers, including the queue/availability and scope/watchdog closure;
+  only the canonical runner lock crosses its entry handoff. Optional queued
+  inputs freeze the native environment with one registered invocation slot,
+  preserving process-control environment and managed config/path/admission
+  checks. Private runtime transport is not launch authority; automatic
+  readiness stays fenced and
+  the supervised recovery caller remains separate.
+  The private CBM reporter consumes its bounded startup ACK before worker entry,
+  verifies its actual live parent and original scope, and rechecks ownership at
+  registration and native intent. Original counter baselines and fresh startup
+  OOM observations survive the handoff; either hierarchical or local sampled
+  kills refuse startup. The existing private output carries framed control
+  data, with provider output routed to logging. Watchdog/CPU/IO policy binds
+  the same source identity. The private initial-owner endpoint takes the
+  canonical locks, reserves its actual self once, owns scoped reporter and
+  monitor children, and sends ACK only after fresh child checks. Its sole
+  private cancellation-pipe writer retires the monitor through EOF. Required
+  physical control precedes blocking publication; raw waits, producer EOF,
+  monitor-group absence and original cleanup independently constrain closure.
+  Work expiry first enters the existing stop transition; final cleanup expiry
+  retains an open obligation rather than certifying completion.
+  Pending startup pressure precedes ACK, and every first stop chooses the
+  observed scope or the actual unacknowledged child. Monitor interval waits
+  wake on private EOF; manager-client cancellation and actual reaps remain
+  owned, and an unavailable client wait keeps closure open.
+  First stop intent is distinct from resolved action: failed validated attempts
+  retry inside the same original budget while children and output drain.
+  Terminal child identity retains raw wait authority without allowing terminal
+  subjects into default live scope proof. The canonical launcher reuses captured
+  literal-argument compatibility with its exact executable/environment basis.
+  Synchronous manager observations and non-atomic name-based actions retain
+  their documented trusted-manager boundaries.
+  Pre-startup stop intent fixes a two-second local drain bound clipped to work
+  expiry; accepted TERM and late group proof cannot certify closure. Transient
+  cleanup reads retry within the fixed final budget, requiring fresh proof.
+  The initial scope also requests the frozen runtime cap, zero randomized extra
+  and final SIGKILL; only its actual producer requires these effective typed
+  properties before ACK. Generic readers retain their existing contract.
+  Manager runtime enforcement survives ordinary owner return/death, but is not
+  a cleanup receipt or native qualification. Kernel/manager failure and explicit
+  trusted-manager abandonment remain limits; activation is still fenced.
+  Separate producer histories retain the first baseline and one strongest
+  actual sample across delayed delivery. Unknown closure stays open; unregistered
+  launches stay uncertain. A retained local-only kill leaves uncertainty even
+  after successful waits, without changing historical resource accounting or
+  inventing an accepted stop. Timer dispatch, GitNexus's runtime adapter, supervised
+  recovery and native qualification remain separate gates.
   `index_marker_recovery.py` adds explicit transaction-only schema-5 storage,
   original-owner control completion, persistent provider holds and an exact
   terminal/control/source acceptance-watermark reader on the same queue.
@@ -1854,14 +2418,20 @@ the shared banner is not an assertion about all concurrent sessions.
   observations preserve owned OOM kills, including the first sample, before
   duplicate/conflict reduction; clean control cannot erase resource evidence.
   Default initialization stays4; new native authority requires5, with no live
-  cutover, retry grant, acceptance setter or positive automatic readiness here.
+  cutover or positive automatic readiness here. The explicit acceptance setter
+  changes only the five existing receipt fields after completed-trial validation.
+  Explicit
+  transaction-only retry grants in `index_marker_retry.py` require schema5 and
+  captured supervision. Selected consumption shares the existing transaction,
+  final drain and physical owner, preserving original identity and first-commit
+  acknowledgement; it does not implicitly migrate or enable automatic work.
   Legacy uncertainty preserves original settlement/shared debt and uses
   non-claim observations for ambiguous pending/reused identities. Common scalar
   reduction covers reconciliation and embedded outcomes; import batches dedupe
   provider revision advances. Retained cleanup evidence preserves healthy
   sibling eligibility after original physical/control release; unresolved extra
-  conflicts remain provider-scoped. Runner and supervised recovery remain
-  separate, unqualified contributions.
+  conflicts remain provider-scoped. Explicit orphan reconciliation supplies no
+  retry grant, acceptance, automatic readiness or production qualification.
   Whole-install removal enters the same fixed guarded transaction from direct
   and host cleanup: runner/repository/lifecycle locks survive exec and all root
   deletions; native query/client cgroup proof and orphan-scope checks precede
@@ -2051,8 +2621,15 @@ the shared banner is not an assertion about all concurrent sessions.
   skills and MCP servers like a terminal and registers as an owner foreground
   session. The host updates its initialized model and checkpoints existing rows
   after disconnect only when the recorded child is confirmed dead; failures
-  remain visible and leave the existing reaper as fallback. Phase 0 host:
-  `scripts/live_agent_cli.py`; only the `owner_cli`
+  remain visible and leave the existing reaper as fallback.
+  Hosts can declare `output_surface="speech"`; identity injection
+  then requests direct spoken replies without terminal model/effort headers.
+  Hosts: `scripts/live_agent_cli.py` for a direct terminal, or the opt-in
+  `genesis-live-agent.service` with a private Unix control socket and
+  `scripts/live_agent_attach.py` owner client. Detaching preserves the agent;
+  reconnect sends current state/full pending asks, not event history. Slow
+  controllers disconnect rather than accumulate unbounded delivery queues.
+  The unit renders without default enablement. Only the `owner_cli`
   initiator may call `turn()` until model-initiated turns pass the
   autonomous-CLI approval gate. Turns the session injects itself
   (background-task notifications, peer or scheduled messages) still run, as in
@@ -2191,8 +2768,12 @@ verified: 975d3944 2026-08-31
   tail is deliberately unbounded (user decision 2026-07-16), watched via
   that count line.
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
-  (wired via perception). `cc/session_config` reads SOUL+VOICE directly, not
-  via the loader. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
+  (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
+  through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
+  layer, whose replace form says so in the text). `cc/session_config` reads
+  SOUL+VOICE through it, not via the loader. Captured steering rules are
+  appended to the per-install `STEERING.local.md`, never to the tracked
+  STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
@@ -2206,7 +2787,7 @@ radius) and the container-side Sentinel (CC-driven diagnosis/repair).
 ```yaml subsystem-map
 entry: guardian-sentinel
 modules: [guardian, sentinel]
-verified: 4721e0d93 2026-11-07
+verified: 204c69c1f 2026-11-22
 ```
 
 - **guardian/** is bidirectional: host side (`python -m genesis.guardian`,
@@ -2217,6 +2798,16 @@ verified: 4721e0d93 2026-11-07
   host reconcilers that share its version probe run on any branch).
   Config `~/.genesis/guardian_remote.yaml`; missing → silently
   disabled.
+- **Recovery-brain auth canary** (`guardian/cc_canary.py`): once per
+  `cc.canary_interval_h` (24), on a tick whose probe found Genesis healthy, one
+  minimal real `claude -p` call through the diagnosis's own credential path
+  (`DiagnosisEngine._resolve_cc_env`) and its empty MCP config, as the last step
+  of the tick. A failure pages once per episode with Claude Code's own reason,
+  and recovery pages an all-clear; a page queued for the host queue drain counts
+  as sent (`AlertDispatcher.send_or_queue`). State in
+  `<state_dir>/cc_canary.json`; at most one attempt an hour. A failure episode that starts within
+  `confirmation.post_reboot_grace_s` (1200) of a detected host reboot gets that
+  longer bootstrap grace, because a cold boot of the container stack is slow.
 - **Delivered-alert history (development candidate)**: host `alert/sent_log.py`
   records successful alert deliveries as displayed text, with two bounded JSONL
   generations. The read-only `sent-log` gateway and existing container ingestor
@@ -2224,12 +2815,22 @@ verified: 4721e0d93 2026-11-07
   whole page. Locked appends sequence timestamps within a 300-second future
   window; inadmissible clock outliers remain on disk until eligible, with a
   new bounded stream after a large clock reset. Host redeploy and installed
-  conversation-history verification remain outstanding.
+  conversation-history verification remain outstanding. The `test-alert`
+  gateway verb (`--test-alert`) sends one INFO test alert through the same
+  dispatcher, never queued, and prints one JSON line, so a delivery can be
+  triggered on demand and its history row checked.
 - **Snapshot deletion window** (`guardian/deletion_window.py`): routine
   snapshot deletions (the superseded healthy snapshot, prune, and what incus
   would expire before the next window) wait for `snapshots.deletion_window`,
   default 05:00-07:00 in the user's timezone, because deleting a large btrfs
   subvolume can stall filesystem commits for minutes under quota accounting.
+  The window's zone is `snapshots.deletion_window_timezone`, else a configured
+  user timezone, else the host clock's zone (a host Guardian usually has no
+  genesis.yaml; a UTC host clock does not count), else UTC; `disk-status`
+  reports which (`config|user|system|fallback`). Guardian log stamps carry
+  their UTC offset. The gateway `set-timezone <zone>` verb sets the host
+  clock's zone, then the container's, with the installers' calls; host jobs
+  then follow local time, as on a fresh install.
   The healthy snapshot is still created on its cadence. Reserve relief and
   delete-first never wait; early relief waits only while the pool stays above
   its reserve until the window opens. `any` restores immediate scheduling.
@@ -2288,7 +2889,10 @@ verified: 4721e0d93 2026-11-07
   specific scheduler on a stale `scheduler_heartbeats` entry (`awareness`/`surplus`,
   `job_health.last_run` age > 900s) — the "zombie scheduler, alive but not dispatching"
   case. Restart is deferred while `heavy_workload` is set (dream cycle), during a boot
-  stabilization window, or a network outage; repeated restarts (flap) or max-restarts
+  stabilization window, or a network outage; a target in its first start attempt
+  (a start step, no automatic restart yet, under 300 s) is left to systemd's own
+  start timeout, so a start that times out every time still escalates, and a target that is activating, inactive or failed is STARTED, never
+  restarted, so a running start step (ExecStartPre) is never SIGTERMed; repeated restarts (flap) or max-restarts
   escalate to a durable owner/Telegram alert. This is why a wedged/dead surplus needs no
   `subsystem_stale` alert (§9): it is detected and self-healed here at 900s.
   Each tick also reads the container's `io.pressure`; above full avg10 25% it
@@ -2301,6 +2905,26 @@ verified: 4721e0d93 2026-11-07
   can see (the host, a process owned by another user, or I/O byte counters
   miss, such as fsync storms and swap). Unreadable processes are counted, and
   command lines are never logged.
+- **`live` is armed** (#2978): `scripts/lib/deploy_live.sh` is the readiness
+  marker. `deploy_candidates add` and `rebuild` refuse until it is in the
+  server's base (merge-base of the commit the server booted from and
+  origin/main). Where a host guardian is configured (`~/.genesis/guardian_remote.yaml`),
+  the deployed commit its last probe recorded (`~/.genesis/host_gateway_state.json`,
+  written by update.sh and the nightly align timer) must also resolve to one
+  commit in this clone, from the object store only, that has the host guardian's
+  `live` ban (#3546, `HOST_REQUIRED`) as an ancestor. It is required by commit,
+  not by the marker, because update.sh redeploys the host only when a guardian
+  path changed. A missing, unreadable, non-regular, oversized or unresolvable
+  probe is a named refusal whose remedy is a re-probe
+  (`systemctl --user start genesis-cc-align.service`) or a detached
+  `scripts/update.sh` from main. `drop` runs no readiness check. Nothing
+  sources the marker. Admission refuses a candidate that changes it, and
+  deleting it disarms every install. Accepted gap (owner, 2026-11-20), until
+  the Guardian's own drop lands (the #4841 rework, PRs B1 and B2): no automatic
+  path removes a candidate that keeps the server down. The Guardian proposes a
+  container restart (next bullet), which keeps the candidate's code; remove it
+  with `scripts/deploy_candidates drop <branch> --wait 0`, then a detached
+  `scripts/deploy_code_only.sh restart`.
 - **Recovery on a `live` checkout** (#3492 D3): `REVERT_CODE` (stash, then
   revert HEAD) never runs where the container checkout is on `live`, judged by
   git's own HEAD (`refs/heads/live` bans, whatever the manifest says) and then
@@ -2309,7 +2933,164 @@ verified: 4721e0d93 2026-11-07
   `RESTART_CONTAINER` before Gate 2 (after F.1's git-health redirect), and
   `recovery.py` refuses it as a backstop. A restart ends lock holders and lets
   a boot repair run where one is installed; a bad candidate is removed by
-  `deploy_candidates drop`. The diagnosis snapshot carries the boot repair's
+  `deploy_candidates drop`. With `recovery.live_engine: true` in the host's
+  guardian.yaml (default false, and only a real bool arms it; #2978) the
+  Guardian runs that drop itself (`guardian/live_drop.py`): before Gate 2,
+  `check.py` reads the engine's `list --json --move-refusals` and proposes the
+  drop of the newest candidate (the last one `live` holds that the manifest
+  lists), an ESCALATE to `rebuild` when a drop is half-done, or
+  `RESTART_CONTAINER` when no drop can run. A drop is proposed only when the
+  view's `drop_preview` (that drop's own plan, computed lockless; it writes
+  only unreachable git objects) names the same branch and every other
+  candidate it takes out, and Gate 2's identity section, never cut and at
+  most 3,000 UTF-16 units, lists them all; otherwise the proposal is
+  `RESTART_CONTAINER`, naming why. The approved drop is ONE call to
+  the engine's guarded form (`--expect-branch live --expect-head
+  --expect-candidate --expect-leaving <the list Gate 2 showed>
+  --restart-server --wait 0`, 120 s client timeout; a plan that takes out a
+  different set refuses, nothing changed), which
+  drops, confirms and queues the restart under one update.lock hold; the
+  Guardian then judges only whether genesis-server booted from `live`'s new
+  tip (`scripts/lib/serving_commit.py`, as `deploy_code_only.sh status` reads
+  it), with no 30 s probe: the next check judges health. It restarts once
+  itself on exit 4, on exit 1 after the manifest save when the engine's view
+  shows the drop done, and on exit 5 only while the pre-drop server still
+  runs. The attempt is recorded in the Guardian state, and saved to disk,
+  before the engine call (#5007); a clean refusal (2, 97, or "nothing
+  changed" by the engine's words or its view; 200 and the deploy marker are
+  lock waits, below) puts back
+  the record that was there before. An outcome it did not see (timeout,
+  130/143, an unknown code) keeps it, and the next diagnosis names it:
+  while the checkout has not settled since, nothing is proposed; once the
+  drop finished, a server not booted from `live`'s tip is offered a restart
+  before any further drop. The record lasts until a healthy snapshot. While
+  it is set, any action that ran ends in RECOVERED, which waits out the
+  backoff and then moves once to CONFIRMED_DEAD; that one transition passes
+  the episode's alert latch, so the next diagnosis always comes (the
+  escalation, at max_escalations). A container restart or rollback proposed
+  while that drop may still be running says at Gate 2 that it would interrupt
+  it, and an approved action held back by the backoff says it did not run.
+  **update.lock (B2, #4841 rework), also only with the flag on and the
+  checkout on `live`:** no recovery action runs while `update.lock` is held,
+  or unreadable while `incus info` does not report the container STOPPED
+  (read fresh each time; frozen or unknown is not stopped). Every
+  `update.lock` a deploy on the checkout can take is read: the login shell's
+  `GENESIS_HOME`, genesis-server's own `Environment=`, and the
+  `GENESIS_HOME` line of its `EnvironmentFile=` files (read as plain
+  key=value, never evaluated; each deploy script resolves it from its own
+  environment), by a stdlib program run in the container as `python3 -I
+  -S -c` (nothing read from the checkout). Every
+  read follows one rule: only ENOENT is absence, and any other failure, or
+  a value it cannot parse safely (a quote or space inside it, a `$`
+  expansion), is a failed lookup. A failed lookup never stops the
+  resolver: every path it found is still flock-tested, the fd scan
+  included, and a lock held at any path reads held (exit 75) whatever else
+  failed; only with none held does a failed lookup read unreadable (exit
+  74), and the wrapped command never runs then. An `EnvironmentFile=` line
+  is read as systemd reads it: whitespace around the key and value, an
+  `export ` prefix, `#`/`;` comment lines, CRLF and one pair of quotes. A user manager that does not answer, or a genesis-server unit
+  systemd does not report loaded, is best effort (owner rulings 14abd7df,
+  b5dff1b1): the default and login-shell paths only, and the wait text
+  says the relocated path could not be checked. An fd scan backs it:
+  every `*/locks/update.lock` an open fd in `/proc/*/fd` points at is
+  flock-tested too, whatever its path (best effort, bounded). `/proc/locks`
+  and `lslocks` cannot do this: the deploy scripts take the lock with a
+  `flock FD` helper that exits, and the kernel then hides the lock's row
+  (measured on a real deploy); the shell's open fd still shows it. A scan cut short
+  by its bound is said in the wait text, never read as complete. One file
+  named twice (a trailing slash, a symlinked home) is locked once, by
+  device and inode. The login-shell value follows the same parse rule. The
+  resolver makes one `systemctl show` (3 s) and a 2 s scan, so a queued
+  restart keeps more than 20 s of its 30 s exec. The rule
+  (`live_drop.lock_blocks`) is read at three checkpoints: the entry of the
+  approval flow (every route; any proposal, ESCALATE included, becomes an
+  ESCALATE that waits), after the post-Gate-1 re-diagnosis and the `live`
+  proposal, and in `RecoveryEngine.execute` after the backoff check and
+  before anything is counted, alerted, snapshotted or saved (read again
+  after the pre-recovery alert, and after a pre-recovery snapshot). On
+  `live` (or a branch it cannot read) the server restart is queued as `flock
+  -n -o -E 75 update.lock systemctl …` (a confirmed-absent lock dir: run it),
+  so it never holds the lock across the start, whose boot repair takes the
+  lock itself; exit 75, a failed lookup (74) or a lock file flock cannot
+  open (66, 73), like the drop's exit 200 or its deploy-marker refusal, is
+  a wait too. Confirmed off `live` it is main's
+  plain command. A wait where nothing ran costs no attempt (counters, backoff stamp
+  and drop record put back); one where work ran first (a drop that changed
+  `live`, RESOURCE_CLEAR's cleanup) keeps it, its backoff counted from the
+  end of that work. A waiting episode is CONFIRMED_DEAD
+  with persisted fields (`waiting_on_update_lock`, `waiting_since`,
+  `last_alert_at`, the last written only by `stamp_alert`; `gate_attempt_at`,
+  a frozen gate that could not be delivered, so a held alert never delays a
+  gate; `frozen_approved_at`, a kept approval), the auto-reset is
+  skipped while it waits, and each tick reads the lock instead of staying
+  latched: off `live` the wait ends quietly; on it, free, or the container
+  stopped, reopens it into a fresh diagnosis
+  and both gates; held sends one EMERGENCY every 2 h and restarts nothing (the
+  first alert says what already ran when a drop or RESOURCE_CLEAR's clean-up
+  ran before the held restart); unreadable on a running container gets no
+  plain alert: its first message, at the next tick, and then one every 2 h, is
+  an APPROVE gate for a container restart. A wait that began held gets its
+  gate at its first unreadable read, at most once per wait (a persisted
+  `frozen_gate_sent`, ended with the wait), then every 2 h, so flips between
+  held and unreadable cannot repeat it (owner ruling 91998f4f; it names
+  what incus reports and that the boot repair, where one is installed, #3492,
+  heals a restart during a deploy; DENY or no reply keeps waiting; a spent
+  budget alerts instead, and that alert counts as the wait's gate). A gate
+  that cannot be sent goes out as a plain alert asking for no reply; sent or
+  durably queued, it counts as the gate (the next in 2 h), otherwise it is
+  tried again after 10 min, never every tick. A held wait's plain alert
+  counts only once sent or queued. The gate waits 50 min for a reply, on
+  every path (getUpdates conflicts included), inside the unit's 3900 s
+  timeout; then the wait goes on, and a reply read after that deadline is
+  not acted on (and said). Before an APPROVE runs, a stand-down (maintenance, gateway pause,
+  Genesis paused) holds it and the lock is read again: held refuses, free or
+  a stopped container, or a checkout no longer on `live`, declines the
+  stale approval and the episode reopens at the next tick (with its full
+  time budget), and only an unreadable lock on `live` runs the approved
+  restart. An APPROVE its recovery backoff holds is kept on disk, not
+  waited out in the tick (the reply can come at the gate's deadline, and
+  the post-approval reads take most of what the unit timeout leaves): the
+  first tick after the backoff runs it through the same checks, without
+  asking again. Meanwhile the wait's 2 h re-alert keeps its cadence (owner
+  ruling 953ca5ee) as a plain alert that asks nothing and says the approved
+  restart waits for the recovery cooldown and about when it runs (in the owner's timezone); a lock that then reads held, a spent budget, the end of
+  the wait or 2 h kept drops it, and each is said. That stand-down and health check (signals
+  read again after APPROVE, before anything runs) is one check shared with
+  Gate 2's APPROVE and its deferred wait, on every install: a healthy
+  Genesis or a stand-down runs nothing. Each wait event
+  sends one message (#4898 item 2).
+  The re-alerts carry a host-side hint (`cgroup_ops.lock_holders`: the
+  container's cgroup subtree, the `/proc/locks` FLOCK row matching
+  `update.lock`'s inode; with no live row (the usual case, for the reason
+  above) or no inode, the processes whose open fds point at it, where the
+  host can read them, else the processes naming a deploy script; only the process name and pid are
+  shown, never its arguments; the inode is the one at the path the probe
+  resolved; a host that could not read says "cannot tell", never "none
+  seen", and a pid the lock row or an fd confirmed is named even when its
+  name cannot be read; bounded at 2 s), which
+  never changes the rule. Turning the flag off, or leaving `live`, ends the
+  wait. IO_TRIAGE reads the lock again after its I/O sample, just before
+  the kill: held or unreadable kills nothing and waits, at no attempt.
+  Residual: while the lock is free, the probe and the queued restart
+  hold it for an instant, so an update.sh starting in that instant fails fast
+  with "update in progress" and can simply be re-run.
+  Off, the
+  behaviour above is unchanged and no candidate is read. On every install
+  (#5007): each approved action, before it runs, counts its attempt and saves
+  RECOVERED to disk (the backoff is re-stamped when it ends); when that save
+  fails, nothing runs, the checkpoint's changes are put back, the episode's
+  alert latch is cleared so the next check asks again, and one CRITICAL alert
+  names the state file. The checkpoint is written with that latch clear (on
+  disk only). A killed tick (systemd's stop or TimeoutStartSec) saves nothing
+  more, so the disk holds either that checkpoint (outcome unknown: the next
+  tick diagnoses afresh) or the previous tick's state; a RECOVERING read from disk goes on as RECOVERED. A cancelled
+  `incus exec` client is killed and reaped. An approved action held back by a
+  backoff of at most 900 s (one that ran out between two reads included) is
+  waited out inside the tick, then runs unless Genesis is back, paused, or the
+  Guardian stood down (the latch is then cleared, as on a DENY); a proposal whose own budget is spent (IO_TRIAGE's
+  counter for IO_TRIAGE, the main one for the rest) becomes ESCALATE on the
+  re-diagnosis path before Gate 1, and on every path before Gate 2. The diagnosis
+  snapshot carries the boot repair's
   `live-move repair:` journal lines and a summary of the newest
   `deploy-backups/*-live-move-repair/REPAIR.json` that is neither dismissed
   nor superseded and names `~/genesis` (6 h window on the ts in its dir name,
@@ -2317,13 +3098,19 @@ verified: 4721e0d93 2026-11-07
   over stdin, as the configured container user, #3627) so newer ineligible
   reports cannot hide it; JSON-quoted, capped at 2,000 characters and fenced
   as untrusted; empty, and the prompt unchanged, when there are none. The
+  pick is a stub that runs the repair loader's own `newest_eligible` (#3892;
+  no copy of its rules lives in the collector): from the installed kit
+  (`~/.genesis/lib/live-repair/current`, resolved physically), else from
+  HEAD's blob (`git show HEAD:`, never the working tree), which is also what a
+  kit older than the function gets; each module is read as a regular file of
+  at most 1 MiB, and with neither the pick prints nothing. A cross-reader
+  test runs deploy health, the pick and `newest_eligible` on one dir set. The
   container reads are bounded where they are produced (only a report dir
   named as the writer names it and not a symlink; one regular report opened
   without following a symlink, 4 MiB; the repo compared as the repair loader
   compares it; dirs ordered by the loader's `report_order`, seconds then
   pid, a name over 300 s ahead skipped and at most 8 dirs read, as deploy
-  health does; those rules held equal to the loader's by a parity test and a
-  cross-reader test; a newer one over that cap, unreadable or not a JSON
+  health does; a newer one over that cap, unreadable or not a JSON
   object is shown as "report too large" or "report unreadable", never skipped
   for an older one, unless the top-level repo, result or dismissed_at read
   from the writer's indent-2 layout makes it ineligible; journal lines cut to
@@ -2331,6 +3118,20 @@ verified: 4721e0d93 2026-11-07
   `live_repair_unresolved` reads the newest READ one, and
   Telegram alert fields are cut before escaping. Residual: a container that
   fakes git's own output can still pass the probe.
+- **`RESTART_SERVICES` waits for systemd's own start** (#3492 D2): it reads
+  genesis-server's `ActiveState`, `SubState` and `InvocationID` first. A unit
+  still `activating` gets no command, because its start step may be the boot
+  repair healing the checkout, and a restart would SIGTERM it. A `failed` or
+  `inactive` unit gets `start --no-block`, an active one `restart --no-block`.
+  The result is then judged by the unit, polled every 5 s for up to 200 s by the clock (a
+  stop, a start step and RestartSec at the unit's 90 + 90 + 10 s): success
+  only once a new invocation is `active`, since just after a `--no-block`
+  restart the old process can still read active. Three unreadable reads in a
+  row end the wait, and a unit at its start limit (`Result=start-limit-hit`)
+  is reported at once with that named. A client timeout on the
+  command is not a failure in itself. A unit that fails or never comes up is
+  reported with its state and the boot repair's newest `live-move repair:`
+  journal line (cut to 400), and that report is the recovery-failed page.
 - **Merged ≠ deployed**: guardian code reaches the host ONLY via
   `scripts/update.sh` / `guardian-gateway.sh` (the host-deploy gate in the dev
   skill). Known wart: the watchdog's stale-alert wording inverts when the
@@ -2368,8 +3169,17 @@ verified: 4721e0d93 2026-11-07
   (`pool.py`) and **RAM** (`memory_watch.py`, E-rest) — the latter over two
   axes worst-of, container cgroup (via incus-exec, best-effort) + host-VM
   `/proc/meminfo` (the reliable axis). Both use the shared `_tier_for`/
-  `decide_alert` hysteresis. Read-only `disk-status`/`ram-status` verbs expose
-  the same measurement to the container.
+  `decide_alert` hysteresis and the shared per-axis exit margin
+  (`pool.held_tier`: a tier is left only that many points below its line;
+  `storage_pool.exit_margin_pct` and `memory_tiers.exit_margin_pct`, default
+  5; the pool's state `pool_alert_state.json` keeps `axes`, and its severity,
+  exhaustion warning and provisioning rung follow the measured tier, not the
+  held one). RAM adds more flap damping on top: a blind axis holding its
+  last tier (stale after one re-alert window, and named in the page), and a
+  baseline of the highest tier paged since the last recovery that lasts one
+  re-alert window (state `memory_alert_state.json`: `tier` = that peak,
+  `axes`, `blind_since`). Read-only `disk-status`/`ram-status` verbs expose
+  the same raw measurement to the container.
 - **Pool RELIEF** (`pool_relief.py`) runs every tick, BEFORE `_check_cycle`
   (during an outage's diagnosis that is about hourly, since the tick is a
   oneshot). The tiers above only alert, and a thin pool once filled to 100%
@@ -2460,7 +3270,61 @@ verified: 4721e0d93 2026-11-07
   `"live"` is NOT implemented (dispatcher warns + downgrades); every proposed
   action requires human approval. `InfrastructureMonitor` (call site 37, free
   models) observes each awareness tick and wakes the dispatcher; state persists
-  to `~/.genesis/sentinel_state.json`.
+  to `~/.genesis/sentinel_state.json`. A dispatch counts as resolved only
+  when EVERY approved action exited 0 (`_record_execution`); per-action output
+  goes into the observation and log.
+- **sentinel/codex_mcp_stop.py** (`python -m genesis.sentinel.codex_mcp_stop`):
+  the Failure Inventory remedy for memory held by a shared Codex app-server
+  daemon's MCP servers (#4302). Dry-run by default; `--execute` only inside an
+  approved action. Resolves targets when it runs: direct children of a
+  `codex app-server --listen` process that lead their own process group and
+  read a pipe the app-server writes and write one it reads, on any descriptor,
+  that no other app-server child also holds
+  (matched by pipe identity and `fdinfo` access mode: the MCP Python SDK moves
+  the protocol off fd 0/1, so a stdin test missed every Genesis server),
+  excluding Codex helper binaries, systemd-unit members and
+  anything under a `claude` process. Lever `codex_mcp_stop.mode` in
+  `config/sentinel.yaml` (`propose_only` | `off`) +
+  `GENESIS_CODEX_MCP_STOP_DISABLED=1`. Proposed early by the health alarm
+  `infra:codex_mcp_held` (WARNING, tier 2 via `_TIER2_PATTERNS`), which fires
+  when that same `scan()` totals `codex_mcp_stop.propose_at_mb` (default 4096)
+  or more; the scan runs off-loop and is cached 60 s in `mcp/health/errors.py`.
+  Because that alarm does not clear by itself, `check_fire_alarms` lets a
+  confirmed alarm that is stronger by the classifier's order (tier, then
+  CRITICAL first) cancel (`resolved_by="superseded"`) a park whose triggering
+  alarms are all WARNING, but only when the alarm dispatch would lead with is
+  that challenger and passes backoff; a park with any CRITICAL trigger is never
+  taken over, and a cancel that fails keeps the park. The cancelled pattern
+  starts the 15-minute resolved cooldown. Alarm clearance likewise preserves
+  the park when cancellation refuses or fails. Both paths verify the same
+  park under the state lock before clearing state or starting its cooldown,
+  so a late cancellation cannot overwrite a newer approval. Recovery uses the
+  time recorded on the cancellation row to restore only the remaining cooldown.
+  The shared approval gate can reconcile persisted requests while the model
+  router is down if the approval database is available. A declined dispatch or
+  action is quiet for 24 h through `handle_approval_resolution` (every pattern).
+- **sentinel/codex_mcp_inventory.py** reads the managed daemon's loaded thread
+  inventory and MCP groups once per minute while the learning scheduler runs.
+  Daily pruning applies a 72-hour cutoff to aggregate `codex.mcp_inventory`
+  events. Thread and process group identifiers used for comparisons stay in
+  memory. See the [MCP process report](../reference/mcp-process-report.md) for
+  limitations and the collection switch. Shadow evidence compares the
+  scan-wide threshold with repeated post-unload growth on the verified
+  daemon. Sentinel's activation rule continues to use the raw threshold.
+- **sentinel/process_stop.py** (`python -m genesis.sentinel.process_stop`):
+  the Failure Inventory remedy for ONE runaway process. Dry-run by default;
+  `--execute` only inside an approved action. Resolves targets when it runs:
+  this user's processes (not pid 1, not zombies or kernel threads, not the
+  tool's own ancestors) outside any systemd `.service` unit that hold
+  `process_stop.propose_at_mb` (default 6144) MB of RSS+swap, excluding
+  `init.scope`. `--execute` requires `--only PID:STARTTIME,...` copied from the
+  dry-run and stops only those identities still eligible, so an approval never
+  covers a process that crossed the line later. SIGTERM, then SIGKILL, through
+  a pidfd opened before the start-time check, to the process alone. Claude Code
+  sessions (foreground and server-dispatched `run-*.scope`) are eligible. Lever `process_stop.mode` (`propose_only` | `off`) +
+  `GENESIS_PROCESS_STOP_DISABLED=1`. Proposed early by the health alarm
+  `infra:process_memory_high` (WARNING, tier 2), from the same `scan()`,
+  cached 60 s.
 - GROUNDWORK: guardian-cgroup, guardian-bidirectional, sentinel-live-autonomy.
 
 ## 9. Ambient cognition — heartbeat, reflection, attention
@@ -2471,7 +3335,7 @@ The loops that make Genesis think between conversations.
 entry: ambient-cognition
 modules: [awareness, perception, reflection, attention, session_awareness,
           session_charter.py]
-verified: c712f1bde 2026-11-06
+verified: 41c7343b3 2026-11-15
 ```
 
 - **Peer-handoff surface (2026-09-26)**: a SessionStart hook
@@ -2534,6 +3398,19 @@ verified: c712f1bde 2026-11-06
   (bootstrap, #1082) → reconcile (guardian, #1083) → alert (this). The
   provision-or-surface convention: a resilience feature that skips on a
   missing prereq must either provision it or register a fact this check reads.
+  The storage section's `user_manager_io_delegated` (io in the user manager's
+  `cgroup.controllers`) feeds `cgroup_io_settings_inert`: an advisory that
+  names every place Genesis sets an `IOWeight`-family key on a user unit or
+  scope (`infra_profile/cgroup_io.py` `SETTERS`, locked against the tree by a
+  test) and says those keys have no effect there. It is informational: alone
+  it is a `low` note (dashboard only; the morning report reads
+  critical/high/medium), never the `high` alert (the deploy-staleness
+  informational-class pattern), and it carries no crash-resilience claim. A
+  note never decides the unverifiable-plane hold: with only notes computable
+  and a plane unverifiable, the open row is kept. Blind spot: it is silent
+  once io is delegated, though weights then still need BFQ or iocost; and
+  while a plane stays unverifiable with no row open, the note is not written
+  either (the same hold that applies to real gaps).
 
 - **Git-health alerts self-heal, slot-scoped (2026-07-16)**: the per-tick cheap
   probe auto-resolves open `git_cheap` observations on pass; the daily deep
@@ -2637,7 +3514,9 @@ verified: c712f1bde 2026-11-06
   own `tick_overdue`.
 - **scheduled-job telemetry (WS-2 M9)**: `runtime/_job_health.py` keeps the
   cumulative `job_health` row AND now appends per-run `job_run_events` (era
-  attribution the cumulative row can't give). Writes are debounced off the
+  attribution the cumulative row can't give). Each terminal outcome updates
+  its own cumulative counter. Startup cleanup preserves the totals.
+  Run-event writes are debounced off the
   persisted `job_health` anchors — a success only when ≥1h since the last, a
   failure on streak onset + hourly heartbeat — so a stuck sub-hourly poll costs
   ~24 rows/day. `duration_ms` is honest-or-NULL (only from an explicit
@@ -2657,9 +3536,11 @@ verified: c712f1bde 2026-11-06
   `util/tasks.normalized_frames` — a second normalizer would split one bug
   into two fingerprints. **The funnel (2026-07-23):** `record_job_failure`
   gained an `exc=` param and, when an exception caused the failure, ALSO emits
-  a throttled `job.failed` event (via `util/tasks.emit_sync`, sharing the
-  run-event throttle -> ~24/day/job). This bridges the ~50 background-job loops
-  that wrote only to `job_health` onto the event bus, where the reflex arc (a
+  a throttled `job.failed` event (via `util/tasks.emit_sync`). Its hour
+  window starts at the previous typed signal within a failure episode, so a
+  semantic failure cannot suppress the first exception signal. This bridges
+  the ~50 background-job loops that wrote only to `job_health` onto the event
+  bus, where the reflex arc (a
   bus subscriber) can reach the largest class of internal defects - previously
   invisible. Semantic/no-exception failures stay off the bus; callers that emit
   their own domain `.failed` pass `emit_event=False` to avoid double-counting.
@@ -2754,8 +3635,25 @@ verified: c712f1bde 2026-11-06
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
   one is age-based and passive. `session_awareness/repo_pulse*.py`.
-- **Post-merge verification obligations** (shipped; producer automatic, consumer
-  manual-invoke only — nothing dispatches a validator yet — issue #1718):
+- **Holdout scenarios** (shipped; per-install data, none in the repo): hidden
+  exact checks that builders never see, in `$GENESIS_HOME/holdout/HOLDOUT.md`,
+  written only by the `holdout-writer` subagent (regression scenarios from
+  today's behaviour, or intent scenarios from a specced issue before it is
+  built). `scripts/holdout_runner.py --pr N` runs each touched scenario at the
+  merge's first parent and at the merge, prints ids, verdicts and `Protects`
+  lines only, and the validating-merges skill ("The holdout check") maps the
+  verdicts into the evidence document. The session observer records nothing for
+  that subagent, so its work stays out of memory. An advisory hook,
+  `scripts/hooks/holdout_fence.py`, records any other agent reaching the
+  directory or receiving its text, and the runner names the scenarios those
+  exposures may have spoiled. An install without the file
+  has no holdout and the runner says so. Format and rules:
+  `docs/reference/holdout.md`.
+- **Post-merge verification obligations** (shipped; producer automatic; consumer
+  the standing validator session, started only on the owner's explicit
+  instruction and self-paced once started, per the validating-merges skill's
+  "Standing mode", or any manual validator; nothing dispatches or restarts one
+  automatically — issue #1718):
   the pulse worker's verification lane opens one `pr_verifications` row per
   MERGED PR, so "run the E2E after merge" survives the merge instead of living
   in someone's memory. A documentation-only diff is auto-closed with the reason
@@ -2770,8 +3668,12 @@ verified: c712f1bde 2026-11-06
   (`scripts/pr_verification.py`, with its doctrine in the `validating-merges`
   skill and its readers on `repo_pulse_worker.py`). Its picker,
   `repo_pulse_worker.py --next-for-validation`, names the ONE row to work next:
-  not-yet-done, then never-attempted, then a parked row past 7 days, never
-  fail-intent; deployed rows with an `E2E:` plan first, newest merge first. Deploy
+  not-yet-done and passing rows awaiting tracking, then never-attempted, then a
+  parked row past 7 days, never fail-intent. A not-yet-done row whose stored
+  evidence declares `no_progress` (the validator's judgment that its remaining
+  steps are the previous attempt's) waits 7 days after that attempt once its
+  tracking is complete (a `TRACKING PENDING:` last note is offered at once), then
+  returns to the front; deployed rows with an `E2E:` plan first, newest merge first. Deploy
   is merge-commit ancestry of the serving commit, except a stacked PR, which is
   kept and labelled because ancestry cannot prove it either way. It fails closed
   (picks nothing) when GitHub or git cannot answer. The verdict is DERIVED from the
@@ -2786,16 +3688,36 @@ verified: c712f1bde 2026-11-06
   uncovered or stale declarations, including previews; old evidence still parses
   and reasoned `E2E: none` declarations need no mapping. The shared source parser
   also supplies the existing script facade (verified: 2026-11-06).
+  Both writers also refuse a closing verdict while an event-gated gap's date has
+  come, and print or return advisory completeness prompts (`completeness_prompts`)
+  on every run; the prompts change no verdict and are not stored. They do not
+  replace the independent verifier (#4180; verified: 2026-11-14).
+  `scripts/verification_review.py prepare` acquires private source packets through
+  `session_awareness/pr_verification_sources.py`: bracketed PR identities, complete
+  file pagination, Git-parsed diff reconciliation and content digests. It acquires
+  review inputs only; it does not judge evidence or authorize a close. Usage and
+  refusal bounds: `docs/reference/verification-review.md`.
+  Typed `pr_completeness.CompletenessReview` receipts and the read-only `check`
+  command bind a retained independent inventory and evidence to that packet.
+  P2 parses/checks receipts; it does not yet enforce either close writer. Offline
+  checks do not establish live source freshness or reviewer independence.
   Fixture lookup injection stays outside the public MCP schema. Its
   server-side calibration gate forces preview until operator opt-in, including
   attempt notes. Real writes use a separate admitted existing-only connection;
-  preview uses SELECTs on the shared handle. Event-gated gaps are captured by
+  MCP preview uses SELECTs on the shared handle. CLI close and recheck previews
+  use an admitted, URI-encoded read-only connection, preserving committed WAL
+  data without checkpointing; SQLite sidecar/lock coordination remains possible.
+  Event-gated gaps are captured by
   the shared close CRUD as structured rechecks on the closed row. The backlog
   lists due dates and named events, with result commands bound to its database;
   the recheck CLI appends failed/done measurements without reopening the row.
   Unfinished or malformed rechecks survive retention; malformed histories are
   surfaced for inspection rather than hiding later rows. Owed rechecks refuse
-  closes before migration, including CLI/MCP previews. Only a PASS verdict discharges
+  closes before migration, including CLI/MCP previews. Each close and attempt
+  records which client wrote it (`closed_by` / `last_attempt_by`, from
+  `caller_context.client_kind()`) and the session (`recorded_session`); the
+  path-rule exemption records `repo-pulse`, existing rows stay NULL, and the
+  label decides nothing. Only a PASS verdict discharges
   an obligation; the other verdicts leave the row OPEN and annotate it, so a PR
   nobody could verify says why instead of looking untouched. The one non-obvious
   invariant, because the obvious one is false: a PASS verdict implies the row is
@@ -3140,9 +4062,30 @@ verified: c712f1bde 2026-11-06
   a short floor (`FAILED_RETRY_FLOOR_MINUTES`) rather than the full interval —
   exempting it entirely was worse than the behaviour it replaced, since the
   uncaught raise (an unreadable DB) happens AFTER both expensive legs run.
-  Each class reconciles inside its own SAVEPOINT, so a class that raises
-  mid-DML cannot leave partial writes for the next commit on the shared
-  connection to flush while the record reports that class as not applied.
+  Each class reconciles in its own transaction, opened with `BEGIN IMMEDIATE`
+  and rolled back whole on failure, so a class that raises mid-DML cannot
+  leave partial writes for the next commit on the connection to flush while
+  the record reports that class as not applied. IMMEDIATE, not a deferred
+  SAVEPOINT: the class reads its prior rows and then writes, and a deferred
+  transaction's upgrade loses AT ONCE while the server is writing (SQLITE_BUSY,
+  or SQLITE_BUSY_SNAPSHOT once it has committed; no busy handler either way,
+  so only elapsed time separates this from a long-held writer). MEASURED
+  2026-11-07: 0 ms to the error; 24-33 runs per class frozen on "database is
+  locked", all 86 class tracebacks at a write after the read. Taking the
+  writer slot first makes the server's write wait instead (measured hold for
+  a 421-row class: median 87 ms, max 151 ms, against the 5 s busy_timeout; it
+  grows roughly linearly with rows). A class or the blindness alert that
+  still loses the lock is retried whole (3 attempts, the connection layer's
+  delays); each lost attempt is logged with its SQLite error name and timing,
+  `applied[cls].lock_retries` records retries that succeeded, and a unit that
+  gives up writes a lock-holder snapshot (`db/lock_holders.py`) and records
+  its `writer_pids` under `lock_evidence` in `last_run.json` (never in
+  `degraded`, whose text feeds the blindness alert's hash). The blindness
+  alert's own losses are a different cause: single-statement writes DO wait
+  out busy_timeout, so a loss there means a writer held the slot past 5 s.
+  A class whose rollback itself fails leaves the connection in
+  a transaction; the worker then discards that connection, skips the classes
+  not yet reconciled, and finishes the run on a fresh one.
   Untrusted text reaching a MODEL: a branch identity is the ack key and is
   emitted VERBATIM, paired with a neutralised `branch_display` and an
   `identity_unrenderable` flag. `check-ref-format` bans control characters but
@@ -3219,7 +4162,7 @@ Self-improvement loops and the instrumentation that keeps them honest.
 ```yaml subsystem-map
 entry: learning-evaluation
 modules: [learning, eval, experimentation, feedback, calibration, ledger, transcript_analytics]
-verified: 3e27b4794 2026-10-23
+verified: 3f70a665b 2026-11-15
 ```
 
 - **eval/ego_runtime**: opt-in canonical proposal-operation probes using fresh
@@ -3387,6 +4330,54 @@ verified: 3e27b4794 2026-10-23
   Critic + a `replay` off|shadow sub-config) + `GENESIS_SKILL_EVOLUTION_GATE_OFF`.
   `tool_discovery.py` static maps are deprecated (GROUNDWORK
   provider-migration) — use ProviderRegistry.
+- **The whole-session lesson builder** (Stream 1 of
+  `memory/extraction_job.run_extraction_cycle`, plus its `procedure_rebuild`
+  drain) adds at most 7 new lessons per source session in any rolling 24 hours,
+  counted by `procedural_memory.created_session_id`. That column is written once,
+  at insert, so a refine that rewrites `source` cannot reopen a slot. Lever: the
+  `lesson_builder` settings domain (`off | shadow | live`, shipped `live`; an
+  unreadable base or overlay reads as `shadow`). In shadow the builder runs its
+  real model call and checks, stores nothing, and appends each would-be lesson
+  to `~/.genesis/output/lesson_builder_shadow.jsonl`. That file is also the
+  shadow cap's count, so it rotates by time (the two files always hold the
+  window) and drops a lesson that repeats one already recorded for the session.
+  Queued rebuilds wait, unspent, until the mode is live; the drain scans past
+  capped sessions, so they never starve an eligible one. A second key,
+  `segment: whole | shadow | incremental` (shipped `shadow`), is the first half
+  of judging only what is new (#4807): `cc_sessions.lesson_built_through` holds
+  the `tool_use_id` of the last tool entry judged, and
+  `learning/procedural/build_segment.select_part` cuts the spine after it (by
+  position, since result timestamps are not monotonic; the spine parser keeps a
+  replayed call once, so ids are unique), leaving for later everything from an
+  unanswered call after the last user turn (parallel results can arrive out of
+  order) and fitting the rest to the judge's budget. The marker is read before
+  the parse and is the compare-and-set's expected value, and a reset whose old
+  id is still in the file holds, so an older or partial parse never moves it
+  back. In
+  shadow the whole session is still built; one `Lesson segment [shadow]` log
+  line per built session says what the new part would do, and the marker moves
+  by compare-and-set when the builder ran and the cap allowed. `incremental`
+  (#4813, needs `mode: live`, else it runs as shadow) replaces the whole build:
+  `_judge_from_marker` (in `learning/procedural/incremental.py`, which the
+  extraction cycle and the drain call into) judges up to 4 parts per pass from the marker in the cycle, and in the drain
+  up to 4 parts but at most 1 builder call per queued item (the drain runs before memory extraction, so its worst case
+  stays a batch of 20 single builder calls), each with up to 20
+  earlier tool turns shown for reference only and the session origin from the
+  whole spine, a timeout per part, and a compare-and-set after each. A
+  `candidates` flag triggers every part of its request. Entries left over
+  (budget, spent cap, failed build, a marker another writer moved) queue one
+  `procedure_rebuild` item per session that says only "continue from the
+  marker". A call left waiting for its result is judged when the result comes:
+  with a message, by the next cycle; alone, the empty-message branch queues the
+  drain when that result made an entry after the marker ready (a hook or
+  system line queues nothing), and the drain never re-queues a call still
+  waiting. A request merged into an
+  item a drain already claimed is queued again. The drain reads every
+  such item by the current mode (incremental judges from the marker, whole or
+  shadow rebuilds the whole session), claims it atomically, retries a failure up
+  to 8 attempts and then raises `procedure_extraction_lost`. Each lesson built
+  from a part also logs its grounding against the part alone, to measure
+  lessons built from the context turns.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -3440,6 +4431,15 @@ verified: 3e27b4794 2026-10-23
   and recovery state. Incremental publication follows durable append; uncertain
   publication stops derived-state reading until reconstruction. Historical
   reading never creates or truncates files; version-1 evidence cannot execute.
+  Read-only `study-check`/`study-report` validate a frozen continuation plan and
+  select the first eligible historical answer for each logical coordinate,
+  regardless of its grade. Original journals supply physical counts and costs;
+  unresolved reservations and separately bound raw receipt annotations remain
+  visible. Full current admission, exact request/source identity and finite
+  remaining allocations are checked without credentials or provider requests.
+  This tranche cannot acquire or resume requests and reports an inherited prefix
+  without claiming verified study closure. See
+  `docs/reference/qualification-lineage.md`.
   The isolated qualification CLI supplies explicit execution and reporting
   callers; it does not schedule automatic execution. Production credentials and
   accounting stores are outside this boundary. See
@@ -3462,7 +4462,10 @@ verified: 3e27b4794 2026-10-23
   See `docs/reference/qualification-corpus.md`.
   Qualification's pinned transport supplies a caller-provided adapter router
   through the production delegate, a shared one-egress wire guard, response-hook
-  durability and exact lexical Decimal GET billing. Documented selected-route
+  durability and exact lexical Decimal GET billing. Frozen gateway `model`,
+  optional `backend_model` and `receipt_model` keep namespace-specific exact
+  matching; omitted pins retain strict legacy IDs, with no inferred aliases or
+  migration of stopped campaigns. Documented selected-route
   metadata is checked on live acceptance and replay; gateway response caching
   is explicitly disabled. Contradictory served identities retain unresolved
   liability, while expense settlement cannot qualify invalid routing evidence.
@@ -3484,6 +4487,10 @@ verified: 3e27b4794 2026-10-23
   establish provider spend bounds or owner approval. This verification refresh covers the qualification slice;
   other learning/evaluation entries retain their previous verification scope.
   See `docs/reference/qualification-transport.md`.
+  A gated native first-party DeepSeek profile shares the same bounded controller
+  and guarded HTTP lifecycle. Native tariff calculations remain separate from
+  legacy provider receipts and cannot supply invoice or promotion authority.
+  See `docs/reference/qualification-native.md`.
   Complete offline preflight checks all registered corpus floors, current
   reference policy/approval/source identities and explicit call-site parameters.
   Production rendering determines duplicate questions and selected novelty IDs.
@@ -3507,6 +4514,12 @@ verified: 3e27b4794 2026-10-23
   independent-backup claim. Missing retained evidence refuses before rendering.
   The isolated serial CLI supports Flash-only, explicit Pro–Flash or historical MiMo–Flash execution
   under an exact frozen operating plan and a separate local spending assertion.
+  Bounded `study-run` uses a separate count-bound consent, fixed nonrelaunchable
+  root and one existing physical journal per request. Only the precise closed
+  upstream-pool rejection can receive a finite replacement. Both offline study
+  readers census the complete owner/sibling population; model errors and
+  unresolved expense remain separate. This adds no paid authorization, route
+  selection or activation. See `docs/reference/qualification-continuation.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference
   admission and full Flash gates. Sampled Pro reports completion separately
   from qualification; execution and detached reporting use the same declared
@@ -3562,6 +4575,11 @@ verified: 3e27b4794 2026-10-23
   pinned monolith invocation, retaining outer context/probe/backoff/wake code.
   Thirteen cases/fifteen wakes/thirteen native sessions plus reader correlations
   require actual state, bytes, run attribution, context and pacing evidence.
+  Command cleanup is measured through task-local group-closure records for
+  version discovery, setup, appends, wakes, history and correlation readers;
+  missing, live or unverifiable scopes cannot pass. Verified container init
+  identity and before/after census additionally reject unexpected survivors.
+  This stamp refresh covers that developer-evaluation cleanup slice only.
   Integration requires its actual post-review CI report. Tiered memory is off,
   deterministic related context remains on, and only the protected MCP effect is
   exposed; no full runtime, dispatcher or capability parity follows. See
@@ -3761,6 +4779,16 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **litellm loads on first use, not on import** (#3558): `litellm_delegate`
+  imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
+  worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing
+  `genesis.routing`, loading the routing config, the onboarding floor check and
+  building the standalone router all stay litellm-free: the SessionStart charter
+  hook and the standalone MCP servers no longer pay its multi-second import. The
+  server keeps importing it at startup (`runtime/init/router.py` calls
+  `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
+  re-add a module-level `import litellm` (locked by
+  `tests/test_routing/test_litellm_lazy.py`).
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while
@@ -3811,7 +4839,18 @@ verified: 9a95483a8e7f 2026-10-09
   429s and unparseable bodies keep the old behaviour. Per-provider circuit breaker (3 failures, exponential backoff
   capped 30 min — 4h for QUOTA_EXHAUSTED and NOT_ENTITLED; 429 = backpressure,
   NOT a breaker failure; state persisted cross-process to
-  `~/.genesis/circuit_breaker_state.json`). **Probe/call evidence symmetry** —
+  `~/.genesis/circuit_breaker_state.json`). **Empty balance as a client error:**
+  a 400/422 is normally BAD_REQUEST (the payload's fault, never recorded by the
+  breaker), except when the body's `error.type` or `error.code` is a measured
+  balance token (`retry._BALANCE_ERROR_TOKENS`): that classifies
+  QUOTA_EXHAUSTED, so the breaker opens after 3 failures and the provider is
+  skipped. The token is matched as a field of the first JSON object in the
+  error string, never as a substring, because a 400 body can carry request or
+  generated text back; a non-JSON body stays BAD_REQUEST. The delegate also
+  reports a litellm `BadRequestError` that carries HTTP 402 as 402 (every
+  other status on that exception is still reported as 400). Cost: a topped-up
+  provider stays skipped until its open window ends or the operator re-enables
+  it from the dashboard. **Probe/call evidence symmetry** —
   a probe may only undo what a probe did: `probe_suspect()` downgrades CLOSED to
   HALF_OPEN on a failed probe and a clean probe may clear THAT, but a breaker
   opened by a real call failure (`_opened_by_call`) is closed only by a real
@@ -3875,7 +4914,13 @@ verified: 9a95483a8e7f 2026-10-09
   external mutator of breaker state is the dashboard toggle
   (`dashboard/routes/providers.py`), and it goes through `force_open()` /
   `force_close()` rather than assigning private fields, so the origin flag
-  cannot drift out of step with the state. Both are COMPLETE transitions --
+  cannot drift out of step with the state. It picks between them from the
+  operator's intent (the dashboard posts `{"enabled": <bool>}`, the action its
+  button showed), and without one from the raw `_state` field: never from
+  `.state`, whose read moves an expired OPEN to HALF_OPEN and once turned an
+  "enable" on an expired hold into a fresh disable. (Known limit: with no
+  intent, a breaker a reader has already moved to HALF_OPEN is disabled, the
+  button a fresh dashboard shows for it.) Both are COMPLETE transitions --
   they notify (which is what the registry wires to `save_state`) and clear the
   qualifiers they invalidate. They are complete with respect to
   BREAKER FIELDS only — neither fires `on_recovery`, so an operator re-enable
@@ -3972,15 +5017,19 @@ config resolution, and hygiene utilities.
 entry: platform-data
 modules: [db, runtime, resilience, observability, security, codebase,
           restore, util, infra_profile, onboarding, hostmetrics, trash, payments,
-          env.py, _config_overlay.py, caller_context.py, caller_credentials.py]
-verified: e34ba4e4f 2026-11-08
+          env.py, secrets_location.py, _config_overlay.py, caller_context.py, caller_credentials.py]
+verified: 5a3de4eee 2026-11-08
 ```
 
-Scoped verification covers the request-ownership prerequisite below and the
-caller/activity boundary. Shared mode refuses process-environment identity
-through both accessors, including after environment drift; validated requests
-use `caller_context()`. Legacy reads remain raw and per-call. Other platform
-descriptions retain their individually cited dates. No shared activation.
+Scoped verification: the caller identity boundary only. Shared mode refuses
+process-environment identity through both accessors, including after environment
+drift; validated requests use `caller_context()`. Legacy reads remain raw and
+per-call. This does not requalify the remaining platform/data subsystems or
+activate shared MCP.
+
+A 2026-11-07 verification at the same commit covers the request-ownership
+prerequisite below; the other platform descriptions retain their individually
+cited verification dates.
 
 The explicit stdio forwarder now has a read-only P3 header consumer in
 `caller_credentials.forwarder_headers`. It reuses existing identity and
@@ -3994,10 +5043,45 @@ construction-time persistence hard opt-out, without suppressing queued ordinary
 flushes or validator-memory records. This does not strengthen batch durability
 or make the service read-only.
 
+Limited refresh: the shared span capture/writer/reader slice only. Other platform
+claims retain their earlier verification scope. `start_span` now supports
+`include_exception_text=False` for categorical failures without formatting the
+exception; existing callers keep the default formatter. Inbox attempt metadata
+uses the existing optional span persistence/API, not a new store or gate; see
+`docs/reference/inbox-attempt-identity.md`.
+
 `observability` seeds `cc_fallback` idle and reads its content-free last-run
 provider/model/outcome. Failed historical attempts render as a warning, not an
 inferred current provider outage. The readiness worker uses the shared
 tool-disabled CC probe without changing its schedule or routing authority.
+
+`util/codex_cli.py` is the only place under `src/genesis` that names the Codex
+CLI. Its `codex_exec_argv`/`codex_child_env` give every Codex run Genesis
+starts unattended (the executor's adversarial verifier, the contribution
+reviewer) a child environment from `caller_context.dispatched_child_env`:
+`GENESIS_CC_SESSION=1`, supervised marker dropped, origin kept.
+`tests/test_codex_dispatch_marker.py` checks other `codex` literals and allows
+known read-only references, including the inventory socket path and event
+metadata. The inventory event's keyword details still go through the scan.
+The marker is inert until the Codex project config forwards it to the Genesis
+MCP launcher; it exists so an unmarked Codex run can mean the owner's own
+client, as an unmarked Claude Code session does.
+
+Tool calls from a labelled client (`GENESIS_CALLER_PROFILE`, read into
+`CallerContext.profile`; owner-mode Codex sets `codex`) are logged to
+`client_tool_calls` by `observability/client_call_log.py`, which
+`install_instrumentation` puts on all four servers and which reads
+`caller_context()` per call: client, server, tool, start time, `outcome`
+(`returned`/`raised`/`cancelled` — how the call ended, not whether the tool
+succeeded), and the written row's id for an allowlisted set of writer tools.
+Never the arguments. The write runs after the call on its own connection,
+shielded from cancellation; a failed or skipped write (no database file, table
+not migrated yet) is a warning that never changes the tool result. Credential
+lookups stamp the same label into `credential_access_log.client` server-side.
+Retention: `scripts/prune_client_tool_calls.py` (default 180 days) from disk
+hygiene. Unlabelled calls, which include every Claude Code session, log nothing.
+Credential values returned through `knowledge_recall`/`memory_recall` are still
+not in `credential_access_log` (#3983 removes them from those paths).
 
 Fresh dedicated validator-health trackers disable new activity persistence
 before DB attachment, retaining memory metrics and historical provider SELECTs.
@@ -4011,6 +5095,13 @@ Validator calibration settings validate the tracked base and prospective strict
 overlay before reporting success or writing. Invalid/unreadable configuration
 refuses with a clear message; no overlay is repaired or discarded implicitly.
 Refusing a proposed update preserves a previously valid opt-in.
+
+Explicit private execution marks escaping exceptions without changing their
+types, arguments or causes. Automatic span errors inspect that provenance before
+formatting; the shared execution/span-writer diagnostic filters also cover
+marked causes, contexts and exception groups after the task-local scope exits.
+Ordinary diagnostics remain readable. This covers the named emitters, not every
+logger or unrelated exceptions with copied text and no provenance.
 
 - **payments/**: the encrypted card vault, virtual cards only.
   `python -m genesis vault init|add|list|retire|migrate|status` (`payments/cli.py`);
@@ -4067,9 +5158,21 @@ Refusing a proposed update preserves a previously valid opt-in.
 - **trash/**: recoverable deletes. `trash(path, reason=, caller=)` renames an
   item into the Genesis trash (`~/.genesis/trash`) with a tombstone, never
   copying, and refuses an item on another volume;
-  `python -m genesis.trash list|restore`. Callers: cognitive rollback, the
-  orphan task-worktree reset, and the dashboard's file-browser and memory-file
-  deletes (`docs/reference/trash.md`). Stdlib only.
+  `python -m genesis.trash list|restore`. Callers: cognitive rollback and the
+  dashboard's file-browser and memory-file deletes (`docs/reference/trash.md`).
+  Task-worktree creation now refuses retained or occupied state. Stdlib only.
+- **Worktree reaper trash** (`scripts/worktree_lifecycle.py`, outside `src/`;
+  read at 26218b962, 2026-11-10): the daily hygiene run archives stale
+  worktrees into `~/.genesis/worktree-trash`. An entry has two forms: a
+  `<entry>.tar.gz` with a `<entry>.meta.json` sidecar and a locked, directory-less
+  registration (the anchor that keeps its commits reachable), or a compacted
+  `<entry>.compacted.json` stub whose head is pinned under `refs/archived/` and
+  carried in a `<entry>.compacted.bundle`; each compaction run re-pins a lost pin.
+  Nothing deletes or compacts on a schedule yet. `--expire-trash` (merged,
+  content-proven redundant: `worktree_redundancy.py`, #2504) and
+  `--compact-trash` (unmerged, every file equal to its head:
+  `worktree_compaction.py`) are manual, and #4160 tracks scheduling them.
+  `--recover` restores either form; a stub comes back detached at its pin.
 - **hostmetrics/**: stdlib-only resource readings (container cgroup memory and
   CPU, PSI, disks, and the host's headroom through the guardian gateway) and the
   `preflight`/`status` CLI that admits or refuses a heavy job against the
@@ -4203,6 +5306,21 @@ Refusing a proposed update preserves a previously valid opt-in.
   the run (run includes SQLite's busy-timeout wait and lock-retry backoff), the
   outcome (ok / cancelled / error) and what it was stuck behind — rate-limited
   per label and outcome to one line per 60 s unless a repeat is twice as slow.
+  The GAP between statements is timed separately by `db/_txn_hold.py`: a
+  `SerializedConnection` write transaction held open at least
+  `GENESIS_SQLITE_TXN_HOLD_MS` (default 1000, `0` = off) from its first write
+  to its commit or rollback logs `sqlite txn held: …` naming the opening
+  statement, the crud site and the non-`genesis.db` origin that issued it, the
+  asyncio task, what closed it, and `loop_lag=yes|no` (same rate limit). It
+  tests the hypothesis that such gaps are how the server holds the writer slot
+  past other processes' 5 s busy_timeout while every statement is fast:
+  MEASURED 2026-11-07, the server was the only process holding the slot for
+  0.5 s or more (96 of 96 holds in 20 min, max 2.55 s), and its event loop
+  stalled 5 s or more 13 times in two days. Under `loop_lag=yes` the opener is
+  a bystander and the stalled frame in the `loop-stall` log is the cause.
+  Coverage is `SerializedConnection` only: owned `get_raw_db` connections
+  (e.g. the knowledge batch's `BEGIN IMMEDIATE` envelope) are not observed, so
+  no line does not clear them.
   When a lock outlives the retry budget (`DB lock persisted through N attempts
   … giving up`, or a lock error on the unretried `executescript`),
   `db/lock_holders.py` records local failure context, then samples the kernel
@@ -4351,7 +5469,14 @@ Refusing a proposed update preserves a previously valid opt-in.
 - **security/**: prompt-injection defense + outbound scanning — sanitizer is
   LOG-ONLY for internal sources (perimeter EMAIL/INBOX can block);
   `output_scanner` = deterministic outbound secrets/IP scan (a payment card
-  number is a critical finding); `card_shapes` = the one payment-card-number
+  number is a critical finding) plus in-place credential redaction for peer
+  replies and remote diagnostics; `credential_shapes` = the shared
+  credential-shape table (vendor key prefixes, JWT, Discord webhook URL,
+  Telegram bot token; stdlib-only data, recall-first), read by
+  `output_scanner` for every shape it does not own in a tighter local form and
+  held equal to the hook scrubber's two patterns by
+  `tests/test_security/test_credential_shapes.py` until the scrubber loads it;
+  `card_shapes` = the one payment-card-number
   detector (ASCII digits, alphanumeric boundary, standard groupings, brand
   prefix + length, Luhn, UUID groups skipped; stdlib-only so scripts load it
   by path), used by the browser tool guards, `reference_store`, reference
@@ -4550,7 +5675,15 @@ Refusing a proposed update preserves a previously valid opt-in.
   marker only while holding `locks/update.lock`; the routes also run the `live`
   check under it and remove a marker only when its holder is dead or theirs.
   Exception: `bootstrap.sh`'s crash recovery still removes it unconditionally.
-  `secrets_path()` is repo-relative unless SECRETS_PATH set.
+  `secrets_path()` delegates to the stdlib-only `secrets_location.py`, mirrored
+  by `scripts/lib/secrets_path.sh`: `SECRETS_PATH` wins; otherwise an existing
+  `~/.config/genesis/secrets.env` wins over the checkout and `~/genesis`
+  legacy files. With no file, the default is still the checkout's file; the
+  default switch, the unit files and creating the home config are the
+  migration's. Missing credentials at startup queue a critical alert. Guardian
+  check/restore and passphrase resolution, the graph census proof, disk
+  hygiene's store knobs and the eval loaders all take that one answer, and the
+  secrets guard protects the home-config file, its folder and their aliases.
 - **Managed systemd user units** (deploy scripts, no `src/genesis` module):
   `bootstrap.sh` renders `scripts/systemd/*.template` and `setup-vnc.sh`
   renders `scripts/systemd/vnc/` into `~/.config/systemd/user`, both through
@@ -4636,12 +5769,26 @@ Refusing a proposed update preserves a previously valid opt-in.
   count there, one anywhere else (the rebuild having moved nothing) `holds`. A "merging"
   row on `live` whose record update.sh already dropped (it adopted the tip,
   own_head is that tip) is judged the same way toward own_head, so a rollback
-  killed partway after adoption is caught too. The remedy follows HEAD: on a
-  live row at the tag, the repair (`scripts/deploy_candidates repair-move`,
-  below), then the by-hand steps for when its kit is not installed; at the update's new code (main's merge or the rebuilt tip), put the
-  paths back and finish with `--post-merge` (Dismissing there leaves code
-  bootstrap never ran on); a main row at the tag keeps the by-hand text (save,
-  restore, Dismiss). The dashboard's progress poll returns the guard's remedy
+  killed partway after adoption is caught too. On a live row the remedy is the
+  repair (`scripts/deploy_candidates repair-move`, below) whichever end HEAD is
+  at: at the tag, followed by the by-hand steps for when its kit is not
+  installed; on `live` at the rebuilt tip (a rollback killed partway), it
+  finishes that rollback toward the tag, with `repair-move --explain` as the
+  by-hand steps, and never `--post-merge` (Dismissing there leaves code
+  bootstrap never ran on). At main's merge, put the paths back and finish with
+  `--post-merge`; a main row at the tag keeps the by-hand text (save, restore,
+  Dismiss). Both live texts name `repair-move --restore <ts>` as the way back
+  for a path that was not the update's. A `live` row in a phase after `merging`
+  (bootstrap, migrations, health_check) with HEAD on `live` keeps main's
+  verdicts and exit codes but gets its own text (#3722 advice; nothing heals it
+  yet): at the rebuilt tip, whole (exit 0) or half-written back toward the tag
+  (exit 4), the text says the update was killed in that phase or failed there
+  and may have been rolling back, and names `--post-merge` only as a retry of
+  the same code whose database snapshot is taken after the migration; back at
+  the tag (exit 6), it says the rollback put the checkout there but may not
+  have finished the hooks, kit, packages, database or restart, and to Dismiss
+  and run the update again. For the half-written case repair-move prints that
+  text by command and pages it at boot, remedy first. The dashboard's progress poll returns the guard's remedy
   (`guard_remedy`) and the update card shows it. `deploy_code_only.sh` and the live engine refuse to
   restart or move the checkout while it guards; a plain `update.sh` exits 5
   (before tagging or writing anything), and the dashboard's `/apply` answers
@@ -4746,17 +5893,123 @@ Refusing a proposed update preserves a previously valid opt-in.
   the exit code agree. Otherwise the run exits 1 and leaves no
   `update_refused.json`.
   The rebuilt tip is recorded in the "merging" row as soon as it is adopted.
+  **The Guardian's drop** (#4911): `drop <branch> --expect-branch live
+  --expect-head <tip> --expect-candidate <pinned head> [--restart-server]`, run
+  with the entry's `--wait 0`, does everything in the entry's ONE update.lock
+  hold. It refuses by name, nothing changed, when the manifest no longer pins
+  the branch at that head (a re-pin since), when the manifest it writes is gone
+  or differs in any way from the one it planned `live` from (checked as it is
+  written, before the checkout moves; every engine writer of the manifest holds
+  update.lock, so only an out-of-band edit trips it), when the expect checks
+  fail, or when a move refusal applies. After
+  the subtract-only drop it confirms from its own view (`observe()` and
+  `observe_moves()`): the branch neither listed nor in `live`'s holds, the
+  checkout on `live` at the move's result (`Move.at`), no move refusal; a
+  failure (an unreadable view included) exits 1 naming what it saw and that
+  the manifest was saved, and restarts nothing. It names `deploy_candidates
+  rebuild` only when the branch may still be listed or held; otherwise the drop
+  is done and only the restart is missing (rebuild would re-fetch origin/main).
+  The confirmation does not cover the git hook restore and sync after the move:
+  a failure there is a WARNING and still exit 0. Only after a passing
+  confirmation does `--restart-server`
+  read `ActiveState` and queue `systemctl --user restart --no-block
+  genesis-server` from python (no `pass_fds`, so no child holds the lock fd;
+  never from the bash entry, whose fd is inheritable); `activating` queues
+  nothing and exits 0 ("a start is already in progress"); a failed read, or an
+  enqueue that fails with an answer, exits 4 with the drop done; an enqueue that
+  gets no answer in 10 s exits 5 (the restart may have been queued: check
+  `scripts/deploy_code_only.sh status` before restarting). The engine exits milliseconds later, so
+  the start's boot repair finds the lock free. "Confirmed" holds when the
+  restart is queued, not when the server has loaded the tree: the stop can take
+  up to 90 s with the lock free, a lock-taking writer in that gap owns its own
+  restart, and a lockless one was never covered. Exit codes, in the engine's
+  header: 0, 1 (also the entry's refusal whose text carries "holds the deploy
+  marker", a wait; "cannot write the deploy marker" is a fault), 2, 4, 5, 97,
+  130/143 (which can follow a finished drop and a queued restart: bash runs the
+  trap after python returns; the engine view then says whether the drop
+  happened, nothing records the restart, and `scripts/deploy_code_only.sh
+  status` says what the server runs), 200. Without `--expect-candidate`, `drop` is unchanged; `--restart-server`
+  alone is a usage error. The Guardian reads the engine's view through `list
+  --json --move-refusals` (adds `checkout: {branch_ref, head}` and
+  `move_refusals`). Manifest order is pin order: re-adding a candidate at a new
+  head moves it to the end (the same head keeps its place), so the last listed
+  is the newest code. A re-pinned candidate therefore also merges last, so on
+  a conflict it is the one the next rebuild excludes.
   **The live-move repair** (`scripts/lib/live_move_repair.py`, #3492 PR D1;
-  `scripts/deploy_candidates repair-move [--wait N] [--dismiss TS] [--explain]`;
-  the module itself also takes `--restore TS --check`, below
-  runs the copy bootstrap installs under `~/.genesis/lib/live-repair/current`,
-  never the checkout's; installing that kit, and running the repair at every
-  server start, is PR D2, not yet built; `--explain` needs no kit: with none
+  `scripts/deploy_candidates repair-move [--wait N] [--dismiss TS | --restore TS
+  [--check]] [--explain]`; `--restore`, below
+  runs the installed kit, never the checkout's copy: `scripts/lib/live_repair_kit.py
+  install <repo> <home>` (#3492 D2a) writes the files named by `KIT_SOURCES` (one
+  literal tuple in the repair module, read with ast) from HEAD's blobs on main or
+  `live` into `~/.genesis/lib/live-repair.d/<kit_id>/` with a `KIT.json` of their
+  object ids, swaps the `live-repair/current` link by rename, and keeps two kits
+  (the prune takes only kit-id names and skips one whose KIT.json is flocked:
+  every repair run holds it shared; a symlinked `live-repair.d` or
+  `live-repair` is moved aside, never followed; a set-aside kit or `current` is kept a week from the
+  move); `status` reports ok,
+  missing, foreign, corrupt, partial or stale. bootstrap, `deploy_code_only.sh`
+  (past its update-state refusal), the update's rollback (when the code restore
+  succeeded) and, on `live`, `update.sh` right before its rebuild (the
+  `live-kit-install` block, #3492 D2c) install it, never fatally: the installed kit is HEAD's at the last
+  successful install, so it can be newer than the code that wrote the update state
+  (an update killed after its bootstrap; a rollback to a tag from before the
+  installer, whose install fails and keeps the newer kit), and it must read the
+  previous release's state. repair-move resolves `current` physically and runs
+  `python3 -I -S -B`, and the module's own directory is a realpath, so a run stays on
+  the kit it started from. **At every start** of genesis-server and genesis-bridge
+  (#3492 D2a-2) an `ExecStartPre` runs the kit's `live_move_repair.py --boot`
+  (`TimeoutStartSec=90`). Its 75 refuses the start, and so does a signal death
+  and the 1 of a kit from before this step (no `live_move_boot.py`, e.g. one a
+  rollback reinstalled: it exits 1 where this kit exits 75);
+  every other outcome starts, with a journal line and, while an update state
+  exists, a page keyed `live_move_repair:boot:kit:<rc>:<kit_id>` (no kit or a
+  crash). `--boot` first re-hashes the kit against its `KIT.json` (a file
+  missing, altered or of another version: exit 3, start and page), then ends
+  every child by one deadline 75 s after its start (`live_move_boot.py`: git,
+  the guard's git through its `_DEADLINE`, restore-hooks, which ends 10 s early
+  so the healed tree is judged in time; a call with no time left never starts;
+  the heal's own git ends 5 s early, `END_MARK_S`, and every end mark may run
+  into that reserve with a 1 s kill grace, so a crash's mark taken after the
+  heal's deadline is still real (#4548; a hung mark early in the run can use the
+  heal's time and the reserve, still inside the 90 s pin);
+  the pin 5 + 75 + 3 + 1 + 4 <= 90 is tested, and a run past its deadline
+  ended `exit-code`, not `timeout`, in a transient unit: measured 2026-11-11
+  with a 20 s deadline; T-D34 repeats it only where a user manager exists). A `live` row judged
+  half-written that it could not heal keeps the service down (75: unresolved,
+  a failure after judging, a backup that cannot be written, the "neither" race,
+  a lock held past the budget on such a row); everything else starts (owner
+  rulings): a HOLD, GUARDS or CONFLICT_PENDING with a `kept` warning (the
+  guard's remedy), a half-written tree it never heals (a main checkout, or a
+  `live` rollback stopped after `merging`, whose page carries the guard's #3722 text) with a `mixed`
+  critical page, a failure before judging with `skipped`. Each page's key is
+  its class, the state's bytes as the run leaves them and an end mark of the
+  checkout (HEAD, `status -z`, index.lock, and the lstat identity, ctime
+  included, of up to 20,000 listed paths other than the ephemeral ones, so an
+  edit to a file that is already modified or untracked moves it; #4548), so a heal that keeps a HOLD and the
+  next boot's HOLD page once; a repeat of an unresolved heal (a heal that crashed
+  partway, or was killed before it recorded a result, is retried once at the next start: owner
+  ruling, its attempts counted from the newest 8 reports among the newest 32 folders on disk; a heal
+  writes its first REPAIR.json as it starts, before anything is saved, so one that fails or is
+  killed before its backup is complete is counted too (#4548); an end mark the deadline left unreadable
+  never counts as a change) with nothing
+  changed refuses at once with no new backup, unless another kit is installed
+  (its `kit_id` is part of the match). Every run, by command too, holds the kit's
+  `KIT.json` shared until it exits, so a reinstall's prune never removes a kit in use.
+  The deploy engine guards both halves (#3492 D2c): admission refuses a candidate
+  that changes a kit source or either unit template, and readiness
+  (`boot_repair_failures` in `deploy_candidates_gate.py`) refuses `live` while the
+  kit's status is missing, partial, corrupt or foreign, or cannot be judged (a stale kit is a NOTE: the
+  pre-rebuild install heals it), while the LOADED genesis-server unit
+  (`systemctl --user show`, with the user-bus variables defaulted as the watchdog
+  does) has no refusing `ExecStartPre` naming the kit with `--boot` (each entry judged
+  whole: systemd prints a `\n` inside one as a new line), or while its
+  `TimeoutStartUSec` is under 90 s; a systemctl that cannot answer refuses too.
+  `--explain` needs no kit: with none
   installed it runs the module as HEAD committed it, from memory, never the
   working tree's copy, which may itself be half-written) heals a live row's `mixed_tree`
-  with HEAD at the rollback tag, toward the tag, never toward the target (HEAD
-  at the target, a rollback killed partway, is refused with exit 1 and nothing
-  changed: finishing that rollback is a later PR, D1f): under update.lock and
+  toward the rollback tag, never toward the target (with HEAD on `live` at the
+  target, a rollback killed partway, PR D1f also finishes that rollback, below;
+  HEAD anywhere else off the tag is refused with exit 1): under update.lock and
   genesis-checkout.lock (every git lock a killed switch leaves, `index.lock`,
   `HEAD.lock`, the branch's ref lock and `packed-refs.lock`, is waited for while
   a process holds it, then saved into the backup's `git/` and removed by one
@@ -4790,8 +6043,7 @@ Refusing a proposed update preserves a previously valid opt-in.
   recorded by type and mode. The writer generates NO shell (#3868, #3869,
   #3492 B2a): `reapply` stays `[]` for older readers, and the report, its
   output and its alert name `scripts/deploy_candidates repair-move --restore
-  <ts>` (`--check` first), which puts nothing back until the restore lands
-  (B2b). Every saved copy is recorded in `SAVED.json` beside `REPAIR.json`
+  <ts>` (`--check` first), the restore below (#3492 B2b). Every saved copy is recorded in `SAVED.json` beside `REPAIR.json`
   (which names it as `integrity`): a regular file's sha256 (computed while
   copying; `null` over 256 MiB, the restore check's per-file budget) and the
   mode the checkout had, a symlink's target, a FIFO's mode; bounded at
@@ -4807,8 +6059,63 @@ Refusing a proposed update preserves a previously valid opt-in.
   never from the copy). The alert body is cut at 16 KiB, with how much was
   left out and a pointer to `REPAIR.json`, because one argv or environment
   string of 128 KiB or more is E2BIG (MEASURED); a queue that fails is
-  logged and never changes the exit code. A failure before the checkout itself changes (a
-  failed backup included) exits 0 at `--boot`. The guard then judges
+  logged and never changes the exit code. With HEAD on `live` at the target
+  (D1f), after that restore (a prefix of the tag's bytes counting as the
+  rollback's own interrupted write) `REPAIR.json` records `hooks: "pending"`,
+  then `live` moves from the target to the tag by compare-and-swap (`git
+  update-ref`, old value the target; a lost swap is `unresolved`, exit 1, the
+  ref untouched), then the tag's own `scripts/deploy_candidates.py
+  restore-hooks <target> <tag>` runs with update.lock's fd and under the
+  checkout lock, as update.sh's rollback runs it (`hooks` becomes `ok`; a
+  failure leaves it `pending`, said in the output, and the alert is
+  critical). When restore-hooks fails and the moved-from commit's
+  `scripts/hooks` cannot be read (the commit, a tree or a blob there gone: no
+  retry could ever restore from it), the repair reinstalls the tag's hooks
+  instead: every installed regular-file hook the tag's sync-hooks.sh lists
+  whose bytes are not the tag's (a candidate's, or a hand-edited one; a
+  symlinked or unlisted hook, or one already the tag's, is left alone) is
+  copied into the report's `hooks-before/` (0600, never over an earlier copy,
+  made durable; the report dir and `hooks-before/` must be this user's 0700
+  directories, on the retry path too, or nothing is touched), the names are
+  written to REPAIR.json's `hooks_before` with a note naming the folder ("not
+  reinstalled yet"), and only then removed; then the tag's own `restore-hooks
+  <tag> <tag>` has sync-hooks.sh install them fresh and judges them as
+  readiness does. Between that removal and the install no such hook is
+  installed (seconds; accepted: a failure there leaves the record, and the
+  next run converges). On its exit 0 `hooks` is `reinstalled` (not pending:
+  the hooks count and keep no longer apply), `hooks_note` says so, and the
+  output and an alert (critical when hooks were moved aside) name the folder.
+  A report whose `hooks_before` is set is kept by the prune and counted in
+  `live_repair_hooks_saved:<n>` until `--dismiss` (it may hold a hand edit's
+  only copy). A hook only the moved-from commit listed stays installed. With core.hooksPath
+  pointing away from `$GIT_COMMON_DIR/hooks` nothing is touched and the hooks
+  stay pending (readiness names that setting). Every later run first re-reads
+  each pending report (through `load_report`; a DISMISS_MARK folder is
+  skipped) under both locks, before its heal, and judges it against the refs
+  as it found them: `superseded` once `live` itself left the report's tag;
+  owed while `live` is that tag and HEAD is on `live` (HEAD elsewhere: left
+  pending; an entry whose commits are not full commit ids: left as it is).
+  An owed report's restore-hooks runs only after the heal, and only when the
+  tree then reads SAFE (no state, or one the guard calls SAFE), judged again
+  first since the heal may have moved `live` (#4367): restore-hooks runs the
+  checkout's engine and sync-hooks.sh, which a half-written tree may hold
+  another commit's bytes for and a held one a hand edit. A forward heal's own
+  restore-hooks runs inside the heal, once the files are the tag's, as
+  before. Each retry writes back only `hooks` (0600); a report
+  dismissed with `dismissed_at` is still retried while its folder exists
+  (dismissal ends only its count and its keep). One report's retry failing
+  (its write, say) is logged and never stops another report's retry.
+  `--dismiss` and a restore take update.lock too, so neither's field is lost
+  (every REPAIR.json writer holds it); with no state file and update.lock
+  held it exits 0 at once. At `--boot` restore-hooks is bounded by the boot
+  deadline (above), and the reinstall below starts removing hooks only with
+  twice `HOOKS_MIN_S` left; by command it is unbounded. With the target's objects gone in
+  the forward case, the whole-tree fallback and a torn index's rebuild read
+  the tag, never HEAD (the target). After a forward heal HEAD is the tag on
+  `live`, so `--restore <ts>` judges its foreign paths as after any other
+  repair. A failure before the checkout itself changes exits 0 at `--boot`
+  only while no `live` row was judged half-written (after that, a failed backup
+  included, 75). The guard then judges
   again and only its SAFE removes the state (byte-identical re-read); `guards`
   or `holds` (an edit off the move's paths) keeps it, its result naming the
   restore before what still holds, and exits 0; a kept "partial" record is
@@ -4816,7 +6123,7 @@ Refusing a proposed update preserves a previously valid opt-in.
   `holds`, not `mixed_tree` again; anything
   else is `unresolved` (exit 1). A target whose objects are
   gone (its root tree, or any subtree or blob classification reads) is healed
-  by the whole tree against HEAD and cleared by a clean-tree
+  by the whole tree against the tag and cleared by a clean-tree
   check. A main row is out of scope (exit 3; 0 at `--boot`). The engine
   writes its merges with `core.fsync=committed`. Each repair prints its report
   (the restore command included) and queues an alert (critical when anything was
@@ -4845,19 +6152,54 @@ Refusing a proposed update preserves a previously valid opt-in.
   counts, flag-only and deleted ones too; no other row field is read), a result enum (`healed`,
   `healed-kept`, `unresolved`, `superseded`, `unfinished`, else `unknown`: no
   report string reaches the snapshot, the alert text or the alert key),
-  `dismissed` and `unresolved`; `live_repair_saved:<n>` sums the reports not
-  `--dismiss`ed. It loads the repair's module once per snapshot when any
+  `dismissed`, `unresolved` and `restore_refused` (the parts its last restore
+  refused); `live_repair_saved:<n>` sums the reports neither `--dismiss`ed nor
+  cleared by a restore (its `restore.restored_at` a string and
+  `restore.refused` an int, never a bool, of 0). It loads the repair's module once per snapshot when any
   report dir exists (a module that cannot load, or lacks a name the reader
-  uses, reads every report as refused and blanks nothing), and a linked worktree reads none. The awareness paragraph
+  uses, reads every report as refused and blanks nothing), and a linked worktree reads none.
+  That module is the installed kit's while the kit is `ok`, so the reader
+  judges what the writer that runs judged; otherwise the checkout's, which can
+  differ (#3492 D2b). Every snapshot also carries the kit's state
+  (`live_repair_kit.status`, each of its four git calls on a 5 s budget), report or none,
+  and each state but `ok` is a finding, `live_repair_kit:<missing|partial|
+  stale|corrupt|foreign>` (the kit read under `$HOME/.genesis/lib`, where every
+  installer puts it; a HEAD that cannot be read is no state, never `stale`), whose awareness line names the reinstall:
+  `python3 -I -S <repo>/scripts/lib/live_repair_kit.py install <repo> <home>`. The awareness paragraph
   names, per undismissed report with saved paths, its backup folder,
   `scripts/deploy_candidates repair-move --restore <ts>` (once both the
-  installed repair kit and `scripts/deploy_candidates` include it) and `--dismiss <ts>`, says a restore leaves
-  uncommitted edits the deploy scripts refuse, and that backups are pruned 90
-  days after the last write to their folder; it escapes any text a database
+  installed repair kit and `scripts/deploy_candidates` include it; an exit 2
+  "not available yet" means an older kit) and `--dismiss <ts>`, says a
+  restore leaves uncommitted edits (tracked ones block deploy_code_only.sh and
+  update.sh, untracked ones deploy_code_only.sh only under `src/`, `config/` or
+  `pyproject.toml`), that a report nobody restored or dismissed is never
+  pruned (disk_hygiene's deploy-backups prune asks
+  `scripts/lib/repair_report_keep.py`, which keeps exactly what this count
+  still counts, an undismissed report whose `hooks` is still `pending` or
+  whose `hooks_before` names hooks it replaced, the
+  restore run folder holding such a report's in-flight aside, and any report
+  it cannot read) while a restored or dismissed report
+  and other backups are pruned 90 days after the last write to their folder,
+  and, for a report whose last restore refused parts, that its
+  output names each and that a part it can never write goes back by hand from
+  the folder's `tree/`, then `--dismiss`; the guardian's diagnosis shows the
+  newest report's `restore.restored_at` and `restore.refused`, quoted; it escapes any text a database
   column cannot hold rather than losing the alert, and is replaced whenever
   the reports it names change. `GET /api/genesis/health` reduces
   `live_repairs` to an allow-list of its counts for a caller without the
-  internal bearer or a verified session. `live_repair_unresolved` needs the
+  internal bearer or a verified session. `live_repair_hooks_pending:<n>`
+  counts the read, undismissed reports whose `hooks` is exactly `pending` and
+  whose `tag` is where the branch `live` points (the writer's own rule: `live`
+  moved on means superseded); one `git rev-parse --verify -q
+  refs/heads/live^{commit}`, bounded at 10 s, runs per snapshot and only when
+  such a report exists, and a timeout or a failing git keeps the count. It has
+  its own awareness line (readiness refuses every rebuild until the hooks are
+  back) and is in the health route's counts; `live_repair_hooks_saved:<n>`
+  counts the read, undismissed reports with a `hooks_before`, its awareness
+  line naming each `hooks-before/` folder and `--dismiss <ts>`; each enters the
+  alert's identity only when non-zero. A pending report whose commits are not full commit ids
+  (a hand edit), or one older than the newest eight reports the reader reads,
+  is kept by the prune and counted by no reader (accepted). `live_repair_unresolved` needs the
   newest report to say so (or to have no result after an hour) AND the
   shared guard, run at read time and only then, to call the update state
   `mixed_tree`: a run killed after its restore and before its result leaves
@@ -4868,26 +6210,30 @@ Refusing a proposed update preserves a previously valid opt-in.
   rule accepts (`report_ts`; anything else exits 2 before a path is built) and
   read the report through `load_report`; `--dismiss` rewrites `REPAIR.json`
   only under update.lock (30 s wait by default; still held, exit 1 and
-  nothing written), so it cannot race a restore's own rewrite. `scripts/
+  nothing written), so it cannot race a restore's own rewrite. A report
+  `load_report` refuses (unreadable, or another checkout's) is dismissed with
+  `DISMISSED.json` beside it, only in a real directory of this user's, and
+  `REPAIR.json` is left as it is; deploy health, the guardian's pick and the
+  deploy-backups prune all skip a folder holding it. `scripts/
   deploy_candidates repair-move --restore TS [--check]` passes through to the
   kit. `live_move_repair.py --restore TS
-  --check` (#3492 PR B1; restoring itself is PR B2, and until then `--restore`
-  without `--check` exits 2) is the read-only judge of what a restore would
+  --check` (#3492 PR B1) is the read-only judge of what a restore would
   write, in a second kit source, `scripts/lib/live_move_restore.py`, loaded
-  from the kit's own directory like the guard. It takes the repair's locks in
+  from the kit's own directory like the guard. Its report and row rules and
+  read budgets live in `live_move_restore_rows.py`, and its run-folder and
+  origin rules in `live_move_restore_runs.py`, which loads the rows module;
+  both are loaded by path from the same directory, so they ship in the kit
+  beside it. It takes the repair's locks in
   the repair's order with a short wait (30 s; `--wait` honoured) and exits 1
-  while any is held, or while the guard calls the checkout `mixed_tree`. It
-  reaches `deploy-backups` by an fd opened from the resolved home without following
+  while any is held (naming the pid the update state records, if any), or
+  while the guard calls the checkout `mixed_tree` or `guards`. It reaches
+  `deploy-backups` by an fd opened from the resolved home without following
   a link and reads everything after through that fd; that folder and every
   node of the report dir (at most 200,000, never through a link) must be
   this user's, and every one but a symlink without group or world write,
   else the whole report is `other:not-owned <path>`, before `REPAIR.json` is
   parsed (a writer with this user's uid is out of scope: it can already edit
-  the checkout). A report with a node part below another (the writer never
-  writes one) is `other:bad-report`, and one with no integrity record is
-  judged with a note that a restore refuses it. Every git call of the repair
-  and the check runs with `core.fsmonitor=false` and
-  `core.hooksPath=/dev/null`. It
+  the checkout). It
   first refuses the whole report if a row is not exactly what the writer
   writes (relative paths outside `.git`, at most 4,096 bytes, the sum of
   length x depth over the rows within the report byte cap; git modes and
@@ -4907,31 +6253,191 @@ Refusing a proposed update preserves a previously valid opt-in.
   every foreign row (its node, only where the repair changed and could reach
   it; its index entries, only where they differ from the tag's; its flag) is
   printed as `as-left` (the tag's state: the repair's), `already-restored`
-  (the saved state) or `other:<reason>`. An as-left part counts as restorable
+  (the saved state, every saved copy it compares still the one `SAVED.json`
+  records) or `other:<reason>`. A saved copy stands for its record's mode,
+  the one the restore writes (a file's executable bit read as the repair reads
+  it, S_IXUSR; a FIFO's without setuid, setgid and sticky), never the copy's
+  own, so a copy chmodded after the repair changes no verdict. An as-left part counts as restorable
   only while HEAD's entries at, below and above the path equal the tag's
   (`changed-upstream`), the index there equals the tag's except at rows
   already restored (`index-changed`), no index entry sits at a parent, no
   parent is a symlink or a non-directory, and no newer report holds an
   overlapping path. A parent that is this report's own row, already put
-  back, refuses none of these for its child (the writer's steps run parents
-  first, so a restore killed between them still converges). A symlinked or
+  back, refuses none of these for its child (so a restore stopped between
+  them still converges); nor does an index entry at a parent that is the
+  tag's, as the repair left it, on a row that saved something else there (the
+  restore's one index call replaces it, under the footprint check below), or
+  a directory row's path still holding the tag's non-directory, for a row it
+  covers (index and flag parts only; the restore writes the directory first). A symlinked or
   non-directory parent is decided before anything below it is read, and no
   directory, in the checkout or the backup, is walked through a link. A tag
   directory is compared on the tag's own paths only (an untracked cache in it
-  changes no part), and only for a node part. An index part whose blob is
+  changes no part), and only for a node part; the restore's own gate is
+  stricter (it moves the whole directory aside): every other file there must
+  be one git ignores (once moved aside, by the rules that moved with it: a
+  rule inside the directory decides, read in the aside, else the checkout's
+  outside it; and, as git does, nothing below a directory excluded by either
+  is re-included by a rule inside it, each directory asked with `--no-index`,
+  since one holding tracked files matches no rule otherwise, MEASURED on git
+  2.43). A restored directory with extras git ignores (the
+  server's `__pycache__`) still reads already-restored. An index part whose blob is
   neither saved (a regular `index-blobs/<oid>` hashing to it) nor in the
   object store is `other:not-saved`. Every file is hashed in 1 MiB chunks
   from an fd opened without following a link or blocking on a FIFO, and only
   while it is still the file its lstat saw. One check hashes no file over
   256 MiB, at most 2 GiB in all, and looks at most at 200,000 nodes; a part
   that would read past that is `other:too-large`. A symlinked or non-regular
-  lock file is refused by name, never followed. A directory row is never restored whole:
-  its `entry` parts are the saved files whose bytes are not the move target's
-  (only the foreign rows themselves when the target cannot be read); sockets
-  and devices are `other:cannot-make`. Exit 0 only when every part is as-left
+  lock file is refused by name, never followed. A directory row's `entry`
+  parts are the saved files whose bytes are not the move target's, or whose
+  copy is not the one `SAVED.json` records (so a copy changed to the target's
+  bytes is staged, and refused, never left out as the update's); only the
+  foreign rows themselves when the target cannot be read; sockets
+  and devices are `other:cannot-make`. A saved directory whose `SAVED.json`
+  says `complete: false` is `other:no-hash`, a part that goes back by hand: a
+  copy it never recorded and the backup lost since cannot be seen, so the
+  directory could be built without it. Exit 0 only when every part is as-left
   or already-restored. It writes no report and no backup; like the repair, it
   creates `locks/update.lock` and `.git/genesis-checkout.lock` when they are
   missing.
+  **The restore** (`--restore TS` without `--check`, #3492 PR B2b, a
+  third kit source, `scripts/lib/live_move_restore_write.py`, which uses the
+  check's judge; the check stays in `live_move_restore.py`) passes the same gates (and refuses a report
+  with no `SAVED.json` whole, `other:no-integrity`, and one with a node part
+  below another, `bad-report`), judges every part once under the held locks
+  with the stricter gate, and writes only parts judged `as-left`; it never
+  restarts anything. Each node part, the one `REPAIR.json` names in flight
+  first: STAGE the saved node in a run folder
+  `deploy-backups/<UTC time>-<pid>-<report ts>-live-move-restore/new/<path>`
+  (made 0700 at the first write and named for its report, #4011, so every
+  later run of that report finds it; a run that leaves no aside and no
+  index-before.txt removes its folder; each file copied with its sha256 checked against
+  `SAVED.json`, else `other:hash-mismatch`, a missing record
+  `other:no-hash`, a null hash `other:too-large`; its mode the record's &
+  0o777, so setuid, setgid and sticky never come back; a directory row built
+  whole without the update's own files; a FIFO from its row's or record's
+  mode); record the part in flight; move what is at the path to
+  `<run>/aside/<path>` (folders made 0700); judge the aside again, each such
+  read on a budget of its own, never the one judging every row spent (a write
+  since the judge is put back and the part refused
+  `changed-during-restore`); put the staged node in with
+  `renameat2(RENAME_NOREPLACE)` through ctypes (the one move it makes, for
+  every kind and the put-back, so nothing that appeared meanwhile is ever
+  replaced); judge the aside once more (a write through an open fd is named);
+  clear the in-flight record. A run killed between the put-in and that
+  judgment leaves it to the next: the part `REPAIR.json` names in flight
+  reads already-restored only while its aside is still what was moved there,
+  else `other:changed`, naming the aside (`--check` too). The in-flight
+  record is cleared only once its part is back or its aside holds nothing
+  the restore did not move there: while the in-flight part's aside holds
+  anything else (a write after the move, through an open fd), unless that
+  part read already-restored or as-left by the resume rule (both judged the
+  aside itself), the record is kept, and no part at that path, below it or
+  above it is written (`other:inflight-unresolved`, naming the aside, in
+  `--check` too; the in-flight part too, when its path holds the tag's state
+  again); every other part restores (#4025 item 1). Every held aside the run
+  folders show covers its path the same way, and so does an aside it cannot
+  read or judge, so a hold still covers it after a later part's intent took
+  the slot; a hold in a folder named before
+  #4011 still stops every part, since only the in-flight slot finds it. So
+  every run names it and exits 1 until what is there is moved out. An aside
+  still holding the repair's own as-left copy (the part refused by a gate
+  after a kill, or a put-back that failed) holds nothing back; that one read
+  has its own budget. Moving the content out releases the parts it covers, and
+  the in-flight path is then judged by what it holds: the saved node a kill
+  after the put-in left there reads already-restored; a path a kill after
+  the aside left empty, or one holding whatever appeared there after a failed
+  put-back, goes back by hand, or the report is `--dismiss`ed. Every checkout-side call goes through directory
+  fds opened one component at a time without following a link; a missing
+  parent is made with `mkdir`, one at a time. `EXDEV` refuses the part
+  `other:cross-device` and an unsupported RENAME_NOREPLACE (`EINVAL`,
+  `ENOSYS`) `other:no-noreplace`, at the aside or the put-in, with nothing
+  moved; there is no copy fallback. Then the index parts whose node (if any)
+  is back go in ONE `git update-index -z --index-info` call: the saved blobs
+  the object store lacks are written back first (each must hash to its
+  name), and the whole index is read once right before the call; a part
+  whose footprint (its path; for a stage-0 entry also every entry below it
+  and a file entry at a parent, git's directory/file rule, MEASURED) holds an
+  entry that is not one of this report's rows as the judge read it is
+  refused `changed-during-restore`, a stage-0 part with a refused row below
+  it `child-refused`, one whose footprint holds a flag (read with the index)
+  that the restore does not set again after the call `other:flag-changed`
+  (the call re-creates entries unflagged), and the footprint is dropped explicitly. A row
+  whose index part is already back can sit in that footprint (an unmerged entry
+  below a stage-0 file, which git keeps beside it, MEASURED on git 2.43): its
+  saved entries are written again in the same call, never dropped. After the call
+  the WHOLE index must be the one expected (those entries included), else every index part
+  `index-skipped`, naming `<run>/index-before.txt`, where the footprint's
+  entries from before the call were written (0600, `ls-files -s -z` records)
+  before it ran; an index part runs only when the node part of its path and of
+  every parent is back (`row-refused` otherwise, so a covered child waits for
+  its directory row); a failing call (a session's git holding `index.lock`)
+  refuses them `index-locked`. Flags go after the call (S skip-worktree, a
+  lowercase tag assume-unchanged, s both: skip-worktree first, so the S a run
+  killed between the two leaves reads as-left; a failure `flag-failed`), each
+  only on the entry the judge read or the index call wrote, the index read
+  once right before them (one a session staged since is `changed-during-restore`,
+  never flagged; the same milliseconds residual as the index call), then one
+  `update-index -q --refresh`, then a second judge that must read
+  already-restored for every part written, and for a flag or an index part
+  already restored whose entry the index call replaced (else `post-check`).
+  Every run (and `--check`) also judges every aside in every run folder
+  of the report (#4011, `runs.aside_parts`): an aside holding content the
+  restore did not put there is an `aside` part, `other:aside-held`, named and
+  counted refused on every run (so `restored_at` stays unwritten and the
+  alert stays up; one that cannot be read on its folder's own budget is
+  `other:aside-unreadable`); each part is keyed `<run>/aside/<path>`; a run
+  folder (or its `aside/`) that is not this user's alone is
+  `other:not-owned`, never skipped; a held in-flight record whose whole run
+  folder is gone is `other:aside-lost`, said once (the record is then
+  cleared), while an aside moved out by hand with its folder still there is
+  a release; over 64 run folders refuses the report whole. Each folder's asides are read on
+  their own budget (2 GiB, 200,000 entries), so `--check` on a report with many run folders
+  costs time, never a wrong verdict. Folders named
+  before #4011 carry no ts and are found only through the in-flight record.
+  The deploy-backups prune keeps a run folder named for its report for as
+  long as that report's folder exists.
+  The files git ignores that a tag directory held when it was moved aside
+  (a server's `__pycache__`) stay in its aside: a tag directory is a node
+  part only where the repair saved a file or a link there (one whose disk node
+  is a directory, or nothing, is no node part; its files are rows), so they
+  never have a directory to go back to. Every `--restore` names them, from every as-left aside of every run
+  folder, so a run killed before naming them loses nothing; they never
+  withhold `restored_at`.
+  `REPAIR.json` gets a `restore` block, `{inflight: [run, path, "node"] |
+  null, refused: <int>, restored_at: <str> | null}` (no per-part list; the
+  output carries those), rewritten under update.lock after a re-read;
+  `restored_at` only when nothing was refused, and a re-run that changes
+  nothing writes nothing. A failure to write it stops the run, naming the
+  part in flight and the run folder. The resume rule lives in the judge, so
+  `--check` agrees: a node part reads `as-left (interrupted restore ...)`
+  when the in-flight record names it, its path is absent, the run folder and
+  every folder the restore made under its `aside/` are this user's with mode
+  0700 (the aside itself, the checkout's own node, only owned), and the aside
+  is the as-left state; an aside that is not names where that newer content
+  is. The output gives one line per part (`restored`, `already-restored` or
+  `refused:<reason>`, with a note where things are), a summary, the restored
+  paths and what they now block (tracked edits: deploy_code_only.sh and
+  update.sh; untracked ones: deploy_code_only.sh, only under `src/`,
+  `config/` or `pyproject.toml`), the run folder (kept while its report is),
+  the ignored files a directory moved aside held, and for a
+  part it can never write (`cannot-make`, `target-unreadable`, `too-large`,
+  `no-hash`) to put it back by hand from the report's `tree/`, then
+  `--dismiss`. Exit 0 when nothing was refused, else 1. Residuals, named: a
+  session's git that stages in the milliseconds between that full index
+  read and the call (git has no compare-and-swap for the index; owner
+  ruling: accepted); disk_hygiene's prune takes no lock, so a report over 90
+  days old can vanish mid-restore (reads then fail, each part checks its
+  staged copy first, nothing half-written); a same-uid writer can forge a
+  report; a filesystem without RENAME_NOREPLACE, or a home on another
+  filesystem than the checkout, refuses every node part by name; a resume can
+  undo a deletion a person made between the put-in and its record; a
+  restored `.gitignore` of `*` hides extras in its directory from the
+  already-restored check; a saved directory's empty subdirectories are not
+  rebuilt (they stay in `tree/`); a server importing from a directory moved
+  aside fails there until it restarts; every git call of the repair and the
+  restore runs with `core.fsmonitor=false` and `core.hooksPath=/dev/null`, but
+  a clean filter a `.git/config` driver and `.gitattributes` name still runs on
+  the closing `--refresh`, as in any git call in that checkout.
   `--post-merge` on `live` never runs the engine. What is recorded and sent to
   the host guardian is the origin/main commit `live` is built on.
 - **_config_overlay.py**: `.local.yaml` deep-merge (user config dir first;
@@ -4946,7 +6452,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 702274dfe 2026-11-05
+verified: 81bbdb0a9 2026-11-08
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -4974,6 +6480,11 @@ verified: 702274dfe 2026-11-05
   under propose-only; the apply/resolve path that would create one is a
   follow-up (future WS1 `enforce`).
   Voice-master exemplars are on the contribution FORBIDDEN list.
+  Manual-only catalog entries (`disable-model-invocation: true`) receive no
+  hook nudge or executor suggestion/assigned/delegated body injection, while
+  explicit foreground lookup and the inventory remain available. Usage retains
+  them as not nudge-eligible. Activation requires explicit catalog regeneration
+  and restarting cached consumers; see `docs/reference/manual-only-skills.md`.
   Cross-tool export: `scripts/export_agents_md.py` writes a body-scope
   inventory (skills + action tools, never memory/brain) into a managed
   `<!-- genesis:skills -->` block in `AGENTS.md` for Cursor/Codex/other
@@ -5006,14 +6517,40 @@ verified: 702274dfe 2026-11-05
   pairs as word data. Hash-containing calls keep the earlier backslash handling
   to avoid a comment/quote regression; generic #3257/#3264 remain partial/open.
   A `#` that starts a word at bash's top level opens a comment the scanner skips
-  (#3473), except in commands containing `<<`.
+  (#3473), except in commands containing `<<`. Comment and double-quoted
+  substitution boundaries the legacy scans may misread are refused, never
+  accepted (#3713 PR 1; same reference doc).
   Existing continuation, heredoc proof, size bounds and nested refusals remain.
+  A word that chooses the program and is written in bash locale quoting
+  (`$"…"`) is reported, not decoded: `_BLIND_LOCALE_PROGRAM`, with the
+  untranslated reading on `Segment.locale_program` as a candidate that is never
+  `exe`. The push guard refuses when that candidate is `git` or `gh`, and
+  `unresolved_verb_programs` carries it to the commit and discard guards. A
+  shell (`_NESTED`) handed its script, or the `-c` that selects it, in that
+  quoting is reported as `_BLIND_LOCALE_SCRIPT`, with the untranslated script on
+  `Segment.locale_script` (a candidate, never parsed); `locale_candidates`
+  mention-scans it for git and gh, and the push, commit and discard guards
+  refuse on that. A body the parse rebuilds from tokens (`case` arm, function
+  body, `coproc`) is read the same way one level down (`_plain_reading`).
+  `destructive_command_guard` and `protected_paths_guard` refuse on either cause
+  when the command names a removal, as on any blind spot. Not reported: the
+  same quoting in any other option or operand, or in the payload of a launcher
+  outside `_NESTED` (here-string or pipe into a shell, `busybox`, `find -exec`,
+  `parallel`, `taskset`, `ssh`, `trap`, `at`, `$SHELL -c`, positional-argument
+  or substitution-built scripts, variable-named programs). Guards that do not
+  read the blind spot (`full_suite_guard`, `worktree_cwd_guard`,
+  `pr_open_review_gate`, `issue_premise_gate`) are unchanged by it.
   Codex's local CLI also has a budget-only shell action hook in
   `.codex/config.toml` (`scripts/hooks/codex-review-stop`). It consumes the
   existing commit/request budget decisions, denies approval-required or unknown
   evidence, and returns control to the user without native approval or Genesis
   lifecycle registration. It does not enforce the future reflection gates or
   cover arbitrary indirect execution. See `docs/reference/codex-review-stop.md`.
+  The shared budget accepts issue-comment churn between its two reads only when
+  both complete policy projections are successful and identical. Counts,
+  confirmation consumption, findings, reflection keys, marks and reviewer
+  attribution participate; real policy changes still return unknown, and an
+  exhausted budget still requires approval. Head/review/ancestry checks remain.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator
@@ -5041,6 +6578,31 @@ verified: 702274dfe 2026-11-05
   Explicit login accepts `--device-auth` for headless authentication.
   Inspection/run disable account-connected Apps through fixed CLI arguments
   and verify that effective setting, retaining the exact two-server boundary.
+  A contained compatibility workflow extends the existing native fixture driver
+  for explicitly handled app-server requests and freezes its source/binary/case
+  manifest before execution. It checks native command approval, canonical guard
+  ask versus denial, resume, required MCP failure, dispatched provenance and
+  ready-descendant cleanup with synthetic loopback responses and harmless
+  effects. Independent copied-artifact readback refuses incomplete or stale
+  evidence; no production provider, native auth, lifecycle enrollment or live
+  policy is added. See `docs/reference/codex-native-harness.md`.
+  A separate 17-case MCP elicitation experiment has its own frozen manifest and
+  reader. Proper approval metadata, data-form controls, request binding and
+  physical sink ordering are tested independently; synthetic fixture results
+  confer no production action authority or human-frontend qualification.
+  Its isolated frontend declares standard form input and a root user thread;
+  this permits the data-entry Never control without exempting proper approvals.
+  Initial native results were 15 passed / 2 failed; corrected expectations and client
+  declarations require a fresh complete run before qualification.
+  The elicitation reader checks all retained frames and binds interruption
+  server terminals and reader-thread completion receipts to their inputs.
+  Normal receipts must follow their own fixture outcome; interrupted completions
+  must follow their successful typed interrupt RPC acknowledgement in the raw
+  stream, including when completion is received during flush.
+  Foreign/stale controls finish on a current decline; EOF requires fresh
+  root/writer liveness, same-census ancestry and frozen known-child retirement
+  before fallback cleanup. Independent golden replies and atomic provider
+  indexing pin these witnesses; final contained verification remains required.
   Interactive native qualification records a Codex0.166.0 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
@@ -5048,13 +6610,20 @@ verified: 702274dfe 2026-11-05
   It supplies no service/timer wiring, copied credentials, deploy authority or
   lifecycle enrollment. See `docs/reference/codex-validator-launcher.md` for
   operator commands, source inventory, permitted MCP startup effects and races.
-  Codex has a separate external-client adapter in `.codex/config.toml`: it
-  starts the existing standalone health and memory MCP servers through a
-  launcher that scrubs inherited Genesis session identity, provenance,
-  supervision, slot, and trace context, then allowlists health plus explicit
-  recall tools. The launcher also selects `--external-client`; memory initialization
-  then disables processing of Claude's pending plan-bookmark file. Ordinary
-  Genesis memory initialization keeps that processing enabled by default.
+  Codex's project config (`.codex/config.toml`) starts all four Genesis MCP
+  servers by resolving `scripts/codex_owner_mcp.py` relative to the Git checkout
+  root. The launcher reuses the external
+  launcher's environment scrub and main-checkout resolution. An unmarked Codex
+  run is the owner's: the ordinary bootstrap, every tool, labelled
+  `GENESIS_CALLER_PROFILE=codex` (calls logged to `client_tool_calls`); read
+  tools are pre-approved in the config and all other tools use its prompt tier,
+  including new tools. A run Genesis starts unattended (`util/codex_cli.py` sets
+  `GENESIS_CC_SESSION=1`, forwarded through `env_vars`) gets
+  `--external-client` and the health/recall floor, and no outreach or recon
+  server. Memory initialization skips Claude's pending plan-bookmark file for
+  both: the external profile through `process_pending_bookmarks=False`, a
+  labelled caller per call. Ordinary Claude Code memory initialization keeps
+  that processing enabled.
   The standalone server enforces the `external` or `validator` tool profile
   during discovery and direct calls. External retains its health/recall floor;
   validator additionally admits memory_store, eligible private follow-up CRUD
@@ -5208,13 +6777,16 @@ around them. **What exists today:**
 - the stores, the `board` mode lever, and the open-question tools;
 - the Projects v2 adapter and its idempotent setup script;
 - promotion of a private record onto the board;
-- the READ-ONLY reconciler and its two read tools.
+- the reconciler, which reads the board every tick and in `live` fills empty
+  Status columns, adds missing open items and records promoted cards' ids,
+  and its two read tools;
+- the builder launcher, which starts one builder in a tmux slot for a card
+  moved to Build, once a hand edit has armed it (off by default).
 
-The reconciler's write half (adding every repo item, the bookkeeping move to In
-Review, the Genesis status) and the dashboard tab are follow-on work. The
-shipped mode is `off`.
+The bookkeeping move to In Review (#4400 Part 2), the Genesis status and the
+dashboard tab are follow-on work. The shipped mode is `off`.
 
-- **Reconciler, read-only** (`board/reconciler.py`; bootstrap step `board`,
+- **Reconciler** (`board/reconciler.py`; bootstrap step `board`,
   `runtime/init/board.py`, a 5-min `CronTrigger` on the learning scheduler,
   `max_instances=1`). Each tick:
   - reads nothing while paused, in mode `off`, or with no project configured;
@@ -5222,20 +6794,90 @@ shipped mode is `off`.
     own open totals, and counts cards by Status, Genesis field and kind, plus
     coverage: open tracker issues and PRs on the board against the repo's open
     total;
-  - logs one `drag` event per In Progress card per Status change, keyed
-    `item@<Status updatedAt>`. That value moves on a real Status change and on
+  - logs one `drag` event per In Progress or Build card per Status change
+    (detail `status` names the column), keyed `item@<Status updatedAt>`. That value moves on a real Status change and on
     nothing else (MEASURED 2026-10-04 on a private sandbox, with a control);
   - flags `observed_late` from the clock alone (older than one interval plus
     slack), never from stored state;
+  - after a good read, runs the write phase (#4400 Part 1). In `live` only,
+    re-checked before each write: records the card id on each `board_links`
+    row whose issue now has a card; fills an EMPTY Status (In Review for an
+    open PR and for an issue with an open closing PR in the tracker repo from
+    a branch of it, else Proposed; each card is re-read just before its write,
+    so a card someone moved, even mid-tick, is never touched); and,
+    when open repo items are missing from the board (archived cards count as
+    on it), lists the repo and adds each one Genesis never added before, so an
+    owner's removal sticks (`prune` never deletes `item_added` rows). A listing
+    that finds nothing to add is not repeated while the gap holds, for up to an
+    hour. Status writes go through `projects_v2.set_status`, an allowlist that
+    refuses In Progress, validated before anything is audited or spent. A
+    Status write is audited before its request (`<item>:<to>:<tick>`); an add
+    is recorded after it succeeds (`<content id>:<tick>`), so a failed add is
+    retried. GitHub writes go 1 s apart, at most 16 per tick (what binds on the
+    normal schedule) and 200 per rolling hour counted from those rows (what
+    bounds extra ticks). A failed request (an HTTP error, a timeout, a rate
+    limit) stops the tick's writes; an error about one item skips that item.
+    Outside `live` the summary carries would-write counts (`dry_run`) and
+    nothing is written;
+  - then runs the builder launcher (below) on every tick except a failed pause
+    check, with the cards only from a good read; its summary is the
+    `launcher` block, and its error is a job failure;
   - ALWAYS emits a `board` heartbeat (DEBUG) carrying the summary, in every mode
     and while paused. So the pulse is not pause-gated and has no enable check,
-    and in mode `off` it is effectively a learning-scheduler canary;
-  - writes NOTHING to GitHub (a test pins it).
-  A clean tick records job success; a read error publishes `last_error` and no
-  counts, and records a failure. The step raises if the learning scheduler is
+    and in mode `off` it is effectively a learning-scheduler canary.
+  A clean tick records job success, and so does a rate-limited one; a read
+  error publishes `last_error` and no counts, and records a failure. Any other
+  write failure records a failure too, with the read's counts and the writes
+  already made kept. The step raises if the learning scheduler is
   missing or stopped, so the manifest names that cause instead of the board.
+- **Builder launcher** (`board/launcher/`, spec E ticket E3a). Armed only by
+  `builder_launch: {enabled: true}` (the literal) in `board.local.yaml`, on a
+  valid mode other than `off`; `settings_update` refuses the key. Only
+  `enabled: false`, the board's own `enabled: false` or the kill switch
+  disarms it for good: a session can set `mode: off` back to `propose_only`.
+  Each pass with the mode off records `launcher_disabled`, so setting it back
+  starts a new cutoff (cards already in Build are listed, never launched). The levers
+  beside it (`capacity` 1, `min_free_gb` 4, `login_margin_hours` 6,
+  `first_slot` 9) are range-checked (`config.builder_launch_settings`).
+  - Arming changes are recorded (`launcher_enabled` / `launcher_disabled`); a
+    move not later than the latest enable never launches (a disarm seen
+    mid-pass is recorded at once), and the cards in
+    Build at enable are listed to the owner once.
+  - For each card in Build in the tick's read, keyed `k = item@<Status
+    updatedAt>`: absorbs a move for an issue that already has a live builder;
+    HOLDS (`launch_queued`, keyed `k#q:<kind>`, one owner line per reason) on
+    capacity, free memory, a login expiring within the margin or unreadable,
+    a missing prompt template, slot script or builder guard
+    (`scripts/hooks/builder_guard.py` named in `.claude/settings.json`), or a
+    slot door refusal (retried only once the door's own capacity decision,
+    asked live, would admit);
+    REFUSES (`launch_refused`, final for k) a card that is not an open issue
+    in the tracker repo, an author outside OWNER / MEMBER / COLLABORATOR, an
+    edit after the move, incomplete premise checks
+    (`scripts/premise_gate.py check`, run with `GH_REPO`), or an open closing
+    PR. A failed read is retried next tick, never refused.
+  - Then: writes the body snapshot and the rendered `config/BUILDER_PROMPT.md`
+    under `~/.genesis/builders/<N>/`; records an approval row
+    (`builder_launch`, `costly_reversible`) resolved
+    `board:move:unattributed` (classified `unknown` on purpose) and consumed
+    BEFORE anything starts; writes `builder_launching` (slot, session id,
+    worktree, systemd unit); runs `scripts/cc-slot.sh launch` through
+    `systemd-run --user --wait`, which passes the door's exit code through
+    (MEASURED: 0, 64, 75). Up = a tmux session carrying the key:
+    `builder_launched`. Exit 75 is not a strike; other failures are
+    `launch_failed` strikes, and the third stops the move and tells the owner.
+    systemd stops the unit itself at `RuntimeMaxSec` (the launch timeout),
+    restart or not; an attempt a restart interrupted is settled from tmux and
+    the unit's state.
+  - Run state is derived, never read from events: a place is a live tmux
+    session carrying a key whose issue (`GENESIS_BUILDER_ISSUE`, pinned on that
+    session by the slot door) is neither CLOSED nor has an open closing PR, or a
+    running `genesis-builder-*` unit (`systemctl list-units`). A session with
+    no pinned issue holds its place; an issue whose card left the board is read
+    live. The host reads live in `board/launcher/probes.py`.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
-  pulse (alive, mode, error) and the newest SUCCESSFUL read with its age.
+  pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
+  including that tick's `writes` block (None on a summary from before #4400).
   **`board_item`** reads one issue or PR live (nothing while the mode is
   `off`): its card on the configured
   project (matched by owner AND number), GitHub's blocked-by list (flagged when
@@ -5265,7 +6907,8 @@ shipped mode is `off`.
     (`github.user`/`github.public_repo`, the repo promotions post to — never
     the checkout's own remote) via `ProjectV2.repositories`, and links it with
     `linkProjectV2ToRepository` when not (shown in the dry run first);
-  - Status columns Proposed / Ready / In Progress / In Review / Done; an
+  - Status columns Proposed / Ready / Build / In Progress / In Review / Done
+    (Build: a card there approves one builder run, read by nothing yet); an
     option outside them is ALWAYS kept, never deleted (deleting one clears it
     from every card holding it, and no read before the write can prove none
     does at the write);
@@ -5336,8 +6979,7 @@ shipped mode is `off`.
     the pointer adds no second event), with each tick re-linking any posted
     row a crash or failed write left unlinked;
   - never touch the project: a promoted issue is created and linked, not
-    added to the board. The reconciler's write half (follow-on) places every
-    open issue; its adapter calls carry `GROUNDWORK(board-reconciler-writes)`.
+    added to the board. The reconciler's backfill places it in `live`.
 - Both lanes can each pass their propose-time duplicate check for one
   follow-up when proposed concurrently; the drain (the only poster, one job,
   rows in sequence) refuses a hold whose follow-up the OTHER lane already
@@ -5366,7 +7008,8 @@ verified: b67423bd 2026-10-03
     privacy-scan receipt, the hash of the body that was scanned);
   - `open_questions` + `open_question_blocks` — local-only owner decisions
     and the work each one blocks (an edge, not a list entry);
-  - `board_events` — the append-only event log.
+  - `board_events` — the append-only event log (pruned at 180 days, except
+    `item_added` rows, which the backfill reads as its memory).
   Each vocabulary is enforced in the CRUD module; `board_events.event` has no
   CHECK because SQLite cannot alter one. A partial UNIQUE index on
   `(event, observed_change_key)` dedups a re-read GitHub change.
@@ -5380,8 +7023,8 @@ verified: b67423bd 2026-10-03
   only turn the board down, never arm it. The master `enabled` fails closed
   unless it is the literal `true`. Board promotion (`board_promote` and the
   drain) reads it on every call, and so do the reconciler and `board_item`.
-  The write entry points the read-only reconciler does not use yet carry
-  `GROUNDWORK(board-reconciler-writes)` (and the tab's, `GROUNDWORK(board-tab)`).
+  The adapter calls nothing uses yet (`issue_node_id`, `set_text`) carry `GROUNDWORK(board-reconciler-writes)` (and the tab's,
+  `GROUNDWORK(board-tab)`).
 - **Open questions** (`mcp/health/open_question_tools.py`: `open_question_raise`,
   `_resolve`, `_block`, `_list`) — never gated by the board mode, because they
   write only local rows. A target id prefix must resolve uniquely against its
@@ -5418,6 +7061,22 @@ verified: b67423bd 2026-10-03
 - **Do not:** write any card, column or status into a local table (the spec
   allows exactly these three stores), or make Genesis move a card into
   In Progress (only a human starts work).
+- **Builder guard** (`scripts/hooks/builder_guard.py`, PreToolUse on Bash;
+  spec E ticket E3e). A no-op unless `GENESIS_BUILDER_KEY` is set, which only
+  the slot door's builder launch sets. With it set it BLOCKS `gh pr merge`,
+  `gh pr review`, every API merge `gh_merge.api_merge_reason` refuses for any
+  session, review-thread replies (REST `.../comments/<id>/replies` or
+  `in_reply_to`) and the GraphQL `resolveReviewThread` /
+  `unresolveReviewThread` / `addPullRequestReviewThreadReply` mutations,
+  through `gh` or `curl` / `wget`. An unreadable command that names one of them
+  is refused. `curl` / `wget` fail closed: any word naming a merge, review,
+  review-comment or GitHub GraphQL endpoint is refused whatever the method, so
+  a builder reads those through `gh api`. Why a block: a reply under the owner's login clears a Codex P1
+  from the merge gate, and a builder carries no dispatched marker, so the
+  merge arm would let it merge once every machine gate is green. `gh pr
+  create`, `gh pr comment`, reads and `git push` are left to the other guards.
+  A broken `hook_input` blocks every session (the shared degraded contract);
+  any other failure blocks a builder only.
 - **Measured facts the follow-on PRs depend on** (2026-10-03, private sandbox
   project):
   - on this account, issue timelines carry NO `ProjectV2ItemStatusChangedEvent`,
