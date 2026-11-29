@@ -92,7 +92,7 @@ _LOADER_WRITE_METHODS = {
     "write_user_md",
     "write_user_knowledge_md",
     "_write_narrative_knowledge",
-    "add_steering_rule",  # writes STEERING.local.md (#2862)
+    "_append_block",  # add_steering_rule appends to STEERING.local.md through it (#2862)
 }
 
 # Public writer entry points whose CALLERS must be classified.
@@ -138,9 +138,10 @@ IDENTITY_EXTRA_SITES: dict[str, tuple[str, str | None, str]] = {
 
 
 def test_loader_write_surface_is_pinned():
-    """SET-EQUALITY on identity/loader.py's raw-write enclosers (write_text, an
-    os.replace swapping a file in, or identity/paths.py's write_atomic) — a new
-    or moved raw write method fails CI and must be classified here."""
+    """SET-EQUALITY on identity/loader.py's raw-write enclosers (write_text,
+    an os.write, an os.replace swapping a file in, or identity/paths.py's
+    write_atomic) — a new or moved raw write method fails CI and must be
+    classified here."""
     tree = _parse(_SRC / "identity" / "loader.py")
     assert tree is not None
     funcs = _funcs(tree)
@@ -154,7 +155,7 @@ def test_loader_write_surface_is_pinned():
                 and (
                     node.func.attr == "write_text"
                     or (
-                        node.func.attr == "replace"
+                        node.func.attr in {"replace", "write"}
                         and isinstance(node.func.value, ast.Name)
                         and node.func.value.id == "os"
                     )

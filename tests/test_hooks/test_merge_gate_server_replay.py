@@ -106,9 +106,12 @@ GH_CALLERS = {
     "_commit_at_prefix": "api commits/<sha>",
     "_commit_info": "api commits/<sha> (the no-change note)",
     "_commit_touched_files": "api commits/<sha> --paginate",
+    "_edit_histories": "api graphql, stored document edit_history (reviewer comment edits)",
     "_classify_post_review_delta": "api compare/<a>...<b>",
     "_pr_contribution": "api compare/<a>...<b>",
     "_sha_is_ancestor": "api compare/<a>...<b>",
+    "_compare_rows": "api compare/<finding head>...<head> (a floor fix is still there)",
+    "_blob_oids": "api graphql, object(expression) blob oids (a capped or renamed floor fix)",
     "_base_commits_to_path": "api commits?sha=&path=&since=",
     "_path_in_base_history": "api commits -X GET path= sha=",
     "_pin_file_at_ref": "api contents/<pin file>?ref=",
@@ -153,13 +156,15 @@ def _check_run(name: str, conclusion: str, run_id: int, workflow: str = "CI") ->
 
 
 def _codex_review(commit: str, review_id: int = 7001) -> dict:
+    # A real review carries its body. A COMMENTED review with an empty one is the
+    # wrapper GitHub makes for a thread reply, which counts as no review (#5069).
     return {
         "id": review_id,
         "user": _user(CODEX, "Bot"),
         "author_association": "NONE",
         "commit_id": commit,
         "state": "COMMENTED",
-        "body": "",
+        "body": f"Codex review.\n\n**Reviewed commit:** `{commit[:10]}`",
         "submitted_at": "2026-01-02T03:04:05Z",
     }
 
@@ -362,6 +367,7 @@ def _codex_inline(
     """An inline Codex finding on a file the PR changes, in the badge form Codex posts."""
     return {
         "id": comment_id,
+        "node_id": f"PRRC_{comment_id}",
         "in_reply_to_id": None,
         "pull_request_review_id": review_id,
         "user": _user(CODEX, "Bot"),
@@ -382,6 +388,18 @@ def _stale_review_state() -> dict:
     """Codex reviewed an older commit, and the branch changed code since."""
     state = _green_state()
     state["api"][f"pulls/{PR}/reviews"] = [_codex_review(STALE)]
+    # The no-change note reads the reviewed commit and walks back from the head.
+    # Their trees differ and the head has no parent here, so the walk ends with no note.
+    state["api"][f"commits/{STALE}"] = {
+        "sha": STALE,
+        "commit": {"tree": {"sha": "5" * 40}},
+        "parents": [{"sha": BASE_TIP}],
+    }
+    state["api"][f"commits/{HEAD}"] = {
+        "sha": HEAD,
+        "commit": {"tree": {"sha": "6" * 40}},
+        "parents": [],
+    }
     state["graphql"]["codex_signal"] = _codex_thread([])
     state["graphql"]["base_ref"] = {"data": {"repository": {"ref": {"target": {"oid": BASE_TIP}}}}}
     state["api"][f"compare/{STALE}...{HEAD}"] = _compare(STALE, "6" * 40, 60)
@@ -530,13 +548,14 @@ def test_a_codex_p1_inline_finding_blocks(tmp_path):
     assert "merge-with" not in rows
 
 
-def test_a_maintainer_answered_p1_passes(tmp_path):
-    """The control for the test above: the same P1, answered by the owner in its own
-    review with the commit that fixed it. The inline comments reach the guard's jq
-    filter non-empty and must come out readable, with the reply's ``in_reply_to_id``
-    read as the P1 it answers, and the fix read through the real commit endpoints."""
+FINDING_HEAD = "a" * 40
+
+
+def _answered_p1_state() -> dict:
+    """A P1 posted at FINDING_HEAD and answered by the owner with the HEAD commit that
+    fixed it, every read the fix test makes recorded."""
     state = _green_state()
-    finding_head = "a" * 40
+    finding_head = FINDING_HEAD
     state["api"][f"pulls/{PR}/commits"] = [
         {
             **state["api"][f"pulls/{PR}/commits"][0],
@@ -559,6 +578,11 @@ def test_a_maintainer_answered_p1_passes(tmp_path):
         "sha": HEAD,
         "files": [{"filename": "src/example/module.py", "status": "modified", "changes": 2}],
     }
+    # #5000: the fix is still in the head being merged.
+    state["api"][f"compare/{finding_head}...{HEAD}"] = {
+        "status": "ahead",
+        "files": [{"filename": "src/example/module.py", "status": "modified", "changes": 2}],
+    }
     reply = {
         "id": 9102,
         "in_reply_to_id": 9101,
@@ -573,6 +597,7 @@ def test_a_maintainer_answered_p1_passes(tmp_path):
     }
     owner_review = {
         **_codex_review(HEAD, review_id=7101),
+        "body": "",
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
         "submitted_at": "2026-01-02T05:00:00Z",
@@ -580,10 +605,74 @@ def test_a_maintainer_answered_p1_passes(tmp_path):
     finding = {**_codex_inline("P1"), "original_commit_id": finding_head}
     state["api"][f"pulls/{PR}/comments"] = [finding, reply]
     state["api"][f"pulls/{PR}/reviews"].append(owner_review)
-    proc, rows, _ = _report(tmp_path, state)
+    return state
+
+
+def test_a_maintainer_answered_p1_passes(tmp_path):
+    """The control for the test above: the same P1, answered by the owner in its own
+    review with the commit that fixed it. The inline comments reach the guard's jq
+    filter non-empty and must come out readable, with the reply's ``in_reply_to_id``
+    read as the P1 it answers, and the fix read through the real commit endpoints."""
+    proc, rows, _ = _report(tmp_path, _answered_p1_state())
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
     assert rows["verdict"] == "MERGEABLE (all gates pass)"
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_a_finding_edited_by_the_owner_blocks(tmp_path, edited):
+    """#5001: a Codex P1 the owner edited down to a P2 is read through the real edit
+    history query and blocks as an edited finding; the same P2 left as posted does
+    not block on its own."""
+    state = _green_state()
+    state["api"][f"pulls/{PR}/comments"] = [_codex_inline("P2")]
+    if edited:
+        state["edit_history"] = {
+            "PRRC_9101": {
+                "fullDatabaseId": "9101",
+                "author": {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")},
+                "userContentEdits": {
+                    "totalCount": 1,
+                    "nodes": [
+                        {"editor": {"__typename": "User", "login": OWNER_LOGIN}, "deletedBy": None}
+                    ],
+                },
+            }
+        }
+    proc, rows, calls = _report(tmp_path, state)
+    assert any("ids[]=PRRC_9101" in c["argv"] for c in calls), "the edit history was not read"
+    if edited:
+        assert rows["inline-findings"].startswith("BLOCK"), rows["inline-findings"]
+        assert f"[edited by {OWNER_LOGIN}]" in proc.stdout, proc.stdout
+    else:
+        assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
+
+
+@pytest.mark.parametrize(("at_head", "clears"), [("d" * 40, True), ("c" * 40, False)])
+def test_a_capped_compare_is_decided_by_the_blob_read(tmp_path, at_head, clears):
+    """#5000: past the compare's 300-file cap the finding's file has no row, so the
+    real GraphQL blob read decides: changed since the finding clears, the same blob
+    (a reverted fix) blocks."""
+    state = _answered_p1_state()
+    state["api"][f"compare/{FINDING_HEAD}...{HEAD}"] = {
+        "status": "ahead",
+        "files": [
+            {"filename": f"src/x{i}.py", "status": "modified", "changes": 1} for i in range(300)
+        ],
+    }
+    state["blobs"] = {
+        f"{FINDING_HEAD}:src/example/module.py": {"__typename": "Blob", "oid": "c" * 40},
+        f"{HEAD}:src/example/module.py": {"__typename": "Blob", "oid": at_head},
+    }
+    proc, rows, calls = _report(tmp_path, state)
+    assert any(f"a={FINDING_HEAD}:src/example/module.py" in c["argv"] for c in calls), (
+        "the blob read never ran"
+    )
+    if clears:
+        assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
+    else:
+        assert rows["inline-findings"].startswith("BLOCK"), rows["inline-findings"]
+        assert "unchanged since the finding was posted" in proc.stdout, proc.stdout
 
 
 def test_two_codex_p2s_block_a_critical_change(tmp_path):
@@ -1047,6 +1136,17 @@ def test_the_review_budget_answer_carries_only_what_the_document_selects(tmp_pat
     assert "files" not in pull
 
 
+def test_the_review_budget_answer_serves_comment_author_association(tmp_path):
+    """GitHub answers ``authorAssociation`` on every comment node the budget reads
+    (the pin rule needs it), so the replayed answer has the same shape."""
+    doc = GRAPHQL_DOCUMENTS["review_budget"]
+    proc = _fake_gh(tmp_path, ["api", "graphql", "-f", f"query={doc}", *_VARS])
+    assert proc.returncode == 0, proc.stderr
+    nodes = json.loads(proc.stdout)["data"]["repository"]["pullRequest"]["comments"]["nodes"]
+    assert nodes, "the replayed fixture carries no issue comment, so this checks nothing"
+    assert all(isinstance(n.get("authorAssociation"), str) for n in nodes), nodes
+
+
 def _module_strings(path: Path) -> tuple[dict[str, str], ast.Module]:
     """Module-level string constants of ``path``, read as text and never imported:
     the corpus mutates these files, and an import would hand the test the mutant."""
@@ -1099,6 +1199,8 @@ def _live_graphql_documents() -> dict[str, str]:
     live = {
         "base_ref": base_ref[0],
         "codex_signal": guard["_CODEX_SIGNAL_QUERY"],
+        "edit_history": guard["_EDIT_HISTORY_QUERY"],
+        "blob_oids": guard["_BLOB_OIDS_QUERY"],
         "outside_pr": guard["_OUTSIDE_PR_QUERY"],
         "delivery_changes": _module_strings(_DELIVERY_MARKER)[0]["_CHANGES_Q"],
     }

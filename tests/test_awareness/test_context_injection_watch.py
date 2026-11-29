@@ -1089,7 +1089,7 @@ def test_the_error_overflow_tally_is_not_in_the_identity():
 def test_a_fresh_miswire_beside_unchanged_filings_re_alerts():
     """The measured instance of the general property above.
 
-    The mis-wire finding carries its own remedy (fix the four --part entries and
+    The mis-wire finding carries its own remedy (fix the --part entries and
     restart). Suppressed, the operator sees a live alert that never mentions the
     condition it is now reporting.
     """

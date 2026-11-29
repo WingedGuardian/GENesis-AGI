@@ -83,14 +83,30 @@ _IDENTITY_PATHS_PY = _IDENTITY_DIR / "paths.py"
 
 
 def _identity_notice(name: str, ipaths) -> str:
-    """The truncation notice for one identity file, naming every file it was read from."""
+    """The truncation notice for one identity file, naming every file it was read
+    from by absolute path: a session in a worktree cannot open the gitignored
+    local layers by a relative one, since they live only in the checkout this
+    hook reads."""
     read = " and ".join(
-        f"src/genesis/identity/{p.name}" for p in ipaths.sources(name, _IDENTITY_DIR)
-    ) or f"src/genesis/identity/{name}"
+        str(p) for p in ipaths.effective_sources(name, _IDENTITY_DIR)
+    ) or str(_IDENTITY_DIR / name)
     return (
         f"\n\n_[{name} truncated at {{kept}} chars — the full file exceeds "
         f"this hook's stdout budget; read {read} directly.]_"
     )
+
+
+def _undecodable_source(ipaths, name: str) -> Path:
+    """The source of *name* that is not valid UTF-8: a decode error names no file,
+    and the shipped file is usually the readable one."""
+    for path in ipaths.sources(name, _IDENTITY_DIR):
+        try:
+            path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return path
+        except OSError:
+            continue
+    return _IDENTITY_DIR / name
 
 
 def _identity_paths():
@@ -337,13 +353,21 @@ def _recovery_header(part: str, mirror: Path | None) -> str:
     )
 
 
-_CONVERSATION_POINTER = (
-    "## Conversation protocol — omitted for size\n\n"
-    "USER.md left this hook's output no room for "
-    "`src/genesis/identity/CONVERSATION.md` under the harness's per-hook stdout "
-    "cap (over it, the WHOLE output is filed away behind a 2 KB preview). Read "
-    "that file directly when conversation protocol matters."
-)
+def _conversation_pointer(ipaths) -> str:
+    """The fallback for an elided conversation protocol, naming every file whose
+    text is in force: the shipped file, its local layer, or the layer alone when
+    it replaces the shipped text, each by absolute path (see _identity_notice).
+    The reserve charges this same string."""
+    files = [
+        f"`{p}`" for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
+    ] or [f"`{_IDENTITY_DIR / 'CONVERSATION.md'}`"]
+    return (
+        "## Conversation protocol — omitted for size\n\n"
+        f"This hook's output had no room for {' and '.join(files)} under the "
+        "harness's per-hook stdout cap (over it, the WHOLE output is filed away "
+        f"behind a 2 KB preview). Read {'that file' if len(files) == 1 else 'both, in that order,'} "
+        "directly when conversation protocol matters."
+    )
 
 #: The tail a truncated identity file appends (see the truncation branch). Sized
 #: generously; only its LENGTH is used, as the reserve's floor (a notice naming a
@@ -965,10 +989,11 @@ def _emit_body() -> tuple[str, str, str] | None:
     #   steering: STEERING (the tracked file has a CI ceiling; STEERING.local.md,
     #     the captured rules, is unbounded and truncates loudly)
     #   identity-core: the legacy SOUL + STEERING part (see _IDENTITY_PARTS)
-    #   identity-user: USER + CONVERSATION (USER is install-local — CI cannot
-    #     see it, so the guard is runtime: CONVERSATION degrades to a pointer
-    #     when USER leaves it no room, and an oversized USER itself truncates
-    #     LOUDLY rather than silently taking the part over the cliff).
+    #   identity-user: USER + CONVERSATION (USER and CONVERSATION.local.md are
+    #     install-local — CI cannot see them, so the guard is runtime:
+    #     CONVERSATION degrades to a pointer naming the files in force when there
+    #     is no room, and an oversized USER itself truncates LOUDLY rather than
+    #     silently taking the part over the cliff).
     if not is_genesis_session:
         try:
             _ipaths = _identity_paths()
@@ -978,7 +1003,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                 _emit(
                     "## GENESIS ALERT: the identity resolver could not be loaded\n\n"
                     f"`{type(exc).__name__}: {exc}` — every identity file is MISSING from "
-                    "this window. Tell the user; src/genesis/identity/paths.py is broken.",
+                    f"this window. Tell the user; {_IDENTITY_PATHS_PY} is broken.",
                     block="identity-error:paths.py",
                 )
                 first = False
@@ -999,11 +1024,15 @@ def _emit_body() -> tuple[str, str, str] | None:
                     # contributes nothing is the failure this hook exists to
                     # make impossible, and "absent" and "unreadable" call for
                     # different fixes.
+                    # The file that failed may be the local layer, not *name*.
+                    failed = getattr(exc, "filename", None) or _undecodable_source(
+                        _ipaths, name
+                    )
                     _emit(
-                        f"## GENESIS ALERT: `{name}` could not be read\n\n"
+                        f"## GENESIS ALERT: `{Path(failed).name}` could not be read\n\n"
                         f"`{type(exc).__name__}: {exc}` — that identity file is MISSING "
-                        "from this window. Read it directly if its content matters, and "
-                        "tell the user it is unreadable.",
+                        f"from this window. Read {failed} directly if its content matters, "
+                        "and tell the user it is unreadable.",
                         block=f"identity-error:{name}",
                     )
                     first = False
@@ -1031,14 +1060,15 @@ def _emit_body() -> tuple[str, str, str] | None:
                 # exists to protect.
                 # `utf16_len`, not `len`, for the same reason `emit_cost` is used
                 # beside it: this reserve is compared against a budget billed in
-                # code units. Both operands are ASCII constants today, so the two
-                # agree exactly and nothing changes now — but a reserve that
+                # code units. The pointer is generated per install (it names the
+                # files in force) but is BMP-only text, so `len` and `utf16_len`
+                # agree today; `emit_cost` keeps that true if that changes — a reserve that
                 # measures in one unit what it protects in another is the defect
                 # this file already paid for once, and leaving two of the three
                 # branches on `len` would leave the comment above true of only
                 # one of them.
                 _reserve = (
-                    emit_cost(_CONVERSATION_POINTER) + utf16_len("\n\n---\n\n")
+                    emit_cost(_conversation_pointer(_ipaths)) + utf16_len("\n\n---\n\n")
                     if _next == "CONVERSATION.md"
                     # The next file's own notice at its widest, charged like the
                     # pointer above (emit cost plus the divider ahead of it), and
@@ -1058,7 +1088,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                     divider="" if first else "\n\n---\n\n",
                     # CONVERSATION.md is the one identity file with a pointer to
                     # fall back to; the rest are never elided, only truncated.
-                    pointer=_CONVERSATION_POINTER if name == "CONVERSATION.md" else "",
+                    pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
                     notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
                 )

@@ -61,6 +61,29 @@ def local_path(name: str, identity_dir: Path) -> Path:
     return identity_dir / f"{Path(name).stem}.local.md"
 
 
+def _replaces(local: Path) -> bool:
+    """Whether *local* opens with the replace marker (first line, BOM ignored)."""
+    with local.open(encoding="utf-8") as stream:
+        first = stream.readline()
+    return first.lstrip("\ufeff").strip() == REPLACE_MARKER
+
+
+def effective_sources(name: str, identity_dir: Path) -> list[Path]:
+    """The files whose text is actually in force for *name*: ``sources`` minus the
+    shipped file a replace layer discards. What a pointer or a notice should name.
+
+    An unreadable local file falls back to ``sources``: the read itself reports it.
+    """
+    found = sources(name, identity_dir)
+    if POLICY.get(name) == LAYER and found and found[-1].name != name:
+        try:
+            if _replaces(found[-1]):
+                return [found[-1]]
+        except (OSError, UnicodeDecodeError):
+            pass
+    return found
+
+
 def read_identity(name: str, identity_dir: Path) -> str | None:
     """The text a reader should use for *name*, or None when no file exists.
 
@@ -73,8 +96,12 @@ def read_identity(name: str, identity_dir: Path) -> str | None:
         return None
     if POLICY.get(name) != LAYER or found[-1].name == name:
         return found[0].read_text(encoding="utf-8")
-    default = found[0].read_text(encoding="utf-8") if len(found) == 2 else None
-    return compose(name, default, found[-1].read_text(encoding="utf-8"))
+    local = found[-1].read_text(encoding="utf-8")
+    # Under a replace layer the shipped file is never opened: it may be
+    # unreadable, and its text is not in force.
+    replace = local.lstrip("\ufeff").partition("\n")[0].strip() == REPLACE_MARKER
+    default = None if len(found) == 1 else ("" if replace else found[0].read_text(encoding="utf-8"))
+    return compose(name, default, local)
 
 
 def _replace_note(name: str) -> str:

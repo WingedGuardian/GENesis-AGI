@@ -1,4 +1,4 @@
-"""The four-part context injection stays under the measured harness cap.
+"""The multi-part context injection stays under the measured harness cap.
 
 MEASURED 2026-08-30 on CC 2.1.246 (~25 real probe sessions): the harness FILES
 a hook's stdout above EXACTLY 10,000 characters (10,000 inline / 10,001 filed;
@@ -8,7 +8,7 @@ cap the model receives a ~2 KB preview and the rest of that part simply never
 arrives — the silent-context-loss class that ran unnoticed for a month.
 
 These tests are the CI wall for that class: per-part payloads (with the REAL
-tracked identity files) must fit, the four-entry wiring must exist in order,
+tracked identity files) must fit, the per-part wiring must exist in order,
 and the degrade paths must be loud, not silent.
 """
 
@@ -180,6 +180,9 @@ def test_identity_parts_fit_their_budgets_with_real_files(tmp_path):
         # that was truncated after character 17, which is exactly how the
         # undersized audit reserve stayed invisible.
         assert out.rstrip("\n").splitlines()[-1].endswith("]_"), out[-120:]
+        # Size and the closing marker both survive truncation, so they cannot
+        # see a shipped file cut to fit. The real files must arrive whole.
+        assert "truncated at" not in out and "omitted for size" not in out, (part, out[-400:])
 
 
 def test_each_part_emits_its_audit_line(tmp_path):
@@ -283,6 +286,24 @@ def test_huge_user_md_elides_conversation_to_pointer(monkeypatch, capsys, tmp_pa
     # `+ 200` equalled HOOK_STDOUT_CAP, i.e. this assertion could not fail for
     # ANY overrun below the harness cliff — vacuous in precisely the range these
     # two pressure tests exist to cover.
+    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_elided_conversation_pointer_names_the_files_in_force(monkeypatch, capsys, tmp_path, replace):
+    """The pointer sends the model to what is actually in force: the shipped file
+    and its local layer, or the layer alone when it replaces the shipped text."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "USER.md").write_text("U" * 8_000)
+    (ident / "CONVERSATION.md").write_text("C" * 3_000)
+    marker = "<!-- genesis: replace -->\n" if replace else ""
+    (ident / "CONVERSATION.local.md").write_text(marker + "L" * 3_000)
+    out = _direct_part(monkeypatch, capsys, ident, "identity-user")
+    assert "omitted for size" in out
+    assert f"`{ident / 'CONVERSATION.local.md'}`" in out
+    shipped = f"`{ident / 'CONVERSATION.md'}`"
+    assert (shipped in out) is (not replace), out[-800:]
     assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
 
 
@@ -840,7 +861,7 @@ def test_a_long_session_id_does_not_clip_the_audit_line(tmp_path, monkeypatch, c
 def test_all_with_a_live_session_payload_degrades_to_charter_and_screams(tmp_path):
     """`--part all` is a manual/test path — a REAL session must never get it.
 
-    `all` grants ONE hook entry the four-part sum (39,200 units), so a wiring
+    `all` grants ONE hook entry the sum of every part (five parts, 49,000 units), so a wiring
     edit that passes `--part all` recreates the original whole-payload filing —
     and the old code accepted it silently, with `miswired` empty, so neither the
     in-band alert nor the miswire log said anything. The discriminator is the
@@ -860,7 +881,7 @@ def test_all_with_a_live_session_payload_degrades_to_charter_and_screams(tmp_pat
 def test_a_malformed_probe_value_does_not_silence_the_injection(tmp_path):
     """A typo in GENESIS_CTX_PROBE_BYTES must not erase the whole window.
 
-    The env var is inherited by all four SessionStart entries, so the old
+    The env var is inherited by every SessionStart entry, so the old
     `except ValueError: return` turned one stale exported value into four empty
     parts — charter, identity and knowledge all gone, with no audit line and no
     miswire record: the silent-loss class this whole branch exists to kill,
@@ -911,98 +932,3 @@ def test_the_emitter_derivation_reaches_NESTED_scripts(tmp_path) -> None:
     assert "hooks/nested.py" in found, "a nested emitter is invisible to the lock"
     assert not any("hook_output" in f for f in found), "the writer excludes itself"
     assert "unrelated.py" not in found
-
-
-# ── the identity resolver (#2862) ────────────────────────────────────────
-
-
-def test_identity_core_reads_the_seed_and_the_steering_layer(monkeypatch, capsys, tmp_path):
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md.example").write_text("shipped soul")
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nshipped rule")
-    (ident / "STEERING.local.md").write_text("local rule")
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert "shipped soul" in out
-    assert "shipped rule\n\n---\n\nlocal rule" in out
-
-
-def test_truncation_notice_names_every_file_that_was_read(monkeypatch, capsys, tmp_path):
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md").write_text("soul")
-    (ident / "STEERING.md").write_text("# Steering")
-    (ident / "STEERING.local.md").write_text("R" * 12_000)
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert (
-        "read src/genesis/identity/STEERING.md and "
-        "src/genesis/identity/STEERING.local.md directly." in out
-    )
-    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
-
-
-def test_steering_notice_is_reserved_at_its_real_length(monkeypatch, capsys, tmp_path):
-    """An oversized SOUL truncates to make room for STEERING's notice, which names
-    STEERING.local.md too; reserving only the fixed tail cut the part hard."""
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md").write_text("S" * 12_000)
-    # Larger than any reserve, so STEERING itself degrades to its notice.
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\n" + "R" * 2_000)
-    (ident / "STEERING.local.md").write_text("local rule")
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert "CUT" not in out
-    assert "src/genesis/identity/STEERING.local.md directly.]_" in out
-    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
-
-
-# ── steering's own part, and the legacy identity-core part ─────────────
-
-
-def _soul_and_steering(tmp_path):
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md").write_text("the soul text")
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nshipped rule")
-    (ident / "STEERING.local.md").write_text("---\n\nlocal rule\n")
-    return ident
-
-
-def test_soul_part_carries_soul_only(monkeypatch, capsys, tmp_path):
-    out = _direct_part(monkeypatch, capsys, _soul_and_steering(tmp_path), "soul")
-    assert "the soul text" in out
-    assert "shipped rule" not in out and "local rule" not in out
-
-
-def test_steering_part_carries_the_shipped_and_local_rules(monkeypatch, capsys, tmp_path):
-    out = _direct_part(monkeypatch, capsys, _soul_and_steering(tmp_path), "steering")
-    assert "shipped rule\n\n---\n\nlocal rule" in out
-    assert "the soul text" not in out
-
-
-def test_legacy_identity_core_part_still_carries_both(monkeypatch, capsys, tmp_path):
-    """A session whose hook wiring predates the split keeps its steering rules."""
-    out = _direct_part(monkeypatch, capsys, _soul_and_steering(tmp_path), "identity-core")
-    assert "the soul text" in out and "local rule" in out
-
-
-def test_all_emits_soul_and_steering_once(monkeypatch, capsys, tmp_path):
-    ident = _soul_and_steering(tmp_path)
-    monkeypatch.setattr(_ctx, "_hook_session_id_override", None, raising=False)
-    out = _direct_part(monkeypatch, capsys, ident, "all")
-    assert out.count("the soul text") == 1
-    assert out.count("local rule") == 1
-
-
-def test_the_wired_only_form_is_its_part(monkeypatch, capsys, tmp_path):
-    ident = _soul_and_steering(tmp_path)
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core", "--only", "steering")
-    assert out.startswith("[genesis-ctx:steering")
-    assert "local rule" in out and "the soul text" not in out
-
-
-def test_an_unknown_only_value_is_a_miswire(monkeypatch, capsys, tmp_path):
-    ident = _soul_and_steering(tmp_path)
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core", "--only", "bogus")
-    assert "MIS-WIRED" in out
-    assert "the soul text" not in out

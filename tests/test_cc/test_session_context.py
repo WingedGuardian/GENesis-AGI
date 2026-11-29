@@ -81,7 +81,7 @@ class TestSessionContextHook:
     def test_outputs_identity_when_enabled(self, flag_dir: Path) -> None:
         """Flag present + no env var → outputs Genesis identity content.
 
-        Runs with an explicit `--part all`: the injection is now four separately
+        Runs with an explicit `--part all`: the injection is now several separately
         budgeted hook entries, and a bare invocation deliberately fails CLOSED to
         the charter part alone (a missing --part means the wiring is stale, and
         emitting everything under one entry is the silent-filing bug this split
