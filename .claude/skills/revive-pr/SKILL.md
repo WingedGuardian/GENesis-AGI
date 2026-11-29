@@ -14,14 +14,20 @@ rework spec, or editing code.** The old spec records the owner's intent and
 decisions. Check whether its premises, mechanism, and scope still fit the
 current code. Age, labels, and a conflicting branch are leads for investigation.
 
+Revival includes deciding what should exist now. Recover the outcome the old
+PR was meant to deliver, then discuss which parts are still wanted in the
+system that exists today. An overlapping capability may absorb the whole
+change, leave a narrower gap, or make a different design appropriate.
+
 Load `.claude/skills/genesis-development/SKILL.md` and its
 `references/due-diligence.md`. The core router still selects the session
 role. A revival request on its own starts with read-only investigation.
 Use the resulting evidence to route the work:
 
 - Review findings on an active PR go to `closing-session`.
-- A broken premise or undecided design goes to the owner through the
-  architecture handoff in `closing-session`.
+- If the remaining outcome or its design needs a decision, use `spec-session`
+  to develop the options with the owner. Use the architecture handoff in
+  `closing-session` when sending an active PR back for that decision.
 - A current, decision-complete maintainer spec goes to the rework procedure
   in `build-session`.
 
@@ -45,6 +51,10 @@ Use the resulting evidence to route the work:
 
 ## Decide and carry the work forward
 
+- Present the live options when the codebase changed the premise. Reuse or
+  extend the current capability, redesign the remaining work, or retire
+  covered scope. Explain what the owner would gain or give up with each
+  viable option and record their decision before rebuilding.
 - If the spec still fits, the build session acknowledges it on the old PR
   and follows `.claude/skills/build-session/SKILL.md`, “Building a rework.”
 - If a guarantee is already covered, map it to current code or a successor.
@@ -64,8 +74,9 @@ authoritative decisions and coverage. On resume, recheck the current refs
 and new decisions before carrying the checkpoint forward.
 
 Continue under the core router's rules if the current session already has the
-needed role. Otherwise leave a handoff with `For: build session` or
-`For: closing session` in its first ten lines and point it to the checkpoint.
+needed role. Otherwise leave a handoff with `For: spec session`,
+`For: build session`, or `For: closing session` in its first ten lines and
+point it to the checkpoint.
 
 In Codex, read `.agents/skills/genesis-external-client/SKILL.md` for the
 current client boundary. At an unsupported approval or review gate, record
