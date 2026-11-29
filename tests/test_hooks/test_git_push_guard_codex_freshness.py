@@ -3756,3 +3756,31 @@ class TestReplyWrapperIsNoReview:
             reviews=_review(HEAD, body=_REAL_BODY),
         )
         assert rc == 0
+
+
+class TestScheduledRowsLineSeparators:
+    """#5163: ``gh --jq`` emits U+0085, U+2028 and U+2029 literally inside strings, so a
+    split on every line ending cut an owner's comment into fragments that were dropped,
+    and a later refusal could vanish behind an earlier clean verdict."""
+
+    @pytest.mark.parametrize("sep", ["\u0085", " ", " "])
+    def test_a_body_holding_a_line_separator_stays_one_row(self, monkeypatch, sep):
+        body = f"Scheduled review: refused.{sep}leaks finding at head"
+        raw = "\n".join(
+            [
+                _scheduled_marker(HEAD),
+                json.dumps(
+                    {"login": "owner", "author_association": "OWNER", "body": body},
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+        monkeypatch.setenv("_TEST_GH_SCHEDULED_COMMENTS", raw)
+        rows = _mod._scheduled_review_rows("1")
+        assert rows is not None and len(rows) == 2
+        assert rows[1]["body"] == body
+
+    @pytest.mark.parametrize("bad", ['{"login": "owner", "body"', "[1, 2]", "null"])
+    def test_a_record_that_does_not_parse_makes_the_read_unreadable(self, monkeypatch, bad):
+        monkeypatch.setenv("_TEST_GH_SCHEDULED_COMMENTS", _scheduled_marker(HEAD) + "\n" + bad)
+        assert _mod._scheduled_review_rows("1") is None
