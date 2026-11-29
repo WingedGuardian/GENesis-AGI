@@ -10059,21 +10059,28 @@ def _scheduled_gate_applies(repo: str | None) -> bool:
     return target.strip().lower() == canonical.strip().lower()
 
 
-def _parse_scheduled_jsonl(raw: str | None) -> list[dict]:
+def _parse_scheduled_jsonl(raw: str | None) -> list[dict] | None:
     """Parse the ``{login, author_association, body}`` JSONL shape into a list of
-    dicts, SKIPPING any malformed/non-object line (fail-closed: a dropped line can
-    only make a marker go UNSEEN → a false block, never a false pass)."""
+    dicts, or None when any record does not parse as an object (#5163).
+
+    Records split on "\n" only: jq escapes a newline inside a string but emits U+0085,
+    U+2028 and U+2029 literally, and ``str.splitlines()`` breaks on them, so a body
+    holding one was cut into fragments that were dropped. A dropped row is not a safe
+    loss here: the scan keeps the owner's LAST decisive statement, so losing a later
+    refusal lets an earlier clean verdict stand. An unparseable record therefore makes
+    the whole read unreadable, which the gate refuses."""
     rows: list[dict] = []
-    for line in (raw or "").splitlines():
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except Exception:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+            return None
+        if not isinstance(obj, dict):
+            return None
+        rows.append(obj)
     return rows
 
 
@@ -10124,7 +10131,10 @@ def _scheduled_review_rows(pr_num: str, repo: str | None = None) -> list[dict] |
                 return None
         except Exception:
             return None
-        rows.extend(_parse_scheduled_jsonl(result.stdout))
+        parsed = _parse_scheduled_jsonl(result.stdout)
+        if parsed is None:
+            return None
+        rows.extend(parsed)
     return rows
 
 
