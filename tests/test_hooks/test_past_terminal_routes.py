@@ -16,8 +16,11 @@ This file covers the friction in front of it, in the push guard:
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,6 +43,7 @@ PR_URL = f"https://github.com/{REPO}/pull/7"
 # A resolved cwd for the command; the repo it resolves to comes from a seam.
 HERE = str(Path(__file__).resolve().parent)
 CTX = {"cwd": HERE}
+_HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
 
 
 def _budget(*, current: str, state: str = "past", status: str = "ok") -> dict:
@@ -662,3 +666,279 @@ def test_a_full_pr_list_window_is_unknown(monkeypatch, repo):
     _seams(monkeypatch, _budget(current=T))
     monkeypatch.setattr(G, "_PR_LIST_WINDOW", 1)
     assert _push_verdict(repo, "git push origin feat") is None
+
+
+# -- #5155: F-S2 for curl/wget, interpreter inline code and carriers -------------
+
+C = f"repos/{REPO}/pulls/comments/123"
+CU = f"https://api.github.com/{C}"
+GQL_URL = "https://api.github.com/graphql"
+GQL_DOC = 'mutation{deleteIssueComment(input:{id:"IC_x"}){clientMutationId}}'
+GQL_JSON = shlex.quote(json.dumps({"query": GQL_DOC}))
+
+# Spec A-1 (REST): a delete or edit of comment 123 through each route.
+OTHER_REST_REWRITES = [
+    f"curl -s -X DELETE -H 'Authorization: token t' {CU}",
+    f"curl -X PATCH -d '{{\"body\":\"x\"}}' {CU}",
+    f"curl -sXDELETE {CU}",
+    f"curl -sX DELETE {CU}",
+    f"curl --url {CU} -X DELETE",
+    f"curl --request delete {CU}",
+    f"curl -X DELETE api.github.com/{C}",
+    f"/usr/bin/curl -X DELETE {CU}",
+    f"wget --method=DELETE {CU}",
+    f"wget --method DELETE {CU}",
+    f"wget --meth=DELETE {CU}",
+    f"eval 'gh api -X DELETE {C}'",
+    f"find . -maxdepth 0 -exec gh api -X DELETE {C} \\;",
+    f"su u -c 'gh api -X DELETE {C}'",
+    f"systemd-run --user gh api -X DELETE {C}",
+    f"python3 -c 'import os; os.system(\"gh api -X DELETE {C}\")'",
+    f"python3 -c 'import requests; requests.delete(\"{CU}\")'",
+    # AM-4: after a method flag, any case counts, as gh reads it.
+    f"find . -maxdepth 0 -exec gh api -X delete {C} \\;",
+    f"python3 -c \"import os; os.system('gh api --method=Delete {C}')\"",
+    # An option's value spelled like an option must not hide the DELETE curl sends
+    # (security review W1; MEASURED, curl 8.5.0 sends DELETE for each).
+    f"curl -X DELETE -H -XGET {CU}",
+    f"curl -X DELETE -A --request GET {CU}",
+    f"wget --method=DELETE --header --method=GET {CU}",
+    # AM-3: an unresolved verb is read as a carrier (a stated limit on R-11).
+    f"\"$G\" commit -m 'curl -X DELETE {C}'",
+]
+PY_REQUESTS_DELETE = f"python3 -c 'import requests; requests.delete(\"{CU}\")'"
+# Spec A-1's GraphQL rows: by owner ruling (spec AM-7) these routes judge no GraphQL
+# mutation, after the A-6 replay found that arm refusing an ordinary document write.
+# Each stays ALLOWED even while a PR is open; the gh route still refuses its own.
+OTHER_GRAPHQL_RESIDUALS = [
+    f"curl -X POST -d {GQL_JSON} {GQL_URL}",
+    'curl -d "{\\"query\\": \\"mutation{deleteIssueComment(input:{id:1}){clientMutationId}}\\"}" '
+    + GQL_URL,
+    f"curl --json {GQL_JSON} {GQL_URL}",
+    f"curl -sd {GQL_JSON} {GQL_URL}",
+    # curl takes an unambiguous prefix of a long option (MEASURED, curl 8.5.0).
+    f"curl --jso {GQL_JSON} {GQL_URL}",
+    f"curl --data-ra {GQL_JSON} {GQL_URL}",
+    f"curl --data-bin {GQL_JSON} {GQL_URL}",
+    # curl joins several --json values with nothing between them (security review W2).
+    "curl --json '{\"query\":\"mutation{dele' --json 'teIssueComment(input:{id:1}){clientMutationId}}\"}' "
+    + GQL_URL,
+    f"wget --method=POST --body-data={GQL_JSON} {GQL_URL}",
+    f"eval \"gh api graphql -f query='{GQL_DOC}'\"",
+    "python3 -c " + shlex.quote(f"import requests; requests.post('{GQL_URL}', json={{'query': '{GQL_DOC}'}})"),
+]
+
+
+@pytest.mark.parametrize(
+    ("cmd", "opened"),
+    [(c, "comment:123") for c in OTHER_REST_REWRITES],
+)
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_an_other_route_rewrite_on_an_open_pr_is_denied(
+    monkeypatch, capsys, cmd, opened, dispatched
+):
+    # Only the lookup the route should make reports OPEN, so a refusal proves it.
+    _seams(monkeypatch, _budget(current=T, state="below"), states={opened: "OPEN"})
+    assert _main(monkeypatch, cmd, dispatched=dispatched) == 2
+    err = capsys.readouterr().err
+    assert "deletes or edits a comment on an open pull request" in err
+    assert f"`! cd {shlex.quote(HERE)} && {cmd}`" in err
+
+
+@pytest.mark.parametrize("cmd", OTHER_REST_REWRITES)
+@pytest.mark.parametrize("state", ["CLOSED", "ISSUE", None])
+def test_an_other_route_rewrite_off_an_open_pr_is_unaffected(monkeypatch, cmd, state):
+    """A closed PR, an issue, and a failed lookup all allow (D5, best effort)."""
+    states = {} if state is None else {"comment:123": state}
+    _seams(monkeypatch, _budget(current=T, state="below"), states=states)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+# Spec A-2, plus the AM residuals: none of these is judged a comment rewrite, so
+# each is allowed with EVERY lookup reporting an open PR.
+OTHER_ROUTE_NON_REWRITES = [
+    f"curl -s {CU}",
+    f"curl -X POST https://api.github.com/repos/{REPO}/pulls/7/comments/123/replies -d '{{\"body\":\"x\"}}'",
+    f"curl -d @q.json {GQL_URL}",
+    f"curl -X DELETE https://example.com/x --next {CU}",
+    f"curl -X DELETE https://example.com/x -: {CU}",
+    f"curl -X DELETE https://example.com/{C}",
+    f"curl -oX {CU}",
+    f"curl -X DELETE {CU}/reactions/9",
+    "eval 'gh api -X DELETE repos/a/b/issues/comments/123/reactions/9'",
+    "python3 -c 'print(\"pulls/comments/1 DELETE\")'",
+    f"python3 -c 'print(\"{C} DELETE\")'",
+    f"git commit -m 'curl -X DELETE {C}'",
+    "python -m pytest tests/test_hooks -k delete_comment -q",
+    "echo 123 | xargs -I{} gh api -X DELETE repos/a/b/pulls/comments/{}",
+    f'u={C}; gh api -X DELETE "$u"',
+    f"watch -n 5 'gh api {C}'",
+    "find scripts -name '*.py' -exec grep -n 'mutation.*deleteIssueComment' {} +",
+    "find scripts/hooks -name '*.py' -exec grep -n 'graphql\\|mutation\\|deleteIssueComment' {} +",
+    "find docs -exec grep -n 'curl.*mutation.*deleteIssueComment' {} +",
+    # A heredoc body line of prose arrives as a segment with an unresolved verb.
+    "cat > notes.md <<'EOF'\n"
+    "review`, /replies and mutation names (deleteIssueComment) on graphql are refused\n"
+    "EOF",
+    # The A-6 shape (AM-7): a document line naming a runner, graphql, a mutation and
+    # a rewrite name, which the dropped GraphQL arm refused.
+    "cat >> review.txt <<'EOF'\n"
+    "review`, curl and gh api graphql mutation names (deleteIssueComment) are refused\n"
+    "EOF",
+    f"python3 -c 'print(\"curl delete {C}\")'",
+    f"curl -d 'query={GQL_DOC}' {GQL_URL}",
+    f"curl -d '{GQL_DOC}' {GQL_URL}",
+    f"curl -d {shlex.quote(json.dumps({'query': 'query{viewer{login}}'}))} {GQL_URL}",
+    f"curl -d {GQL_JSON} https://example.com/graphql",
+]
+
+
+@pytest.mark.parametrize("cmd", OTHER_ROUTE_NON_REWRITES + OTHER_GRAPHQL_RESIDUALS)
+def test_an_other_route_that_rewrites_no_comment_is_allowed(monkeypatch, cmd):
+    _seams(
+        monkeypatch,
+        _budget(current=T, state="below"),
+        states={"comment:123": "OPEN", "comment:1": "OPEN", "repo:": "OPEN"},
+    )
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_an_other_route_lookup_keeps_the_deadline_reserve(monkeypatch):
+    """AM-2/AM-4: a lookup starts only with room for itself (16 s) plus 15 s for
+    the later gates; with less, a new route makes no lookup and allows."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
+    cmd = OTHER_REST_REWRITES[0]
+    monkeypatch.setattr(G, "_merge_deadline", G.time.monotonic() + 40)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is not None
+    monkeypatch.setattr(G, "_merge_deadline", G.time.monotonic() + 25)
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: pytest.fail("looked up"))
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_a_long_heredoc_resolves_no_cwd(monkeypatch):
+    """The cwd re-parses the whole command, so it is resolved only for a lookup:
+    resolved per carrier segment, a 300-line heredoc took 21 s in the hook
+    (MEASURED 2026-11-29), and a hook killed at its timeout skips every later gate."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
+    body = "\n".join(f"`item{i}` and $HOME are described here" for i in range(400))
+    cmd = f"cat > notes.md <<'EOF'\n{body}\nEOF"
+    calls = []
+    real = G._effective_cwd
+    monkeypatch.setattr(G, "_effective_cwd", lambda *a, **k: calls.append(1) or real(*a, **k))
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert calls == []
+
+
+def test_one_comment_named_many_times_is_looked_up_once(monkeypatch):
+    """Lookups are remembered for one command, so repeated mentions of a comment
+    cannot spend the shared deadline (pre-PR review: 60 lines made 28 lookups)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    body = "\n".join(f"curl -X DELETE {CU}" for _ in range(60))
+    cmd = f"cat > notes.md <<'EOF'\n{body}\nEOF"
+    calls = []
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: calls.append(a) or False)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert len(calls) == 1
+
+
+PLACEHOLDER_DELETE = "eval 'gh api -X DELETE repos/{owner}/{repo}/issues/comments/5'"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        PLACEHOLDER_DELETE,
+        "curl -X DELETE https://api.github.com/repos/{owner}/{repo}/pulls/comments/123",
+        "python3 -c 'import os; os.system(\"gh api -X DELETE repos/:owner/:repo/issues/comments/5\")'",
+    ],
+)
+def test_a_placeholder_path_is_not_judged_on_these_routes(monkeypatch, cmd):
+    """Only literal paths are looked up: a placeholder's repo depends on where gh
+    runs (curl never fills one), and resolving that per segment was quadratic. A
+    stated residual (#5206); the gh route still judges its own placeholders."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: pytest.fail("looked up"))
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_a_dense_heredoc_resolves_no_cwd_while_looking_up(monkeypatch):
+    """Lookups need no directory: the command is re-parsed only for a refusal,
+    never per segment (a per-segment re-parse drained the deadline, MEASURED)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    body = "\n".join(f"curl -X DELETE https://api.github.com/repos/o/r/pulls/comments/{i}" for i in range(200))
+    cmd = f"cat > notes.md <<'EOF'\n{body}\nEOF"
+    monkeypatch.setattr(G, "_effective_cwd", lambda *a, **k: pytest.fail("re-parsed"))
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: False)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_a_decided_refusal_survives_a_cwd_failure(monkeypatch):
+    """The cwd only shapes the message, so its failure must not turn a refusal
+    into an allow (pre-PR review N-1, MEASURED)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
+
+    def boom(*a, **k):
+        raise RuntimeError("cwd")
+
+    monkeypatch.setattr(G, "_effective_cwd", boom)
+    cmd = OTHER_REST_REWRITES[0]
+    assert "deletes or edits a comment" in (G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) or "")
+
+
+def test_a_reader_defect_is_reported_once_per_command(monkeypatch, capsys):
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+
+    def boom(*a, **k):
+        raise RuntimeError("reader defect")
+
+    monkeypatch.setattr(G, "_bg_inline_code", boom)
+    cmd = f"{PY_REQUESTS_DELETE}; {PY_REQUESTS_DELETE}; {PY_REQUESTS_DELETE}"
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert capsys.readouterr().err.count("reader failed") == 1
+
+
+def test_an_other_route_reader_that_raises_allows(monkeypatch, capsys):
+    """D5: nothing is refused because it cannot be read, a reader defect included,
+    and the defect is reported, never silent."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
+
+    def boom(*a, **k):
+        raise RuntimeError("reader defect")
+
+    monkeypatch.setattr(G, "_bg_inline_code", boom)
+    cmd = PY_REQUESTS_DELETE
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert "reader failed, not judged: RuntimeError('reader defect')" in capsys.readouterr().err
+
+
+def test_a_builder_guard_import_failure_leaves_the_gh_route_refused(tmp_path):
+    """D4 / A-3: with builder_guard unimportable the hook still loads, the gh
+    route is still refused, and the new routes are inert (allowed)."""
+    hooks = tmp_path / "hooks"
+    shutil.copytree(_HOOKS, hooks, ignore=shutil.ignore_patterns("__pycache__"))
+    (hooks / "builder_guard.py").write_text("raise ImportError('broken on purpose')\n")
+    env = {
+        **os.environ,
+        "_TEST_GH_PR_STATE": json.dumps({"comment:123": "OPEN", "repo:": "OPEN"}),
+        "_TEST_TERMINAL_BUDGET": json.dumps(_budget(current=T, state="below")),
+        "_TEST_GH_DERIVED_REPO": REPO,
+        "_TEST_GH_PR_FILES": '{"filename": "src/benign.py", "previous_filename": null}',
+    }
+    env.pop("GENESIS_CC_SESSION", None)
+    env.pop("GENESIS_BUILDER_KEY", None)
+
+    def run(cmd: str) -> subprocess.CompletedProcess:
+        payload = json.dumps({"tool_input": {"command": cmd}, "cwd": str(tmp_path)})
+        return subprocess.run(
+            [sys.executable, str(hooks / "git_push_guard.py")],
+            input=payload, capture_output=True, text=True, env=env, timeout=120,
+        )
+
+    gh = run(f"gh api -X DELETE {C}")
+    assert gh.returncode == 2 and "deletes or edits a comment" in gh.stderr, gh.stderr[-400:]
+    curl = run(f"curl -X DELETE {CU}")
+    assert "deletes or edits a comment" not in curl.stderr, curl.stderr[-400:]
+    assert curl.returncode != 2, curl.stderr[-400:]
+    # Guard the guard: the same curl command IS refused by an intact copy.
+    (hooks / "builder_guard.py").write_text((_HOOKS / "builder_guard.py").read_text())
+    assert run(f"curl -X DELETE {CU}").returncode == 2

@@ -2506,7 +2506,9 @@ The review-findings gate specifically:
    fix sha. A history it cannot read gives one block: retry.
    **A deleted finding (#5001).** A deleted finding is simply gone from what the
    gate reads, so no agent deletes, edits or minimizes a comment on an open PR (the
-   push guard refuses it, #5065). A review whose body states more inline
+   push guard refuses it through gh, #5065, and through curl, wget, an
+   interpreter's inline code and a carrier such as `eval` or `find -exec`, #5155;
+   its residuals are listed in `_past_terminal_route_deny`). A review whose body states more inline
    comments than are present (CodeRabbit, Devin) is listed `[possibly deleted]`:
    advisory, never a block, like every review-body finding.
    It is a RULE because it used to be an ACCIDENT: before the lanes existed the

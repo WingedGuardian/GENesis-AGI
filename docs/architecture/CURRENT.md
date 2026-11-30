@@ -2162,7 +2162,7 @@ the shared banner is not an assertion about all concurrent sessions.
   `cc_sessions.satellite_id` (added via `_migrate_add_columns`, not the base
   `CREATE TABLE` — mirrors `last_extracted_*`) persists the device for the optional
   `per_device` scope; default `global`.
-- **dashboard/**: Flask blueprint at `/genesis` (~53 route modules);
+- **dashboard/**: Flask blueprint at `/genesis` (~54 route modules);
   `_async_route` bridges sync Flask onto the runtime event loop; heartbeat
   thread detects degraded-but-alive Flask; web terminal (its WebSocket accepts
   same-origin handshakes only: `routes/terminal._refuse_cross_origin_terminal`).
@@ -3402,6 +3402,21 @@ verified: 41c7343b3 2026-11-15
   once io is delegated, though weights then still need BFQ or iocost; and
   while a plane stays unverifiable with no row open, the note is not written
   either (the same hold that applies to real gaps).
+  The host plane's `hypervisor_disks` section (`infra_profile/hypervisor_disks.py`,
+  built from the guardian's `provision-status`, whose capacity read adds a
+  `current=1` Proxmox config read for the in-force values) feeds
+  `hypervisor_disks_unlimited`: a real alert naming every VM disk with no IO
+  ceiling in force (no base rate that Proxmox turns into a non-zero throttle;
+  zero values and burst keys alone set none, and the deprecated `bps*` forms
+  count after Proxmox's own conversion to `mbps*`). The disk names are folded into the alert key (`slug[a,b]`, via
+  `_infra_posture_subjects`), so a change in which disks are unlimited
+  re-raises; slugs without subjects keep their bare key. A kill-switch file
+  (`~/.genesis/hypervisor-disk-limits.disabled`, or the absolute path
+  `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names) turns the rule off at
+  the next hourly run, and the plane's relevance check then stops holding an
+  open alert. An unconfigured-provisioning answer resolves the alert rather
+  than holding it. Blind spot: an install with no Proxmox provisioning
+  configured is never checked.
 
 - **Git-health alerts self-heal, slot-scoped (2026-07-16)**: the per-tick cheap
   probe auto-resolves open `git_cheap` observations on pass; the daily deep
@@ -6784,8 +6799,8 @@ around them. **What exists today:**
 - the builder launcher, which starts one builder in a tmux slot for a card
   moved to Build, once a hand edit has armed it (off by default).
 
-The bookkeeping move to In Review (#4400 Part 2), the Genesis status and the
-dashboard tab are follow-on work. The shipped mode is `off`.
+The bookkeeping move to In Review (#4400 Part 2) and the Genesis status are
+follow-on work. The shipped mode is `off`.
 
 - **Reconciler** (`board/reconciler.py`; bootstrap step `board`,
   `runtime/init/board.py`, a 5-min `CronTrigger` on the learning scheduler,
@@ -6879,6 +6894,12 @@ dashboard tab are follow-on work. The shipped mode is `off`.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
   pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
   including that tick's `writes` block (None on a summary from before #4400).
+  The dashboard's read-only **Board** tab (#4510; `dashboard/routes/board.py`,
+  `GET /api/genesis/board`, `partials/tabs/board.html`) returns this same
+  function's output unchanged, so the tab and the tool cannot disagree, and it
+  never calls GitHub. It fetches on every entry and every 60 s while open,
+  shows each count with its denominator and age, renders a missing value as
+  "unknown", and shows the newest pulse's age beside an older summary's.
   **`board_item`** reads one issue or PR live (nothing while the mode is
   `off`): its card on the configured
   project (matched by owner AND number), GitHub's blocked-by list (flagged when

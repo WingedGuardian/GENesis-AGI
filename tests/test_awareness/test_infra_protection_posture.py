@@ -816,6 +816,10 @@ def test_every_rule_slug_has_detail_text():
     prof_io = _profile()
     prof_io["sections"]["storage"]["facts"]["user_manager_io_delegated"] = False
     producible |= set(_infra_missing_protections(prof_io))
+    # A hypervisor VM disk with no IO limit key (host-plane section).
+    prof_hv = _profile()
+    prof_hv["sections"]["hypervisor_disks"] = {"status": "ok", "facts": {"disks": {"scsi0": {}}}}
+    producible |= set(_infra_missing_protections(prof_hv))
     assert producible == set(_loop._INFRA_POSTURE_DETAIL)
 
 

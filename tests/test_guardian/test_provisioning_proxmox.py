@@ -81,6 +81,10 @@ class FakePVE:
         self.prune_status = 200
         self.prune_upid = None  # str → prune POST returns a task UPID
         self.prune_dry: list = []  # GET prunebackups dry-run rows
+        # In-force (``current=1``) config read knobs. None → same as ``config``.
+        self.current_config: dict | None = None
+        self.current_config_status = 200
+        self.current_config_error = ""
 
     def __call__(self, method, path, params=None, token=""):
         self.calls.append((method, path, params, token))
@@ -112,6 +116,11 @@ class FakePVE:
         if method == "GET" and path.endswith("/storage"):
             return 200, self.storage, ""
         if method == "GET" and path.endswith("/config"):
+            if params and params.get("current"):
+                if self.current_config_status != 200:
+                    return self.current_config_status, None, self.current_config_error
+                source = self.config if self.current_config is None else self.current_config
+                return 200, dict(source), ""
             return 200, dict(self.config), ""
         if method == "GET" and path.endswith("/pending"):
             return 200, self.pending, ""
@@ -196,6 +205,105 @@ async def test_capacity_unconfigured_is_undetected():
     a = ProxmoxAdapter(cfg, "A", "P")
     cap = await a.get_capacity()
     assert cap.detected is False
+
+
+# ── disk IO limits (in-force read, current=1) ────────────────────────────
+# The closed set Proxmox documents for scsi[n]/virtio[n]/sata[n]/ide[n] in the
+# qm.conf manual (consulted 2026-11-28). Locked here so a key cannot be added
+# or dropped without this list changing with it.
+_DOCUMENTED_LIMIT_KEYS = frozenset({
+    "iops", "iops_max", "iops_max_length",
+    "iops_rd", "iops_rd_max", "iops_rd_max_length",
+    "iops_wr", "iops_wr_max", "iops_wr_max_length",
+    "mbps", "mbps_max", "mbps_rd", "mbps_rd_max", "mbps_wr", "mbps_wr_max",
+    "bps", "bps_max_length", "bps_rd", "bps_rd_max_length",
+    "bps_wr", "bps_wr_max_length",
+})
+
+
+def test_limit_key_set_is_the_documented_set():
+    assert proxmox_mod._LIMIT_KEYS == _DOCUMENTED_LIMIT_KEYS
+
+
+async def test_disk_limits_parsed_per_disk_with_cdrom_skipped():
+    fake = FakePVE()
+    fake.current_config = dict(
+        _LIVE_CONFIG,
+        scsi0="local-lvm:vm-100-disk-0,cache=writeback,iops_rd=500,iops_wr=300,"
+              "mbps_rd=190,mbps_wr=90,size=32G",
+        ide2="local:iso/installer.iso,media=cdrom,iops_rd=5,size=1000M",
+    )
+    cap = await _adapter(fake).get_capacity()
+    assert cap.disk_limits == {
+        "scsi0": {"iops_rd": "500", "iops_wr": "300", "mbps_rd": "190", "mbps_wr": "90"},
+        "scsi1": {},
+    }
+
+
+async def test_disk_limits_keep_burst_byte_and_combined_forms():
+    fake = FakePVE()
+    fake.current_config = dict(
+        _LIVE_CONFIG,
+        scsi1="local-lvm:vm-100-disk-2,iops_rd_max=1000,iops_rd_max_length=60,"
+              "mbps_wr_max=120.5,bps_rd=1048576,iops=800,mbps=200,size=32G",
+    )
+    cap = await _adapter(fake).get_capacity()
+    assert cap.disk_limits["scsi1"] == {
+        "iops_rd_max": "1000", "iops_rd_max_length": "60", "mbps_wr_max": "120.5",
+        "bps_rd": "1048576", "iops": "800", "mbps": "200",
+    }
+
+
+async def test_disk_limits_ignore_unknown_and_non_limit_keys():
+    fake = FakePVE()
+    fake.current_config = dict(
+        _LIVE_CONFIG,
+        scsi1="local-lvm:vm-100-disk-2,discard=on,ssd=1,iops_future=9,iops_wr=300,size=32G",
+    )
+    cap = await _adapter(fake).get_capacity()
+    assert cap.disk_limits["scsi1"] == {"iops_wr": "300"}
+
+
+async def test_in_force_read_passes_current_and_capacity_read_does_not():
+    """PVE API schema (apidoc.js, vm_config): ``current``, default 0, "Get current
+    values (instead of pending values)". Only the limits read asks for it; the
+    capacity read keeps pending values for memory and sizes (#5161)."""
+    fake = FakePVE()
+    await _adapter(fake).get_capacity()
+    config_gets = [c for c in fake.calls if c[0] == "GET" and c[1].endswith("/config")]
+    assert sorted(repr(c[2]) for c in config_gets) == sorted([repr(None), repr({"current": 1})])
+    assert all(c[3] == "AUDIT" for c in config_gets)
+
+
+async def test_memory_and_sizes_stay_on_the_pending_read():
+    fake = FakePVE()
+    fake.config = dict(_LIVE_CONFIG, memory="32768")  # a grow pending a reboot
+    fake.current_config = dict(_LIVE_CONFIG, memory="21500")
+    cap = await _adapter(fake).get_capacity()
+    assert cap.vm_memory_mib == 32768
+
+
+async def test_rejected_current_param_keeps_capacity_and_marks_limits_unavailable():
+    fake = FakePVE()
+    fake.current_config_status = 400
+    fake.current_config_error = (
+        'HTTP 400: {"errors":{"current":"property is not defined in schema"}}'
+    )
+    cap = await _adapter(fake).get_capacity()
+    assert cap.detected is True
+    assert cap.disks == {"scsi0": 32 * _GIB, "scsi1": 32 * _GIB}
+    assert cap.disk_limits is None
+    assert cap.disk_limits_detail.startswith("in-force read not supported")
+
+
+async def test_failed_in_force_read_marks_limits_unavailable_only():
+    fake = FakePVE()
+    fake.current_config_status = 500
+    fake.current_config_error = "HTTP 500: proxy loop"
+    cap = await _adapter(fake).get_capacity()
+    assert cap.detected is True
+    assert cap.disk_limits is None
+    assert cap.disk_limits_detail.startswith("in-force read failed")
 
 
 # ── grow disk ────────────────────────────────────────────────────────────
