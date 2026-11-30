@@ -314,3 +314,65 @@ install_runtime_extras() {
     fi
     return "$rc"
 }
+
+transcript_analytics_configured_state() {
+    "$1/bin/python" -c '
+from genesis.transcript_analytics.config import load
+print("on" if load(ignore_kill=True).enabled else "off")
+' 2>/dev/null
+}
+
+install_transcript_analytics_extra() {
+    local repo_dir="$1" venv_path="$2" state
+    if state=$(transcript_analytics_configured_state "$venv_path") && [ "$state" = on ]; then
+        editable_install_guarded "$repo_dir" "$venv_path" transcript-analytics
+    fi
+}
+
+# 0: opted in and usable; 1: opted out; 2: could not read config; 3: extra missing.
+transcript_analytics_ready() {
+    local venv_path="$1" state
+    state=$(transcript_analytics_configured_state "$venv_path") || return 2
+    case "$state" in
+        on) ;;
+        off) return 1 ;;
+        *) return 2 ;;
+    esac
+    "$venv_path/bin/python" -c 'import duckdb; import pyarrow' >/dev/null 2>&1 || return 3
+}
+
+transcript_analytics_apply_timer() {
+    local timer=genesis-transcript-analytics.timer ready_rc=0 job_failed=0 status action
+    if genesis_timer_opted_out "$timer"; then
+        action=disable
+        status="disabled and stopped (listed in $GENESIS_DISABLED_TIMERS)"
+    else
+        transcript_analytics_ready "$1" || ready_rc=$?
+        case "$ready_rc" in
+            0) action=enable; status="enabled + started" ;;
+            1) action=disable; status="not enabled in config (disabled and stopped)" ;;
+            2)
+                # The service re-reads config on each tick before collecting.
+                # An existing schedule can retry, and a fresh timer stays off.
+                status="configuration unavailable; timer state left as-is"
+                ;;
+            3) action=disable; status="disabled and stopped (DuckDB or PyArrow unavailable)" ;;
+        esac
+    fi
+    # systemctl's enable/disable --now can return success even if its job failed.
+    case "${action:-}" in
+        enable)
+            systemctl --user enable "$timer" && systemctl --user start "$timer" || job_failed=1
+            ;;
+        disable)
+            systemctl --user disable "$timer" || job_failed=1
+            systemctl --user disable --runtime "$timer" || job_failed=1
+            systemctl --user stop "$timer" || job_failed=1
+            ;;
+    esac
+    if [ "$job_failed" -ne 0 ]; then
+        status="could not $action and change the active state; check systemctl --user status $timer"
+    fi
+    echo "  $timer: $status"
+    genesis_mu_summary "$timer: $status"
+}

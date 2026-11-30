@@ -303,3 +303,101 @@ def test_runtime_extras_failure_without_a_summary_writes_nothing_else(tmp_path: 
     res = _install_runtime_extras(tmp_path, venv)
     assert res.returncode == 1
     assert list(tmp_path.glob("summary*")) == []
+
+
+@pytest.fixture
+def analytics_venv(tmp_path: Path) -> tuple[Path, Path]:
+    venv, log = _recording_venv(tmp_path)
+    (venv / "bin" / "python").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '    *load*ignore_kill*) printf "%s" "$CONFIG_STATE"; exit "$CONFIG_RC";;\n'
+        '    *duckdb*pyarrow*) exit "$IMPORT_RC";;\n'
+        "esac\n"
+    )
+    return venv, log
+
+
+@pytest.mark.parametrize(("state", "config_rc"), [("on", 0), ("off", 0), ("", 1)])
+def test_analytics_extra_uses_persistent_opt_in(tmp_path, analytics_venv, state, config_rc):
+    venv, log = analytics_venv
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; install_transcript_analytics_extra "$2" "$3"',
+            "bash",
+            str(_LIB),
+            str(repo),
+            str(venv),
+        ],
+        env={
+            **os.environ,
+            "CONFIG_STATE": state,
+            "CONFIG_RC": str(config_rc),
+            "GENESIS_TRANSCRIPT_ANALYTICS_DISABLED": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    if state == "on":
+        assert log.read_text() == f"pip install -e {repo}[transcript-analytics] --quiet\n"
+    else:
+        assert not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "config_rc", "import_rc", "action", "fail_command", "message"),
+    [
+        ("on", 0, 0, "enable", "", "enabled + started"),
+        ("on", 0, 0, "enable", "start", "could not enable"),
+        ("off", 0, 0, "disable", "", "not enabled in config"),
+        ("off", 0, 0, "disable", "stop", "could not disable"),
+        ("on", 0, 1, "disable", "", "DuckDB or PyArrow unavailable"),
+        ("", 1, 0, None, "", "configuration unavailable"),
+        ("", 2, 0, None, "", "configuration unavailable"),
+        ("", 0, 0, None, "", "configuration unavailable"),
+    ],
+)
+def test_analytics_timer_applies_config_and_dependency_state(
+    analytics_venv, state, config_rc, import_rc, action, fail_command, message
+):
+    venv, _ = analytics_venv
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; systemctl() { echo "systemctl $*"; [[ "$2" != "$FAIL_COMMAND" ]]; }; '
+            "genesis_timer_opted_out() { return 1; }; "
+            'genesis_mu_summary() { :; }; transcript_analytics_apply_timer "$2"',
+            "bash",
+            str(_LIB),
+            str(venv),
+        ],
+        env={
+            **os.environ,
+            "CONFIG_STATE": state,
+            "CONFIG_RC": str(config_rc),
+            "IMPORT_RC": str(import_rc),
+            "FAIL_COMMAND": fail_command,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert message in result.stdout
+    commands = {
+        "enable": ("enable", "start"),
+        "disable": ("disable", "disable --runtime", "stop"),
+        None: (),
+    }
+    assert [line for line in result.stdout.splitlines() if line.startswith("systemctl --user")] == [
+        f"systemctl --user {command} genesis-transcript-analytics.timer"
+        for command in commands[action]
+    ]

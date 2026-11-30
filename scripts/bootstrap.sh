@@ -1111,6 +1111,8 @@ install_browser_extra "$GENESIS_ROOT" "$VENV_DIR" \
 echo "  Syncing test and payments packages..."
 install_runtime_extras "$GENESIS_ROOT" "$VENV_DIR" \
     || echo "  WARNING: test/payments packages incomplete (non-fatal; see above)"
+install_transcript_analytics_extra "$GENESIS_ROOT" "$VENV_DIR" \
+    || echo "  WARNING: optional transcript analytics packages could not be installed"
 echo
 
 # --- Skill-security trusted baseline ---
@@ -1864,6 +1866,10 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step — see note below
         esac
+        if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
+            transcript_analytics_apply_timer "$VENV_DIR"
+            continue
+        fi
         # A timer the operator switched off stays off: `systemctl disable` alone
         # is undone here on the next update, and `mask` cannot work on a unit that
         # lives in ~/.config/systemd/user (systemctl(1), "mask").

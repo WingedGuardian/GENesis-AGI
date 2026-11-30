@@ -60,7 +60,8 @@ MANAGED_UNINSTALL_FDS=()
 GENESIS_PERSISTENT_TIMERS="genesis-cc-settings-align.timer genesis-cc-align.timer \
 genesis-disk-hygiene.timer genesis-watchdog.timer genesis-graph-project.timer \
 genesis-code-intel.timer genesis-backup.timer genesis-cc-tmp-align.timer \
-genesis-star-milestone.timer genesis-browser-stack.timer genesis-inbox-sync.timer"
+genesis-star-milestone.timer genesis-browser-stack.timer genesis-inbox-sync.timer \
+genesis-transcript-analytics.timer"
 # The ROOT timers scripts/lib/network_resilience.sh installs under
 # /etc/systemd/system, with their scripts and /run files. Both removal paths
 # (direct and via incus) run this one command, so they cannot drift apart. The
@@ -238,6 +239,33 @@ safe_disable_service() {
         ok "Stopped $unit"
     else
         skip "$unit"
+    fi
+}
+
+stop_transcript_analytics_unit() {
+    local unit="$1" load_state state
+    load_state=$(systemctl --user show -p LoadState --value "$unit") || return 1
+    case "$load_state" in
+        not-found) ;;  # A removed unit file does not prove the unit stopped.
+        loaded|masked)
+            if [[ "$unit" == *.timer ]]; then
+                systemctl --user disable "$unit" || return 1
+                systemctl --user disable --runtime "$unit" || return 1
+            fi
+            # A running Type=oneshot is "activating", so is-active misses it.
+            systemctl --user stop "$unit" || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    if [[ "$unit" == *.timer ]]; then
+        state=$(systemctl --user show -p ActiveState --value "$unit") || return 1
+        [[ "$state" == inactive || "$state" == failed ]]
+    else
+        # A failed service can still have processes after a stop timeout.
+        state=$(systemctl --user show -p ActiveState -p MainPID -p ControlGroup -p TasksCurrent "$unit") || return 1
+        grep -Exq 'ActiveState=(inactive|failed)' <<< "$state" &&
+            grep -Fxq 'MainPID=0' <<< "$state" &&
+            grep -Exq '(ControlGroup=|TasksCurrent=0)' <<< "$state"
     fi
 }
 
@@ -566,12 +594,24 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
                     genesis-mcp-health.service genesis-mcp-memory.service \
                     genesis-mcp-outreach.service genesis-mcp-recon.service \
                     genesis-backup.timer genesis-backup.service \
+                    genesis-transcript-analytics.timer genesis-transcript-analytics.service \
                     genesis-server.service genesis-bridge.service \
                     genesis-live-agent.service \
                     genesis-falkordb.service \
                     qdrant.service; do
+            if [[ "$unit" == genesis-transcript-analytics.* ]] && ! stop_transcript_analytics_unit "$unit"; then
+                echo "ERROR: could not stop $unit; uninstall stopped before removing files." >&2
+                exit 1
+            fi
             safe_disable_service "$unit"
         done
+        # Workers use --collect and disappear on exit. Include failed scopes,
+        # which can still contain processes after a forced stop times out.
+        if ! analytics_workers=$(systemctl --user list-units --all --type=scope \
+                --plain --no-legend 'genesis-job-transcript-analytics-*.scope') || [ -n "$analytics_workers" ]; then
+            echo "ERROR: could not confirm transcript analytics workers stopped; finish them and rerun uninstall." >&2
+            exit 1
+        fi
         remove_serena_enablement
         remove_cbm_units
 
