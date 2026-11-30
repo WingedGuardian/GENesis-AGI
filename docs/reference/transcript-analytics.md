@@ -29,10 +29,13 @@ check and successful imports of DuckDB and PyArrow. Setting `enabled: false`
 and rerunning the installer disables and stops the timer.
 The existing disabled-timers list also keeps this timer off.
 
-Provisioning compares the source and store paths resolved in the current shell
-and by a systemd user service. When shell-only `CLAUDE_HOME` or `GENESIS_HOME`
-settings lead to different paths, the timer stays off. Save the intended
-`projects_dir` and `data_dir` in the private overlay and rerun provisioning.
+Provisioning compares the source and store paths in the current shell and in a
+systemd user service. Two paths to the same existing source directory agree.
+When the source directory is absent or invalid, provisioning compares its
+configured absolute paths. The configured absolute store paths must always
+agree. If shell-only `CLAUDE_HOME` or `GENESIS_HOME` settings cause a mismatch,
+save the intended `projects_dir` and `data_dir` in the private overlay and rerun
+provisioning.
 
 If provisioning cannot read or validate the configuration, it leaves the timer
 state as it found it. An already-armed timer can retry on the next tick, and

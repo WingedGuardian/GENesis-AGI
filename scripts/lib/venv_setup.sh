@@ -322,7 +322,16 @@ from genesis.transcript_analytics.config import load
 
 cfg = load(ignore_kill=True)
 if cfg.enabled:
-    print("on:" + json.dumps([str(cfg.projects_dir.absolute()), str(cfg.data_dir.absolute())]))
+    projects = cfg.projects_dir.absolute()
+    try:
+        resolved = projects.resolve(strict=True)
+        if resolved.is_dir():
+            projects = resolved
+    except (OSError, RuntimeError, UnicodeEncodeError):
+        # Without an existing directory, compare the configured paths.
+        pass
+    # Ingest resolves the source root but validates the store path as configured.
+    print("on:" + json.dumps([str(projects), str(cfg.data_dir.absolute())]))
 else:
     print("off")
 ' 2>/dev/null

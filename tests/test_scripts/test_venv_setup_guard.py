@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -419,3 +420,85 @@ def test_analytics_timer_applies_config_and_dependency_state(
         f"systemctl --user {command} genesis-transcript-analytics.timer"
         for command in commands[action]
     ]
+
+
+@pytest.mark.parametrize(
+    ("source_state", "data_alias", "expected"),
+    [
+        ("linked-directory", False, 0),
+        ("different-directory", False, 5),
+        ("same-missing", False, 0),
+        ("linked-parent-missing", False, 5),
+        ("dangling-source", False, 5),
+        ("linked-file", False, 5),
+        ("unencodable-source", False, 0),
+        ("linked-directory", True, 5),
+    ],
+)
+def test_analytics_timer_compares_real_config_paths(tmp_path, source_state, data_alias, expected):
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    config = "enabled: true\n"
+    if source_state == "unencodable-source":
+        config += 'projects_dir: "/\\uD800"\n'
+    (repo / "config/transcript_analytics.yaml").write_text(config)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python").symlink_to(sys.executable)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    manager_claude = home / ".claude"
+    claude = tmp_path / "claude"
+    claude.mkdir()
+    if source_state == "same-missing":
+        claude = manager_claude
+        claude.mkdir()
+    elif source_state in ("different-directory", "dangling-source"):
+        manager_claude.mkdir()
+        manager_projects = manager_claude / "projects"
+        if source_state == "different-directory":
+            manager_projects.mkdir()
+            (claude / "projects").mkdir()
+        else:
+            manager_projects.symlink_to(claude / "projects")
+    else:
+        manager_claude.symlink_to(claude, target_is_directory=True)
+        if source_state == "linked-file":
+            (claude / "projects").touch()
+        elif source_state == "linked-directory":
+            (claude / "projects").mkdir()
+
+    manager_genesis = home / ".genesis"
+    (manager_genesis / "analytics/transcripts").mkdir(parents=True)
+    genesis = manager_genesis
+    if data_alias:
+        genesis = tmp_path / "genesis-link"
+        genesis.symlink_to(manager_genesis, target_is_directory=True)
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; transcript_analytics_imports_ready() { return 0; }; '
+            'systemd-run() { while [[ "$1" != -- ]]; do shift; done; shift; '
+            'env -u CLAUDE_HOME -u GENESIS_HOME "$@"; }; '
+            'transcript_analytics_ready "$2" "$3"',
+            "bash",
+            str(_LIB),
+            str(venv),
+            str(repo),
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "CLAUDE_HOME": str(claude),
+            "GENESIS_HOME": str(genesis),
+            "GENESIS_REPO_ROOT": str(repo),
+            "PYTHONPATH": str(_REPO_ROOT / "src"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
