@@ -89,6 +89,18 @@ def test_env_fallback_reads_raw_values_per_call(monkeypatch):
     monkeypatch.setenv("CODEX_THREAD_ID", " th ")
     ctx = caller_context()
     assert (ctx.claude_code, ctx.codex_thread) == ("1", " th ")
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "PVTI_x@2026-11-15T00:00:00Z")
+    assert caller_context().builder_key == "PVTI_x@2026-11-15T00:00:00Z"
+
+
+def test_a_dispatched_child_never_inherits_a_builder_key(monkeypatch):
+    """A child Genesis starts from inside a builder slot is not that builder,
+    so the builder guard must not see it as one."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "k")
+    env = cc.dispatched_child_env()
+    assert "GENESIS_BUILDER_KEY" not in env
+    assert env["GENESIS_CC_SESSION"] == "1"
+    assert "GENESIS_BUILDER_KEY" in IDENTITY_ENV_VARS
 
 
 # ── client_kind: a label for records ─────────────────────────────────────────
@@ -371,7 +383,8 @@ def test_a_child_of_a_shared_service_is_refused_at_the_human_gate(shared_service
         "from genesis.memory.provenance import session_origin_from_env as o;"
         "from genesis.security.immunity_shadow import DispatchGateRefused, guard_human_gate;"
         "x = c();"
-        "print(x.dispatched, x.supervised, x.session_id, x.transcript_id, o());\n"
+        # owner_relay: the child reads the lost-scope caller's relayed state (#5023).
+        "print(x.dispatched, x.supervised, x.session_id, x.transcript_id, o(), x.owner_relay);\n"
         "try:\n guard_human_gate('probe'); print('passed')\n"
         "except DispatchGateRefused: print('refused')"
     )
@@ -379,7 +392,7 @@ def test_a_child_of_a_shared_service_is_refused_at_the_human_gate(shared_service
     out = subprocess.run(
         [sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True
     ).stdout.split("\n")
-    assert out[:2] == ["True False None None external_untrusted", "refused"]
+    assert out[:2] == ["True False None None external_untrusted True", "refused"]
 
 
 def test_a_lost_scope_read_names_its_site_once(shared_service, caplog):
@@ -527,9 +540,8 @@ def direct_identity_reads(source: str, filename: str = "<src>") -> list[tuple[in
             record(node, node.slice)
         elif isinstance(node, ast.Compare) and any(
             isinstance(op, (ast.In, ast.NotIn)) for op in node.ops
-        ):
-            if any(_is_os_environ(c) for c in node.comparators):
-                record(node, node.left)
+        ) and any(_is_os_environ(c) for c in node.comparators):
+            record(node, node.left)
     return hits
 
 
@@ -568,6 +580,7 @@ _ENV_WRITERS = {
 # not the caller's own claim. A shared service needs its own decision for each.
 _PEER_ENV_READERS = {
     "payments/peer_check.py": "reads a peer's /proc environ to decide process ancestry",
+    "board/launcher/probes.py": "reads each tmux builder session's key from that session's environment",
 }
 
 
@@ -639,6 +652,7 @@ def test_env_writer_allowlist_has_no_stale_entries():
 _CONSTANT_USERS = {
     "memory/provenance.py": "names the origin variable in one log message",
     "routing/standalone.py": "clears external identity and excludes it from file imports; never reads caller identity",
+    "cc/direct_session.py": "sets the owner-relay flag on the child it starts; never reads caller identity",
 }
 _EXPORTED_NAMES = _ACCESSOR_CONSTANTS | {"IDENTITY_ENV_VARS", "EXTERNAL_IDENTITY_ENV_VARS"}
 

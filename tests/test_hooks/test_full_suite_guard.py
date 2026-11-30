@@ -105,6 +105,36 @@ def _run_guard(command: str) -> subprocess.CompletedProcess:
     )
 
 
+class TestLegacyPyTestSpelling:
+    """`py.test` is pytest's other shipped console entry point (#1914)."""
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "py.test tests/",
+            "/venv/bin/py.test tests/",
+            "uv run py.test tests/",
+            "uvx py.test tests/",
+            "python -m py.test tests/",
+        ],
+    )
+    def test_untargeted_legacy_spelling_blocks(self, cmd):
+        r = _run_guard(cmd)
+        assert r.returncode == 2, f"FAIL-OPEN: {cmd!r} was allowed"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "py.test tests/foo.py",
+            "py.test tests/ -k test_bar",
+            "uv run py.test tests/foo.py",
+            "python -m py.test tests/foo.py",
+        ],
+    )
+    def test_targeted_legacy_spelling_is_allowed(self, cmd):
+        assert _run_guard(cmd).returncode == 0, f"OVER-BLOCK: {cmd!r} was refused"
+
+
 class TestEndToEnd:
     # --- blocked: bare / whole-directory runs ---
     def test_bare_pytest_blocks(self):
