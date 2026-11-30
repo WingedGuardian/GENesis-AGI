@@ -108,6 +108,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_neighbours_are_inert",
     "_open_pr_count_for_branch",
     "_open_prs_for_branch",
+    "_other_route_rewrite",
     "_parse_push_porcelain",
     "_past_terminal_push_deny",
     "_past_terminal_route_deny",
@@ -142,7 +143,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "d0782c8307f2eb84f1e8e4ea3511157a499d51abd69ea009cd2a8c646be2e179"
+PUBLISHING_GUARD_DIGEST = "97ccb00a43b0f1016e21278cb27c9c4f962e64267f03190d0a0c7dbd64b983a8"
 
 
 def direct_publishing_allowance(request, guard):
