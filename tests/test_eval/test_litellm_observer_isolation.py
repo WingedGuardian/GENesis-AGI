@@ -1,12 +1,13 @@
 """LiteLLM's observer lists are process-global, and LiteLLM fills some of them
-itself on import. tests/conftest.py restores them after every test, so a test that
-made a real LiteLLM call cannot make a later qualification test in the same worker
-refuse with "global LiteLLM observers are active" (#5221).
+itself on import. tests/_litellm_isolation.py restores them after every test, so a
+test that made a real LiteLLM call cannot make a later qualification test in the
+same worker refuse with "global LiteLLM observers are active" (#5221).
 
-The two tests below depend on running in file order (no ordering plugin is
-installed, and --dist=loadfile keeps a file on one worker): the first pollutes the
-lists the way LiteLLM does, the second checks that the next test starts clean. Run
-alone, the second passes trivially."""
+The tests below run in pairs and depend on file order (no ordering plugin is
+installed, and --dist=loadfile keeps a file on one worker): each first test
+pollutes the lists (the way LiteLLM does, then by rebinding), and the test after it
+checks the fixture in tests/_litellm_isolation.py undid it. Run alone, a checking
+test passes trivially."""
 
 import importlib
 
@@ -34,3 +35,22 @@ def test_litellm_cache_import_registers_observers_and_the_check_refuses():
 def test_the_next_test_starts_with_no_litellm_observers():
     pinned.check_callback_isolation()
     assert "cache" not in litellm.success_callback
+
+
+_ORIGINAL_LISTS = {}
+
+
+def test_a_test_that_rebinds_an_observer_list():
+    # Rebinding without monkeypatch: the fixture must put the original object back,
+    # not just empty whatever list is bound at teardown.
+    for name in ("success_callback", "callbacks"):
+        _ORIGINAL_LISTS[name] = getattr(litellm, name)
+        setattr(litellm, name, ["synthetic-observer"])
+    with pytest.raises(pinned.LocalFailure, match="observers"):
+        pinned.check_callback_isolation()
+
+
+def test_the_next_test_sees_the_original_list_objects():
+    pinned.check_callback_isolation()
+    for name, original in _ORIGINAL_LISTS.items():
+        assert getattr(litellm, name) is original, name

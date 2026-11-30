@@ -406,6 +406,7 @@ pytest_plugins = [
     "tests._live_closure",
     "tests._live_outbound",
     "tests._live_writes",
+    "tests._litellm_isolation",
     "tests._rerun_ledger",
     "tests._session_config",
 ]
@@ -616,56 +617,6 @@ def _isolate_circuit_breaker_state(tmp_path, monkeypatch):
     import genesis.routing.circuit_breaker as cb_mod
 
     monkeypatch.setattr(cb_mod, "_STATE_FILE", tmp_path / "cb_state.json")
-
-
-# ── Isolation: LiteLLM observer lists do not outlive the test that filled them ──
-# The lists genesis.eval.qualification.pinned.check_callback_isolation reads.
-_LITELLM_OBSERVER_LISTS = (
-    "callbacks",
-    "input_callback",
-    "success_callback",
-    "failure_callback",
-    "_async_input_callback",
-    "_async_success_callback",
-    "_async_failure_callback",
-    "pre_call_rules",
-    "post_call_rules",
-)
-
-
-@pytest.fixture(autouse=True)
-def _restore_litellm_observers():
-    """Put LiteLLM's process-global observer lists back after every test.
-
-    LiteLLM fills them itself: its Vertex context-caching module builds a
-    ``Cache`` when first imported, which appends ``"cache"`` to three of these
-    lists and never removes it (LiteLLM 1.100.4, measured). The first test to
-    reach that code (a routed Gemini call) left a later qualification test in
-    the same xdist worker refusing with "global LiteLLM observers are active"
-    (#5221). Lists are restored in place and rebound, so both an append and a
-    reassignment are undone. Nothing is imported here; collection already
-    imports LiteLLM in every worker, so each test pays nine attribute reads and
-    nine copies of (normally empty) lists. State left by collection or by a
-    session-scoped fixture is part of the baseline and is kept."""
-    module = sys.modules.get("litellm")
-    saved = {}
-    if module is not None:
-        for name in _LITELLM_OBSERVER_LISTS:
-            value = getattr(module, name, None)
-            if isinstance(value, list):
-                saved[name] = (value, list(value))
-    yield
-    module = sys.modules.get("litellm")
-    if module is None:
-        return
-    for name in _LITELLM_OBSERVER_LISTS:
-        if name in saved:
-            original, items = saved[name]
-            setattr(module, name, original)
-            original[:] = items
-        elif isinstance(getattr(module, name, None), list):
-            # LiteLLM was first imported during this test; every list starts empty.
-            getattr(module, name)[:] = []
 
 
 # ── The dashboard update routes: one sandbox for every test that imports them ──
