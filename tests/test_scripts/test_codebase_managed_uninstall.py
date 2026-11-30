@@ -467,7 +467,18 @@ def owned_install(tmp_path):
     tools.mkdir()
     calls = home / "calls"
     systemctl = tools / "systemctl"
-    systemctl.write_text("""#!/usr/bin/python3
+    # This fixture has no ordinary active or enabled units. A shell fast path
+    # keeps their repeated queries cheap under the local test resource cap.
+    systemctl.write_text("""#!/bin/sh
+case "$1:$2" in
+    --user:is-active|--user:is-enabled)
+        printf '%s\\n' "$*" >> "$CALLS"
+        exit 1
+        ;;
+esac
+exec /usr/bin/python3 -S "$0.py" "$@"
+""")
+    systemctl.with_suffix(".py").write_text("""
 import os,sys
 from pathlib import Path
 args=sys.argv[1:]
@@ -489,7 +500,6 @@ elif "show" in args:
    name=args[i+1]
    print(values[name] if "--value" in args else name+"="+values[name])
 elif "stop" in args and os.environ.get("STOP_FAIL"):sys.exit(1)
-elif action[0] in ("is-active","is-enabled"):sys.exit(1)
 """)
     systemctl.chmod(0o755)
     busctl = tools / "busctl"
