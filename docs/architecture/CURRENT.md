@@ -3402,6 +3402,21 @@ verified: 41c7343b3 2026-11-15
   once io is delegated, though weights then still need BFQ or iocost; and
   while a plane stays unverifiable with no row open, the note is not written
   either (the same hold that applies to real gaps).
+  The host plane's `hypervisor_disks` section (`infra_profile/hypervisor_disks.py`,
+  built from the guardian's `provision-status`, whose capacity read adds a
+  `current=1` Proxmox config read for the in-force values) feeds
+  `hypervisor_disks_unlimited`: a real alert naming every VM disk with no IO
+  ceiling in force (no base rate that Proxmox turns into a non-zero throttle;
+  zero values and burst keys alone set none, and the deprecated `bps*` forms
+  count after Proxmox's own conversion to `mbps*`). The disk names are folded into the alert key (`slug[a,b]`, via
+  `_infra_posture_subjects`), so a change in which disks are unlimited
+  re-raises; slugs without subjects keep their bare key. A kill-switch file
+  (`~/.genesis/hypervisor-disk-limits.disabled`, or the absolute path
+  `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names) turns the rule off at
+  the next hourly run, and the plane's relevance check then stops holding an
+  open alert. An unconfigured-provisioning answer resolves the alert rather
+  than holding it. Blind spot: an install with no Proxmox provisioning
+  configured is never checked.
 
 - **Git-health alerts self-heal, slot-scoped (2026-07-16)**: the per-tick cheap
   probe auto-resolves open `git_cheap` observations on pass; the daily deep
