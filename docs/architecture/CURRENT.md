@@ -2162,7 +2162,7 @@ the shared banner is not an assertion about all concurrent sessions.
   `cc_sessions.satellite_id` (added via `_migrate_add_columns`, not the base
   `CREATE TABLE` — mirrors `last_extracted_*`) persists the device for the optional
   `per_device` scope; default `global`.
-- **dashboard/**: Flask blueprint at `/genesis` (~53 route modules);
+- **dashboard/**: Flask blueprint at `/genesis` (~54 route modules);
   `_async_route` bridges sync Flask onto the runtime event loop; heartbeat
   thread detects degraded-but-alive Flask; web terminal (its WebSocket accepts
   same-origin handshakes only: `routes/terminal._refuse_cross_origin_terminal`).
@@ -6771,8 +6771,8 @@ around them. **What exists today:**
 - the builder launcher, which starts one builder in a tmux slot for a card
   moved to Build, once a hand edit has armed it (off by default).
 
-The bookkeeping move to In Review (#4400 Part 2), the Genesis status and the
-dashboard tab are follow-on work. The shipped mode is `off`.
+The bookkeeping move to In Review (#4400 Part 2) and the Genesis status are
+follow-on work. The shipped mode is `off`.
 
 - **Reconciler** (`board/reconciler.py`; bootstrap step `board`,
   `runtime/init/board.py`, a 5-min `CronTrigger` on the learning scheduler,
@@ -6866,6 +6866,12 @@ dashboard tab are follow-on work. The shipped mode is `off`.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
   pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
   including that tick's `writes` block (None on a summary from before #4400).
+  The dashboard's read-only **Board** tab (#4510; `dashboard/routes/board.py`,
+  `GET /api/genesis/board`, `partials/tabs/board.html`) returns this same
+  function's output unchanged, so the tab and the tool cannot disagree, and it
+  never calls GitHub. It fetches on every entry and every 60 s while open,
+  shows each count with its denominator and age, renders a missing value as
+  "unknown", and shows the newest pulse's age beside an older summary's.
   **`board_item`** reads one issue or PR live (nothing while the mode is
   `off`): its card on the configured
   project (matched by owner AND number), GitHub's blocked-by list (flagged when
