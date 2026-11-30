@@ -1292,8 +1292,12 @@ neither blocks opening).
 1. Start EVERY pass by showing the cached queue worklist:
 
    ```bash
-   python3 scripts/pr_queue_sweep.py --show
+   timeout 60 python3 scripts/pr_queue_sweep.py --show
    ```
+
+   The timeout is needed: `--show` waits for the sweep's lock, and a running
+   sweep holds it for its whole run, up to the unit's two-hour limit (#5222).
+   Exit 124 means a sweep is running, not that the cache is bad.
 
    Quote its `Generated` timestamp and `Cached worklist age`, plus `Read`
    (`read`/`open_total`) and `limit_hit`. Treat this cached list as a lead, not
@@ -1317,7 +1321,10 @@ neither blocks opening).
    resumes it by removing `parked`; then re-read the live labels and rerun the
    gate before acting.
 
-   If `--show` has no cached worklist, fails, reports `limit_hit=true`, has a
+   `--show` usually exits 0 even when it finds no usable cache, so read its
+   output, not its exit code. If `--show` times out (exit 124), prints a
+   traceback, says `No cached PR queue worklist` or that the cached worklist is
+   `unreadable`, reports `limit_hit=true`, has a
    `read` count different from `open_total`, reports another listing/read
    error, or its cached age is missing, unreadable, or over two hours, use the
    complete GitHub listing fallback even if the cached read is otherwise

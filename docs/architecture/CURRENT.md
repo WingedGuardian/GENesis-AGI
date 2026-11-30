@@ -3641,8 +3641,8 @@ verified: 41c7343b3 2026-11-15
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
   one is age-based and passive. `session_awareness/repo_pulse*.py`.
-- **PR queue worklist (#4519; Part 1 dependency, absent from this stamped
-  `origin/main`)**: Part 1 supplies the read-only hourly sweep
+- **PR queue worklist** (#4519; merged, live verification pending): a
+  read-only hourly sweep
   (`scripts/pr_queue_sweep.py`,
   `src/genesis/session_awareness/repo_pulse_gh.py::list_queue_prs`,
   `scripts/systemd/genesis-pr-queue-sweep.service.template`,
