@@ -39,6 +39,51 @@ STATES = {
     "ready", "blocked", "rework-specced", "rework-unspecced", "architecture",
     "parked", "draft-unnamed",
 }
+# Row values the gate (scripts/hooks/git_push_guard.py) prints under --check-pr
+# when a check could not be completed. Such a row is no answer yet, so the report
+# counts as a failed read, never as findings. Only the rows the gate fails closed
+# on are read: other rows carry author-controlled text (CI job names), which
+# must not pass for a gate wording. The gate has no structured output, so this
+# list is best-effort; gate lines are at the time of writing. The fallback-review
+# wordings (~8723-8769) are left out: only the forced # stale-review-override
+# path prints them, never --check-pr.
+_BLOCK = r"^BLOCK — "
+_SCAN_UNREADABLE = _BLOCK + r"could not read .* — review status UNREADABLE \(retry\), not clean\.$"
+_HOOK_TREE_BROKEN = _BLOCK + r"the hook tree is broken: "
+UNREADABLE_ROW_WORDINGS = {
+    # The row reads `unreadable` when the mergeability query fails (~19383-19387).
+    "mergeable": (r"^unreadable$",),
+    # _check_base_is_default when the base or default branch read fails (~13988-13996).
+    "base-branch": (_BLOCK + r"could not confirm PR #\d+'s base branch against the repo default",),
+    # _check_codex_reviewed_head_core when the head read fails (~9309-9316).
+    "codex-at-head": (_BLOCK + r"could not read PR #\d+'s head commit to verify a current Codex review",),
+    # _check_scheduled_claude_reviewed_head: head read (~11102-11107), marker scan (~11110-11115).
+    "scheduled-claude": (
+        _BLOCK + r"could not read PR #\d+'s head commit to verify the scheduled Claude reviews",
+        _SCAN_UNREADABLE,
+    ),
+    # _scan_unreadable (~3145) and _enforced_logins_or_block (~1882-1885).
+    "review-body": (_SCAN_UNREADABLE, _HOOK_TREE_BROKEN),
+    # The same two, plus the edit-history scan, unreadable or cut by the deadline (~4198-4203).
+    "inline-findings": (
+        _SCAN_UNREADABLE,
+        _HOOK_TREE_BROKEN,
+        _BLOCK + r"edit history (?:unreadable|not read before the merge deadline) .*; retry\.$",
+    ),
+    # _check_past_terminal when the review budget cannot be read (~6855-6859).
+    "terminal-head": (_BLOCK + r"the review budget is unreadable \(",),
+    # _check_rework: the deadline or an exception mid-read (~13803-13809), and a
+    # declared read that failed (_rework_unreadable, ~13256-13260).
+    "rework": (
+        _BLOCK + r"could not verify — the merge-gate deadline passed while reading ",
+        _BLOCK + r"could not verify — reading .* raised \w+$",
+        _BLOCK + r"could not verify — .*could not be read\b",
+    ),
+}
+_UNREADABLE_ROWS = {
+    name: re.compile("|".join(f"(?:{w})" for w in wordings))
+    for name, wordings in UNREADABLE_ROW_WORDINGS.items()
+}
 
 
 def _stamp(value: datetime | None = None) -> str:
@@ -113,6 +158,35 @@ async def _run_gate(number: int, repo: str) -> tuple[int, str, str, str | None]:
     )
 
 
+def _unreadable_lines(raw_rows: list[dict]) -> list[str]:
+    # Classified once, when the report is read; every later consumer reads the field.
+    lines = []
+    for row in raw_rows:
+        if not isinstance(row, dict) or not isinstance(row.get("value"), str):
+            continue
+        pattern = _UNREADABLE_ROWS.get(str(row.get("name", "")).casefold())
+        if pattern and pattern.search(row["value"].strip()):
+            line = row.get("line")
+            lines.append(line if isinstance(line, str) and line else row["value"])
+    return lines
+
+
+def _string_list(value: object) -> bool:
+    # A cached list is trusted only when every element is a string; anything else re-derives.
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _gate_unreadable(gate: object) -> list[str]:
+    # A report cached before the field existed is classified from its stored rows.
+    if not isinstance(gate, dict):
+        return []
+    stored = gate.get("unreadable")
+    if _string_list(stored):
+        return stored
+    raw_rows = gate.get("raw_rows")
+    return _unreadable_lines(raw_rows if isinstance(raw_rows, list) else [])
+
+
 def _gate_report(
     head_sha: str | None, updated_at: str | None, read_at: str,
     result: tuple[int, str, str, str | None],
@@ -130,6 +204,7 @@ def _gate_report(
         "stdout": stdout,
         "stderr": stderr,
         "exit_code": code,
+        "unreadable": _unreadable_lines(raw_rows),
     }
     if spawn_error:
         return report, spawn_error
@@ -137,6 +212,8 @@ def _gate_report(
         return report, "gate output omitted or malformed its verdict row"
     if (code, kind) not in {(0, "MERGEABLE"), (1, "BLOCKED")}:
         return report, f"gate exit {code} disagrees with verdict {verdict!r}"
+    if report["unreadable"]:
+        return report, "gate could not complete a check: " + "; ".join(report["unreadable"])
     return report, None
 
 
@@ -234,7 +311,12 @@ def _api_pr(raw: dict, old: dict | None) -> dict:
         errors.append("newest commit date is missing or malformed")
         last_commit = None
     gate = old.get("gate") if isinstance(old, dict) else None
+    if isinstance(gate, dict):
+        gate = {**gate, "unreadable": _gate_unreadable(gate)}
     attempted = old.get("report_attempted_at") if isinstance(old, dict) else None
+    unreadable = old.get("unreadable") if isinstance(old, dict) else None
+    if not _string_list(unreadable):
+        unreadable = _gate_unreadable(gate)
     return {
         "number": number,
         "title": title,
@@ -255,17 +337,27 @@ def _api_pr(raw: dict, old: dict | None) -> dict:
         "warnings": [],
         "report_attempted_at": attempted,
         "report_error": old.get("report_error") if isinstance(old, dict) else None,
+        "unreadable": unreadable,
         "report_status": "unread",
         "url": raw.get("url") if isinstance(raw.get("url"), str) else None,
     }
 
 
+def _past_time(value: object, now: datetime) -> datetime | None:
+    # A cached stamp later than now is corrupt: it would read as fresh forever
+    # and sort behind every real read, so it counts as no stamp at all.
+    parsed = _parse_time(value)
+    return parsed if parsed is not None and parsed <= now else None
+
+
 def _report_fresh(pr: dict, now: datetime) -> bool:
     gate = pr.get("gate")
-    read_at = _parse_time(gate.get("read_at")) if isinstance(gate, dict) else None
+    read_at = _past_time(gate.get("read_at"), now) if isinstance(gate, dict) else None
     return bool(
         read_at
         and not pr.get("report_error")
+        and not pr.get("unreadable")
+        and not _gate_unreadable(gate)
         and gate.get("reported_head_sha") == pr.get("head_sha")
         and gate.get("reported_updated_at") == pr.get("updated_at")
         and now - read_at <= REPORT_MAX_AGE
@@ -274,12 +366,18 @@ def _report_fresh(pr: dict, now: datetime) -> bool:
     )
 
 
-def _candidate_key(pr: dict) -> tuple:
+def _candidate_key(pr: dict, now: datetime | None = None) -> tuple:
+    # Never-attempted PRs go first. Everything else rotates by its latest touch,
+    # read or failed attempt, so a PR that keeps failing cannot hold the front
+    # of the budget and starve the expired reports behind it.
+    now = now or datetime.now(UTC)
     gate = pr.get("gate")
-    if not isinstance(gate, dict) or not _parse_time(gate.get("read_at")):
-        attempted = _parse_time(pr.get("report_attempted_at"))
-        return (0, attempted is not None, attempted or datetime.min.replace(tzinfo=UTC))
-    return (1, False, _parse_time(gate.get("read_at")))
+    read_at = _past_time(gate.get("read_at"), now) if isinstance(gate, dict) else None
+    attempted = _past_time(pr.get("report_attempted_at"), now)
+    touched = [stamp for stamp in (read_at, attempted) if stamp is not None]
+    if not touched:
+        return (0, datetime.min.replace(tzinfo=UTC))
+    return (1, max(touched))
 
 
 def _comment_heading(body: object, heading: str) -> bool:
@@ -291,7 +389,8 @@ def _comment_heading(body: object, heading: str) -> bool:
 
 async def _read_state_comments(pr: dict, repo: str, runner, now: datetime) -> None:
     labels = set(pr["labels"])
-    if not labels.intersection({"needs-rework", "parked"}):
+    # An architecture PR whose design the maintainer decided carries a rework spec.
+    if not labels.intersection({"needs-rework", "parked", "needs-architecture-session"}):
         return
     try:
         result = await repo_pulse_gh.list_queue_pr_comments(repo, pr["number"], runner=runner)
@@ -355,7 +454,7 @@ def _state(pr: dict, now: datetime) -> None:
     gate = pr.get("gate")
     if pr["draft"]:
         pr["report_status"] = "not-applicable"
-    elif pr.get("report_error"):
+    elif pr.get("report_error") or pr.get("unreadable"):
         pr["report_status"] = "error"
     elif fresh:
         pr["report_status"] = "fresh"
@@ -371,21 +470,24 @@ def _state(pr: dict, now: datetime) -> None:
         pr["readiness_reason"] = f"GitHub mergeability is {pr['mergeable']}; readiness is unknown"
     elif pr["report_status"] != "fresh":
         pr["readiness_status"] = "unknown"
-        pr["readiness_reason"] = pr.get("state_reason") or "gate report is not current"
+        pr["readiness_reason"] = pr.get("state_reason") or (
+            "gate could not complete a check; readiness is unknown"
+            if pr.get("unreadable") else "gate report is not current"
+        )
     elif isinstance(gate, dict) and gate.get("verdict_kind") == "MERGEABLE":
         pr["readiness_status"] = "ready"
         pr["readiness_reason"] = None
     else:
         pr["readiness_status"] = "blocked"
         pr["readiness_reason"] = gate.get("verdict") if isinstance(gate, dict) else "gate verdict unavailable"
-    if "needs-architecture-session" in labels:
-        pr["state"] = "architecture"
-    elif "needs-rework" in labels:
+    if labels.intersection({"needs-architecture-session", "needs-rework"}):
         if pr.get("comment_read_error"):
             pr["state"] = "blocked"
             pr["state_reason"] = "rework specification could not be read; state is unknown"
         elif pr.get("rework_comment_at"):
             pr["state"] = "rework-specced"
+        elif "needs-architecture-session" in labels:
+            pr["state"] = "architecture"
         else:
             pr["state"] = "rework-unspecced"
     elif "parked" in labels:
@@ -408,6 +510,8 @@ def _state(pr: dict, now: datetime) -> None:
     errors = list(pr["errors"])
     if pr.get("report_error"):
         errors.append(f"gate read failed: {pr['report_error']}")
+    elif pr.get("unreadable"):
+        errors.append("gate could not complete a check: " + "; ".join(pr["unreadable"]))
     pr["errors"] = errors
     pr["error"] = "; ".join(errors) if errors else None
 
@@ -440,20 +544,23 @@ def _merge_tree_paths(output: bytes) -> list[str]:
     return [os.fsdecode(path) for path in fields[1:end]]
 
 
-async def _conflict_paths(root: Path, repo_url: str, default_branch: str, pr: dict) -> list[str]:
+async def _conflict_paths(root: Path, repo_url: str, base_branch: str | None, pr: dict) -> list[str]:
     number, expected = pr["number"], pr.get("head_sha")
     if not isinstance(expected, str):
         raise ValueError("conflict check has no listed head SHA")
+    # A stacked PR conflicts with its own base, not the default branch; never guess one.
+    if not isinstance(base_branch, str) or not base_branch:
+        raise ValueError("PR base branch is missing or unreadable; conflicts were not checked")
     parsed_url = urlsplit(repo_url)
     if parsed_url.scheme not in {"https", "file"} or parsed_url.username:
         raise ValueError("repo URL is not a credential-free HTTPS or local URL")
     if parsed_url.scheme == "https" and not parsed_url.netloc:
         raise ValueError("repo URL has no host")
     root.mkdir(parents=True, exist_ok=True)
-    base_ref = f"refs/heads/{default_branch}"
+    base_ref = f"refs/heads/{base_branch}"
     code, _, err = await _git(["git", "check-ref-format", base_ref])
     if code:
-        raise ValueError(f"invalid default branch: {err.decode(errors='replace')[:300]}")
+        raise ValueError(f"invalid base branch: {err.decode(errors='replace')[:300]}")
     bare = root / "scratch.git"
     if not bare.exists():
         code, _, err = await _git(["git", "init", "--bare", "--quiet", str(bare)])
@@ -505,6 +612,8 @@ def _finding_only(pr: dict) -> bool:
     match = re.fullmatch(r"([1-9][0-9]*) gate\(s\) would block", gate.get("verdict") or "")
     if not match:
         return False
+    if pr.get("unreadable") or _gate_unreadable(gate):
+        return False
     blocks = _blocking_rows(pr)
     findings = [row for row in blocks if row.get("name", "").casefold() in {
         "review-body", "inline-findings",
@@ -513,8 +622,24 @@ def _finding_only(pr: dict) -> bool:
     return count == len(blocks) == len(findings)
 
 
+def _visible(value: object) -> str:
+    # os.fsdecode turns undecodable filename bytes into lone surrogates, which
+    # the UTF-8 write refuses; render them as visible \udcXX escapes instead.
+    text = str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+    return text.replace("\r", " ").replace("\n", " ")
+
+
+def _code(value: object) -> str:
+    # A code span shows backslashes literally, so it gets no Markdown escaping;
+    # its fence is one backtick longer than any run inside the value.
+    text = _visible(value)
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def _escape(value: object) -> str:
-    text = str(value).replace("\r", " ").replace("\n", " ").replace("\\", "\\\\")
+    text = _visible(value).replace("\\", "\\\\")
     for char in ("`", "*", "_", "{", "}", "[", "]", "(", ")", "|", "<", ">"):
         text = text.replace(char, "\\" + char)
     return text
@@ -542,7 +667,7 @@ def _pr_line(pr: dict, now: datetime) -> str:
 def _render_markdown(data: dict, now: datetime) -> str:
     prs = data["prs"]
     lines = [
-        f"# PR queue — `{_escape(data['repo'])}`", "",
+        f"# PR queue — {_code(data['repo'])}", "",
         f"Generated: {data['generated_at']} (age at render: {_age(data['generated_at'], now)})",
         f"Read: {data['read']} of {data['open_total']} open PRs; limit_hit={str(data['limit_hit']).lower()}",
         "",
@@ -558,7 +683,7 @@ def _render_markdown(data: dict, now: datetime) -> str:
     lines.append("")
     finding_only = [
         p for p in prs if p["state"] == "blocked" and p["report_status"] == "fresh"
-        and _finding_only(p)
+        and p.get("readiness_status") == "blocked" and _finding_only(p)
     ]
     lines.extend(["## Blocked only by unanswered findings", ""])
     for pr in finding_only:
@@ -573,14 +698,14 @@ def _render_markdown(data: dict, now: datetime) -> str:
     lines.extend(["## Conflicting", ""])
     tally = Counter(path for pr in conflicts for path in pr["conflict_files"])
     for pr in conflicts:
-        paths = ", ".join(f"`{_escape(path)}`" for path in pr["conflict_files"])
+        paths = ", ".join(_code(path) for path in pr["conflict_files"])
         lines.append(f"{_pr_line(pr, now)} — {paths or 'conflict files unavailable'}")
         shown.add(pr["number"])
     if not conflicts:
         lines.append("- None")
     if tally:
         lines.extend(["", "Conflict-file tally:"])
-        lines.extend(f"- `{_escape(path)}` — {count} PR(s)" for path, count in sorted(tally.items()))
+        lines.extend(f"- {_code(path)} — {count} PR(s)" for path, count in sorted(tally.items()))
     lines.append("")
     drafts = [p for p in prs if p["state"] == "draft-unnamed"]
     lines.extend(["## Drafts with no named state", ""])
@@ -841,7 +966,7 @@ async def _sweep(
                     pr["warnings"].append("--pr refresh skipped for draft PR")
     else:
         targets = [p for p in prs if not p["draft"] and not _report_fresh(p, started)]
-        targets.sort(key=_candidate_key)
+        targets.sort(key=lambda pr: _candidate_key(pr, started))
         targets = targets[:REPORT_BUDGET]
     for pr in targets:
         pr["report_attempted_at"] = _stamp(clock())
@@ -866,6 +991,7 @@ async def _sweep(
             report, pr["head_sha"], pr["updated_at"], before, after
         )
         pr["report_attempt"] = report
+        pr["unreadable"] = report["unreadable"]
         if error or identity_error:
             pr["report_error"] = "; ".join(value for value in (error, identity_error) if value)
         else:
@@ -875,7 +1001,7 @@ async def _sweep(
         if pr["mergeable"] == "CONFLICTING":
             try:
                 pr["conflict_files"] = await _conflict_paths(
-                    root, listing["repo_url"], listing["default_branch"], pr
+                    root, listing["repo_url"], pr["base"], pr
                 )
             except Exception as exc:  # per-PR conflict reads do not discard the queue
                 pr["errors"].append(f"conflict files could not be read: {exc}")
