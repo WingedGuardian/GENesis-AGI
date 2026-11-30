@@ -1021,7 +1021,11 @@ Named states:
   warning; the queue worklist warns when the comment is missing and shows the
   comment's age when present. Parked work does not wake automatically when its
   return condition appears met: a maintainer decides when to resume it. The
-  sweep is read-only and never writes to GitHub.
+  sweep is read-only and never writes to GitHub. On a Devin-built PR, the
+  parking comment starts with `(aside)` on the first line, then a blank
+  line and `## Parked`, so it does not start a paid session. The sweep accepts
+  that standalone aside paragraph before the heading and records the comment's
+  age.
 - **The owner decides a terminal round is rework** → `needs-rework`. The owner is
   present by definition, so this runs in the foreground:
   1. Open the `ready` follow-up FIRST (step 4 below). Then comment with the
@@ -1301,12 +1305,26 @@ neither blocks opening).
    ```
 
    Do not rely on a cached verdict as current, and do not rerun `--check-pr` for
-   every open PR on every pass.
+   every open PR on every pass. Immediately before acting, read the PR's live
+   labels rather than the cached labels:
+
+   ```bash
+   gh pr view <N> --repo <owner>/<repo> --json labels
+   ```
+
+   If the live labels include `parked`, do not act, even if the cached worklist
+   or fresh gate says `ready`. Continue only after a maintainer explicitly
+   resumes it by removing `parked`; then re-read the live labels and rerun the
+   gate before acting.
 
    If `--show` has no cached worklist, fails, reports `limit_hit=true`, has a
-   `read` count different from `open_total`, or reports another listing/read
-   error, use the complete GitHub listing fallback. `gh pr list` defaults to
-   `--limit 30`, and a listing whose result count equals its limit is truncated.
+   `read` count different from `open_total`, reports another listing/read
+   error, or its cached age is missing, unreadable, or over two hours, use the
+   complete GitHub listing fallback even if the cached read is otherwise
+   complete. The sweep
+   timer is hourly; this is the closing pass's maximum worklist age and does
+   not change cache retention. `gh pr list` defaults to `--limit 30`, and a
+   listing whose result count equals its limit is truncated.
    Pass a limit well above the queue size and reconcile it against an independent
    denominator:
 
@@ -1368,6 +1386,10 @@ itself until the owner stops it or the loop's maximum duration ends it.
 When the owner starts a closing session to keep working the queue on a pace
 (`/loop` with ScheduleWakeup, at the interval the owner sets and can change), the
 one-closing-session precondition above holds for the whole life of that session.
+Every pass begins with `Working the queue`, step 1; its cache-age fallback
+applies here too, and its live parked-label check is required immediately before
+any action. The complete listing below adds standing-mode change-detection
+fields; it does not replace those checks.
 Each pass reads the queue with ONE listing (`gh pr list --state open --json
 number,isDraft,updatedAt,headRefOid,statusCheckRollup`, with a limit above the
 queue size, reconciled against an independent count as step 1 says; drafts stay
@@ -2013,6 +2035,10 @@ justified ONLY when:
   `Ledger:`/`Follow-up:` completion marker, a hot follow-up's close depends
   on it, a stacked branch needs its base, or a live hazard closes with it; or
 - the user asks for that PR by name.
+
+Once a pass is justified, run it through `Working the queue`, step 1, whether
+the PR was named or selected from the worklist; a named PR does not bypass its
+freshness or live parked-label checks.
 
 Three things are NEVER driving — they stay mandatory. They bind **whichever
 session currently OWNS the PR**, which is not always the one that wrote it: once
