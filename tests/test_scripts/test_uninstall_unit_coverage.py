@@ -28,6 +28,8 @@ _KNOWN_GAPS = {
 _INSTANCE_TEMPLATES = {"genesis-disk-hygiene-pressure@.service"}
 # This service must retire through the fail-closed guard, before shell cleanup.
 _MANAGED_UNITS = {"genesis-cbm-query.service"}
+# These units retire together before ordinary cleanup so their workers can drain.
+_ANALYTICS_UNITS = {"genesis-transcript-analytics.timer", "genesis-transcript-analytics.service"}
 
 
 def _code() -> str:
@@ -84,7 +86,8 @@ def test_every_installed_unit_reaches_every_uninstall_site(site):
     missing = [
         u
         for u in _units()
-        if u not in _KNOWN_GAPS | _INSTANCE_TEMPLATES | _MANAGED_UNITS and u not in text
+        if u not in _KNOWN_GAPS | _INSTANCE_TEMPLATES | _MANAGED_UNITS | _ANALYTICS_UNITS
+        and u not in text
     ]
     assert not missing, f"{site} does not stop/disable: {missing}"
 
@@ -140,15 +143,13 @@ def test_uninstall_stops_activating_analytics_before_checking_worker_scopes(
 ):
     source = _code()
     stop_unit = _between(source, "stop_transcript_analytics_unit() {", "\n\n")
-    cleanup = _between(
-        source,
-        "for unit in genesis-watchdog.timer genesis-watchdog.service \\\n",
-        "        remove_serena_enablement",
+    cleanup = _between(source, "retire_transcript_analytics() {", "\n\n")
+    assert set(_units()) >= _ANALYTICS_UNITS
+    assert source.index("        retire_transcript_analytics || exit 1") < source.index(
+        "        PRESSURE_UNIT="
     )
     stub = """
-PRESSURE_UNIT=genesis-disk-hygiene-pressure
 last_stopped=
-safe_disable_service() { :; }
 systemctl() {
     shift
     case "$1" in
@@ -195,7 +196,12 @@ systemctl() {
         [
             "bash",
             "-euc",
-            "worker_result=$1\n" + stop_unit + "\n" + stub + cleanup,
+            "worker_result=$1\n"
+            + stop_unit
+            + "\n"
+            + stub
+            + cleanup
+            + "\nretire_transcript_analytics",
             "bash",
             worker_result,
         ],

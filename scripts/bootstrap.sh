@@ -1867,7 +1867,7 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
             genesis-backup.timer) continue ;;  # deliberate setup step — see note below
         esac
         if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
-            transcript_analytics_apply_timer "$VENV_DIR"
+            transcript_analytics_apply_timer "$VENV_DIR" "$GENESIS_ROOT"
             continue
         fi
         # A timer the operator switched off stays off: `systemctl disable` alone

@@ -1484,7 +1484,7 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
             genesis-backup.timer) continue ;;  # deliberate setup step
         esac
         if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
-            transcript_analytics_apply_timer "$VENV_PATH"
+            transcript_analytics_apply_timer "$VENV_PATH" "$REPO_DIR"
             continue
         fi
         # A re-run must not turn back on a timer the operator switched off

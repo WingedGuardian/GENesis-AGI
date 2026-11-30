@@ -29,6 +29,11 @@ check and successful imports of DuckDB and PyArrow. Setting `enabled: false`
 and rerunning the installer disables and stops the timer.
 The existing disabled-timers list also keeps this timer off.
 
+Provisioning compares the source and store paths resolved in the current shell
+and by a systemd user service. When shell-only `CLAUDE_HOME` or `GENESIS_HOME`
+settings lead to different paths, the timer stays off. Save the intended
+`projects_dir` and `data_dir` in the private overlay and rerun provisioning.
+
 If provisioning cannot read or validate the configuration, it leaves the timer
 state as it found it. An already-armed timer can retry on the next tick, and
 each tick checks the config before reading transcripts. After repairing config

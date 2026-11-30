@@ -315,39 +315,62 @@ install_runtime_extras() {
     return "$rc"
 }
 
-transcript_analytics_configured_state() {
-    "$1/bin/python" -c '
+transcript_analytics_selection() {
+    "$@" -c '
+import json
 from genesis.transcript_analytics.config import load
-print("on" if load(ignore_kill=True).enabled else "off")
+
+cfg = load(ignore_kill=True)
+if cfg.enabled:
+    print("on:" + json.dumps([str(cfg.projects_dir.absolute()), str(cfg.data_dir.absolute())]))
+else:
+    print("off")
 ' 2>/dev/null
 }
 
+transcript_analytics_imports_ready() {
+    "$1/bin/python" -c 'import duckdb; import pyarrow' >/dev/null 2>&1
+}
+
 install_transcript_analytics_extra() {
-    local repo_dir="$1" venv_path="$2" state
-    if state=$(transcript_analytics_configured_state "$venv_path") && [ "$state" = on ]; then
-        editable_install_guarded "$repo_dir" "$venv_path" transcript-analytics
+    local repo_dir="$1" venv_path="$2" selection
+    if selection=$(transcript_analytics_selection "$venv_path/bin/python") && [[ "$selection" == on:* ]]; then
+        editable_install_guarded "$repo_dir" "$venv_path" transcript-analytics &&
+            transcript_analytics_imports_ready "$venv_path"
     fi
 }
 
-# 0: opted in and usable; 1: opted out; 2: could not read config; 3: extra missing.
+# 0: ready; 1: off; 2: config unavailable; 3: extra missing;
+# 4: scheduler config unavailable; 5: scheduler config differs.
 transcript_analytics_ready() {
-    local venv_path="$1" state
-    state=$(transcript_analytics_configured_state "$venv_path") || return 2
-    case "$state" in
-        on) ;;
+    local venv_path="$1" repo_dir="$2" selection scheduled
+    selection=$(transcript_analytics_selection "$venv_path/bin/python") || return 2
+    case "$selection" in
+        on:*) ;;
         off) return 1 ;;
         *) return 2 ;;
     esac
-    "$venv_path/bin/python" -c 'import duckdb; import pyarrow' >/dev/null 2>&1 || return 3
+    transcript_analytics_imports_ready "$venv_path" || return 3
+
+    # A transient service inherits the same manager defaults as the timer's
+    # service. Read only config and keep paths out of the installation logs.
+    scheduled=$(transcript_analytics_selection systemd-run --user --quiet --pipe --wait --collect \
+        --property=RuntimeMaxSec=15s --working-directory="$repo_dir" -- "$venv_path/bin/python" </dev/null) ||
+        return 4
+    case "$scheduled" in
+        off|on:*) ;;
+        *) return 4 ;;
+    esac
+    [[ "$selection" == "$scheduled" ]] || return 5
 }
 
 transcript_analytics_apply_timer() {
     local timer=genesis-transcript-analytics.timer ready_rc=0 job_failed=0 status action
     if genesis_timer_opted_out "$timer"; then
         action=disable
-        status="disabled and stopped (listed in $GENESIS_DISABLED_TIMERS)"
+        status="disabled and stopped (listed in config/disabled_timers)"
     else
-        transcript_analytics_ready "$1" || ready_rc=$?
+        transcript_analytics_ready "$1" "$2" || ready_rc=$?
         case "$ready_rc" in
             0) action=enable; status="enabled + started" ;;
             1) action=disable; status="not enabled in config (disabled and stopped)" ;;
@@ -357,6 +380,11 @@ transcript_analytics_apply_timer() {
                 status="configuration unavailable; timer state left as-is"
                 ;;
             3) action=disable; status="disabled and stopped (DuckDB or PyArrow unavailable)" ;;
+            4) status="scheduler configuration could not be checked; timer state left as-is" ;;
+            5)
+                action=disable
+                status="disabled and stopped (scheduler sees different analytics configuration; save projects_dir and data_dir and rerun provisioning)"
+                ;;
         esac
     fi
     # systemctl's enable/disable --now can return success even if its job failed.

@@ -269,6 +269,23 @@ stop_transcript_analytics_unit() {
     fi
 }
 
+retire_transcript_analytics() {
+    local unit workers
+    for unit in genesis-transcript-analytics.timer genesis-transcript-analytics.service; do
+        if ! stop_transcript_analytics_unit "$unit"; then
+            echo "ERROR: could not stop $unit; uninstall stopped before removing files." >&2
+            return 1
+        fi
+    done
+    # Workers use --collect and disappear on exit. Include failed scopes,
+    # which can still contain processes after a forced stop times out.
+    if ! workers=$(systemctl --user list-units --all --type=scope \
+            --plain --no-legend 'genesis-job-transcript-analytics-*.scope') || [ -n "$workers" ]; then
+        echo "ERROR: could not confirm transcript analytics workers stopped; finish them and rerun uninstall." >&2
+        return 1
+    fi
+}
+
 # Remove only this integration's known enablement links, including dangling ones.
 remove_serena_enablement() {
     local runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" root unit link target persistent runtime_target
@@ -569,6 +586,7 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
 
     if [ "$IN_CONTAINER" = true ]; then
         # Running inside the container — direct operations
+        retire_transcript_analytics || exit 1
 
         # Stop all Genesis services (timer first, then service, to prevent restart)
         # The tmp watchgod goes BEFORE the pressure-reclaim instances it
@@ -595,24 +613,12 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
                     genesis-mcp-health.service genesis-mcp-memory.service \
                     genesis-mcp-outreach.service genesis-mcp-recon.service \
                     genesis-backup.timer genesis-backup.service \
-                    genesis-transcript-analytics.timer genesis-transcript-analytics.service \
                     genesis-server.service genesis-bridge.service \
                     genesis-live-agent.service \
                     genesis-falkordb.service \
                     qdrant.service; do
-            if [[ "$unit" == genesis-transcript-analytics.* ]] && ! stop_transcript_analytics_unit "$unit"; then
-                echo "ERROR: could not stop $unit; uninstall stopped before removing files." >&2
-                exit 1
-            fi
             safe_disable_service "$unit"
         done
-        # Workers use --collect and disappear on exit. Include failed scopes,
-        # which can still contain processes after a forced stop times out.
-        if ! analytics_workers=$(systemctl --user list-units --all --type=scope \
-                --plain --no-legend 'genesis-job-transcript-analytics-*.scope') || [ -n "$analytics_workers" ]; then
-            echo "ERROR: could not confirm transcript analytics workers stopped; finish them and rerun uninstall." >&2
-            exit 1
-        fi
         remove_serena_enablement
         remove_cbm_units
 

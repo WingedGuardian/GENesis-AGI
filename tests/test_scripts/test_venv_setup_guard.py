@@ -311,6 +311,9 @@ def analytics_venv(tmp_path: Path) -> tuple[Path, Path]:
     (venv / "bin" / "python").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
+        "    *json.dumps*)\n"
+        '        if [ "$CONFIG_STATE" = on ]; then printf "on:%s" "$CONFIG_PATHS"; else printf "%s" "$CONFIG_STATE"; fi\n'
+        '        exit "$CONFIG_RC";;\n'
         '    *load*ignore_kill*) printf "%s" "$CONFIG_STATE"; exit "$CONFIG_RC";;\n'
         '    *duckdb*pyarrow*) exit "$IMPORT_RC";;\n'
         "esac\n"
@@ -318,8 +321,13 @@ def analytics_venv(tmp_path: Path) -> tuple[Path, Path]:
     return venv, log
 
 
-@pytest.mark.parametrize(("state", "config_rc"), [("on", 0), ("off", 0), ("", 1)])
-def test_analytics_extra_uses_persistent_opt_in(tmp_path, analytics_venv, state, config_rc):
+@pytest.mark.parametrize(
+    ("state", "config_rc", "import_rc", "expected"),
+    [("on", 0, 0, 0), ("on", 0, 1, 1), ("off", 0, 1, 0), ("", 1, 1, 0)],
+)
+def test_analytics_extra_uses_persistent_opt_in(
+    tmp_path, analytics_venv, state, config_rc, import_rc, expected
+):
     venv, log = analytics_venv
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -337,14 +345,16 @@ def test_analytics_extra_uses_persistent_opt_in(tmp_path, analytics_venv, state,
         env={
             **os.environ,
             "CONFIG_STATE": state,
+            "CONFIG_PATHS": '["/source", "/store"]',
             "CONFIG_RC": str(config_rc),
+            "IMPORT_RC": str(import_rc),
             "GENESIS_TRANSCRIPT_ANALYTICS_DISABLED": "1",
         },
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == expected, result.stderr
     if state == "on":
         assert log.read_text() == f"pip install -e {repo}[transcript-analytics] --quiet\n"
     else:
@@ -352,20 +362,23 @@ def test_analytics_extra_uses_persistent_opt_in(tmp_path, analytics_venv, state,
 
 
 @pytest.mark.parametrize(
-    ("state", "config_rc", "import_rc", "action", "fail_command", "message"),
+    ("state", "config_rc", "import_rc", "manager", "action", "fail_command", "message"),
     [
-        ("on", 0, 0, "enable", "", "enabled + started"),
-        ("on", 0, 0, "enable", "start", "could not enable"),
-        ("off", 0, 0, "disable", "", "not enabled in config"),
-        ("off", 0, 0, "disable", "stop", "could not disable"),
-        ("on", 0, 1, "disable", "", "DuckDB or PyArrow unavailable"),
-        ("", 1, 0, None, "", "configuration unavailable"),
-        ("", 2, 0, None, "", "configuration unavailable"),
-        ("", 0, 0, None, "", "configuration unavailable"),
+        ("on", 0, 0, "match", "enable", "", "enabled + started"),
+        ("on", 0, 0, "match", "enable", "start", "could not enable"),
+        ("off", 0, 0, "unavailable", "disable", "", "not enabled in config"),
+        ("off", 0, 0, "unavailable", "disable", "stop", "could not disable"),
+        ("on", 0, 1, "unavailable", "disable", "", "DuckDB or PyArrow unavailable"),
+        ("", 1, 0, "unavailable", None, "", "configuration unavailable"),
+        ("", 2, 0, "unavailable", None, "", "configuration unavailable"),
+        ("", 0, 0, "unavailable", None, "", "configuration unavailable"),
+        ("on", 0, 0, "mismatch", "disable", "", "scheduler sees different"),
+        ("on", 0, 0, "off", "disable", "", "scheduler sees different"),
+        ("on", 0, 0, "unavailable", None, "", "scheduler configuration could not be checked"),
     ],
 )
 def test_analytics_timer_applies_config_and_dependency_state(
-    analytics_venv, state, config_rc, import_rc, action, fail_command, message
+    analytics_venv, state, config_rc, import_rc, manager, action, fail_command, message
 ):
     venv, _ = analytics_venv
     result = subprocess.run(
@@ -373,18 +386,23 @@ def test_analytics_timer_applies_config_and_dependency_state(
             "bash",
             "-euc",
             'source "$1"; systemctl() { echo "systemctl $*"; [[ "$2" != "$FAIL_COMMAND" ]]; }; '
+            'systemd-run() { case "$MANAGER" in match) printf "on:%s" "$CONFIG_PATHS";; '
+            'mismatch) printf \'on:["/different", "/store"]\';; off) echo off;; *) return 1;; esac; }; '
             "genesis_timer_opted_out() { return 1; }; "
-            'genesis_mu_summary() { :; }; transcript_analytics_apply_timer "$2"',
+            'genesis_mu_summary() { :; }; transcript_analytics_apply_timer "$2" "$3"',
             "bash",
             str(_LIB),
             str(venv),
+            str(venv.parent),
         ],
         env={
             **os.environ,
             "CONFIG_STATE": state,
+            "CONFIG_PATHS": '["/source", "/store"]',
             "CONFIG_RC": str(config_rc),
             "IMPORT_RC": str(import_rc),
             "FAIL_COMMAND": fail_command,
+            "MANAGER": manager,
         },
         capture_output=True,
         text=True,

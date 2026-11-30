@@ -4221,7 +4221,8 @@ verified: 242ea4a32 2026-11-30
   oversized targets unavailable while retaining search rows and original files.
   Applicable result envelopes retain their hash eligibility and are scrubbed.
   Install and bootstrap render an hourly user timer. Persistent opt-in and
-  importable DuckDB and PyArrow are required to arm it. A timer already armed
+  importable DuckDB and PyArrow are required to arm it. The shell and service
+  must resolve the same source and store paths. A timer already armed
   can retry after a transient config error because each tick checks config
   before reading transcripts. The opportunity-scan skill uses the local CLI
   for on-demand analysis. Additional backup and recovery integration remains
