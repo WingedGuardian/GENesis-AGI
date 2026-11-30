@@ -7188,8 +7188,26 @@ def _room_to_look() -> bool:
     )
 
 
-def _open_comment(path: str, cwd_of: Callable[[], str | None]) -> bool:
-    return _room_to_look() and _pr_is_open("comment", path, None, cwd_of())
+# A gh placeholder (`{owner}`, `:owner`, `:repo`, `:branch`): gh fills it in from
+# the directory it runs in, and curl never does.
+_PLACEHOLDER_RE = re.compile(r"\{|:(?:owner|repo|branch)\b")
+
+
+def _open_comment(path: str, memo: dict) -> bool:
+    """Whether the comment at literal ``path`` is on an open PR, asked at most once
+    per path in one command (``memo`` lives for one `_past_terminal_route_deny`
+    call). A literal path names its repo, so the lookup needs no directory and no
+    re-parse of the command. A placeholder path is not judged: its repo depends on
+    where gh runs, and resolving that per segment made a long heredoc quadratic
+    and drained the shared deadline (pre-PR review, MEASURED; stated residual,
+    #5206). Without the memo, 60 lines naming one comment made 28 lookups."""
+    if _PLACEHOLDER_RE.search(path):
+        return False
+    if path not in memo:
+        if not _room_to_look():
+            return False
+        memo[path] = _pr_is_open("comment", path, None, None)
+    return memo[path]
 
 
 def _http_groups(argv: list[str], prog: str) -> list[tuple[set[str], list[str]]]:
@@ -7225,7 +7243,9 @@ def _http_groups(argv: list[str], prog: str) -> list[tuple[set[str], list[str]]]
     return groups
 
 
-def _http_comment_rewrite(argv: list[str], prog: str, cwd_of: Callable[[], str | None]) -> bool:
+def _http_comment_rewrite(
+    argv: list[str], prog: str, memo: dict
+) -> bool:
     for methods, words in _http_groups(argv, prog):
         if not methods & {"DELETE", "PATCH"}:
             continue
@@ -7240,13 +7260,15 @@ def _http_comment_rewrite(argv: list[str], prog: str, cwd_of: Callable[[], str |
             if (
                 (bare or host == "api.github.com")
                 and _API_COMMENT_RE.match(path)
-                and _open_comment(path, cwd_of)
+                and _open_comment(path, memo)
             ):
                 return True
     return False
 
 
-def _text_comment_rewrite(text: str, cwd_of: Callable[[], str | None]) -> bool:
+def _text_comment_rewrite(
+    text: str, memo: dict
+) -> bool:
     """Interpreter code or a carrier's text that deletes or edits a comment on an
     open PR: a comment path beside a delete/edit word, each distinct path looked
     up. Strings are not blanked: in code the request sits in one. There is no
@@ -7255,10 +7277,10 @@ def _text_comment_rewrite(text: str, cwd_of: Callable[[], str | None]) -> bool:
     if not _REWRITE_METHOD_TEXT_RE.search(text):
         return False
     found = (_bg_norm(m.group(0)) for m in _COMMENT_PATH_TEXT_RE.finditer(text))
-    return any(_open_comment(path, cwd_of) for path in dict.fromkeys(found))
+    return any(_open_comment(path, memo) for path in dict.fromkeys(found))
 
 
-def _other_route_rewrite(seg, cmd: str, payload: dict) -> str | None:
+def _other_route_rewrite(seg, cmd: str, payload: dict, memo: dict) -> str | None:
     """F-S2's refusal for a curl/wget, interpreter or carrier segment, or None.
     Best effort (D5): a failed import, an unreadable value, a failed lookup or a
     reader defect allows."""
@@ -7270,27 +7292,34 @@ def _other_route_rewrite(seg, cmd: str, payload: dict) -> str | None:
         carrier = prog in _BG_CARRIERS or prog in _REPARSE_CARRIERS or seg.verb_unresolved
         if prog not in ("curl", "wget") and not interpreter and not carrier:
             return None
-        # The cwd is resolved only when a lookup is about to run: `_effective_cwd`
-        # re-parses the whole command, so calling it for every carrier segment (a
-        # heredoc's body lines among them) made the cost quadratic. MEASURED
-        # 2026-11-29: a 300-line heredoc took 21 s in the hook, against 0.5 s on main.
-        memo: list[str | None] = []
-
-        def cwd_of() -> str | None:
-            if not memo:
-                found = _effective_cwd(cmd, payload, seg=seg)
-                memo.append(found if isinstance(found, str) else None)
-            return memo[0]
-
         if prog in ("curl", "wget"):
-            hit = _http_comment_rewrite(seg.argv, prog, cwd_of)
+            hit = _http_comment_rewrite(seg.argv, prog, memo)
         elif interpreter:
             code = _bg_inline_code(seg.argv) or ""
-            hit = bool(_HTTP_RUNNER_RE.search(code)) and _text_comment_rewrite(code, cwd_of)
+            hit = bool(_HTTP_RUNNER_RE.search(code)) and _text_comment_rewrite(code, memo)
         else:
-            hit = _text_comment_rewrite(seg.raw, cwd_of)
-        return _comment_rewrite_text(seg.raw, cwd_of()) if hit else None
-    except Exception:  # noqa: BLE001 - best effort, by owner ruling: a reader defect allows
+            hit = _text_comment_rewrite(seg.raw, memo)
+        if not hit:
+            return None
+        # Only the refusal message needs the cwd, so the command is re-parsed once
+        # per refusal, never per segment (MEASURED 2026-11-29: per segment, a
+        # 300-line heredoc took 21 s in the hook, against 0.5 s on main).
+        # Its own try: the refusal is already decided, and a failure here must cost
+        # only the directory in the message, never the refusal.
+        try:
+            cwd = _effective_cwd(cmd, payload, seg=seg)
+        except Exception:  # noqa: BLE001 - message detail only
+            cwd = None
+        return _comment_rewrite_text(seg.raw, cwd if isinstance(cwd, str) else None)
+    except Exception as exc:  # noqa: BLE001 - best effort, by owner ruling: a reader defect allows
+        # Never silent: a reader defect once hid every refusal of these routes until
+        # the tests caught it. Once per command, since one defect can fire on every
+        # segment of a heredoc. CC drops an exit-0 hook's stderr, so the line reaches
+        # the session only when a later gate refuses; a durable record is #5208.
+        if not memo.get("reported"):
+            memo["reported"] = True
+            with contextlib.suppress(Exception):
+                print(f"F-S2 other-route reader failed, not judged: {exc!r}", file=sys.stderr)
         return None
 
 
@@ -7328,7 +7357,13 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
       in a library call (``requests.request("delete", …)``); a method or URL set
       other than by a literal ``-X``/``--request``/``--method`` and URL word (curl
       ``-K``/``--config`` and ``.curlrc``, ``--variable``/``--expand-*``, wget
-      ``-e``/``--execute``/``-i``, a URL read from stdin);
+      ``-e``/``--execute``/``-i``, a URL read from stdin); in carrier text and
+      interpreter code, a grouped method flag (``curl -sXDELETE``, ``gh api
+      -X=delete``) and a comment path spelled with dot segments, percent-encoding or
+      split shell quotes, which the curl route itself reads (#5206); a placeholder
+      comment path (``{owner}``, ``:owner``, ``:repo``) through curl, wget, a
+      carrier or interpreter code, since only literal paths are looked up there (#5206); ``wget2``; decoy
+      ids that spend the lookup reserve before the real one;
       curl URL globbing (``comments/{123}``); a ``Host:``
       header or ``--connect-to`` aimed at GitHub, and ``/repositories/<id>/``
       paths; other programs that run code (``awk 'BEGIN{system(…)}'``, php, bun,
@@ -7346,10 +7381,11 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
     review-request gate does; with no such cwd the route is not judged, never
     against the hook's own directory. An absolute ``https://api.github.com/`` URL
     is read as its path."""
+    lookups: dict = {}  # the new routes' comment lookups, one per path
     for seg in segs:
         inv = gh_command(seg.argv) if seg.exe == "gh" else None
         if inv is None:
-            other = _other_route_rewrite(seg, cmd, payload)
+            other = _other_route_rewrite(seg, cmd, payload, lookups)
             if other is not None:
                 return other
             continue

@@ -829,8 +829,77 @@ def test_a_long_heredoc_resolves_no_cwd(monkeypatch):
     assert calls == []
 
 
-def test_an_other_route_reader_that_raises_allows(monkeypatch):
-    """D5: nothing is refused because it cannot be read, a reader defect included."""
+def test_one_comment_named_many_times_is_looked_up_once(monkeypatch):
+    """Lookups are remembered for one command, so repeated mentions of a comment
+    cannot spend the shared deadline (pre-PR review: 60 lines made 28 lookups)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    body = "\n".join(f"curl -X DELETE {CU}" for _ in range(60))
+    cmd = f"cat > notes.md <<'EOF'\n{body}\nEOF"
+    calls = []
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: calls.append(a) or False)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert len(calls) == 1
+
+
+PLACEHOLDER_DELETE = "eval 'gh api -X DELETE repos/{owner}/{repo}/issues/comments/5'"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        PLACEHOLDER_DELETE,
+        "curl -X DELETE https://api.github.com/repos/{owner}/{repo}/pulls/comments/123",
+        "python3 -c 'import os; os.system(\"gh api -X DELETE repos/:owner/:repo/issues/comments/5\")'",
+    ],
+)
+def test_a_placeholder_path_is_not_judged_on_these_routes(monkeypatch, cmd):
+    """Only literal paths are looked up: a placeholder's repo depends on where gh
+    runs (curl never fills one), and resolving that per segment was quadratic. A
+    stated residual (#5206); the gh route still judges its own placeholders."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: pytest.fail("looked up"))
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_a_dense_heredoc_resolves_no_cwd_while_looking_up(monkeypatch):
+    """Lookups need no directory: the command is re-parsed only for a refusal,
+    never per segment (a per-segment re-parse drained the deadline, MEASURED)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+    body = "\n".join(f"curl -X DELETE https://api.github.com/repos/o/r/pulls/comments/{i}" for i in range(200))
+    cmd = f"cat > notes.md <<'EOF'\n{body}\nEOF"
+    monkeypatch.setattr(G, "_effective_cwd", lambda *a, **k: pytest.fail("re-parsed"))
+    monkeypatch.setattr(G, "_pr_is_open", lambda *a, **k: False)
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+
+
+def test_a_decided_refusal_survives_a_cwd_failure(monkeypatch):
+    """The cwd only shapes the message, so its failure must not turn a refusal
+    into an allow (pre-PR review N-1, MEASURED)."""
+    _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
+
+    def boom(*a, **k):
+        raise RuntimeError("cwd")
+
+    monkeypatch.setattr(G, "_effective_cwd", boom)
+    cmd = OTHER_REST_REWRITES[0]
+    assert "deletes or edits a comment" in (G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) or "")
+
+
+def test_a_reader_defect_is_reported_once_per_command(monkeypatch, capsys):
+    _seams(monkeypatch, _budget(current=T, state="below"), states={})
+
+    def boom(*a, **k):
+        raise RuntimeError("reader defect")
+
+    monkeypatch.setattr(G, "_bg_inline_code", boom)
+    cmd = f"{PY_REQUESTS_DELETE}; {PY_REQUESTS_DELETE}; {PY_REQUESTS_DELETE}"
+    assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert capsys.readouterr().err.count("reader failed") == 1
+
+
+def test_an_other_route_reader_that_raises_allows(monkeypatch, capsys):
+    """D5: nothing is refused because it cannot be read, a reader defect included,
+    and the defect is reported, never silent."""
     _seams(monkeypatch, _budget(current=T, state="below"), states={"comment:123": "OPEN"})
 
     def boom(*a, **k):
@@ -839,6 +908,7 @@ def test_an_other_route_reader_that_raises_allows(monkeypatch):
     monkeypatch.setattr(G, "_bg_inline_code", boom)
     cmd = PY_REQUESTS_DELETE
     assert G._past_terminal_route_deny(G.analyze(cmd), cmd, CTX) is None
+    assert "reader failed, not judged: RuntimeError('reader defect')" in capsys.readouterr().err
 
 
 def test_a_builder_guard_import_failure_leaves_the_gh_route_refused(tmp_path):
