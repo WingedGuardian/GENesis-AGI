@@ -306,7 +306,11 @@ affected part and goes back to a spec session. When the builder cannot tell
 which class applies, or a spec line has two readings that lead to different
 results, it asks the owner; it never defaults to the class that needs no
 approval. **A builder never infers the owner's approval from silence, a passing
-test, the code as built, or an approval given for something else.**
+test, the code as built, or an approval given for something else.** A premise
+you stated behind an owner's decision that turns out wrong is classed as a
+departure (usually a `plan-change` or `contract-discovery`) and asked at once (genesis-development, "A premise behind an
+owner's decision turns out wrong"); when a failed step is what showed it, the
+investigator in step 2 below runs first.
 
 **When a step cannot be built as written.**
 1. Stop editing and class it.
@@ -2443,6 +2447,10 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
    refused in a dispatched session. A question answered before building is cheap; the
    same question answered silently inside the build is how a rebuild drifts. No
    acknowledgement means nobody can tell whether the spec was read at all.
+   A premise you stated in that acknowledgement, or earlier in the rework, that
+   turns out wrong after the owner answered is asked again at once, scrubbed
+   like any public text (genesis-development, "A premise behind an owner's
+   decision turns out wrong").
 1. **New PRs, by default.** The rework arrives as one or more NEW PRs, with fresh
    round counts. When the LAST one opens, whoever opened it closes the old PR
    with a comment that maps every part of it, file by file, to the `file:line`

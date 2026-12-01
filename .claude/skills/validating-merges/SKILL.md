@@ -81,6 +81,10 @@ not proof that no issue exists.
 
 These bind every validating session: Claude Code or Codex, standing or one-off.
 
+**A premise you stated behind an owner's decision that turns out wrong is asked
+again at once**, with the corrected fact (genesis-development, "A premise behind
+an owner's decision turns out wrong").
+
 **Only the owner starts a validator.** A validating session starts only when the
 owner types its start command in a terminal. No session starts one for the
 owner: not by typing into another slot (`tmux send-keys`), not through
