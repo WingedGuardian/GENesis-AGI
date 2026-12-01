@@ -101,11 +101,11 @@ concerns and send any derived closing verdict (`pass-mechanical` or
 with a preview refusal. Record open verdicts as usual and save a closing
 document as
 `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
-instead. The sealed Codex validator cannot write there (its writable roots are
-`~/tmp/validator`, `~/.genesis/output/validator-runs` and `prv-*` outputs), so
-it saves the document as
-`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json` and
-names it in the run log. The owner, or a validating session after the owner has
+instead. Both validator clients use this one folder; the Codex validator names
+the file in its run log. A document left under the old Codex name,
+`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`, is
+moved into the shared folder by the next validator that finds it (step 2 of
+the loop). The owner, or a validating session after the owner has
 reviewed the saved document and said to, closes the row with it and deletes the
 file.
 
@@ -350,10 +350,15 @@ loop's end.
      database, the table is absent) is an honest empty: sleep the long interval.
 
    A pick can take minutes: the picker has no scan budget yet (#3839).
-2. **Check it is not already waiting for the owner.** If
+2. **Check it is not already waiting for the owner.** First, if a document for
+   this PR is still under the old Codex name
+   (`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`)
+   and the shared folder below has none for it, move it there; either client
+   may (Codex with an apply_patch move). If both exist, move nothing: the
+   shared one stands, and the owner is told the old-name copy exists. A held
+   document is only ever written for the PR under verification, never another
+   PR's. Then, if
    `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
-   or the Codex validator's
-   `~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`
    exists, read the row's `"status"` in `--verification-log --pr <N>` (the
    scoped log lists the PR's rows open and closed alike). `closed`: the file is
    stale; delete it and carry on. `open`: the row is still waiting; do not verify

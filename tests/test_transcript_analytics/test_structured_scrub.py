@@ -260,3 +260,30 @@ def test_a_swallowed_span_ending_in_a_label_never_exposes_the_value_after_it(
     text, failed = scrub.scrub_text(raw)
     assert text is None or "SWALLOWEDSECRET9" not in text
     assert failed and text is None
+
+
+@pytest.mark.parametrize("separator", ["\n=", "\r=", "\r\n= ", "\t\n=", "\n\n: "])
+def test_a_surviving_span_label_never_exposes_a_value_past_its_line(separator):
+    # #5168: the span survives the prose pass (echo does not take it as a value),
+    # but the quoted-key arm reads line breaks between the label's quote and its
+    # separator. The line probe stops at the newline, so the policy decides for
+    # the rest: the value the plain scrubber redacts is never stored.
+    raw = f'echo "{_SWALLOW_TOKEN} \'password"{separator}SURVIVINGSECRET9 more'
+    assert "SURVIVINGSECRET9" not in scrub._scrub(raw)  # control: plain policy redacts it
+    text, failed = scrub.scrub_text(raw)
+    assert failed and text is None
+
+
+def test_a_surviving_span_label_on_its_own_line_is_still_redacted_in_place():
+    # Unchanged: a separator on the span's own line keeps main's line probe, which
+    # stores the text with only the value redacted.
+    raw = f'echo "{_SWALLOW_TOKEN} \'password" = SURVIVINGSECRET9\nnext line'
+    text, failed = scrub.scrub_text(raw)
+    assert not failed and text is not None
+    assert "SURVIVINGSECRET9" not in text and "next line" in text
+
+
+def test_a_surviving_span_with_no_label_keeps_the_next_line():
+    raw = f'echo "{_SWALLOW_TOKEN} ok"\n=plainvalue next'
+    text, failed = scrub.scrub_text(raw)
+    assert not failed and text is not None and "plainvalue next" in text
