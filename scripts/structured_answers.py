@@ -169,7 +169,9 @@ def candidates_from_record(
     other tool (an answer-shaped result from a web fetch, say) and is dropped.
     ``scan_file`` always passes it; None means the caller already checked.
     """
-    if not isinstance(rec, dict) or rec.get("isSidechain") is True:
+    # Only a user record carries a tool's result back; anything else naming
+    # toolUseResult is not an answer.
+    if not isinstance(rec, dict) or rec.get("type") != "user" or rec.get("isSidechain") is True:
         return []
     result = rec.get("toolUseResult")
     if not isinstance(result, dict) or not isinstance(result.get("questions"), list):
