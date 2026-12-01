@@ -1,14 +1,19 @@
 # Snapshot-bound transcript restore
 
-`python -m genesis restore` selects a complete off-site snapshot and pins that
-selection across retries. Changing the backend requires an explicit new
-selection. `--refresh-snapshot` selects the latest complete snapshot instead of
-resuming the pinned selection. An explicit local backup directory remains
-supported and takes precedence over configured off-site backends for full,
-database-only and dry-run recovery. An empty explicit directory fails rather
-than selecting a remote snapshot. In local mode, `--refresh-snapshot` reports
-that it applies only to off-site recovery. Failed inventory or transfer does not authorize unrelated cached
-files or silently switch to another recovery point.
+`python -m genesis restore` selects the latest complete off-site snapshot and
+pins that selection across retries. To recover an older date, run
+`python -m genesis restore --snapshot 20260615T180000Z` with that snapshot's
+UTC stamp. If `GENESIS_BACKUP_NAS_HOST` is set, the request uses that host.
+A missing or incomplete requested date fails. Use `--refresh-snapshot` with
+`--snapshot` to change an existing pin, or use `--refresh-snapshot` alone to
+select the latest complete date. Changing the backend also requires refresh.
+An explicit-date dry run previews the selection without pinning it or
+downloading its payloads.
+
+An existing `--from` directory takes precedence over off-site flags for full,
+database-only and dry-run recovery. An empty directory fails. When combined
+with `--snapshot`, `--from` requires an existing local directory. Failed
+inventory or transfer leaves recovery incomplete and preserves the selected date.
 
 Hook merge-override audit records are a separate, self-contained Tier-1 source.
 Off-site recovery uses them only from the recognized backup repository, logs
