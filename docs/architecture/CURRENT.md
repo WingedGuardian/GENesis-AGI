@@ -2073,6 +2073,15 @@ start/stop settings, native clients and rollout remain separate. Ordinary sessio
 selection remains unchanged. See `docs/reference/shared-mcp-http.md`. That scoped check
 (5a3de4eee, 2026-11-08) does not requalify the other channels/interfaces subsystems.
 
+The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
+credentials and forwards shared-only RPC through the qualified SDK dispatcher.
+It preserves request IDs, reports uncertain outcomes without resending tools,
+retires failed generations for later requests and handles stdin EOF with
+cancellable pipe output. This remains inert groundwork: caller-path integration,
+the local/bookmark union, per-tool stages, native-client checks and matched
+measurements still gate registration changes. See
+`docs/reference/mcp-shared-forwarder.md`.
+
 The neural monitor includes the non-routing **Fallback** observation, and the
 dashboard labels the shared fallback indicator as last successful/observed use.
 Individual managed provider selection remains scoped to its native receipt;
@@ -5054,6 +5063,12 @@ activate shared MCP.
 A 2026-11-07 verification at the same commit covers the request-ownership
 prerequisite below; the other platform descriptions retain their individually
 cited verification dates.
+
+The explicit stdio forwarder now has a read-only P3 header consumer in
+`caller_credentials.forwarder_headers`. It reuses existing identity and
+credential-file validation, creates/repairs nothing and excludes non-null
+caller profiles. Native caller-label integration remains a closing gate on
+the stack; this does not activate routing.
 
 Shared validator-health also has a request-local automatic activity-write opt-out
 around the entire message boundary. It preserves memory counters and the
