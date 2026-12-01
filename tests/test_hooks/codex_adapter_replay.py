@@ -82,17 +82,23 @@ PUBLISHING_TEST_SHA256 = (
 #: which). A function the arm starts calling later is not covered until this list
 #: is re-traced; a listed name that disappears fails closed (the digest names it).
 #: Sibling modules the guard imports (shell_parse, push_allowlist, ...) were never
-#: pinned, before or after this. Issue #3628.
+#: pinned, before or after this. Issue #3628. #5212 added `_cwd_walk_table`,
+#: `_WalkRaised` and `_cd_target`: the directory walk is now built whole for the
+#: command, so it also runs `_cd_target` on the target and every later segment,
+#: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
     "_ReworkUnreadable",
+    "_WalkRaised",
     "_allow",
     "_api_merge_deny",
+    "_cd_target",
     "_check_codex_round_escalation",
     "_current_branch",
+    "_cwd_walk_table",
     "_effective_cwd",
     "_effective_push_remote",
     "_flush_overrides",
@@ -143,7 +149,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "97ccb00a43b0f1016e21278cb27c9c4f962e64267f03190d0a0c7dbd64b983a8"
+PUBLISHING_GUARD_DIGEST = "77024f264e34b91a1741b6dd79b7cc453807cc3f2fc06cb1156c479c9e50c9f2"
 
 
 def direct_publishing_allowance(request, guard):

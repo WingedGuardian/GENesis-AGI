@@ -110,6 +110,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime as _dt
+import functools
 import hashlib
 import html
 import json
@@ -120,6 +121,7 @@ import stat
 import subprocess
 import sys
 import time
+import types
 import unicodedata
 from collections.abc import Callable
 from typing import Literal, NamedTuple
@@ -675,6 +677,66 @@ def _resolve_against(current, target: str):
     return os.path.normpath(os.path.join(current, target))
 
 
+#: The walk's state after a persistent ``export GIT_DIR=…``: every later segment
+#: resolves to ``_CWD_UNKNOWN`` before its own per-target steps (#5212).
+_REPO_ENV_EXPORTED = object()
+
+
+class _WalkRaised(NamedTuple):
+    """The walk's state after a step raised ``ValueError``: every later segment
+    raises it again, as the per-target loop did when it reached that step."""
+
+    message: str
+
+
+@functools.lru_cache(maxsize=1)
+def _cwd_walk_table(cmd: str, cur, home):
+    """The directory state before each segment of ``cmd``, walked once (#5212).
+
+    ``(before, end)``: ``before`` maps each segment's raw text to the state before
+    its FIRST occurrence (the first-match rule of the walk it replaces), and
+    ``end`` is the state after the last segment, for a target that matches none.
+    ``home`` is in the key because a ``cd ~`` reads ``HOME``. Built whole and
+    cached only on return, so an interrupt leaves nothing half-built.
+
+    A step can raise ``ValueError`` on the command text itself:
+    ``os.path.expanduser`` does for ``cd ~user`` text carrying a NUL byte. The old
+    loop stopped at its target, so that raise reached only targets after the bad
+    segment; the walk records where it happened and stops, so targets before it
+    keep their answer. Nothing else is caught here, so an exception that
+    propagates (the PR-open gate's budget alarm) leaves nothing cached. One a step
+    swallows itself is not seen: ``analyze_checked`` reads a segment it fails on as
+    unreadable, which only moves the answer toward unknown, as the old loop did.
+
+    Every segment is walked, even when the target is the first: a command whose
+    target leads a long tail pays one full walk (about 3 s at the parser's size
+    cap, measured), where the old loop stopped at once.
+    """
+    before: dict = {}
+    for raw in split_segments(cmd):
+        if cur is _REPO_ENV_EXPORTED:
+            break
+        before.setdefault(raw, cur)
+        try:
+            # PERSISTENT: an `export GIT_DIR=…` earlier in the command stays in
+            # force for everything after it, including after an absolute `cd`
+            # that would otherwise recover a known cwd. A COMMAND-scoped
+            # `GIT_DIR=… git status` does not persist and is not counted here
+            # (git_repo_selection.seg_sets_repo_env).
+            if raw_sets_repo_env(raw):
+                cur = _REPO_ENV_EXPORTED
+                continue
+            cd = _cd_target(raw)
+            if cd is _CWD_UNKNOWN:
+                cur = _CWD_UNKNOWN
+            elif cd is not None:
+                cur = _resolve_against(cur, cd)
+        except ValueError as exc:
+            cur = _WalkRaised(str(exc))
+            break
+    return types.MappingProxyType(before), cur
+
+
 def _effective_cwd(cmd: str, payload: dict, seg=None, *, apply_dash_c: bool = True):
     """The ABSOLUTE directory where a SINGLE target segment actually runs.
 
@@ -695,21 +757,12 @@ def _effective_cwd(cmd: str, payload: dict, seg=None, *, apply_dash_c: bool = Tr
     cur = os.path.normpath(base) if isinstance(base, str) and base else None
     target_raw = getattr(seg, "raw", None)
     if target_raw is not None:
-        for raw in split_segments(cmd):
-            if raw == target_raw:
-                break
-            # PERSISTENT: an `export GIT_DIR=…` earlier in the command stays in
-            # force for everything after it, including after an absolute `cd` that
-            # would otherwise recover a known cwd. So it returns rather than setting
-            # cur. A COMMAND-scoped `GIT_DIR=… git status` does not persist and is
-            # not counted here (git_repo_selection.seg_sets_repo_env).
-            if raw_sets_repo_env(raw):
-                return _CWD_UNKNOWN
-            cd = _cd_target(raw)
-            if cd is _CWD_UNKNOWN:
-                cur = _CWD_UNKNOWN
-            elif cd is not None:
-                cur = _resolve_against(cur, cd)
+        before, end = _cwd_walk_table(cmd, cur, os.environ.get("HOME"))
+        cur = before.get(target_raw, end)
+        if cur is _REPO_ENV_EXPORTED:
+            return _CWD_UNKNOWN
+        if isinstance(cur, _WalkRaised):
+            raise ValueError(cur.message)
     if seg is not None:
         if seg_redirects_repo(seg):
             return _CWD_UNKNOWN
