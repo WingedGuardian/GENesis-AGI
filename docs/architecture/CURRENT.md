@@ -4553,6 +4553,12 @@ verified: 242ea4a32 2026-11-30
   readers census the complete owner/sibling population; model errors and
   unresolved expense remain separate. This adds no paid authorization, route
   selection or activation. See `docs/reference/qualification-continuation.md`.
+  The paired judge screen freezes the original Flash archive and a 30-case
+  sample. A separate four-call probe plan can establish exact gateway identity
+  with its own source, price and spending decision. Screen requests run serially
+  under a separate decision. Interrupted reports retain verified prefixes,
+  unresolved liabilities and detached receipt evidence. See
+  `docs/reference/qualification-runner.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference
   admission and full Flash gates. Sampled Pro reports completion separately
   from qualification; execution and detached reporting use the same declared
