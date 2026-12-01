@@ -820,6 +820,20 @@ def test_every_rule_slug_has_detail_text():
     prof_hv = _profile()
     prof_hv["sections"]["hypervisor_disks"] = {"status": "ok", "facts": {"disks": {"scsi0": {}}}}
     producible |= set(_infra_missing_protections(prof_hv))
+    # Container disk IO limits by backing class: the inert note (virtual
+    # storage) and both block-device alerts.
+    for backing, configured, io_max in (
+        ("virtual", None, None), ("block", False, "empty"), ("block", True, "empty"),
+        ("block", True, "unreadable"),
+    ):
+        prof_cio = _profile()
+        prof_cio["sections"]["io_limits"] = {"status": "ok", "facts": {"backing": backing}}
+        if configured is not None:
+            prof_cio["sections"]["container_disk_limits"] = {
+                "status": "ok", "facts": {"configured": configured},
+                "metrics": {"io_max": io_max},
+            }
+        producible |= set(_infra_missing_protections(prof_cio))
     assert producible == set(_loop._INFRA_POSTURE_DETAIL)
 
 

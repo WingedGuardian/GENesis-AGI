@@ -3426,6 +3426,23 @@ verified: 41c7343b3 2026-11-15
   open alert. An unconfigured-provisioning answer resolves the alert rather
   than holding it. Blind spot: an install with no Proxmox provisioning
   configured is never checked.
+  Container disk IO limits (`infra_profile/container_io_limits.py`) read two
+  sections: the container plane's `io_limits` (`collectors/io_limits_facts.py`:
+  the root filesystem's backing class from mountinfo's documented fields and
+  sysfs placement, `virtual` / `block` / `unknown`, with the device names as
+  metrics) and the host plane's `container_disk_limits` (`guardian/host_profile.py`:
+  the root device's configured `limits.read`/`limits.write`/`limits.max` from
+  `incus config show --expanded`, and the container cgroup's host-side `io.max`
+  via `cgroup_ops.read_io_max`, a metric). On `virtual` storage, where Incus
+  disk limits cannot apply, `container_io_limits_inert` is an informational
+  note, raised only inside an Incus (`lxc`) container; on `block` storage, `container_io_limits_unset` (none configured) and
+  `container_io_limits_unenforced` (configured, but the kernel holds none) are
+  real alerts. Posture-plane relevance takes the whole sections map, so a
+  failing host section on virtual storage holds nothing. Blind spot: the
+  host-side `io.max` read is unverified on a block-backed install (no such
+  install has been checked); an unreadable read on configured physical-disk
+  limits raises the informational `container_io_limits_unverified` rather than
+  resolving an open alert.
 
 - **Git-health alerts self-heal, slot-scoped (2026-07-16)**: the per-tick cheap
   probe auto-resolves open `git_cheap` observations on pass; the daily deep
