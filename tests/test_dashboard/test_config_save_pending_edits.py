@@ -133,3 +133,42 @@ def test_a_late_response_never_touches_another_editor_or_file():
     assert result["version"] == "c1"
     assert result["editor"] == "conversation text"
     assert result["opened"] == ["B.yaml", "B text"]
+
+
+_FILE_SAVE_HARNESS = r"""
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+let release;
+globalThis.fetchApi = () => new Promise(r => { release = r; });
+globalThis.alert = () => {};
+const store = {
+  fileBrowser: {selectedFile: "/id/STEERING.md", fileContent: "steering text", fileVersion: "s1",
+                fileDirty: true, saving: false},
+};
+store.saveFile = new AsyncFunction(BODY).bind(store);
+const tick = () => new Promise(r => setTimeout(r, 0));
+(async () => {
+  const p = store.saveFile(); await tick();
+  // Another file is opened while the save is pending.
+  Object.assign(store.fileBrowser, {selectedFile: "/id/CONVERSATION.md", fileContent: "conversation text",
+                                    fileVersion: "c1", fileDirty: false});
+  release({ok: true, json: async () => ({version: "s2", content: "steering resolved"})}); await p;
+  console.log(JSON.stringify(store.fileBrowser));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+
+
+def test_a_file_browser_save_never_writes_into_another_open_file():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    source = _SOURCE.read_text()
+    sig = "async saveFile() {"
+    start = source.index(sig) + len(sig)
+    body = source[start : source.index("\n        },", start)]
+    script = f"const BODY = {json.dumps(body)};\n" + _FILE_SAVE_HARNESS
+    ran = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    assert ran.returncode == 0, ran.stderr
+    state = json.loads(ran.stdout)
+    assert state["fileVersion"] == "c1"
+    assert state["fileContent"] == "conversation text"
+    assert state["fileDirty"] is False and state["saving"] is False

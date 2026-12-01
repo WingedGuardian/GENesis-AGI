@@ -1012,18 +1012,24 @@
           if (!this.fileBrowser.selectedFile) return;
           this.fileBrowser.saving = true;
           const sent = this.fileBrowser.fileContent;
+          // A response for a file that is no longer open must not touch the one that is.
+          const savedPath = this.fileBrowser.selectedFile;
           try {
             const resp = await fetchApi("/api/genesis/files/write", {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                path: this.fileBrowser.selectedFile,
+                path: savedPath,
                 content: sent,
                 version: this.fileBrowser.fileVersion,
               }),
             });
             if (resp && resp.ok) {
               const saved = await resp.json().catch(() => ({}));
+              if (this.fileBrowser.selectedFile !== savedPath) {
+                if (saved.warning) alert(saved.warning);
+                return;
+              }
               if (saved.version) this.fileBrowser.fileVersion = saved.version;
               // A layered file comes back as it now resolves (a `---` may be added),
               // unless the user kept typing while the save was in flight.
@@ -1035,7 +1041,7 @@
             }
             else { const d = await resp.json(); alert(d.error || "Save failed"); }
           } catch (e) { alert("Save failed: " + e.message); }
-          this.fileBrowser.saving = false;
+          finally { this.fileBrowser.saving = false; }
         },
         // Recursively walk dropped directory entries (File and Directory
         // Entries API) into a flat list of { file, relpath }. Folders dropped

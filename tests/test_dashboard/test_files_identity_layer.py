@@ -6,6 +6,7 @@ or an untracked file saves silently.
 
 from __future__ import annotations
 
+import os
 import subprocess
 
 import pytest
@@ -19,8 +20,16 @@ from genesis.identity.paths import read_identity
 _SHIPPED = "# Steering\n\n---\n\nshipped rule\n"
 
 
+def _git_env() -> dict:
+    """The environment without GIT_* location variables: `-C` alone does not stop
+    an inherited GIT_DIR or GIT_INDEX_FILE from pointing git at the caller's repo."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
+    for var in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(var)
     app = Flask(__name__)
     app.register_blueprint(blueprint)
     app.config["TESTING"] = True
@@ -225,3 +234,60 @@ def test_a_worktree_steering_file_is_edited_in_place(env, tmp_path):
     )
     assert resp.status_code == 200
     assert target.read_text() == "wt edit\n"
+
+
+def test_a_save_runs_no_filter_the_repository_configures(env, tmp_path):
+    """The file browser can write .git/config and .gitattributes; the tracked-file
+    check must not run a clean filter they name (git status would)."""
+    client, repo, _identity = env
+    marker = tmp_path / "filter-ran"
+    (repo / ".gitattributes").write_text("*.md filter=probe\n")
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "filter.probe.clean", f"sh -c 'touch {marker}; cat'"],
+        check=True, env=_git_env(),
+    )
+    resp = client.put(
+        "/api/genesis/files/write", json={"path": str(repo / "notes.md"), "content": "changed\n"}
+    )
+    assert resp.status_code == 200
+    assert "warning" in resp.get_json()
+    assert not marker.exists(), "a dashboard save ran a repository-configured filter"
+
+
+def test_a_layered_download_is_the_resolved_text(env):
+    client, _repo, identity = env
+    (identity / "STEERING.local.md").write_text("---\n\nlocal rule\n")
+    resp = client.get(f"/api/genesis/files/download?path={identity / 'STEERING.md'}")
+    assert resp.status_code == 200
+    assert resp.get_data(as_text=True) == read_identity("STEERING.md", identity)
+    assert 'filename="STEERING.md"' in resp.headers["Content-Disposition"]
+
+
+def test_a_layer_saves_when_only_the_local_file_exists(env):
+    client, _repo, identity = env
+    (identity / "STEERING.md").unlink()
+    (identity / "STEERING.local.md").write_text("---\n\nonly local\n")
+    data = _read(client, identity / "STEERING.md").get_json()
+    resp = client.put(
+        "/api/genesis/files/write",
+        json={
+            "path": str(identity / "STEERING.md"),
+            "content": data["content"].rstrip() + "\n\n---\n\nmore\n",
+            "version": data["version"],
+        },
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert "more" in read_identity("STEERING.md", identity)
+
+
+def test_a_raw_local_layer_opens_read_only(env):
+    client, _repo, identity = env
+    (identity / "STEERING.local.md").write_text("---\n\nlocal rule\n")
+    data = _read(client, identity / "STEERING.local.md").get_json()
+    assert data["writable"] is False
+
+
+def test_an_oversized_layered_read_is_refused_like_any_file(env):
+    client, _repo, identity = env
+    (identity / "STEERING.local.md").write_text("---\n\n" + "x" * (files_mod._MAX_FILE_SIZE + 10))
+    assert _read(client, identity / "STEERING.md").status_code == 413

@@ -31,6 +31,35 @@ def layer_key(name: str) -> str | None:
     return None
 
 
+def identity_dir() -> Path:
+    """The identity directory of the checkout this server runs (the config editor's)."""
+    from genesis.dashboard.routes import config as config_routes
+
+    return config_routes._IDENTITY_DIR.resolve()
+
+
+def layer_of(target: Path) -> str | None:
+    """The resolver's key when *target* is CONVERSATION.md or STEERING.md in the
+    server's identity directory, else None."""
+    if target.parent != identity_dir():
+        return None
+    return layer_key(target.name)
+
+
+def holds_identity_dir(path: Path) -> bool:
+    """*path* is the server's identity directory or a directory above it.
+
+    Renaming one would take the layer files out from under the file browser's
+    guards and let them be edited in place, then renamed back.
+    """
+    return identity_dir().is_relative_to(path)
+
+
+def is_local_layer(target: Path) -> bool:
+    """A ``<stem>.local.md`` in the server's identity directory: written only via its layer."""
+    return target.parent == identity_dir() and target.name.endswith(".local.md")
+
+
 def is_layer(name: str) -> bool:
     """Whether *name* is a LAYER identity file (CONVERSATION.md, STEERING.md)."""
     return layer_key(name) is not None
