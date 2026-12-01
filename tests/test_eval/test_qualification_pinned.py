@@ -712,9 +712,9 @@ async def test_flash_qualification_rejects_excluded_upstream(data, upstream):
     settings = {**other.params, "upstream": upstream}
     with pytest.raises(Incomplete, match="implicit routing parameters"):
         preflight.parameters(other.alias, settings, other.checked["plan"])
-    with Journal(other.path, other.manifest) as campaign:
-        with pytest.raises(pinned.LocalFailure, match="implicit routing parameters"):
-            pinned.PinnedRouter(campaign, alias=other.alias, params=settings, dispatch=False)
+    with (Journal(other.path, other.manifest) as campaign,
+          pytest.raises(pinned.LocalFailure, match="implicit routing parameters")):
+        pinned.PinnedRouter(campaign, alias=other.alias, params=settings, dispatch=False)
 
 
 def test_flash_preflight_allows_only_the_shipped_provider_default():
