@@ -353,6 +353,12 @@ to an item quotes the first one's `New:` as its `Old:` and names that `AM-n`;
 the newest is the one judged. When one item has needed two amendments in one
 build, any further departure on it is an `intent-change`.
 
+When an amendment's reason is a claim about how an external system behaves, the
+question that asks for it, and the revision entry's premise line, name every
+stage of that system's code path you read
+(genesis-development, "What an external system DOES with a value"). The owner
+rules on the amendment as written, so an unchecked stage becomes their ruling.
+
 **The PR body** of a build from a spec carries `Spec: <spec file name>`,
 `Amended: <AM and PC ids, with the plan's slug when a PC is named> | none`,
 `Departures:` (the builder's detail changes, the last reviewer's `Differs:`
@@ -997,7 +1003,8 @@ these are the GATES that make it enforceable:
   incrementally guess-and-patch toward it. Incremental spec discovery is how a
   review loop runs 7 rounds. (Origin: PR #1281 — the onboarding floor's key
   list was wrong three times until it was derived from the router's own
-  `load_config` + call-site chains.)
+  `load_config` + call-site chains.) For a claim about how an EXTERNAL system
+  behaves, see genesis-development, "What an external system DOES with a value".
 - **Spec required-sets: enforce the WHOLE set at once, and lock it with ONE
   test.** The spec-facing corollary of the rule above. When a change must make
   code satisfy a canonical spec's *required-set* — a prompt's required JSON
