@@ -310,6 +310,15 @@ async def test_cross_type_proceeds_when_call_site_absent(db):
                      "deepseek/deepseek-v4-pro", 1, True, id="fallback-alias"),
         pytest.param("openrouter-deepseek-v4", "deepseek/deepseek-v4-pro",
                      "deepseek/deepseek-v4-pro", None, True, id="distinct"),
+        *[
+            pytest.param("openrouter-deepseek-v4", "deepseek/deepseek-v4-pro",
+                         "deepseek/deepseek-v4-pro", target, True, id=case)
+            for target, case in [
+                (True, "true"), (False, "false"), (0, "zero"), (-1, "negative"),
+                (2, "out-of-range"), ("1", "numeric-string"), (1.0, "float"),
+                ({"index": 1}, "object"),
+            ]
+        ],
     ],
 )
 async def test_routed_served_model_controls_storage(

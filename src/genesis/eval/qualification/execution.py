@@ -315,7 +315,7 @@ def _native_cost_report(states, known, unresolved):
         "cost_scope": "observed_receipt_cost contains validated legacy provider receipts only; native amounts are tariff calculations"}
 
 
-def cost_report(states):
+def cost_report(states, *, prior_generations=None):
     """Census every generation claim before deciding which expenses are resolved."""
     known, owners, accounting, unresolved, over = {}, {}, {}, set(), 0
     for alias, state in states.items():
@@ -343,9 +343,11 @@ def cost_report(states):
             else:
                 known[owner] = measured
                 over += measured[1][1] > currency(row["spec"]["max_charge"])
-    for claimed in owners.values():
-        if len(claimed) > 1:
-            unresolved.update(claimed)
+    conflicts = set()
+    for key, claimed in owners.items():
+        if len(claimed) > 1 or (prior_generations is not None and key in prior_generations):
+            conflicts.update(claimed)
+    unresolved.update(conflicts)
     result = {"observed_receipt_cost": str(total(value[1][1] for owner, value in known.items()
                                                 if value[0] is None and owner not in unresolved)),
             "unresolved_attempts": len(unresolved), "over_allocation_attempts": over,
@@ -354,6 +356,14 @@ def cost_report(states):
             "limitations": ["Late or undisclosed provider charges can exceed the allowance.",
                             "Observed receipts are not an authenticated final invoice."]}
     result.update(_native_cost_report(states, known, unresolved))
+    if prior_generations is not None:
+        result["generation_conflict_attempts"] = len(conflicts)
+        # May overlap a journal's actual reserve. This is the reserved exposure
+        # of the conflicting attempts, independent of their journal state.
+        result["generation_conflict_reservation_exposure"] = str(total(
+            currency(states[alias].attempts[attempt]["spec"]["max_charge"])
+            for alias, attempt in conflicts
+        ))
     return result
 
 

@@ -1,0 +1,1 @@
+- Add serial judge screening with separate gateway probe approval, protected attempt journals, and offline reporting of paired results and expenses.

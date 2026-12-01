@@ -54,7 +54,7 @@ _BEFORE = "2999-01-01T00:00:00Z"
 _AFTER = "2026-01-01T00:00:00Z"
 
 SIX = """## Summary
-Do the thing in `scripts/x.py`.
+The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
 ## Premise checks
 1. n/a — no outside behaviour.
@@ -66,7 +66,7 @@ Do the thing in `scripts/x.py`.
 """
 
 PARTIAL = """## Summary
-Do the thing.
+The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
 ## Premise checks
 1. n/a — no outside behaviour.
@@ -78,7 +78,7 @@ Do the thing.
 """
 
 VERIFIED = """## Problem
-It breaks.
+It breaks: running the guard on a fresh main crashes with a traceback instead of a verdict, so every PR that touches a migration fails CI. It should report the migration and exit cleanly; the crash and its command are under Verification.
 
 ## Verification
 1. Reproduced on a fresh main.
@@ -92,7 +92,7 @@ MISSING = "Just a short note about the thing."
 #: The nine-item form: its Problem block complete, and the same block with
 #: answer 5 lacking its ``Wrong fix:`` label, so the parity check covers both forms.
 NEW_PROBLEM = """## Summary
-Do the thing.
+The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
@@ -106,7 +106,8 @@ NEW_PARTIAL = NEW_PROBLEM.replace(" Wrong fix: pinning the base to HEAD.", "")
 
 def _bug_form_body() -> str:
     headings = gate._bug_form_headings()
-    return "\n\n".join(f"{h}\n\nsome text" for h in headings) + "\n"
+    filler = "some text that a reporter wrote about what they saw " * 2
+    return "\n\n".join(f"{h}\n\n{filler}" for h in headings) + "\n"
 
 
 # -- harness -----------------------------------------------------------------
@@ -389,7 +390,7 @@ def test_2_a_partial_body_names_exactly_the_missing_answers(monkeypatch, capsys,
 
 
 _PROBLEM = """## Summary
-Make `scripts/x.py` compare against the merge base.
+The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
 ## Premise checks
 1. Observed: the guard reports a merged migration as deleted (main at abc123); not a stale tree.
@@ -461,6 +462,17 @@ def test_6_body_file_paths(monkeypatch, capsys, tmp_path):
     # a relative path with no payload cwd cannot be resolved
     assert _call(monkeypatch, capsys, _create("-F", "issue.md"))[0] == 0
     assert _call(monkeypatch, capsys, _create("-F", str(tmp_path / "absent.md")))[0] == 0
+
+
+def test_6_a_body_file_after_the_first_push_is_judged(monkeypatch, capsys, tmp_path):
+    """#5215: the push guard's first-push step writes no file, so the create after it
+    is judged as the create alone; another remote stays unread (passes)."""
+    _file(tmp_path, MISSING)
+    rel = _create("-F", "issue.md")
+    alone = _call(monkeypatch, capsys, rel, cwd=tmp_path)[0]
+    pushed = _call(monkeypatch, capsys, "git push -u origin HEAD && " + rel, cwd=tmp_path)[0]
+    other = _call(monkeypatch, capsys, "git push r HEAD && " + rel, cwd=tmp_path)[0]
+    assert (alone, pushed, other) == (2, 2, 0)
 
 
 def test_6b_unreadable_body_files_pass(monkeypatch, capsys, tmp_path):
@@ -1294,3 +1306,93 @@ def test_the_generated_matrix(monkeypatch, capsys, tmp_path):
             wrong.append((sub, shape, rpos, wrap, kind, dispatched, code, out[:80]))
     assert len(cells) == 600 and blocks > 50
     assert not wrong, f"{len(wrong)} cells disagree with the model: {wrong[:10]}"
+
+
+# -- summary first (owner, 2026-11-20) ------------------------------------------
+
+#: The premise form alone, every answer present: what the rule exists to refuse.
+FORM_ONLY = NEW_PROBLEM.split("## Premise checks", 1)[1].join(["## Premise checks", ""])
+
+
+def test_a_body_that_is_only_the_premise_form_is_refused(monkeypatch, capsys):
+    """Every answer is there, but nothing says what the issue is about."""
+    code, _, err = _call(monkeypatch, capsys, _create(_b(FORM_ONLY)))
+    assert code == 2
+    assert "BLOCKED (issue summary first)" in err
+    assert "has 0 characters of prose before its premise or verification section" in err
+    assert "BLOCKED (issue premise check)" not in err  # the answers themselves are fine
+
+
+def test_a_one_line_summary_is_refused_and_a_paragraph_passes(monkeypatch, capsys):
+    short = "Do the thing.\n\n" + FORM_ONLY
+    code, _, err = _call(monkeypatch, capsys, _create(_b(short)))
+    assert code == 2 and "has 13 characters" in err
+    code, _, err = _call(monkeypatch, capsys, _create(_b(NEW_PROBLEM)))
+    assert (code, err) == (0, "")
+
+
+def test_a_summary_without_a_heading_counts_and_headings_do_not(monkeypatch, capsys):
+    bare = NEW_PROBLEM.replace("## Summary\n", "")
+    assert _call(monkeypatch, capsys, _create(_b(bare)))[0] == 0
+    titled = "## A very long heading that names the problem in full but says no more\n\n"
+    code, _, err = _call(monkeypatch, capsys, _create(_b(titled + FORM_ONLY)))
+    assert code == 2 and "has 0 characters" in err
+
+
+def test_text_after_the_form_is_not_a_summary(monkeypatch, capsys):
+    """The summary comes first; a paragraph under the answers does not count."""
+    late = FORM_ONLY + "\n## Notes\n\n" + "Context the reader needed up front. " * 10
+    code, _, err = _call(monkeypatch, capsys, _create(_b(late)))
+    assert code == 2 and "has 0 characters" in err
+
+
+def test_a_short_summary_and_missing_answers_are_both_named(monkeypatch, capsys):
+    code, _, err = _call(monkeypatch, capsys, _create(_b(MISSING)))
+    assert code == 2
+    assert "BLOCKED (issue premise check)" in err and "BLOCKED (issue summary first)" in err
+
+
+def test_a_bug_report_counts_its_prose_before_verification(monkeypatch, capsys):
+    body = VERIFIED.replace(VERIFIED.split("\n")[1], "It breaks.")
+    code, _, err = _call(
+        monkeypatch, capsys, _create(_b(body), "-l bug"), extra=_UNTIL_THE_EPOCH
+    )
+    assert code == 2 and "BLOCKED (issue summary first)" in err
+    code, _, err = _call(
+        monkeypatch, capsys, _create(_b(VERIFIED), "-l bug"), extra=_UNTIL_THE_EPOCH
+    )
+    assert (code, err) == (0, "")
+
+
+def test_a_dispatched_session_is_never_blocked_for_a_summary(monkeypatch, capsys):
+    code, out, err = _call(monkeypatch, capsys, _create(_b(FORM_ONLY)), dispatched=True)
+    assert (code, out, err) == (0, "", "")
+
+
+def test_summary_chars_counts_rendered_prose_only():
+    assert gate.summary_chars("**Bold** and `code`.\n\n## Premise checks\n1. x\n") == len(
+        "Bold and code."
+    )
+    assert gate.summary_chars("> quoted\n- item\n\n## Verification\n") == len("quoted") + len(
+        "item"
+    )
+    assert gate.summary_chars("No form at all, just prose.") == len("No form at all, just prose.")
+
+
+@pytest.mark.parametrize("body", ["form_only", "short", "complete", "bugform", "missing"])
+def test_the_hook_and_the_server_agree_on_the_summary_from_its_epoch(monkeypatch, capsys, body):
+    """Parity for the summary rule: the hook refuses exactly the bodies the server
+    would label on an issue created after ``SUMMARY_EPOCH`` (the hook stamps now)."""
+    text = {
+        "form_only": FORM_ONLY,
+        "short": "Do the thing.\n\n" + FORM_ONLY,
+        "complete": NEW_PROBLEM,
+        "bugform": _bug_form_body(),
+        "missing": MISSING,
+    }[body]
+    issue = {"number": 1, "body": text, "labels": [], "created_at": "2999-01-01T00:00:00Z"}
+    plan = gate.decide({"action": "opened", "issue": issue})
+    code, _, err = _call(monkeypatch, capsys, _create(_b(text)))
+    labelled = {"premises-missing", gate.SUMMARY_LABEL} & set(plan.add)
+    assert (code == 2) == bool(labelled), (body, plan.add, err)
+    assert ("BLOCKED (issue summary first)" in err) == (gate.SUMMARY_LABEL in plan.add)

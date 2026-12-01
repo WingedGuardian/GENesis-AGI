@@ -202,6 +202,22 @@ documentation in the same minute, and cite what you consulted so the next reader
 re-checks rather than re-derives. "I am fairly sure that flag means X" is the
 sentence to catch yourself in.
 
+**What an external system DOES with a value is the whole path the value travels,
+not the file you opened.** "It ignores X", "it treats Y as Z" and "X caps
+nothing" are claims about every stage between where the value is written and
+where it takes effect: parsing, normalising, validating, consuming. Reading only
+the consuming stage is CLAUDE.md's "one file supports 'this file says X', never
+'the system does X'" broken where it is easiest to miss, because the file you
+read really does say what you quote. Before such a claim goes into a premise, an
+amendment, a code comment or a review reply, trace the value through every stage
+from where it enters the system to where it takes effect, in both directions
+from the stage you read, and cite each stage. READ instance (PR
+#5183, 2026-11-29): an amendment said Proxmox's deprecated `bps*` disk limits
+cap nothing, from the throttle builder (`Blockdev.pm`) alone. One stage earlier
+the drive parser (`Drive.pm`, `parse_drive`) converts them to `mbps*`, so they
+do cap. A review caught it before merge, but only after the owner had ruled on
+the amendment as written.
+
 ### Due diligence before building (standing owner rule, 2026-10-04)
 
 **Get it right the first time. On everything that could change the plan, the

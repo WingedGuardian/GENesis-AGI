@@ -34,6 +34,7 @@ from genesis.awareness.types import Depth, TickResult
 from genesis.cc.constants import RATE_LIMIT_DEFERRAL_TTL_S
 from genesis.db.crud import awareness_ticks, observations
 from genesis.infra_profile import cgroup_io as _cgroup_io
+from genesis.infra_profile import hypervisor_disks as _hypervisor_disks
 from genesis.infra_profile.codebase_mcp import SLUG as _CODEBASE_MCP_SLUG
 from genesis.infra_profile.codebase_mcp import needs_setup as codebase_mcp_needs_setup
 from genesis.infra_profile.store import load_profile
@@ -724,6 +725,7 @@ _INFRA_POSTURE_DETAIL = {
         "(`infrastructure_profile(refresh=true)`)"
     ),
     _cgroup_io.SLUG: _cgroup_io.warning_detail(),
+    _hypervisor_disks.SLUG: _hypervisor_disks.warning_detail(),
 }
 
 # Slugs that are a developer-tooling gap rather than a crash-resilience one, so
@@ -961,7 +963,27 @@ def _infra_missing_protections(profile: dict) -> list[str]:
     # stays silent, per this function's contract.
     if codebase_mcp_needs_setup(_facts("codebase_mcp")) is True:
         missing.append(_CODEBASE_MCP_SLUG)
+    # A Proxmox VM disk with no IO ceiling in its in-force config, unless the
+    # owner switched the rule off with its kill-switch file.
+    if not _hypervisor_disks.disabled() and _hypervisor_disks.unlimited_disks(
+        _facts(_hypervisor_disks.SECTION)
+    ):
+        missing.append(_hypervisor_disks.SLUG)
     return sorted(missing)
+
+
+def _infra_posture_subjects(profile: dict) -> dict[str, list[str]]:
+    """The things each subject-bearing slug is about (disk names, for now).
+
+    They are appended to that slug's static detail and folded into the alert
+    key, so a change in WHICH disks are affected re-raises the alert. A slug
+    absent here keeps its bare key, byte-identical to before.
+    """
+    section = (profile.get("sections") or {}).get(_hypervisor_disks.SECTION)
+    if not isinstance(section, dict) or section.get("status") != "ok":
+        return {}
+    disks = _hypervisor_disks.unlimited_disks(section.get("facts"))
+    return {_hypervisor_disks.SLUG: disks} if disks else {}
 
 
 _POSTURE_PLANES = (
@@ -977,6 +999,8 @@ _POSTURE_PLANES = (
     "falkordb",
     # Same reason: the codebase-memory-mcp rule's only input.
     "codebase_mcp",
+    # The hypervisor-disk-limits rule's only input.
+    _hypervisor_disks.SECTION,
 )
 
 # Planes whose retained facts are non-empty even when they could never have fed
@@ -985,6 +1009,9 @@ _POSTURE_PLANES = (
 _POSTURE_PLANE_RELEVANT = {
     "falkordb": _falkordb_could_alert,
     "codebase_mcp": _codebase_mcp_could_alert,
+    # False while the kill switch is armed or provisioning is unconfigured, so
+    # neither holds an open alert (#5161).
+    _hypervisor_disks.SECTION: _hypervisor_disks.could_alert,
 }
 
 
@@ -1063,8 +1090,16 @@ async def _check_infra_protection_posture(db) -> None:
             if not missing:
                 await _resolve_infra_protection_posture(db)
                 return
-            key = ",".join(missing)
-            details = "; ".join(f"[{slug}] {_INFRA_POSTURE_DETAIL[slug]}" for slug in missing)
+            subjects = _infra_posture_subjects(profile)
+            key = ",".join(
+                f"{slug}[{','.join(subjects[slug])}]" if subjects.get(slug) else slug
+                for slug in missing
+            )
+            details = "; ".join(
+                f"[{slug}] {_INFRA_POSTURE_DETAIL[slug]}"
+                + (f". Disks: {', '.join(subjects[slug])}" if subjects.get(slug) else "")
+                for slug in missing
+            )
             # Informational findings alone are a low note, never the high
             # alert (the deploy-staleness informational-class pattern). Any
             # other finding beside them keeps the row high.

@@ -52,6 +52,17 @@ _GIB = 1024**3
 _DISK_KEY = re.compile(r"^(scsi|virtio|sata|ide)\d+$")
 _SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)$", re.IGNORECASE)
 _SIZE_MULT = {"": 1, "K": 1024, "M": 1024**2, "G": _GIB, "T": 1024**4, "P": 1024**5}
+# The per-disk IO limit keys Proxmox documents for scsi[n]/virtio[n]/sata[n]/
+# ide[n] (qm.conf manual, consulted 2026-11-28). A closed set: an unknown key
+# on a disk line is ignored, never guessed at.
+_LIMIT_KEYS = frozenset({
+    "iops", "iops_max", "iops_max_length",
+    "iops_rd", "iops_rd_max", "iops_rd_max_length",
+    "iops_wr", "iops_wr_max", "iops_wr_max_length",
+    "mbps", "mbps_max", "mbps_rd", "mbps_rd_max", "mbps_wr", "mbps_wr_max",
+    "bps", "bps_max_length", "bps_rd", "bps_rd_max_length",
+    "bps_wr", "bps_wr_max_length",
+})
 
 
 def _parse_size_to_bytes(size_str: str) -> int | None:
@@ -221,6 +232,27 @@ class ProxmoxAdapter(ProvisioningAdapter):
         return out
 
     @staticmethod
+    def _disk_limits(cfg: dict[str, Any]) -> dict[str, dict[str, str]]:
+        """Map disk-key → its IO limit keys (raw values), skipping cdrom media.
+
+        Every disk gets an entry, so a disk with no limits reads as ``{}``
+        rather than being absent.
+        """
+        out: dict[str, dict[str, str]] = {}
+        for key, val in cfg.items():
+            if not isinstance(key, str) or not _DISK_KEY.match(key):
+                continue
+            if not isinstance(val, str) or "media=cdrom" in val:
+                continue
+            limits: dict[str, str] = {}
+            for part in val.split(","):
+                name, sep, value = part.strip().partition("=")
+                if sep and name in _LIMIT_KEYS:
+                    limits[name] = value
+            out[key] = limits
+        return out
+
+    @staticmethod
     def _agent_enabled(vm_cfg: dict[str, Any]) -> bool | None:
         """Parse the qemu ``agent`` config key ("1", "0", "enabled=1,...").
 
@@ -262,14 +294,24 @@ class ProxmoxAdapter(ProvisioningAdapter):
             return HostCapacity(
                 detected=False, detail="provisioning not fully configured",
             )
-        st1, node_status, e1 = await self._request(
-            "GET", f"/nodes/{cfg.node}/status", token=self._audit,
-        )
-        st2, storages, e2 = await self._request(
-            "GET", f"/nodes/{cfg.node}/storage", token=self._audit,
-        )
-        st3, vm_cfg, e3 = await self._request(
-            "GET", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config", token=self._audit,
+        vm_path = f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config"
+        # Independent reads, run concurrently so the worst case is one request
+        # timeout, not four. The plain config read returns PENDING values,
+        # which memory, cores and sizes keep using (the memory gate compares a
+        # request against a pending grow). The IO limits come from a second
+        # read with ``current=1``: PVE API schema (apidoc.js, vm_config),
+        # "Get current values (instead of pending values)", default 0; a
+        # pending-only limit must not read as in force (#5161).
+        (
+            (st1, node_status, e1),
+            (st2, storages, e2),
+            (st3, vm_cfg, e3),
+            (st4, cur_cfg, e4),
+        ) = await asyncio.gather(
+            self._request("GET", f"/nodes/{cfg.node}/status", token=self._audit),
+            self._request("GET", f"/nodes/{cfg.node}/storage", token=self._audit),
+            self._request("GET", vm_path, token=self._audit),
+            self._request("GET", vm_path, params={"current": 1}, token=self._audit),
         )
         # The VM config is the anchor; require all three (conservative — never
         # assume headroom from a partial read).
@@ -309,6 +351,14 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 vm_mem_mib = None
         cores = vm_cfg.get("cores") if isinstance(vm_cfg.get("cores"), int) else None
 
+        disk_limits: dict[str, dict[str, str]] | None = None
+        if st4 == 200 and isinstance(cur_cfg, dict):
+            disk_limits, limits_detail = self._disk_limits(cur_cfg), "ok"
+        elif st4 == 400 and '"current"' in (e4 or ""):  # PVE names the bad parameter as a JSON key
+            limits_detail = f"in-force read not supported: {e4}"
+        else:
+            limits_detail = f"in-force read failed: {e4 or st4}"
+
         return HostCapacity(
             detected=True,
             vm_memory_mib=vm_mem_mib,
@@ -321,6 +371,8 @@ class ProxmoxAdapter(ProvisioningAdapter):
             backup_storage_free_bytes=backup_free,
             backup_storage_total_bytes=backup_total,
             vm_agent_enabled=self._agent_enabled(vm_cfg),
+            disk_limits=disk_limits,
+            disk_limits_detail=limits_detail,
             detail="ok",
         )
 
