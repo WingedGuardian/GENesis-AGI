@@ -3746,7 +3746,11 @@ verified: 41c7343b3 2026-11-15
   surfaced for inspection rather than hiding later rows. Owed rechecks refuse
   closes before migration, including CLI/MCP previews. Each close and attempt
   records which client wrote it (`closed_by` / `last_attempt_by`, from
-  `caller_context.client_kind()`) and the session (`recorded_session`); the
+  `caller_context.client_kind()`) and the session (`recorded_session`; on the
+  MCP path, for a Claude caller, the full id of this process's newest terminal
+  row when the caller's `session_id` claim prefixes it, else the spawn-time env
+  id only if it is that row, else NULL; a headless run or one with no claude
+  ancestor keeps the env id, #4909); the
   path-rule exemption records `repo-pulse`, existing rows stay NULL, and the
   label decides nothing. Only a PASS verdict discharges
   an obligation; the other verdicts leave the row OPEN and annotate it, so a PR

@@ -124,6 +124,93 @@ async def private_list(db, *, status_filter, limit, include_tabled):
     }
 
 
+def _claude_cmdline(pid: int) -> bytes | None:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _is_headless(cmdline: bytes | None) -> bool:
+    """True only on positive proof of a ``claude -p``/``--print`` run.
+
+    Unreadable reads as interactive, the direction that records no session.
+    ``--print=`` is matched by prefix, as ``register_cc_session`` does.
+    """
+    if cmdline is None:
+        return False
+    return any(a in (b"-p", b"--print") or a.startswith(b"--print=") for a in cmdline.split(b"\x00"))
+
+
+#: A claimed session id shorter than the per-turn tag's 8 characters is too
+#: ambiguous to match against a row id prefix.
+_MIN_CLAIM = 8
+
+
+async def _latest_terminal_row(db, pid: int) -> str | None:
+    """The most recently active terminal conversation registered under ``pid``."""
+    async with db.execute(
+        "SELECT id FROM cc_sessions WHERE pid = ? AND id = cc_session_id "
+        "AND COALESCE(channel, '') = '' AND COALESCE(source_tag, '') != 'voice' "
+        "ORDER BY last_activity_at DESC LIMIT 1",
+        (pid,),
+    ) as cursor:
+        found = await cursor.fetchone()
+    return found[0] if found else None
+
+
+async def _record_session(db, kind: str, claimed: str | None = None) -> str | None:
+    """The session to stamp beside ``kind`` on an MCP-path record (#4909).
+
+    This server's environment is a snapshot from its spawn, so after a resume or
+    a /clear its transcript id names the conversation before. The session-start
+    hook registers each conversation as a terminal ``cc_sessions`` row under the
+    claude process's pid, and the prompt hook refreshes ``last_activity_at``, so
+    the live conversation is that pid's most recently active row (the reading
+    ``memory/open_loops.py`` uses, #4015).
+
+    A Claude Code caller states its own id (``claimed``, the per-turn session
+    tag). It is stamped, in full, only when it names that row, and a claim that
+    does not records nobody: a live conversation whose registration failed has
+    no row, and the row before it must not stand in. With no claim, the snapshot
+    is kept only when IT is that row, and else the record names nobody; that
+    path keeps a residual, since a failed registration leaves the snapshot
+    newest. So does a conversation resumed in another process whose own
+    registration failed: its row keeps this pid while the other process's
+    prompts keep touching it (the touch is keyed by id), so it can read as this
+    process's newest. Both need a failed registration; healing the row's pid at
+    the touch closes them. Never a row nobody claimed: the newest row can belong to a
+    background agent of the same process (``memory/core.py``).
+    No claude ancestor (a shared service) and a headless ``claude -p`` keep the
+    snapshot: a headless process runs one conversation and never switches it
+    mid-process, so its spawn-time id stays right, and it registers no row.
+    """
+    from genesis.caller_context import record_session_id
+
+    snapshot = record_session_id(kind)
+    claim = (claimed or "").strip()
+    if kind != "claude" or (snapshot is None and not claim):
+        return snapshot
+    try:
+        import os
+
+        from genesis.util import proc_io
+
+        pid = proc_io.claude_ancestor(os.getpid())
+        if pid is None or _is_headless(_claude_cmdline(pid)):
+            return snapshot
+        live = await _latest_terminal_row(db, pid)
+    except Exception:
+        logger.warning("Live session lookup failed; recording no session", exc_info=True)
+        return None
+    if claim:
+        # The caller said who it is; a row that is not that conversation never
+        # stands in for it (its own row may have failed to register).
+        return live if live and len(claim) >= _MIN_CLAIM and live.startswith(claim) else None
+    return snapshot if live is not None and live == snapshot else None
+
+
 def _today():
     """The UTC date a close is judged on; the backlog's "Rechecks due" read uses the same."""
     return datetime.now(UTC).date()
@@ -137,6 +224,7 @@ async def record_verification(
     verdict: str | None = None,
     dry_run: bool = False,
     *,
+    session_id: str | None = None,
     pr_metadata_of=None,
 ) -> dict:
     """Derive a verification result; server calibration policy can force preview.
@@ -144,7 +232,7 @@ async def record_verification(
     Preview never changes the obligation. After an uncertain real response,
     re-read evidence/attempt_count before retrying: attempts are not idempotent.
     """
-    from genesis.caller_context import client_kind, record_session_id
+    from genesis.caller_context import client_kind
     from genesis.db.crud import pr_verifications as crud
     from genesis.mcp.external_profiles import current_external_profile
     from genesis.mcp.health.follow_up_tools import _get_db
@@ -164,7 +252,6 @@ async def record_verification(
     # Read at the tool's entry, where the external-client profile is in force.
     profile = current_external_profile.get()
     kind = client_kind(profile.value if profile is not None else None)
-    stamp = {"recorded_by": kind, "recorded_session": record_session_id(kind)}
 
     if len(evidence_json.encode("utf-8")) > MAX_EVIDENCE_BYTES:
         raise ToolError("Evidence exceeds the byte cap; refused rather than truncated")
@@ -206,7 +293,9 @@ async def record_verification(
         rechecks = rechecks_for(doc) if closing else []
         if rechecks and not await crud._rechecks_column_available(db):
             raise ToolError("Rechecks are owed but their column is unavailable; run the migration first")
+        stamp = {"recorded_by": kind, "recorded_session": await _record_session(db, kind, session_id)}
         result = {
+            **stamp,
             "repo": target,
             "pr": pr,
             "verdict": decision.verdict,
@@ -272,10 +361,16 @@ async def pr_verification_close(
     note: str | None = None,
     verdict: str | None = None,
     dry_run: bool = False,
+    session_id: str | None = None,
 ) -> dict:
     """Derive a verification result; server calibration policy can force preview.
 
     Preview never changes the obligation. After an uncertain real response,
     re-read evidence/attempt_count before retrying: attempts are not idempotent.
+    A Claude Code caller passes $CLAUDE_CODE_SESSION_ID, read from a Bash call
+    (at least 8 characters of it), as session_id; without it, a record made after
+    a resume or /clear names no session.
     """
-    return await record_verification(evidence_json, pr, park, note, verdict, dry_run)
+    return await record_verification(
+        evidence_json, pr, park, note, verdict, dry_run, session_id=session_id
+    )

@@ -156,7 +156,9 @@ The dedicated launcher's MCP server keys are `genesis_validator_health` and
 | Store an authorized measurement memory | genesis_validator_memory | memory_store |
 
 `pr_verification_close` takes evidence_json and an independent pr, with optional
-park, note, verdict expectation and dry_run. Verdicts are derived from the same
+park, note, verdict expectation, dry_run and session_id. Leave session_id out:
+it is read only from a Claude Code caller, and a Codex caller's MCP server has
+no thread id, so its records name no session. Verdicts are derived from the same
 strict document policy described below. Use that tool, **never the shell
 `pr_verification.py close` writer**. A server-forced preview writes no obligation
 or attempt note and discharges nothing. Actual recording stays locked until
@@ -252,6 +254,12 @@ and record what you concluded with
 A closing verdict is held, not recorded ("Hold every closing verdict", in "Rules
 for every validator"): run with `--dry-run` first to learn which verdict the
 document derives.
+
+A Claude Code validator that records through the `pr_verification_close` MCP
+tool instead passes `session_id`: the value of `$CLAUDE_CODE_SESSION_ID` read
+from a Bash call. The MCP server's own copy dates from its start, so after a
+resume or `/clear` it names the conversation before; without `session_id` such a
+record names no session rather than the wrong one (#4909).
 
 Read back what was decided, and on what evidence, with
 
