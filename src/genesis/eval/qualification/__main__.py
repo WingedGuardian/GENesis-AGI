@@ -33,6 +33,8 @@ def parser():
             command.add_argument("--screen-plan", type=Path, required=True)
             if name == "screen-run":
                 command.add_argument("--spending-approval", type=Path, required=True)
+            if name == "screen-report":
+                command.add_argument("--expense-attachments", type=Path)
         else:
             command.add_argument("--alias", required=name != "check")
         if name in ("run", "report"):
@@ -47,6 +49,11 @@ def parser():
     archive = commands.add_parser("archive-sources")
     archive.add_argument("--source-files", type=Path, required=True)
     archive.add_argument("--generation", required=True)
+    for name in ("screen-probe-check", "screen-probe-run"):
+        probe = commands.add_parser(name)
+        probe.add_argument("--probe-plan", type=Path, required=True)
+        if name == "screen-probe-run":
+            probe.add_argument("--spending-approval", type=Path, required=True)
     return result
 
 
@@ -93,6 +100,10 @@ async def admit(args, cases, configured, options):
 
 
 async def run(args):
+    if args.command in ("screen-probe-check", "screen-probe-run"):
+        from .screen_probe import process
+
+        return await process(args.probe_plan, getattr(args, "spending_approval", None))
     if args.command not in ("study-run", "screen-run", "screen-report", "screen-plan-check"):
         return await _run(args)
     from .execution import Input
@@ -148,7 +159,8 @@ async def _run(args, *, study_inputs=()):
         from .screen_acquisition import process
 
         return await process(args.command, args.screen_plan, getattr(args, "spending_approval", None),
-                             cases, args.temp_root, options=options, input_descriptors=study_inputs)
+                             cases, args.temp_root, options=options, input_descriptors=study_inputs,
+                             expense_attachments_path=getattr(args, "expense_attachments", None))
     configured = read("params")
     if not isinstance(configured, dict) or not configured:
         raise Incomplete("admission_inputs_missing")

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from . import (
     accounting,
+    corpus,
     lineage,
     native,
     native_expense,
@@ -19,6 +20,8 @@ from . import (
 from .evidence import Incomplete, canonical, digest, load_json
 
 PROTOCOL = "judge_screen_v1"
+PROBE_PROTOCOL = "judge_screen_gateway_probe_v1"
+PROBE_MESSAGE = 'Return just {"relevance":0.75} for this synthetic endpoint identity check.'
 CANDIDATES = {
     "qwen/qwen3.8-flash": "alibaba/us-east-1",
     "z-ai/glm-5.3-flash": "z-ai/fp8",
@@ -28,8 +31,9 @@ CANDIDATES = {
 }
 MAX_NEW_ATTEMPTS = 30 * len(CANDIDATES)
 KEYS = {"version", "protocol", "source", "root", "sample_sha256", "admission_sha256",
+        "baseline_owner_plan_sha256",
         "max_new_attempts", "combined_allowance", "manifests", "histories", "expense_evidence",
-        "price_evidence", "receipt_evidence", "financial_promise"}
+        "price_evidence", "receipt_evidence", "probe_authority", "financial_promise"}
 
 
 def configuration(plan):
@@ -39,6 +43,7 @@ def configuration(plan):
             or type(plan["max_new_attempts"]) is not int or plan["max_new_attempts"] != MAX_NEW_ATTEMPTS
             or plan["financial_promise"] != "operating_budget_with_overrun_risk"
             or plan["source"] != study_report.source_identity()
+            or not lineage.is_hash(plan["baseline_owner_plan_sha256"])
             or not isinstance(plan["root"], str) or not Path(plan["root"]).is_absolute()
             or not isinstance(plan["manifests"], dict) or set(plan["manifests"]) != set(CANDIDATES)
             or not isinstance(plan["histories"], list) or not plan["histories"]
@@ -48,6 +53,14 @@ def configuration(plan):
     if (not isinstance(plan["receipt_evidence"], dict)
             or not set(plan["receipt_evidence"]) <= set(CANDIDATES) - {native_expense.PRO}):
         raise Incomplete("invalid judge screen receipt evidence census")
+    authority = plan["probe_authority"]
+    if bool(plan["receipt_evidence"]) != (authority is not None) or (
+        authority is not None and (not isinstance(authority, dict)
+            or set(authority) != {"plan", "decision"}
+            or any(not isinstance(ref, dict) or set(ref) != {"path", "sha256"}
+                   for ref in authority.values()))
+    ):
+        raise Incomplete("invalid judge screen probe authority references")
     historical_refs = {canonical(ref) for ref in plan["histories"]}
     if any(canonical(ref) not in historical_refs for ref in plan["receipt_evidence"].values()):
         raise Incomplete("judge screen omitted receipt probe costs from its historical census")
@@ -147,24 +160,102 @@ def rates(alias, binding, frozen):
     return in_rate, out_rate
 
 
-def verify_gateway_evidence(binding, history):
+def verify_probe_plan(plan, pricing):
+    aliases = set(CANDIDATES) - {native_expense.PRO}
+    if (not isinstance(plan, dict) or set(plan) != {
+        "version", "protocol", "max_new_attempts", "combined_allowance", "probes", "source", "price_evidence"
+    } or type(plan["version"]) is not int or plan["version"] != 1
+            or plan["protocol"] != PROBE_PROTOCOL
+            or type(plan["max_new_attempts"]) is not int or plan["max_new_attempts"] != len(aliases)
+            or not isinstance(plan["probes"], dict) or set(plan["probes"]) != aliases):
+        raise Incomplete("judge screen gateway probe plan invalid")
+    directories, charges = set(), []
+    for alias, probe in plan["probes"].items():
+        if not isinstance(probe, dict) or set(probe) != {"directory", "manifest"}:
+            raise Incomplete("judge screen gateway probe plan invalid")
+        directory = probe["directory"]
+        manifest = probe["manifest"]
+        accounting.validate_manifest(manifest)
+        attempts = manifest["attempts"]
+        if (not isinstance(directory, str) or not Path(directory).is_absolute()
+                or directory in directories or len(attempts) != 1
+                or attempts[0]["alias"] != alias or attempts[0]["model"] != alias
+                or attempts[0]["upstream"] != CANDIDATES[alias]
+                or set(manifest["binding"]) != {"admission", "transports"}):
+            raise Incomplete("judge screen gateway probe schedule invalid")
+        messages = _verify_probe_request(alias, manifest)
+        directories.add(directory)
+        charge = accounting.currency(attempts[0]["max_charge"])
+        binding = manifest["binding"]["transports"][alias]
+        expected = allocation(alias, messages, 150, rates(alias, binding, pricing))
+        if charge != expected or charge != accounting.currency(manifest["budget"]):
+            raise Incomplete("judge screen gateway probe allocation invalid")
+        charges.append(charge)
+    if accounting.total(charges) > accounting.currency(plan["combined_allowance"]):
+        raise Incomplete("judge screen gateway probe allowance exceeded")
+    return accounting.total(charges)
+
+
+def verify_probe_authority(plan, decision, pricing):
+    verify_probe_plan(plan, pricing)
+    _verify_consent(plan, decision, PROBE_PROTOCOL, plan["max_new_attempts"])
+
+
+def _verify_probe_request(alias, manifest):
+    spec, = manifest["attempts"]
+    try:
+        transports = manifest["binding"]["transports"]
+        params = pinned.validate_params(transports[alias]["params"])
+        prepared = manifest["binding"]["admission"]["plan"][corpus.RELEVANCE][spec["case_id"]]
+        messages = prepared["messages"]
+    except (ValueError, TypeError, KeyError):
+        raise Incomplete("judge screen gateway probe wire evidence invalid") from None
+    if (set(transports) != {alias} or spec.get("contract") != corpus.RELEVANCE
+            or spec["endpoint"] != pinned.ENDPOINT + "/chat/completions"
+            or spec["generation_namespace"] != pinned.NAMESPACE or params["upstream"] != spec["upstream"]
+            or params["relevance"]["max_tokens"] != 150 or spec.get("repetition") != 1
+            or messages != [{"role": "user", "content": PROBE_MESSAGE}]
+            or spec.get("prompt_hash") != digest(messages)
+            or spec["request_hash"] != digest(pinned.request_body(alias, params, corpus.RELEVANCE, messages))):
+        raise Incomplete("judge screen gateway probe request changed")
+    return messages
+
+
+def authorized_probe_manifest(alias, plan, decision):
+    original = plan["probes"][alias]["manifest"]
+    return {**original, "binding": {**original["binding"], "identity_probe": {
+        "plan_sha256": digest(plan), "decision_sha256": digest(decision),
+    }}}
+
+
+def verify_gateway_evidence(alias, binding, history, plan, decision):
     """Bind receipt identity to a separate retained one-attempt acquisition."""
     state = history._state
     if history.owner is not None or len(state.attempts) != 1:
         raise Incomplete("judge screen receipt proof must be a standalone one-attempt journal")
     attempt, = state.attempts
-    probe = state.manifest["binding"].get("identity_probe")
-    if (not isinstance(probe, dict) or set(probe) != {"plan_sha256", "decision_sha256"}
-            or not all(lineage.is_hash(value) for value in probe.values())):
+    frozen = plan["probes"][alias]
+    expected = authorized_probe_manifest(alias, plan, decision)
+    if Path(frozen["directory"]) != history.directory or canonical(expected) != canonical(state.manifest):
         raise Incomplete("judge screen receipt proof lacks independent probe provenance")
     row = lineage.eligible_row(state, attempt, history.semantic_manifest)
     if row is None:
         raise Incomplete("judge screen has no verified probe receipt")
     spec = row["spec"]
+    observed, = row["observations"]
+    probe_binding = state.manifest["binding"]["transports"][alias]
+    dispatched = [e for e in history._lines if e["kind"] == "dispatch"]
+    fingerprint = binding["credential_fingerprint"]
     if (pinned.model_identities(spec) != pinned.model_identities(binding)
             or spec["upstream"] != binding["params"]["upstream"]
             or spec["receipt_provider"] != binding["receipt_provider"]
-            or spec["credential_fingerprint"] != binding["credential_fingerprint"]):
+            or spec["credential_fingerprint"] != fingerprint
+            or probe_binding.get("credential_fingerprint") != fingerprint
+            or pinned.frozen_credential_mode(probe_binding) != "shared_existing"
+            or pinned.frozen_receipt_policy(probe_binding) != "single"
+            or probe_binding["params"]["relevance"] != binding["params"]["relevance"]
+            or len(dispatched) != 1 or dispatched[0].get("credential_fingerprint") != fingerprint
+            or observed.get("response_headers", {}).get("x-generation-id") != observed["generation_id"]):
         raise Incomplete("retained gateway proof contradicts the receipt pin")
 
 
@@ -217,12 +308,13 @@ def manifests(plan, checked, cases, config, params, prices):
 
 
 def verify_consent(plan, consent):
-    if (not isinstance(consent, dict)
-            or set(consent) != {"version", "protocol", "plan_hash", "max_new_attempts", "author", "decision_evidence"}
-            or type(consent["version"]) is not int or consent["version"] != 1
-            or consent["protocol"] != PROTOCOL or consent["plan_hash"] != digest(plan)
-            or type(consent["max_new_attempts"]) is not int
-            or consent["max_new_attempts"] != MAX_NEW_ATTEMPTS
-            or consent["author"] != "owner" or not isinstance(consent["decision_evidence"], str)
-            or not consent["decision_evidence"].strip()):
+    _verify_consent(plan, consent, PROTOCOL, MAX_NEW_ATTEMPTS)
+
+
+def _verify_consent(plan, consent, protocol, max_attempts):
+    expected = {"version": 1, "protocol": protocol, "plan_hash": digest(plan),
+                "max_new_attempts": max_attempts, "author": "owner"}
+    evidence = consent.get("decision_evidence") if isinstance(consent, dict) else None
+    if (not isinstance(evidence, str) or not evidence.strip()
+            or canonical({k: v for k, v in consent.items() if k != "decision_evidence"}) != canonical(expected)):
         raise Incomplete("judge screen spending approval missing or changed")

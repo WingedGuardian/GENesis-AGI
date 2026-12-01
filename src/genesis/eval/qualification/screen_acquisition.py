@@ -1,9 +1,11 @@
 """Serial one-shot acquisition and read-only evidence reconstruction for the paired screen."""
 
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import (
     accounting,
@@ -17,6 +19,7 @@ from . import (
     screen,
     screen_history,
     screen_plan,
+    study_report,
 )
 from .evidence import (
     Campaign,
@@ -123,6 +126,20 @@ def _check(inputs, *, final=False):
         item.check(final=final)
 
 
+class SourceCensus:
+    """Stamps protect known files; re-enumerate the checkout at final boundaries."""
+
+    def __init__(self, source, production):
+        self.source, self.production = source, production
+
+    def check(self, *, final=False):
+        if final and (
+            study_report.source_identity() != self.source
+            or preflight.production_source_inventory(preflight.production_modules()) != self.production
+        ):
+            raise Incomplete("judge screen source population changed")
+
+
 async def _acquire(plan, cohort, manifests, config, params, cases, baseline, generations,
                   inherited, lock_keys, inputs, *, transport=None):
     root = Path(plan["root"])
@@ -183,7 +200,54 @@ async def _acquire(plan, cohort, manifests, config, params, cases, baseline, gen
                             generations, inherited, inputs)
 
 
-async def report(plan, cohort, manifests, config, params, cases, baseline, generations, inherited, inputs):
+def _measure(view, verified):
+    counts, samples, latency = Counter(), Counter(), []
+    fields = ("prompt_tokens", "completion_tokens", "reasoning_tokens")
+    times = {(event["attempt"], event["kind"]): event["at"] for event in view.lines
+             if event["kind"] in ("dispatch", "observation")}
+    for attempt, observation in verified.items():
+        raw = load_json(observation["raw_body"])
+        usage = raw.get("usage", {})
+        details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+        for field in fields:
+            source = details if field == "reasoning_tokens" else usage
+            value = source.get(field) if isinstance(source, dict) else None
+            if type(value) is int and value >= 0:
+                counts[field] += value
+                samples[field] += 1
+        try:
+            start = datetime.fromisoformat(times[attempt, "dispatch"])
+            finish = datetime.fromisoformat(times[attempt, "observation"])
+            seconds = (finish - start).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if seconds >= 0:
+            latency.append(round(seconds, 6))
+    return {"observed_upstreams": sorted({o["upstream"] for o in verified.values()}),
+            "tokens": {field: {"total": counts[field], "observations": samples[field]}
+                       for field in fields}, "dispatch_to_observation_seconds": latency}
+
+
+async def _report_arm(alias, view, state, config, params, cohort, baseline, cases, conflicts):
+    # A later failed attempt must not suppress an earlier verified answer in
+    # the read-only report. Require eligibility of each row before grading it.
+    read = SimpleNamespace(state=state, attempt=state.attempts.__getitem__, ready=lambda: None)
+    adapter = pinned.PinnedRouter(read, alias=alias, params=params[alias], config=config, dispatch=False)
+    predictions, verified = [], {}
+    dispatched = sum(r["dispatched"] for r in state.attempts.values())
+    for row in state.manifest["attempts"][:dispatched]:
+        attempt = state.attempts[row["id"]]
+        eligible = lineage.eligible_row(state, row["id"], state.manifest)
+        if eligible is None or screen_history.generation_keys(attempt) & conflicts:
+            break
+        verified[row["id"]], = eligible["observations"]
+        predictions.append(await grade_case(row, cases[row["contract"], row["case_id"]], adapter))
+    verdict = grade_prefix(cohort, baseline, predictions)
+    return {"attempts": dispatched, "eligible_prefix": len(verified), **_measure(view, verified)}, verdict
+
+
+async def report(plan, cohort, manifests, config, params, cases, baseline, generations, inherited, inputs,
+                 *, expense_attachments=None):
     """A completed verdict must be reproducible from closed private journals."""
     root = Path(plan["root"])
     generations = set(generations)
@@ -192,7 +256,8 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
     result = {"status": "incomplete", "scope": "diagnostic judge screen", "baseline_cases": len(baseline),
               "inherited_settled_plus_reserved": str(inherited)}
     try:
-        with lineage.Frozen(root / "answers.jsonl", preflight.file_hash(root / "answers.jsonl")) as stamp:
+        check_directory(root)
+        with closing(execution.Input(root / "answers.jsonl", decode=bytes)) as stamp:
             owner_hash = stamp.hash
             owner = Campaign.read(root)
             lines = owner.lines
@@ -226,40 +291,60 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
             views[alias], hashes[alias] = view, handle.hash
             if view.torn_tail:
                 faults[alias] = "torn_tail"
-        result["financial"] = execution.cost_report({a: v.state for a, v in views.items()})
+        states = {a: v.state for a, v in views.items()}
+        result["financial"] = execution.cost_report(states, prior_generations=generations)
+        claims = Counter(key for state in states.values() for row in state.attempts.values()
+                         for key in screen_history.generation_keys(row))
+        conflicts = generations | {key for key, count in claims.items() if count > 1}
+        decisions, arms = {}, {}
+        for alias, view in views.items():
+            if not any(row["dispatched"] for row in states[alias].attempts.values()):
+                arms[alias] = {"attempts": 0, "eligible_prefix": 0}
+                continue
+            try:
+                measurements, verdict = await _report_arm(
+                    alias, view, states[alias], config, params, cohort, baseline, cases, conflicts,
+                )
+                arms[alias] = {**measurements, "replayed_prefix": verdict}
+                if (measurements["attempts"] == measurements["eligible_prefix"]
+                        and verdict["outcome"] != "pending"):
+                    decisions[alias] = verdict
+            except (ValueError, OSError, KeyError, TypeError):
+                faults[alias] = "replay_failed"
+        _check([*inputs, *child_inputs], final=True)
+        result["arms"] = arms
+        attachment_failed = False
+        if expense_attachments is not None:
+            try:
+                if expense_attachments is False:
+                    raise Incomplete("screen expense attachments unreadable")
+                stamps = [expense_attachments]
+                detached = screen_history.recovered_expenses(
+                    expense_attachments.value, states, hashes, stamps, conflicts=conflicts,
+                )
+                _check(stamps, final=True)
+                result["detached_expense_evidence"] = detached
+                attachment_failed = bool(detached["above_allocation"])
+            except (ValueError, OSError, KeyError, TypeError):
+                attachment_failed = True
+                result["detached_expense_evidence"] = {"status": "invalid_or_conflicting"}
         if faults:
             return {**result, "closure": "child_incomplete", "child_evidence_issues": faults,
                     "financial_scope": "known journal prefixes, with unknown liability in affected arms"}
+        if attachment_failed:
+            return {**result, "closure": "expense_evidence_unverified"}
+        terminal = lines[-1].get("terminal")
         if (owner.torn_tail or children != names or len(lines) != 2 or lines[1]["kind"] != "answer"
-                or lines[1].get("terminal", {}).get("children") != hashes):
+                or not isinstance(terminal, dict) or terminal.get("children") != hashes):
             return {**result, "closure": "interrupted_or_unsealed"}
         try:
             checked_states(accounting.currency(plan["combined_allowance"]), inherited, views)
-            decisions = {}
-            for alias, view in views.items():
-                adapter = pinned.PinnedRouter(view, alias=alias, params=params[alias],
-                                               config=config, dispatch=False)
-                predictions = []
-                ended = False
-                for row in manifests[alias]["attempts"]:
-                    attempt = view.attempt(row["id"])
-                    if not attempt["dispatched"]:
-                        ended = True
-                        continue
-                    if ended:
-                        raise Incomplete("judge screen has a gap in its attempted prefix")
-                    screen_history.claim(generations, attempt)
-                    predictions.append(await grade_case(row, cases[row["contract"], row["case_id"]], adapter))
-                verdict = grade_prefix(cohort, baseline, predictions)
-                if verdict["outcome"] == "pending":
-                    raise Incomplete("judge screen stopped before a decisive result")
-                decisions[alias] = verdict
-            if decisions != lines[1]["terminal"]["decisions"]:
+            if decisions.keys() != manifests.keys() or decisions != terminal.get("decisions"):
                 raise Incomplete("judge screen terminal verdict differs from replay")
-            _check([*inputs, *child_inputs], final=True)
-            if (preflight.file_hash(root / "answers.jsonl") != owner_hash
-                    or {p.name for p in root.iterdir()} - {"campaign.lock", "answers.jsonl"} != children):
-                raise Incomplete("judge screen study changed during report")
+            with closing(execution.Input(root / "answers.jsonl", decode=bytes)) as stamp:
+                if (stamp.hash != owner_hash
+                        or {p.name for p in root.iterdir()} - {"campaign.lock", "answers.jsonl"} != children):
+                    raise Incomplete("judge screen study changed during report")
         except (ValueError, OSError, KeyError, TypeError):
             return {**result, "closure": "unverified"}
     outcomes = {v["outcome"] for v in decisions.values()}
@@ -268,7 +353,7 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
 
 
 async def process(command, plan_path, consent_path, cases, temp_root, *, options,
-                  input_descriptors=(), transport=None):
+                  input_descriptors=(), transport=None, expense_attachments_path=None):
     with ExitStack() as stack:
         inputs = list(input_descriptors)
         plan_input = execution.Input(plan_path)
@@ -286,10 +371,22 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
                             - set(plan["receipt_evidence"]))
         if consent and missing_receipts:
             raise Incomplete("judge screen gateway receipt evidence missing")
+        if plan["probe_authority"] is not None:
+            probe_inputs = []
+            for kind in ("plan", "decision"):
+                ref = plan["probe_authority"][kind]
+                frozen = stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
+                inputs.append(frozen)
+                probe_inputs.append(load_json(frozen.raw))
+            ref = probe_inputs[0]["price_evidence"]
+            probe_pricing = stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
+            inputs.append(probe_pricing)
+            screen_plan.verify_probe_authority(*probe_inputs, probe_pricing)
         for alias, evidence in plan["receipt_evidence"].items():
             history = stack.enter_context(lineage.History(evidence))
             inputs.append(history)
-            screen_plan.verify_gateway_evidence(plan["manifests"][alias]["binding"]["transports"][alias], history)
+            binding = plan["manifests"][alias]["binding"]["transports"][alias]
+            screen_plan.verify_gateway_evidence(alias, binding, history, *probe_inputs)
         prices = {}
         for alias, evidence in plan["price_evidence"].items():
             frozen = stack.enter_context(lineage.Frozen(evidence["path"], evidence["sha256"]))
@@ -306,6 +403,7 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
         baseline, generations, stamps, inherited = await screen_history.read(plan, cohort, index, stack)
         inputs.extend(stamps)
         inputs.extend(continuation.source_inputs(checked, options))
+        inputs.append(SourceCensus(plan["source"], checked["production_sources"]))
         package = Path(__file__).resolve().parent
         inputs.extend(continuation.SourceStamp(package / name, sha)
                       for name, sha in plan["source"]["runner_sources"].items())
@@ -324,4 +422,13 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
         if consent:
             return await _acquire(plan, cohort, manifests, config, params, index, baseline, generations,
                           inherited, keys, inputs, transport=transport)
-        return await report(plan, cohort, manifests, config, params, index, baseline, generations, inherited, inputs)
+        attachments = None
+        if expense_attachments_path is not None:
+            try:
+                attachments = execution.Input(expense_attachments_path)
+            except (ValueError, OSError, TypeError):
+                attachments = False
+            else:
+                stack.callback(attachments.close)
+        return await report(plan, cohort, manifests, config, params, index, baseline, generations, inherited,
+                            inputs, expense_attachments=attachments)
