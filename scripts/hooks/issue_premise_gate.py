@@ -67,7 +67,12 @@ of these hold:
   segment counted too), no grep word starts ``--pre``, and the raw command
   contains no ``tee`` and no ``>`` character, quoted or not, except in a token
   (delimited by whitespace, ``;``, ``&&`` or ``||``) that is exactly ``2>&1`` or
-  ``2>/dev/null``. A relative
+  ``2>/dev/null``. One more earlier step is trusted: the push guard's own
+  first-push step,
+  ``git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [refspec]]``
+  as the command's first step, joined by ``&&`` straight to the create, with
+  nothing after the create (#5215;
+  ``pr_body_reader._trusted_push`` names its residuals). A relative
   path behind a ``cd`` stays unknown (the cwd is). ``-F -`` and
   the ``"$(cat <<'EOF'`` idiom (matched whole, so a concatenated tail is never
   dropped) are read from the heredoc the parser excised. A ``--body`` value with any

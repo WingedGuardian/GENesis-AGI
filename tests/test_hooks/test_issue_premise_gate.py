@@ -464,6 +464,17 @@ def test_6_body_file_paths(monkeypatch, capsys, tmp_path):
     assert _call(monkeypatch, capsys, _create("-F", str(tmp_path / "absent.md")))[0] == 0
 
 
+def test_6_a_body_file_after_the_first_push_is_judged(monkeypatch, capsys, tmp_path):
+    """#5215: the push guard's first-push step writes no file, so the create after it
+    is judged as the create alone; another remote stays unread (passes)."""
+    _file(tmp_path, MISSING)
+    rel = _create("-F", "issue.md")
+    alone = _call(monkeypatch, capsys, rel, cwd=tmp_path)[0]
+    pushed = _call(monkeypatch, capsys, "git push -u origin HEAD && " + rel, cwd=tmp_path)[0]
+    other = _call(monkeypatch, capsys, "git push r HEAD && " + rel, cwd=tmp_path)[0]
+    assert (alone, pushed, other) == (2, 2, 0)
+
+
 def test_6b_unreadable_body_files_pass(monkeypatch, capsys, tmp_path):
     fifo = tmp_path / "fifo.md"
     os.mkfifo(fifo)

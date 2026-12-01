@@ -113,12 +113,16 @@ that same rule: the PreToolUse hook `scripts/hooks/issue_premise_gate.py` blocks
 create whose body would be labelled, and names the missing answers. It judges only
 a body it can read in full (a `--body` literal with no `$` or backtick, a
 `--body-file` that no earlier step can have written, or the heredoc in
-`-F - <<'EOF'`). Earlier steps are trusted only from a closed list of programs
+`-F - <<'EOF'`). Earlier steps are trusted from a closed list of programs
 that cannot write a file (`cd`, `echo`, `grep`, `true`, `test`, `[`), run directly,
 in a command with no `<(`, no `tee` and no `>` anywhere except the whole tokens
 `2>&1` and `2>/dev/null`; a relative path after a
-`cd` is never read.
-bound for the configured public repo, and passes everything else.
+`cd` is never read. The push guard's first-push step is trusted too: a plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, joined by `&&` straight to the create, with nothing after the
+create, so `git push -u origin HEAD && gh issue create --body-file body.md`
+is judged. The gate judges only a create bound for the configured public repo,
+and passes everything else.
 Dispatched sessions are never blocked.
 
 **A bug report filed before the switch answered different questions.** Its
