@@ -212,13 +212,18 @@ sidecars, either client's config, `$CODEX_HOME`, or a `secrets.env` basename.
 Both logical target names and canonical destinations retain protection through
 static root or file symlinks.
 Existing scratch-only patch
-checks cover patches. SQLite calls against protected store paths require an exact
-`file:…?mode=ro` URI, and visible write keywords refuse. Keyword-bearing SQL can
-still be conservatively refused; the sanctioned read-only `genesis db query`
-entrypoint avoids that inherited textual limitation.
+checks cover patches. sqlite3 is admitted in one exact shape only, the scratch
+copy `sqlite3 -init /dev/null -readonly 'file:SRC?mode=ro' '.backup DEST'`: the
+source is that exact read-only file URI and nothing else, so no option word can
+take its slot and leave sqlite3 reading stdin, and `-readonly` opens the source
+database read-only even if the shell globs the URI's `?` away (a reader of a WAL
+database may still create its `-wal`/`-shm` sidecars, as any reader does); DEST must be
+one absolute plain-character path and passes the same output check as a shell
+redirect, and visible write keywords refuse. Every other sqlite3 invocation
+refuses (#5165); reads use the sanctioned read-only `genesis db query --db`.
 
 This remains a bounded command guard. It does not inspect arbitrary programs,
-shell aliases or functions, SQLite dot-command indirection, sourced SQL/config
+shell aliases or functions, sourced SQL/config
 contents, other later stdin, or escape filesystem races or
 hardlink writes. Explicit CLI forms outside its option models may refuse.
 Read commands and proven scratch operations have positive controls; this does

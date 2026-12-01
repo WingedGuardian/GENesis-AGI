@@ -2,7 +2,6 @@
 """Validator-only named-operation policy; arbitrary programs remain outside it."""
 from __future__ import annotations
 
-import argparse
 import getopt
 import json
 import optparse
@@ -12,7 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import shell_parse
 from codex_validator_adapter import ANCHOR, initial_directory
@@ -622,35 +621,46 @@ def _network(segment, context, git):
             raise Refused('Validators cannot write live HTTP stores')
 
 
-class _SqlOptions(argparse.ArgumentParser):
-    def error(self, message):
-        raise Refused('Unclassified SQLite client options')
+# sqlite3 is admitted in ONE exact shape, the scratch copy, because the CLI's
+# command surface cannot be modelled closed (#5165): dot-commands (.shell,
+# .system, .load, .once |cmd, .trace), SQL functions (writefile, edit), -init
+# files and stdin all write or execute, and sqlite3's own -safe leaves .trace.
+# Measured on sqlite3 3.45.1: given a positional command, sqlite3 runs it and
+# never reads stdin; an argument starting with '.' is exactly one dot-command;
+# `-init /dev/null` replaces ~/.sqliterc. Reads go through `genesis db query`.
+# DEST is one absolute path of plain characters: sqlite3 expands neither `~` nor
+# `$`, quotes and pipes change what the dot-command reads, and a relative path
+# would resolve against sqlite3's cwd rather than the path checked here.
+# SRC is a read-only file URI and nothing else: an option word in its slot
+# (-cmd, -readonly, -init) leaves sqlite3 without a positional command, so it
+# reads stdin again, and a plain or rwc source is opened read-write and created.
+# -readonly is required as well: an unquoted URI is a shell glob, and a planted
+# `…db#x` file can make bash drop `mode=ro`, while -readonly opens the main
+# database read-only whatever the URI says.
+_SQLITE_COPY = re.compile(r'\.backup (/[A-Za-z0-9._/@+=,-]+)\Z')
+_SQLITE_SOURCE = re.compile(r'file:([^?#]+)\?mode=ro\Z')
+_SQLITE_REFUSAL = ("Validators run sqlite3 only as the scratch copy "
+                   "`sqlite3 -init /dev/null -readonly 'file:SRC?mode=ro' '.backup DEST'`; "
+                   "read a database with `python -m genesis db query --db PATH`")
 
 
-def _sqlite(segment, context, command):
+def _sqlite(segment, context, command, git):
     if _is_sqlite_write(command) or SQL_WRITES.search(command):
         raise Refused('Validator SQLite input contains a write keyword')
-    parser = _SqlOptions(add_help=False, allow_abbrev=False)
-    for flag in ('-cmd', '-init', '-separator', '-newline', '-nullvalue', '-vfs'):
-        parser.add_argument(flag, action='append')
-    for flag in ('-readonly', '-batch', '-bail', '-csv', '-json', '-line', '-list', '-header', '-noheader', '-column', '-safe', '-uri'):
-        parser.add_argument(flag, action='store_true')
-    parser.add_argument('operands', nargs='*')
-    args = parser.parse_intermixed_args(segment.argv[1:])
-    if not args.operands:
-        return
-    spelling = args.operands[0]
-    uri = urlsplit(spelling) if spelling.startswith('file:') else None
-    target = _path(unquote(uri.path) if uri else spelling, context.directory,
-                   home_unknown=context.home_unknown, resolve=False)
+    argv = segment.argv[1:]
+    if len(argv) != 5 or argv[:3] != ['-init', '/dev/null', '-readonly']:
+        raise Refused(_SQLITE_REFUSAL)
+    spelling, copy = argv[-2:]
+    destination = _SQLITE_COPY.match(copy)
+    if destination is None:
+        raise Refused(_SQLITE_REFUSAL)
+    source = _SQLITE_SOURCE.match(spelling)
+    if source is None:
+        raise Refused(_SQLITE_REFUSAL)
+    _check_output(destination[1], context, git)
+    target = _path(unquote(source[1]), context.directory, home_unknown=context.home_unknown, resolve=False)
     if target is None or not context.namespace:
         raise Refused('Validator SQLite target is unresolved')
-    canonical = target.resolve()
-    target = Path(os.path.abspath(target))
-    protected = any(target.is_relative_to(Path(os.path.abspath(root))) or canonical.is_relative_to(root.resolve())
-                    for root in (ROOT / 'data', Path.home() / '.genesis'))
-    if protected and (uri is None or parse_qs(uri.query).get('mode') != ['ro']):
-        raise Refused('Validator protected SQLite access requires file URI mode=ro')
 
 
 GUARDED = frozenset(['git', 'gh', 'kill', 'pkill', 'curl', 'wget', 'sqlite3', 'systemctl',
@@ -700,7 +710,7 @@ def check_command(command, cwd):
         elif name in {'curl', 'wget'}:
             _network(segment, program, git)
         elif name == 'sqlite3':
-            _sqlite(segment, program, command)
+            _sqlite(segment, program, command, git)
         elif name == 'systemd-run':
             raise Refused('Validators cannot launch system services')
         elif name == 'systemctl' and '--user' in argv:

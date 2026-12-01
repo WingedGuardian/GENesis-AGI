@@ -1,5 +1,6 @@
 """Pure role-policy checks use owned repositories; command bodies never execute."""
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -351,7 +352,7 @@ def test_output_context_preserves_command_and_wrapper_order(role, body):
     ('python -m genesis db query "select 1"', 'main'),
     ('python -c "print(\"-m genesis restore\")"', 'main'),
     ('python fixture.py -m genesis restore', 'main'),
-    ('sqlite3 file:{main}/data/fixture.db?mode=ro "select 1"', 'main'),
+    ("sqlite3 -init /dev/null -readonly file:{main}/data/fixture.db?mode=ro '.backup {scratch}/scratch.db'", 'main'),
     ('echo value > {scratch}/fixture', 'main'), ('true > README', 'scratch'),
     ('env -C {main} true > fixture', 'scratch'),
     ('echo value > {home}/.genesis/output/prv-fixture/fixture.db', 'main'),
@@ -392,6 +393,118 @@ def test_context_and_option_boundary_denials(role, command, anchor):
         check(role, command, anchor)
 
 
+# sqlite3 is admitted in exactly one form: the scratch copy (#5165). Every other
+# invocation refuses, because the CLI's surface (dot-commands such as .shell,
+# .once |cmd and .trace, SQL functions such as writefile() and edit(), -init and
+# stdin-fed commands) cannot be modelled closed; reads go through `genesis db query`.
+SOURCE = 'file:{main}/data/fixture.db?mode=ro'
+
+
+def backup(dest, source=SOURCE, options='-init /dev/null -readonly'):
+    return f"sqlite3 {options} {source} '.backup {dest}'"
+
+
+def copy_from(source):
+    """The scratch-copy form reading ``source`` (already shell-quoted): the one
+    sqlite3 shape left, so the source-identity tests below use it as their vehicle."""
+    return "sqlite3 -init /dev/null -readonly " + source + " '.backup {scratch}/scratch.db'"
+
+
+@pytest.mark.parametrize('command', [
+    backup('{scratch}/scratch.db'),
+    backup('{home}/.genesis/output/prv-fixture/scratch.db'),
+])
+def test_sqlite_admits_only_the_exact_scratch_copy(role, command):
+    check(role, command)
+
+
+@pytest.mark.parametrize('command', [
+    # reads and every other shape: use `genesis db query --db PATH` instead
+    'sqlite3 ' + SOURCE + ' "select 1"',
+    'sqlite3 -init /dev/null -readonly ' + SOURCE + ' "select 1"',
+    'sqlite3 -init /dev/null -readonly ' + SOURCE + ' .tables',
+    # the copy without the rc suppression, with another init file, or
+    # without -readonly (an unquoted URI is a glob that can lose mode=ro)
+    'sqlite3 -readonly ' + SOURCE + " '.backup {scratch}/scratch.db'",
+    backup('{scratch}/scratch.db', options='-init {scratch}/rc.sql -readonly'),
+    backup('{scratch}/scratch.db', options='-init /dev/null'),
+    backup('{scratch}/scratch.db', options='-readonly -init /dev/null'),
+    # the destination is checked like a shell redirect
+    backup('{main}/data/fixture.db'),
+    backup('{home}/.genesis/config/fixture.db'),
+    backup('{main}/README'),
+    # destination shapes the dot-command reads differently from one path
+    backup('|touch {scratch}/marker'),
+    backup('{scratch}/a {scratch}/b'),
+    backup('-x'),
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " '.backup main {scratch}/scratch.db'",
+    # other dot-commands, extra commands, and commands from elsewhere
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " '.save {scratch}/scratch.db'",
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " '.shell touch {scratch}/marker'",
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " '.once |touch {scratch}/marker'",
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " \"select writefile('{scratch}/x', 'y')\"",
+    "sqlite3 -init /dev/null -readonly " + SOURCE + " '.backup {scratch}/scratch.db' '.tables'",
+    "sqlite3 -init /dev/null -readonly -cmd '.tables' " + SOURCE + " '.backup {scratch}/scratch.db'",
+    'sqlite3 -init /dev/null -readonly ' + SOURCE,
+    'printf .tables | sqlite3 -init /dev/null -readonly ' + SOURCE,
+    # the source is a read-only file URI and nothing else: a plain or rwc
+    # source is opened read-write (and created), extra parameters skip locking
+    backup('{scratch}/scratch.db', source='{main}/data/fixture.db'),
+    backup('{scratch}/scratch.db', source='{scratch}/source.db'),
+    backup('{scratch}/scratch.db', source='file:{scratch}/source.db?mode=rwc'),
+    backup('{scratch}/scratch.db', source=SOURCE + '&vfs=unix-dotfile'),
+    backup('{scratch}/scratch.db', source="'file:{main}/data/fixture.db?immutable=1&mode=ro'"),
+    # an option word in the source slot leaves no positional command, so
+    # sqlite3 would read commands from stdin again
+    *[backup('{scratch}/scratch.db', source=word, options=options)
+      for word in ('-cmd', '-readonly', '-init', '-A', '-interactive')
+      for options in ('-init /dev/null', '-init /dev/null -readonly')],
+])
+def test_sqlite_refuses_every_other_invocation(role, command):
+    with pytest.raises(role[0].Refused):
+        check(role, command)
+
+
+@pytest.mark.skipif(shutil.which('sqlite3') is None, reason='sqlite3 CLI not installed')
+def test_the_admitted_copy_relies_on_real_sqlite3_behaviour(tmp_path):
+    # The whitelist rests on three CLI facts: the copy keeps a committed row that
+    # is still in the WAL, a positional command means stdin is never read, and
+    # -readonly never creates a source even when the URI has lost its mode=ro.
+    import sqlite3
+
+    source, copy, marker = tmp_path / 'source.db', tmp_path / 'scratch.db', tmp_path / 'stdin-ran'
+    writer = sqlite3.connect(source)
+    writer.execute('PRAGMA journal_mode=WAL')
+    writer.execute('PRAGMA wal_autocheckpoint=0')
+    writer.execute('CREATE TABLE fixture(value)')
+    writer.execute('INSERT INTO fixture VALUES (42)')
+    writer.commit()
+    try:
+        subprocess.run(
+            ['sqlite3', '-init', '/dev/null', '-readonly', f'file:{source}?mode=ro', f'.backup {copy}'],
+            input=f'.shell touch {marker}\n', text=True, check=True, timeout=60,
+        )
+    finally:
+        writer.close()
+    assert not marker.exists(), 'sqlite3 read commands from stdin despite a positional command'
+    with sqlite3.connect(copy) as copied:
+        assert copied.execute('SELECT value FROM fixture').fetchall() == [(42,)]
+    # Control: with an option word in the source slot there is no positional
+    # command, and sqlite3 runs what stdin feeds it (why that slot is a URI).
+    subprocess.run(
+        ['sqlite3', '-init', '/dev/null', '-readonly', '-cmd', f'.backup {tmp_path / "other.db"}'],
+        input=f'.shell touch {marker}\n', text=True, timeout=60, cwd=tmp_path,
+    )
+    assert marker.exists(), 'control: stdin was not read without a positional command'
+    missing = tmp_path / 'missing.db'
+    subprocess.run(['sqlite3', '-init', '/dev/null', '-readonly', f'file:{missing}', f'.backup {tmp_path / "m.db"}'],
+                   text=True, timeout=60, capture_output=True)
+    assert not missing.exists(), 'sqlite3 -readonly created a missing source'
+    subprocess.run(['sqlite3', '-init', '/dev/null', f'file:{missing}', f'.backup {tmp_path / "m.db"}'],
+                   text=True, timeout=60, capture_output=True)
+    assert missing.exists(), 'control: a URI without mode=ro creates its source'
+
+
 @pytest.mark.parametrize(('command', 'anchor'), [
     ('bash -c "git commit -m fixture"', 'scratch'),
     ('bash -c "cd {main}"; git commit -m fixture', 'scratch'),
@@ -407,7 +520,6 @@ def test_context_and_option_boundary_denials(role, command, anchor):
     ('curl -d fixture=one -G http://localhost:5000/fixture', 'main'),
     ('curl -XPOST -XGET http://localhost:5000/fixture', 'main'),
     ('curl -H "X-Fixture: -XPOST" http://localhost:5000/fixture', 'main'),
-    ('sqlite3 -readonly file:{main}/data/fixture.db?mode=ro -cmd "select 1" "select 2"', 'main'),
     ('python -W -m fixture.py -m genesis restore', 'main'),
     ('python -c "print(1)" -m genesis restore', 'main'),
     ('bash -n scripts/update.sh', 'main'),
@@ -468,8 +580,9 @@ def test_process_selector_uses_actual_procps_for_owned_child(process_module):
     ('git push', False, 'publishing code is prohibited'),
     ('gh pr comment 1 --body fixture', False, 'privacy-scanned filer'),
     ('echo fixture > {runtime}/data/fixture.db', False, 'protected or unresolved path'),
-    ('sqlite3 {runtime}/data/fixture.db "select 1"', False, 'mode=ro'),
-    ('sqlite3 file:{runtime}/data/fixture.db?mode=ro "select 1"', True, ''),
+    ("sqlite3 -init /dev/null -readonly {runtime}/data/fixture.db '.backup {scratch}/scratch.db'", False, 'mode=ro'),
+    ("sqlite3 -init /dev/null -readonly file:{runtime}/data/fixture.db?mode=ro '.backup {scratch}/scratch.db'", True, ''),
+    ('sqlite3 file:{runtime}/data/fixture.db?mode=ro "select 1"', False, 'genesis db query'),
 ])
 def test_real_role_cli_uses_copied_source_and_never_executes_payload(tmp_path, body, allowed, reason):
     import json
@@ -499,8 +612,7 @@ def test_real_role_cli_uses_copied_source_and_never_executes_payload(tmp_path, b
     'read HOME', 'mapfile HOME', 'readarray HOME', 'getopts x HOME -x', 'eval "HOME={main}"',
     'declare -n alias=HOME; printf -v alias {main}',
 ])
-@pytest.mark.parametrize('consumer', ['true > ~/README', 'git -C ~ commit',
-                                     'sqlite3 ~/data/fixture.db "select 1"'])
+@pytest.mark.parametrize('consumer', ['true > ~/README', 'git -C ~ commit'])
 def test_all_persistent_home_producers_invalidate_every_home_sensitive_consumer(role, producer, consumer):
     with pytest.raises(role[0].Refused):
         check(role, producer + '; ' + consumer, 'scratch')
@@ -543,7 +655,7 @@ def test_static_store_root_symlinks_retain_the_sqlite_boundary(role, tmp_path, r
     alias.symlink_to(store, target_is_directory=True)
     target = (alias if spelling == 'alias' else store) / 'fixture.db'
     database = 'file:' + str(target) + '?mode=ro' if readonly else str(target)
-    command = 'sqlite3 ' + shlex.quote(database) + ' "select 1"'
+    command = copy_from(shlex.quote(database))
     if readonly:
         check(role, command)
     else:
@@ -588,7 +700,7 @@ def test_protected_file_symlink_cannot_lose_its_logical_identity(role, tmp_path,
         check(role, command)
     if kind == 'data':
         with pytest.raises(module.Refused):
-            check(role, 'sqlite3 ' + shlex.quote(str(target)) + ' "select 1"')
+            check(role, copy_from(shlex.quote(str(target))))
     assert external.read_text() == 'retained owned fixture'
 
 
@@ -602,7 +714,7 @@ def test_ordinary_scratch_symlink_and_protected_readonly_database_remain_allowed
     target = paths['main'] / 'data/fixture.db'
     target.parent.mkdir()
     target.symlink_to(external)
-    check(role, 'sqlite3 ' + shlex.quote('file:' + str(target) + '?mode=ro') + ' "select 1"')
+    check(role, copy_from(shlex.quote('file:' + str(target) + '?mode=ro')))
     assert external.read_text() == 'retained owned fixture'
 
 
@@ -614,7 +726,7 @@ def test_sqlite_file_alias_keeps_the_protected_database_identity(role, tmp_path)
     target.parent.mkdir()
     target.symlink_to(external)
     with pytest.raises(module.Refused):
-        check(role, 'sqlite3 ' + shlex.quote(str(target)) + ' "select 1"')
+        check(role, copy_from(shlex.quote(str(target))))
 
 
 @pytest.mark.parametrize('spelling', ['../scratch/fixture', '{home}/.codex/../tmp/validator/fixture'])
@@ -630,7 +742,7 @@ def test_sqlite_parent_components_can_leave_an_ordinary_protected_directory(role
     _, paths = role
     root = paths['main'] / 'data' if root_name == 'data' else paths['home'] / '.genesis'
     root.mkdir()
-    check(role, 'sqlite3 ' + shlex.quote(str(root / '../ordinary.db')) + ' "select 1"')
+    check(role, copy_from(shlex.quote('file:' + str(root / '../ordinary.db') + '?mode=ro')))
 
 
 @pytest.mark.parametrize('client', ['output', 'sqlite'])
@@ -640,8 +752,9 @@ def test_symlink_parent_components_keep_the_original_canonical_destination(role,
     nested.mkdir(parents=True)
     alias = paths['scratch'] / 'alias'
     alias.symlink_to(nested, target_is_directory=True)
-    target = shlex.quote(str(alias / '../fixture.db'))
-    command = 'true > ' + target if client == 'output' else 'sqlite3 ' + target + ' "select 1"'
+    target = str(alias / '../fixture.db')
+    # sqlite3's destination is its one written path, checked like a redirect
+    command = 'true > ' + shlex.quote(target) if client == 'output' else backup(target)
     with pytest.raises(module.Refused):
         check(role, command)
 
