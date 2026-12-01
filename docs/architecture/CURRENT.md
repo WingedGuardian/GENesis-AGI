@@ -4184,7 +4184,7 @@ Self-improvement loops and the instrumentation that keeps them honest.
 ```yaml subsystem-map
 entry: learning-evaluation
 modules: [learning, eval, experimentation, feedback, calibration, ledger, transcript_analytics]
-verified: 3f70a665b 2026-11-15
+verified: 242ea4a32 2026-11-30
 ```
 
 - **eval/ego_runtime**: opt-in canonical proposal-operation probes using fresh
@@ -4225,6 +4225,8 @@ verified: 3f70a665b 2026-11-15
   SQL, disposable cache building and independent live/cache verification. The
   canonical configuration defaults off and accepts the existing private overlay;
   default paths follow the canonical runtime homes while explicit paths win.
+  Timer ingest defers a missing default projects directory only after
+  confirming an absent or empty store under the writer lock.
   Status reads confined snapshot metadata and reports individual source stat or
   fingerprint errors while continuing; bounded SQL previews and streaming CSV
   preserve full query counts without retaining every result row in Python.
