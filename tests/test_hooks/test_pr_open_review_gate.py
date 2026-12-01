@@ -1898,3 +1898,32 @@ def test_a_read_that_blocks_past_the_budget_is_stopped(box):
     )
     assert time.monotonic() - started < 15, "the alarm did not stop the blocked read"
     assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+
+# --- #5215: the push guard's required first-push shape keeps the body readable ---
+
+PUSHED = 'git push -u origin HEAD && gh pr create --title "t" --body-file body.md'
+
+
+def test_a_first_push_create_with_the_matching_spec_line_opens(box):
+    """The push guard requires a first push to open its PR in the same command; the
+    plain push before the create must not make its body file unreadable."""
+    _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
+    (box.wt / "body.md").write_text("What.\n\nSpec: x-design.md\n")
+    done = _srun(box, PUSHED)
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_first_push_create_naming_another_spec_is_refused(box):
+    _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
+    (box.wt / "body.md").write_text("What.\n\nSpec: y-design.md\n")
+    done = _srun(box, PUSHED)
+    assert done.returncode == 2, done.stderr
+    assert "could not read the PR body" not in done.stderr, done.stderr
+
+
+def test_a_push_to_another_remote_leaves_the_body_unread(box):
+    _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
+    (box.wt / "body.md").write_text("What.\n\nSpec: x-design.md\n")
+    done = _srun(box, PUSHED.replace("origin HEAD", "upstream HEAD"))
+    assert done.returncode == 2 and "could not read the PR body" in done.stderr, done.stderr
