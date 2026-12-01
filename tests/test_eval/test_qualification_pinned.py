@@ -11,11 +11,12 @@ import httpx
 import litellm
 import pytest
 
-from genesis.eval.qualification import corpus, pinned, run
+from genesis.eval.qualification import corpus, pinned, preflight, run
 from genesis.eval.qualification.__main__ import main
 from genesis.eval.qualification.accounting import Journal
 from genesis.eval.qualification.evidence import Incomplete
 from tests.test_eval.qualification_fixtures import small_corpus, write_corpus
+from tests.test_eval.qualification_preflight_fixtures import params
 from tests.test_eval.qualification_runner_fixtures import (  # noqa: F401
     LabelGateway,
     finish_acquisition_logging,
@@ -705,11 +706,35 @@ async def test_cli_rerun_after_interruption_stays_stopped(data, monkeypatch, cap
     assert not data.gateway.requests and not data.gateway.key_reads
 
 
+@pytest.mark.parametrize("upstream", ["deepinfra", "DeepInfra/fp8", " deepinfra /turbo"])
+async def test_flash_qualification_rejects_excluded_upstream(data, upstream):
+    other = await instrument(data.temp, copy.deepcopy(data.cases), alias="openrouter-deepseek-flash")
+    settings = {**other.params, "upstream": upstream}
+    with pytest.raises(Incomplete, match="implicit routing parameters"):
+        preflight.parameters(other.alias, settings, other.checked["plan"])
+    with Journal(other.path, other.manifest) as campaign:
+        with pytest.raises(pinned.LocalFailure, match="implicit routing parameters"):
+            pinned.PinnedRouter(campaign, alias=other.alias, params=settings, dispatch=False)
+
+
+def test_flash_preflight_allows_only_the_shipped_provider_default():
+    alias = "openrouter-deepseek-flash"
+    settings = params()
+    config = pinned.routing()
+    assert preflight.parameters(alias, settings, {}, config=config) == settings
+    provider = config.providers[alias]
+    config.providers[alias] = dataclasses.replace(
+        provider, params={**provider.params, "temperature": 0.0},
+    )
+    with pytest.raises(Incomplete, match="implicit routing parameters"):
+        preflight.parameters(alias, settings, {}, config=config)
+
+
 async def test_cli_report_against_pairs_two_aliases(data, monkeypatch, capsys):
     # Independent directories and frozen model identity, not two aliases in one Journal.
     other = await instrument(data.temp, copy.deepcopy(data.cases), alias="openrouter-deepseek-flash")
     other.path = data.temp / "flash-campaign"
-    assert other.manifest["binding"]["transports"][other.alias]["model"] == "deepseek/deepseek-v4.1-flash"
+    assert other.manifest["binding"]["transports"][other.alias]["model"] == "deepseek/deepseek-v4.1-flash-1017"
     records = []
     for item in (data, other):
         item.gateway = LabelGateway(item)

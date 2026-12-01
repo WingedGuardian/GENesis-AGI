@@ -4801,6 +4801,9 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **DeepSeek V4.1 Flash 1017**: the native `deepseek-flash` alias already resolves
+  to 1017. The OpenRouter rung explicitly pins the same revision and excludes
+  DeepInfra text-inference endpoints. Chain order and membership are unchanged.
 - **litellm loads on first use, not on import** (#3558): `litellm_delegate`
   imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
   worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing

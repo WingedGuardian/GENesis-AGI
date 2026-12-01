@@ -22,7 +22,7 @@ def test_full_pro_pair_binds_distinct_models_and_every_coordinate(plan):
     manifests = execution.validate(plan.value, plan.consent, plan.checked)
     assert tuple(manifests) == (PRO, FLASH)
     assert [plan.checked["models"][a] for a in manifests] == [
-        "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash-1017",
     ]
     assert all(len(m["attempts"]) == 2250 for m in manifests.values())
     assert all(m["binding"]["operating_plan_hash"] == digest(before)
