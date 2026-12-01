@@ -183,8 +183,12 @@ def config_files():
 
 
 def _layer_name(name: str) -> str | None:
-    """*name* when it is a LAYER identity file (CONVERSATION.md, STEERING.md)."""
-    return name if identity_paths.POLICY.get(name) == identity_paths.LAYER else None
+    """The resolver's own key for *name* when it is a LAYER identity file
+    (CONVERSATION.md, STEERING.md); the request string never reaches a path."""
+    for key, policy in identity_paths.POLICY.items():
+        if key == name and policy == identity_paths.LAYER:
+            return key
+    return None
 
 
 def _misspelled_layer(name: str) -> bool:
@@ -211,7 +215,9 @@ def config_file_content(name: str):
     """
     if _misspelled_layer(name):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
-    if _layer_name(name):
+    layer = _layer_name(name)
+    if layer:
+        name = layer
         try:
             # The non-blocking regular-file reads first, so a symlink or FIFO at
             # the shipped or local path is refused before the resolver opens it.
@@ -266,8 +272,9 @@ def config_file_update(name: str):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
     if name.endswith(".local.md"):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
-    if _layer_name(name):
-        return _save_layer(name, content, data.get("version"))
+    layer = _layer_name(name)
+    if layer:
+        return _save_layer(layer, content, data.get("version"))
 
     target, allowed_dir = _resolve_file_for_write(name)
 
@@ -318,8 +325,9 @@ def _save_layer(name: str, content: str, version: object):
                 return jsonify({
                     "error": f"{name} changed since you opened it; reload it and edit again",
                 }), 409
+            pinned = existing is not None and identity_paths.is_replace(existing)
             try:
-                layer = identity_paths.layer_for(name, default, content)
+                layer = identity_paths.layer_for(name, default, content, pinned=pinned)
             except ValueError:
                 return jsonify({
                     "error": f"an empty {name} would drop every shipped line; remove text selectively",

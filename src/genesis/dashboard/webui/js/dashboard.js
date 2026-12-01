@@ -3878,6 +3878,8 @@
         },
 
         async openConfigFile(file) {
+          // Only the newest open may fill the modal: responses can arrive out of order.
+          const seq = this._configOpenSeq = (this._configOpenSeq || 0) + 1;
           const sameFile = this.configModal.loadedName === file.name;
           this.configModal.open = true;
           this.configModal.name = file.name;
@@ -3894,8 +3896,10 @@
           this.startModalFetch("configModal");
           try {
             const resp = await fetchApi(`/api/genesis/config-files/${file.name.split('/').map(encodeURIComponent).join('/')}`);
+            if (seq !== this._configOpenSeq) return;
             if (resp?.ok) {
               const data = await resp.json();
+              if (seq !== this._configOpenSeq) return;
               this.configModal.content = data.content || "(empty file)";
               // A layered identity file (CONVERSATION/STEERING) carries a version
               // that a save sends back, so a stale save is refused, not merged.
@@ -3908,7 +3912,7 @@
               this.failModalFetch("configModal", "Config file unavailable");
             }
           } catch (e) {
-            this.failModalFetch("configModal", "Config file unavailable");
+            if (seq === this._configOpenSeq) this.failModalFetch("configModal", "Config file unavailable");
           }
         },
 
@@ -3933,6 +3937,10 @@
 
         async saveConfigFile() {
           if (!this._configEditor || this.configModal.saving) return;
+          // The editor this save came from: a response that arrives after the
+          // modal was closed or reopened (even on the same file) must not touch
+          // the new editor's text, version or state.
+          const editor = this._configEditor;
           this.configModal.saving = true;
           this.configModal.saveMessage = null;
           this.configModal.saveError = null;
@@ -3943,15 +3951,17 @@
               { method: "PUT", headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({content, version: this.configModal.version}) }
             );
+            if (this._configEditor !== editor) return;
             if (resp?.ok) {
               const saved = await resp.json().catch(() => ({}));
+              if (this._configEditor !== editor) return;
               this.configModal.version = saved.version || null;
               const resolved = typeof saved.content === "string" ? saved.content : content;
               this.configModal.content = resolved;
-              if (this._configEditor.getValue() === content) {
+              if (editor.getValue() === content) {
                 // A layered file comes back as it now resolves (the resolver may
                 // add a `---` before the added text); show that, not what was typed.
-                if (resolved !== content) this._configEditor.setValue(resolved, -1);
+                if (resolved !== content) editor.setValue(resolved, -1);
                 this.configModal.dirty = false;
               } else {
                 // Typed while the save was pending: keep it, and keep it unsaved.
@@ -3967,9 +3977,9 @@
               this.configModal.saveError = data.error || "Save failed";
             }
           } catch (e) {
-            this.configModal.saveError = "Save failed";
+            if (this._configEditor === editor) this.configModal.saveError = "Save failed";
           } finally {
-            this.configModal.saving = false;
+            if (this._configEditor === editor) this.configModal.saving = false;
           }
         },
 
@@ -3996,6 +4006,8 @@
         async closeConfigModal() {
           if (this.configModal.dirty && !(await this.showConfirm("Discard Changes", "You have unsaved changes. Discard?"))) return;
           if (this._configEditor) { this._configEditor.destroy(); this._configEditor = null; }
+          this._configOpenSeq = (this._configOpenSeq || 0) + 1;
+          this.configModal.saving = false;
           this.configModal.open = false;
           this.configModal.dirty = false;
         },

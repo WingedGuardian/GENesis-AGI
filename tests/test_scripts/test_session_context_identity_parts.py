@@ -179,3 +179,43 @@ def test_a_decode_error_names_the_file_that_failed(monkeypatch, capsys, tmp_path
     out = _direct_part(monkeypatch, capsys, ident, part)
     assert f"`{bad}` could not be read" in out, out[-600:]
     assert f"Read {ident / bad} directly" in out
+
+
+@pytest.mark.parametrize(
+    ("fifo", "bad_utf8"),
+    [
+        ("STEERING.local.md", None),
+        ("STEERING.md", None),
+        ("STEERING.md", "STEERING.local.md"),
+    ],
+)
+def test_a_fifo_identity_file_gets_a_named_alert_without_hanging(monkeypatch, capsys, tmp_path, fifo, bad_utf8):
+    """The resolver refuses a FIFO without blocking; the alert must then name it
+    from the error instead of searching, which would open the FIFO and hang."""
+    import signal
+
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    for name in ("STEERING.md", "STEERING.local.md"):
+        if name not in (fifo, bad_utf8):
+            (ident / name).write_text("---\n\nrule\n")
+    os.mkfifo(ident / fifo)
+    if bad_utf8:
+        (ident / bad_utf8).write_bytes(b"rule \xff\xfe\n")
+
+    class Hung(BaseException):
+        """Not an OSError: the hook's own `except OSError` must not swallow it."""
+
+    def hung(*_):
+        raise Hung("the hook blocked on a FIFO")
+
+    old = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(10)
+    try:
+        out = _direct_part(monkeypatch, capsys, ident, "steering")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    named = bad_utf8 or fifo
+    assert f"`{named}` could not be read" in out, out[-600:]
+    assert f"Read {ident / named} directly" in out

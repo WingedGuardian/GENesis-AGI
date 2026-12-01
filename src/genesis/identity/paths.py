@@ -72,13 +72,20 @@ def _read_bytes(path: Path, flags: int) -> bytes:
         if stat.S_ISDIR(mode):
             raise IsADirectoryError(errno.EISDIR, "Is a directory", str(path))
         if not stat.S_ISREG(mode):
-            raise OSError(f"{path} is not a regular file")
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
         handle = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
-    with handle:
-        return handle.read()
+    try:
+        with handle:
+            return handle.read()
+    except OSError as exc:
+        # Every error names its file: a caller that has to search for the bad
+        # one may block on the very FIFO that raised.
+        if exc.filename is None:
+            exc.filename = str(path)
+        raise
 
 
 def _read_text(path: Path) -> str:
@@ -86,14 +93,22 @@ def _read_text(path: Path) -> str:
     as LF), opened without blocking: a FIFO or other non-file raises OSError
     instead of hanging the reader (the reflection bridge calls this inside the
     event loop). Symlinks are followed, as before."""
-    text = _read_bytes(path, 0).decode("utf-8")
+    try:
+        text = _read_bytes(path, 0).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        exc.filename = str(path)  # see _read_bytes: callers name the file from it
+        raise
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def is_replace(text: str) -> bool:
+    """Whether a local layer's *text* opens with the replace marker (BOM ignored)."""
+    return text.lstrip("\ufeff").partition("\n")[0].strip() == REPLACE_MARKER
+
+
 def _replaces(local: Path) -> bool:
-    """Whether *local* opens with the replace marker (first line, BOM ignored)."""
-    first = _read_text(local).partition("\n")[0]
-    return first.lstrip("\ufeff").strip() == REPLACE_MARKER
+    """Whether the file *local* is a replace layer."""
+    return is_replace(_read_text(local))
 
 
 def effective_sources(name: str, identity_dir: Path) -> list[Path]:
@@ -127,7 +142,7 @@ def read_identity(name: str, identity_dir: Path) -> str | None:
     local = _read_text(found[-1])
     # Under a replace layer the shipped file is never opened: it may be
     # unreadable, and its text is not in force.
-    replace = local.lstrip("\ufeff").partition("\n")[0].strip() == REPLACE_MARKER
+    replace = is_replace(local)
     default = None if len(found) == 1 else ("" if replace else _read_text(found[0]))
     return compose(name, default, local)
 
@@ -163,7 +178,7 @@ def compose(name: str, default: str | None, local: str | None) -> str | None:
     return default.rstrip() + sep + body + "\n"
 
 
-def layer_for(name: str, default: str | None, effective: str) -> str:
+def layer_for(name: str, default: str | None, effective: str, *, pinned: bool = False) -> str:
     """The local-layer text that makes *name* resolve to *effective*.
 
     An edit that only adds after the shipped text becomes an append layer, so
@@ -172,18 +187,26 @@ def layer_for(name: str, default: str | None, effective: str) -> str:
     shown it, is dropped first, and CRLF or a BOM is normalized. Text equal to
     the shipped file gives "". Empty text over a shipped file raises
     ValueError: an empty replace layer would drop every shipped line.
+
+    *pinned* (the existing layer is a replace layer) keeps a replace a replace
+    while the edit still opens with the replace note, as the reader was shown
+    it: an unchanged save never lets shipped changes back in. Deleting the
+    note is how the owner turns the pin off.
     """
     effective = effective.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     note = _replace_note(name)
-    if effective.startswith(note):
+    kept_note = effective.startswith(note)
+    if kept_note:
         effective = effective[len(note):].lstrip("\n")
     if default is None:
         return effective
     default = default.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    if effective.strip() == default.strip():
-        return ""
     if not effective.strip():
         raise ValueError(f"an empty {name} would drop every shipped line; remove text selectively")
+    if pinned and kept_note:
+        return f"{REPLACE_MARKER}\n{effective}"
+    if effective.strip() == default.strip():
+        return ""
     # An append: every shipped line unchanged (trailing whitespace aside), then
     # new lines after it. A `---` the owner typed before the addition, however
     # it is spaced or indented, is the separator the resolver adds anyway.

@@ -73,3 +73,63 @@ def test_edits_typed_while_a_save_is_pending_survive_it():
     assert result["keptDirty"] is True
     assert result["shown"] == "shipped\n\n---\n\ntyped"
     assert result["shownDirty"] is False
+
+
+_STALE_HARNESS = r"""
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const pending = [];
+globalThis.fetchApi = () => new Promise(r => pending.push(r));
+globalThis.requestAnimationFrame = () => {};
+const editorOf = v => ({value: v, getValue() { return this.value; }, setValue(x) { this.value = x; }});
+const store = {
+  _configEditor: editorOf("steering text"),
+  configModal: {name: "STEERING.md", saving: false, version: "s1", dirty: true, content: "",
+                loadedName: "STEERING.md", saveMessage: null, saveError: null, open: true},
+  resetModalFetch() {}, startModalFetch() {}, finishModalFetch() {}, failModalFetch() {},
+  _initConfigEditor() {},
+};
+store.saveConfigFile = new AsyncFunction(SAVE).bind(store);
+store.openConfigFile = new AsyncFunction("file", OPEN).bind(store);
+const ok = body => ({ok: true, json: async () => body});
+const tick = () => new Promise(r => setTimeout(r, 0));
+const out = {};
+(async () => {
+  // A save is pending; the modal is reopened (a new editor) on another file.
+  const save = store.saveConfigFile(); await tick();
+  store._configEditor = editorOf("conversation text");
+  store.configModal.name = "CONVERSATION.md"; store.configModal.version = "c1";
+  pending.shift()(ok({version: "s2", content: "steering resolved"})); await save;
+  out.version = store.configModal.version;
+  out.editor = store._configEditor.value;
+  // Two opens answered out of order: the newest one wins.
+  const a = store.openConfigFile({name: "A.yaml"}); await tick();
+  const b = store.openConfigFile({name: "B.yaml"}); await tick();
+  const [ra, rb] = pending.splice(0, 2);
+  rb(ok({content: "B text", version: null, syntax: "yaml"})); await b;
+  ra(ok({content: "A text", version: null, syntax: "yaml"})); await a;
+  out.opened = [store.configModal.loadedName, store.configModal.content];
+  console.log(JSON.stringify(out));
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+
+
+def _body_of(signature: str) -> str:
+    source = _SOURCE.read_text()
+    start = source.index(signature) + len(signature)
+    return source[start : source.index("\n        },", start)]
+
+
+def test_a_late_response_never_touches_another_editor_or_file():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    script = (
+        f"const SAVE = {json.dumps(_body())};\n"
+        f"const OPEN = {json.dumps(_body_of('async openConfigFile(file) {'))};\n" + _STALE_HARNESS
+    )
+    ran = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    assert ran.returncode == 0, ran.stderr
+    result = json.loads(ran.stdout)
+    assert result["version"] == "c1"
+    assert result["editor"] == "conversation text"
+    assert result["opened"] == ["B.yaml", "B text"]
