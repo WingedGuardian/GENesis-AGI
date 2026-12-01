@@ -383,7 +383,11 @@ def _candidate_key(pr: dict, now: datetime | None = None) -> tuple:
 def _comment_heading(body: object, heading: str) -> bool:
     if not isinstance(body, str):
         return False
-    first = body.lstrip().splitlines()[0] if body.lstrip() else ""
+    text = body.lstrip()
+    lines = text.splitlines()
+    if lines and lines[0].strip().lower() == "(aside)":
+        text = "\n".join(lines[1:]).lstrip()
+    first = text.splitlines()[0] if text else ""
     return bool(re.match(rf"^{re.escape(heading)}(?:\s|$)", first))
 
 

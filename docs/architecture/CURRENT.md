@@ -3641,6 +3641,19 @@ verified: 41c7343b3 2026-11-15
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
   one is age-based and passive. `session_awareness/repo_pulse*.py`.
+- **PR queue worklist** (#4519; merged, live verification pending): a
+  read-only hourly sweep
+  (`scripts/pr_queue_sweep.py`,
+  `src/genesis/session_awareness/repo_pulse_gh.py::list_queue_prs`,
+  `scripts/systemd/genesis-pr-queue-sweep.service.template`,
+  `scripts/systemd/genesis-pr-queue-sweep.timer.template`, and the persistent
+  timer inventory in `scripts/uninstall.sh`). The closing-session skill treats
+  its cached list as a lead and reruns the guard
+  (`scripts/hooks/git_push_guard.py`, `--check-pr`) before acting. A parked PR
+  needs a maintainer `## Parked` reason and return condition; the list warns
+  when that comment is missing and shows its age when present. The sweep does
+  not auto-wake parked work or write to GitHub. Live install and timer
+  verification remain pending.
 - **Holdout scenarios** (shipped; per-install data, none in the repo): hidden
   exact checks that builders never see, in `$GENESIS_HOME/holdout/HOLDOUT.md`,
   written only by the `holdout-writer` subagent (regression scenarios from

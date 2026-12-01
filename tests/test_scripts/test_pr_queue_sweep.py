@@ -615,6 +615,28 @@ async def test_named_labels_comments_and_parked_warning(tmp_path, monkeypatch):
     assert "parked comment age" in markdown and "no maintainer" in markdown
 
 
+@pytest.mark.asyncio
+async def test_parked_comment_with_aside_is_recognized(tmp_path, monkeypatch):
+    _canonical(monkeypatch)
+    _install_fake_gate(tmp_path, monkeypatch)
+    runner, _ = _runner(
+        [_pr(1, labels=("parked",))],
+        comments={1: [{
+            "authorAssociation": "OWNER",
+            "body": "(aside)\n\n## Parked\nWait",
+            "createdAt": "2026-11-11T00:00:00Z",
+        }]},
+    )
+    root = tmp_path / "state"
+
+    assert await sweep._sweep(root, runner=runner, now=NOW) == 0
+
+    pr = _load(root)["prs"][0]
+    assert pr["state"] == "parked"
+    assert pr["parked_comment_age"] == "2d 12h"
+    assert not any("no maintainer ## Parked comment" in warning for warning in pr["warnings"])
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
