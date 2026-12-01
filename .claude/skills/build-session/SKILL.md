@@ -2132,7 +2132,17 @@ run's verdict names that spec, or a newer run whose prompt names it prints any v
 `CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
 be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
 `--body` with no `$` or backtick). `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming a
+spec owes that spec's verdict and its reports' names, not other specs' (#5229), plus
+everything left by reviews whose prompt names this branch or worktree; only a newer such
+review clears those. A contradiction from a review whose prompt does not name this
+branch (or names a branch with no `/` or `-`) is set aside when the body names another
+spec with a verdict, so in a session that builds several specs, name the branch or
+worktree in every reviewer prompt (the worktree path when the branch or the worktree's
+bare name has neither, and a branch with `/` or `-` from the main checkout). A malformed
+verdict from a review whose prompt names specs holds only creates owing those specs. A body whose `Spec:` lines name several specs owes
+each (a report or plan path on the line is not owed). A body naming no spec still owes
+every tied review. A review whose message
 mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
 run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
 ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the

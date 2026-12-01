@@ -1706,6 +1706,213 @@ class TestSpecCheck:
         _ended(box, "agent-a2", 1_000_001)
         assert _srun(box).returncode == 0
 
+    # #5229: one session building two specs. A body that names its spec owes that
+    # spec's verdict only; another spec's contradiction is not this create's.
+    NAMED_Y = NAMED.replace("x-design", "y-design")
+    CONTRA_Y = CONTRA.replace("x-design", "y-design")
+
+    def _two_specs(self, box):
+        _agent(box, prompt=self.NAMED_Y, text=self.CONTRA_Y, name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+
+    def test_another_specs_contradiction_does_not_hold_a_create_naming_its_own(self, box):
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n\nSpec: x-design.md\n"))
+        assert done.returncode == 0, done.stderr
+
+    def test_a_create_naming_the_contradicted_spec_is_still_held(self, box):
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n\nSpec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_create_naming_no_spec_is_held_by_any_contradiction(self, box):
+        """Leaving the `Spec:` line out must not dodge a contradiction about this branch."""
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+
+    def test_an_unverified_name_holds_only_its_own_spec(self, box):
+        """A review that named another spec's report and printed no verdict leaves that
+        spec unverified, not this one; one that named this spec's report holds it."""
+        folder = "~/.genesis/output/specs"
+        _agent(
+            box, prompt=f"Review against {folder}/y-design.analysis.md", text="DONE", name="agent-y"
+        )
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+        _agent(
+            box,
+            prompt=f"Review against {folder}/x-design.approved.analysis.md",
+            text="DONE",
+            name="agent-r",
+        )
+        _ended(box, "agent-r", 1_000_002)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "x-design.approved.analysis.md" in done.stderr, done.stderr
+        assert "y-design" not in done.stderr, done.stderr
+
+    def test_a_malformed_review_naming_this_branch_and_no_spec_names_the_remedy(self, box):
+        """The malformed form of D2's hold: its first refusal ends with D2's sentence."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _agent(box, prompt="Review the branch feat/x.", text="Spec check: oops", name="agent-m")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-m", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
+    @pytest.mark.parametrize(
+        "body", ["Spec: x-design.md, y-design.md\n", "Spec: x-design.md\nSpec: y-design.md\n"]
+    )
+    def test_a_body_naming_two_specs_owes_both(self, box, body):
+        """A body that declares both X and Y owes Y's contradiction too."""
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, body))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Spec: x-design.md (analysis: x-design.approved.analysis.md)\n",
+            "Spec: x-design.md; plan ~/.claude/plans/foo.md\n",
+        ],
+        ids=["report", "plan"],
+    )
+    def test_a_report_or_plan_on_the_spec_line_is_not_owed(self, box, body):
+        """AM-1: a further `.md` word is owed only when it is a reviewed spec or a spec
+        file, and not a report of a spec already named. The report sits in the spec
+        folder, as an approved report does."""
+        self._two_specs(box)
+        home = box.tmp / "gh"
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "x-design.approved.analysis.md").write_text("# r\n")
+        done = _srun(box, _body_file(box, body), extra_env={"GENESIS_HOME": str(home)})
+        assert done.returncode == 0, done.stderr
+
+    def test_an_unreviewed_spec_file_on_the_spec_line_is_owed(self, box):
+        """AM-1: a further word naming a file in the spec folder is owed even unreviewed."""
+        self._two_specs(box)
+        home = box.tmp / "gh"
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "z-design.md").write_text("# z\n")
+        cmd = _body_file(box, "Spec: x-design.md, z-design.md\n")
+        assert _srun(box, cmd).returncode == 0
+        done = _srun(box, cmd, extra_env={"GENESIS_HOME": str(home)})
+        assert done.returncode == 2 and "Spec: z-design.md" in done.stderr
+
+    def test_a_malformed_review_of_another_spec_does_not_hold_this_one(self, box):
+        """A malformed verdict line from a run whose prompt names spec Y holds a create
+        naming Y (or none), never one naming X. Y's malformed run is the newest: an older
+        one is already cleared by any newer valid verdict, which would test nothing."""
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CONTRADICTS", name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+        for body in ("Spec: y-design.md\n", "What.\n"):
+            done = _srun(box, _body_file(box, body))
+            assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+    def test_a_malformed_review_naming_no_spec_holds_every_create(self, box):
+        _agent(box, prompt="Review the branch.", text="Spec check: CONTRADICTS", name="agent-m")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-m", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+    def test_naming_another_spec_does_not_set_aside_a_contradiction_about_this_branch(self, box):
+        """A CONTRADICTS from a review that named this branch holds the create even when
+        the body names a different, CLEAN spec (a copied or mistaken Spec: line)."""
+        _agent(box, prompt=HERE, text=CONTRA, name="agent-x")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_later_review_not_naming_the_branch_does_not_drop_its_contradiction(self, box):
+        _agent(box, prompt=HERE, text=CONTRA, name="agent-x1")
+        _agent(box, prompt=NAMED, text=CONTRA, name="agent-x2")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        for i, name in enumerate(("agent-x1", "agent-x2", "agent-y")):
+            _ended(box, name, 1_000_000 + i)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+
+    def test_a_malformed_review_naming_this_branch_holds_any_named_spec(self, box):
+        _agent(box, prompt=HERE, text="Spec check: CONTRADICTS", name="agent-x")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "only a newer review whose prompt names this branch" in done.stderr
+
+    def test_only_a_review_naming_this_branch_clears_what_one_left(self, box):
+        """Inside the set of reviews naming this branch, a newer review that does not
+        name it clears nothing (a stated over-hold, owner 2026-12-01); one naming it does."""
+        _agent(box, prompt=HERE, text="DONE", name="agent-x1")
+        _ended(box, "agent-x1", 1_000_000)
+        # The first refusal already names the remedy that clears it (spec D5).
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x2")
+        _ended(box, "agent-x2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+        _agent(box, prompt=HERE, text="Spec check: CLEAN x-design.md", name="agent-x3")
+        _ended(box, "agent-x3", 1_000_002)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+
+    def test_a_review_naming_a_branch_the_here_test_skips_is_a_stated_residual(self, box):
+        """Residual (spec D7): a branch name with no `/` or `-` (`wip`) does not count as
+        naming the branch, so its CONTRADICTS is set aside for a body naming another
+        CLEAN spec. Pinned so a change to the `here` test shows up here."""
+        wt = box.tmp / "worktrees" / "wip"
+        _git(box.main, "worktree", "add", "-q", "-b", "wip", str(wt))
+        _agent(
+            box,
+            prompt=NAMED + " The branch is wip.",
+            text=CONTRA,
+            branch="wip",
+            cwd=wt,
+            name="agent-x",
+        )
+        _agent(
+            box,
+            prompt=self.NAMED_Y,
+            text="Spec check: CLEAN y-design.md",
+            branch="wip",
+            cwd=wt,
+            name="agent-y",
+        )
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"), cwd=wt)
+        assert done.returncode == 0, done.stderr
+
+    def test_a_contradiction_tied_only_by_the_session_branch_is_a_stated_residual(self, box):
+        """Residual (spec D7): a CONTRADICTS from a run that did not name this branch is
+        set aside when the body names another spec whose verdict is CLEAN. Here Y's run is
+        tied only through its directory (the session on the base branch, cwd in the
+        worktree), D7's second tie path; the session-branch tie is pinned above."""
+        _agent(
+            box, prompt=self.NAMED_Y, text=self.CONTRA_Y, branch="main", cwd=box.wt, name="agent-y"
+        )
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        assert _srun(box, _body_file(box, "What.\n")).returncode == 2  # the run is tied
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 0, done.stderr
+
     @pytest.mark.parametrize(
         "line",
         [
