@@ -557,13 +557,23 @@ def validate_preferences(preferences):
     return result
 
 
-def same_bytes(first, second):
+def same_bytes(left, right):
     """Compare validated private plaintexts without inferring source freshness."""
-    with first.open("rb") as left, second.open("rb") as right:
-        while chunk := left.read(64 * 1024):
-            if chunk != right.read(len(chunk)):
-                return False
-        return not right.read(1)
+    while chunk := left.read(64 * 1024):
+        if chunk != right.read(len(chunk)):
+            return False
+    return not right.read(1)
+
+
+def same_legacy_and_v2(legacy, v2):
+    """Compare raw legacy bytes with the member of an already validated archive."""
+    with tarfile.open(v2, "r:") as archive:
+        member = archive.next()
+        for path in legacy:
+            with path.open("rb") as flat, archive.extractfile(member) as captured:
+                if not same_bytes(flat, captured):
+                    return False
+    return True
 
 
 def restore_set(
@@ -630,13 +640,17 @@ def restore_set(
                     if not options:
                         raise ValueError("preferred capture unavailable")
                 legacy = [candidate for candidate in options if candidate[0].startswith("legacy-")]
-                if len(legacy) == 2 and same_bytes(legacy[0][2], legacy[1][2]):
-                    # The encodings have the same decoded bytes. Keep one;
-                    # explicit encoding preferences were already applied above.
-                    options = [candidate for candidate in options if candidate[0] != "legacy-plain"]
-                if len(options) > 1 and any(option[1] is None for option in options):
-                    raise ValueError("incomparable capture freshness; use --transcript-preference "
-                                     "with legacy-plain, legacy-encrypted or v2")
+                if len(options) > 1 and legacy:
+                    v2 = next((candidate for candidate in options if candidate[0] == "v2"), None)
+                    if v2 is None:
+                        with legacy[0][2].open("rb") as first, legacy[1][2].open("rb") as second:
+                            if same_bytes(first, second):
+                                options = [candidate for candidate in options if candidate[0] == "legacy-encrypted"]
+                    elif same_legacy_and_v2((candidate[2] for candidate in legacy), v2[2]):
+                        options = [v2]
+                    if len(options) > 1:
+                        raise ValueError("incomparable capture freshness; use --transcript-preference "
+                                         "with legacy-plain, legacy-encrypted or v2")
                 kind, mtime, plain, name = max(options, key=lambda c: (c[1] or 0, c[0] == "v2"))
                 if kind == "v2":
                     count += int(restore(plain, root, name, force, dry_run))
@@ -665,7 +679,7 @@ def restore_set(
                     finally:
                         Path(stage).unlink(missing_ok=True)
                 count += 1
-            except (OSError, ValueError, OverflowError) as error:
+            except (OSError, ValueError, OverflowError, tarfile.TarError) as error:
                 failures.append(f"{relative}: {error}")
     print(count)
     for failure in failures:

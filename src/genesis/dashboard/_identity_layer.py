@@ -21,9 +21,19 @@ from genesis.identity import paths as identity_paths
 logger = logging.getLogger(__name__)
 
 
+def layer_key(name: str) -> str | None:
+    """The resolver's own key for *name* when it is a LAYER identity file
+    (CONVERSATION.md, STEERING.md): a path is then built from that key, never
+    from the request string."""
+    for key, policy in identity_paths.POLICY.items():
+        if key == name and policy == identity_paths.LAYER:
+            return key
+    return None
+
+
 def is_layer(name: str) -> bool:
     """Whether *name* is a LAYER identity file (CONVERSATION.md, STEERING.md)."""
-    return identity_paths.POLICY.get(name) == identity_paths.LAYER
+    return layer_key(name) is not None
 
 
 def version(text: str | None) -> str:
@@ -66,10 +76,15 @@ def save_layer(
                 return {
                     "error": f"{name} changed since you opened it; reload it and edit again"
                 }, 409
+            # A replace layer stays one while the owner keeps its note (ruling
+            # e35396ac): an unchanged save never lets shipped changes back in.
+            pinned = existing is not None and identity_paths.is_replace(existing)
             try:
-                layer = identity_paths.layer_for(name, default, content)
-            except ValueError as exc:
-                return {"error": str(exc)}, 422
+                layer = identity_paths.layer_for(name, default, content, pinned=pinned)
+            except ValueError:
+                return {
+                    "error": f"an empty {name} would drop every shipped line; remove text selectively",
+                }, 422
             if layer or existing is not None:
                 identity_paths.write_atomic(local, layer)
             saved = identity_paths.read_identity(name, identity_dir)

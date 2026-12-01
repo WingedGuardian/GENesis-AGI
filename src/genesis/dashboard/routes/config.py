@@ -17,6 +17,7 @@ from flask import jsonify, request
 from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard._blueprint import blueprint
 from genesis.env import cc_project_dir
+from genesis.identity import paths as identity_paths
 from genesis.util.resolve import resolve_refusing_loops
 
 logger = logging.getLogger(__name__)
@@ -182,8 +183,9 @@ def config_files():
 
 
 def _layer_name(name: str) -> str | None:
-    """*name* when it is a LAYER identity file (CONVERSATION.md, STEERING.md)."""
-    return name if identity_layer.is_layer(name) else None
+    """The resolver's own key for *name* when it is a LAYER identity file
+    (CONVERSATION.md, STEERING.md); the request string never reaches a path."""
+    return identity_layer.layer_key(name)
 
 
 def _misspelled_layer(name: str) -> bool:
@@ -206,8 +208,9 @@ def config_file_content(name: str):
     """
     if _misspelled_layer(name):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
-    if _layer_name(name):
-        body, status = identity_layer.read_layer(_IDENTITY_DIR, name)
+    layer = _layer_name(name)
+    if layer:
+        body, status = identity_layer.read_layer(_IDENTITY_DIR, layer)
         if status == 200:
             body["syntax"] = "markdown"
         return jsonify(body), status
@@ -247,8 +250,9 @@ def config_file_update(name: str):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
     if name.endswith(".local.md"):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
-    if _layer_name(name):
-        body, status = identity_layer.save_layer(_IDENTITY_DIR, name, content, data.get("version"))
+    layer = _layer_name(name)
+    if layer:
+        body, status = identity_layer.save_layer(_IDENTITY_DIR, layer, content, data.get("version"))
         return jsonify(body), status
 
     target, allowed_dir = _resolve_file_for_write(name)
@@ -355,6 +359,8 @@ def _resolve_file(name: str) -> tuple[Path | None, str]:
         if not search_dir.is_dir():
             continue
         for p in search_dir.rglob(basename):
+            if identity_paths.STAGING_DIR in p.relative_to(search_dir).parts:
+                continue  # write_atomic's private scratch, never a file to open
             if p.is_file() and p.name == basename and p.resolve().is_relative_to(search_dir.resolve()):
                 return p, "markdown"
 

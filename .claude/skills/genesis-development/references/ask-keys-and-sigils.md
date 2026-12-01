@@ -5,6 +5,17 @@
   `hooks.asks` setting changes that. It is logged and refused in a dispatched session.
   What satisfies the gate without it: build-session, "a PR opens only after an
   independent review".
+- **`# departure-approved` opens a PR whose spec-named review ended
+  `Spec check: CONTRADICTS`, on the owner's yes to a question prompt.** Also a sigil,
+  read by the same gate; logged and refused in a dispatched session. It combines with
+  the other as one run (`# pr-review-waived departure-approved`). It is also needed when
+  the session's records could not be read in time (together with `# pr-review-waived`), and
+  for a create the gate could not judge whose body's spec ended CONTRADICTS;
+  `# pr-review-waived` alone is never enough there. It clears nothing else: an unreadable
+  verdict, a `Spec:` line with no verdict, or a review whose message mentions
+  `Spec check:` but does not end on a valid verdict clears only with a reviewer run that
+  prints one, and an unreadable body only by passing it with `--body-file` or a quoted
+  heredoc.
 - **A BLOCKED Bash call runs NOTHING** — including earlier `&&` segments and
   heredocs. If `mark && commit` is blocked, the `mark` did not happen either.
   Run gate-adjacent steps as separate calls.

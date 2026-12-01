@@ -47,6 +47,37 @@ nine answers are there. Another wording that admits no citation, such as
 `none — new behaviour`, is not read as one (owner ruling 2026-11-15): only the
 word the form names.
 
+**An issue opens with a summary** (owner, 2026-11-20). Before its premise section,
+the body says in plain words what is wrong or wanted, who or what it affects, and
+what fixing it looks like. The form is supporting material for that summary, not a
+replacement for it: a body that is only the form leaves out whatever the form has no
+slot for, and readers skip what is not in the fixed shape. The pre-filing hook
+(`scripts/hooks/issue_premise_gate.py`) refuses a body with fewer than 200
+characters of prose before its `## Premise checks` or `## Verification` section;
+headings are not counted, so a `## Summary` heading over the paragraph is fine, and
+text after the form does not count. The server label job applies the same rule as
+the `summary-missing` label: added to an issue created from 2026-11-28 that lacks a
+summary (bug-form reports exempt), and removed once a summary is there.
+
+The shape every issue body takes, in this order:
+
+```markdown
+## Summary
+<what is wrong or wanted, who or what it affects, what fixing it looks like>
+
+## What happens
+<the behaviour, with the command, output and commit; symbols, not line numbers>
+
+## Expected
+<what should happen instead, and where that is stated>
+
+## Premise checks
+1. Observed: ...
+```
+
+The narrative sections carry what the form has no slot for; the form makes the
+claims checkable.
+
 **Who owes what.** An issue owes the Problem block, and the Change block too if
 any of it is written. A plan, and an issue handed to Devin (`devin-ready`), owe
 all nine. A plan or a PR body whose issue already answers the Problem block may
@@ -82,12 +113,16 @@ that same rule: the PreToolUse hook `scripts/hooks/issue_premise_gate.py` blocks
 create whose body would be labelled, and names the missing answers. It judges only
 a body it can read in full (a `--body` literal with no `$` or backtick, a
 `--body-file` that no earlier step can have written, or the heredoc in
-`-F - <<'EOF'`). Earlier steps are trusted only from a closed list of programs
+`-F - <<'EOF'`). Earlier steps are trusted from a closed list of programs
 that cannot write a file (`cd`, `echo`, `grep`, `true`, `test`, `[`), run directly,
 in a command with no `<(`, no `tee` and no `>` anywhere except the whole tokens
 `2>&1` and `2>/dev/null`; a relative path after a
-`cd` is never read.
-bound for the configured public repo, and passes everything else.
+`cd` is never read. The push guard's first-push step is trusted too: a plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, joined by `&&` straight to the create, with nothing after the
+create, so `git push -u origin HEAD && gh issue create --body-file body.md`
+is judged. The gate judges only a create bound for the configured public repo,
+and passes everything else.
 Dispatched sessions are never blocked.
 
 **A bug report filed before the switch answered different questions.** Its
@@ -147,6 +182,10 @@ and the read-model that produced the design. Hence a separate step, run by someo
 else, that asks a different question.
 
 ## The method
+
+A premise check of a PR built from a spec (its body carries a `Spec:` line)
+reads the spec and its `## Amendments`, not only the PR: the spec is the
+statement of what was asked.
 
 **1. Extract the premises.** State the claims the change DEPENDS ON, as the author
 would state them — from the PR body, the plan file, the commit messages. Usually

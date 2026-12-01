@@ -11,7 +11,13 @@ import pytest
 from genesis.cc.reflection_bridge._bridge import CCReflectionBridge
 from genesis.cc.system_prompt import SystemPromptAssembler
 from genesis.identity.loader import IdentityLoader
-from genesis.identity.paths import POLICY, REPLACE_MARKER, read_identity, sources
+from genesis.identity.paths import (
+    POLICY,
+    REPLACE_MARKER,
+    effective_sources,
+    read_identity,
+    sources,
+)
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -25,26 +31,26 @@ def ident(tmp_path: Path) -> Path:
 
 def test_seed_prefers_the_install_copy_then_the_example(ident):
     assert read_identity("SOUL.md", ident) is None
-    (ident / "SOUL.md.example").write_text("shipped soul\n")
+    (ident / "SOUL.md.example").write_text("shipped soul\n", encoding="utf-8")
     assert read_identity("SOUL.md", ident) == "shipped soul\n"
-    (ident / "SOUL.md").write_text("my soul\n")
+    (ident / "SOUL.md").write_text("my soul\n", encoding="utf-8")
     assert read_identity("SOUL.md", ident) == "my soul\n"
     assert sources("SOUL.md", ident) == [ident / "SOUL.md"]
 
 
 def test_plain_never_falls_back_to_an_example(ident):
-    (ident / "USER.md.example").write_text("template\n")
+    (ident / "USER.md.example").write_text("template\n", encoding="utf-8")
     assert read_identity("USER.md", ident) is None
 
 
 def test_layer_without_a_local_file_is_the_default_verbatim(ident):
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n")
+    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n", encoding="utf-8")
     assert read_identity("STEERING.md", ident) == "# Steering\n\n---\n\nrule one\n"
 
 
 def test_layer_appends_the_local_file_as_a_new_block(ident):
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n")
-    (ident / "STEERING.local.md").write_text("\nrule two\n")
+    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n", encoding="utf-8")
+    (ident / "STEERING.local.md").write_text("\nrule two\n", encoding="utf-8")
     assert (
         read_identity("STEERING.md", ident) == "# Steering\n\n---\n\nrule one\n\n---\n\nrule two\n"
     )
@@ -52,23 +58,25 @@ def test_layer_appends_the_local_file_as_a_new_block(ident):
 
 
 def test_layer_replace_marker_drops_the_default(ident):
-    (ident / "CONVERSATION.md").write_text("shipped\n")
-    (ident / "CONVERSATION.local.md").write_text(f"\ufeff{REPLACE_MARKER}\nmine only\n")
+    (ident / "CONVERSATION.md").write_text("shipped\n", encoding="utf-8")
+    (ident / "CONVERSATION.local.md").write_text(
+        f"\ufeff{REPLACE_MARKER}\nmine only\n", encoding="utf-8"
+    )
     assert read_identity("CONVERSATION.md", ident) == (
         "_[The shipped CONVERSATION.md is replaced by CONVERSATION.local.md.]_\n\nmine only\n"
     )
 
 
 def test_layer_blank_local_file_changes_nothing(ident):
-    (ident / "CONVERSATION.md").write_text("shipped\n")
-    (ident / "CONVERSATION.local.md").write_text("\n  \n")
+    (ident / "CONVERSATION.md").write_text("shipped\n", encoding="utf-8")
+    (ident / "CONVERSATION.local.md").write_text("\n  \n", encoding="utf-8")
     assert read_identity("CONVERSATION.md", ident) == "shipped\n"
 
 
 def test_layer_local_file_alone(ident):
-    (ident / "STEERING.local.md").write_text("rule\n")
+    (ident / "STEERING.local.md").write_text("rule\n", encoding="utf-8")
     assert read_identity("STEERING.md", ident) == "rule\n"
-    (ident / "STEERING.local.md").write_text(f"{REPLACE_MARKER}\nrule\n")
+    (ident / "STEERING.local.md").write_text(f"{REPLACE_MARKER}\nrule\n", encoding="utf-8")
     assert read_identity("STEERING.md", ident) == "rule\n"
 
 
@@ -79,9 +87,9 @@ def test_read_errors_propagate(ident):
 
 
 def test_loader_and_assembler_read_through_the_resolver(ident):
-    (ident / "SOUL.md.example").write_text("shipped soul")
-    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule")
-    (ident / "STEERING.local.md").write_text("local rule")
+    (ident / "SOUL.md.example").write_text("shipped soul", encoding="utf-8")
+    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule", encoding="utf-8")
+    (ident / "STEERING.local.md").write_text("local rule", encoding="utf-8")
     loader = IdentityLoader(ident)
     assert loader.soul() == "shipped soul"
     assert loader.steering_rules() == ["shipped rule", "local rule"]
@@ -90,15 +98,15 @@ def test_loader_and_assembler_read_through_the_resolver(ident):
 
 
 def test_reflection_bridge_reads_through_the_resolver(ident):
-    (ident / "SOUL.md.example").write_text("shipped soul")
-    (ident / "STEERING.local.md").write_text("local rule")
+    (ident / "SOUL.md.example").write_text("shipped soul", encoding="utf-8")
+    (ident / "STEERING.local.md").write_text("local rule", encoding="utf-8")
     block = CCReflectionBridge._load_identity_block(SimpleNamespace(_prompt_dir=ident))
     assert block == "shipped soul\n\nlocal rule"
 
 
 def test_steering_writer_appends_to_the_local_layer(ident):
-    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule\n")
-    (ident / "STEERING.local.md").write_text("local rule\n")
+    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule\n", encoding="utf-8")
+    (ident / "STEERING.local.md").write_text("local rule\n", encoding="utf-8")
     loader = IdentityLoader(ident)
     assert "local rule" in loader.steering()  # cache warmed with the layered text
     loader.add_steering_rule("new rule")
@@ -131,8 +139,14 @@ def _path_builds(tree: ast.AST, names: set[str], skip: set[str]) -> list[int]:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             found = _names_a_file(node.right, names)
         elif isinstance(node, ast.Call):
-            callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            found = callee in {"Path", "joinpath", "open"} and any(_names_a_file(a, names) for a in node.args)
+            callee = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else getattr(node.func, "id", "")
+            )
+            found = callee in {"Path", "joinpath", "open"} and any(
+                _names_a_file(a, names) for a in node.args
+            )
         elif isinstance(node, ast.JoinedStr):
             found = bool(node.values) and _names_a_file(node.values[-1], names)
         else:
@@ -156,7 +170,11 @@ def test_no_reader_builds_a_path_to_a_resolved_file_itself():
         _ROOT / "src/genesis/identity/paths.py",
         _ROOT / "src/genesis/dashboard/routes/config.py",
     }
-    skip_functions: dict[Path, set[str]] = {}
+    # The conversation pointer names CONVERSATION.md when no source exists; it
+    # never reads the file.
+    skip_functions: dict[Path, set[str]] = {
+        _ROOT / "scripts/genesis_session_context.py": {"_conversation_pointer"},
+    }
     offenders = []
     for base in ("src", "scripts"):
         for py in (_ROOT / base).rglob("*.py"):
@@ -175,6 +193,152 @@ def test_a_directory_in_a_files_place_is_unreadable_not_absent(ident):
 
 
 def test_a_bom_only_local_file_is_blank(ident):
-    (ident / "STEERING.md").write_text("shipped\n")
-    (ident / "STEERING.local.md").write_text("﻿\n")
+    (ident / "STEERING.md").write_text("shipped\n", encoding="utf-8")
+    (ident / "STEERING.local.md").write_text("﻿\n", encoding="utf-8")
     assert read_identity("STEERING.md", ident) == "shipped\n"
+
+
+def test_effective_sources_drop_the_file_a_replace_layer_discards(ident):
+    (ident / "CONVERSATION.md").write_text("shipped\n", encoding="utf-8")
+    (ident / "CONVERSATION.local.md").write_text("added\n", encoding="utf-8")
+    assert [p.name for p in effective_sources("CONVERSATION.md", ident)] == [
+        "CONVERSATION.md",
+        "CONVERSATION.local.md",
+    ]
+    (ident / "CONVERSATION.local.md").write_text(
+        "\ufeff" + REPLACE_MARKER + "\nmine\n", encoding="utf-8"
+    )
+    assert [p.name for p in effective_sources("CONVERSATION.md", ident)] == [
+        "CONVERSATION.local.md"
+    ]
+
+
+def test_a_replace_layer_never_reads_the_shipped_file(ident):
+    """An unreadable discarded file cannot block the text that replaces it."""
+    (ident / "STEERING.md").mkdir()  # reading it would raise IsADirectoryError
+    (ident / "STEERING.local.md").write_text(REPLACE_MARKER + "\nmy rules\n", encoding="utf-8")
+    assert read_identity("STEERING.md", ident) == (
+        "_[The shipped STEERING.md is replaced by STEERING.local.md.]_\n\nmy rules\n"
+    )
+    assert [p.name for p in effective_sources("STEERING.md", ident)] == ["STEERING.local.md"]
+
+
+# ── #5046 round 1: layer_for decides an append by structure ─────────────
+
+_SHIPPED = "# Steering\n\nShipped rule.\n"
+
+
+@pytest.mark.parametrize(
+    ("edited", "added"),
+    [
+        ("# Steering\n\nShipped rule.\n---\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.\n---\n\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.\n\n   ---\n\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.  \n\nnew rule\n", "new rule"),
+        ("# Steering\r\rShipped rule.\r\rnew rule\r", "new rule"),
+        ("# Steering\n\nShipped rule.\n\n    code line\n    more code\n", "    code line\n    more code"),
+        ("# Steering\n\nShipped rule.\n\n\tnested item\n", "\tnested item"),
+    ],
+)
+def test_an_addition_after_the_shipped_text_is_an_append(edited, added):
+    from genesis.identity.paths import compose, layer_for
+
+    layer = layer_for("STEERING.md", _SHIPPED, edited)
+    assert not layer.startswith(REPLACE_MARKER), layer
+    assert layer == "---\n\n" + added + "\n"
+    assert compose("STEERING.md", _SHIPPED, layer).endswith(added + "\n")
+
+
+def test_a_change_to_the_shipped_text_is_a_replace():
+    from genesis.identity.paths import layer_for
+
+    layer = layer_for("STEERING.md", _SHIPPED, "# Steering\n\nShipped rule, edited.\n\nnew rule\n")
+    assert layer.startswith(REPLACE_MARKER)
+
+
+def test_compose_keeps_a_hand_written_layers_indentation():
+    from genesis.identity.paths import compose
+
+    out = compose("STEERING.md", _SHIPPED, "\n    code line\n")
+    assert out.endswith("\n    code line\n"), out
+
+
+def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
+    import os
+    import threading
+
+    (ident / "STEERING.md").write_text(_SHIPPED, encoding="utf-8")
+    os.mkfifo(ident / "STEERING.local.md")
+    outcome = []
+
+    def read():
+        try:
+            read_identity("STEERING.md", ident)
+            outcome.append("returned")
+        except OSError:
+            outcome.append("raised")
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert outcome == ["raised"]
+    assert effective_sources("STEERING.md", ident)  # no hang either
+
+
+def test_write_atomic_stages_in_the_private_directory(ident, monkeypatch):
+    import os
+
+    from genesis.identity import paths
+
+    target = ident / "STEERING.local.md"
+    (ident / paths.STAGING_DIR).mkdir(mode=0o700)
+    (ident / paths.STAGING_DIR / "STEERING.local.md.tmp").write_text("left by a killed write")
+    seen = []
+    real = os.replace
+
+    def spy(src, dst):
+        seen.append((Path(src).parent.name, Path(src).name))
+        return real(src, dst)
+
+    monkeypatch.setattr(paths.os, "replace", spy)
+    paths.write_atomic(target, "---\n\nrule\n")
+    assert seen == [(paths.STAGING_DIR, "STEERING.local.md.tmp")]
+    assert target.read_text() == "---\n\nrule\n"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in ident.iterdir()) == [paths.STAGING_DIR, "STEERING.local.md"]
+    assert list((ident / paths.STAGING_DIR).iterdir()) == []
+
+
+def test_write_atomic_refuses_a_symlinked_staging_dir(ident, tmp_path):
+    from genesis.identity import paths
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (ident / paths.STAGING_DIR).symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        paths.write_atomic(ident / "STEERING.local.md", "x")
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_directory_at_a_layer_leaks_no_descriptor(ident):
+    import os
+
+    from genesis.identity.paths import read_regular
+
+    (ident / "STEERING.md").write_text(_SHIPPED, encoding="utf-8")
+    (ident / "STEERING.local.md").mkdir()
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(20):
+        with pytest.raises(OSError):
+            read_identity("STEERING.md", ident)
+        with pytest.raises(OSError):
+            read_regular(ident / "STEERING.local.md")
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_crlf_and_cr_layers_read_as_lf(ident):
+    (ident / "STEERING.md").write_bytes(b"# Steering\r\n\r\nShipped rule.\r\n")
+    (ident / "STEERING.local.md").write_bytes(b"---\r\rlocal rule\r")
+    text = read_identity("STEERING.md", ident)
+    assert "\r" not in text
+    assert text == "# Steering\n\nShipped rule.\n\n---\n\nlocal rule\n"

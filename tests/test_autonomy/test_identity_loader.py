@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -136,11 +137,17 @@ class TestAddSteeringRule:
         (tmp_path / "STEERING.md").write_text("# Steering\n", encoding="utf-8")
         ctx = multiprocessing.get_context("fork")
         procs = [ctx.Process(target=_append_rules, args=(tmp_path, w)) for w in ("a", "b")]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(60)
-        assert [p.exitcode for p in procs] == [0, 0]
+        try:
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(60)
+            assert [p.exitcode for p in procs] == [0, 0]
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(10)
         rules = IdentityLoader(identity_dir=tmp_path).steering_rules()
         assert sorted(rules) == sorted(f"{w}-{i}" for w in ("a", "b") for i in range(40))
 
@@ -169,14 +176,17 @@ class TestAddSteeringRule:
         assert target.read_text(encoding="utf-8") == ""
         assert (loader._dir / "STEERING.local.md").is_symlink()
 
-    def test_failed_write_leaves_no_temp_file(self, loader: IdentityLoader, monkeypatch) -> None:
+    def test_failed_write_raises_and_makes_no_other_file(self, loader: IdentityLoader, monkeypatch) -> None:
+        shipped = (loader._dir / "STEERING.md").read_text(encoding="utf-8")
+
         def boom(*a, **k):
             raise OSError("disk full")
 
-        monkeypatch.setattr("genesis.identity.paths.os.replace", boom)
+        monkeypatch.setattr("genesis.identity.loader.os.write", boom)
         with pytest.raises(OSError):
             loader.add_steering_rule("Never D")
-        assert [p.name for p in loader._dir.iterdir() if "STEERING" in p.name] == ["STEERING.md"]
+        assert {p.name for p in loader._dir.iterdir()} <= {"STEERING.md", "STEERING.local.md", "SOUL.md", "USER.md"}
+        assert (loader._dir / "STEERING.md").read_text(encoding="utf-8") == shipped
 
     def test_oversized_rule_is_refused_not_cut(self, loader: IdentityLoader) -> None:
         long_word = "\u2800".join(["never"] * 200)  # one "word" to str.split()
@@ -217,6 +227,237 @@ class TestAddSteeringRule:
         loader.add_steering_rule("new rule")
         assert loader.steering_rules() == ["my rule", "new rule"]
         assert "replaced by STEERING.local.md" in loader.steering()
+
+    def test_logs_never_carry_the_rule_text(self, loader: IdentityLoader, caplog) -> None:
+        """The rule is private (gitignored, 0600); the journal reaches diagnostics."""
+        caplog.set_level("DEBUG", logger="genesis.identity.loader")
+        loader.add_steering_rule("Never mention PRIVATE-MARKER-1")
+        loader.add_steering_rule("PRIVATE-MARKER-2 " + "x" * 700)  # refused: too long
+        loader.add_steering_rule("# PRIVATE-MARKER-3")  # refused: a heading
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "PRIVATE-MARKER" not in text, text
+        assert "written" in text and "refused" in text
+
+    @pytest.mark.parametrize(("first", "second"), [("report-1.csv", "report-\uff11.csv"), ("x\u00b2", "x2")])
+    def test_compatibility_variants_are_distinct_rules(self, loader: IdentityLoader, first, second) -> None:
+        """NFKC would fold these together and drop the second rule."""
+        assert loader.add_steering_rule(f"Never touch {first}")
+        assert loader.add_steering_rule(f"Never touch {second}")
+
+    def test_canonically_equal_rules_merge(self, loader: IdentityLoader) -> None:
+        assert loader.add_steering_rule("Never say caf\u00e9")
+        assert not loader.add_steering_rule("Never say cafe\u0301")
+
+    @pytest.mark.parametrize(
+        "local",
+        [
+            "Never X\n",  # local-only body, no separator
+            "<!-- genesis: replace -->\nNever X\n",  # hand-written replace layer
+        ],
+    )
+    def test_a_rule_already_in_force_is_not_added_again(self, loader: IdentityLoader, local) -> None:
+        (loader._dir / "STEERING.local.md").write_text(local, encoding="utf-8")
+        assert not loader.add_steering_rule("Never X")
+        assert (loader._dir / "STEERING.local.md").read_text(encoding="utf-8") == local
+
+    def test_a_line_of_a_longer_rule_does_not_block_a_new_rule(self, loader: IdentityLoader) -> None:
+        """A false duplicate would drop the new (here stronger) rule."""
+        (loader._dir / "STEERING.local.md").write_text(
+            "---\n\nNever push to main\nunless the owner approves in chat\n", encoding="utf-8"
+        )
+        assert loader.add_steering_rule("Never push to main")
+
+    def test_an_owner_file_that_looks_like_a_temp_file_is_never_touched(self, loader: IdentityLoader) -> None:
+        mine = loader._dir / ".STEERING.local.md.abcd1234.tmp"
+        mine.write_text("my recovery copy\n", encoding="utf-8")
+        assert loader.add_steering_rule("Fresh rule")
+        assert loader.add_steering_rule("Fresh rule") is False
+        assert mine.read_text(encoding="utf-8") == "my recovery copy\n"
+
+    def test_the_only_file_created_is_the_local_layer_opened_for_append(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No temporary file: one would hold the private rules under a name the
+        repository does not ignore, and the identity backup would list it."""
+        created: list[tuple[str, int]] = []
+        real = os.open
+
+        def spy(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT:
+                created.append((Path(path).name, flags))
+            return real(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr("genesis.identity.loader.os.open", spy)
+        assert loader.add_steering_rule("Appended rule")
+        assert [name for name, _ in created] == ["STEERING.local.md"]
+        assert all(flags & os.O_APPEND for _, flags in created)
+
+    def test_an_owner_save_during_the_write_is_kept(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An editor takes no lock, so its save can land between the writer's read
+        and its write; the append never rewrites the bytes already there."""
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmy rule\n", encoding="utf-8")
+        real = mod.read_identity
+        saved = []
+
+        def save_then_read(*args, **kwargs):
+            if not saved:
+                local.write_text("---\n\nmy rule\n\n---\n\nmy edit, saved mid-write\n", encoding="utf-8")
+                saved.append(True)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(mod, "read_identity", save_then_read)
+        assert loader.add_steering_rule("Captured rule")
+        assert loader.steering_rules()[-3:] == ["my rule", "my edit, saved mid-write", "Captured rule"]
+
+    def test_an_editor_renaming_over_the_file_mid_write_loses_no_rule(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmy rule\n", encoding="utf-8")
+        real = os.fsync
+        calls = []
+
+        def editor_saves_first(fd):
+            if not calls:
+                saved = loader._dir / "editor-save.swp"
+                saved.write_text("---\n\nmy rule\n\n---\n\nedited\n", encoding="utf-8")
+                os.replace(saved, local)
+            calls.append(fd)
+            return real(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", editor_saves_first)
+        assert loader.add_steering_rule("Captured rule")
+        assert len(calls) == 3  # the orphaned file, the new file, the directory
+        assert loader.steering_rules()[-3:] == ["my rule", "edited", "Captured rule"]
+
+    def test_the_separator_follows_a_save_made_after_the_read(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A save with no final newline between the read and the append must not
+        fuse the separator onto the owner's last line."""
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmine\n", encoding="utf-8")
+        real = mod.read_identity
+        saved = []
+
+        def save_then_read(*args, **kwargs):
+            if not saved:
+                local.write_text("---\n\nmine, edited", encoding="utf-8")
+                saved.append(True)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(mod, "read_identity", save_then_read)
+        assert loader.add_steering_rule("Captured rule")
+        assert local.read_text(encoding="utf-8") == "---\n\nmine, edited\n\n---\n\nCaptured rule\n"
+
+    def test_a_separator_padded_with_unicode_spaces_is_neutralized(self, loader: IdentityLoader) -> None:
+        before = len(loader.steering_rules())
+        assert loader.add_steering_rule("Keep A.\n\u00a0---\u3000\nKeep B.")
+        rules = loader.steering_rules()
+        assert len(rules) == before + 1
+        assert rules[-1] == "Keep A.\n—\nKeep B."
+
+    def test_a_rename_over_that_already_holds_the_rule_still_reports_the_write(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmine\n", encoding="utf-8")
+        real = os.fsync
+        calls = []
+
+        def editor_reloads_and_saves(fd):
+            if not calls:
+                saved = loader._dir / "editor-save.swp"
+                saved.write_text("---\n\nmine\n\n---\n\nCaptured rule\n", encoding="utf-8")
+                os.replace(saved, local)
+            calls.append(fd)
+            return real(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", editor_reloads_and_saves)
+        assert loader.add_steering_rule("Captured rule") is True
+        assert loader.steering_rules().count("Captured rule") == 1
+
+    def test_a_file_replaced_on_every_attempt_raises(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmine\n", encoding="utf-8")
+        real = os.fsync
+
+        def editor_always_saves(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                saved = loader._dir / "editor-save.swp"
+                saved.write_text("---\n\nmine\n", encoding="utf-8")
+                os.replace(saved, local)
+            return real(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", editor_always_saves)
+        with pytest.raises(OSError, match="kept being replaced"):
+            loader.add_steering_rule("Captured rule")
+
+    def test_a_write_that_fails_partway_is_taken_back(
+        self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import genesis.identity.loader as mod
+
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmine\n", encoding="utf-8")
+        real = os.write
+        calls = []
+
+        def half_then_full(fd, data):
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real(fd, data[: len(data) // 2])
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(mod.os, "write", half_then_full)
+        with pytest.raises(OSError):
+            loader.add_steering_rule("Never run the migration twice")
+        assert local.read_text(encoding="utf-8") == "---\n\nmine\n"
+
+    def test_short_writes_are_completed(self, loader: IdentityLoader, monkeypatch: pytest.MonkeyPatch) -> None:
+        import genesis.identity.loader as mod
+
+        real = os.write
+        monkeypatch.setattr(mod.os, "write", lambda fd, data: real(fd, data[:5]))
+        assert loader.add_steering_rule("A rule written five bytes at a time")
+        assert loader.steering_rules()[-1] == "A rule written five bytes at a time"
+
+    def test_a_hand_made_local_file_is_made_private(self, loader: IdentityLoader) -> None:
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---\n\nmine\n", encoding="utf-8")
+        local.chmod(0o644)
+        assert loader.add_steering_rule("new")
+        assert local.stat().st_mode & 0o777 == 0o600
+
+    def test_a_separator_with_trailing_spaces_still_bounds_a_duplicate(self, loader: IdentityLoader) -> None:
+        local = loader._dir / "STEERING.local.md"
+        local.write_text("---  \n\nNever force-push\n", encoding="utf-8")
+        assert loader.add_steering_rule("Never force-push") is False
+        assert local.read_text(encoding="utf-8") == "---  \n\nNever force-push\n"
+
+    def test_a_neutralized_separator_keeps_its_blank_lines(self, loader: IdentityLoader) -> None:
+        assert loader.add_steering_rule("Keep A.\n\n---\n\nKeep B.")
+        assert "Keep A.\n\n—\n\nKeep B." in (loader._dir / "STEERING.local.md").read_text(encoding="utf-8")
+
+    def test_appends_after_a_hand_written_file_with_no_final_newline(self, loader: IdentityLoader) -> None:
+        (loader._dir / "STEERING.local.md").write_text("---\n\nmine", encoding="utf-8")
+        assert loader.add_steering_rule("new")
+        assert (loader._dir / "STEERING.local.md").read_text(encoding="utf-8") == "---\n\nmine\n\n---\n\nnew\n"
 
     def test_cache_cleared_after_add(self, loader: IdentityLoader) -> None:
         # Read steering to populate cache

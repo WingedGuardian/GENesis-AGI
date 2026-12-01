@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 import telegram
 
+from genesis.cc.model_names import effort_label, header_text
 from genesis.channels.telegram.transport.send import send_with_client_heal
 
 if TYPE_CHECKING:
@@ -80,6 +81,7 @@ class DraftStreamer:
         throttle_s: float = _DEFAULT_THROTTLE_S,
         prefix: str = "",
         stopping: Callable[[], bool] | None = None,
+        prefix_effort: str = "",
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
@@ -87,6 +89,8 @@ class DraftStreamer:
         self.message_thread_id = message_thread_id
         self.throttle_s = throttle_s
         self._prefix = prefix
+        self._prefix_effort = prefix_effort
+        self._delivered_header = ""  # the header a real message last carried
         # Heal a shutdown-closed send client on draft sends; wired to the
         # adapter's stopping flag by the caller (default: never stopping).
         self._stopping = stopping or (lambda: False)
@@ -131,6 +135,54 @@ class DraftStreamer:
         ephemeral drafts from appearing alongside (or instead of) real messages.
         """
         self._enabled = False
+
+    def set_running_model(self, model_id: str, effort: str | None = None) -> None:
+        """Name the model Claude Code reports it is running in the prefix (#4850).
+
+        The prefix is built from the session row before the turn starts; the row
+        can name a different model than the one that answers. The effort is
+        rechecked for that model (``header_text``): a run handed to a model that
+        takes no effort setting shows none.
+
+        ``effort`` is the effort the run was actually dispatched with, carried
+        on the init event by the invoker (#5151). ``None`` keeps the stored
+        effort — an init that says nothing about effort — while a value,
+        including "", replaces it, so a Haiku run or a roster peer that took
+        no effort does not regain the stored one on retitle.
+        """
+        if effort is not None:
+            self._prefix_effort = effort_label(effort)
+        if self._prefix and model_id:
+            self._prefix = header_text(model_id, self._prefix_effort) or self._prefix
+
+    def show_header(self, model_id: str, effort: str) -> None:
+        """Set the prefix for a run that opens a CC session or hands to a peer.
+
+        It REPLACES any prefix already set (the gap rule's, read from the session
+        row before the turn), taking the effort the run was dispatched with, so a
+        reply still carries one header. ``set_running_model`` then retitles it
+        from the init event.
+        """
+        text = header_text(model_id, effort)
+        if text:
+            self._prefix = text
+            self._prefix_effort = effort_label(effort)
+
+    @property
+    def owed_header(self) -> str:
+        """The header this turn's first model-written message still owes, or "".
+
+        A turn carries its header once, on the first real message the model
+        wrote: an interim progress message when one goes out, otherwise the
+        final reply or a rescue send. ``header_delivered`` settles the debt.
+        A retitle to another model after that (a failover peer's init) owes a
+        new header: the reply it writes must name the peer.
+        """
+        return "" if self._prefix == self._delivered_header else self._prefix
+
+    def header_delivered(self, header: str) -> None:
+        """A real message carrying ``header`` reached the chat."""
+        self._delivered_header = header
 
     @property
     def any_draft_sent(self) -> bool:

@@ -149,6 +149,44 @@ The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
 
+**Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
+pytest-rerunfailures, pinned beside xdist). The forced count outranks any
+`@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
+that fails and then passes does not fail the run, but it is never silent:
+
+- A change's own test files get no retry at all. The `test` job's "List the
+  change's test files" step lists every `.py` file the change touches (from
+  the base `collected-floor` uses, failing closed where it does), and the run
+  passes each to `--rerun-exclude-path`. A change's own flaky test fails its
+  own run.
+- `tests/_rerun_ledger.py`, armed by `GENESIS_RERUN_LEDGER` and inert
+  everywhere else, writes a ledger of every retried test and its final
+  outcome. It also fails the run when a collected test reached no outcome at
+  all, judged by node id against what the workers collected. One probe run
+  under `--max-worker-restart=0` with retries ended green with a crashed test
+  missing (seen once in 16 runs, cause not established); this check keeps such
+  a run red.
+- The "Account for retried tests" step lists every retried test, and every
+  test with no outcome, in the run summary.
+- On a main push, the `flaky-report` job files each retried test as a `flaky`
+  issue titled `Flaky test: <node id>`, or comments on the open one. A
+  dispatch runs it as a dry run. Set the repository variable
+  `FLAKY_AUTOFILE` to `off` to stop the filing without a code change.
+
+A test that fails both attempts fails the run, as before. A hang still ends
+its worker (the per-test timeout above), so a retry never hides one.
+
+Known limits:
+- A change to non-test code (or a `tests/_*.py` helper) that makes an
+  EXISTING test flaky is still retried on that change's own run. Exclusion is
+  by test file and by changed `conftest.py` directory; a changed module has no
+  test path to match. The flake surfaces once it reaches main, as a `flaky`
+  issue. The same holds for a change to test data files or to pytest settings
+  (`pyproject.toml`, `pytest.ini`): only changed `.py` files and the
+  directories of changed `conftest.py` files are excluded.
+- A module that fails to import contributes no test ids, so it is not counted
+  as "no outcome". The run still fails on the collection error itself.
+
 ## Test Directory Structure
 
 Tests are organized by subsystem, mirroring `src/genesis/`:
@@ -396,8 +434,10 @@ it because nothing listens there. A PEP 578 audit hook judges every in-process
 - **TCP to this machine** (loopback, `0.0.0.0`/`::`, or one of its own
   addresses): refused when a socket is listening NOW on that port at that
   destination (the same address, or a wildcard on either side) and at least one
-  of those sockets does not belong to the pytest process or one of its
-  children. Decided at connect time, so a test's own server (in a thread or a
+  of those sockets does not belong to the pytest run's process tree: the pytest
+  process and its children, or, on an xdist worker, the controller and all its
+  children (pytest-rerunfailures' workers connect to a status socket the
+  controller listens on). Decided at connect time, so a test's own server (in a thread or a
   child) is reachable, a service that started mid-run is still fenced, a test's
   own listener on one address does not vouch for someone else's on another, and
   a port nobody listens on fails on its own.
@@ -524,7 +564,7 @@ full-suite census is empty.
 Ordinary CI keeps its existing runtime dependency ranges. The shared-only
 protocol and shared CLI suites require the exact versions admitted by
 `genesis.mcp.shared_http._settings.require_qualified_stack`; an unsupported
-ordinary environment explicitly skips those four modules before SDK imports.
+ordinary environment explicitly skips those six modules before SDK imports.
 Pure configuration and missing/later-version refusal tests remain ordinary
 tests in `tests/test_mcp/test_shared_http_settings.py`.
 
@@ -535,15 +575,23 @@ read-only permissions. `GENESIS_REQUIRE_SHARED_MCP_QUALIFICATION=1` is test-only
 qualification refusal becomes a collection error in this job. No production
 version, feature, credential or rollout gate changes.
 
-The protocol step names the admission, policy, actual HTTP and shared CLI modules
-explicitly. The CLI checks start all four real factories with disposable local
+The protocol step names admission, policy, actual HTTP, shared CLI, explicit
+forwarder and forwarder HTTP-error modules, plus the SDK-independent credential
+reader tests. The CLI checks start all four real factories with disposable local
 dependencies, exercise catalog/authentication/read calls over TCP, and observe
 SDK shutdown and registered-owner drainage before resource closure on SIGTERM.
 They also exercise path/abstract readiness datagrams after bind and cleanup on
 failed notification, bind failure and shutdown requested during startup. The
 memory notification-failure case checks its actual provider/cache closers.
+Forwarder tests run real stdio pipes against those factories and a disposable
+P4 service: full catalogs/seeds, caller separation/auth refusal, raw admission,
+typed IDs, cancellation, EOF under initialization/output pressure, long/large
+replies, legacy callbacks, busy neighbors, malformed JSON/SSE and no replay
+after a recorded effect. HTTP-error tests enumerate redirect/status/content-type
+and typed-business-error branches through the actual SDK with in-memory HTTP.
+They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 104 cases. Installation, collection, test or report-check failure
+and a floor of 262 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. Ordinary skip-budget changes require observed
 skip identities; this workflow does not raise that budget automatically.

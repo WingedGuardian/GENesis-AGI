@@ -224,3 +224,47 @@ def test_non_string_content_is_a_bad_request(cfg, content):
     resp = client.put("/api/genesis/config-files/STEERING.md", json={"content": content, "version": "x"})
     assert resp.status_code == 400
     assert not (identity / "STEERING.local.md").exists()
+
+
+# ── owner ruling e35396ac: a replace layer stays a replace on save ───────
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _SHIPPED,  # the replace body equals the shipped text
+        _SHIPPED.rstrip() + "\n\nmore\n",  # shipped text plus more
+        "entirely my own text\n",
+    ],
+)
+def test_an_unchanged_save_of_a_replace_layer_keeps_it_a_replace(cfg, body):
+    from genesis.identity.paths import REPLACE_MARKER, is_replace
+
+    client, identity = cfg
+    local = identity / "STEERING.local.md"
+    local.write_text(f"{REPLACE_MARKER}\n{body}")
+    data = _open(client)
+    resp = client.put(
+        "/api/genesis/config-files/STEERING.md",
+        json={"content": data["content"], "version": data["version"]},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert is_replace(local.read_text())
+    assert "is replaced by" in read_identity("STEERING.md", identity)
+
+
+def test_deleting_the_replace_note_turns_the_pin_off(cfg):
+    from genesis.identity.paths import REPLACE_MARKER, is_replace
+
+    client, identity = cfg
+    local = identity / "STEERING.local.md"
+    local.write_text(f"{REPLACE_MARKER}\n{_SHIPPED.rstrip()}\n\nmore\n")
+    data = _open(client)
+    without_note = data["content"].split("\n\n", 1)[1]
+    resp = client.put(
+        "/api/genesis/config-files/STEERING.md",
+        json={"content": without_note, "version": data["version"]},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert not is_replace(local.read_text())
+    assert "is replaced by" not in read_identity("STEERING.md", identity)
