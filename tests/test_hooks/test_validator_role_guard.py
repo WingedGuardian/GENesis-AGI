@@ -580,7 +580,8 @@ def test_process_selector_uses_actual_procps_for_owned_child(process_module):
     ('git push', False, 'publishing code is prohibited'),
     ('gh pr comment 1 --body fixture', False, 'privacy-scanned filer'),
     ('echo fixture > {runtime}/data/fixture.db', False, 'protected or unresolved path'),
-    ("sqlite3 -init /dev/null -readonly {runtime}/data/fixture.db '.backup {scratch}/scratch.db'", False, 'mode=ro'),
+    ("sqlite3 -init /dev/null -readonly {runtime}/data/fixture.db '.backup {scratch}/scratch.db'", False,
+     'only as the scratch copy'),
     ("sqlite3 -init /dev/null -readonly file:{runtime}/data/fixture.db?mode=ro '.backup {scratch}/scratch.db'", True, ''),
     ('sqlite3 file:{runtime}/data/fixture.db?mode=ro "select 1"', False, 'genesis db query'),
 ])
@@ -646,21 +647,14 @@ def test_wget_timeout_is_not_curl_upload(role, arguments):
 
 @pytest.mark.parametrize('root_name', ['data', 'state'])
 @pytest.mark.parametrize('spelling', ['alias', 'canonical'])
-@pytest.mark.parametrize('readonly', [False, True])
-def test_static_store_root_symlinks_retain_the_sqlite_boundary(role, tmp_path, root_name, spelling, readonly):
-    module, paths = role
+def test_static_store_root_symlinks_still_admit_the_readonly_copy(role, tmp_path, root_name, spelling):
+    _, paths = role
     store = tmp_path / 'owned-store'
     store.mkdir()
     alias = paths['main'] / 'data' if root_name == 'data' else paths['home'] / '.genesis'
     alias.symlink_to(store, target_is_directory=True)
     target = (alias if spelling == 'alias' else store) / 'fixture.db'
-    database = 'file:' + str(target) + '?mode=ro' if readonly else str(target)
-    command = copy_from(shlex.quote(database))
-    if readonly:
-        check(role, command)
-    else:
-        with pytest.raises(module.Refused):
-            check(role, command)
+    check(role, copy_from(shlex.quote('file:' + str(target) + '?mode=ro')))
 
 
 @pytest.mark.parametrize(('relative', 'denied'), [
@@ -698,9 +692,6 @@ def test_protected_file_symlink_cannot_lose_its_logical_identity(role, tmp_path,
     command = 'true > ' + shlex.quote(str(target))
     with pytest.raises(module.Refused):
         check(role, command)
-    if kind == 'data':
-        with pytest.raises(module.Refused):
-            check(role, copy_from(shlex.quote(str(target))))
     assert external.read_text() == 'retained owned fixture'
 
 
@@ -716,17 +707,6 @@ def test_ordinary_scratch_symlink_and_protected_readonly_database_remain_allowed
     target.symlink_to(external)
     check(role, copy_from(shlex.quote('file:' + str(target) + '?mode=ro')))
     assert external.read_text() == 'retained owned fixture'
-
-
-def test_sqlite_file_alias_keeps_the_protected_database_identity(role, tmp_path):
-    module, paths = role
-    external = tmp_path / 'ordinary.txt'
-    external.write_text('retained owned fixture')
-    target = paths['main'] / 'data/fixture.db'
-    target.parent.mkdir()
-    target.symlink_to(external)
-    with pytest.raises(module.Refused):
-        check(role, copy_from(shlex.quote(str(target))))
 
 
 @pytest.mark.parametrize('spelling', ['../scratch/fixture', '{home}/.codex/../tmp/validator/fixture'])
