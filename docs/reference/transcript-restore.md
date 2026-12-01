@@ -40,13 +40,18 @@ files replace their destinations. Pool manifests are authenticated on each
 invocation; ciphertext objects are checked against the selected manifest's
 digest and size before reuse. Missing or corrupt objects are fetched atomically.
 
-Where legacy and v2 archives conflict for a transcript, choose explicitly with
+Archives targeting the same path collapse automatically when all decoded
+transcript bytes match. When a matching v2 capture is eligible, restore uses
+its authenticated source timestamp to decide whether to replace an existing
+file. A flat archive and a v2 archive can still restore independently when
+they target different paths.
+
+Where legacy and v2 captures for the same path contain different bytes, choose explicitly with
 the repeatable
 `--transcript-preference RELATIVE_PATH=legacy|legacy-plain|legacy-encrypted|v2`
-option in either entry point. When both supported legacy encodings exist for
-one destination, byte-identical decoded copies collapse without a freshness
-claim. Differing copies require `legacy-plain` or `legacy-encrypted`; the
-existing `legacy` family choice alone does not choose between different bytes.
+option in either entry point. Differing legacy encodings require
+`legacy-plain` or `legacy-encrypted`; the existing `legacy` family choice
+alone does not choose between different bytes.
 All supplied candidates are still validated, so an invalid unchosen copy keeps
 the restore incomplete. Explicit encoding choice does not imply `--force`.
 For a project name beginning with `-`, pass the Python CLI option with its
