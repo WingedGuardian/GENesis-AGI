@@ -60,6 +60,9 @@ Use the resulting evidence to route the work:
 - If a guarantee is already covered, map it to current code or a successor.
   Keep uncovered guarantees visible. Retirement follows the coverage and
   authorization rules in `.claude/skills/closing-session/SKILL.md`.
+- If an original reviewer explicitly retracts a finding at the always-fix
+  floor, follow [Work the findings](../closing-session/SKILL.md#3-work-the-findings)
+  to verify the withdrawal and determine whether to seek owner approval.
 - If the evidence changes a material owner decision, propose an amendment
   with the evidence and alternatives. Wait for that decision before the
   affected build. Continue independent work within its existing authority.
