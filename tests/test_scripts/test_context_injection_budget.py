@@ -1,4 +1,4 @@
-"""The four-part context injection stays under the measured harness cap.
+"""The multi-part context injection stays under the measured harness cap.
 
 MEASURED 2026-08-30 on CC 2.1.246 (~25 real probe sessions): the harness FILES
 a hook's stdout above EXACTLY 10,000 characters (10,000 inline / 10,001 filed;
@@ -8,7 +8,7 @@ cap the model receives a ~2 KB preview and the rest of that part simply never
 arrives — the silent-context-loss class that ran unnoticed for a month.
 
 These tests are the CI wall for that class: per-part payloads (with the REAL
-tracked identity files) must fit, the four-entry wiring must exist in order,
+tracked identity files) must fit, the per-part wiring must exist in order,
 and the degrade paths must be loud, not silent.
 """
 
@@ -94,20 +94,22 @@ def test_conversation_md_ceiling():
     )
 
 
-def test_identity_core_ceiling():
+@pytest.mark.parametrize("name", ["SOUL.md", "STEERING.md"])
+def test_soul_and_steering_ceilings(name):
     # Same unit as the budget it guards — see test_conversation_md_ceiling.
-    size = sum(_ctx.utf16_len((_IDENTITY_DIR / n).read_text()) for n in ("SOUL.md", "STEERING.md"))
+    # Each rides a part of its own (soul, steering).
+    size = _ctx.utf16_len((_IDENTITY_DIR / name).read_text())
     assert size <= 9_000, (
-        f"SOUL.md + STEERING.md = {size} chars (ceiling 9,000) against the "
-        "identity-core part's 9,800-char budget. Trim before shipping — over the "
-        "harness cap the ENTIRE part is silently withheld from every session."
+        f"{name} = {size} chars (ceiling 9,000) against its part's 9,800-char "
+        "budget. Trim before shipping — over the harness cap the ENTIRE part is "
+        "silently withheld from every session."
     )
 
 
-# ── the four-entry wiring ───────────────────────────────────────────────
+# ── the five-entry wiring ───────────────────────────────────────────────
 
 
-def test_settings_wires_four_parts_in_order():
+def test_settings_wires_every_part_in_order():
     """The no-arg all-in-one being wired IS the old bug — make it unrepresentable."""
     settings = json.loads((_ROOT / ".claude" / "settings.json").read_text())
     commands = [
@@ -117,8 +119,21 @@ def test_settings_wires_four_parts_in_order():
     parts = []
     for c in ctx_cmds:
         assert "--part" in c, f"un-parted session_context wiring found: {c!r}"
-        parts.append(c.split("--part", 1)[1].strip())
-    assert parts == ["charter", "identity-core", "identity-user", "knowledge"], parts
+        args = c.split("--part", 1)[1].split()
+        # soul/steering ride the legacy part name plus --only, so a script from
+        # before the split still emits them (as identity-core) instead of a mis-wire.
+        if args[0] == "identity-core":
+            assert args[1:3] == ["--only", args[2]] and len(args) == 3, c
+            parts.append(args[2])
+        else:
+            assert len(args) == 1, c
+            assert args[0] not in _ctx._SPLIT_FROM_LEGACY, (
+                f"{c!r}: wire {args[0]} as `--part identity-core --only {args[0]}`, so a "
+                "pre-split script emits identity-core rather than a mis-wire"
+            )
+            parts.append(args[0])
+    assert parts == ["charter", "soul", "steering", "identity-user", "knowledge"], parts
+    assert tuple(parts) == _ctx._PARTS
 
 
 # ── per-part budget, real payloads, real subprocess ─────────────────────
@@ -158,17 +173,20 @@ def _run_part(part: str, home: Path, *, extra_env: dict | None = None) -> str:
 
 def test_identity_parts_fit_their_budgets_with_real_files(tmp_path):
     """The tracked identity payload, as actually emitted, fits per part."""
-    for part in ("identity-core", "identity-user"):
+    for part in ("soul", "steering", "identity-user", "identity-core"):
         out = _run_part(part, tmp_path / part)
         assert len(out) <= _ctx._PART_BUDGET, (part, len(out))
         # endswith, not a prefix `in`: a 16-char prefix check cannot see a line
         # that was truncated after character 17, which is exactly how the
         # undersized audit reserve stayed invisible.
         assert out.rstrip("\n").splitlines()[-1].endswith("]_"), out[-120:]
+        # Size and the closing marker both survive truncation, so they cannot
+        # see a shipped file cut to fit. The real files must arrive whole.
+        assert "truncated at" not in out and "omitted for size" not in out, (part, out[-400:])
 
 
 def test_each_part_emits_its_audit_line(tmp_path):
-    for part in ("charter", "identity-core", "identity-user", "knowledge"):
+    for part in (*_ctx._PARTS, "identity-core"):
         out = _run_part(part, tmp_path / part)
         audit = out.rstrip("\n").splitlines()[-1]
         assert audit.startswith(f"_[ctx {part}:"), f"{part} missing its self-audit line"
@@ -213,7 +231,7 @@ def test_missing_part_fails_closed_to_charter_and_screams(tmp_path):
     sid = "11111111-2222-3333-4444-555555555555"
     r = _run_raw(tmp_path, sid=sid)
     assert "_[ctx charter:" in r.stdout
-    for other in ("identity-core", "identity-user", "knowledge"):
+    for other in ("soul", "steering", "identity-core", "identity-user", "knowledge"):
         assert f"_[ctx {other}:" not in r.stdout
     assert len(r.stdout) <= _ctx._PART_BUDGET, "a mis-wire must stay UNDER the cap"
     assert "MIS-WIRED" in r.stderr
@@ -232,7 +250,7 @@ def test_unknown_part_fails_closed_the_same_way(tmp_path):
 # ── runtime degrade for the install-local USER.md ───────────────────────
 
 
-def _direct_part(monkeypatch, capsys, identity_dir: Path, part: str) -> str:
+def _direct_part(monkeypatch, capsys, identity_dir: Path, part: str, *extra: str) -> str:
     monkeypatch.setattr(_ctx, "_IDENTITY_DIR", identity_dir)
     monkeypatch.setattr(_ctx, "_FLAG", identity_dir / "flag")
     (identity_dir / "flag").touch()
@@ -248,7 +266,7 @@ def _direct_part(monkeypatch, capsys, identity_dir: Path, part: str) -> str:
     # the repo-pulse spawn specifically, and when a second detached worker was
     # added beside it the patch silently stopped covering the path.
     monkeypatch.setattr(_ctx, "_spawn_boundary_workers", lambda *a, **k: None)
-    monkeypatch.setattr(_ctx.sys, "argv", ["x", "--part", part])
+    monkeypatch.setattr(_ctx.sys, "argv", ["x", "--part", part, *extra])
     monkeypatch.setattr(_ctx.sys, "stdin", __import__("io").StringIO("{}"))
     _ctx._OUT = None
     _ctx.main()
@@ -283,8 +301,8 @@ def test_elided_conversation_pointer_names_the_files_in_force(monkeypatch, capsy
     (ident / "CONVERSATION.local.md").write_text(marker + "L" * 3_000)
     out = _direct_part(monkeypatch, capsys, ident, "identity-user")
     assert "omitted for size" in out
-    assert "src/genesis/identity/CONVERSATION.local.md" in out
-    shipped = "`src/genesis/identity/CONVERSATION.md`"
+    assert f"`{ident / 'CONVERSATION.local.md'}`" in out
+    shipped = f"`{ident / 'CONVERSATION.md'}`"
     assert (shipped in out) is (not replace), out[-800:]
     assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
 
@@ -843,7 +861,7 @@ def test_a_long_session_id_does_not_clip_the_audit_line(tmp_path, monkeypatch, c
 def test_all_with_a_live_session_payload_degrades_to_charter_and_screams(tmp_path):
     """`--part all` is a manual/test path — a REAL session must never get it.
 
-    `all` grants ONE hook entry the four-part sum (39,200 units), so a wiring
+    `all` grants ONE hook entry the sum of every part (five parts, 49,000 units), so a wiring
     edit that passes `--part all` recreates the original whole-payload filing —
     and the old code accepted it silently, with `miswired` empty, so neither the
     in-band alert nor the miswire log said anything. The discriminator is the
@@ -854,7 +872,7 @@ def test_all_with_a_live_session_payload_degrades_to_charter_and_screams(tmp_pat
     sid = "11111111-2222-3333-4444-555555555555"
     r = _run_raw(tmp_path, "--part", "all", sid=sid)
     assert "_[ctx charter:" in r.stdout
-    for other in ("identity-core", "identity-user", "knowledge"):
+    for other in ("soul", "steering", "identity-core", "identity-user", "knowledge"):
         assert f"_[ctx {other}:" not in r.stdout, f"{other} leaked into a mis-wired all"
     assert len(r.stdout) <= _ctx._PART_BUDGET
     assert "MIS-WIRED" in r.stderr
@@ -863,7 +881,7 @@ def test_all_with_a_live_session_payload_degrades_to_charter_and_screams(tmp_pat
 def test_a_malformed_probe_value_does_not_silence_the_injection(tmp_path):
     """A typo in GENESIS_CTX_PROBE_BYTES must not erase the whole window.
 
-    The env var is inherited by all four SessionStart entries, so the old
+    The env var is inherited by every SessionStart entry, so the old
     `except ValueError: return` turned one stale exported value into four empty
     parts — charter, identity and knowledge all gone, with no audit line and no
     miswire record: the silent-loss class this whole branch exists to kill,
@@ -914,46 +932,3 @@ def test_the_emitter_derivation_reaches_NESTED_scripts(tmp_path) -> None:
     assert "hooks/nested.py" in found, "a nested emitter is invisible to the lock"
     assert not any("hook_output" in f for f in found), "the writer excludes itself"
     assert "unrelated.py" not in found
-
-
-# ── the identity resolver (#2862) ────────────────────────────────────────
-
-
-def test_identity_core_reads_the_seed_and_the_steering_layer(monkeypatch, capsys, tmp_path):
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md.example").write_text("shipped soul")
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\nshipped rule")
-    (ident / "STEERING.local.md").write_text("local rule")
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert "shipped soul" in out
-    assert "shipped rule\n\n---\n\nlocal rule" in out
-
-
-def test_truncation_notice_names_every_file_that_was_read(monkeypatch, capsys, tmp_path):
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md").write_text("soul")
-    (ident / "STEERING.md").write_text("# Steering")
-    (ident / "STEERING.local.md").write_text("R" * 12_000)
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert (
-        "read src/genesis/identity/STEERING.md and "
-        "src/genesis/identity/STEERING.local.md directly." in out
-    )
-    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
-
-
-def test_steering_notice_is_reserved_at_its_real_length(monkeypatch, capsys, tmp_path):
-    """An oversized SOUL truncates to make room for STEERING's notice, which names
-    STEERING.local.md too; reserving only the fixed tail cut the part hard."""
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    (ident / "SOUL.md").write_text("S" * 12_000)
-    # Larger than any reserve, so STEERING itself degrades to its notice.
-    (ident / "STEERING.md").write_text("# Steering\n\n---\n\n" + "R" * 2_000)
-    (ident / "STEERING.local.md").write_text("local rule")
-    out = _direct_part(monkeypatch, capsys, ident, "identity-core")
-    assert "CUT" not in out
-    assert "src/genesis/identity/STEERING.local.md directly.]_" in out
-    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
