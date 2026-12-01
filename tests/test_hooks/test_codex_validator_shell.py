@@ -243,7 +243,7 @@ def test_runtime_unavailable_refuses(modules, files, fault):
 def test_real_guard_wrapper_allows_exact_invocation(files, tmp_path):
     workspace, _, runtime, command = files
     for name in ("codex-validator-guard", "codex_validator_guard.py", "codex_validator_shell.py",
-                 "codex_validator_patch.py", "shell_parse.py"):
+                 "codex_validator_patch.py", "shell_parse.py", "shell_words.py"):
         target = runtime / "scripts/hooks" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "scripts/hooks" / name, target)
@@ -266,7 +266,8 @@ def test_probe_writes_no_bytecode_into_the_runtime(files, tmp_path):
     """-I alone still writes __pycache__; the probe must leave the runtime as it was."""
     workspace, request, runtime, _ = files
     for relative in ("scripts/hooks/codex_validator_shell.py", "scripts/hooks/codex_validator_patch.py",
-                     "scripts/hooks/shell_parse.py", "src/genesis/__init__.py",
+                     "scripts/hooks/shell_parse.py", "scripts/hooks/shell_words.py",
+                     "src/genesis/__init__.py",
                      "src/genesis/eval/__init__.py", "src/genesis/eval/qualification/__init__.py",
                      "src/genesis/eval/qualification/evidence.py"):
         target = runtime / relative
