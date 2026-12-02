@@ -557,15 +557,18 @@ def test_env_cap_wins_over_the_conf(tmp_path):
 
 @pytest.mark.parametrize(
     "text",
-    ["cap_gib=0\n", "cap_gib=abc\n", "cap_gib=5000\n", "cap_gib=$(touch pwned)\n", "cap=12\n"],
+    ["cap_gib=0\n", "cap_gib=abc\n", "cap_gib=5000\n", "cap_gib=$(touch {sentinel})\n", "cap=12\n"],
 )
 def test_a_malformed_conf_falls_back_to_the_default(tmp_path, text):
+    # The sentinel is absolute: _run keeps pytest's cwd, so a relative one
+    # would land outside tmp_path and the assert below could never fail.
+    sentinel = tmp_path / "pwned"
     env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
-    _conf(tmp_path, text)
+    _conf(tmp_path, text.format(sentinel=sentinel))
     res = _run(env, fn="_hostswap_size_mib")
     assert res.returncode == 0, res.stderr
     assert res.stdout.splitlines()[0] == "4096"
-    assert not (tmp_path / "pwned").exists()
+    assert not sentinel.exists()
 
 
 def test_a_new_size_never_restarts_a_swapping_device(tmp_path):
