@@ -109,6 +109,43 @@ the loop). The owner, or a validating session after the owner has
 reviewed the saved document and said to, closes the row with it and deletes the
 file.
 
+**Lifting the hold, batch by batch.** The completeness receipt is the review a
+held document waits for; releasing it stays the owner's call, one batch at a
+time.
+
+0. Once, before the first batch: confirm both installed close writers (CLI and
+   MCP) are current and verified against fresh source snapshots, as the last
+   section of `references/completeness-review.md` says, and report that to the
+   owner separately from any release.
+
+Then, for each held document:
+
+1. Dry-run its close first
+   (`scripts/pr_verification.py close --pr <N> --evidence-file <held file> --dry-run`).
+   A refusal that names only the missing receipt is expected. Any other refusal
+   (the row is already closed, the PR, its tracking or its deployment moved)
+   means no review is spent: the document goes back through validation, or to
+   the owner if its row is already closed.
+2. Prepare its packet in a new private directory under
+   `~/.genesis/output/validator-runs/`, with `<owner>/<repo>` taken from the
+   document's `repo` field:
+   `.venv/bin/python scripts/verification_review.py prepare --repo <owner>/<repo> --pr <N> --output <dir> --evidence <held file>`.
+3. Run Stage A and then Stage B in fresh contexts, exactly as
+   `references/completeness-review.md` says. Write a copy of the held document
+   in the same directory with the review as its top-level `completeness` and no
+   other field changed, and run `verification_review.py check --packet <dir>
+   --inventory <stage A> --evidence <copy>`. It must exit 0.
+4. Dry-run the close with the copy. It must exit 0 and say it CLOSES the row.
+5. Show the owner the batch: for each document the PR, the derived verdict and
+   the Stage B findings. Nothing closes without the owner's yes for that batch.
+6. After the yes, close each row with its copy, read it back with
+   `--verification-log --pr <N>`, and move the held file and its copy out with
+   `python -m genesis.trash put <file> --reason …`.
+
+Cost: one Stage A and one Stage B review per held document. Run one document end
+to end first, as the reference's pilot, and report its cost and findings before
+proposing a batch; run at most two reviewers at once, counting each stage.
+
 **Write commands that no guard refuses or asks about.** The credentials guard
 expands a `*` it cannot prove is literal, quoted or not, so a `python -c` query
 with `count(*)` run from the checkout reads as touching the credentials file.
@@ -157,7 +194,9 @@ The dedicated launcher's MCP server keys are `genesis_validator_health` and
 | Store an authorized measurement memory | genesis_validator_memory | memory_store |
 
 `pr_verification_close` takes evidence_json and an independent pr, with optional
-park, note, verdict expectation and dry_run. Verdicts are derived from the same
+park, note, verdict expectation, dry_run and session_id. Leave session_id out:
+it is read only from a Claude Code caller, and a Codex caller's MCP server has
+no thread id, so its records name no session. Verdicts are derived from the same
 strict document policy described below. Use that tool, **never the shell
 `pr_verification.py close` writer**. A server-forced preview writes no obligation
 or attempt note and discharges nothing. Actual recording stays locked until
@@ -253,6 +292,12 @@ and record what you concluded with
 A closing verdict is held, not recorded ("Hold every closing verdict", in "Rules
 for every validator"): run with `--dry-run` first to learn which verdict the
 document derives.
+
+A Claude Code validator that records through the `pr_verification_close` MCP
+tool instead passes `session_id`: the value of `$CLAUDE_CODE_SESSION_ID` read
+from a Bash call. The MCP server's own copy dates from its start, so after a
+resume or `/clear` it names the conversation before; without `session_id` such a
+record names no session rather than the wrong one (#4909).
 
 Read back what was decided, and on what evidence, with
 
