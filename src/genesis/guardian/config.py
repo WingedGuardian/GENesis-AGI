@@ -793,12 +793,17 @@ def _finalize(config: GuardianConfig) -> GuardianConfig:
     return config
 
 
+def config_file_path() -> Path:
+    """The guardian.yaml this process loads: ``GUARDIAN_CONFIG``, else the default."""
+    return Path(os.environ.get("GUARDIAN_CONFIG", str(_DEFAULT_CONFIG_PATH)))
+
+
 def load_config(path: Path | None = None) -> GuardianConfig:
     """Load Guardian config from YAML with env var overrides.
 
     Returns sensible defaults if the config file is missing.
     """
-    config_path = path or Path(os.environ.get("GUARDIAN_CONFIG", str(_DEFAULT_CONFIG_PATH)))
+    config_path = path or config_file_path()
 
     if not config_path.exists():
         logger.info("Guardian config not found at %s, using defaults", config_path)

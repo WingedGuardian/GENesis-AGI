@@ -14,6 +14,15 @@ that exits 0 without a recognized successful result (empty, not JSON, or some
 other shape) proves nothing: it is recorded as ``unconfirmed`` with a short
 fixed reason, pages like a failure and never clears one.
 
+It also runs early, still at most once per ``_ATTEMPT_SPACING``, when something
+it tests changed after its last run: the guardian's own deploy
+(``deploy_state.json`` ``deployed_at``), the resolved CC binary, the synced
+token file, or guardian.yaml (the model). Those are the moments auth breaks, so
+a post-deploy read does not wait a day for a fresh result. A time that cannot
+be read, or lies in the future, counts as no change. Not watched: a host Node
+upgrade, and a model or CC path set through a systemd drop-in environment
+(``GUARDIAN_CC_*``) outside a guardian deploy; those wait for the interval.
+
 State lives in ``<state_dir>/cc_canary.json``. Before a run it records the
 attempt, and after the run its result. A run that never finishes (the tick was
 killed) or whose result could not be saved is retried, at most once per
@@ -24,15 +33,17 @@ the host queue drain to replay. Never raises into the tick.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from genesis.cc.child_env import pin_dispatched_env
 from genesis.guardian.alert.base import Alert, AlertSeverity
-from genesis.guardian.config import GuardianConfig
+from genesis.guardian.config import GuardianConfig, config_file_path
 from genesis.guardian.diagnosis import (
     DiagnosisEngine,
     _cc_error_reason,
@@ -53,6 +64,8 @@ _PROMPT = "Reply with the single word ok."
 # being killed, or a result that keeps failing to save, cannot start a real
 # call on every 30 s tick.
 _ATTEMPT_SPACING = timedelta(hours=1)
+# The synced CC token, relative to the state dir (credential_bridge writes it).
+_TOKEN_FILE = Path("shared") / "guardian" / "cc_oauth_token.env"
 
 
 def _load(path: Path) -> dict:
@@ -73,14 +86,45 @@ def _age(state: dict, key: str, now: datetime) -> timedelta | None:
         return None
 
 
-def _due(state: dict, interval_h: int, now: datetime) -> bool:
+def _changed_at(config: GuardianConfig, now: datetime) -> datetime | None:
+    """The newest time something the canary tests changed, or None.
+
+    Reads timestamps that already exist; nothing is stored. Each source is
+    skipped when unreadable (a deploy_state.json torn by a deploy in progress
+    included) or in the future, so a bad read never starts a paid run.
+    """
+    times: list[datetime] = []
+    try:
+        data = json.loads((config.state_path / "deploy_state.json").read_text())
+        deployed = datetime.fromisoformat(data["deployed_at"])
+        if deployed.tzinfo is not None:
+            times.append(deployed)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    paths = [config.state_path / _TOKEN_FILE, config_file_path()]
+    # The same lookup the canary's exec does: a bare "claude" is found on PATH.
+    binary = shutil.which(os.path.expanduser(config.cc.path))
+    if binary:
+        paths.append(Path(os.path.realpath(binary)))
+    for path in paths:
+        with contextlib.suppress(OSError, ValueError, OverflowError):
+            times.append(datetime.fromtimestamp(path.stat().st_ctime, UTC))
+    return max((t for t in times if t <= now), default=None)
+
+
+def _due(state: dict, interval_h: int, now: datetime, changed_at: datetime | None = None) -> bool:
     # A time "in the future" means the clock went backwards: treat it as old
     # rather than stay silent until the clock catches up.
     attempt = _age(state, "attempt_at", now)
     if attempt is not None and timedelta(0) <= attempt < _ATTEMPT_SPACING:
         return False
     age = _age(state, "last_run_at", now)
-    return age is None or age < timedelta(0) or age >= timedelta(hours=max(1, interval_h))
+    if age is None or age < timedelta(0) or age >= timedelta(hours=max(1, interval_h)):
+        return True
+    # Early only when something changed after the last run, and never sooner than
+    # _ATTEMPT_SPACING after it: a completed run leaves no attempt_at behind, so
+    # this bound is what keeps a run of changes to one paid call an hour.
+    return changed_at is not None and age >= _ATTEMPT_SPACING and changed_at > now - age
 
 
 def _unconfirmed_reason(out: str, envelope: object) -> str | None:
@@ -166,7 +210,7 @@ async def maybe_run_cc_canary(
     now = now or datetime.now(UTC)
     path = config.state_path / _STATE_FILE
     state = _load(path)
-    if not _due(state, config.cc.canary_interval_h, now):
+    if not _due(state, config.cc.canary_interval_h, now, _changed_at(config, now)):
         return
     # The state file is what rate-limits the canary. If it cannot be written,
     # every 30 s tick would be "due" and run (and page) again, so do not run.
