@@ -3321,7 +3321,9 @@ verified: 204c69c1f 2026-11-22
   `true`.
 - **Host zram swap** (`scripts/lib/host_swap.sh`, E-rest E3): a
   compressed-RAM-first swap tier on the host VM — `zram-swap.service` at swap
-  priority 100, sized `min(MemTotal/2, 4GiB)` (`HOSTSWAP_CAP_GIB` override).
+  priority 100, sized `min(MemTotal/2, 4GiB)` (per-install `cap_gib` in
+  `/etc/genesis/host-swap.conf`, or `HOSTSWAP_CAP_GIB`; a new size applies at the
+  next boot, not by a live swapoff).
   Applied by `install_guardian.sh` Step 9c (fresh) and the gateway `redeploy`
   verb (existing installs retrofit on next update; output to stderr, never
   fails a redeploy). Degrades to one-line skips (container vantage, no
