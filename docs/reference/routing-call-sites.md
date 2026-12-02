@@ -116,15 +116,16 @@ consolidation (dream cycle), which remains unbuilt.
 |------|--------------------|----------------|
 | `20_adversarial_counterargument` | Function defined but never called | **Keep** for V4 decision quality |
 
-### Awaiting Their Caller — /resume Done-Marker (3)
+### Mode-Gated — /resume Done-Marker (3)
 
-The classifier in `cc/resume_marker/judges.py` makes these calls; the morning
-sweep that calls the classifier is not built yet, so they are `wired: False`
-until it lands. They follow the `repo_pulse` / `ambient_arbiter` shape: headless
-Claude Code (`dispatch: cli`, empty chain, never routed, so routing degradation
-does not apply), no API fallback, and a failed call only means the session is
-not marked this run. Session excerpts go only to Anthropic, via headless Claude
-Code.
+The classifier in `cc/resume_marker/judges.py` makes these calls, from the
+morning sweep (`cc/resume_marker/sweep.py`, 06:00 local), which runs only when
+`config/resume_marker.yaml` mode is `dry` or `live` (default `off`). They follow
+the `repo_pulse` / `ambient_arbiter` shape: headless Claude Code (`dispatch:
+cli`, empty chain, never routed, so routing degradation does not apply), no API
+fallback, and a failed call only means the session is not marked this run.
+Session excerpts go only to Anthropic, via headless Claude Code. The sweep
+records each stage's run for the neural monitor.
 
 | Site | Model (CC alias) | What It Does |
 |------|------------------|-------------|
@@ -158,6 +159,11 @@ see the linked commit / PR.
 | 2026-07-13 | Removed orphaned legacy ego sites `7_ego_cycle` + `8_ego_compaction` from YAML, `ESSENTIAL_CLOUD_SITES`, and `_TMP_HIGH_SKIP`; marked both `DEPRECATED_REMOVED` in `_call_site_meta.py`; snapshot builder now skips `DEPRECATED_REMOVED` sites even with a stale `last_run` row. Ego group refreshed to the live `7_user`/`7_genesis_ego_cycle` + `40_ego_focus_selection`; dead `2_triage`/`bookmark_enrichment` tiles dropped. | ✅ Done |
 
 ## Changelog
+
+### 2026-12-02 — /resume done-marker sweep wired
+
+The morning sweep now calls the three done-marker sites; they are no longer
+`wired: False`. They make calls only while the sweep's mode is `dry` or `live`.
 
 ### 2026-12-02 — /resume done-marker call sites
 
