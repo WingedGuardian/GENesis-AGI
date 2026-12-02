@@ -74,7 +74,8 @@ _cctmpvol_container() {
     fi
     local name=""
     if [[ -f "$CCTMPVOL_GUARDIAN_YAML" ]]; then
-        name="$(awk -F':' '/^container_name:/ {sub(/^[^:]*:/,""); gsub(/[" '"'"']/,""); print; exit}' \
+        # A trailing "# comment" is YAML, not part of the name: drop it first.
+        name="$(awk -F':' '/^container_name:/ {sub(/^[^:]*:/,""); sub(/[ \t]+#.*$/,""); gsub(/[" '"'"']/,""); print; exit}' \
             "$CCTMPVOL_GUARDIAN_YAML" 2>/dev/null)" || name=""
     fi
     echo "${name:-genesis}"
@@ -243,7 +244,9 @@ cc_tmp_volume_apply() {
     fi
 
     # IO-limit parity: a temp storm on cc-tmp must not bypass the host IO caps
-    # the root device carries. Mirror root's limits (each key set separately —
+    # the root device carries, where those caps can apply at all (on a pool backed
+    # by a virtual device, such as device-mapper/LVM, Incus disk limits do not apply
+    # to either device). Mirror root's limits (each key set separately —
     # the two-pair form errors 'Invalid key=value configuration', spike 2026-07-18).
     local rlim wlim
     rlim="$(incus config device get "$c" root limits.read 2>/dev/null)" || rlim=""

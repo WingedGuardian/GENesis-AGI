@@ -87,6 +87,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
+    "_FixEvidence",
     "_ReworkUnreadable",
     "_allow",
     "_api_merge_deny",
@@ -106,11 +107,17 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_main_with_note",
     "_neighbours_are_inert",
     "_open_pr_count_for_branch",
+    "_open_prs_for_branch",
+    "_other_route_rewrite",
     "_parse_push_porcelain",
+    "_past_terminal_push_deny",
+    "_past_terminal_route_deny",
     "_push_boolean_options",
     "_push_carries_command_config",
     "_push_compound_is_inert",
     "_push_config_is_simple",
+    "_push_dest_branches",
+    "_push_dest_meets_origin",
     "_push_dest_urls",
     "_push_dry_run",
     "_push_dry_run_verdict",
@@ -136,7 +143,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "33808eb2cb6ba30b9c2e4a09cd39b23f6b2cb056132fb583247a2aac5c35c6d5"
+PUBLISHING_GUARD_DIGEST = "97ccb00a43b0f1016e21278cb27c9c4f962e64267f03190d0a0c7dbd64b983a8"
 
 
 def direct_publishing_allowance(request, guard):

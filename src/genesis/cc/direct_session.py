@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.caller_context import OWNER_RELAY_ENV
 from genesis.cc import final_status, rate_limit_park, roster
 from genesis.cc.exceptions import CCMemoryPressureError, CCQuotaExhaustedError, CCRateLimitError
 from genesis.cc.session_config import _USER_SCOPED_MCP_WILDCARDS
@@ -161,6 +162,15 @@ _NO_OPEN_QUESTION_AUTHORITY = [
     "mcp__genesis-health__open_question_block",
 ]
 
+# Edge transcript text (#4856) is private to the owner, so it is reachable only
+# where the owner is the conversation party. Every background profile can
+# read outside content or send outward (read-only `observe` keeps the web
+# tools), so a session holding the text could be steered into relaying it.
+# Same three layers as open-question authority: in _UNIVERSAL_DISALLOW, never
+# re-enabled by a tool_exception, and refused server-side for any dispatched,
+# unsupervised caller by guard_human_gate in the tool itself.
+_NO_EDGE_TRANSCRIPTS = ["mcp__genesis-health__edge_transcripts"]
+
 _UNIVERSAL_DISALLOW = [
     "Bash",
     "Edit",
@@ -204,6 +214,8 @@ _UNIVERSAL_DISALLOW = [
     # owner's call. Universal for the same reason as the gate above: an
     # install-local overlay profile built from universal_disallow inherits it.
     *_NO_OPEN_QUESTION_AUTHORITY,
+    # ── Owner-private edge transcripts ────────────────────────────
+    *_NO_EDGE_TRANSCRIPTS,
     # ── User-scoped MCP servers (defense-in-depth) ────────────────
     # strict_mcp_config (CCInvocation default True) already drops these by making
     # --mcp-config authoritative; deny them by name too so a site that opts out of
@@ -888,8 +900,15 @@ class DirectSessionRequest:
     # Server-owned prepared receipt mode, never reconstructed from queue payloads.
     managed: bool = False
     contained_peer: bool = False
+    # Answers a same-owner peer holding owner_relay: the browser tools refuse
+    # purchase-like controls. Managed and same-owner only.
+    owner_relay: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.owner_relay) is not bool or self.owner_relay and (
+            not self.managed or self.contained_peer
+        ):
+            raise ValueError("Invalid owner relay request")
         if type(self.contained_peer) is not bool or self.contained_peer and (
             not self.managed or self.profile != "observe" or self.skills
             or self.planning_instruction or not isinstance(self.system_prompt, str)
@@ -1027,6 +1046,9 @@ class DirectSessionRunner:
         self._closing = False
         # Managed sessions whose runner slot is held through finalization.
         self._managed_slots: set[str] = set()
+        # Managed runs whose child process spawned, kept in memory so a failed
+        # execution_started write cannot hide a launch from _finalize.
+        self._spawned_sessions: set[str] = set()
         self._protected_paths: object | None = None
         self._auditor: object | None = None
 
@@ -1316,6 +1338,7 @@ class DirectSessionRunner:
 
     def release_managed_slot(self, session_id: str) -> None:
         """Free the slot a managed run took, once its receipt is persisted."""
+        self._spawned_sessions.discard(session_id)
         if session_id in self._managed_slots:
             self._managed_slots.discard(session_id)
             self._semaphore.release()
@@ -2059,7 +2082,14 @@ class DirectSessionRunner:
             # And for answering the owner's open questions: resolve/unblock is
             # owner authority on every profile, so no exception re-grants it.
             exceptions -= set(_NO_OPEN_QUESTION_AUTHORITY)
+            # And for owner-private edge transcripts (#4856): no profile reaches
+            # them, so no exception may re-grant them either.
+            exceptions -= set(_NO_EDGE_TRANSCRIPTS)
             disallowed = [t for t in disallowed if t not in exceptions]
+        # An install-local overlay profile may be registered without
+        # _UNIVERSAL_DISALLOW, so the edge transcript deny is added here whatever
+        # the profile lists; the tool's own server-side refusal still backs it.
+        disallowed += [t for t in _NO_EDGE_TRANSCRIPTS if t not in disallowed]
 
         # Give background sessions access to Genesis MCP servers. Profile
         # determines which servers (see module-level _PROFILE_TO_MCP, which
@@ -2153,6 +2183,9 @@ class DirectSessionRunner:
             bash_allowlist=_PROFILE_BASH_ALLOWLIST.get(request.profile, ()),
             roster_eligible=roster_eligible,
             caller_tag=f"direct_session.{request.profile}",
+            # Read by the browser tools through caller_context; stdio MCP
+            # servers inherit the session's environment.
+            env_overrides={OWNER_RELAY_ENV: "1"} if request.owner_relay else None,
             **routing,
         )
 
