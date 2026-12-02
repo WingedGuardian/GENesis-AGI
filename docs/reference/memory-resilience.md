@@ -268,7 +268,12 @@ mechanically instead of leaving the warning above as the only output.
 
 - **Size**: `min(MemTotal/2, 4 GiB)` — zram-generator's own upstream default
   formula, computed per machine at apply time (a 2 GiB VPS gets 1 GiB, big
-  hosts cap at 4 GiB). Override the cap with `HOSTSWAP_CAP_GIB`.
+  hosts cap at 4 GiB). Raise the cap per install with a `cap_gib=<N>` line in
+  `/etc/genesis/host-swap.conf` (whole GiB, 1 to 1024; read, never sourced, and
+  kept across redeploys), or for one run with `HOSTSWAP_CAP_GIB`, which wins.
+  A changed size is written to the unit but not applied to a swapping device
+  live (the one exception is the one-time migration of a legacy /etc unit): a restart would swapoff it, pulling everything it holds back into RAM in
+  one burst, so it takes effect at the next boot.
 - **Unit**: a self-contained root-level `zram-swap.service` (oneshot,
   `RemainAfterExit`) written to `/usr/local/lib/systemd/system/` (NOT /etc —
   `systemctl mask` needs the /etc path free to plant its /dev/null symlink,
