@@ -31,6 +31,7 @@ import contextlib
 import json
 import mmap
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -73,7 +74,11 @@ def title_line(title: str, session_id: str) -> str:
 
 
 _TITLE = b'"custom-title"'
-_USER = (b'"type":"user"', b'"type": "user"')
+# Key and value bytes as JSON writes them, with any spacing. Typed prompt text
+# can never contain them unescaped: JSON puts a backslash before every quote
+# inside a string, so a prompt quoting either pattern does not match.
+_USER = re.compile(rb'"type"\s*:\s*"user"')
+_TOOL_RESULT = re.compile(rb'"type"\s*:\s*"tool_result"')
 
 
 def _last_title_marked(data) -> bool:
@@ -128,7 +133,7 @@ def _relevant(raw) -> bool:
     # Titles, and user entries that are not tool results. Assistant and tool
     # output, most of a transcript's bytes, is never parsed. Skipping a line can
     # only keep a ✓, never remove one wrongly.
-    return _TITLE in raw or (any(u in raw for u in _USER) and b'"tool_result"' not in raw)
+    return _TITLE in raw or (_USER.search(raw) is not None and _TOOL_RESULT.search(raw) is None)
 
 
 def _entries_newest_first(data):

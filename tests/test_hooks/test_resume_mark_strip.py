@@ -213,3 +213,32 @@ def test_unmarked_and_empty_files_are_left_alone(tmp_path, entries):
     before = path.read_bytes()
     assert hook.strip(path, SID) is False
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("after_mark", "stripped"),
+    [
+        # typed text that is exactly the word, as string content and as a text block
+        ({"type": "user", "message": {"role": "user", "content": "tool_result"}}, True),
+        ({"type": "user", "message": {"content": [{"type": "text", "text": "tool_result"}]}}, True),
+        # typed text quoting the block-type pair is JSON-escaped, so it still counts
+        (prompt('my log says "type":"tool_result" twice'), True),
+        # a real tool-result block is not owner work
+        ({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}, False),
+    ],
+)
+@pytest.mark.parametrize("compact", [True, False])
+def test_the_byte_filter_matches_the_rule_on_tool_result_shapes(tmp_path, after_mark, stripped, compact):
+    # Codex round 1 (#5283): the filter dropped any line holding the quoted word.
+    path = tmp_path / f"{SID}.jsonl"
+    entries = [title("✓ T"), after_mark]
+    assert (hook.stripped_title(entries) is not None) is stripped
+    write(path, entries, compact=compact)
+    assert hook.strip(path, SID) is stripped
+
+
+def test_a_user_entry_with_unusual_spacing_still_counts(tmp_path):
+    path = tmp_path / f"{SID}.jsonl"
+    path.write_text(json.dumps(title("✓ T")) + "\n"
+                    + '{"type" : "user", "message": {"content": "carry on"}, "promptSource": "typed"}\n')
+    assert hook.strip(path, SID) is True
