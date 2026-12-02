@@ -140,3 +140,31 @@ async def test_emit_db_failure_falls_back_to_event_bus():
 
 async def test_emit_without_db_is_noop():
     assert await emit_drift_observations(None, [{"section": "x"}]) == 0
+
+
+# ── hypervisor_disks (#5161) ─────────────────────────────────
+def _hv_profile(section_result):
+    from genesis.infra_profile.service import _merge_section
+
+    return {"sections": {"hypervisor_disks": _merge_section(section_result, None, "t0")}}
+
+
+def test_hypervisor_disks_limit_change_is_drift_and_first_appearance_is_not():
+    from genesis.infra_profile.hypervisor_disks import section_from_status
+
+    def status(iops: str) -> dict:
+        return {"ok": True, "capacity": {
+            "detected": True,
+            "disk_limits": {"scsi0": {"iops_rd": iops}, "scsi1": {}},
+            "disk_limits_detail": "ok",
+        }}
+
+    before = _hv_profile(section_from_status(status("500")))
+    after = _hv_profile(section_from_status(status("800")))
+    # A previous profile without the section: its first appearance is not drift.
+    assert compute_drift({"sections": {"memory": {"hash": "x"}}}, before) == []
+    [record] = compute_drift(before, after)
+    assert record["section"] == "hypervisor_disks"
+    assert any("scsi0.iops_rd" in p for p in record["changed_paths"])
+    # Same values again: no drift.
+    assert compute_drift(after, _hv_profile(section_from_status(status("800")))) == []

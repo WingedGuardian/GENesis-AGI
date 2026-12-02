@@ -489,7 +489,7 @@ caller (MEASURED 2026-09-25).
 | CCCheckpoint | Session pause/resume | `src/genesis/cc/checkpoint.py` | User question handling |
 | CCFormatter | Output formatting | `src/genesis/cc/formatter.py` | Response parsing |
 | IntentClassifier | N/A (Genesis-internal) | `src/genesis/cc/intent.py` | No CC dependency |
-| PR-open review gate | Subagent records: `<session>/subagents/agent-*.meta.json` (`agentType`) and `agent-*.jsonl` (first line `cwd`, `gitBranch`, prompt; final assistant `stop_reason`, `model`); `/code-review` runs as `general-purpose` with a `` `<level> effort → `` prompt header | `scripts/hooks/pr_open_review_gate.py` | Read at `gh pr create`. Re-verify on a pin bump: a run in a real session must pass after `/code-review` and be refused with no review. A changed layout reads as "could not verify" when no record keeps `agentType`, a readable `gitBranch` or `cwd`, or a `stop_reason`; a moved `subagents/` directory reads as "no review", which `/deep-review` then cannot clear. Either way the owner override is the way through until the reader is fixed |
+| PR-open review gate | Subagent records: `<session>/subagents/agent-*.meta.json` (`agentType`) and `agent-*.jsonl` (first line `cwd`, `gitBranch`, prompt; final assistant `stop_reason`, `model`, and for a `genesis-architect` run its text, whose last non-empty line is the `Spec check:` verdict; the `.jsonl` modification time orders runs); `/code-review` runs as `general-purpose` with a `` `<level> effort → `` prompt header | `scripts/hooks/pr_open_review_gate.py` | Read at `gh pr create`. Re-verify on a pin bump: a run in a real session must pass after `/code-review` and be refused with no review. A changed layout reads as "could not verify" when no record keeps `agentType`, a readable `gitBranch` or `cwd`, or a `stop_reason`; a moved `subagents/` directory reads as "no review", which `/deep-review` then cannot clear. Either way the owner override is the way through until the reader is fixed |
 | Guardian Diagnosis | `-p`, `--model opus`, `--effort` (configurable, default `high`; omitted for Haiku), `--max-turns 50`, `--dangerously-skip-permissions`, `--output-format json` | `src/genesis/guardian/diagnosis.py` | Agentic diagnosis + recovery on host VM. Highest-stakes CC call in system. |
 
 ### CC CLI Flags Used by Genesis
@@ -1314,8 +1314,13 @@ auto-discovery but forces `ANTHROPIC_API_KEY`-only auth, which this install
 does not use. CLAUDE.md itself has a 4 MiB ceiling and is dropped whole above
 it (no truncation); the docs recommend under 200 lines for adherence.
 
-Consequence: the SessionStart injection ships as **four hook entries**
-(`--part charter | identity-core | identity-user | knowledge`), each held under
+Consequence: the SessionStart injection ships as **five hook entries**
+(`--part charter`, `--part identity-core --only soul`, `--part identity-core --only
+steering`, `--part identity-user`, `--part knowledge`). Bare `--part identity-core`,
+the earlier SOUL + STEERING part, is still accepted for sessions wired before the
+split, and a script from before the split ignores `--only`, so wiring newer than
+the script duplicates SOUL and STEERING within budget rather than losing them.
+Re-probe a five-entry run near budget after a CC bump. Each part is held under
 `_PART_BUDGET = 9_800` — enforced at a single chokepoint (`BoundedStdout` in
 `scripts/hooks/hook_output.py`) so a block that forgets to check its budget
 cannot overrun. The DEGRADE decisions live there too: a caller says what the

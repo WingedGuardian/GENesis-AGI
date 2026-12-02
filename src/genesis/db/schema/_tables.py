@@ -1499,6 +1499,39 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             rolled_back_at  TEXT
         )
     """,
+    # Owner answers to structured questions (AskUserQuestion), captured from
+    # the transcript by scripts/structured_answers.py. RAW captures, never
+    # rulings: no reader of rulings selects from here. A later judge decides
+    # which become rulings in ego_directives. One row per answered question;
+    # tool_use_id is the id a resumed or forked transcript copy keeps.
+    "ruling_candidates": """
+        CREATE TABLE IF NOT EXISTS ruling_candidates (
+            id             TEXT PRIMARY KEY,
+            tool_use_id    TEXT NOT NULL,
+            question_index INTEGER NOT NULL,
+            session_id     TEXT,
+            entry_uuid     TEXT,
+            asked_at       TEXT,
+            header         TEXT,
+            question       TEXT NOT NULL,
+            options_json   TEXT NOT NULL DEFAULT '[]',
+            multi_select   INTEGER NOT NULL DEFAULT 0,
+            answer         TEXT NOT NULL,
+            chosen_json    TEXT NOT NULL DEFAULT '[]',
+            free_text      TEXT,
+            notes_json     TEXT,
+            anchors_json   TEXT NOT NULL DEFAULT '[]',
+            cwd            TEXT,
+            git_branch     TEXT,
+            cc_version     TEXT,
+            entrypoint     TEXT,
+            redaction      TEXT NOT NULL
+                CHECK (redaction IN ('full', 'patterns_only')),
+            source         TEXT NOT NULL CHECK (source IN ('hook', 'backfill')),
+            captured_at    TEXT NOT NULL,
+            UNIQUE (tool_use_id, question_index)
+        )
+    """,
     "tool_call_outcomes": """
         CREATE TABLE IF NOT EXISTS tool_call_outcomes (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,

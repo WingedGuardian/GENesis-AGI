@@ -1803,3 +1803,84 @@ class TestHeadReaders:
         assert "a:object(expression:$a){__typename ... on Blob{oid}}" in q
         assert "b:object(expression:$b){__typename ... on Blob{oid}}" in q
         assert "repository(owner:$owner,name:$name)" in q
+
+
+class TestPossiblyDeleted:
+    """#5001 PR 2: a review stating more inline comments than are present is a NOTE."""
+
+    CR = "coderabbitai[bot]"
+
+    def _scan(self, guard, monkeypatch, comments, reviews, *, complete=True):
+        monkeypatch.setattr(guard, "_pr_review_bodies", lambda *_a, **_k: (list(reviews), True))
+        if complete:
+            return _scan(guard, monkeypatch, comments)
+
+        def fetch(endpoint, _pr, _repo, _jq):
+            if endpoint.endswith("/comments"):
+                return comments, False
+            return COMMITS, True
+
+        monkeypatch.setattr(guard, "_fetch_comments_paged", fetch)
+        monkeypatch.setattr(guard, "_pr_lane", lambda *_a, **_k: "standard")
+        block, msg = guard._check_inline_review_findings("100")
+        return block, msg, []
+
+    def _minor(self, cid, review_id=7, login=CR):
+        return _finding(cid, MINOR, login=login) | {"review_id": review_id}
+
+    def test_a_coderabbit_shortfall_is_noted_and_never_blocks(self, guard, monkeypatch, capsys):
+        review = {
+            "id": 7,
+            "login": self.CR,
+            "body": "**Actionable comments posted: 2**",
+            "state": "COMMENTED",
+        }
+        block, msg, _ = self._scan(guard, monkeypatch, [self._minor(1)], [review])
+        assert not block, msg
+        err = capsys.readouterr().err
+        assert "[possibly deleted: 2 stated, 1 present] review 7" in err
+
+    def test_equal_counts_are_silent(self, guard, monkeypatch, capsys):
+        review = {
+            "id": 7,
+            "login": self.CR,
+            "body": "**Actionable comments posted: 1**",
+            "state": "COMMENTED",
+        }
+        self._scan(guard, monkeypatch, [self._minor(1)], [review])
+        assert "possibly deleted" not in capsys.readouterr().err
+
+    def test_a_long_devin_body_still_states_its_count(self, guard, monkeypatch, capsys):
+        body = "**Devin Review** found 2 potential issues.\n\n" + "x" * 3000
+        review = {"id": 8, "login": DEVIN, "body": body, "state": "COMMENTED"}
+        comment = _finding(1, _devin("🟡"), login=DEVIN) | {"review_id": 8}
+        self._scan(guard, monkeypatch, [comment], [review])
+        assert "[possibly deleted: 2 stated, 1 present] review 8" in capsys.readouterr().err
+
+    def test_a_body_stating_two_counts_is_not_read(self, guard, monkeypatch, capsys):
+        body = "**Actionable comments posted: 3**\n**Actionable comments posted: 4**"
+        review = {"id": 7, "login": self.CR, "body": body, "state": "COMMENTED"}
+        self._scan(guard, monkeypatch, [self._minor(1)], [review])
+        assert "possibly deleted" not in capsys.readouterr().err
+
+    def test_an_incomplete_inline_read_is_silent(self, guard, monkeypatch, capsys):
+        review = {
+            "id": 7,
+            "login": self.CR,
+            "body": "**Actionable comments posted: 2**",
+            "state": "COMMENTED",
+        }
+        self._scan(guard, monkeypatch, [self._minor(1)], [review], complete=False)
+        assert "possibly deleted" not in capsys.readouterr().err
+
+    def test_only_its_own_comments_count(self, guard, monkeypatch, capsys):
+        """A comment from another review, or another reviewer, does not fill the count."""
+        review = {
+            "id": 7,
+            "login": self.CR,
+            "body": "**Actionable comments posted: 2**",
+            "state": "COMMENTED",
+        }
+        comments = [self._minor(1), self._minor(2, review_id=9), self._minor(3, login="other[bot]")]
+        self._scan(guard, monkeypatch, comments, [review])
+        assert "[possibly deleted: 2 stated, 1 present]" in capsys.readouterr().err

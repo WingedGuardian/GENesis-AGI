@@ -328,7 +328,7 @@ def test_the_known_part_set_matches_the_emitter(tmp_path):
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert {*mod._PARTS, "all"} == ci._KNOWN_PARTS
+    assert {*mod._PARTS, mod._LEGACY_IDENTITY_PART, "all"} == ci._KNOWN_PARTS
 
 
 def test_probe_artifacts_are_excluded_but_counted(tmp_path):
@@ -1089,7 +1089,7 @@ def test_the_error_overflow_tally_is_not_in_the_identity():
 def test_a_fresh_miswire_beside_unchanged_filings_re_alerts():
     """The measured instance of the general property above.
 
-    The mis-wire finding carries its own remedy (fix the four --part entries and
+    The mis-wire finding carries its own remedy (fix the --part entries and
     restart). Suppressed, the operator sees a live alert that never mentions the
     condition it is now reporting.
     """

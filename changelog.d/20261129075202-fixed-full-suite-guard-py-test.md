@@ -1,0 +1,1 @@
+- **The full-suite guard now recognises the `py.test` entry point.** `py.test` is pytest's other shipped console script, and it previously slipped both the invocation check and the carrier scan, so `py.test tests/` ran the whole suite. Both spellings are now treated as pytest, including `python -m py.test` and `uv run py.test` (#1914).

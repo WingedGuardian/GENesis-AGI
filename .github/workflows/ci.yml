@@ -422,7 +422,7 @@ jobs:
 
   atomic-write-check:
     # An atomic write that orphans its temp on the exception path leaks a file
-    # into a directory nothing sweeps. MEASURED 2026-11-14: 91 sites, 31 dirty --
+    # into a directory nothing sweeps. MEASURED 2026-11-29: 92 sites, 31 dirty --
     # and a 0-byte temp had sat in ~/.genesis for 3.5 months, a root no reaper
     # covers. ALLOWLIST polarity against a shrinking debt ledger, so instance 32
     # cannot arrive silently FROM A NEW FUNCTION while the existing 31 are fixed
@@ -990,9 +990,14 @@ jobs:
         # actual systemd resource scope"; needs GENESIS_DREAM_NATIVE_E2E=1, which
         # no CI job sets). The only id new between main runs 45284169203 (607)
         # and 45291106068 (608), 607 -> 608.
+        # Relayed buy-block (#5023): 121 real-browser cases in
+        # test_browser_relay_purchase.py skip with "no Playwright Chromium" (this
+        # job installs no browser; #4635). Measured locally with pytest -rs under
+        # the same skip: 121 skipped for the file. 608 + 121 = 729, to be re-measured
+        # on this PR's own run.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 608
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 729
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

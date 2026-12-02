@@ -29,7 +29,9 @@
    `# floor-accept=<id>[,<id>]`. Any other reply clears nothing, and neither does
    `# review-override`. A reviewer's finding comment edited by anyone but that reviewer is a
    floor finding whatever it now says (off-diff and doc exclusions still apply),
-   cleared only by that sigil (#5001). MEASURED over the 739 floor findings on the 862 PRs merged
+   cleared only by that sigil (#5001). No agent deletes or minimizes a comment on an
+   open PR (the push guard refuses it, #5065), and a review stating more inline comments than
+   are present is a `[possibly deleted]` NOTE, never a block. MEASURED over the 739 floor findings on the 862 PRs merged
    2026-10-01 to 2026-11-20, two readers agreed that 73 replies did not fix a
    leak, destructive or fail-open finding they had cleared. This rule blocks 72; the
    73rd (#2878) turned out to be a real fix, cited in Devin's own reply.

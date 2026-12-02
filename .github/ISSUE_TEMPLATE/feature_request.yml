@@ -5,8 +5,8 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or motivation
-      description: What problem does this solve? Why do you want it?
+      label: Summary
+      description: In plain words, what is wrong or wanted, who or what it affects, and what having it would look like. This is the issue; the premise checks below support it. A few sentences, at least 200 characters.
     validations:
       required: true
   - type: textarea
