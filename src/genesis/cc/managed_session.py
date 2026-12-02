@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import html
 import json
 import logging
 import shutil
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from genesis.db.crud import cc_sessions
+from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
 from genesis.util.atomic import atomic_write_text
 from genesis.util.execution_privacy import private_execution
 
@@ -22,6 +24,107 @@ logger = logging.getLogger(__name__)
 # Terminal native states, written only by _finalize, mapped to the row status
 # its complete()/fail() call would have set.
 _COMMITTED_STATUS = {"succeeded": "completed", "failed": "failed", "cancelled": "failed"}
+
+
+async def _notify_owner_relay(
+    db, sid: str, tool_names=None, *, uncertain=False, ended=None, reason=None
+) -> bool:
+    """Queue one owner alert for a relayed peer session that acted or may have.
+
+    ``tool_names`` is the full, uncapped tool record when the caller has it; the
+    stored ``tools_summary`` is capped, so it is only the fallback. ``uncertain``
+    marks a record that may be missing calls (a partial stream, a restart): the
+    owner is then told the session may have acted even if no acting tool is seen.
+    ``ended`` and ``reason`` are the outcome about to be committed; callers queue
+    the alert BEFORE committing the terminal status, so a restart between the two
+    cannot lose it (``reconcile_orphans`` reads only active sessions). Without
+    them the row's committed outcome is used.
+    Idempotent per session: a retried finalization finds the alert already queued.
+    """
+    from genesis.db.crud import pending_outreach
+    from genesis.peers import relay
+
+    row = await cc_sessions.get_by_id(db, sid)
+    meta = metadata(row) if row else {}
+    if not meta.get("owner_relay"):
+        return False
+    if tool_names is None:
+        summary = meta.get("tools_summary")
+        tool_names = list(summary) if isinstance(summary, dict) else []
+        uncertain = uncertain or not isinstance(summary, dict)
+    tools = relay.acting(tool_names)
+    if not tools and not uncertain:
+        return False
+    pending_id = relay.notice_id(sid)
+    if await pending_outreach.exists(db, pending_id):
+        return False
+    peer = meta.get("peer_id", "a peer")
+    if ended is None:
+        ended = row.get("outcome") or row.get("status") or "unknown"
+        reason = row.get("outcome_reason")
+    if tools:
+        head = (
+            f"[{sid[:8]}] Acted on your behalf via {peer}: used {', '.join(tools)}; ended {ended}."
+        )
+        if uncertain:
+            head += " Its tool record may be incomplete."
+    else:
+        head = (
+            f"[{sid[:8]}] A relayed session via {peer} may have acted: its tool record "
+            f"is incomplete; ended {ended}."
+        )
+    channel = _owner_alert_channel()
+    # The pipeline drops the summary only if the outbound content scan would
+    # otherwise block the alert (OutreachPipeline._relay_alert_without_summary).
+    text = f"{head} {relay.quoted(reason)}"
+    await pending_outreach.enqueue(
+        db,
+        # Escaped where the channel renders HTML: the summary is model-written.
+        message=text if channel == "email" else html.escape(text, quote=False),
+        category="alert",
+        channel=channel,
+        email_subject=OWNER_RELAY_ALERT_SUBJECT,
+        pending_id=pending_id,
+    )
+    return True
+
+
+def _owner_alert_channel() -> str:
+    """The owner's alert channel, as the outreach pipeline chooses one: the queue
+    stores a channel, so a literal would bypass the install's preference."""
+    from genesis.outreach.config import load_outreach_config
+
+    try:
+        prefs = load_outreach_config().channel_preferences
+    except Exception as exc:
+        logger.warning(
+            "Outreach config unreadable; owner alert on telegram (exception=%s)", type(exc).__name__
+        )
+        return "telegram"
+    channel = prefs.get("alert", prefs.get("default", "telegram"))
+    # The queue's channel column is NOT NULL: a blank or null preference would
+    # otherwise fail every finalization retry.
+    # The agent channel carries peer envelopes, never an owner alert.
+    if not isinstance(channel, str) or not channel.strip() or channel == "agent":
+        return "telegram"
+    return channel
+
+
+def never_launched(meta: dict) -> bool:
+    """A prepared receipt that never reached _execute: no child ran, so nothing
+    acted. Read by the paths that end a session without finalizing it (the idle
+    reaper, boot reconciliation); _execute moves the state off pending before it
+    invokes the child, and a spawn marks execution_started.
+
+    Still pending, or marked not_started: an adoption that failed before its task
+    existed writes that state first and the row's status second, so a lost second
+    write leaves it active. A cancel between start_prepared and "running" leaves
+    "cancelling" and still alerts at boot, the safe side."""
+    if meta.get("execution_started"):
+        return False
+    return meta.get("native_state") == "pending" or (
+        meta.get("native_state") == "failed" and meta.get("error") == "not_started"
+    )
 
 
 def _failure_outcome(partial, error) -> tuple[str, str | None]:
@@ -43,8 +146,9 @@ _HOLD_PARK_S = 3600.0
 
 def fingerprint(request) -> str:
     fields = asdict(request)
-    if not fields.get("contained_peer"):
-        fields.pop("contained_peer", None)  # Preserve all existing prepared receipts.
+    for flag in ("contained_peer", "owner_relay"):
+        if not fields.get(flag):
+            fields.pop(flag, None)  # Preserve all existing prepared receipts.
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -128,9 +232,38 @@ async def reconcile_orphans(db) -> int:
         for row in await cc_sessions.query_active(db)
         if row.get("source_tag") == "agent_api" and "managed_fingerprint" in metadata(row)
     ]
+    skipped = 0
     for row in orphaned:
         meta = metadata(row)
         finished = _COMMITTED_STATUS.get(meta.get("native_state"))
+        outcome = reason = None
+        if finished == "failed":
+            outcome, reason = _failure_outcome(meta.get("result_partial"), meta.get("error"))
+        elif finished is None:
+            reason = "outcome_unknown"
+        # A relayed session cut off by a restart may have acted unseen. The alert
+        # is queued before the status leaves active: if it cannot be queued, the
+        # row stays active and the next boot tries again, rather than losing it.
+        try:
+            if meta.get("owner_relay") and not never_launched(meta):
+                # The outcome update_status is about to store, its default included.
+                status = finished or "failed"
+                await _notify_owner_relay(
+                    db,
+                    row["id"],
+                    uncertain=True,
+                    ended=outcome or cc_sessions._DEFAULT_OUTCOME.get(status, status),
+                    reason=reason,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Owner-relay notice not queued for orphan %s; left for the next boot "
+                "(exception=%s)",
+                row["id"][:8],
+                type(exc).__name__,
+            )
+            skipped += 1
+            continue
         if finished is not None:
             usage = meta.get("usage")
             if isinstance(usage, dict):
@@ -143,9 +276,6 @@ async def reconcile_orphans(db) -> int:
                         output_tokens=int(usage.get("output_tokens") or 0),
                     )
             # The outcome _finalize would have recorded, from what it committed.
-            outcome = reason = None
-            if finished == "failed":
-                outcome, reason = _failure_outcome(meta.get("result_partial"), meta.get("error"))
             await cc_sessions.update_status(
                 db, row["id"], status=finished, outcome=outcome, outcome_reason=reason
             )
@@ -154,7 +284,7 @@ async def reconcile_orphans(db) -> int:
         await cc_sessions.update_status(
             db, row["id"], status="failed", outcome_reason="outcome_unknown"
         )
-    return len(orphaned)
+    return len(orphaned) - skipped  # the rows reconciled; skipped ones stay active
 
 
 async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
@@ -170,7 +300,9 @@ async def run_managed(runner, request, sid: str, cancel: asyncio.Event):
     worker = None
     state, error = "failed", "execution_failed"
     result = DirectSessionResult(session_id=sid)
-    isolation = isolated_provider(contained=True) if request.contained_peer else contextlib.nullcontext()
+    isolation = (
+        isolated_provider(contained=True) if request.contained_peer else contextlib.nullcontext()
+    )
     with isolation, private_execution():
         try:
             row = await cc_sessions.get_by_id(db, sid)
@@ -291,8 +423,20 @@ async def _finalize(runner, request, result, state):
         committed = True
     except Exception:
         state, result.success, result.error = "failed", False, "result_unavailable"
+    launched = None
     while True:
         try:
+            if launched is None:
+                # Read before _store_result rewrites the metadata: only a run whose
+                # child launched can have stopped with part of its stream unread.
+                row = await cc_sessions.get_by_id(runner._session_manager.db, result.session_id)
+                meta = metadata(row) if row else {}
+                # execution_started is written when the child process spawns, after
+                # its slot and provider were admitted (managed_fallback), and no later
+                # state change clears it, so a cancel or deadline cannot hide a launch.
+                launched = result.session_id in getattr(
+                    runner, "_spawned_sessions", ()
+                ) or bool(meta.get("execution_started"))
             await runner._store_result(
                 result.session_id,
                 request,
@@ -326,6 +470,30 @@ async def _finalize(runner, request, result, state):
                 output_tokens=result.output_tokens,
             )
             if result.success:
+                outcome, reason = None, result.outcome_reason
+                ended = result.outcome or "unreported"  # what complete() would store
+            else:
+                outcome, reason = _failure_outcome(result.partial, result.error)
+                ended = outcome or "failed"
+            # Queued before the terminal status: a restart after that commit would
+            # otherwise lose the alert, since boot reconciliation reads only active
+            # sessions. Inside the retry loop, so a failed insert is retried, not
+            # dropped; the notice id makes a retry queue nothing twice.
+            await _notify_owner_relay(
+                runner._session_manager.db,
+                result.session_id,
+                [t.get("name") for t in result.tools_called or () if isinstance(t, dict)],
+                # A launched run that did not succeed may have stopped before its
+                # stream was read to the end, so its tool record may be missing calls.
+                uncertain=bool(
+                    result.partial
+                    or result.stream_lines_dropped
+                    or (launched and state != "succeeded")
+                ),
+                ended=ended,
+                reason=reason,
+            )
+            if result.success:
                 await runner._session_manager.complete(
                     result.session_id,
                     cost_usd=result.cost_usd,
@@ -336,7 +504,6 @@ async def _finalize(runner, request, result, state):
                     outcome_reason=result.outcome_reason,
                 )
             else:
-                outcome, reason = _failure_outcome(result.partial, result.error)
                 await runner._session_manager.fail(
                     result.session_id, reason=reason, outcome=outcome
                 )

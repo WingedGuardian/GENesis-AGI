@@ -18,7 +18,7 @@ import contextlib
 import logging
 import os
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -239,6 +239,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._autonomous_dispatcher: object | None = None
         self._autonomous_cli_policy_exporter: object | None = None
         self._approval_timeout_task: asyncio.Task | None = None
+        self._failure_count_sweeper_task: asyncio.Task | None = None
         self._status_writer_task: asyncio.Task | None = None
         self._findings_bridge: object | None = None
         self._idle_detector: IdleDetector | None = None
@@ -277,6 +278,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
 
         self._bootstrap_manifest: dict[str, str] = {}
         self._job_health: dict[str, dict] = {}
+        self._last_job_reflex: dict[str, str] = {}
         self._job_retry_registry = None
 
     # ── Core properties ───────────────────────────────────────
@@ -322,6 +324,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         exc: BaseException | None = None,
         error_type: str | None = None,
         emit_event: bool = True,
+        retry: bool = True,
     ) -> None:
         record_job_failure(
             self,
@@ -330,6 +333,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             exc=exc,
             error_type=error_type,
             emit_event=emit_event,
+            retry=retry,
         )
 
     async def _load_persisted_job_health(self) -> None:
@@ -364,10 +368,13 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         except Exception:
             logger.error("Failed to wire JobRetryRegistry", exc_info=True)
 
-    def _persist_job_health(self, job_name: str, entry: dict, now: str) -> None:
+    def _persist_job_health(
+        self, job_name: str, entry: dict, now: str,
+        *, run_status: Literal["success", "failed"] | None = None,
+    ) -> None:
         # Thin wrapper: preserves the class-level patch surface for tests
         # that mock this method via patch("genesis.runtime.GenesisRuntime._persist_job_health").
-        persist_job_health(self, job_name, entry, now)
+        persist_job_health(self, job_name, entry, now, run_status=run_status)
 
     def register_channel(self, name: str, adapter: object, *, recipient: str | None = None) -> None:
         register_channel(self, name, adapter, recipient=recipient)
@@ -648,6 +655,12 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
                 logger.exception("Failed to stop outreach recovery worker")
 
     async def shutdown(self) -> None:
+        # Started with the event bus, so stop it even after an incomplete bootstrap.
+        sweeper = self._failure_count_sweeper_task
+        if sweeper is not None and not sweeper.done():
+            sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweeper
         # Also retire a writer installed by an incomplete bootstrap. Cancel the
         # loop first, then wait for any worker it left behind before DB teardown.
         if self._status_writer_task is not None and not self._status_writer_task.done():

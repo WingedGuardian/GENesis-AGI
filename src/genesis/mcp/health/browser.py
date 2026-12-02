@@ -37,6 +37,7 @@ from fastmcp import Context
 
 from genesis.browser import chromium, engine, packages, profile_backup
 from genesis.browser.types import CAMOUFOX_PROFILE_DIR, BrowserLayer
+from genesis.caller_context import caller_context
 from genesis.mcp.health import mcp, payment_context
 from genesis.payments import card_fill
 from genesis.security.card_redaction import CARD_FILTER, contains_card_text, redact_text
@@ -1797,6 +1798,10 @@ async def _with_tool_timeout(
 
 
 # ---------------------------------------------------------------------------
+class RelayPurchaseRefused(Exception):
+    """A relayed session's click fallback would submit a purchase: stop the click."""
+
+
 class ClickBlocked(Exception):
     """Another element covers the click target (Playwright: "intercepts pointer
     events"). Raised instead of falling back, because every fallback would act
@@ -2286,6 +2291,7 @@ async def _stealth_click(page, selector: str, timeout: int = 10000) -> None:
             # --- Keyboard fallback (last resort) ---
             # Focus the element and press Space/Enter.  Works for radios,
             # checkboxes, buttons — anything keyboard-navigable per WCAG.
+            refused = False
             try:
                 el = await page.wait_for_selector(selector, timeout=5000)
                 if el:
@@ -2294,14 +2300,18 @@ async def _stealth_click(page, selector: str, timeout: int = 10000) -> None:
                     input_type = await el.evaluate(
                         "e => (e.getAttribute('type') || '').toLowerCase()"
                     )
-                    if tag == "input" and input_type in ("radio", "checkbox"):
-                        await page.keyboard.press("Space")
+                    key = "Space" if tag == "input" and input_type in ("radio", "checkbox") else "Enter"
+                    # A relayed session's purchase check, on what this press submits.
+                    if await _relay_key_refusal(page, key):
+                        refused = True
                     else:
-                        await page.keyboard.press("Enter")
-                    logger.info("Keyboard fallback succeeded for '%s'", selector)
-                    return
+                        await page.keyboard.press(key)
+                        logger.info("Keyboard fallback succeeded for '%s'", selector)
+                        return
             except Exception as kb_err:
                 logger.warning("Keyboard fallback also failed for '%s': %s", selector, kb_err)
+            if refused:  # the shadow-DOM fallback would click the same control
+                raise RelayPurchaseRefused() from None
             # --- Shadow DOM fallback ---
             # Element may be inside an open shadow root that Playwright's
             # selector engine can't pierce (common with Lit/Reddit-style
@@ -2323,8 +2333,25 @@ async def _click_in_shadow_dom(page, selector: str) -> bool:
     """
     is_text = selector.startswith("text=")
     search_value = selector[len("text="):] if is_text else selector
+    if _relayed():
+        # A relayed session reads the element this script would click first: the
+        # selector may only have rendered now, after every other attempt.
+        try:
+            text = await page.evaluate(_SHADOW_FIND_JS + _SHADOW_LABEL_JS, [search_value, is_text])
+        except Exception:
+            text = None  # best effort: what cannot be read is allowed
+        if _PURCHASE_WORDS.search(str(text or "")):
+            raise RelayPurchaseRefused()
+    try:
+        return await page.evaluate(_SHADOW_FIND_JS + _SHADOW_CLICK_JS, [search_value, is_text])
+    except Exception as exc:
+        logger.debug("Shadow DOM traversal failed for '%s': %s", selector, exc)
+        return False
 
-    js = """
+
+# The first element in the page or an open shadow root that matches the
+# selector, for _click_in_shadow_dom; the action follows it.
+_SHADOW_FIND_JS = """
     ([searchValue, isText]) => {
         function walk(root) {
             if (isText) {
@@ -2351,17 +2378,14 @@ async def _click_in_shadow_dom(page, selector: str) -> bool:
             return null;
         }
         const el = walk(document);
+"""
+_SHADOW_CLICK_JS = """
         if (!el) return false;
         el.scrollIntoView({block: 'center'});
         el.click();
         return true;
     }
-    """
-    try:
-        return await page.evaluate(js, [search_value, is_text])
-    except Exception as exc:
-        logger.debug("Shadow DOM traversal failed for '%s': %s", selector, exc)
-        return False
+"""
 
 
 # browser_fill has no overall deadline: a long value legitimately takes a long
@@ -2440,6 +2464,11 @@ async def _no_stall(
     return result
 
 
+def _types_key_by_key() -> bool:
+    """Whether _human_type sends keystrokes (Camoufox, remote) or fills atomically."""
+    return _is_camoufox_active() or _is_remote_active()
+
+
 async def _human_type(page, selector: str, value: str) -> None:
     """Type text character-by-character with human-like timing.
 
@@ -2454,7 +2483,7 @@ async def _human_type(page, selector: str, value: str) -> None:
     Chromium fallback (dev/test): atomic page.fill() (no delay overhead).
     """
     layer = _layer_of(page)
-    if not _is_camoufox_active() and not _is_remote_active():
+    if not _types_key_by_key():
         await _no_stall(page.fill(selector, value, timeout=10000), "fill", layer)
         return
 
@@ -3675,6 +3704,362 @@ async def _follow_new_page(old, new) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Relayed sessions never buy
+# ---------------------------------------------------------------------------
+# A session answering a same-owner peer that holds owner_relay acts on the
+# owner's relayed request, and money needs the owner's own card tap. A click or
+# a submitting key press on a control whose label reads as a purchase is refused
+# there. It is best effort, and functionality comes first (owner, 2026-11-24): it
+# refuses only on a positive match of the control's words, and allows whatever it
+# cannot read. A script, a frame, a control with no readable label, a word outside
+# the list, navigation to a purchase URL, or the remote web_agent (a fresh browser
+# with no saved payment methods) is not caught.
+_OWN = r"(?:(?:your|my|the|a|an)\s+)?"
+_PURCHASE_WORDS = re.compile(
+    r"\b(?:pay|pay\s+now|buy|buy\s+now|purchase(?!\s+history)|checkout|check\s*out(?!\s+(?:our|this|these|the|more|all))"
+    r"|subscribe|donate|upgrade|order\s+now|book\s+now|reserve|request\s+to\s+book|place\s+" + _OWN + r"(?:order|bid)"
+    r"|(?:submit|confirm|complete|finali[sz]e)\s+" + _OWN + r"(?:order|purchase|payment|booking)"
+    r"|(?:make|send|process|submit)\s+(?:a\s+)?payment|authori[sz]e\s+payment"
+    r"|start\s+" + _OWN + r"(?:free\s+trial|subscription|membership))\b",
+    re.IGNORECASE,
+)
+_REFUSE_PURCHASE = (
+    "Refused in a relayed session: this control looks like a purchase, and only the "
+    "owner can buy. Prepare the purchase, stop here, and say what is ready."
+)
+_REFUSE_MISSING = (
+    "Not clicked in a relayed session: the control did not appear within 10 seconds, "
+    "so it could not be checked for a purchase. Retry once it is on the page."
+)
+_REFUSE_NEWLINE = (
+    "Refused in a relayed session: a line break in this field would submit a form "
+    "that reads as a purchase, and only the owner can buy."
+)
+# The words a control shows or announces, from itself, aria-labelledby, an image
+# inside it and the button, link or label around it. A <slot> shows the light
+# DOM text assigned to it, and a control in a shadow root with no text of its
+# own is named by its host's aria-label or title (never the host's whole text,
+# which for a component that wraps an app is the page's).
+_LABEL_FN = r"""
+// Every control a click or key press acts through. The label's own ancestor
+// lookup, the click target's checks and the controls inside an exempt target
+// all read this one list, so a role cannot be missing from one of them.
+const CLICKABLE = 'button, a[href], [role=button], [role=link], [role=menuitem], '
+  + 'input[type=submit], input[type=button], input[type=image]';
+function label(n) {
+  if (!n) return '';
+  const words = (x) => {
+    const out = [];
+    const visit = (y) => {
+      if (y.nodeType === Node.TEXT_NODE) { out.push(y.nodeValue); return; }
+      const assigned = y.tagName === 'SLOT' ? y.assignedNodes({flatten: true}) : [];
+      for (const c of assigned.length ? assigned : y.childNodes) visit(c);
+    };
+    visit(x);
+    return out.join(' ');
+  };
+  const own = (x) => [words(x), x.value, x.getAttribute && x.getAttribute('aria-label'),
+    x.getAttribute && x.getAttribute('title'), x.getAttribute && x.getAttribute('alt')]
+    .filter((v) => typeof v === 'string' && v).join(' ');
+  const of = (x) => {
+    const parts = [own(x)];
+    const ids = x.getAttribute && x.getAttribute('aria-labelledby');
+    if (ids) for (const id of ids.split(/\s+/)) {
+      const t = x.getRootNode().getElementById(id);
+      if (t) parts.push(words(t));
+    }
+    if (x.querySelectorAll) for (const img of x.querySelectorAll('img[alt]')) parts.push(img.alt);
+    // Its HTML labels (<label for>, or one wrapping it) name it too.
+    if (x.labels) for (const l of x.labels) parts.push(words(l));
+    return parts.join(' ');
+  };
+  // Every control around n names it, not only the nearest: a click on an inner
+  // menu item also activates the button it sits in (owner, 2026-11-28). When n is
+  // itself a control, each one around it gives only its name; when n is text or
+  // an icon, the nearest is read whole and the ones further out by name. An
+  // anchor with no href still frames its text, and a label names its control.
+  // closest() stops at the shadow root, as the rest of this walk does.
+  const named = (x) => {
+    const parts = ['aria-label', 'title'].map((a) => x.getAttribute(a) || '');
+    const ids = x.getAttribute('aria-labelledby');
+    if (ids) for (const id of ids.split(/\s+/)) {
+      const t = x.getRootNode().getElementById(id);
+      if (t) parts.push(words(t));
+    }
+    return parts.join(' ');
+  };
+  const around = [];
+  const sel = CLICKABLE + ', a, label';
+  let whole = !(n.matches && n.matches(CLICKABLE));
+  for (let x = n.closest && n.closest(sel); x; x = x.parentElement && x.parentElement.closest(sel)) {
+    if (x === n) continue;
+    around.push(whole ? of(x) : named(x));
+    // A bare <a> or <label> frames text but is not the nearest control.
+    if (x.matches(CLICKABLE)) whole = false;
+  }
+  const root = n.getRootNode && n.getRootNode();
+  const mine = [of(n), ...around].join(' ');
+  if (!(root && root.host)) return mine;
+  // A control with no readable text of its own (an icon button) is named by its
+  // host. An icon-font ligature (add_shopping_cart) is letters that name nothing:
+  // one lowercase token, with an underscore or in an element whose class names
+  // an icon font.
+  const token = mine.trim();
+  const ligature = /^[a-z0-9_]+$/.test(token) && (token.includes('_')
+    || (n.querySelector && n.querySelector('[class*=icon], [class*=symbol]')));
+  if (/[\p{L}\p{N}]/u.test(mine) && !ligature) return mine;
+  return mine + ' ' + ['aria-label', 'title'].map((a) => root.host.getAttribute(a) || '').join(' ');
+}
+"""
+# Roles a click or key picks or toggles with: none of them submits a form. A
+# plain menuitem is not one: it runs a command, and a saved-card or one-click
+# site buys from a "Buy now" menu item with no card typed (owner, 2026-11-28).
+_CHOICE_ROLES_JS = r"""
+const CHOICE_ROLES = ['combobox', 'listbox', 'option', 'menu', 'menuitemcheckbox',
+  'menuitemradio', 'checkbox', 'radio', 'switch'];
+"""
+# An open shadow root's text is read as part of its host. A frame's contents
+# cannot be read from here and are not checked. A field the user types into is
+# never a purchase control, and neither is a toggle or a choice (#5023): clicking
+# or filling one submits nothing, and its text is content or a choice, not an action.
+_CONTROL_LABEL_JS = "(el) => {" + _LABEL_FN + _CHOICE_ROLES_JS + r"""
+  // isContentEditable is inherited, so a button or link (or a field inside one)
+  // is still read: clicking it acts.
+  const clickable = el.closest && el.closest(CLICKABLE);
+  // An exempt target is still read for the controls inside it: the humanized
+  // click lands at a random point in 20-80% of the box (_PICK_POINT_JS), so
+  // any of them can be what it hits.
+  // Open shadow roots are walked as _SHADOW_FIND_JS walks them: the click point
+  // follows into them.
+  // A button that submits its form is never a choice, whatever its role.
+  const submitsForm = (x) => x.form && ['submit', 'image'].includes(x.type);
+  const isChoice = (x) => {
+    if (submitsForm(x)) return false;
+    const xt = ((x.getAttribute && x.getAttribute('type')) || '').toLowerCase();
+    return ['SELECT', 'OPTION'].includes(x.tagName)
+      || (x.tagName === 'INPUT' && ['checkbox', 'radio'].includes(xt))
+      || CHOICE_ROLES.includes((x.getAttribute && x.getAttribute('role')) || '');
+  };
+  // A choice inside the target (a menu's checkbox item) is exempt as it is when
+  // clicked itself; a purchase control inside a choice is still its own control.
+  const controlsInside = () => {
+    const out = [];
+    const visit = (root) => {
+      for (const c of root.querySelectorAll(CLICKABLE)) if (!isChoice(c)) out.push(label(c));
+      for (const x of root.querySelectorAll('*')) if (x.shadowRoot) visit(x.shadowRoot);
+    };
+    visit(el);
+    if (el.shadowRoot) visit(el.shadowRoot);
+    return out.join(' ');
+  };
+  const typingField = (x) => x.tagName === 'TEXTAREA' || x.isContentEditable
+    || (x.tagName === 'INPUT' && !['button', 'submit', 'image', 'reset', 'checkbox',
+      'radio'].includes(((x.getAttribute && x.getAttribute('type')) || '').toLowerCase()));
+  // The container around an editor (a rich-text widget's wrapper) types too.
+  const editor = [...el.querySelectorAll('[contenteditable]')].some((e) => e.isContentEditable);
+  if (!clickable && (typingField(el) || editor)) return controlsInside();
+  // A checkbox, radio, switch, dropdown or list or menu option, unless it sits
+  // inside a button or link. A click on a label acts on the control it labels,
+  // a typing field included.
+  const around = (x) => x.parentElement && x.parentElement.closest(CLICKABLE);
+  const lab = !clickable && el.closest && el.closest('label');
+  // Text or an icon inside a choice is that choice: the nearest control or
+  // choice around el is what the click activates.
+  // Items only: a menu, listbox or combobox container holds unroled items too,
+  // and a "Buy now" item in one is not a choice.
+  const CHOICES = 'select, option, input[type=checkbox], input[type=radio], '
+    + CHOICE_ROLES.filter((r) => !['menu', 'listbox', 'combobox'].includes(r))
+      .map((r) => '[role=' + r + ']').join(', ');
+  const owner = !lab && el.closest && el.closest(CLICKABLE + ', ' + CHOICES);
+  const inChoice = owner && owner !== el && isChoice(owner);
+  const target = (lab && lab.control) || (inChoice ? owner : el);
+  if (lab && lab.control && typingField(lab.control) && !around(lab.control)) return controlsInside();
+  if (isChoice(target) && !around(target) && (inChoice || !around(el))) return controlsInside();
+  const inner = [];
+  if (el.shadowRoot) {
+    const walk = document.createTreeWalker(el.shadowRoot, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) inner.push(walk.currentNode.nodeValue);
+  }
+  // A disabled control is not activated through its label.
+  const named = lab && lab.control && lab.control !== el && !lab.control.matches(':disabled')
+    ? ' ' + label(lab.control) : '';
+  return label(el) + named + ' ' + inner.join(' ');
+}"""
+# What _click_in_shadow_dom would click, read like a click target.
+_SHADOW_LABEL_JS = "\n        return el ? (" + _CONTROL_LABEL_JS + ")(el) : null;\n    }\n"
+# The submit control of el's form: Enter in a field submits through it.
+_SUBMIT_FN = r"""
+function submitOf(el) {
+  // A form control's owner is el.form (null when form="<id>" names no form);
+  // anything else submits the form around it.
+  const form = el && ('form' in el ? el.form : el.closest && el.closest('form'));
+  // form.elements leaves out <input type=image>, which also submits.
+  if (!form) return null;
+  // An image input outside the form can belong to it through form="<id>".
+  const outside = form.id
+    ? [...form.getRootNode().querySelectorAll(
+      'input[type=image][form="' + CSS.escape(form.id) + '"]')]
+    : [];
+  // Only controls this form owns: form="<other id>" moves one to another form.
+  const submits = [...form.elements, ...form.querySelectorAll('input[type=image]'), ...outside]
+    .filter((e) => e.form === form && (e.type === 'submit' || e.type === 'image'
+      || (e.tagName === 'BUTTON' && !e.getAttribute('type'))));
+  // The browser submits through the first one in tree order.
+  submits.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  // A disabled default activates nothing, and the browser does not move on to
+  // a later submit button (measured, Chromium).
+  if (submits[0] && submits[0].matches(':disabled')) return null;
+  return submits[0] || null;
+}
+"""
+# What a key press on the focused control would activate, for kind "enter" or
+# "space": the form's submit for Enter in a one-line field, the control itself
+# for a button or link, and nothing where the key only types or toggles.
+_FOCUSED_LABEL_JS = "(kind) => {" + _LABEL_FN + _SUBMIT_FN + _CHOICE_ROLES_JS + r"""
+  // Keys go to the focused control, through open shadow roots and into a
+  // frame. A frame from another origin cannot be read and is allowed.
+  let el = document.activeElement;
+  for (;;) {
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    if (!el || !['IFRAME', 'FRAME'].includes(el.tagName)) break;
+    let inner = null;
+    try { inner = el.contentDocument; } catch (e) { inner = null; }
+    if (!inner) return '';
+    el = inner.activeElement;
+  }
+  if (!el || el === el.ownerDocument.body) return '';
+  // A focused menu, menubar or listbox acts on the item it names as active.
+  const composite = el.getAttribute && el.getAttribute('role');
+  const activeId = el.getAttribute && el.getAttribute('aria-activedescendant');
+  if (['menu', 'menubar', 'listbox'].includes(composite) && activeId) {
+    const item = el.getRootNode().getElementById(activeId);
+    if (item) el = item;
+  }
+  const tag = el.tagName;
+  const type = (el.getAttribute && (el.getAttribute('type') || '')).toLowerCase();
+  const role = (el.getAttribute && el.getAttribute('role')) || '';
+  const multiline = tag === 'TEXTAREA' || el.isContentEditable;
+  const typing = multiline || (tag === 'INPUT' && !['button', 'submit', 'image', 'reset',
+    'checkbox', 'radio', 'file', 'color', 'range'].includes(type));
+  // Enter on a text-input combobox picks its active option only while its list
+  // is open and names one that exists; otherwise it submits the form (#5023).
+  const active = el.getAttribute && el.getAttribute('aria-activedescendant');
+  if (typing && role === 'combobox' && el.getAttribute('aria-expanded') === 'true'
+      && active && el.getRootNode().getElementById(active)) return '';
+  if (typing) return kind === 'enter' && !multiline ? label(submitOf(el)) : '';
+  // Enter on a checkbox, radio or range submits the form (measured, Chromium);
+  // Space only toggles it.
+  if (['checkbox', 'radio', 'range'].includes(type)) {
+    return kind === 'enter' ? label(submitOf(el)) : '';
+  }
+  // Picking from a list or a menu never submits the form.
+  // A button that submits its form is not a choice, whatever its role.
+  const submits = el.form && ['submit', 'image'].includes(el.type);
+  if (tag === 'SELECT' || (CHOICE_ROLES.includes(role) && !submits)) return '';
+  // Space activates only a button or a menu item; Enter also follows a link.
+  // The same controls as CLICKABLE, split by key (a reset input is kept: it
+  // submits nothing, and is never read as a purchase).
+  const button = tag === 'BUTTON' || role === 'button' || role === 'menuitem'
+    || (tag === 'INPUT' && ['button', 'submit', 'image', 'reset'].includes(type));
+  if (kind === 'space' && !button) return '';
+  return button || tag === 'A' || role === 'link' ? label(el) : '';
+}"""
+# What a line break typed into el would submit: nothing in a multi-line box.
+_NEWLINE_SUBMIT_LABEL_JS = "(el) => {" + _LABEL_FN + _SUBMIT_FN + r"""
+  if (el.tagName === 'TEXTAREA' || el.isContentEditable) return '';
+  return label(submitOf(el));
+}"""
+_SUBMIT_KEYS = frozenset({"Enter", "NumpadEnter", "Space", " ", "\n", "\r"})
+
+
+# The click's own attach wait (_stealth_click's default timeout).
+_RELAY_ATTACH_MS = 10000
+
+
+def _relayed() -> bool:
+    return caller_context().owner_relay
+
+
+async def _relay_purchase_refusal(page, selector: str) -> dict | None:
+    """The refusal for clicking *selector* in a relayed session, or None."""
+    if not _relayed():
+        return None
+    target = page.locator(selector).first
+    try:
+        present = await asyncio.wait_for(target.count(), timeout=3.0)
+    except Exception:
+        return None  # best effort: what cannot be read is allowed
+    if not present:
+        # Not there yet: the check waits as long as the click would. A target
+        # still absent then is refused, not allowed: the click's own attempts
+        # keep waiting longer and would click whatever attaches later unread.
+        # A target that is there but cannot be read is still allowed (below).
+        try:
+            await asyncio.wait_for(
+                target.wait_for(state="attached", timeout=_RELAY_ATTACH_MS),
+                timeout=_RELAY_ATTACH_MS / 1000 + 3.0,
+            )
+        except Exception as e:
+            # Playwright's TimeoutError is its own class, not the builtin.
+            if type(e).__name__ != "TimeoutError":
+                return None  # best effort: what cannot be read is allowed
+            # The click's last fallback walks open shadow roots by script: a
+            # target only that walk finds is read here, as it is before it clicks.
+            is_text = selector.startswith("text=")
+            value = selector[len("text="):] if is_text else selector
+            try:
+                text = await asyncio.wait_for(
+                    page.evaluate(_SHADOW_FIND_JS + _SHADOW_LABEL_JS, [value, is_text]),
+                    timeout=3.0,
+                )
+            except Exception:
+                return None  # best effort: what cannot be read is allowed
+            if text is None:
+                return {"error": _REFUSE_MISSING, "code": "relay_target_missing"}
+            if _PURCHASE_WORDS.search(str(text)):
+                return {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
+            return None
+    try:
+        text = await asyncio.wait_for(target.evaluate(_CONTROL_LABEL_JS), timeout=3.0)
+    except Exception:
+        return None  # best effort: what cannot be read is allowed
+    if _PURCHASE_WORDS.search(str(text or "")):
+        return {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
+    return None
+
+
+async def _relay_key_refusal(page, key: str) -> dict | None:
+    """The refusal for a submitting key press in a relayed session, or None."""
+    if not _relayed() or (key.rsplit("+", 1)[-1] or key) not in _SUBMIT_KEYS:
+        return None
+    try:
+        kind = "space" if (key.rsplit("+", 1)[-1] or key) in {"Space", " "} else "enter"
+        text = await asyncio.wait_for(page.evaluate(_FOCUSED_LABEL_JS, kind), timeout=3.0)
+    except Exception:
+        return None  # best effort: what cannot be read is allowed
+    if _PURCHASE_WORDS.search(str(text or "")):
+        return {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
+    return None
+
+
+async def _relay_fill_refusal(page, selector: str, value: str) -> dict | None:
+    """The refusal for a line break that would submit a purchase form, or None."""
+    if not _relayed() or ("\n" not in value and "\r" not in value):
+        return None
+    if not _types_key_by_key():
+        return None  # an atomic page.fill inserts the line break and presses no Enter
+    try:
+        text = await asyncio.wait_for(
+            page.locator(selector).first.evaluate(_NEWLINE_SUBMIT_LABEL_JS), timeout=3.0
+        )
+    except Exception:
+        return None  # best effort: what cannot be read is allowed
+    if _PURCHASE_WORDS.search(str(text or "")):
+        return {"error": _REFUSE_NEWLINE, "code": "relay_purchase_refused"}
+    return None
+
+
 @_redacted
 async def _impl_browser_click(selector: str) -> dict:
     """Click an element on the current page.
@@ -3702,7 +4087,15 @@ async def _impl_browser_click(selector: str) -> dict:
     # Its tab watch must see only what this click opens, so no other click,
     # key press or script runs on this page meanwhile (_page_action).
     async with _page_action(page) as refused:
-        return refused or await _click_and_follow(page, selector)
+        if refused:
+            return refused
+        refusal = await _relay_purchase_refusal(page, selector)
+        if refusal:
+            return refusal
+        try:
+            return await _click_and_follow(page, selector)
+        except RelayPurchaseRefused:
+            return {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
 
 
 async def _click_and_follow(page, selector: str) -> dict:
@@ -3759,6 +4152,8 @@ async def _click_and_follow(page, selector: str) -> dict:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(arrived.wait(), timeout=remaining)
     except Exception as e:
+        if isinstance(e, RelayPurchaseRefused):
+            raise  # _impl_browser_click reports it as the refusal
         return await _with_stall_diagnostics(
             _click_failed(selector, e), page, selector, e, "browser_click", nav
         )
@@ -4224,7 +4619,13 @@ async def _impl_browser_fill(selector: str, value: str) -> dict:
     # _human_type's focus click can open a tab, which a concurrent click's tab
     # watch would otherwise claim as its own (_page_action).
     async with _page_action(page) as refused:
-        return refused or await _fill(page, selector, value)
+        return (
+            refused
+            or await _relay_fill_refusal(page, selector, value)
+            # The fill clicks its target to focus it: checked like a click.
+            or await _relay_purchase_refusal(page, selector)
+            or await _fill(page, selector, value)
+        )
 
 
 async def _fill(page, selector: str, value: str) -> dict:
@@ -4734,6 +5135,10 @@ async def _impl_browser_press_key(key: str, count: int = 1) -> dict:
             for i in range(count):
                 if i > 0:
                     await asyncio.sleep(random.uniform(0.05, 0.15))
+                # Before every press: an Enter can move focus to the next control.
+                refusal = await _relay_key_refusal(page, key)
+                if refusal:
+                    return {**refusal, "pressed_before_refusal": i}
                 await page.keyboard.press(key)
             return {"pressed": key, "count": count, "url": page.url}
         except Exception as e:

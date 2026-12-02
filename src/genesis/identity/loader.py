@@ -2,17 +2,32 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import logging
+import os
 import re
+import stat
+import unicodedata
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
+
+from genesis.identity.paths import read_identity
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DIR = Path(__file__).parent
 _STEERING_SEPARATOR = "---"
-_STEERING_MAX_RULES = 20
+# Rewrites tolerated during one rule write before it gives up.
+_APPEND_ATTEMPTS = 3
+# A captured rule longer than this is refused, never cut: the directive filter
+# counts words, and one "word" can be any length (a path, or text joined by a
+# non-space blank).
+_MAX_RULE_CHARS = 600
+# A rule line that could pass for file structure: a heading, an HTML comment
+# (the replace marker is one), or a `_[` note like the resolver's own.
+_STRUCTURE_LINE = re.compile(r"^\s*(#|_\[)|<!--")
 
 # USER.md auto-synthesis — line cap keeps context injection under ~1500 tokens.
 _MAX_USER_MD_LINES = 50
@@ -123,12 +138,9 @@ class IdentityLoader:
     def __init__(
         self,
         identity_dir: Path = _DEFAULT_DIR,
-        *,
-        steering_max_rules: int = _STEERING_MAX_RULES,
     ) -> None:
         self._dir = identity_dir
         self._cache: dict[str, str] = {}
-        self._steering_max_rules = steering_max_rules
 
     def soul(self) -> str:
         return self._load("SOUL.md")
@@ -151,20 +163,15 @@ class IdentityLoader:
         (The 2026-06-30 incident flattened the file because the old parser
         split per line and dropped every ``#`` header and ``---`` separator.)
         """
-        text = self.steering()
+        return self._parse_rules(self.steering())
+
+    @staticmethod
+    def _parse_rules(text: str) -> list[str]:
+        """Split STEERING text into its rule blocks (the preamble excluded)."""
         if not text:
             return []
-        blocks: list[str] = []
-        current: list[str] = []
-        for line in text.splitlines():
-            if line.strip() == _STEERING_SEPARATOR:
-                blocks.append("\n".join(current))
-                current = []
-            else:
-                current.append(line)
-        blocks.append("\n".join(current))
         # blocks[0] is the preamble; blocks[1:] are the individual rules.
-        return [b.strip() for b in blocks[1:] if b.strip()]
+        return [b.strip() for b in _split_blocks(text)[1:] if b.strip()]
 
     def identity_block(self) -> str:
         """Full identity context: SOUL + USER + STEERING."""
@@ -413,24 +420,77 @@ class IdentityLoader:
                 return label
         return None
 
-    def add_steering_rule(self, rule: str) -> None:
-        """Append a steering rule to STEERING.md with FIFO eviction.
+    def add_steering_rule(self, rule: str) -> bool:
+        """Append a steering rule to STEERING.local.md, the per-install layer.
 
-        If the rule count exceeds the cap, the oldest rule is dropped.
-        Clears the STEERING.md cache so the next read picks up the change.
-        Any line inside the rule that is exactly the block separator (``---``)
-        is neutralized to an em-dash, so a rule body can never be silently split
-        into two blocks on the next read→write round-trip.
+        The shipped STEERING.md is never written, and no stored rule is ever
+        evicted or cut. The rule becomes its own ``---``-delimited block after
+        the local file's existing ones (inside a replace layer, after its
+        body), so the resolver reads it after every rule already in force. A
+        rule already in force (compared with whitespace normalized) is not
+        added twice. A line that is the separator once stripped is replaced by
+        an em-dash, so a body is never split; its other lines are kept as they are.
+
+        Refused with a warning, returning False: a rule over _MAX_RULE_CHARS,
+        or one with a line matching _STRUCTURE_LINE. A STEERING.local.md that
+        is a symlink or not a regular file raises.
+
+        The rule is appended in place (O_APPEND, the file made 0600) and
+        fsynced, under a lock on the identity directory. No temporary file is
+        made, and bytes already in the file are never rewritten, so an owner's
+        save is never overwritten; a write that fails partway is taken back
+        whole. The dashboard config editor takes the same lock. An editor
+        that saves by renaming a new file over this one while the append runs
+        leaves the rule in the old file; the writer sees that the path no longer
+        names the file it wrote and appends again to the new one. An editor
+        still holding an older copy can save over an appended rule, as it can
+        over any change made while it was open. Returns whether a rule was
+        written. Logs name a rule by a short key, never its text: the text is
+        private (gitignored, 0600) and the journal reaches diagnostics.
         """
-        path = self._dir / "STEERING.md"
-        rules = self.steering_rules()
-        safe_rule = re.sub(r"(?m)^\s*---\s*$", "—", rule.strip())
-        rules.append(safe_rule)
-        # FIFO eviction — drop oldest if over cap
-        while len(rules) > self._steering_max_rules:
-            rules.pop(0)
-        self._write_steering(path, rules)
-        self._cache.pop("STEERING.md", None)
+        safe_rule = "\n".join(
+            "—" if line.strip() == _STEERING_SEPARATOR else line for line in rule.strip().splitlines()
+        )
+        if not safe_rule:
+            return False
+        structure = [
+            n for n, line in enumerate(safe_rule.splitlines(), 1) if _STRUCTURE_LINE.search(line)
+        ]
+        if len(safe_rule) > _MAX_RULE_CHARS or structure:
+            reason = (
+                f"over {_MAX_RULE_CHARS} chars"
+                if len(safe_rule) > _MAX_RULE_CHARS
+                else f"a heading, comment or note on line {structure[0]}"
+            )
+            logger.warning(
+                "Steering rule refused (%s; %d chars, key %s)", reason, len(safe_rule), _rule_tag(safe_rule)
+            )
+            return False
+        path = self._dir / "STEERING.local.md"
+        fd = os.open(self._dir, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            wrote = False
+            for _attempt in range(_APPEND_ATTEMPTS):
+                # First, so the resolver read below never opens a symlink or a FIFO.
+                _read_regular_file(path)
+                if _rule_key(safe_rule) in _in_force_keys(read_identity("STEERING.md", self._dir) or ""):
+                    if wrote:  # the file that replaced ours already carries this rule
+                        break
+                    logger.debug("Steering rule already in force (key %s)", _rule_tag(safe_rule))
+                    return False
+                wrote = True
+                if _append_block(path, safe_rule):
+                    break
+                logger.warning("STEERING.local.md was replaced during a rule write; writing again")
+            else:
+                raise OSError(f"{path} kept being replaced during a rule write")
+            os.fsync(fd)  # the directory, so a file this write created survives a crash
+        finally:
+            os.close(fd)
+            self._cache.pop("STEERING.md", None)
+        logger.info("Steering rule written to %s (%d chars, key %s)", path.name, len(safe_rule), _rule_tag(safe_rule))
+        return True
 
     def reload(self) -> None:
         self._cache.clear()
@@ -438,36 +498,106 @@ class IdentityLoader:
     def _load(self, filename: str) -> str:
         if filename in self._cache:
             return self._cache[filename]
-        path = self._dir / filename
-        if not path.exists():
-            logger.debug("Identity file not found: %s", path)
+        text = read_identity(filename, self._dir)
+        if text is None:
+            logger.debug("Identity file not found: %s", self._dir / filename)
             self._cache[filename] = ""
             return ""
-        text = path.read_text(encoding="utf-8").strip()
+        text = text.strip()
         self._cache[filename] = text
         return text
 
-    @staticmethod
-    def _write_steering(path: Path, rules: list[str]) -> None:
-        """Write STEERING.md as preamble + ``---``-delimited rule blocks.
 
-        Each rule is emitted as its own block preceded by a ``---`` separator,
-        so a rule's ``## header`` and multi-line body survive read→append→write
-        round-trips. Counterpart to :meth:`steering_rules` (which splits on the
-        same separator). FIFO eviction in :meth:`add_steering_rule` now drops
-        whole oldest blocks, not partial lines.
-        """
-        preamble = "\n".join([
-            "# Steering Rules",
-            "",
-            "Rules below are hard constraints on Genesis behavior, set by the user.",
-            "Genesis MUST NOT violate these rules under any circumstances.",
-            "",
-            "When the user gives strong negative feedback (\"never do X\", \"stop doing Y\"),",
-            "a new rule is appended here. Oldest rules are evicted when the cap is reached.",
-        ])
-        parts = [preamble]
-        for rule in rules:
-            parts.append(_STEERING_SEPARATOR)
-            parts.append(rule.strip())
-        path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+def _rule_key(rule: str) -> str:
+    """A rule compared for duplicates: NFC, whitespace runs collapsed.
+
+    NFC, never NFKC or casefold: those fold characters that mean different
+    things (a fullwidth digit, a superscript, a flag's case), and a false
+    match drops a distinct owner rule, where a missed one only stores a
+    duplicate.
+    """
+    return " ".join(unicodedata.normalize("NFC", rule).split())
+
+
+def _rule_tag(rule: str) -> str:
+    """A short, text-free name for a rule in logs."""
+    return hashlib.sha256(_rule_key(rule).encode("utf-8")).hexdigest()[:12]
+
+
+def _in_force_keys(resolved: str) -> set[str]:
+    """Keys of every block of the resolved steering text, the first one too: a
+    hand-written local or replace layer often has no separator. Whole blocks
+    only, never single lines: a line of a longer rule is not that rule, and a
+    false match would drop the new one. An accepted rule never holds a heading,
+    so it can never equal the shipped preamble or a shipped block.
+    """
+    resolved = re.sub(r"\A_\[The shipped .*?\]_\n\n", "", resolved)
+    return {_rule_key(b) for b in (b.strip() for b in _split_blocks(resolved)) if b}
+
+
+def _split_blocks(text: str) -> list[str]:
+    """*text* cut at every separator line: a line that is "---" once stripped,
+    the rule the resolver's layer join uses too."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.strip() == _STEERING_SEPARATOR:
+            blocks.append("\n".join(current))
+            current = []
+        else:
+            current.append(line)
+    blocks.append("\n".join(current))
+    return blocks
+
+
+def _append_block(path: Path, rule: str) -> bool:
+    """Append *rule* to *path* as its own block, False if *path* stopped naming
+    the file written (an editor renamed a new file over it).
+
+    Every rule follows a separator, the first one too: the resolver and
+    _parse_rules read a file's first block as a preamble, never a rule, and a
+    rule can then never become the replace marker line. Never through a
+    symlink or into a non-file.
+    """
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        os.fchmod(fd, 0o600)  # private rules, whatever mode a hand-made file had
+        # Chosen from this descriptor, not the earlier read, so a save in between
+        # cannot fuse the separator onto the owner's last line.
+        tail = os.pread(fd, 2, max(st.st_size - 2, 0))
+        lead = "" if not tail or tail.endswith(b"\n\n") else "\n" if tail.endswith(b"\n") else "\n\n"
+        data = (lead + "---\n\n" + rule + "\n").encode("utf-8")
+        written = 0
+        try:
+            while written < len(data):
+                written += os.write(fd, data[written:])
+            os.fsync(fd)
+        except BaseException:
+            # A write cut short (disk full, I/O error) would leave part of a
+            # rule in force. Take back exactly what this write added; bytes
+            # anyone else appended since stay.
+            if os.fstat(fd).st_size == st.st_size + written:
+                os.ftruncate(fd, st.st_size)
+            raise
+        try:
+            now = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(fd)
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
+
+
+def _read_regular_file(path: Path) -> str:
+    """The text of *path*, "" when absent; never through a symlink or a non-file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return handle.read().decode("utf-8")

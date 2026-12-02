@@ -1,4 +1,6 @@
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -119,6 +121,158 @@ def test_ingest_returns_deferred_when_snapshot_lock_busy(tmp_path, monkeypatch, 
     )
     assert cli.cmd_ingest(args) == 75
     assert json.loads(capsys.readouterr().out)["derived"] == "skipped: lock busy"
+
+
+@pytest.fixture
+def timer_store(tmp_path, monkeypatch):
+    from genesis.transcript_analytics import resources
+
+    claude_home = tmp_path / "claude"
+    monkeypatch.setenv("CLAUDE_HOME", str(claude_home))
+    monkeypatch.delenv("GENESIS_TRANSCRIPT_ANALYTICS_DISABLED", raising=False)
+    data = tmp_path / "analytics" / "transcripts"
+    monkeypatch.setattr(config, "load", lambda: config.Config(enabled=True, data_dir=data))
+    monkeypatch.setattr(resources, "ensure_capped", lambda *_: None)
+    return claude_home / "projects", data
+
+
+@pytest.mark.parametrize("create_store", [False, True])
+def test_timer_skips_missing_default_projects_on_first_run(timer_store, capsys, create_store):
+    _, data = timer_store
+    if create_store:
+        data.mkdir(parents=True)
+
+    assert cli.main(["ingest", "--timer"]) == 75
+    output = capsys.readouterr()
+    assert "waiting for Claude Code" in output.out
+    assert output.err == ""
+    if create_store:
+        assert list(data.iterdir()) == []
+    else:
+        assert not data.parent.exists()
+
+
+@pytest.mark.parametrize("layout", ["binding", "flat-v1", "record-v5", "unknown"])
+def test_timer_reports_missing_default_projects_for_nonfresh_stores(timer_store, capsys, layout):
+    projects, data = timer_store
+    projects.parent.mkdir()
+    if layout in {"flat-v1", "record-v5"}:
+        shutil.copytree(Path(__file__).parent / "fixtures" / layout, data, symlinks=True)
+        assert not (data / "projects-root.json").exists()
+    else:
+        data.mkdir(parents=True)
+        name = "projects-root.json" if layout == "binding" else "unknown-state"
+        (data / name).write_text(json.dumps({"projects_root": str(projects)}))
+    entries = sorted(data.rglob("*"))
+
+    assert cli.main(["ingest", "--timer"]) == 1
+    assert str(projects) in capsys.readouterr().err
+    assert sorted(data.rglob("*")) == entries
+
+
+@pytest.mark.parametrize("kind", ["file", "dangling-link", "dangling-parent"])
+def test_timer_reports_missing_projects_for_invalid_store_paths(timer_store, capsys, kind):
+    projects, data = timer_store
+    if kind == "dangling-parent":
+        data.parent.symlink_to(data.parent.parent / "unavailable")
+    else:
+        data.parent.mkdir()
+        if kind == "file":
+            data.touch()
+        else:
+            data.symlink_to(data.parent / "unavailable")
+
+    assert cli.main(["ingest", "--timer"]) == 1
+    assert "transcript analytics:" in capsys.readouterr().err
+    assert not projects.exists()
+
+
+@pytest.mark.parametrize("unreadable", ["projects", "store"])
+def test_timer_reports_unreadable_paths(timer_store, monkeypatch, capsys, unreadable):
+    projects, data = timer_store
+    if unreadable == "projects":
+        original = Path.lstat
+
+        def lstat(path):
+            if path == projects:
+                raise PermissionError(f"cannot inspect {path}")
+            return original(path)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        target = projects
+    else:
+        data.mkdir(parents=True)
+        original = os.scandir
+
+        def scandir(path):
+            if path == data:
+                raise PermissionError(f"cannot inspect {path}")
+            return original(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+        target = data
+
+    assert cli.main(["ingest", "--timer"]) == 1
+    assert f"cannot inspect {target}" in capsys.readouterr().err
+
+
+def test_timer_errors_on_dangling_default_projects_link(timer_store, capsys):
+    projects, _ = timer_store
+    projects.parent.mkdir()
+    target = projects.parent / "unavailable"
+    projects.symlink_to(target)
+
+    assert cli.main(["ingest", "--timer"]) == 1
+    assert str(target) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_timer_distinguishes_working_from_dangling_projects_parent(timer_store, capsys, target_exists):
+    projects, data = timer_store
+    target = projects.parent.parent / "linked-claude"
+    if target_exists:
+        target.mkdir()
+    projects.parent.symlink_to(target)
+
+    assert cli.main(["ingest", "--timer"]) == (75 if target_exists else 1)
+    output = capsys.readouterr()
+    if target_exists:
+        assert "waiting for Claude Code" in output.out
+    else:
+        assert str(projects.parent) in output.err
+    assert not data.exists()
+
+
+def test_missing_projects_still_errors_for_manual_or_nondefault_ingest(timer_store, capsys):
+    projects, _ = timer_store
+    projects.parent.mkdir()
+    assert cli.main(["ingest"]) == 1
+    assert str(projects) in capsys.readouterr().err
+
+    custom = projects.parent / "custom-projects"
+    assert cli.main(["--projects", str(custom), "ingest", "--timer"]) == 1
+    assert str(custom) in capsys.readouterr().err
+
+
+def test_first_run_projects_check_respects_the_writer_lock(timer_store, capsys):
+    from genesis.transcript_analytics import locks, store
+
+    _, data = timer_store
+    with locks.writer(store.DEFAULT_LOCK):
+        assert cli.main(["ingest", "--timer"]) == 75
+    assert "another ingest/prune is running" in capsys.readouterr().out
+    assert not data.exists()
+
+
+def test_timer_ingests_after_default_projects_appears(timer_store, capsys):
+    projects, data = timer_store
+    projects.mkdir(parents=True)
+
+    assert cli.main(["ingest", "--timer", "--no-derive"]) == 0
+    assert json.loads(capsys.readouterr().out)["sources"] == 0
+    assert json.loads((data / "projects-root.json").read_text()) == {
+        "projects_root": str(projects.resolve()),
+    }
 
 
 def test_ingest_root_adoption_is_explicit(tmp_path, monkeypatch, capsys):
