@@ -146,7 +146,7 @@ _HOLD_PARK_S = 3600.0
 
 def fingerprint(request) -> str:
     fields = asdict(request)
-    for flag in ("contained_peer", "owner_relay"):
+    for flag in ("contained_peer", "owner_relay", "relay_peer"):
         if not fields.get(flag):
             fields.pop(flag, None)  # Preserve all existing prepared receipts.
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()

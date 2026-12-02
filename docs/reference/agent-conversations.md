@@ -63,13 +63,27 @@ Without this grant, every peer session is told that peer content is external
 input, not owner approval or authority. With `owner_relay` set to `allow`
 (`ask` and `deny` count as no grant), the session is told instead that a request
 the peer relays from the owner is the owner's request. The session is told that
-three things still need the owner directly: spending money (the owner's own card-prompt tap is the only
+three things still need the owner directly: spending money (the owner's own tap is the only
 approval, and a relayed "yes" never is), destructive actions, and approving an
-autonomous session. Card payments are also stopped in code at the card tap, and a
-relayed session's browser tools refuse a control whose label reads as a purchase, which is
-what stops a saved-card or one-click purchase that never reaches a card prompt. Typing
-fields, toggles and list choices are never refused for their text; a plain menu item is
-read like a button. The grant
+autonomous session. For money it is told to go as far as the purchase control and
+use it, because the tool itself asks the owner, and to stop and report wherever a step
+would commit money without the tool asking (never getting past it by script). Card payments are stopped in code at
+the card tap. A relayed session's click, key press or line break on a control whose
+label reads as a purchase (a saved-card or one-click purchase never reaches a card
+prompt) asks the owner instead: one Telegram message with Approve and Deny, showing
+the site, page title, control, action and the relaying peer. One tap lets that one
+action through, once; the next purchase-looking action asks again. A typed value
+whose line breaks would submit such a form more than once is refused outright, and a
+repeated key press stops after the approved press. The call waits
+up to 10 minutes and then returns `approval_pending`, and calling the same action
+again keeps waiting on the same message (the session is told to keep re-calling).
+Deny returns `relay_purchase_denied`, which is never retried. A page whose host,
+action or label changed after the tap returns `relay_purchase_changed` and asks
+again. An approval that ends without the action (unused for 2 minutes, the session
+gone or cancelled, the page changed) tells the owner nothing was bought. With
+`relay_purchase_approval.enabled: false` in `config/payments.yaml` these controls are
+refused instead. Typing fields, toggles and list choices are never asked about for
+their text; a plain menu item is read like a button. The grant
 does not change the profile: the peer still picks it per message. An `observe`
 session that receives a relayed request needing action replies that it must be
 resent with `profile: "interact"`, or, when the autonomy level does not allow
