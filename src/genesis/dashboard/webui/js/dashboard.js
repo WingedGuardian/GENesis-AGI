@@ -987,6 +987,7 @@
               this.fileBrowser.path = data.path;
               this.fileBrowser.parent = data.parent;
               this.fileBrowser.entries = data.entries;
+              this._fileSelSeq = (this._fileSelSeq || 0) + 1;
               this.fileBrowser.selectedFile = null;
               this.fileBrowser.fileContent = null;
             }
@@ -994,10 +995,18 @@
           this.fileBrowser.loading = false;
         },
         async openFile(filePath) {
+          // A later open supersedes this one's response. A successful open starts a
+          // new selection generation, so a save sent before it never lands in it,
+          // even for the same path; a failed open leaves the selection (and its
+          // pending save) alone.
+          const seq = this._fileOpenSeq = (this._fileOpenSeq || 0) + 1;
           try {
             const resp = await fetchApi(`/api/genesis/files/read?path=${encodeURIComponent(filePath)}`);
+            if (seq !== this._fileOpenSeq) return;
             if (resp && resp.ok) {
               const data = await resp.json();
+              if (seq !== this._fileOpenSeq) return;
+              this._fileSelSeq = (this._fileSelSeq || 0) + 1;
               this.fileBrowser.selectedFile = data.path;
               this.fileBrowser.fileContent = data.content;
               this.fileBrowser.fileMode = data.mode;
@@ -1012,8 +1021,10 @@
           if (!this.fileBrowser.selectedFile) return;
           this.fileBrowser.saving = true;
           const sent = this.fileBrowser.fileContent;
-          // A response for a file that is no longer open must not touch the one that is.
+          // A response for a file that is no longer open (or was reopened since)
+          // must not touch the one that is.
           const savedPath = this.fileBrowser.selectedFile;
+          const seq = this._fileSelSeq;
           try {
             const resp = await fetchApi("/api/genesis/files/write", {
               method: "PUT",
@@ -1026,7 +1037,7 @@
             });
             if (resp && resp.ok) {
               const saved = await resp.json().catch(() => ({}));
-              if (this.fileBrowser.selectedFile !== savedPath) {
+              if (seq !== this._fileSelSeq) {
                 if (saved.warning) alert(saved.warning);
                 return;
               }

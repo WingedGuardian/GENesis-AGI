@@ -15,7 +15,7 @@ from flask import Flask
 import genesis.dashboard.routes.config as config_mod
 import genesis.dashboard.routes.files as files_mod
 from genesis.dashboard.api import blueprint
-from genesis.identity.paths import read_identity
+from genesis.identity.paths import REPLACE_MARKER, is_replace, read_identity
 
 _SHIPPED = "# Steering\n\n---\n\nshipped rule\n"
 
@@ -291,3 +291,41 @@ def test_an_oversized_layered_read_is_refused_like_any_file(env):
     client, _repo, identity = env
     (identity / "STEERING.local.md").write_text("---\n\n" + "x" * (files_mod._MAX_FILE_SIZE + 10))
     assert _read(client, identity / "STEERING.md").status_code == 413
+
+
+def _save_as_read(client, identity, content=None):
+    data = _read(client, identity / "STEERING.md").get_json()
+    return client.put(
+        "/api/genesis/files/write",
+        json={
+            "path": str(identity / "STEERING.md"),
+            "content": data["content"] if content is None else content,
+            "version": data["version"],
+        },
+    )
+
+
+def test_an_unchanged_save_writes_nothing(env):
+    client, _repo, identity = env
+    local = identity / "STEERING.local.md"
+    local.write_text("---\n\nlocal rule\n")
+    before = local.stat()
+    resp = _save_as_read(client, identity)
+    assert resp.status_code == 200, resp.get_json()
+    after = local.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_a_local_only_replace_layer_stays_a_replace(env):
+    client, _repo, identity = env
+    (identity / "STEERING.md").unlink()
+    local = identity / "STEERING.local.md"
+    local.write_text(f"{REPLACE_MARKER}\nmy own rules\n")
+    data = _read(client, identity / "STEERING.md").get_json()
+    resp = _save_as_read(client, identity, data["content"].rstrip() + "\n\nmore\n")
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["replaced"] is True
+    assert is_replace(local.read_text())
+    # The shipped file's return does not bring its rules back in.
+    (identity / "STEERING.md").write_text(_SHIPPED)
+    assert _SHIPPED.strip() not in read_identity("STEERING.md", identity)
