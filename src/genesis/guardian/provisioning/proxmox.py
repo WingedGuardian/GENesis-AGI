@@ -35,12 +35,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from genesis.guardian.config import ProvisioningConfig
+from genesis.guardian.provisioning import disk_limits
 from genesis.guardian.provisioning.base import (
     BackupStartResult,
     BackupStatus,
+    DiskLimitsResult,
     HostCapacity,
     ProvisioningAdapter,
     ProvisionResult,
@@ -150,7 +153,12 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 err_body = ""
-            return exc.code, None, f"HTTP {exc.code}: {err_body[:200]}"
+            err = f"HTTP {exc.code}: {err_body[:200]}"
+            # Older pve-http-server versions put the reason only in the status
+            # line, not a JSON ``message``; the outcome rules match on its text.
+            if '"message"' not in err_body and exc.reason:
+                err += f" ({exc.reason})"
+            return exc.code, None, err
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return -1, None, str(exc)
         except Exception as exc:  # noqa: BLE001 — never-raise contract
@@ -247,6 +255,7 @@ class ProxmoxAdapter(ProvisioningAdapter):
             limits: dict[str, str] = {}
             for part in val.split(","):
                 name, sep, value = part.strip().partition("=")
+                name = disk_limits.ALIASES.get(name, name)
                 if sep and name in _LIMIT_KEYS:
                     limits[name] = value
             out[key] = limits
@@ -451,6 +460,116 @@ class ProxmoxAdapter(ProvisioningAdapter):
             before=_human(before), after=_human(after),
             verified=verified, target_bytes=expected,
             error="" if verified else "resize issued but re-read did not confirm the new size",
+        )
+
+    # ── disk IO limits (provision token writes, audit token reads) ───────
+    @staticmethod
+    def _pending_entry(pending: Any, disk: str) -> dict | None:
+        if not isinstance(pending, list):
+            return None
+        for entry in pending:
+            if isinstance(entry, dict) and entry.get("key") == disk:
+                return entry
+        return None
+
+    @classmethod
+    def _limits_of_line(cls, disk: str, line: Any) -> dict[str, str] | None:
+        return cls._disk_limits({disk: line}).get(disk) if isinstance(line, str) else None
+
+    async def set_vm_disk_limits(
+        self, disk: str, request: dict[str, str],
+        before_put: Callable[[dict[str, str]], None],
+    ) -> DiskLimitsResult:
+        """Set ``request``'s limit keys on ``disk`` (#5161, spec A Decided 10-12).
+
+        Reads the in-force config (``current=1``) for the line and its digest,
+        then ``/pending`` (a disk with a pending change is refused; config is
+        read first, so a change landing in between fails the digest). The line
+        is re-sent with only the requested keys changed (AM-9), bound to that
+        digest. Whatever the PUT returns, both are re-read and the outcome
+        classed per AM-7 as amended by AM-10. Never retries, never raises.
+        """
+        cfg = self._config
+        req = dict(request)
+        base = f"/nodes/{cfg.node}/qemu/{cfg.vmid}"
+
+        def refused(error: str, before: dict[str, str] | None = None) -> DiskLimitsResult:
+            return DiskLimitsResult(
+                outcome="refused", disk=disk, requested=req, before=before, error=error,
+            )
+
+        st, cur, e = await self._request(
+            "GET", f"{base}/config", params={"current": 1}, token=self._audit,
+        )
+        if st != 200 or not isinstance(cur, dict):
+            return refused(f"config read failed: {e or st}")
+        line = cur.get(disk)
+        digest = cur.get("digest")
+        before = self._disk_limits(cur).get(disk)
+        if before is None:
+            return refused(f"disk {disk} not found on VM {cfg.vmid} (or a cdrom)")
+        if not isinstance(digest, str) or not digest:
+            return refused("config read carried no digest")
+        stp, pending, ep = await self._request("GET", f"{base}/pending", token=self._audit)
+        if stp != 200 or not isinstance(pending, list):
+            return refused(f"pending read failed: {ep or stp}", before)
+        entry = self._pending_entry(pending, disk)
+        if entry and ("pending" in entry or "delete" in entry):
+            return refused(
+                f"{disk} already has a pending change; it applies at the next VM "
+                "restart, or can be reverted in the Proxmox GUI", before,
+            )
+        errors = disk_limits.constraint_errors(disk_limits.merge(before, req))
+        if errors:
+            return refused("; ".join(errors), before)
+        try:
+            before_put(req)
+        except Exception as exc:  # noqa: BLE001 - the callback's refusal stops the PUT
+            return refused(f"not sent: {exc}", before)
+
+        # The one mutating call: provision token.
+        stw, _data, ew = await self._request(
+            "PUT", f"{base}/config",
+            params={disk: disk_limits.rewrite_line(line, req), "digest": digest},
+            token=self._provision,
+        )
+        (sc, cur2, _e2), (sp, pend2, _e3) = await asyncio.gather(
+            self._request("GET", f"{base}/config", params={"current": 1}, token=self._audit),
+            self._request("GET", f"{base}/pending", token=self._audit),
+        )
+        after: dict[str, str] | None = None
+        if sc == 200 and isinstance(cur2, dict) and sp == 200 and isinstance(pend2, list):
+            after = self._disk_limits(cur2).get(disk)
+            pend_entry = self._pending_entry(pend2, disk) or {}
+            pend_limits = self._limits_of_line(disk, pend_entry.get("pending"))
+            if disk_limits.values_match(after, req):
+                outcome = "applied"
+            elif disk_limits.values_match(pend_limits, req):
+                outcome = "pending"
+            elif stw not in (200, -1):
+                outcome = "failed"
+            else:
+                outcome = "unverified"
+        elif (stw == 500 and "checksum mismatch" in ew) or stw in (401, 403):
+            # Raised before anything is written (AM-7): the digest check is a
+            # plain die, returned as 500; a permission check precedes the write.
+            outcome = "failed"
+        else:
+            # Any 400 may follow the pending write (a hotplug error, or a
+            # stopped VM's apply error, AM-10), and a transport error may have
+            # landed: without a re-read, nothing proves it did not.
+            outcome = "unverified"
+        if outcome == "applied" or (outcome == "pending" and stw == 200):
+            error = ""
+        elif ew:
+            error = ew
+        elif stw == 200:
+            error = "PUT returned 200 but the re-read shows neither the in-force nor the pending values"
+        else:
+            error = f"re-read failed after PUT {stw}"
+        return DiskLimitsResult(
+            outcome=outcome, disk=disk, requested=req, before=before, after=after,
+            attempted=True, error=error,
         )
 
     # ── grow memory (provision token, grow-only, may need reboot) ─────────

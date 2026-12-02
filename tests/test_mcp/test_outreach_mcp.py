@@ -27,6 +27,7 @@ async def test_all_tools_registered():
         "outreach_digest",
         "outreach_send_and_wait",
         "provision_grow",
+        "provision_disk_io_limits",
         # Queue controls (#1911). Listed here because this assertion is the only
         # thing that notices a tool silently failing to register.
         "outreach_pending",
