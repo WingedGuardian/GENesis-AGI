@@ -774,3 +774,17 @@ async def test_flow_reports_an_unmarked_ledger_row(tmp_path, monkeypatch):
     out, _disp, _led = await _run(_LimitsAdapter("applied"), tmp_path)
     assert out["outcome"] == "applied" and out["ledger_marked"] is False
 
+
+@pytest.mark.parametrize(
+    "merged",
+    [{"bps_rd": "1", "mbps_rd_max": "10"}, {"mbps_rd": "0.0000001", "mbps_rd_max": "10"}],
+)
+def test_a_burst_over_a_base_that_truncates_to_zero_is_refused(merged):
+    errors = dl.constraint_errors(merged)
+    assert any("mbps_rd_max needs mbps_rd" in e for e in errors), errors
+
+
+def test_a_line_with_an_alias_and_its_target_keeps_one_copy():
+    out = dl.rewrite_line("vol,iops_rd_length=4,iops_rd_max_length=5", {"iops_rd_max_length": "6"})
+    assert out == "vol,iops_rd_max_length=6"
+

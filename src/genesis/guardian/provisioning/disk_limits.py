@@ -180,7 +180,9 @@ def _qemu_errors(res: dict[str, str]) -> list[str]:
             continue  # an unreadable value is reported by Proxmox's own parse
         if avg > _THROTTLE_MAX or peak > _THROTTLE_MAX:
             errors.append(f"{base}/{burst} exceed QEMU's limit of 10^15 per second")
-        if peak and not avg and not mib:  # parse_drive already refuses mbps*_max alone
+        # parse_drive refuses an mbps*_max whose base is absent or "0", but a base
+        # that truncates to zero bytes (e.g. a converted tiny bps_rd) passes it.
+        if peak and not avg and (not mib or _set(res.get(base))):
             errors.append(f"{burst} needs {base} (QEMU refuses a burst rate with no base rate)")
         if peak and peak < avg:
             errors.append(f"{burst} cannot be lower than {base}")
@@ -200,10 +202,11 @@ def rewrite_line(line: str, request: dict[str, str]) -> str:
         key, sep, _ = part.partition("=")
         key = ALIASES.get(key, key) if sep else key
         if sep and key in request:
-            parts[i] = f"{key}={request[key]}"
+            # A line carrying both an alias and its target keeps one copy.
+            parts[i] = None if key in seen else f"{key}={request[key]}"
             seen.add(key)
     parts.extend(f"{k}={v}" for k, v in request.items() if k not in seen)
-    return ",".join(parts)
+    return ",".join(p for p in parts if p is not None)
 
 
 def values_match(limits: dict[str, str] | None, request: dict[str, str]) -> bool:
