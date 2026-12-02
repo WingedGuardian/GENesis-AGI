@@ -37,6 +37,8 @@ _LOCKS = [
         {"guardian/provisioning/flow.py"},
     ),
     (r"provision-disk-limits", {"guardian/remote.py", "guardian/__main__.py"}, set()),
+    # The bridge route's URL: a new in-process POST to it is a new caller too.
+    (r"provision/disk_limits", {"mcp/outreach_mcp.py", "dashboard/routes/provision.py"}, set()),
 ]
 
 
