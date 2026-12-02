@@ -5,7 +5,7 @@
       Alpine.store("genesisDashboard", {
         // Tab state
         activeTab: "overview",
-        _tabInitialized: { overview: false, chat: false, internals: false, config: false, files: false, work: false, "follow-ups": false, observations: false, traces: false, autonomy: false, memory: false, knowledge: false, campaigns: false, references: false, calibration: false, backup: false, sessions: false, "zero-drop": false },
+        _tabInitialized: { overview: false, chat: false, internals: false, config: false, files: false, work: false, "follow-ups": false, observations: false, traces: false, autonomy: false, memory: false, knowledge: false, campaigns: false, references: false, calibration: false, backup: false, sessions: false, "zero-drop": false, board: false },
         // ── Calibration tab state ──
         calibrationCells: [],
         calibrationSummary: null,
@@ -72,6 +72,7 @@
           content: "",
           loadedName: "",
           syntax: "markdown",
+          version: null,
           editable: true,
           deletable: false,
           dirty: false,
@@ -340,6 +341,10 @@
         readinessPanelOpen: true,    // in-memory; smart-defaulted in loadSetupStatus (auto-collapsed at T3)
         readinessPanelTouched: false, // set once the user toggles, so the smart default stops overriding
         setupStatusStale: false,     // last refresh failed → the shown snapshot may be out of date
+        // A reactive wall clock for retained-state ages: Date.now() in a template
+        // is not reactive, so a banner or an age that reads it freezes at first
+        // render. Ticks every 30 s and on returning to the page (init).
+        now: Date.now(),
 
         fetchState: {
           health: { state: "idle", lastSuccess: null, error: null },
@@ -371,6 +376,7 @@
           watchlist: { state: "idle", lastSuccess: null, error: null },
           knowledgeRecent: { state: "idle", lastSuccess: null, error: null },
           zeroDrop: { state: "idle", lastSuccess: null, error: null },
+          board: { state: "idle", lastSuccess: null, error: null },
         },
 
         // Polling interval IDs
@@ -400,6 +406,11 @@
         // its sibling for the same reason, and because a key created on first
         // use is invisible to the member scan in test_webui_js_integrity.
         _zeroDropSucceededToken: 0,
+        // The Board tab's own pair, for the same out-of-order reason (see
+        // fetchBoard). Separate tokens: two tabs never share request order.
+        _boardInterval: null,
+        _boardFetchToken: 0,
+        _boardSucceededToken: 0,
         _cockpitInterval: null,
         _commsInterval: null,
         _tracesInterval: null,
@@ -408,6 +419,8 @@
         // endpoint. `null` means NOT FETCHED, which the panel must render
         // differently from a fetched-and-empty board.
         zeroDropView: null,
+        // Board tab: board_status's own output. `null` means NOT FETCHED.
+        boardView: null,
 
         // Observations tab state
         observationsList: [],
@@ -467,6 +480,7 @@
           backup:    [],
           sessions:  ["_ccSessionsTabInterval"],
           "zero-drop": ["_zeroDropInterval"],
+          board:     ["_boardInterval"],
         },
 
         // ── Campaigns ──
@@ -549,7 +563,7 @@
 
         initTab() {
           const hash = location.hash.replace("#", "") || "overview";
-          const valid = ["overview", "chat", "internals", "config", "files", "work", "follow-ups", "observations", "traces", "autonomy", "memory", "knowledge", "campaigns", "references", "calibration", "backup", "sessions", "zero-drop"];
+          const valid = ["overview", "chat", "internals", "config", "files", "work", "follow-ups", "observations", "traces", "autonomy", "memory", "knowledge", "campaigns", "references", "calibration", "backup", "sessions", "zero-drop", "board"];
           this.activeTab = valid.includes(hash) ? hash : "overview";
           window.addEventListener("hashchange", () => {
             const h = location.hash.replace("#", "");
@@ -649,6 +663,12 @@
               this.fetchZeroDrop();
               this._zeroDropInterval = setInterval(() => this.fetchZeroDrop(), 60000);
               break;
+            case "board":
+              // Every entry, like zero-drop: the tab states how old its numbers
+              // are, so a re-entry must not show a retained summary as current.
+              this.fetchBoard();
+              this._boardInterval = setInterval(() => this.fetchBoard(), 60000);
+              break;
             case "traces":
               if (first) { this.fetchSpansRecent(); }
               this._tracesInterval = setInterval(() => this.fetchSpansRecent(), 30000);
@@ -743,6 +763,14 @@
             this.fetchObservationsSummary();
           }, 15000);
 
+          // The clock retained-state ages read (`now`, `retainedAge`). It ticks
+          // whatever the fetches do, because the banners it feeds describe the
+          // very outage in which no fetch succeeds.
+          this._clockInterval = setInterval(() => { this.now = Date.now(); }, 30000);
+          document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) this.now = Date.now();
+          });
+
           // Fire-and-forget: drives the page-top backup banner on every tab. Must
           // NOT gate initial paint — /backup/status shells out to git + systemctl,
           // and backupBanner() is null-safe until backupStatus resolves (the banner
@@ -759,6 +787,7 @@
         cleanup() {
           if (this._healthInterval) clearInterval(this._healthInterval);
           if (this._backupInterval) clearInterval(this._backupInterval);
+          if (this._clockInterval) clearInterval(this._clockInterval);
           // Every tab in the registry, not a hand-kept list beside it. The
           // literal here named eight of the sixteen, so half the panels — this
           // one included — kept polling through cleanup. It costs nothing on
@@ -1281,6 +1310,93 @@
         // already installed a board must not mark a healthy transport broken.
         _newerRequestSucceeded(token) {
           return (this._zeroDropSucceededToken || 0) > token;
+        },
+
+        // ── Board tab (#4510) ─────────────────────────────────────
+        // Same out-of-order guard as fetchZeroDrop, on the board's own tokens.
+        async fetchBoard() {
+          const token = (this._boardFetchToken = (this._boardFetchToken || 0) + 1);
+          this.startFetch("board");
+          try {
+            const resp = await fetchApi("/api/genesis/board");
+            if (resp && resp.ok) {
+              const payload = await resp.json();
+              // A read the backend itself reports as failed (heartbeats
+              // unreadable, runtime restarting) is a failed REFRESH once a good
+              // board is on screen: keep that board and say refresh is failing,
+              // never replace it and read as healthy. Checked BEFORE the
+              // supersession guard: like the HTTP and thrown failures below, it
+              // is discarded only once a newer request has SUCCEEDED, never
+              // because one has merely started (see _newerRequestSucceeded).
+              if (payload?.status !== "ok" && this.boardView?.status === "ok") {
+                if (!this._boardNewerRequestSucceeded(token)) {
+                  this.failFetch("board", payload?.reason || "Board read failed");
+                }
+                return;
+              }
+              if (token !== this._boardFetchToken) return;
+              this.boardView = payload;
+              this._boardSucceededToken = token;
+              this.finishFetch("board");
+            } else if (!this._boardNewerRequestSucceeded(token)) {
+              this.failFetch("board", "Board endpoint returned an error");
+            }
+          } catch (e) {
+            console.warn("Board fetch failed:", e);
+            if (!this._boardNewerRequestSucceeded(token)) {
+              this.failFetch("board", "Failed to fetch the board");
+            }
+          }
+        },
+
+        // A failure is discardable only once a NEWER request has installed a
+        // board, never merely started one (see _newerRequestSucceeded).
+        _boardNewerRequestSucceeded(token) {
+          return (this._boardSucceededToken || 0) > token;
+        },
+
+        // A count for the Board tab: a missing value is "unknown", never 0.
+        boardNum(value) {
+          return typeof value === "number" ? String(value) : "unknown";
+        },
+
+        // The tick's `writes` block (#4400) as one line. A summary from before
+        // the writes existed has none, and says so rather than showing zeros.
+        boardWrites(w) {
+          if (w == null) return "not reported";
+          if (w.unavailable) return "unavailable: " + w.unavailable;
+          // An empty block is what a write phase that failed outright leaves.
+          if (Object.keys(w).length === 0) return "write phase failed (see last error)";
+          const n = (x) => this.boardNum(x);
+          if (w.dry_run) {
+            return "dry run, nothing written: would set " + n(w.would_set_status) + " Status, add at most "
+              + n(w.would_add_at_most) + ", link " + n(w.would_link);
+          }
+          return "added " + n(w.added) + ", Status set " + n(w.status_set) + ", links set " + n(w.links_set)
+            + ", failed " + n(w.failed) + " · budget left " + n(w.budget_left)
+            + (w.stopped_on ? " · stopped on " + w.stopped_on : "");
+        },
+
+        // A server-reported age advanced by the time since that payload loaded,
+        // so an age retained through failing refreshes keeps counting.
+        retainedAge(name, seconds) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          if (typeof seconds !== "number" || !loaded) return seconds;
+          return seconds + Math.max(0, this.now - loaded) / 1000;
+        },
+
+        // Minutes since a panel's last good load, against the reactive clock.
+        minutesSinceLoad(name) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          return loaded ? Math.round(Math.max(0, this.now - loaded) / 60000) : null;
+        },
+
+        // Seconds as a short age ("42s", "7m", "3h"); unknown when absent.
+        boardAge(seconds) {
+          if (typeof seconds !== "number") return "unknown";
+          if (seconds < 120) return Math.round(seconds) + "s";
+          if (seconds < 7200) return Math.round(seconds / 60) + "m";
+          return Math.round(seconds / 3600) + "h";
         },
 
         async fetchObservations() {
@@ -3762,6 +3878,8 @@
         },
 
         async openConfigFile(file) {
+          // Only the newest open may fill the modal: responses can arrive out of order.
+          const seq = this._configOpenSeq = (this._configOpenSeq || 0) + 1;
           const sameFile = this.configModal.loadedName === file.name;
           this.configModal.open = true;
           this.configModal.name = file.name;
@@ -3778,9 +3896,14 @@
           this.startModalFetch("configModal");
           try {
             const resp = await fetchApi(`/api/genesis/config-files/${file.name.split('/').map(encodeURIComponent).join('/')}`);
+            if (seq !== this._configOpenSeq) return;
             if (resp?.ok) {
               const data = await resp.json();
+              if (seq !== this._configOpenSeq) return;
               this.configModal.content = data.content || "(empty file)";
+              // A layered identity file (CONVERSATION/STEERING) carries a version
+              // that a save sends back, so a stale save is refused, not merged.
+              this.configModal.version = data.version || null;
               this.configModal.loadedName = file.name;
               this.configModal.syntax = data.syntax || "markdown";
               this.finishModalFetch("configModal");
@@ -3789,7 +3912,7 @@
               this.failModalFetch("configModal", "Config file unavailable");
             }
           } catch (e) {
-            this.failModalFetch("configModal", "Config file unavailable");
+            if (seq === this._configOpenSeq) this.failModalFetch("configModal", "Config file unavailable");
           }
         },
 
@@ -3797,6 +3920,8 @@
           const el = document.getElementById("config-ace-editor");
           if (!el || !window.ace) return;
           if (this._configEditor) { this._configEditor.destroy(); this._configEditor = null; }
+          // A save still pending for the editor being replaced can no longer clear this.
+          this.configModal.saving = false;
           const editor = window.ace.edit(el);
           editor.setTheme("ace/theme/twilight");
           const mode = this.configModal.syntax === "yaml" ? "ace/mode/yaml" : "ace/mode/markdown";
@@ -3814,6 +3939,10 @@
 
         async saveConfigFile() {
           if (!this._configEditor || this.configModal.saving) return;
+          // The editor this save came from: a response that arrives after the
+          // modal was closed or reopened (even on the same file) must not touch
+          // the new editor's text, version or state.
+          const editor = this._configEditor;
           this.configModal.saving = true;
           this.configModal.saveMessage = null;
           this.configModal.saveError = null;
@@ -3821,20 +3950,39 @@
           try {
             const resp = await fetchApi(
               `/api/genesis/config-files/${this.configModal.name.split('/').map(encodeURIComponent).join('/')}`,
-              { method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({content}) }
+              { method: "PUT", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({content, version: this.configModal.version}) }
             );
+            if (this._configEditor !== editor) return;
             if (resp?.ok) {
-              this.configModal.dirty = false;
-              this.configModal.content = content;
-              this.configModal.saveMessage = "Saved";
+              const saved = await resp.json().catch(() => ({}));
+              if (this._configEditor !== editor) return;
+              this.configModal.version = saved.version || null;
+              const resolved = typeof saved.content === "string" ? saved.content : content;
+              this.configModal.content = resolved;
+              if (editor.getValue() === content) {
+                // A layered file comes back as it now resolves (the resolver may
+                // add a `---` before the added text); show that, not what was typed.
+                if (resolved !== content) editor.setValue(resolved, -1);
+                this.configModal.dirty = false;
+              } else {
+                // Typed while the save was pending: keep it, and keep it unsaved.
+                this.configModal.dirty = true;
+              }
+              this.configModal.saveMessage = this.configModal.dirty
+                ? "Saved; your newer edits are not saved yet"
+                : saved.replaced
+                ? "Saved to this install's local file (it now replaces the shipped text)"
+                : "Saved";
             } else {
               const data = await resp.json().catch(() => ({}));
+              if (this._configEditor !== editor) return;
               this.configModal.saveError = data.error || "Save failed";
             }
           } catch (e) {
-            this.configModal.saveError = "Save failed";
+            if (this._configEditor === editor) this.configModal.saveError = "Save failed";
           } finally {
-            this.configModal.saving = false;
+            if (this._configEditor === editor) this.configModal.saving = false;
           }
         },
 
@@ -3861,6 +4009,8 @@
         async closeConfigModal() {
           if (this.configModal.dirty && !(await this.showConfirm("Discard Changes", "You have unsaved changes. Discard?"))) return;
           if (this._configEditor) { this._configEditor.destroy(); this._configEditor = null; }
+          this._configOpenSeq = (this._configOpenSeq || 0) + 1;
+          this.configModal.saving = false;
           this.configModal.open = false;
           this.configModal.dirty = false;
         },

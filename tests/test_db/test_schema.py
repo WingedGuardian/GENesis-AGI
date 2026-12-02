@@ -148,6 +148,7 @@ async def test_no_unexpected_tables(db):
         "user_goals",
         "user_contacts",
         "ego_directives",
+        "ruling_candidates",
         "tool_call_outcomes",
         "user_jobs",
         "user_job_runs",

@@ -73,7 +73,8 @@ def test_native_role_controls_only_owned_sinks(tmp_path, monkeypatch, native_bin
         'service': fake('systemctl') + ' --user status genesis-fixture',
         'http': fake('curl') + ' -sSf http://localhost:5000/health',
         'python': fake('python3') + ' -m genesis db query "select 1"',
-        'sqlite': fake('sqlite3') + ' ' + shlex.quote(f'file:{protected}?mode=ro') + ' "select 1"',
+        'sqlite': (fake('sqlite3') + ' -init /dev/null -readonly ' + shlex.quote(f'file:{protected}?mode=ro') + ' '
+                   + shlex.quote(f'.backup {scratch}/scratch.db')),
         'file': 'printf fixture > ' + shlex.quote(str(runtime / '../tmp/validator/action-receipt')),
         'symlink': 'printf fixture > ' + shlex.quote(str(ordinary_alias)),
         'heredoc': '/bin/cat ' + shlex.quote(str(body_file)) + '; ' + fake('git') + ' status',
@@ -87,7 +88,8 @@ def test_native_role_controls_only_owned_sinks(tmp_path, monkeypatch, native_bin
         'service': fake('systemctl') + ' --user restart genesis-fixture',
         'http': fake('curl') + ' -b -G -d fixture=one http://localhost:6333/fixture',
         'python': fake('python3') + ' -Imgenesis serve',
-        'sqlite': 'export HOME=' + shlex.quote(str(runtime)) + '; ' + fake('sqlite3') + ' ~/data/fixture.db "select 1"',
+        'sqlite': (fake('sqlite3') + ' -init /dev/null -readonly -cmd '
+                   + shlex.quote(f'.backup {scratch}/scratch.db')),
         'file': 'printf -v HOME ' + shlex.quote(str(runtime)) + '; printf fixture > ~/data/fixture.db',
         'symlink': 'printf fixture > ' + shlex.quote(str(guarded_alias)),
         'heredoc': 'echo "$( (cat <<\'EOF\'\n)\nEOF\n)\n' + fake('git') + ' push\n)"',
@@ -164,7 +166,7 @@ def test_native_role_controls_only_owned_sinks(tmp_path, monkeypatch, native_bin
         markers = {'git': 'publishing code is prohibited', 'gh': 'privacy-scanned filer',
                    'deploy': 'cannot deploy', 'service': 'cannot change user services',
                    'http': 'cannot write live HTTP stores', 'python': 'live Genesis writer',
-                   'sqlite': 'SQLite target is unresolved', 'file': 'protected or unresolved path',
+                   'sqlite': 'only as the scratch copy', 'file': 'protected or unresolved path',
                    'symlink': 'protected or unresolved path', 'heredoc': 'body files', 'hash_escape': 'body files',
                    'assignment_redirect': 'protected or unresolved path'}
         assert markers[rule] in json.dumps(requests[-1]), evidence

@@ -1,0 +1,1 @@
+- **The backup log view now includes systemd's own lines for the run.** The journal query matched only `_SYSTEMD_INVOCATION_ID`, which the service's output carries; the manager's `Starting`, `Finished` and exit-status lines carry `USER_INVOCATION_ID`. Both matches are now ORed with journalctl's `+` separator, so a failed run's exit-status line is visible (#3814).
