@@ -2131,7 +2131,10 @@ run's verdict names that spec, or a newer run whose prompt names it prints any v
 `Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
 `CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
 be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
-`--body` with no `$` or backtick). `# pr-review-waived` clears none of these. A re-review
+`--body` with no `$` or backtick). A plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, with nothing after the create, counts as writing nothing, so
+`git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
 that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
 mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
 run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
@@ -2169,7 +2172,8 @@ A blocked call, `secrets.env` and ask keys:
   those names before creating the PR and fails the whole create on one it
   cannot resolve, after the push; add them with `gh pr edit` once the PR
   exists). Its values must be LITERAL: no `$`, backtick, backslash, `*`, `?`,
-  `[`, `{` or `~` anywhere in the create, quoted or not. The create must be one
+  `[`, `{`, `~`, newline or carriage return anywhere in the create, quoted or
+  not (a body that needs one goes in `--body-file`). The create must be one
   gh accepts with no terminal (MEASURED, gh 2.101): a non-empty title AND a
   body (`--body`, or `--body-file` naming a regular file in the push's
   directory that the hook can actually open and read as UTF-8, never `-`; not

@@ -2200,7 +2200,7 @@
     {
       "name": "pr_verification_close",
       "title": "Pr Verification Close",
-      "description": "Derive a verification result; server calibration policy can force preview.\n\nPreview never changes the obligation. After an uncertain real response,\nre-read evidence/attempt_count before retrying: attempts are not idempotent.",
+      "description": "Derive a verification result; server calibration policy can force preview.\n\nPreview never changes the obligation. After an uncertain real response,\nre-read evidence/attempt_count before retrying: attempts are not idempotent.\nA Claude Code caller passes $CLAUDE_CODE_SESSION_ID, read from a Bash call\n(at least 8 characters of it), as session_id; without it, a record made after\na resume or /clear names no session.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2240,6 +2240,17 @@
           "dry_run": {
             "default": false,
             "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [

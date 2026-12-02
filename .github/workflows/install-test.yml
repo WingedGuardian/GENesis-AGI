@@ -292,15 +292,26 @@ jobs:
           # above cannot catch that — a unit can be fully substituted and still
           # refuse to start.
           #
-          # The skip rule MIRRORS the installer's own (genesis-backup.timer is
-          # a deliberate setup step it passes over by name) rather than being a
-          # restated list, so a newly added timer template is covered here
-          # automatically — which is the gap that once left genesis-cc-align
-          # rendered-but-dead.
+          # Backup has a separate setup step. Analytics is tested in its
+          # default-off state. The loop checks all other timer templates so a
+          # new auto-started timer cannot stay rendered but inactive.
           for _t in ~/.config/systemd/user/genesis-*.timer; do
             [ -f "$_t" ] || continue
             _n=$(basename "$_t")
             [ "$_n" = "genesis-backup.timer" ] && continue
+            if [ "$_n" = "genesis-transcript-analytics.timer" ]; then
+              # The fresh-install job uses the shipped opt-out configuration.
+              if ! _load=$(systemctl --user show "$_n" -p LoadState --value) ||
+                 ! _enablement=$(systemctl --user show "$_n" -p UnitFileState --value) ||
+                 ! _active=$(systemctl --user show "$_n" -p ActiveState --value) ||
+                 [ "$_load" != loaded ] || [ "$_enablement" != disabled ] ||
+                 [ "$_active" != inactive ]; then
+                echo "::error::$_n must be loaded, disabled and inactive by default"
+                systemctl --user show "$_n" -p LoadState -p UnitFileState -p ActiveState || true
+                exit 1
+              fi
+              continue
+            fi
             # BOTH questions. is-enabled catches "never armed"; is-active
             # catches an `enable --now` whose START leg failed — the triggered
             # .service missing or unloadable — which install.sh swallows with

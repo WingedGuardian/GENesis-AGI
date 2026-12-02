@@ -168,3 +168,23 @@ def test_hypervisor_disks_limit_change_is_drift_and_first_appearance_is_not():
     assert any("scsi0.iops_rd" in p for p in record["changed_paths"])
     # Same values again: no drift.
     assert compute_drift(after, _hv_profile(section_from_status(status("800")))) == []
+
+
+# ── container IO-limit sections (#4691, Acceptance 5) ───────────────────────
+def test_container_io_limit_sections_drift_on_a_limit_change_only():
+    from genesis.infra_profile.collectors.host import _FACT_KEYS, _split
+    from genesis.infra_profile.service import _merge_section
+
+    def host(read: str, io_max: str) -> dict:
+        raw = {"configured": True, "root_limits": {"limits.read": read},
+               "cc_tmp_limits": {}, "io_max": io_max, "io_max_entries": []}
+        result = _split("container_disk_limits", raw, _FACT_KEYS["container_disk_limits"])
+        return {"sections": {"container_disk_limits": _merge_section(result, None, "t0")}}
+
+    # First appearance of the section is not drift.
+    assert compute_drift({"sections": {"memory": {"hash": "x"}}}, host("190MB", "empty")) == []
+    # A flip in the enforced READING alone is not drift (metrics are not hashed).
+    assert compute_drift(host("190MB", "empty"), host("190MB", "unreadable")) == []
+    # A changed configured limit is.
+    [record] = compute_drift(host("190MB", "empty"), host("120MB", "empty"))
+    assert record["section"] == "container_disk_limits"
