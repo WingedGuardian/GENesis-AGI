@@ -412,17 +412,13 @@ def _env_names_logged(root, tmp_path):
     return names
 
 
-@pytest.mark.parametrize(
-    "args",
-    [["--server", "health"], ["--external-client", "--server", "health"]],
-)
-def test_health_server_starts_without_python_env(tmp_path, args):
+def test_health_server_starts_without_python_env(tmp_path):
     # The payment vault refuses a health server whose environment at exec holds
     # any PYTHON* variable (peer_check.PYTHON_ENV), so a PYTHONPATH a session
     # inherits must not reach it.
     root, _ = _launcher_tree(tmp_path)
     names = _env_names_logged(root, tmp_path)
-    _run_launcher(root, tmp_path, *args, env_extra=_PY_ENV)
+    _run_launcher(root, tmp_path, "--server", "health", env_extra=_PY_ENV)
     assert names.exists() and names.read_text() == ""
 
 
@@ -441,10 +437,21 @@ def test_health_server_launches_when_no_python_env_is_set(tmp_path):
     assert log.read_text().splitlines() == [f"{root}/scripts/genesis_mcp_server.py --server health"]
 
 
-def test_other_servers_keep_python_env(tmp_path):
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--server", "memory"],
+        ["--external-client", "--server", "health"],
+        ["--server=health"],
+        ["--server", "health", "x"],
+    ],
+)
+def test_other_spawns_keep_python_env(tmp_path, args):
+    # Codex's health server cannot pass peer_check (exact argv, claude
+    # ancestor), and its stdio contract test injects through PYTHONPATH.
     root, _ = _launcher_tree(tmp_path)
     names = _env_names_logged(root, tmp_path)
-    _run_launcher(root, tmp_path, "--server", "memory", env_extra=_PY_ENV)
+    _run_launcher(root, tmp_path, *args, env_extra=_PY_ENV)
     assert sorted(names.read_text().split()) == [
         "PYTEST_PLUGINS=",
         "PYTHON=",
