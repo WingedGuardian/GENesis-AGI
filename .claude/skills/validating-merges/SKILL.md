@@ -1151,6 +1151,23 @@ session assumed deploy "happens somehow").
    drift — including on a no-delta run).
 2. Verify the deploy landed: gateway `version` op reports the expected
    `deployed_commit` / CC version; guardian tick healthy in its journal.
+   Then check that the recovery brain can still authenticate:
+   `~/genesis/.venv/bin/python -m genesis.guardian.remote canary-status` prints the
+   CC auth canary's last result plus `fresh:` and `verified:` lines.
+   - `fresh: yes` means the canary ran after every change that can break CC auth:
+     the guardian's own last deploy (`guardian_deployed_at`; not the Genesis
+     deploy, since `update.sh` redeploys the guardian only when guardian paths
+     changed), the host's resolved `claude` binary (`cc_binary_changed_at`, so a
+     CC upgrade counts) and the synced token file (`cc_token_changed_at`).
+   - `verified: yes` means fresh AND the run passed. Only that line verifies auth.
+     `fresh: no` means something changed after the last run, so the result is
+     unverified until the canary's next run.
+   - `fresh: unknown` when the guardian deploy time or the binary cannot be read.
+     The binary is looked up on the gateway's PATH, so a `cc.path` in guardian.yaml
+     pointing elsewhere reads as unknown, never as unchanged.
+   - The same command reads `status` and `version`. It calls no write verb,
+     though `version` may refresh the host's cached auth probe.
+   - It exits 1 when the call failed.
 3. State the deploy + verification result explicitly in the wrap-up. If the
    deploy cannot happen this session, record it — never leave deploy as an
    implicit assumption. A purely LOCAL blocker (host unreachable tonight) is a
