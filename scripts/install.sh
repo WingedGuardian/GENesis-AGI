@@ -125,7 +125,9 @@ fi
 SCRIPT_DIR="$(unset CDPATH; cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 VENV_PATH="${VENV_PATH:-$REPO_DIR/.venv}"
-SECRETS_FILE="${SECRETS_PATH:-$REPO_DIR/secrets.env}"
+# shellcheck source=lib/secrets_path.sh
+. "$SCRIPT_DIR/lib/secrets_path.sh"
+SECRETS_FILE="$(genesis_secrets_path "$REPO_DIR")"
 SETUP_WARNINGS=0
 # Every setter of SETUP_WARNINGS goes through setup_warn, so the flag can name
 # its own causes. The flag alone made a strict-mode failure undiagnosable: the
@@ -758,6 +760,7 @@ fi
 # secrets.env
 if [ ! -f "$SECRETS_FILE" ]; then
     if [ -f "$REPO_DIR/secrets.env.example" ]; then
+        mkdir -p -m 0700 "$(dirname "$SECRETS_FILE")"
         cp "$REPO_DIR/secrets.env.example" "$SECRETS_FILE"
         chmod 600 "$SECRETS_FILE"
         echo "    + Created secrets.env from template"
@@ -897,6 +900,9 @@ fi
 echo "  [6/$TOTAL_STEPS] Installing Genesis package..."
 
 _genesis_installed=0  # the browser stack step (step 11) needs Genesis importable
+# Shared package guards and timer readiness checks (also used by bootstrap).
+# shellcheck source=lib/venv_setup.sh
+. "$SCRIPT_DIR/lib/venv_setup.sh"
 if [ -d "$VENV_PATH" ]; then
     # The graph engine's hash-pinned wheel, BEFORE the editable install:
     # pyproject.toml declares the same falkordblite pin, and installed first it is
@@ -910,10 +916,6 @@ if [ -d "$VENV_PATH" ]; then
         # Not piped: a pipeline would run it in a subshell and drop its exports.
         falkordb_provision "$VENV_PATH"
     fi
-    # Worktree guard + editable install + import verification — shared with
-    # bootstrap.sh so the guard can't drift between the two entry points.
-    # shellcheck source=lib/venv_setup.sh
-    . "$SCRIPT_DIR/lib/venv_setup.sh"
     _ei_rc=0
     if [ "${FALKORDB_PIP_REFUSED:-}" = "1" ]; then
         # The hash-pinned wheel was refused: the editable install would fetch the
@@ -926,6 +928,8 @@ if [ -d "$VENV_PATH" ]; then
         0)
             echo "    + Genesis installed in editable mode"
             _genesis_installed=1
+            install_transcript_analytics_extra "$REPO_DIR" "$VENV_PATH" \
+                || setup_warn "optional transcript analytics packages could not be installed"
             # The browser packages, after the core and never fatal (see
             # install_browser_extra); their engine and Chromium download in step 11.
             if install_browser_extra "$REPO_DIR" "$VENV_PATH" | sed 's/^/    /'; then
@@ -1093,6 +1097,7 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
             _home_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$HOME")")
             _repo_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$REPO_DIR")")
             _venv_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$VENV_PATH")")
+            _ccbin_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$CC_BIN_DIR")")
             _home_esc=$(_sed_repl_esc "$HOME")
             _venv_esc=$(_sed_repl_esc "$VENV_PATH")
             _repo_esc=$(_sed_repl_esc "$REPO_DIR")
@@ -1102,10 +1107,30 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
             _redis_cli_esc=$(_sed_repl_esc "$(_falkordb_redis_cli_bin 2>/dev/null || true)")
             _falkordb_mod_esc=$(_sed_repl_esc "$(_falkordb_module_path 2>/dev/null || true)")
             _falkordb_digests_esc=$(_sed_repl_esc "$(_falkordb_digests_path 2>/dev/null || true)")
+            # Resolved again here, not reused from $SECRETS_FILE above, so a step that
+            # moved the file earlier in this run renders the unit to where it now is.
+            # `%` doubled: systemd expands specifiers in EnvironmentFile=, so a bare `%`
+            # would make the unit load a different file than the resolver picked.
+            # Its own assignment, so set -e stops the render if it fails (inside the
+            # escape below the failure would be masked and render `EnvironmentFile=-`).
+            # SECRETS_PATH is not followed here: the unit gets the resolver's own file. A
+            # shell value never reaches the server, and a user-manager value cannot be
+            # rendered faithfully (systemd shell-quotes it, and a relative path is not a
+            # valid EnvironmentFile), so either one is named in a warning instead.
+            _secrets_file=$(SECRETS_PATH= genesis_secrets_path "$REPO_DIR")
+            if [[ -n "$(printenv SECRETS_PATH || true)" ]] || { systemctl --user show-environment 2>/dev/null || true; } | grep '^SECRETS_PATH=' >/dev/null; then
+                echo "  WARNING: SECRETS_PATH is set, but the units load $_secrets_file; the server may load another file" >&2
+            fi
+            if [[ -z "$_secrets_file" ]]; then
+                echo "ERROR: could not resolve the secrets file for the unit render" >&2
+                exit 1
+            fi
+            _secrets_file_esc=$(_sed_repl_esc "$(printf '%s' "$_secrets_file" | sed -e 's/%/%%/g')")
             sed -e "s|__HOME__|$_home_esc|g" \
                 -e "s|__HOME_EXEC__|$_home_exec_esc|g" \
                 -e "s|__REPO_EXEC__|$_repo_exec_esc|g" \
                 -e "s|__VENV_EXEC__|$_venv_exec_esc|g" \
+                -e "s|__CC_BIN_EXEC__|$_ccbin_exec_esc|g" \
                 -e "s|__VENV__|$_venv_esc|g" \
                 -e "s|__REPO_DIR__|$_repo_esc|g" \
                 -e "s|__CC_BIN_DIR__|$_ccbin_esc|g" \
@@ -1114,6 +1139,7 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
                 -e "s|__REDIS_CLI__|$_redis_cli_esc|g" \
                 -e "s|__FALKORDB_MODULE__|$_falkordb_mod_esc|g" \
                 -e "s|__FALKORDB_DIGESTS__|$_falkordb_digests_esc|g" \
+                -e "s|__SECRETS_FILE__|$_secrets_file_esc|g" \
                 "$template" > "$target.render"
             # Stamped like every bootstrap render (scripts/lib/managed_units.py),
             # so a hand edit is recognised from the first update on. Unstamped,
@@ -1457,6 +1483,10 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step
         esac
+        if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
+            transcript_analytics_apply_timer "$VENV_PATH" "$REPO_DIR"
+            continue
+        fi
         # A re-run must not turn back on a timer the operator switched off
         # (~/.genesis/config/disabled_timers; lib/managed_units.sh).
         if genesis_timer_opted_out "$timer_name"; then
@@ -1468,6 +1498,12 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
                 echo "    + $timer_name enabled + started" || true
         fi
     done
+    # Arm the graph engine step 6 verified, as bootstrap.sh does: enable, and
+    # start it when not running (lib/falkordb_install.sh, falkordb_enable_unit).
+    # Defined only when step 6 sourced the lib.
+    if declare -F falkordb_enable_unit >/dev/null; then
+        falkordb_enable_unit "$SYSTEMD_USER_DIR/genesis-falkordb.service"
+    fi
 fi
 
 # The browser stack: the Camoufox engine and the Chromium the browser packages pin,
@@ -1596,6 +1632,58 @@ if [ -f "$SYSTEMD_USER_DIR/genesis-server.service" ]; then
     fi
 fi
 
+# First graph projection. This script starts the graph engine before
+# genesis-server has created the memory database, so the engine's own
+# start-time projection found nothing to read. Once the server runs, wait
+# (bounded) for the two tables the projector reads, then project once; the
+# server creates the database file before its tables, so the file existing is
+# not enough. A timeout or a failed start is a NOTE: the hourly timer projects.
+if [ -f "$SYSTEMD_USER_DIR/genesis-graph-project.service" ] \
+    && systemctl --user is-active --quiet genesis-server 2>/dev/null \
+    && systemctl --user is-active --quiet genesis-falkordb 2>/dev/null; then
+    _first_proj_rc=0
+    "$VENV_PATH/bin/python" - <<'PY' 2>/dev/null || _first_proj_rc=$?
+import os
+import sqlite3
+import sys
+import time
+from urllib.parse import quote
+
+try:
+    from genesis.env import genesis_db_path
+except Exception:
+    sys.exit(2)
+
+uri = "file:" + quote(str(genesis_db_path()), safe="/") + "?mode=ro"
+deadline = time.monotonic() + float(os.environ.get("GENESIS_FIRST_PROJECTION_WAIT_S", "120"))
+while True:
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=2)
+        try:
+            con.execute("SELECT 1 FROM memory_links LIMIT 0")
+            con.execute("SELECT 1 FROM memory_metadata LIMIT 0")
+            sys.exit(0)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(2)
+PY
+    if [ "$_first_proj_rc" -eq 0 ]; then
+        if systemctl --user start --no-block genesis-graph-project.service 2>/dev/null; then
+            echo "    + first graph projection started"
+        else
+            echo "    NOTE: could not start the first graph projection; the hourly run will project"
+        fi
+    elif [ "$_first_proj_rc" -eq 1 ]; then
+        echo "    NOTE: the memory database was not ready in time; the hourly graph projection will run instead"
+    else
+        echo "    NOTE: could not run the database readiness check (exit $_first_proj_rc); the hourly graph projection will run instead"
+    fi
+fi
+
 # --- Memory resilience (systemd-oomd pressure-kill + swap invariant + PID ceiling) ---
 # Fresh-install parity with bootstrap.sh/update.sh: without this block a fresh
 # container install sat unprotected against the OOM-thrash / fork-exhaustion
@@ -1648,6 +1736,7 @@ if [ -f /run/host/container-manager ] || grep -q "lxc" /proc/1/environ 2>/dev/nu
     echo "      incus config set <container> limits.cpu 8"
     echo "      incus config device set <container> root limits.read 190MB"
     echo "      incus config device set <container> root limits.write 90MB"
+    echo "      (the disk limits apply only on physical-device storage, not on device-mapper/LVM, loop-file or md storage)"
 fi
 echo ""
 
@@ -1915,7 +2004,16 @@ fi
 # ══════════════════════════════════════════════════════════════
 echo "  Configuring timezone..."
 
+# shellcheck source=lib/timezone.sh
+. "$SCRIPT_DIR/lib/timezone.sh"
+
 GENESIS_TIMEZONE="${GENESIS_TIMEZONE:-}"
+# genesis.yaml is the authoritative setting (the dashboard writes it). On a re-run
+# after first boot it wins over the deprecated secrets.env value, so the clock is
+# set to the zone Genesis actually uses rather than a stale one.
+if [ -z "$GENESIS_TIMEZONE" ]; then
+    GENESIS_TIMEZONE="$(genesis_config_timezone "$HOME/.genesis/config/genesis.yaml")"
+fi
 if [ -z "$GENESIS_TIMEZONE" ] && [ -f "$SECRETS_FILE" ]; then
     GENESIS_TIMEZONE=$(grep -oP '^USER_TIMEZONE=\K.*' "$SECRETS_FILE" 2>/dev/null || true)
     [ -z "$GENESIS_TIMEZONE" ] && GENESIS_TIMEZONE=$(grep -oP '^GENESIS_TIMEZONE=\K.*' "$SECRETS_FILE" 2>/dev/null || true)
@@ -1932,9 +2030,9 @@ if [ -z "$GENESIS_TIMEZONE" ]; then
     fi
 fi
 if command -v timedatectl &>/dev/null; then
-    sudo timedatectl set-timezone "$GENESIS_TIMEZONE" 2>/dev/null && \
-        echo "    + System timezone set to $GENESIS_TIMEZONE" || \
-        echo "    WARNING: Could not set timezone. Set manually: sudo timedatectl set-timezone $GENESIS_TIMEZONE"
+    apply_system_timezone "$GENESIS_TIMEZONE" "System" sudo || true
+else
+    echo "    WARNING: timedatectl not found; the system timezone was not set to $GENESIS_TIMEZONE."
 fi
 if [ -f "$SECRETS_FILE" ]; then
     # Always update — template ships with USER_TIMEZONE=UTC

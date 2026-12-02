@@ -24,6 +24,7 @@ from genesis.cc.reflection_bridge._output import (
     format_topic_summary,
     route_deep_output,
     salvage_deep_reflection_json,
+    send_light_topic_summary,
     send_to_topic,
     store_reflection_output,
 )
@@ -35,6 +36,7 @@ from genesis.cc.reflection_bridge._prompts import (
 from genesis.cc.reflection_bridge.reflection_models_config import effort_for_depth, model_for_depth
 from genesis.cc.types import CCInvocation, CCModel, EffortLevel, SessionType, background_session_dir
 from genesis.db.crud import cc_sessions as cc_sessions_crud
+from genesis.identity.paths import read_identity
 from genesis.observability.call_site_recorder import record_last_run
 from genesis.observability.session_context import set_session_id as _set_obs_session
 from genesis.observability.spans import SpanKind, start_span
@@ -606,13 +608,22 @@ class CCReflectionBridge:
 
         # 6. Send to topic — parsed-fields summary only, never raw output.text.
         # Use the salvaged JSON (deep_text) so a prose-ended deep reflection shows
-        # a real summary instead of the "not parseable" stub.
-        await send_to_topic(
-            session_id,
-            depth,
-            format_topic_summary(depth, output, text=deep_text),
-            topic_manager=self._topic_manager,
-        )
+        # a real summary instead of the "not parseable" stub. A light summary
+        # the model flags unchanged is not posted while no condition changed
+        # since the last full post (its output was stored above); a periodic
+        # "no change" stub keeps the topic live.
+        summary = format_topic_summary(depth, output, text=deep_text)
+        if depth == Depth.LIGHT:
+            await send_light_topic_summary(
+                session_id,
+                summary,
+                source_text=output.text or "",
+                topic_manager=self._topic_manager,
+                db=db,
+                tick=tick,
+            )
+        else:
+            await send_to_topic(session_id, depth, summary, topic_manager=self._topic_manager)
 
         logger.info(
             "%s %s reflection completed (cost=$%.4f, tokens=%d+%d)",
@@ -877,11 +888,9 @@ class CCReflectionBridge:
         """Load SOUL.md + USER.md + STEERING.md from identity directory."""
         parts: list[str] = []
         for fname in ("SOUL.md", "USER.md", "STEERING.md"):
-            path = self._prompt_dir / fname
-            if path.exists():
-                content = path.read_text().strip()
-                if content:
-                    parts.append(content)
+            content = (read_identity(fname, self._prompt_dir) or "").strip()
+            if content:
+                parts.append(content)
         return "\n\n".join(parts)
 
     def _load_prompt_file(self, filename: str) -> str:

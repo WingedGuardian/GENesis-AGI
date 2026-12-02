@@ -1,11 +1,19 @@
-"""Qualified raw admission and cancellable POSIX pipe output; SDK owns framing."""
+"""Qualified raw admission and cancellable POSIX pipe I/O; SDK owns framing."""
 
+import logging
 import os
 import sys
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 
 import anyio
-from mcp.server.stdio import _claim_fd, _open_stdin_diversion, _open_stdout_diversion, stdio_server
+from mcp.server.stdio import (
+    _claim_fd,
+    _claims,
+    _claims_lock,
+    _open_stdin_diversion,
+    _open_stdout_diversion,
+    stdio_server,
+)
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp.shared.message import SessionMessage
 from mcp_types import INVALID_REQUEST, ErrorData, JSONRPCError, jsonrpc_message_adapter
@@ -13,6 +21,60 @@ from mcp_types import INVALID_REQUEST, ErrorData, JSONRPCError, jsonrpc_message_
 from genesis.mcp.shared_http._admission import validate_envelope
 
 from ._connection import RemotePeer
+
+logger = logging.getLogger(__name__)
+_REFUSAL_CAPACITY = 32
+
+
+def _claim_pipe(cleanup, fd, stream, mode, diversion):
+    buffer, release = _claim_fd(fd, stream, mode, diversion)
+    if release is None:
+        raise RuntimeError("Shared MCP requires owned stdio descriptors")
+
+    with _claims_lock:
+        claim = _claims[fd]
+
+    def restore():
+        release()
+        with _claims_lock:
+            if _claims.get(fd) is claim:
+                # The SDK retains ownership when restoration fails.
+                raise RuntimeError("Shared MCP could not restore a standard descriptor")
+        if claim.private_fd is not None:
+            os.close(claim.private_fd)
+
+    cleanup.callback(restore)
+    private_fd = buffer.fileno()
+    if private_fd == fd or private_fd != claim.private_fd:
+        raise RuntimeError("Shared MCP requires owned stdio descriptors")
+    cleanup.callback(os.set_blocking, private_fd, os.get_blocking(private_fd))
+    os.set_blocking(private_fd, False)
+    return private_fd
+
+
+async def _pipe_lines(fd):
+    pending = bytearray()
+    while True:
+        await anyio.lowlevel.checkpoint()
+        try:
+            chunk = os.read(fd, 65_536)
+        except BlockingIOError:
+            await anyio.wait_readable(fd)
+            continue
+        if not chunk:
+            if pending:
+                yield bytes(pending)
+            return
+        lines = chunk.split(b"\n")
+        pending.extend(lines[0])
+        if len(lines) == 1:
+            continue
+        pending.append(10)
+        yield bytes(pending)
+        for line in lines[1:-1]:
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            yield line + b"\n"
+        pending = bytearray(lines[-1])
 
 
 class _PipeTextOutput:
@@ -38,51 +100,62 @@ class _PipeTextOutput:
 
 
 async def serve(settings, header_factory):
-    ready, output, peer = anyio.Event(), None, None
+    ready, peer = anyio.Event(), None
+    refusals, pending_refusals = anyio.create_memory_object_stream[SessionMessage](_REFUSAL_CAPACITY)
 
-    async def refuse():
-        # Frontend may already have ended; the owner still joins this task.
+    def refuse(request_id, message):
+        reply = SessionMessage(JSONRPCError(
+            jsonrpc="2.0", id=request_id,
+            error=ErrorData(code=INVALID_REQUEST, message=message),
+        ))
+        try:
+            refusals.send_nowait(reply)
+        except anyio.WouldBlock:
+            # Uncorrelated malformed frames cannot hold up EOF. A valid ID
+            # needs a reply or a visible connection failure for its waiter.
+            if request_id is not None:
+                logger.warning("Shared MCP refusal queue is full")
+                raise RuntimeError("Cannot send a correlated MCP refusal") from None
+
+    async def send_refusals(output):
         with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
-            await output.send(SessionMessage(JSONRPCError(
-                jsonrpc="2.0", id=None,
-                error=ErrorData(code=INVALID_REQUEST, message="Invalid MCP envelope"),
-            )))
+            async with pending_refusals:
+                async for reply in pending_refusals:
+                    await output.send(reply)
 
     class RawInput:
         async def __aiter__(self):
-            async for raw in anyio.wrap_file(input_buffer):
+            async for raw in _pipe_lines(input_fd):
                 try:
                     body = validate_envelope(raw)
                     text = raw.decode("utf-8", "strict")
                     # Check the exact SDK JSON decoder too (e.g. a UTF-8 BOM),
                     # so its parser cannot silently drop a raw-admitted frame.
                     jsonrpc_message_adapter.validate_json(text, by_name=False)
-                    await ready.wait()
-                    if body.get("method") == "initialize" and body.get("id") is not None:
-                        peer.arm_initialize()
                 except ValueError:
                     await ready.wait()
-                    # As for SDK request replies, sending must not hide input EOF
-                    # behind a non-reading peer. These tasks belong to the owner.
-                    peer.group.start_soon(refuse)
+                    refuse(None, "Invalid MCP envelope")
                     continue
+                await ready.wait()
+                request_id = body.get("id")
+                if body.get("method") == "initialize" and request_id is not None:
+                    try:
+                        peer.arm_initialize()
+                    except ValueError:
+                        refuse(request_id, "Concurrent initialize is unavailable")
+                        continue
                 yield text
 
-    input_buffer, restore_input = _claim_fd(0, sys.stdin, "rb", _open_stdin_diversion)
-    output_buffer = restore_output = old_blocking = None
-    try:
-        output_buffer, restore_output = _claim_fd(1, sys.stdout, "wb", _open_stdout_diversion)
-        if input_buffer.fileno() == 0 or output_buffer.fileno() == 1:
-            raise RuntimeError("Shared MCP requires owned stdio descriptors")
-        output_fd = output_buffer.fileno()
-        old_blocking = os.get_blocking(output_fd)
-        os.set_blocking(output_fd, False)
+    with ExitStack() as cleanup:
+        cleanup.enter_context(refusals)
+        input_fd = _claim_pipe(cleanup, 0, sys.stdin, "rb", _open_stdin_diversion)
+        output_fd = _claim_pipe(cleanup, 1, sys.stdout, "wb", _open_stdout_diversion)
         with anyio.CancelScope() as stdio_owner:
             async with stdio_server(stdin=RawInput(), stdout=_PipeTextOutput(output_fd)) as (incoming, outgoing):
-                output = outgoing
                 async with anyio.create_task_group() as owners:
                     peer = RemotePeer(owners, settings, header_factory)
                     peer.front = JSONRPCDispatcher(incoming, outgoing)
+                    owners.start_soon(send_refusals, outgoing)
                     ready.set()
                     try:
                         await peer.front.run(peer.request, peer.notify)
@@ -91,10 +164,3 @@ async def serve(settings, header_factory):
                             await peer.close()
                     owners.cancel_scope.cancel()
                 stdio_owner.cancel()
-    finally:
-        if old_blocking is not None:
-            os.set_blocking(output_buffer.fileno(), old_blocking)
-        if restore_output is not None:
-            restore_output()
-        if restore_input is not None:
-            restore_input()

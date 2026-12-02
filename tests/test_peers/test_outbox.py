@@ -118,6 +118,17 @@ async def test_scans_whole_outbound_envelope_before_store(bridge):
     assert (await (await bridge.db.execute("SELECT count(*) FROM peer_outbox")).fetchone())[0] == 0
 
 
+async def test_a_shared_credential_shape_is_refused_before_store(bridge):
+    # A shape the scanner adopts from the shared table; synthetic, built from parts.
+    box = Outbox(bridge.registry)
+    with pytest.raises(ConversationRefusal, match="outbound_refused"):
+        await box.prepare("alpha", "the key is " + "nvapi-" + "a" * 40)
+    assert (await (await bridge.db.execute("SELECT count(*) FROM peer_outbox")).fetchone())[0] == 0
+    # Guard: the same sentence without the value is stored.
+    envelope, _ = await box.prepare("alpha", "the key is rotated")
+    assert envelope.message_id
+
+
 async def test_governed_delivery_preserves_unformatted_typed_payload_and_identity(bridge):
     box = Outbox(bridge.registry)
     p = pipeline(bridge)
@@ -160,15 +171,15 @@ async def test_real_http_native_mcp_queue_poll_ack_correlated_reply_restart(
     )
     assert retry == response
     assert (await (await b.db.execute("SELECT count(*) FROM pending_outreach")).fetchone())[0] == 1
-    for peer, text, context in (
-        ("beta", "Genesis asks for an opinion", response["context_id"]),
-        ("alpha", "Changed retry", response["context_id"]),
-        ("alpha", "Genesis asks for an opinion", str(uuid4())),
+    for peer, text, context, reason in (
+        ("beta", "Genesis asks for an opinion", response["context_id"], "unknown_context"),
+        ("alpha", "Changed retry", response["context_id"], "message_id_conflict"),
+        ("alpha", "Genesis asks for an opinion", str(uuid4()), "unknown_context"),
     ):
         refused = json.loads(
             await outreach_mcp.agent_send(peer, text, message_id=mid, context_id=context)
         )
-        assert refused == {"code": "outbound_refused", "status": "refused"}
+        assert refused == {"code": "outbound_refused", "status": "refused", "reason": reason}
     assert (await Outbox(b.registry).poll(b.identities["alpha"]))[0] == []
     scheduler = OutreachScheduler(p, AsyncMock(), AsyncMock(), p._config, b.db)
     scheduler._record_job_result = AsyncMock()
@@ -394,7 +405,9 @@ async def test_live_mcp_and_stale_adapter_respect_pending_anchor(bridge, monkeyp
     changed = json.loads(
         await outreach_mcp.agent_send("alpha", "Changed question", first["context_id"], mid)
     )
-    assert changed == {"code": "outbound_refused", "status": "refused"}
+    assert changed == {
+        "code": "outbound_refused", "status": "refused", "reason": "message_id_conflict"
+    }
     retry = json.loads(
         await outreach_mcp.agent_send("alpha", "Original question", first["context_id"], mid)
     )
@@ -622,3 +635,184 @@ async def test_dedup_after_retained_delivery_closes_pending_row(bridge, monkeypa
     ).fetchone()
     assert row[0] is not None
     assert len((await Outbox(bridge.registry).poll(bridge.identities["alpha"]))[0]) == 1
+
+
+async def test_agent_send_refusal_names_the_rule_that_failed(bridge, monkeypatch):
+    from genesis.mcp import outreach_mcp
+    from genesis.peers.outbox import REFUSAL_REASONS
+
+    monkeypatch.setattr(outreach_mcp, "_db", bridge.db)
+
+    async def send(peer="alpha", text="A question", context_id=None, message_id=None):
+        return json.loads(await outreach_mcp.agent_send(peer, text, context_id, message_id))
+
+    sent = await send(message_id=str(uuid4()))
+    assert sent["status"] == "queued_for_governance"
+    secret = "nvapi-" + "q" * 40  # synthetic shape from the shared scanner table
+    cases = {
+        "invalid_peer_id": dict(peer="Not A Peer"),
+        "unknown_peer": dict(peer="gamma"),
+        "empty_message": dict(text="   "),
+        "invalid_message_id": dict(message_id="not-a-uuid"),
+        "invalid_context_id": dict(context_id="not-a-uuid"),
+        "unknown_context": dict(context_id=str(uuid4())),
+        "message_id_conflict": dict(text="Changed", message_id=sent["message_id"],
+                                    context_id=sent["context_id"]),
+        "disclosure_blocked": dict(text="the key is " + secret),
+        "too_large": dict(text="x" * (256 * 1024)),
+    }
+    for reason, kwargs in cases.items():
+        refused = await send(**kwargs)
+        assert refused == {"code": "outbound_refused", "status": "refused", "reason": reason}, kwargs
+    # The refusal names the rule, never the text that tripped it.
+    assert "q" * 8 not in json.dumps(await send(text="the key is " + secret))
+    await bridge.registry.revoke("beta")
+    assert (await send(peer="beta"))["reason"] == "not_permitted"
+    # A lone surrogate fails message construction: malformed, never invalid_peer_id.
+    assert (await send(text="bad \ud800 text"))["reason"] == "malformed"
+    await bridge.registry.configure("disabled")
+    assert (await send())["reason"] == "not_configured"
+    assert set(cases) | {"not_permitted", "not_configured", "malformed"} <= REFUSAL_REASONS
+
+
+async def test_decode_reason_stays_off_the_peer_facing_code(bridge):
+    box = Outbox(bridge.registry)
+    env, _ = await box.prepare("alpha", "Question")
+    value = json.loads(env.encode())
+    value["message"]["messageId"] = "not-a-uuid"
+    with pytest.raises(ConversationRefusal) as refused:
+        PeerEnvelope.decode(json.dumps(value))
+    # Peers see code and status only; both are unchanged from before reasons existed.
+    assert (refused.value.code, refused.value.status) == ("outbound_refused", 409)
+    assert refused.value.reason == "invalid_message_id"
+    for field, bad, reason in (
+        ("contextId", "not-a-uuid", "invalid_context_id"),
+        ("parts", [{"text": "the key is " + "nvapi-" + "q" * 40}], "disclosure_blocked"),
+    ):
+        value = json.loads(env.encode())
+        value["message"][field] = bad
+        with pytest.raises(ConversationRefusal) as refused:
+            PeerEnvelope.decode(json.dumps(value))
+        assert refused.value.reason == reason, field
+    value = json.loads(env.encode())
+    value["extra"] = 1
+    for text, reason in (
+        (json.dumps(value), "malformed"),
+        ('{"a": "\ud800"}', "malformed"),  # unencodable: not a size problem
+        ("x" * (256 * 1024 + 1), "too_large"),
+    ):
+        with pytest.raises(ConversationRefusal) as refused:
+            PeerEnvelope.decode(text)
+        assert refused.value.reason == reason
+
+
+async def test_agent_send_unavailable_is_not_ready_not_a_refusal(bridge, monkeypatch):
+    from genesis.mcp import outreach_mcp
+    from genesis.peers import outbox
+
+    async def unavailable(db):
+        raise ConversationRefusal("not_ready", 503)
+
+    monkeypatch.setattr(outreach_mcp, "_db", bridge.db)
+    monkeypatch.setattr(outbox, "registry_for_db", unavailable)
+    assert json.loads(await outreach_mcp.agent_send("alpha", "A question")) == {
+        "code": "not_ready", "status": "refused"
+    }
+
+
+async def test_outbox_poll_logs_served_ids_and_byte_length_never_text(http_bridge, caplog):
+    b, app, base, owner = http_bridge
+    texts = ("A readable message", "Second note, ünïcode")
+    envs = []
+    for text in texts:
+        env, _ = await Outbox(b.registry).prepare("alpha", text)
+        await Outbox(b.registry).put(env)
+        envs.append(env)
+    async with sdk_client(base) as (client, transport):
+        with caplog.at_level("INFO", logger="genesis.dashboard.routes.agent_api"):
+            page = (await client.get(base + ROOT + "/outbox")).json()
+    assert len(page["messages"]) == 2
+    served = [r.getMessage() for r in caplog.records if "peer_outbox_served" in r.getMessage()]
+    assert len(served) == 2
+    for env, text in zip(envs, texts, strict=True):
+        expected = f"peer=alpha message_id={env.message_id} text_bytes={len(text.encode('utf-8'))}"
+        assert any(line.endswith(expected) for line in served)
+    assert not any(text in line for text in texts for line in served)
+
+
+REFERENCED = "Earlier messages Genesis sent this peer, which the peer referenced"
+
+
+async def _sent(box, peer, text, context=None):
+    env, _ = await box.prepare(peer, text, context)
+    await box.put(env)
+    return env
+
+
+async def _ask(bridge, text, context=None):
+    from tests.test_peers.test_conversation import incoming, settle
+
+    payload = message(context=context)
+    payload["message"]["parts"] = [{"text": text}]
+    await settle(bridge, await bridge.service.send(bridge.identities["alpha"], incoming(payload)))
+    return bridge.invoker.run_streaming.call_args.args[0].prompt
+
+
+async def test_peer_naming_our_outbox_id_from_a_new_context_sees_its_text(bridge):
+    box = Outbox(bridge.registry)
+    ours = await _sent(box, "alpha", "Please confirm the appointment time")
+    theirs = await _sent(box, "beta", "A note for the other peer only")
+    unnamed = await _sent(box, "alpha", "A message nobody names")
+    # Shape of the live case: full ids in prose, plus a context id that is not a message.
+    prompt = await _ask(
+        bridge,
+        f"What was your outbox message {ours.message_id} (context {ours.context_id}) about? "
+        f"Also {theirs.message_id}, {ours.message_id.upper()} and {unnamed.message_id[:8]}.",
+    )
+    assert REFERENCED in prompt
+    assert prompt.count("Please confirm the appointment time") == 1  # deduped across case
+    assert prompt.index("Please confirm the appointment time") < prompt.index("Latest peer message")
+    assert "A note for the other peer only" not in prompt  # another peer's row
+    assert "A message nobody names" not in prompt  # a bare prefix is not a reference
+    # Another peer's row in the SAME epoch: only the peer filter can exclude it.
+    same_epoch = str(uuid4())
+    await bridge.db.execute(
+        "INSERT INTO peer_outbox(peer_id,epoch,message_id,context_id,message,created_at) "
+        "VALUES('beta',?,?,?,?,'2026-01-01T00:00:00+00:00')",
+        (bridge.identities["alpha"].peer["epoch"], same_epoch, str(uuid4()),
+         json.dumps({"parts": [{"text": "Beta row in alpha's epoch"}]})),
+    )
+    await bridge.db.commit()
+    prompt = await _ask(bridge, f"Only uppercase: {ours.message_id.upper()} and {same_epoch}")
+    assert "Please confirm the appointment time" in prompt  # case-folded match
+    assert "Beta row in alpha's epoch" not in prompt
+
+
+async def test_referenced_outbox_ignores_other_epochs_and_old_same_context_rows_still_show(bridge):
+    box = Outbox(bridge.registry)
+    first = await _sent(box, "alpha", "The oldest message in this thread")
+    for i in range(10):  # push it out of the bounded history window
+        await _sent(box, "alpha", f"Later message {i}", first.context_id)
+    stale = str(uuid4())
+    await bridge.db.execute(
+        "INSERT INTO peer_outbox(peer_id,epoch,message_id,context_id,message,created_at) "
+        "VALUES('alpha',?,?,?,?,'2026-01-01T00:00:00+00:00')",
+        ("0" * 32, stale, str(uuid4()),
+         json.dumps({"parts": [{"text": "Text from an earlier enrollment"}]})),
+    )
+    await bridge.db.commit()
+    prompt = await _ask(bridge, f"About {first.message_id} and {stale}?", first.context_id)
+    assert "The oldest message in this thread" in prompt
+    assert "Text from an earlier enrollment" not in prompt
+
+
+async def test_referenced_outbox_is_bounded_with_a_visible_marker(bridge):
+    box = Outbox(bridge.registry)
+    sent = [await _sent(box, "alpha", f"Numbered message {i:02d}") for i in range(9)]
+    prompt = await _ask(bridge, " ".join(env.message_id for env in sent))
+    assert sum(f"Numbered message {i:02d}" in prompt for i in range(9)) == 8
+    assert "[1 more referenced message omitted]" in prompt
+    long = await _sent(box, "alpha", "Long note " + "word " * 2000 + "THE-TAIL")
+    prompt = await _ask(bridge, f"About {long.message_id}")
+    assert "Long note" in prompt and "[remainder omitted]" in prompt
+    assert "THE-TAIL" not in prompt  # each text is bounded

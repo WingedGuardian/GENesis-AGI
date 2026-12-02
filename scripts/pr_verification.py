@@ -9,12 +9,12 @@ until a validator records what it concluded. The READER shipped with the table
 ``close_verification``, so 217 obligations were open and ``evidence`` was NULL on
 all 258 rows. A validator could validate and could not record.
 
-USAGE
+USAGE (with the checkout's venv: this imports aiosqlite, which a bare python3 may lack)
 
-    python3 scripts/pr_verification.py print-schema
-    python3 scripts/pr_verification.py close --pr 2273 \\
+    .venv/bin/python scripts/pr_verification.py print-schema
+    .venv/bin/python scripts/pr_verification.py close --pr 2273 \\
         --evidence-file ~/.genesis/output/prv-2273.json
-    python3 scripts/pr_verification.py close --pr 1573 \\
+    .venv/bin/python scripts/pr_verification.py close --pr 1573 \\
         --note "needs an install with no graph engine" \\
         --evidence-file ~/.genesis/output/prv-1573.json
 
@@ -84,10 +84,10 @@ the commit cannot be resolved (gh missing, offline, no merge commit) the close i
 refused and says why — a fault never waves a document through. ``--dry-run`` runs
 the check too.
 
-Declared E2E plans are checked in that same read. A closing result needs an
-``e2e`` mapping from each complete declaration to an existing claim or typed gap;
-missing or stale mappings refuse, including on ``--dry-run``. A reasoned
-``E2E: none`` needs none. Open attempts may still record incomplete evidence.
+A closing result checks its E2E mappings and completeness receipt against one
+fresh PR source snapshot. Each declaration needs an ``e2e`` mapping to an existing
+claim or typed gap. A reasoned ``E2E: none`` needs none. The same checks apply
+to ``--dry-run``. Open attempts may still record incomplete evidence.
 
 WHERE THE DATABASE IS, and the trap that costs a confusing run: ``genesis_db_path()``
 resolves RELATIVE TO THE REPO ROOT, so running this from a linked worktree points
@@ -112,10 +112,12 @@ returns a false "not deployed" while the code is live and behaving correctly. Re
 live thing was observed doing it); ``ancestry`` is a fast positive path and never a
 negative verdict.
 
-EXIT CODES. 0 wrote (or dry-ran); 1 the ledger declined (no such open row, a race,
+EXIT CODES. 0 wrote (or dry-ran) with complete tracking; 4 measurement recorded
+(or previewed) but tracking pending, row OPEN. Re-read before retrying a 4: the
+measurement write succeeded. 1 the ledger declined (no such open row, a race,
 an absent or quarantined database); 2 the request was malformed (bad evidence, a
 missing or discarded note, a PR mismatch, a --verdict/--park the document does not
-support, a merge commit that cannot be resolved); 3 refused on policy (a failing
+support, unavailable PR sources, missing or invalid closing evidence); 3 refused on policy (a failing
 claim under any other --verdict, --park on a failure, a ``merge_commit`` that is
 not the PR's). Deliberately meaningful, which is why this is a separate script
 rather than a subcommand of ``repo_pulse_worker.py``: that module's documented
@@ -130,6 +132,7 @@ import json
 import sqlite3
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import UTC
 from pathlib import Path
 
@@ -147,17 +150,19 @@ from genesis.session_awareness.pr_evidence import (  # noqa: E402
     EvidenceDocument,
     EvidenceError,
     Refusal,
-    check_e2e_coverage,
+    completeness_prompts,
     decide,
     parse_evidence,
     parse_recheck_result,
     reason_for,
     rechecks_for,
+    stored_evidence_json,
 )
 from genesis.session_awareness.pr_recording import (  # noqa: E402
     PrMetadata,
     _DuplicateKey,
     _no_duplicates,
+    assess_recording,
     attempt_note,
     check_merge_commit,
     gh_merge_commit,
@@ -178,6 +183,16 @@ __all__ = [
     "resolve_repo",
     "validate_evidence",
 ]
+
+
+@asynccontextmanager
+async def _ledger_connection(path: Path, *, dry_run: bool):
+    """Read committed WAL data in previews without opening a writer."""
+    from genesis.db.connection import connect_aiosqlite_ro, connect_aiosqlite_rw
+
+    connect = connect_aiosqlite_ro if dry_run else connect_aiosqlite_rw
+    async with connect(path, timeout=10) as db:
+        yield db
 
 
 def validate_evidence(doc: object) -> EvidenceDocument:
@@ -217,6 +232,7 @@ SCHEMA_TEMPLATE = {
         "document derives pass-with-measured-gaps, never pass-mechanical"
     ],
     "e2e": [{"step": "exact E2E declaration text, without the E2E: prefix", "claim": 0}],
+    "completeness": None,
     "gaps": [
         {"kind": "method", "detail": "a limit of HOW this was verified, accepted as it is"},
         {"kind": "owner_only", "detail": "what only the owner can check"},
@@ -232,8 +248,28 @@ SCHEMA_TEMPLATE = {
             "command": "what to run to do it",
         },
     ],
-    "findings": [{"summary": "what you found", "disposition": "issue #N | note | none"}],
+    "findings": [{"summary": "what you found", "disposition": "see structured tracking"}],
+    "tracking": [
+        {"kind": "public", "target": "findings/0",
+         "url": "https://github.com/owner/repo/issues/123",
+         "quote": "exact excerpt read back from that open issue or its referenced comment",
+         "rationale": "how this task covers this concern"},
+        {"kind": "accepted_limit", "target": "gaps/0",
+         "rationale": "why this method limit needs no further work"},
+    ],
+    "no_progress": False,
 }
+
+
+def _no_progress_line(at: str) -> str:
+    """When the picker offers a not-yet-done row whose document declares
+    ``no_progress`` again: ``at`` is the ``last_attempt_at`` this run just wrote."""
+    from datetime import datetime, timedelta
+
+    from genesis.db.crud.pr_verifications import REATTEMPT_DAYS
+
+    after = datetime.fromisoformat(at).astimezone(UTC) + timedelta(days=REATTEMPT_DAYS)
+    return f"declared no progress: offered again after {after.strftime('%Y-%m-%d %H:%M')} UTC"
 
 
 async def _close_schema_refusal(db, rechecks: list[dict]) -> str | None:
@@ -288,22 +324,15 @@ async def _write(
         )
         return 1
 
-    # The admission seam every real connection path in this repo uses, NOT the
-    # advisory predicate: admission.py says that one is for callers where
-    # continuing would not open the database, and this one opens it read-write to
-    # mutate a permanent ledger. It raises in TWO places — synchronously at
-    # construction and again inside the post-open re-check — so the try must cover
-    # the context manager, not just the call.
-    from genesis.db.connection import connect_aiosqlite_rw
-
     pr_number = doc.pr
-    rechecks = rechecks_for(doc) if decision.closing else []
+    rechecks = []
     # Set the moment a writer COMMITS. Anything that fails after that (the success
     # print, the connection's close) must not be reported as "nothing recorded" —
     # a retry would then meet a closed row and a message that contradicts it.
     committed: str | None = None
+    committed_code = 0
     try:
-        async with connect_aiosqlite_rw(resolved, timeout=10) as db:
+        async with _ledger_connection(resolved, dry_run=dry_run) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
 
@@ -334,10 +363,19 @@ async def _write(
                 print(f"pr_verification: {mismatch}", file=sys.stderr)
                 return 3
 
-            coverage = check_e2e_coverage(doc, actual.body) if decision.closing else None
-            if coverage:
-                return _refuse(coverage.message, coverage.code)
-
+            tracking, refusal = await assess_recording(
+                doc, decision, db=db, merge_commit=actual.merge_commit, today=_today
+            )
+            if refusal:
+                if dry_run:
+                    print(f"Derived verdict: {decision.verdict} (close refused)")
+                return _refuse(f"{refusal.message}\nNothing was written.", refusal.code)
+            closing = decision.closing and tracking.complete
+            rechecks = rechecks_for(doc) if closing else []
+            if rechecks:
+                schema_error = await _close_schema_refusal(db, rechecks)
+                if schema_error:
+                    return _refuse(schema_error, 1)
             verdict = decision.verdict
             reason = build_reason(doc, decision)
             # An open row's note is the validator's own words, with two kinds of
@@ -350,27 +388,33 @@ async def _write(
             # is a judgment the note must own up to. On not-yet-done the note is
             # optional, so the prefix may be all there is — never "None" in its place.
             rendered_note = attempt_note(decision, note)
+            if not tracking.complete:
+                rendered_note = tracking.note(rendered_note)
 
             if dry_run:
                 print("pr_verification: DRY RUN — nothing written.")
                 print(f"  target   : {target}#{pr_number}")
                 print(
                     f"  verdict  : {verdict}  "
-                    f"({'CLOSES the row' if decision.closing else 'row STAYS OPEN'})"
+                    f"({'CLOSES the row' if closing else 'row STAYS OPEN'})"
                 )
-                if decision.closing:
+                if closing:
                     print(f"  reason   : {reason}")
                 else:
                     print(f"  note     : {rendered_note}")
                 _print_recheck_plan(rechecks)
                 print(f"  evidence : {len(payload.encode('utf-8'))} bytes")
-                return 0
+                return 0 if tracking.complete else 4
 
             from datetime import datetime
 
-            now = datetime.now(UTC).isoformat()
+            from genesis.caller_context import client_kind, record_session_id
 
-            if decision.closing:
+            now = datetime.now(UTC).isoformat()
+            kind = client_kind()
+            stamp = {"recorded_by": kind, "recorded_session": record_session_id(kind)}
+
+            if closing:
                 changed = await crud.close_verification(
                     db,
                     repo=target,
@@ -379,6 +423,7 @@ async def _write(
                     reason=reason,
                     evidence=payload,
                     now=now,
+                    **stamp,
                 )
                 if not changed:
                     print(
@@ -403,6 +448,8 @@ async def _write(
                 note=rendered_note,
                 now=now,
                 evidence=payload,
+                tracking_pending=not tracking.complete,
+                **stamp,
             )
             if outcome != "recorded":
                 print(
@@ -412,10 +459,16 @@ async def _write(
                 )
                 return 1
             committed = f"{verdict} recorded on {target}#{pr_number}, row still OPEN"
+            if not tracking.complete:
+                committed_code = 4
+                print(f"pr_verification: {committed}. {rendered_note}")
+                return 4
             print(
                 f"pr_verification: {target}#{pr_number} STAYS OPEN — {verdict} recorded "
                 f"at {now}. The obligation is not discharged."
             )
+            if verdict == "not-yet-done" and doc.no_progress:
+                print(f"  {_no_progress_line(now)}")
             if verdict == "fail-intent":
                 print(
                     "  This is a FAILED verification: bring it to the user as a "
@@ -441,7 +494,7 @@ async def _write(
                     "  A failure was SUSPECTED but not established. Measure it if you "
                     "can; until then it is a named gap on an open row, not a finding."
                 )
-            return 0
+            return committed_code
     except DatabaseIntegrityError as exc:
         print(f"pr_verification: refusing to write — {exc}", file=sys.stderr)
         return 1
@@ -456,7 +509,7 @@ async def _write(
                 f"{pr_number}`.",
                 file=sys.stderr,
             )
-            return 0
+            return committed_code
         # A lock held past busy_timeout, a malformed file, a full disk: the ledger
         # declined, which is exit 1 by this tool's contract — not a traceback. Each
         # writer commits in one statement, and none had committed, so nothing was
@@ -467,6 +520,13 @@ async def _write(
             file=sys.stderr,
         )
         return 1
+
+
+def _today():
+    """The UTC date a close is judged on; the backlog's "Rechecks due" read uses the same."""
+    from datetime import datetime
+
+    return datetime.now(UTC).date()
 
 
 def _refuse(message: str, code: int) -> int:
@@ -520,7 +580,6 @@ async def _recheck(
 
     import aiosqlite
 
-    from genesis.db.connection import connect_aiosqlite_rw
     from genesis.db.crud import pr_verifications as crud
     from genesis.db.integrity import DatabaseIntegrityError
 
@@ -535,7 +594,7 @@ async def _recheck(
     key = f"{repo}#{pr_number}"
     state = None
     try:
-        async with connect_aiosqlite_rw(resolved, timeout=10) as db:
+        async with _ledger_connection(resolved, dry_run=dry_run) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
             if dry_run:
@@ -638,7 +697,10 @@ def main(
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser(
-        "print-schema", help="print a fill-in evidence template and exit (no database access)"
+        "print-schema",
+        help="print a fill-in evidence template and exit (no database access)",
+        description='An unreviewed attempt can use {"completeness": null}. Embed the '
+        "completed receipt described in docs/reference/verification-review.md before closing.",
     )
 
     close = sub.add_parser("close", help="record a validation against an OPEN obligation")
@@ -727,14 +789,18 @@ def main(
     result = decide(doc, park=args.park, asserted=args.verdict, note=args.note)
     if isinstance(result, Refusal):
         return _refuse(result.message, result.code)
+    # Questions to answer before a close, which is permanent: printed on every run
+    # (a dry run, an open record, a close), never stored, never a verdict.
+    for prompt in completeness_prompts(doc):
+        print(f"pr_verification: check: {prompt}")
 
     # The cap is enforced on the bytes that get STORED, not the bytes that were read:
     # the canonical re-serialisation can be larger than the file, and checking only
     # the file would let an over-cap record into the column the cap exists to bound.
     # The CRUD enforces the same cap again, because it owns the column.
-    # ensure_ascii=False: the escaped form spends up to 12 bytes on one non-ASCII
-    # character, which would refuse an honest document for its alphabet.
-    payload = json.dumps(doc.model_dump(mode="json"), indent=2, sort_keys=True, ensure_ascii=False)
+    # stored_evidence_json is the one serialization the cap, the writers and the
+    # offline completeness check all measure.
+    payload = stored_evidence_json(doc)
     size = len(payload.encode("utf-8"))
     if size > MAX_EVIDENCE_BYTES:
         return _refuse(

@@ -208,6 +208,27 @@ async def test_record_link_refuses_malformed_input(db, over):
     assert await board.count_links(db) == 0
 
 
+@pytest.mark.parametrize("suffix", ["\n", "\r\n", "x"])
+async def test_record_link_refuses_trailing_suffix_without_writing(db, suffix):
+    """Python's `$` also matches before a final LF; a raw caller must not be
+    able to commit an identity one character longer than the canonical one."""
+    with pytest.raises(ValueError):
+        await _link(db, source_id=SRC + suffix)
+    assert await board.count_links(db) == 0
+
+
+async def test_record_link_refuses_trailing_suffix_in_repo(db):
+    with pytest.raises(ValueError):
+        await _link(db, repo=REPO + "\n")
+    assert await board.count_links(db) == 0
+
+
+async def test_canonical_link_is_retrievable_by_source(db):
+    row = await _link(db)
+    found = await board.get_link_by_source(db, source_kind="follow_up", source_id=SRC)
+    assert found is not None and found["id"] == row["id"]
+
+
 async def _raw_link(db, *, source_id, issue_number, repo=REPO):
     """Insert a pointer directly — what a concurrent writer's row looks like."""
     await db.execute(
@@ -332,6 +353,31 @@ async def test_closed_or_unknown_question_cannot_block(db):
 def test_validate_target_refuses_malformed(kind, target):
     with pytest.raises(ValueError):
         board.validate_target(kind, target)
+
+
+@pytest.mark.parametrize(
+    "kind,target",
+    [
+        ("ledger", SRC + "\n"),
+        ("follow_up", SRC + "\r\n"),
+        ("follow_up", SRC + "x"),
+        ("card", "owner/repo#5\n"),
+        ("card", "owner/repo#5x"),
+    ],
+)
+def test_validate_target_refuses_trailing_suffix(kind, target):
+    with pytest.raises(ValueError):
+        board.validate_target(kind, target)
+
+
+@pytest.mark.parametrize("target", ["owner/repo#5\n", "owner/repo#5\r\n", "owner/repo#5x"])
+def test_normalize_target_refuses_card_trailing_suffix(target):
+    with pytest.raises(ValueError):
+        board.normalize_target("card", target)
+
+
+def test_normalize_target_lowercases_valid_card():
+    assert board.normalize_target("card", "Owner/Repo#5") == "owner/repo#5"
 
 
 async def test_raise_with_blocks_is_all_or_nothing(db):
@@ -720,6 +766,13 @@ async def test_append_event_bounds_every_column(db, over):
     assert (await board.list_events(db))["total"] == 0
 
 
+@pytest.mark.parametrize("suffix", ["\n", "\r\n", "!"])
+async def test_append_event_refuses_trailing_suffix_in_repo(db, suffix):
+    with pytest.raises(ValueError):
+        await board.append_event(db, event="drag", now=NOW, repo=REPO + suffix, issue_number=1)
+    assert (await board.list_events(db))["total"] == 0
+
+
 async def test_append_event_repo_is_stored_lowercased_and_found_either_case(db):
     await board.append_event(db, event="drag", now=NOW, repo="Owner/Repo", issue_number=3)
     assert (await board.list_events(db, repo="OWNER/repo"))["items"][0]["repo"] == "owner/repo"
@@ -795,6 +848,18 @@ async def test_prune_counts_real_deletions_and_spares_open_work(db):
     assert await board.get_question(db, closed_new) is not None
     assert await board.count_links(db) == 1, "promotion pointers are never pruned"
     assert (await board.list_events(db))["total"] == 1
+
+
+async def test_prune_keeps_every_item_added_row(db):
+    """The backfill adds a card once and never again (owner ruling 2026-11-13):
+    its memory is the item_added row, so pruning one would re-add a card the
+    owner removed."""
+    old = "2026-01-01T00:00:00+00:00"
+    await board.append_event(db, event="item_added", now=old, repo="owner/repo", issue_number=9)
+    await board.append_event(db, event="status_write", now=old, repo="owner/repo", issue_number=9)
+    result = await board.prune(db, now=NOW, question_days=90, event_days=180)
+    assert result["events"] == 1
+    assert await board.added_numbers(db, repo="owner/repo") == {9}
 
 
 async def test_prune_rejects_non_positive_windows(db):
@@ -873,3 +938,13 @@ async def test_a_cancel_while_begin_is_still_queued_is_rolled_back_behind_it(db)
     finally:
         db.execute = real_execute
     assert not db.in_transaction, "the queued BEGIN was rolled back behind it"
+
+
+async def test_prune_keeps_the_builder_launchers_arming_record(db):
+    """The launcher's cutoff is the latest enable; pruning it would re-arm."""
+    old = "2026-01-01T00:00:00+00:00"
+    for event in ("launcher_enabled", "launcher_disabled", "drag"):
+        await board.append_event(db, event=event, now=old, observed_change_key=f"{event}@x")
+    await board.prune(db, now="2026-11-15T00:00:00+00:00")
+    kept = {e["event"] for e in (await board.list_events(db, limit=10))["items"]}
+    assert kept == {"launcher_enabled", "launcher_disabled"}

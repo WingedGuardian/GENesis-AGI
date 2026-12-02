@@ -4,19 +4,48 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 
 # isort: split
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx2
 import pytest
 from mcp.shared.exceptions import MCPError
+from mcp.shared.inbound import decode_header_value
+from mcp_types import ErrorData, JSONRPCError, JSONRPCResponse
 
 from genesis.mcp.shared_client import _connection
+from genesis.mcp.shared_paths import FORWARDER_ENDPOINT
+
+
+def peer_settings():
+    return SimpleNamespace(
+        http=SimpleNamespace(service="health", url="http://127.0.0.1:1/mcp"),
+        shutdown_grace_s=.25,
+    )
+
+
+@asynccontextmanager
+async def mock_peer(monkeypatch, backend):
+    actual_client = httpx2.AsyncClient
+
+    def client(*args, **kwargs):
+        return actual_client(*args, **kwargs, transport=httpx2.MockTransport(backend))
+
+    monkeypatch.setattr(_connection.httpx2, "AsyncClient", client)
+    settings = peer_settings()
+    async with anyio.create_task_group() as owners:
+        peer = _connection.RemotePeer(owners, settings, lambda: {"Authorization": "Bearer fixture"})
+        try:
+            yield peer
+        finally:
+            await peer.close()
+            owners.cancel_scope.cancel()
 
 
 async def exchange(monkeypatch, response, method="tools/call"):
     posts = []
-    actual_client = httpx2.AsyncClient
 
     async def backend(request):
         # MockTransport cannot reach a real endpoint, even for a faulty redirect.
@@ -28,26 +57,65 @@ async def exchange(monkeypatch, response, method="tools/call"):
                                              "result": {"fixture": 7}})
         return response(body)
 
-    def client(*args, **kwargs):
-        return actual_client(*args, **kwargs, transport=httpx2.MockTransport(backend))
-
-    monkeypatch.setattr(_connection.httpx2, "AsyncClient", client)
-    settings = SimpleNamespace(http=SimpleNamespace(url="http://127.0.0.1:1/mcp", service="health"), shutdown_grace_s=.25)
-    async with anyio.create_task_group() as owners:
-        peer = _connection.RemotePeer(owners, settings, lambda: {"Authorization": "Bearer fixture"})
+    async with mock_peer(monkeypatch, backend) as peer:
         try:
-            try:
-                reply = await peer.request(SimpleNamespace(request_id="original"), method, {
-                    "name": "fixture", "arguments": {},
-                    "protocolVersion": "2026-07-28", "capabilities": {},
-                    "clientInfo": {"name": "fixture", "version": "1"},
-                    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}})
-            except MCPError as error:
-                reply = error
-        finally:
-            await peer.close()
-            owners.cancel_scope.cancel()
+            reply = await peer.request(SimpleNamespace(request_id="original"), method, {
+                "name": "fixture", "arguments": {},
+                "protocolVersion": "2026-07-28", "capabilities": {},
+                "clientInfo": {"name": "fixture", "version": "1"},
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}})
+        except MCPError as error:
+            reply = error
     return posts, reply
+
+
+@pytest.mark.parametrize(("method", "params"), [
+    ("extension/état", {}),
+    ("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "préversion"}}),
+    ("tools/call", {"name": chr(0xD800)}),
+])
+async def test_unrepresentable_request_headers_refuse_before_connecting(method, params):
+    peer = _connection.RemotePeer(None, peer_settings(), None)
+    with pytest.raises(MCPError) as caught:
+        await peer.request(SimpleNamespace(request_id="original"), method, params)
+    assert caught.value.code == -32600
+    assert caught.value.message == "Invalid shared MCP request headers"
+
+
+@pytest.mark.parametrize("version", [None, "", " préversion", "bad\nversion"])
+async def test_initialize_rejects_version_that_later_headers_cannot_carry(monkeypatch, version):
+    posts, error = await exchange(monkeypatch, lambda body: httpx2.Response(200, json={
+        "jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": version},
+    }), method="initialize")
+    assert len(posts) == 1
+    assert isinstance(error, MCPError) and error.code == -32600
+    assert error.message == "Invalid shared MCP initialization"
+
+
+@pytest.mark.parametrize(("method", "key"), [
+    ("tools/call", "name"), ("prompts/get", "name"), ("resources/read", "uri"),
+])
+@pytest.mark.parametrize("name", ["ordinary", "café", "=?base64?YWJj?="])
+def test_name_headers_round_trip_through_sdk(method, key, name):
+    peer = _connection.RemotePeer(None, peer_settings(), None)
+    headers = peer._stamp(method, {key: name})
+    assert headers["mcp-name"].isascii()
+    assert decode_header_value(headers["mcp-name"]) == name
+
+
+async def test_initial_notification_is_recorded_only_after_dispatch(monkeypatch):
+    peer = _connection.RemotePeer(None, peer_settings(), None)
+
+    async def dispatch(*_):
+        assert not peer.initialized
+
+    async def get_generation():
+        assert not peer.initialized
+        return SimpleNamespace(dispatcher=SimpleNamespace(notify=AsyncMock(side_effect=dispatch)))
+
+    monkeypatch.setattr(peer, "_get", get_generation)
+    await peer.notify(None, "notifications/initialized", None)
+    assert peer.initialized
 
 
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
@@ -88,3 +156,146 @@ async def test_typed_business_error_keeps_code_message_and_data(monkeypatch, sta
     assert len(posts) == 1 and isinstance(error, MCPError)
     assert error.code == business["code"] and error.message == business["message"]
     assert error.data == business["data"]
+
+
+@pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize"])
+async def test_business_parse_error_is_not_mistaken_for_transport(monkeypatch, method):
+    business = {"code": -32700, "message": "fixture business error", "data": {"fixture": 7}}
+    posts, error = await exchange(monkeypatch, lambda body: httpx2.Response(200, json={
+        "jsonrpc": "2.0", "id": body["id"], "error": business,
+    }), method)
+    assert len(posts) == 1 and posts[0]["body"]["id"] == "original"
+    assert isinstance(error, MCPError)
+    assert error.code == business["code"] and error.message == business["message"]
+    assert error.data == business["data"]
+
+
+async def test_reserved_backend_error_signature_gets_safe_diagnostic(monkeypatch):
+    business = {"code": -32700, "message": "Failed to parse JSON response: fixture",
+                "data": {"fixture": 7}}
+    posts, error = await exchange(monkeypatch, lambda body: httpx2.Response(200, json={
+        "jsonrpc": "2.0", "id": body["id"], "error": business,
+    }))
+    assert len(posts) == 1
+    assert error.code == -32700 and error.message == "Outcome unknown; not resent"
+    assert error.data == {"transport_error_code": -32700}
+
+
+class UnreadBody(httpx2.AsyncByteStream):
+    async def __aiter__(self):
+        await anyio.sleep_forever()
+        yield b""
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "application/json"])
+@pytest.mark.parametrize("frame_type", ["notification", "result", "error"])
+async def test_non_request_404_does_not_read_the_body_or_hold_the_writer(monkeypatch, content_type, frame_type):
+    async def backend(request):
+        if request.method == "DELETE":
+            return httpx2.Response(204)
+        body = json.loads(request.content)
+        if body.get("method") == "initialize":
+            return httpx2.Response(200, headers={"mcp-session-id": "fixture-session"}, json={
+                "jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-06-18"},
+            })
+        if body.get("method") == "notifications/fixture" or body.get("id") == "reverse":
+            assert request.headers["mcp-session-id"] == "fixture-session"
+            return httpx2.Response(404, headers={"content-type": content_type}, stream=UnreadBody())
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"fixture": 7}})
+
+    with anyio.fail_after(5):
+        async with mock_peer(monkeypatch, backend) as peer:
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": "2025-06-18"})
+            if frame_type == "notification":
+                await peer.notify(None, "notifications/fixture", None)
+            elif frame_type == "result":
+                await peer.current.dispatcher._write(JSONRPCResponse(jsonrpc="2.0", id="reverse", result={}))
+            else:
+                await peer.current.dispatcher._write(JSONRPCError(
+                    jsonrpc="2.0", id="reverse", error=ErrorData(code=-32600, message="fixture"),
+                ))
+            assert await peer.request(SimpleNamespace(request_id="next"), "tools/list", None) == {"fixture": 7}
+
+
+async def test_one_ended_sse_request_does_not_cancel_pending_neighbor(monkeypatch):
+    entered, release = anyio.Event(), anyio.Event()
+    posts, replies = [], []
+
+    async def backend(request):
+        request_id = json.loads(request.content)["id"]
+        posts.append(request_id)
+        if request_id == "ended":
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=b": fixture\n\n")
+        entered.set()
+        await release.wait()
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": request_id, "result": {"fixture": 7}})
+
+    with anyio.fail_after(5):
+        async with mock_peer(monkeypatch, backend) as peer:
+            async def pending():
+                replies.append(await peer.request(SimpleNamespace(request_id="pending"), "tools/call", None))
+
+            async with anyio.create_task_group() as requests:
+                requests.start_soon(pending)
+                await entered.wait()
+                with pytest.raises(MCPError, match="Outcome unknown; not resent"):
+                    await peer.request(SimpleNamespace(request_id="ended"), "tools/call", None)
+                release.set()
+    assert replies == [{"fixture": 7}]
+    assert posts == ["pending", "ended"]
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize("failure", ["sse", "http"])
+async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonical, cancel_first, failure):
+    posts, checks, started = [], [], []
+    probe_entered = anyio.Event()
+
+    async def backend(request):
+        assert request.url.path == FORWARDER_ENDPOINT
+        session = request.headers.get("mcp-session-id")
+        if request.method == "GET":
+            assert request.headers["accept"] == "application/json"
+            checks.append(session)
+            if cancel_first and len(checks) == 1:
+                probe_entered.set()
+                await anyio.sleep_forever()
+            return httpx2.Response(404, json={
+                "jsonrpc": "2.0", "id": None if canonical else "ordinary",
+                "error": {"code": -32600, "message": "Session not found"},
+            })
+        if request.method == "DELETE":
+            return httpx2.Response(204)
+        body = json.loads(request.content)
+        request_id = body["id"]
+        if body["method"] == "initialize":
+            started.append(f"fixture-{len(started)}")
+            return httpx2.Response(200, headers={"mcp-session-id": started[-1]}, json={
+                "jsonrpc": "2.0", "id": request_id, "result": {"protocolVersion": "2025-06-18"},
+            })
+        posts.append((request_id, session))
+        if request_id == "ended":
+            if failure == "http":
+                return httpx2.Response(500, text="fixture")
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=b": fixture\n\n")
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": request_id, "result": {"fixture": 7}})
+
+    with anyio.fail_after(5):
+        async with mock_peer(monkeypatch, backend) as peer:
+            await peer.request(SimpleNamespace(request_id="init"), "initialize", {"protocolVersion": "2025-06-18"})
+            with pytest.raises(MCPError, match="Outcome unknown; not resent"):
+                await peer.request(SimpleNamespace(request_id="ended"), "tools/call", None)
+            if cancel_first:
+                with anyio.CancelScope() as scope:
+                    async def cancel_probe():
+                        await probe_entered.wait()
+                        scope.cancel()
+
+                    async with anyio.create_task_group() as requests:
+                        requests.start_soon(cancel_probe)
+                        await peer.request(SimpleNamespace(request_id="cancelled"), "tools/call", None)
+                assert scope.cancelled_caught
+            assert await peer.request(SimpleNamespace(request_id="later"), "tools/call", None) == {"fixture": 7}
+    assert checks == ["fixture-0"] * (2 if cancel_first else 1)
+    assert posts == [("ended", "fixture-0"), ("later", "fixture-1" if canonical else "fixture-0")]

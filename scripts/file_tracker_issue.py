@@ -39,9 +39,10 @@ containing backticks or `$(...)` — ordinary in a technical title — would exe
 if interpolated into a command line, after the privacy scan, with its output in
 the public title. The absence of a shell is the mechanism, not a precaution.
 
-This does NOT decide whether the issue SHOULD be public. The caller owns the two
-hard limits in CLAUDE.md — explicit user approval for an irreversible post, and
-never publishing an unfixed security defect.
+This does NOT decide whether the issue SHOULD be public. CLAUDE.md makes
+actionable work public by default, with no per-post approval within authorized
+scope. The caller must scrub private detail and withhold a whole item only when
+a useful redacted description necessarily enables concrete disclosure harm.
 
 Usage:
     file_tracker_issue.py --title-file T --body-file B --area area:memory \\
@@ -75,6 +76,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -115,6 +117,46 @@ Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 #: Compiled per home value. The home cannot change within a process run in
 #: practice, but caching is keyed by value rather than assumed-constant.
 _HOME_RE_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def premise_refusal(body: str) -> str:
+    """Why ``body`` may not be filed as a new issue, or "": the premise answers the
+    server gate would label ``premises-missing``, the summary it would label
+    ``summary-missing`` and the narrative sections it would label
+    ``sections-missing`` (``premise_gate.owed_message``, ``summary_short``,
+    ``sections_short``).
+
+    The pre-filing hook (``hooks/issue_premise_gate.py``) checks a ``gh issue
+    create`` command; this script calls gh from Python, which no hook sees, so it
+    applies the same rule itself. The issue is new, so it is judged as created now.
+    An unreadable rule (no parser, an import error) passes: the server label
+    still applies after filing.
+    """
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import premise_gate  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - the server label is the backstop
+        return ""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    issue = {"body": body, "labels": [], "created_at": now}
+    reasons = []
+    owed = premise_gate.owed_message(issue)
+    if owed:
+        reasons.append(owed)
+    if premise_gate.summary_short(issue):
+        chars = premise_gate.summary_chars(body)
+        reasons.append(
+            f"The body has {chars} characters of prose before its first section heading; an "
+            f"issue opens with a plain-words summary of at least "
+            f"{premise_gate.SUMMARY_MIN_CHARS} (.claude/docs/premise-check.md, \"An "
+            "issue opens with a summary\")."
+        )
+    missing = premise_gate.sections_short(issue)
+    if missing:
+        reasons.append(premise_gate.sections_message(missing, body).rstrip("\n"))
+    return "\n".join(reasons)
 
 
 def _redact_home(text: str) -> str:
@@ -975,9 +1017,14 @@ def _comment_main(args, run: Runner) -> int:
                     "INDETERMINATE: comment may exist. Read the target before retrying; no second POST attempted."
                 )
             return _finish(4)
-        # Includes reused lookup exceptions: neither their stderr nor paths are safe.
+        # Later lookup refusals can contain unsafe stderr or paths.
         with contextlib.suppress(BaseException):
-            _warn(f"REFUSED: comment {phase} failed ({type(exc).__name__}). Nothing submitted.")
+            detail = (
+                f": {exc}"
+                if isinstance(exc, Refused) and phase in ("draft read", "privacy scan")
+                else ""
+            )
+            _warn(f"REFUSED: comment {phase} failed ({type(exc).__name__}){detail}. Nothing submitted.")
         known = isinstance(
             exc, (Refused, OSError, ValueError, KeyboardInterrupt, subprocess.SubprocessError)
         )
@@ -1057,6 +1104,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         # resolve_tracker would spend API calls to learn where not to post.
         for warning in privacy_scan(title, body):
             _warn(f"privacy scan: {warning}")
+        # After the privacy scan, so a leak is still the refusal reported first.
+        refusal = premise_refusal(body)
+        if refusal:
+            raise Refused("the body is not ready to file:\n" + refusal)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.

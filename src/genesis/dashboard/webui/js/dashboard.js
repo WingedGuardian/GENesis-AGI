@@ -5,7 +5,7 @@
       Alpine.store("genesisDashboard", {
         // Tab state
         activeTab: "overview",
-        _tabInitialized: { overview: false, chat: false, internals: false, config: false, files: false, work: false, "follow-ups": false, observations: false, traces: false, autonomy: false, memory: false, knowledge: false, campaigns: false, references: false, calibration: false, backup: false, sessions: false, "zero-drop": false },
+        _tabInitialized: { overview: false, chat: false, internals: false, config: false, files: false, work: false, "follow-ups": false, observations: false, traces: false, autonomy: false, memory: false, knowledge: false, campaigns: false, references: false, calibration: false, backup: false, sessions: false, "zero-drop": false, board: false },
         // ── Calibration tab state ──
         calibrationCells: [],
         calibrationSummary: null,
@@ -246,6 +246,19 @@
         referenceStats: null,
         referenceDetail: null,
         revealedValues: {},
+        // A credential's description is held out with its value (#2426):
+        // the reveal returns it, and it is shown only while revealed.
+        revealedDescriptions: {},
+        // One token per reference for its latest reveal request: a response
+        // that arrives after a hide (or a newer reveal) is discarded.
+        revealTokens: {},
+        _revealSeq: 0,
+        // The latest detail request: a response that arrives after the detail
+        // view closed (or after another reference was opened) is discarded.
+        _detailSeq: 0,
+        _detailId: null,
+        // Why a reveal failed (the server's own message, e.g. a missing value).
+        revealErrors: {},
 
         // ── Confirm modal state ──────────────────────────────────
         confirmModal: { show: false, title: '', message: '', _resolve: null },
@@ -277,6 +290,7 @@
         // ── Settings hub state ────────────────────────────────────
         settingsDomains: null,
         settingsData: {},         // domain_name → config object
+        settingsShown: {},        // domain_name → config as loaded (sent back as __shown on save)
         settingsEditing: null,    // domain being edited
         settingsViewing: null,    // readonly domain being viewed
         systemTimezone: null,     // current tz from /api/genesis/settings/timezone
@@ -326,6 +340,10 @@
         readinessPanelOpen: true,    // in-memory; smart-defaulted in loadSetupStatus (auto-collapsed at T3)
         readinessPanelTouched: false, // set once the user toggles, so the smart default stops overriding
         setupStatusStale: false,     // last refresh failed → the shown snapshot may be out of date
+        // A reactive wall clock for retained-state ages: Date.now() in a template
+        // is not reactive, so a banner or an age that reads it freezes at first
+        // render. Ticks every 30 s and on returning to the page (init).
+        now: Date.now(),
 
         fetchState: {
           health: { state: "idle", lastSuccess: null, error: null },
@@ -357,6 +375,7 @@
           watchlist: { state: "idle", lastSuccess: null, error: null },
           knowledgeRecent: { state: "idle", lastSuccess: null, error: null },
           zeroDrop: { state: "idle", lastSuccess: null, error: null },
+          board: { state: "idle", lastSuccess: null, error: null },
         },
 
         // Polling interval IDs
@@ -386,6 +405,11 @@
         // its sibling for the same reason, and because a key created on first
         // use is invisible to the member scan in test_webui_js_integrity.
         _zeroDropSucceededToken: 0,
+        // The Board tab's own pair, for the same out-of-order reason (see
+        // fetchBoard). Separate tokens: two tabs never share request order.
+        _boardInterval: null,
+        _boardFetchToken: 0,
+        _boardSucceededToken: 0,
         _cockpitInterval: null,
         _commsInterval: null,
         _tracesInterval: null,
@@ -394,6 +418,8 @@
         // endpoint. `null` means NOT FETCHED, which the panel must render
         // differently from a fetched-and-empty board.
         zeroDropView: null,
+        // Board tab: board_status's own output. `null` means NOT FETCHED.
+        boardView: null,
 
         // Observations tab state
         observationsList: [],
@@ -453,6 +479,7 @@
           backup:    [],
           sessions:  ["_ccSessionsTabInterval"],
           "zero-drop": ["_zeroDropInterval"],
+          board:     ["_boardInterval"],
         },
 
         // ── Campaigns ──
@@ -535,7 +562,7 @@
 
         initTab() {
           const hash = location.hash.replace("#", "") || "overview";
-          const valid = ["overview", "chat", "internals", "config", "files", "work", "follow-ups", "observations", "traces", "autonomy", "memory", "knowledge", "campaigns", "references", "calibration", "backup", "sessions", "zero-drop"];
+          const valid = ["overview", "chat", "internals", "config", "files", "work", "follow-ups", "observations", "traces", "autonomy", "memory", "knowledge", "campaigns", "references", "calibration", "backup", "sessions", "zero-drop", "board"];
           this.activeTab = valid.includes(hash) ? hash : "overview";
           window.addEventListener("hashchange", () => {
             const h = location.hash.replace("#", "");
@@ -635,6 +662,12 @@
               this.fetchZeroDrop();
               this._zeroDropInterval = setInterval(() => this.fetchZeroDrop(), 60000);
               break;
+            case "board":
+              // Every entry, like zero-drop: the tab states how old its numbers
+              // are, so a re-entry must not show a retained summary as current.
+              this.fetchBoard();
+              this._boardInterval = setInterval(() => this.fetchBoard(), 60000);
+              break;
             case "traces":
               if (first) { this.fetchSpansRecent(); }
               this._tracesInterval = setInterval(() => this.fetchSpansRecent(), 30000);
@@ -729,6 +762,14 @@
             this.fetchObservationsSummary();
           }, 15000);
 
+          // The clock retained-state ages read (`now`, `retainedAge`). It ticks
+          // whatever the fetches do, because the banners it feeds describe the
+          // very outage in which no fetch succeeds.
+          this._clockInterval = setInterval(() => { this.now = Date.now(); }, 30000);
+          document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) this.now = Date.now();
+          });
+
           // Fire-and-forget: drives the page-top backup banner on every tab. Must
           // NOT gate initial paint — /backup/status shells out to git + systemctl,
           // and backupBanner() is null-safe until backupStatus resolves (the banner
@@ -745,6 +786,7 @@
         cleanup() {
           if (this._healthInterval) clearInterval(this._healthInterval);
           if (this._backupInterval) clearInterval(this._backupInterval);
+          if (this._clockInterval) clearInterval(this._clockInterval);
           // Every tab in the registry, not a hand-kept list beside it. The
           // literal here named eight of the sixteen, so half the panels — this
           // one included — kept polling through cleanup. It costs nothing on
@@ -1267,6 +1309,93 @@
         // already installed a board must not mark a healthy transport broken.
         _newerRequestSucceeded(token) {
           return (this._zeroDropSucceededToken || 0) > token;
+        },
+
+        // ── Board tab (#4510) ─────────────────────────────────────
+        // Same out-of-order guard as fetchZeroDrop, on the board's own tokens.
+        async fetchBoard() {
+          const token = (this._boardFetchToken = (this._boardFetchToken || 0) + 1);
+          this.startFetch("board");
+          try {
+            const resp = await fetchApi("/api/genesis/board");
+            if (resp && resp.ok) {
+              const payload = await resp.json();
+              // A read the backend itself reports as failed (heartbeats
+              // unreadable, runtime restarting) is a failed REFRESH once a good
+              // board is on screen: keep that board and say refresh is failing,
+              // never replace it and read as healthy. Checked BEFORE the
+              // supersession guard: like the HTTP and thrown failures below, it
+              // is discarded only once a newer request has SUCCEEDED, never
+              // because one has merely started (see _newerRequestSucceeded).
+              if (payload?.status !== "ok" && this.boardView?.status === "ok") {
+                if (!this._boardNewerRequestSucceeded(token)) {
+                  this.failFetch("board", payload?.reason || "Board read failed");
+                }
+                return;
+              }
+              if (token !== this._boardFetchToken) return;
+              this.boardView = payload;
+              this._boardSucceededToken = token;
+              this.finishFetch("board");
+            } else if (!this._boardNewerRequestSucceeded(token)) {
+              this.failFetch("board", "Board endpoint returned an error");
+            }
+          } catch (e) {
+            console.warn("Board fetch failed:", e);
+            if (!this._boardNewerRequestSucceeded(token)) {
+              this.failFetch("board", "Failed to fetch the board");
+            }
+          }
+        },
+
+        // A failure is discardable only once a NEWER request has installed a
+        // board, never merely started one (see _newerRequestSucceeded).
+        _boardNewerRequestSucceeded(token) {
+          return (this._boardSucceededToken || 0) > token;
+        },
+
+        // A count for the Board tab: a missing value is "unknown", never 0.
+        boardNum(value) {
+          return typeof value === "number" ? String(value) : "unknown";
+        },
+
+        // The tick's `writes` block (#4400) as one line. A summary from before
+        // the writes existed has none, and says so rather than showing zeros.
+        boardWrites(w) {
+          if (w == null) return "not reported";
+          if (w.unavailable) return "unavailable: " + w.unavailable;
+          // An empty block is what a write phase that failed outright leaves.
+          if (Object.keys(w).length === 0) return "write phase failed (see last error)";
+          const n = (x) => this.boardNum(x);
+          if (w.dry_run) {
+            return "dry run, nothing written: would set " + n(w.would_set_status) + " Status, add at most "
+              + n(w.would_add_at_most) + ", link " + n(w.would_link);
+          }
+          return "added " + n(w.added) + ", Status set " + n(w.status_set) + ", links set " + n(w.links_set)
+            + ", failed " + n(w.failed) + " · budget left " + n(w.budget_left)
+            + (w.stopped_on ? " · stopped on " + w.stopped_on : "");
+        },
+
+        // A server-reported age advanced by the time since that payload loaded,
+        // so an age retained through failing refreshes keeps counting.
+        retainedAge(name, seconds) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          if (typeof seconds !== "number" || !loaded) return seconds;
+          return seconds + Math.max(0, this.now - loaded) / 1000;
+        },
+
+        // Minutes since a panel's last good load, against the reactive clock.
+        minutesSinceLoad(name) {
+          const loaded = this.fetchState[name]?.lastSuccess;
+          return loaded ? Math.round(Math.max(0, this.now - loaded) / 60000) : null;
+        },
+
+        // Seconds as a short age ("42s", "7m", "3h"); unknown when absent.
+        boardAge(seconds) {
+          if (typeof seconds !== "number") return "unknown";
+          if (seconds < 120) return Math.round(seconds) + "s";
+          if (seconds < 7200) return Math.round(seconds / 60) + "m";
+          return Math.round(seconds / 3600) + "h";
         },
 
         async fetchObservations() {
@@ -1885,24 +2014,60 @@
           } catch (e) { console.warn("Reference search failed:", e); }
         },
         async viewReferenceDetail(id) {
+          // Opening another reference forgets what the open one revealed.
+          const prev = this._detailId ?? (this.referenceDetail && this.referenceDetail.id);
+          if (prev && prev !== id) { this.hideReference(prev); }
+          const seq = ++this._detailSeq;
+          this._detailId = id;
           try {
             const resp = await fetchApi(`/api/genesis/references/${id}`);
-            if (resp && resp.ok) { this.referenceDetail = (await resp.json()).reference; }
-          } catch (e) { console.warn("Reference detail failed:", e); }
-        },
-        async revealReference(id) {
-          try {
-            const resp = await fetchApi(`/api/genesis/references/${id}/reveal`, { method: "POST" });
+            if (seq !== this._detailSeq) return;  // closed or superseded meanwhile
             if (resp && resp.ok) {
               const data = await resp.json();
+              if (seq !== this._detailSeq) return;
+              this.referenceDetail = data.reference;
+              return;
+            }
+          } catch (e) { console.warn("Reference detail failed:", e); }
+          // A failed load leaves the shown reference (if any) as the open one.
+          if (seq === this._detailSeq) this._detailId = this.referenceDetail ? this.referenceDetail.id : null;
+        },
+        async revealReference(id) {
+          const token = ++this._revealSeq;
+          this.revealTokens = { ...this.revealTokens, [id]: token };
+          const errors = { ...this.revealErrors };
+          delete errors[id];
+          this.revealErrors = errors;
+          try {
+            const resp = await fetchApi(`/api/genesis/references/${id}/reveal`, { method: "POST" });
+            if (this.revealTokens[id] !== token) return;  // hidden or superseded meanwhile
+            if (resp && resp.ok) {
+              const data = await resp.json();
+              if (this.revealTokens[id] !== token) return;
               this.revealedValues = { ...this.revealedValues, [id]: data.value ?? "" };
+              this.revealedDescriptions = { ...this.revealedDescriptions, [id]: data.description ?? "" };
+            } else if (resp && resp.status === 409) {
+              const data = await resp.json().catch(() => ({}));
+              if (this.revealTokens[id] !== token) return;
+              this.revealErrors = { ...this.revealErrors, [id]: data.error || "This reference's value is missing" };
             }
           } catch (e) { console.warn("Reference reveal failed:", e); }
         },
         hideReference(id) {
-          const copy = { ...this.revealedValues };
-          delete copy[id];
-          this.revealedValues = copy;
+          // Everything the reveal holds for this reference goes, including a
+          // request still in flight (its token no longer matches).
+          for (const key of ["revealedValues", "revealedDescriptions", "revealTokens", "revealErrors"]) {
+            const copy = { ...this[key] };
+            delete copy[id];
+            this[key] = copy;
+          }
+        },
+        closeReferenceDetail() {
+          if (this.referenceDetail) this.hideReference(this.referenceDetail.id);
+          if (this._detailId) this.hideReference(this._detailId);
+          this._detailSeq++;
+          this._detailId = null;
+          this.referenceDetail = null;
         },
         async copyReferenceValue(id) {
           const v = this.revealedValues[id];
@@ -1916,9 +2081,16 @@
             "This permanently removes the entry and its vector. This cannot be undone.",
           );
           if (!ok) return;
+          this.hideReference(id);
           try {
             await fetchApi(`/api/genesis/references/${id}`, { method: "DELETE" });
-            this.referenceDetail = null;
+            // Only the deleted reference's detail is closed: another reference
+            // opened while the DELETE was pending keeps its view and request.
+            if (this._detailId === id) {
+              this._detailSeq++;
+              this._detailId = null;
+            }
+            if (this.referenceDetail && this.referenceDetail.id === id) this.referenceDetail = null;
             this.hideReference(id);
             this.referenceSearchResults = this.referenceSearchResults.filter(r => r.id !== id);
             await this.fetchReferenceList();
@@ -2145,7 +2317,7 @@
           try {
             const resp = await fetchApi("/api/genesis/backup/trigger", { method: "POST" });
             // Type=oneshot backup runs ~5 min; status won't reflect it immediately.
-            if (resp && resp.ok) { alert("Backup started — a full run takes a few minutes."); setTimeout(() => this.fetchBackupStatus(), 8000); }
+            if (resp && resp.ok) { alert("Backup started — a full run takes a few minutes. If memory is short it first waits for it, up to an hour; the log shows progress."); setTimeout(() => this.fetchBackupStatus(), 8000); }
             else { alert("Trigger failed"); }
           } catch (e) { alert("Trigger failed: " + e.message); }
         },
@@ -2469,6 +2641,9 @@
             if (resp && resp.ok) {
               const d = await resp.json();
               this.settingsData[domain] = d.config;
+              // What the editor showed, sent back on save so the server can
+              // tell a change the user made from a value merely shown.
+              this.settingsShown[domain] = JSON.parse(JSON.stringify(d.config));
             }
           } catch (e) { console.warn(`Settings fetch ${domain} failed:`, e); }
         },
@@ -2477,6 +2652,7 @@
           try {
             const payload = { ...this.settingsData[domain] };
             if (confirmGateDisable) { payload.confirm_disable_approval_gate = true; }
+            if (this.settingsShown[domain]) { payload.__shown = this.settingsShown[domain]; }
             const resp = await fetchApi(`/api/genesis/settings/${domain}`, {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
@@ -2496,6 +2672,7 @@
             if (resp && resp.ok) {
               const d = await resp.json();
               this.settingsData[domain] = d.config;
+              this.settingsShown[domain] = JSON.parse(JSON.stringify(d.config));
               this.settingsEditing = null;
               if (domain === "autonomous_cli_policy") {
                 this.fetchAutonomousCliPolicy();
@@ -3468,7 +3645,14 @@
 
         async toggleProvider(name) {
           try {
-            const resp = await fetchApi(`/api/genesis/providers/${name}/toggle`, { method: "POST" });
+            // Send the action the button showed: the polled state it was
+            // rendered from can be stale by the time of the click.
+            const enabled = this.breakerIsOpen(name);
+            const resp = await fetchApi(`/api/genesis/providers/${name}/toggle`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled }),
+            });
             if (resp?.ok) {
               await Promise.all([this.fetchProvidersDetail(), this.fetchRoutingConfig()]);
             } else {

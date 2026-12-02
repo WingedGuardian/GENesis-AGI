@@ -87,6 +87,14 @@ def synthetic_fingerprints(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GENESIS_RELEASE_FINGERPRINTS", str(path))
 
 
+@pytest.fixture(autouse=True)
+def private_home(tmp_path_factory, monkeypatch):
+    """The tracker lock (``~/.genesis/locks``) and the issue-body snapshot
+    (``~/tmp``) both resolve ``Path.home()`` at call time: a private HOME keeps
+    both off the live install, with the real lock function and its contract."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
 # --- round 3: the permission check resolved the FORK and reported ADMIN -------
 
 
@@ -265,11 +273,33 @@ def test_repo_is_pinned_on_every_gh_invocation():
 # --- end to end through main() ----------------------------------------------
 
 
+#: A complete new-issue body: a summary, then the nine-item Problem block. The
+#: script refuses a body without them (``premise_refusal``), like the filing hook.
+_GOOD_BODY = """## Summary
+The guard in `scripts/x.py` compares against the wrong base, so a migration merged
+after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means
+comparing against the merge base, so only a real deletion is reported.
+
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
+
+## Premise checks
+1. Observed: the guard fails on main at abc123; not a stale tree.
+2. Intended: it passes. Stated: docs/x.md:40
+3. Cost: every PR, counted from CI runs.
+4. Searched: issues and main; nothing.
+5. Acceptance: a merged migration passes. Wrong fix: pinning the base to HEAD.
+"""
+
+
 def _drafts(tmp_path: Path, title: str = "A real title") -> tuple[str, str]:
     t = tmp_path / "title.txt"
     b = tmp_path / "body.md"
     t.write_text(title, encoding="utf-8")
-    b.write_text("body text", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     return str(t), str(b)
 
 
@@ -379,7 +409,7 @@ def test_main_refuses_an_empty_title(tmp_path, capsys):
     t = tmp_path / "title.txt"
     t.write_text("   \n", encoding="utf-8")
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         [
             "--title-file",
@@ -803,7 +833,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
     t = tmp_path / "title.txt"
     t.write_bytes(b"\xff\xfe not utf-8")
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
          "--difficulty", "help wanted"],
@@ -815,7 +845,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
 
 def test_missing_title_file_is_exit_2(tmp_path, capsys):
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(tmp_path / "nope.txt"), "--body-file", str(b),
          "--area", "area:memory", "--difficulty", "help wanted"],
@@ -828,7 +858,7 @@ def test_missing_title_file_is_exit_2(tmp_path, capsys):
 def test_over_long_and_multiline_titles_refuse_before_any_network_call(tmp_path):
     """A title GitHub will reject would otherwise loop forever on 'safe to retry'."""
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
 
     def run(argv):
         raise AssertionError("must refuse before touching the network")
@@ -870,7 +900,7 @@ def test_confirmed_post_does_not_exit_120_when_stdout_is_full(tmp_path):
     title = tmp_path / "title.txt"
     title.write_text("A real title", encoding="utf-8")
     body = tmp_path / "body.md"
-    body.write_text("body", encoding="utf-8")
+    body.write_text(_GOOD_BODY, encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
 
@@ -1206,9 +1236,11 @@ def _scan_runner(calls: list):
 
 
 def _file(tmp_path, title: str, body: str) -> tuple[str, str]:
+    """The test's own text first, then a complete issue (summary and premise
+    answers), so the premise refusal never decides a test about something else."""
     t, b = tmp_path / "title.txt", tmp_path / "body.md"
     t.write_text(title, encoding="utf-8")
-    b.write_text(body, encoding="utf-8")
+    b.write_text(f"{body}\n\n{_GOOD_BODY}", encoding="utf-8")
     return str(t), str(b)
 
 
@@ -1966,3 +1998,27 @@ def test_a_title_finding_is_named_as_the_title(tmp_path, capsys):
     err = capsys.readouterr().err
     assert rc == 2
     assert "in the title" in err, err
+
+
+
+def test_a_body_without_premise_answers_or_a_summary_is_refused(tmp_path):
+    """The script calls gh from Python, which no hook sees, so it applies the
+    filing hook's two checks itself, after the privacy scan and before any network
+    call: nothing is posted, exit 2."""
+    reason = fti.premise_refusal("Just a short note about the thing.")
+    assert "## Premise checks" in reason and "plain-words summary" in reason
+    assert fti.premise_refusal(_GOOD_BODY) == ""
+    form_only = _GOOD_BODY.split("## Premise checks", 1)[1].join(["## Premise checks", ""])
+    only = fti.premise_refusal(form_only)
+    assert "plain-words summary" in only and "## Premise checks` section" not in only
+
+
+def test_a_body_without_its_narrative_sections_is_refused():
+    """The sections rule (owner, 2026-12-01) applies here as in the filing hook."""
+    bare = _GOOD_BODY.split("## What happens", 1)[0] + "## Premise checks" + (
+        _GOOD_BODY.split("## Premise checks", 1)[1]
+    )
+    reason = fti.premise_refusal(bare)
+    assert "`## What happens` and `## Expected`" in reason
+    assert "plain-words summary" not in reason
+    assert fti.premise_refusal(_GOOD_BODY) == ""

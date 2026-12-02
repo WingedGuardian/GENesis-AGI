@@ -31,19 +31,45 @@ All tests run from the genesis project root using pytest:
 source ~/genesis/.venv/bin/activate
 cd genesis
 
-# Full suite
-pytest -v
+# Full suite: run the hosted CI test job, not a local full-suite invocation.
 
-# Specific subsystem
-pytest -v tests/test_memory/
-pytest -v tests/test_resilience/
+# Local checks: name the relevant test files.
+pytest -v tests/test_pytest_storage.py tests/test_pytest_retention_policy.py
 
 # Linting (run before committing)
 ruff check .
 
-# Both (standard pre-commit check)
-ruff check . && pytest -v
 ```
+
+## Persistent test caches
+
+Default pytest cache data lives in `.pytest_cache/pytest` within the selected
+checkout. Pytest creates a fresh cache through a temporary sibling directory;
+the nested placement keeps that bootstrap inside `.pytest_cache` too.
+The root test conftest defaults Hypothesis storage to the same checkout's
+`.pytest_cache/hypothesis` before child conftests load. Constants and local
+example databases remain persistent between runs. Hypothesis profiles are
+unchanged, including the installed library's CI profile and its disabled
+default example database.
+
+These defaults start cold: existing `.hypothesis` and legacy `.pytest_cache/v`
+contents are neither migrated nor deleted. `--cache-clear` clears pytest's
+cache data while leaving the Hypothesis sibling in place.
+
+An explicit `HYPOTHESIS_STORAGE_DIRECTORY` wins, including relative or empty
+values; an empty value retains Hypothesis's native `.hypothesis` fallback.
+CI can supply its run-owned storage through that same variable. Pytest's
+`-o cache_dir=<path>` override and `-p no:cacheprovider` retain their usual
+behavior. Explicit paths outside test-owned storage remain subject to the
+write audit; these settings do not widen its exemptions. The libraries retain
+their own permission-error handling. A plugin that resolves Hypothesis storage
+before the root conftest loads must supply the environment variable before
+starting pytest; the conftest does not reset previously resolved global state.
+
+`tests/test_pytest_storage.py` exercises real fresh/repeated runs, early
+child-conftest resolution, serial and two-worker execution, persistence,
+overrides, `--lf`, and cache clearing. Its deliberate outside-cache write
+checks that the observer remains effective.
 
 ## Test Suite Overview
 
@@ -89,9 +115,14 @@ parametrized cases make the collected item count higher still). The suite runs
 without external service dependencies -- Qdrant, Ollama, and LLM APIs are
 mocked in unit tests.
 
-**Runtime.** CI runs the suite FULLY SERIALLY. pytest-xdist is in the `[test]`
-extra (pinned in `.github/test-tools/requirements.txt`), but no CI job passes
-`-n` yet, and a local `-n` run is unsupported. MEASURED 2026-09-06 over the last 23 successful `main` runs, for
+**Runtime.** CI's `test` job runs the suite on four pytest-xdist workers
+(`-n 4 --dist=loadfile --max-worker-restart=0`; xdist is pinned in
+`.github/test-tools/requirements.txt`). MEASURED 2026-11-05 over 6 runs: the
+`Run tests` step's median was 33.35 min, against 117.0 serial, with the same
+test ids (62,766), and a 7.8 GB memory peak. A local `-n` run is unsupported:
+that peak is too much for a shared box, and the full-suite guard refuses it.
+The figures that follow are older serial ones, from a suite less than half its
+current size, MEASURED 2026-09-06 over the last 23 successful `main` runs, for
 the **`test` job specifically** (`gh api .../actions/runs/<id>/jobs`, name ==
 `test`): min 19m38s, median 29m22s, max 31m15s. Do not quote workflow-RUN
 duration here — it is ~20 minutes longer because it spans 12 sibling jobs plus
@@ -100,7 +131,9 @@ queue time, and it is not what any of the ceilings below bound.
 Two ceilings bound the suite, and they are different things:
 
 - `timeout = 600` in `pyproject.toml` is pytest-timeout's **per-test** limit —
-  one hung test is killed and the suite continues. It is NOT a suite budget.
+  with the thread method it ends the process that ran the hung test, so the
+  run stops (under `--max-worker-restart=0`, once the other workers finish
+  what they were handed). It is NOT a suite budget.
   It applies wherever `pytest-timeout` is installed: always in CI, and on an
   install once bootstrap's non-fatal step has installed the `[test]` extra
   (`install_runtime_extras`; a code-only deploy warns when it is missing).
@@ -108,12 +141,51 @@ Two ceilings bound the suite, and they are different things:
   holds the box-wide test lock until it is killed by hand.
 - `timeout-minutes: 180` on CI's `test` job bounds the whole job, for a hang
   the per-test timeout cannot catch. It must stay above (max job + one
-  per-test kill) — 31m15s + 10m ≈ 41m — or it would pre-empt the per-test
-  limit and make it dead code.
+  per-test kill), or it would pre-empt the per-test limit and make it dead
+  code. The serial job had reached 82-146 min by 2026-11-05; on four workers
+  the measured step took 31-48 min.
 
 The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
+
+**Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
+pytest-rerunfailures, pinned beside xdist). The forced count outranks any
+`@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
+that fails and then passes does not fail the run, but it is never silent:
+
+- A change's own test files get no retry at all. The `test` job's "List the
+  change's test files" step lists every `.py` file the change touches (from
+  the base `collected-floor` uses, failing closed where it does), and the run
+  passes each to `--rerun-exclude-path`. A change's own flaky test fails its
+  own run.
+- `tests/_rerun_ledger.py`, armed by `GENESIS_RERUN_LEDGER` and inert
+  everywhere else, writes a ledger of every retried test and its final
+  outcome. It also fails the run when a collected test reached no outcome at
+  all, judged by node id against what the workers collected. One probe run
+  under `--max-worker-restart=0` with retries ended green with a crashed test
+  missing (seen once in 16 runs, cause not established); this check keeps such
+  a run red.
+- The "Account for retried tests" step lists every retried test, and every
+  test with no outcome, in the run summary.
+- On a main push, the `flaky-report` job files each retried test as a `flaky`
+  issue titled `Flaky test: <node id>`, or comments on the open one. A
+  dispatch runs it as a dry run. Set the repository variable
+  `FLAKY_AUTOFILE` to `off` to stop the filing without a code change.
+
+A test that fails both attempts fails the run, as before. A hang still ends
+its worker (the per-test timeout above), so a retry never hides one.
+
+Known limits:
+- A change to non-test code (or a `tests/_*.py` helper) that makes an
+  EXISTING test flaky is still retried on that change's own run. Exclusion is
+  by test file and by changed `conftest.py` directory; a changed module has no
+  test path to match. The flake surfaces once it reaches main, as a `flaky`
+  issue. The same holds for a change to test data files or to pytest settings
+  (`pyproject.toml`, `pytest.ini`): only changed `.py` files and the
+  directories of changed `conftest.py` files are excluded.
+- A module that fails to import contributes no test ids, so it is not counted
+  as "no outcome". The run still fails on the collection error itself.
 
 ## Test Directory Structure
 
@@ -307,10 +379,26 @@ inherit it.
   memory hook as a child never posts to the live server.
 - `GENESIS_MCP_LOG_DIR` names a directory that does not exist, so importing the
   health MCP opens no log in the shared `~/tmp`.
+- `HOME` names a private directory for the whole session, created when the
+  plugin is imported (before any `genesis` module loads, so nothing binds the
+  real home first), with `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`
+  and `XDG_STATE_HOME` inside it. Anything resolved through `Path.home()`, `~`
+  or those variables (tokens, the Guardian's shared policy file, caches,
+  stamps, logs, `~/tmp` scratch, `~/.claude`, `~/.genesis`, `~/.ssh`,
+  `~/.aws`) lands there instead. It starts with only `tmp/`. It sits in the
+  real home's big-tmp directory (`GENESIS_BIG_TMP`, else `~/tmp`) where the
+  basetemp redirect applies, else in the default temp dir, and is removed at
+  the end of the run; a killed run's home ages out through the daily `~/tmp`
+  prune. The box lock and basetemp are placed with `HOME` set back to what it
+  was when the run started, so both keep their locations. `tests._live_fence.real_home()` names
+  the real home for a test that must use it, and `PLAYWRIGHT_BROWSERS_PATH`
+  keeps pointing at the real browser cache so the UI tests find their browser.
+  The run summary names the home, and any `genesis` module that was already
+  loaded when it was set (none is expected).
 - A test that sets its own value with `monkeypatch` still wins.
-- `GENESIS_LIVE_E2E=1` (the opt-in live tests) leaves `SECRETS_PATH` and the
-  credential variables in place, and the summary says so; the git, gh,
-  database, hook-URL and log settings still apply.
+- `GENESIS_LIVE_E2E=1` (the opt-in live tests) leaves `SECRETS_PATH`, the
+  credential variables and `HOME` in place, and the summary says so; the git,
+  gh, database, hook-URL and log settings still apply.
 - The closure's directory is removed at the end of the run; a child that
   outlives pytest is left with paths that do not exist, so no credentials.
 - Not covered:
@@ -320,11 +408,19 @@ inherit it.
     `*_BEARER*`, a bare `*_KEY` or `*_PWD`, a DSN, a credential embedded in a
     URL value (`DATABASE_URL`, `HTTP_PROXY`), or a variable pointing at a
     credential file (`AWS_PROFILE`, `DOCKER_CONFIG`, `NETRC`, `KUBECONFIG`);
-  - credentials a program finds through the home directory rather than the
-    environment (`~/.ssh`, tool config files);
-  - a child started with an environment that does not carry these variables,
-    including tests that strip every `GIT_*` variable from a child (its git
-    then reads the home's user config again);
+  - a path resolved from the password database rather than `HOME` (OpenSSH
+    finds `~/.ssh` that way), and a child started with an environment that has
+    no `HOME` at all (Python and bash then fall back to the real home);
+  - an explicit `GENESIS_HOME` a test or the environment sets, and an explicit
+    `GENESIS_BIG_TMP`, which `big_tmp_dir()` keeps using as given;
+  - other variables that already hold a path under the real home when the
+    run starts (a plugin's data directory, a session socket): they are
+    passed through unchanged;
+  - `tempfile` output, which goes to `TMPDIR` (on some installs a directory in
+    the real home);
+  - a child started with an environment that does not carry these variables
+    (a test that strips every `GIT_*` variable from a child still leaves it
+    the private `HOME`, so its git reads only the empty test home's config);
   - a repository-local `core.askPass` or `credential.helper`.
 
 ### The outbound fence: tests never connect to a live service
@@ -338,8 +434,10 @@ it because nothing listens there. A PEP 578 audit hook judges every in-process
 - **TCP to this machine** (loopback, `0.0.0.0`/`::`, or one of its own
   addresses): refused when a socket is listening NOW on that port at that
   destination (the same address, or a wildcard on either side) and at least one
-  of those sockets does not belong to the pytest process or one of its
-  children. Decided at connect time, so a test's own server (in a thread or a
+  of those sockets does not belong to the pytest run's process tree: the pytest
+  process and its children, or, on an xdist worker, the controller and all its
+  children (pytest-rerunfailures' workers connect to a status socket the
+  controller listens on). Decided at connect time, so a test's own server (in a thread or a
   child) is reachable, a service that started mid-run is still fenced, a test's
   own listener on one address does not vouch for someone else's on another, and
   a port nobody listens on fails on its own.
@@ -384,6 +482,82 @@ containing a newline (it cannot be represented in `/proc/net/unix`); and an
 IPv6 link-local scope id, which `/proc/net/tcp6` does not record, so two
 listeners with the same link-local address on different interfaces are judged
 as one.
+
+### The write audit: writes into the real home are reported
+
+`tests/_live_writes.py`, armed last, reports (never fails) the writes a test
+makes into the real home outside its temp dirs, for the operations it hooks: `open` with write intent,
+`os.remove`/`rename`/`replace`/`mkdir`/`rmdir`/`truncate`/`symlink`/`link`,
+`shutil.rmtree`, and an SQLite connect to a file that is not opened read-only.
+It also reports reads of the real credential files (the deployed `secrets.env`,
+`~/.claude/.credentials.json`, `~/.config/gh/hosts.yml`,
+`~/.genesis/cc_oauth_token.env`).
+
+- Allowed, so never reported: `tempfile.gettempdir()`, pytest's basetemp, the
+  box lock file, `/dev`, and `__pycache__` / `.pytest_cache` directories.
+- Each write is classed by where it lands (the deployed checkout, this checkout,
+  `~/.genesis`, `~/.claude`, elsewhere in the home) and attributed to the test.
+- The run summary counts tests per class under "audit observations";
+  `GENESIS_LIVE_WRITES_REPORT=<file>` writes one escaped tab-separated line per
+  (test, class, operation, path), on every run.
+- An observation records a pre-operation event, not successful completion.
+  Established no-effect cases (`mkdir(exist_ok=True)` on an existing directory,
+  `unlink` of a missing file, reopening an existing file without writing) are
+  filtered; other refused operations can still be reported, and some aliases can
+  be missed (tracked in #4193). Relative `os.open`
+  events omit `dir_fd`. On Linux/CPython, `tests/_live_writes_fd.py` corrects a
+  supported successful call using its returned descriptor, one observed native
+  event and matching unchanged parent/target metadata. This applies to exact
+  string/bytes leaf names, explicit nonnegative integer directory descriptors
+  and write flags with `O_NOFOLLOW` or `O_CREAT|O_EXCL`, excluding `O_PATH`.
+  Failed, unsupported, saved-native-alias and ambiguous calls retain the primary
+  observer's explicitly labelled cwd guess. Existing credential observations
+  and every fault count remain; published evidence is never subtracted.
+  Writes during collection count as "outside any test".
+- The test-process wrapper changes `os.open` identity and builtin status;
+  signatures, pickling and directory-FD feature membership are preserved. It
+  restores only its own callable/member at unconfigure. Fork children bypass
+  refinement. This does not extend the child-process coverage below.
+- Report capture temporarily disables new refinement while sealing pending
+  calls and copying both observations and status. A pending call makes the
+  census incomplete even if it later succeeds. Calls entering during capture
+  use primary observation; later independent calls can refine again. Ordinary
+  writes after the snapshot retain the existing documented coverage limit.
+- An `observer fault` row identifies the test and the audit event/stage/fixed
+  builtin error category. Its path field is the literal `<not captured>`;
+  exception messages, filenames, custom type names and tracebacks are not
+  included. Failed test attribution uses `<attribution unavailable>`.
+  Identical diagnostic rows deduplicate, while the fault count includes every
+  judging failure. If diagnostic capture itself fails, the count still makes
+  the census incomplete. Older count-only reports cannot recover fault causes.
+- Not covered: writes made by child processes, writes without an audit event,
+  metadata changes (`chmod`, `utime`, `setxattr`, `touch` of an existing file),
+  `mkfifo`/`mknod`, SQLite writes through an already-open connection, and
+  `file://localhost` or percent-encoded SQLite URIs. The OS-level sandbox is the
+  boundary there.
+
+The observations identify tests to investigate and move under their own
+`tmp_path`. Enforcement requires a successful complete census on corrected
+main, with an empty report, zero faults, an installed observer and no missing
+or disarmed workers. An empty TSV alone does not establish this: CI also checks
+the fresh run identity, test outcome, report digest/count and worker coverage.
+Both reliable write detection and credential-read coverage are prerequisites.
+The audit remains report-only while ambiguous observations and unknown faults
+remain unresolved; correcting successful destinations does not exempt denied
+reads or qualify enforcement by itself.
+
+Generated session MCP configs are isolated by the function-scoped autouse fixture
+in `tests/_session_config.py`, registered by the root conftest. It redirects only
+the builder's generated-output directory to each test's `tmp_path`: generation,
+profile filtering, template reads, repository-root substitution and cache reuse
+remain real. Its independent monkeypatch survives a test undoing its own patches.
+Each test starts with a cold output directory, including on separate xdist workers.
+This fixture does not cover generation during collection, broader-scoped fixture
+setup or child processes; those callers must explicitly own their output paths.
+The bounded-output hook tests that exercise recall use a real temporary SQLite
+database and migration marker, rather than pointing SQLite at a test source file.
+These fixture fixes do not enable write-audit enforcement or establish that the
+full-suite census is empty.
 
 ## Shared MCP qualification environments
 
@@ -431,7 +605,7 @@ cover cache states, copied originals, batch spelling/symlinks, tree keys/HOME
 guards and real PDF extraction with pool shutdown.
 They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 340 cases. Installation, collection, test or report-check failure
+and a floor of 383 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. Ordinary skip-budget changes require observed
 skip identities; this workflow does not raise that budget automatically.

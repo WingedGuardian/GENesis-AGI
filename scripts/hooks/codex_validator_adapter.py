@@ -6,7 +6,9 @@ background_pipe_guard (no run_in_background), review_enforcement_commit,
 pre_push_privacy_review, pr_open_review_gate, adopt_first_gate, plan_premise_gate,
 plan_confidence_reminder,
 behavioral_linter, procedure_advisor, cbm-discovery-gate, deploy_timeout_advisory
-(commit/plan/lifecycle), pretool_check (autonomous admission). Hosted web tools
+(commit/plan/lifecycle), pretool_check (autonomous admission), holdout_fence
+(advisory only and event-specific; the Codex CLI wires it in .codex/config.toml,
+where it records validator shell access too). Hosted web tools
 do not reach hooks. Existing guards' internal fail-open paths remain theirs;
 observable failures here deny. Arbitrary programs, later stdin, filesystem races
 and failed/killed outer hooks remain outside this accident-prevention layer.
@@ -84,7 +86,10 @@ def patch_events(payload: dict) -> list[dict]:
     for name in patch_targets(command):
         target = Path(name)
         target = target if target.is_absolute() else cwd / target
-        roots = [home / "tmp/validator", output / "validator-runs"]
+        # Scratch lives under the output tree, which disk hygiene never prunes
+        # (a ~/tmp child goes after 7 quiet days, fewer under disk pressure). The held-verdict folder is
+        # the one both validator clients save closing documents in.
+        roots = [output / "validator-runs", output / "pr-verifications/awaiting-review"]
         if target.is_relative_to(output):
             first = target.relative_to(output).parts
             if first and first[0].startswith("prv-") and first[0] != "prv-":

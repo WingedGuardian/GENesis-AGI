@@ -93,7 +93,9 @@ ORDINARY_TERMINAL_RULE = (
 #: The rule plus the clause for a gate whose approval authorizes a further ROUND.
 ORDINARY_TERMINAL_NOTICE = (
     f"{ORDINARY_TERMINAL_RULE} Approve only to authorize one further round anyway, "
-    "and only if that is genuinely the least costly option."
+    "and only if that is genuinely the least costly option. An agent merge stays "
+    f"bound to the round-{STANDING_REVIEWED_HEAD_LIMIT} head: a later head is "
+    "merged by the owner or sent back."
 )
 
 CONFIRMATION_MARKER_TEMPLATE = "<!-- genesis-review-request head={head} kind=confirmation -->"
@@ -112,11 +114,15 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/review_findings.py",
         "scripts/review_reflection.py",
         "scripts/review_late.py",
+        "scripts/review_past_terminal.py",
         "scripts/review_deadline.py",
         "scripts/external_review.py",
         # The issue premise gate: an Action script that hooks/issue_premise_gate.py
         # imports, so its rule decides a block.
         "scripts/premise_gate.py",
+        # The delivery marker's parser and selection: the --check-pr delivery row
+        # imports them, so a change to either changes what that row reports.
+        "scripts/delivery_marker.py",
         ".claude/settings.json",
         "scripts/behavioral_linter.py",
         "scripts/check_stale_pending.py",
@@ -137,6 +143,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/review_enforcement_commit.py",
         "scripts/review_enforcement_prompt.py",
         "scripts/review_invalidate_on_commit.py",
+        "scripts/structured_answer_capture.py",
         "scripts/surface_handoffs.py",
         "scripts/surface_open_prs.py",
         "scripts/surface_pr_updates.py",
@@ -162,8 +169,40 @@ _CONFIRMATION_RE = re.compile(
     r"kind=confirmation\s*-->",
     re.IGNORECASE,
 )
+#: An owner's "merge at head X" ruling, posted as a PR comment (owner ruling
+#: 3f6ad6fb, F-B2). It only restricts which head an agent may merge.
+_PIN_RE = re.compile(r"<!--\s*genesis-pin\s+head=([0-9a-fA-F]{40})\s*-->", re.IGNORECASE)
+#: A first line that STARTS a pin marker (``genesis-pin`` as a whole word, so not
+#: ``genesis-pin-help``) but is not the strict form: a malformed pin, which blocks.
+_PIN_START_RE = re.compile(r"<!--+\s*genesis-pin(?![\w-])", re.IGNORECASE)
+#: Zero-width characters str.strip() keeps; a leading one must not hide a pin.
+_INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060"
+#: The GitHub ``authorAssociation`` values whose pin comments count: the repo's maintainers.
+_PIN_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 Runner = Callable[..., tuple[int, str, str]]
+
+
+def _pin_marker(body: str) -> tuple[str | None, bool]:
+    """``(head, malformed)``: the pin a comment carries, read from its FIRST
+    non-blank line only, which must be the whole strict marker. Every other line
+    is ignored, wherever ``genesis-pin`` appears in it: the agent posts from the
+    maintainer's account, so an example it quotes (in code, a quote or prose) must
+    never bind, and no markdown model is needed to tell an example from a pin.
+    A first line that starts a marker but is not the strict form is malformed.
+    A first line indented four or more columns (or by a tab) is an indented code
+    block as GitHub renders it, so it is an example: never a pin, never malformed.
+    Leading zero-width characters are dropped first, so they cannot hide a pin."""
+    lines = (line.lstrip(_INVISIBLE) for line in body.splitlines())
+    raw = next((line for line in lines if line.strip()), "")
+    indent = raw[: len(raw) - len(raw.lstrip(" \t"))]
+    if "\t" in indent or len(indent) >= 4:
+        return None, False
+    first = raw.strip()
+    strict = _PIN_RE.fullmatch(first)
+    if strict is not None:
+        return strict.group(1).lower(), False
+    return None, _PIN_START_RE.match(first) is not None
 
 
 def _parse_external_identity_scalar(raw: str) -> object:
@@ -264,6 +303,12 @@ def _unknown(*errors: str, current_head: str = "") -> dict[str, Any]:
         "approval_required": True,
         "commit_approval_required": True,
         "strongly_discouraged": True,
+        "terminal_state": "unknown",
+        "terminal_head": None,
+        "terminal_error": "evidence_unknown",
+        "confirmation_heads": [],
+        "pin_heads": [],
+        "pin_error": "evidence_unknown",
         "open_keys": [],
         "reflection_keys": "unknown",
         "body": None,
@@ -338,6 +383,7 @@ _FINDINGS_API = (
     "body_finding_count",
     "declares_findings",
     "codex_comment_finding_head",
+    "is_reply_wrapper",
 )
 
 
@@ -365,8 +411,48 @@ def _without_ids(rows: object) -> object:
     ]
 
 
+def _mark_off_diff(events: Sequence[dict[str, Any]], changed: set[str]) -> None:
+    """Give each finding an ``off_diff`` fact, parallel to its keys.
+
+    True when the comment is anchored to a file the PR does not change NOW,
+    False when the file is in the diff, and None when neither can be shown: a
+    comment with no path, a body or issue-comment key, or an empty changed-file
+    set (an empty answer cannot be told from a failed one, the same reading the
+    merge gate uses). A reviewer anchors a comment to a file in the diff it
+    read, so True means the file has left the diff since.
+
+    ``blocking`` is never changed by it: for an inline or issue-comment key
+    that flag is the level as the reviewer wrote it (a body key is always
+    False, because the merge gate never scores the review-body channel), and
+    this fact follows the current file set, so a later push can change it for
+    an earlier round. The merge gate lists an inline floor finding that is off
+    the diff and never scores it; for an INLINE key a reader that wants that
+    reading takes ``blocking is True and off_diff is not True``. It does not
+    hold for an issue-comment key: the merge gate does not score a Codex
+    findings issue comment at all (its badge form matches none of the verdict
+    channel's patterns). And off the diff is the ONE merge-gate exclusion
+    stated here: a documentation path, a maintainer reply to a below-floor
+    finding and a verified fix reply to a floor finding also keep a finding out of
+    the merge gate's score, and none of them is in the budget."""
+    for event in events:
+        flags = event["source"].get("blocking")
+        if not isinstance(flags, list):
+            continue
+        spots = event.get("paths")
+        off: list[bool | None] = [None] * len(flags)
+        if changed and isinstance(spots, list):
+            for index, where in enumerate(spots[: len(flags)]):
+                if isinstance(where, str) and where:
+                    off[index] = where not in changed
+        event["source"]["off_diff"] = off
+
+
 def _round_source(
-    item: Mapping[str, object], login: str, flagged: Sequence[int], in_body: int
+    item: Mapping[str, object],
+    login: str,
+    flagged: Sequence[int],
+    in_body: int,
+    top_level: Sequence[str] = (),
 ) -> dict[str, Any]:
     """One review's place in a round, keyed for the round reflection.
 
@@ -380,25 +466,78 @@ def _round_source(
     hook (PR #3040, round 1). A key whose id is missing is None: the round still
     counts, it just cannot be discharged by key, which ``reflection_keys``
     reports.
+
+    ``blocking`` runs parallel to ``finding_keys``: whether each finding is at
+    the always-fix floor (``review_findings.is_blocking``), None when its level
+    cannot be read. A body key is False: the merge gate never scores body
+    findings (owner ruling), so they never block there either.
     """
+    # A sibling too old to know the floor reads unknown, never "not blocking".
+    read = getattr(_findings_module(), "is_blocking", None)
     review_id = item.get("id")
     ids = item.get("top_level_ids")
     keys: list[str | None] = []
+    blocking: list[bool | None] = []
     for index in flagged:
         comment_id = ids[index] if isinstance(ids, list) and index < len(ids) else None
         keys.append(f"c{comment_id}" if _is_id(comment_id) else None)
+        text = top_level[index] if index < len(top_level) else None
+        blocking.append(read(login, text) if read and isinstance(text, str) else None)
     if in_body:
         # Bounded before it is formatted: a sum of several maximal sections
         # passes int() and then overflows str() (4,300 digits), which would turn
         # the whole lookup unknown. Past the bound the key is unknown instead.
         bounded = 0 < in_body < 10**9
         keys.append(f"r{review_id}:{in_body}" if _is_id(review_id) and bounded else None)
+        blocking.append(False)
     return {
         "id": review_id if _is_id(review_id) else None,
         "login": login,
         "submitted_at": item.get("submitted_at"),
         "finding_keys": keys,
+        "blocking": blocking,
     }
+
+
+def _nth_round_head(rounds: Sequence[Mapping[str, Any]], n: int) -> tuple[str | None, str | None]:
+    """``(head, error)``: the head of the ``n``-th round by ``opened_at``.
+
+    Never by list position: ``rounds`` is in commit-date order, which a rebase
+    or a cherry-pick breaks. A round with no ``opened_at`` cannot be placed, so
+    it may be one of the first ``n``: an error. So is a tie anywhere among the
+    first ``n + 1``, since it leaves either the order or the ``n``-th unproven."""
+    timed: list[tuple[datetime, str]] = []
+    for row in rounds:
+        ok, when = _parse_time(row.get("opened_at"))
+        if not ok or when is None:
+            return None, "round_opened_at_missing"
+        timed.append((when, str(row.get("head"))))
+    if len(timed) < n:
+        return None, "fewer_rounds_than_terminal"
+    timed.sort()
+    first = [when for when, _ in timed[: n + 1]]
+    if len(set(first)) != len(first):
+        return None, "round_opened_at_tied"
+    return timed[n - 1][1], None
+
+
+def _earliest_marker_head(
+    times: Mapping[str, datetime], untimed: set[str], order: Mapping[str, int]
+) -> tuple[str | None, str | None]:
+    """``(head, error)``: the earliest confirmation marker naming a PR commit.
+
+    ``(None, None)`` when no marker names one, so the caller falls back to the
+    round rule. A marker with no time, or two tied at the earliest, is an error:
+    which one came first is then unknown."""
+    live = {sha for sha in (*times, *untimed) if sha in order}
+    if not live:
+        return None, None
+    if live & untimed:
+        return None, "confirmation_marker_untimed"
+    stamps = sorted((times[sha], sha) for sha in live)
+    if len(stamps) > 1 and stamps[0][0] == stamps[1][0]:
+        return None, "confirmation_marker_tied"
+    return stamps[0][1], None
 
 
 def evaluate_evidence(
@@ -455,10 +594,19 @@ def evaluate_evidence(
     # date, not by parent (MEASURED on #3203: 6 of 22 neighbours are not parent
     # and child).
     parents_of: dict[str, tuple[str, ...]] = {}
+    # Each commit's tree and committer time, for readers that ask whether the
+    # PR moved between two heads. Nothing here decides the count: a value that
+    # is missing or unreadable is None.
+    tree_of: dict[str, str] = {}
+    committed_of: dict[str, datetime] = {}
     for raw in commit_heads:
         parents: tuple[str, ...] | None = None
+        tree: str | None = None
+        committed: datetime | None = None
         if isinstance(raw, Mapping):
             raw_parents = raw.get("parents")
+            tree = _full_sha(raw.get("tree"))
+            committed = _parse_time(raw.get("committed_at"))[1]
             raw = raw.get("sha")
             if raw_parents is not None:
                 if not isinstance(raw_parents, list):
@@ -474,6 +622,10 @@ def evaluate_evidence(
             commits.append(full)
         if parents is not None:
             parents_of[full] = parents
+        if tree is not None:
+            tree_of[full] = tree
+        if committed is not None:
+            committed_of[full] = committed
     if head not in commits:
         return _unknown("current_head_missing_from_commits", current_head=head)
     order = {sha: index for index, sha in enumerate(commits)}
@@ -523,10 +675,28 @@ def evaluate_evidence(
     legacy_times: dict[str, tuple[datetime, object]] = {}
     legacy_untimed: set[str] = set()
     confirmed: set[str] = set()  # heads the primary (or the identity) reviewed
+    # The latest TIMED confirmation of each head, so the gate lane's terminal head
+    # needs a review that came after its confirmation marker, not one before it.
+    confirmed_last: dict[str, datetime] = {}
     found: dict[str, dict[str, Any]] = {}  # round head -> what landed there
 
-    def confirm(sha: str, before: bool, when: datetime | None = None, raw: object = None) -> None:
+    def confirm(
+        sha: str,
+        before: bool,
+        when: datetime | None = None,
+        raw: object = None,
+        *,
+        answers: bool = True,
+    ) -> None:
+        """``answers`` False: the record counts as before, but is no review that
+        could answer a confirmation request (a thread-reply wrapper)."""
         confirmed.add(sha)
+        if (
+            answers
+            and when is not None
+            and (sha not in confirmed_last or when > confirmed_last[sha])
+        ):
+            confirmed_last[sha] = when
         if before:
             legacy.add(sha)
             if when is None:
@@ -561,6 +731,12 @@ def evaluate_evidence(
 
     def mark(sha: str, when: datetime | None, raw: object) -> None:
         marks.append((sha, when, raw))
+
+    # Codex clean comments on a head that is no longer one of the PR's commits
+    # (force-pushed out). They are not marks, so round counting is unchanged, but
+    # ``--check-pr``'s no-change note needs them: on a Codex-only PR they are the
+    # only record that the pushed-out head was reviewed at all.
+    unresolved_clean: list[tuple[str, datetime | None, object]] = []
 
     # Every post-cutover finding review, in arrival order of the input. Which of
     # them open a round is decided below, once every mark is known.
@@ -598,28 +774,23 @@ def evaluate_evidence(
         if sha is None:
             return _unknown("malformed_review_head", current_head=head)
         before = when is None or when < cut
+        # A thread-reply wrapper (``review_findings.is_reply_wrapper``, the
+        # same test the merge gate's freshness check uses): nobody reviewed
+        # the head it names, so it marks nothing. Marking less can only make
+        # the count larger.
+        reply_only = review_findings.is_reply_wrapper(
+            item.get("state"), item.get("body"), item.get("top_level")
+        )
         if primary:
-            confirm(sha, before, when, item.get("submitted_at"))
+            # A reply wrapper keeps its old effect on the counts, but never
+            # answers a confirmation marker: it is no review of the head.
+            confirm(sha, before, when, item.get("submitted_at"), answers=not reply_only)
         elif when is None:
             # Only a test seam omits the time; a non-primary review cannot be
             # placed on either side of the cutover, and dropping it undercounts.
             return _unknown("review_time_missing", current_head=head)
         if item.get("state") != "PENDING":
             report(sha, login)
-            raw_tops, raw_body = item.get("top_level"), item.get("body")
-            # A review record with no body and no top-level comment is the
-            # wrapper GitHub makes for a reply inside a thread: nobody reviewed
-            # the head it names, so it marks nothing.
-            # A row with no comment list at all reads the same way: marking less
-            # can only make the count larger. Only a COMMENTED review (or one
-            # whose state is missing or unknown) can be a wrapper: an approval,
-            # a change request or a dismissed review with no text is still a
-            # review of the head.
-            reply_only = (
-                item.get("state") not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
-                and (raw_tops is None or (isinstance(raw_tops, list) and not raw_tops))
-                and (raw_body is None or (isinstance(raw_body, str) and not raw_body.strip()))
-            )
             if not reply_only:
                 mark(sha, when, item.get("submitted_at"))
         if before:
@@ -638,13 +809,20 @@ def evaluate_evidence(
         in_body = review_findings.body_finding_count(login, body)
         findings = len(flagged) + in_body
         if findings:
+            spots = item.get("top_level_paths")
             events.append(
                 {
                     "sha": sha,
                     "when": when,
                     "login": login,
                     "findings": findings,
-                    "source": _round_source(item, login, flagged, in_body),
+                    "source": _round_source(item, login, flagged, in_body, top_level),
+                    # The file each flagged comment is anchored to, parallel to
+                    # the source's keys (a body key has none).
+                    "paths": [
+                        spots[i] if isinstance(spots, list) and i < len(spots) else None
+                        for i in flagged
+                    ],
                 }
             )
         elif not top_level and review_findings.declares_findings(login, body):
@@ -656,6 +834,12 @@ def evaluate_evidence(
             return _unknown("review_findings_deleted", current_head=head)
 
     confirmation_heads: set[str] = set()
+    # When each marker head was first requested, for the gate lane's terminal
+    # head. A marker with no time cannot be placed among the others.
+    confirmation_times: dict[str, datetime] = {}
+    confirmation_untimed: set[str] = set()
+    pin_heads: set[str] = set()
+    pin_malformed = False
     for item in issue_comments:
         if not isinstance(item, Mapping):
             return _unknown("malformed_comment_record", current_head=head)
@@ -678,7 +862,23 @@ def evaluate_evidence(
         # The confirmation marker and the identity template are matched on TEXT,
         # not on who wrote it, so a deleted author's comment still counts for both.
         for marker in _CONFIRMATION_RE.finditer(body):
-            confirmation_heads.add(marker.group(1).lower())
+            marker_head = marker.group(1).lower()
+            confirmation_heads.add(marker_head)
+            # Timed by the comment's LAST EDIT (``marked``), not its creation: an
+            # old comment edited to carry a marker must not date the marker before
+            # the review that would then seem to answer it.
+            if marked is None:
+                confirmation_untimed.add(marker_head)
+            elif marker_head not in confirmation_times or marked < confirmation_times[marker_head]:
+                confirmation_times[marker_head] = marked
+        # Only a maintainer's pin counts. On a public repo anyone can comment, and a
+        # stranger's stale or disagreeing pin would block every agent merge until the
+        # owner removed it. Anyone else's pin-shaped text, or a deleted author's, is ignored.
+        if login is not None and item.get("author_association") in _PIN_ASSOCIATIONS:
+            pin_head, malformed_pin = _pin_marker(body)
+            if pin_head is not None:
+                pin_heads.add(pin_head)
+            pin_malformed = pin_malformed or malformed_pin
         for index, pattern in enumerate(identities):
             for match in pattern.finditer(body):
                 resolved, error = _resolve_sha(match.group(1), commits)
@@ -708,6 +908,7 @@ def evaluate_evidence(
             if error == "unresolved_review_head" and not before:
                 # After cutover a clean comment only confirms a head, and a commit
                 # no longer in the PR can never be the current one.
+                unresolved_clean.append((match.group(1).lower(), marked, marked_raw))
                 continue
             if error:
                 return _unknown(error, current_head=head)
@@ -722,7 +923,7 @@ def evaluate_evidence(
         if is_findings and not before:
             if sha is None:
                 return _unknown("codex_findings_comment_unbound", current_head=head)
-            confirm(sha, False)
+            confirm(sha, False, when)
             comment_id = item.get("id")
             events.append(
                 {
@@ -736,6 +937,12 @@ def evaluate_evidence(
                         "submitted_at": item.get("created_at"),
                         # A findings comment has no review object; its own id keys it.
                         "finding_keys": [f"i{comment_id}" if _is_id(comment_id) else None],
+                        # Its badge is in the comment itself.
+                        "blocking": [
+                            review_findings.is_blocking(login, body)
+                            if hasattr(review_findings, "is_blocking")
+                            else None
+                        ],
                     },
                 }
             )
@@ -808,6 +1015,7 @@ def evaluate_evidence(
             paths.append(previous)
 
     gate_surface = any(is_hook_surface_path(path) for path in paths)
+    _mark_off_diff(events, set(paths))
     round_heads = legacy | set(found)
     heads = sorted(round_heads)
     count = len(heads)
@@ -880,6 +1088,48 @@ def evaluate_evidence(
         commit_approval = request_approval
         discouraged = count >= STRONGLY_DISCOURAGED_REVIEWED_HEADS
         reason = "ordinary_limit" if request_approval else "within_ordinary_limit"
+
+    # The TERMINAL HEAD (owner ruling 3f6ad6fb, 2026-11-25): past terminal, the
+    # one head an agent may merge at. Past terminal is ``commit_approval`` in both
+    # lanes. Ordinary lane: the head of the STANDING_REVIEWED_HEAD_LIMIT-th round
+    # by ``opened_at``, never by list position (the list is in commit-date order,
+    # see below). Gate lane: the head of the earliest confirmation marker that is
+    # still a PR commit and was reviewed after the marker, else the
+    # GATE_DISCOVERY_ROUND_LIMIT-th round. A round or marker that cannot be placed (no time, or a tie) is ``unknown``: the merge
+    # gate blocks on it and never guesses.
+    terminal_state, terminal_head, terminal_error = "below", None, None
+    if commit_approval:
+        terminal_state = "past"
+        if gate_surface:
+            # Only a marker whose head the primary (or the identity) reviewed
+            # AFTER the marker: a marker is matched on text from any author, so
+            # a marker-only comment must not move the terminal head, and a
+            # review from before the marker answers no confirmation request.
+            # Any other marker falls back to the round rule.
+            terminal_head, terminal_error = _earliest_marker_head(
+                {
+                    s: t
+                    for s, t in confirmation_times.items()
+                    if s in confirmed_last and confirmed_last[s] > t
+                },
+                {s for s in confirmation_untimed if s in confirmed},
+                order,
+            )
+            if terminal_head is None and terminal_error is None:
+                terminal_head, terminal_error = _nth_round_head(rounds, GATE_DISCOVERY_ROUND_LIMIT)
+        else:
+            terminal_head, terminal_error = _nth_round_head(rounds, STANDING_REVIEWED_HEAD_LIMIT)
+        if terminal_error is not None:
+            terminal_state, terminal_head = "unknown", None
+
+    # Every live pin must hold (F-B2): the newest does not win, so two heads disagree.
+    pin_error = None
+    if pin_malformed:
+        pin_error = "malformed_pin"
+    elif any(sha not in order for sha in pin_heads):
+        pin_error = "pin_not_in_pr"
+    elif len(pin_heads) > 1:
+        pin_error = "pins_disagree"
 
     # Live rounds only: a head a force-push removed has no position, so its place
     # in this order (and so in the trend) would be a guess.
@@ -974,6 +1224,8 @@ def evaluate_evidence(
                 "submitted_at": _iso(event["when"], event["source"]["submitted_at"]),
                 "login": event["login"],
                 "keys": keys,
+                "blocking": list(event["source"].get("blocking") or [None] * len(keys)),
+                "off_diff": list(event["source"].get("off_diff") or [None] * len(keys)),
                 "round_head": round_of(event["sha"]),
                 "late": event["late"],
             }
@@ -994,6 +1246,22 @@ def evaluate_evidence(
         "approval_required": request_approval,
         "commit_approval_required": commit_approval,
         "strongly_discouraged": discouraged,
+        "terminal_state": terminal_state,
+        "terminal_head": terminal_head,
+        "terminal_error": terminal_error,
+        "confirmation_heads": [
+            {
+                "head": sha,
+                "created_at": (
+                    None
+                    if sha in confirmation_untimed or sha not in confirmation_times
+                    else confirmation_times[sha].isoformat()
+                ),
+            }
+            for sha in sorted(confirmation_heads)
+        ],
+        "pin_heads": sorted(pin_heads),
+        "pin_error": pin_error,
         "rounds": rounds,
         "round_state": round_state,
         "trend": trend,
@@ -1003,12 +1271,23 @@ def evaluate_evidence(
         "reviewers_reported": sorted(reported.get(head, set())),
         "expected_reviewers": expected,
         # ``parents`` is None where the caller gave no ancestry, so a reader can
-        # tell "unknown" from a root commit (``[]``).
+        # tell "unknown" from a root commit (``[]``). ``tree`` and
+        # ``committed_at`` are None where the read did not carry them.
         "commits": [
-            {"sha": sha, "parents": list(parents_of[sha]) if sha in parents_of else None}
+            {
+                "sha": sha,
+                "parents": list(parents_of[sha]) if sha in parents_of else None,
+                "tree": tree_of.get(sha),
+                "committed_at": committed_of[sha].isoformat() if sha in committed_of else None,
+            }
             for sha in commits
         ],
         "marks": [{"head": sha, "at": _iso(when, raw)} for sha, when, raw in marks],
+        # A SHORT sha as the comment wrote it: it no longer resolves against the
+        # PR's commits, so only the commits API can expand it.
+        "unresolved_clean_heads": [
+            {"head": sha, "at": _iso(when, raw)} for sha, when, raw in unresolved_clean
+        ],
         "findings": findings_out,
         "late_state": "ok" if late_known else "unknown",
         "errors": [],
@@ -1160,11 +1439,12 @@ _GRAPHQL_CONNECTIONS = {
         "reviews(first: 100, after: $after_reviews) { pageInfo { hasNextPage endCursor } "
         "nodes { fullDatabaseId state submittedAt body author { login __typename } "
         "commit { oid } comments(first: 100) { pageInfo { hasNextPage } "
-        "nodes { fullDatabaseId replyTo { id } body } } } }"
+        "nodes { fullDatabaseId replyTo { id } body path } } } }"
     ),
     "comments": (
         "comments(first: 100, after: $after_comments) { pageInfo { hasNextPage endCursor } "
-        "nodes { fullDatabaseId body createdAt updatedAt author { login __typename } } }"
+        "nodes { fullDatabaseId body createdAt updatedAt authorAssociation "
+        "author { login __typename } } }"
     ),
     "files": (
         "files(first: 100, after: $after_files) { pageInfo { hasNextPage endCursor } "
@@ -1172,7 +1452,8 @@ _GRAPHQL_CONNECTIONS = {
     ),
     "commits": (
         "commits(first: 100, after: $after_commits) { pageInfo { hasNextPage endCursor } "
-        "nodes { commit { oid parents(first: 100) { totalCount nodes { oid } } } } }"
+        "nodes { commit { oid committedDate tree { oid } "
+        "parents(first: 100) { totalCount nodes { oid } } } } }"
     ),
 }
 
@@ -1263,12 +1544,16 @@ def _graphql_rows(name: str, nodes: object) -> tuple[list[dict[str, Any]], bool]
                 raise _Truncated
             top_level = []
             top_level_ids = []
+            top_level_paths = []
             for comment in thread["nodes"]:
                 if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
                     raise ValueError(name)
                 if comment.get("replyTo") is None:
                     top_level.append(comment["body"])
                     top_level_ids.append(_node_id(comment))
+                    # The file the comment is anchored to; None when GitHub gives none.
+                    path = comment.get("path")
+                    top_level_paths.append(path if isinstance(path, str) and path else None)
             rows.append(
                 {
                     "id": _node_id(node),
@@ -1279,6 +1564,7 @@ def _graphql_rows(name: str, nodes: object) -> tuple[list[dict[str, Any]], bool]
                     "body": node.get("body"),
                     "top_level": top_level,
                     "top_level_ids": top_level_ids,
+                    "top_level_paths": top_level_paths,
                 }
             )
         elif name == "comments":
@@ -1288,6 +1574,7 @@ def _graphql_rows(name: str, nodes: object) -> tuple[list[dict[str, Any]], bool]
                     "id": _node_id(node),
                     "login": login,
                     "type": kind,
+                    "author_association": node.get("authorAssociation"),
                     "body": node.get("body"),
                     "created_at": node.get("createdAt"),
                     "updated_at": node.get("updatedAt"),
@@ -1319,7 +1606,19 @@ def _graphql_rows(name: str, nodes: object) -> tuple[list[dict[str, Any]], bool]
                 if not isinstance(parent, dict) or not isinstance(parent.get("oid"), str):
                     raise ValueError(name)
                 oids.append(parent["oid"])
-            rows.append({"sha": commit.get("oid"), "parents": oids})
+            # Facts for a reader, never for the count: a missing or odd value
+            # is None here and decides nothing in this module.
+            tree = commit.get("tree")
+            tree_oid = tree.get("oid") if isinstance(tree, dict) else None
+            committed = commit.get("committedDate")
+            rows.append(
+                {
+                    "sha": commit.get("oid"),
+                    "parents": oids,
+                    "tree": tree_oid if isinstance(tree_oid, str) else None,
+                    "committed_at": committed if isinstance(committed, str) else None,
+                }
+            )
     return rows, path_changed
 
 
@@ -1358,6 +1657,17 @@ def _review_digest(rows: Sequence[Mapping[str, object]], rf: Any) -> list[tuple[
             )
         )
     return digest
+
+
+#: Result keys that are advisory output for readers, not budget policy. The
+#: double-read stability check ignores them, so a change that touches only them
+#: (a Codex clean comment on a force-pushed-out head landing between the reads)
+#: cannot turn an ok budget into unknown.
+_ADVISORY_RESULT_KEYS = frozenset({"unresolved_clean_heads"})
+
+
+def _policy_view(result: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in result.items() if k not in _ADVISORY_RESULT_KEYS}
 
 
 def _evaluate_pr_inner(
@@ -1634,7 +1944,7 @@ def _evaluate_pr_inner(
     # The final read pins the head AND the mutable evidence: a review or a
     # confirmation comment posted after the first read but before the head check
     # leaves the head unchanged while the snapshot under-counts the budget. One
-    # query re-reads both and the snapshots must agree -- the race window
+    # query re-reads both and their policy evidence must agree -- the race window
     # shrinks to the last call rather than the whole fetch block. (Neither API
     # offers a point-in-time read; this narrows, not closes, it.)
     final_head = os.environ.get("_TEST_REVIEW_BUDGET_HEAD_AFTER")
@@ -1654,6 +1964,7 @@ def _evaluate_pr_inner(
             final_head = str(second["head"]).strip()
     if final_head != test_head:
         return _unknown("head_changed_during_evaluation", current_head=final_head)
+    comments_changed = False
     for item in mutable:
         again = (second or {}).get(item)
         if item == "reviews":
@@ -1664,7 +1975,9 @@ def _evaluate_pr_inner(
             # Ids never decide the count, so they never decide this either (see
             # _review_digest): a repost between the reads is not a new unknown.
             same = _without_ids(again) == _without_ids(fetched[item])
-        if not same:
+        if item == "comments":
+            comments_changed = not same
+        elif not same:
             return _unknown("evidence_changed_during_evaluation", current_head=final_head)
 
     commit_heads: list[str | dict[str, Any]] = []
@@ -1673,19 +1986,34 @@ def _evaluate_pr_inner(
         if not isinstance(sha, str):
             return _unknown("commits_malformed", current_head=test_head)
         # A seam row may omit parents; the evaluator then knows no ancestry.
-        commit_heads.append(
-            {"sha": sha, "parents": item["parents"]} if item.get("parents") is not None else sha
+        # ``tree`` and ``committed_at`` ride along when the read carried them.
+        facts = {k: item[k] for k in ("parents", "tree", "committed_at") if item.get(k) is not None}
+        commit_heads.append({"sha": sha, **facts} if facts else sha)
+
+    def evaluate(comments: list[dict[str, Any]]) -> dict[str, Any]:
+        return evaluate_evidence(
+            current_head=test_head,
+            commit_heads=commit_heads,
+            reviews=fetched["reviews"],
+            issue_comments=comments,
+            changed_files=fetched["files"],
+            external_identity_templates=external_identity_templates,
+            primary_login=primary_login,
         )
 
-    result = evaluate_evidence(
-        current_head=test_head,
-        commit_heads=commit_heads,
-        reviews=fetched["reviews"],
-        issue_comments=fetched["comments"],
-        changed_files=fetched["files"],
-        external_identity_templates=external_identity_templates,
-        primary_login=primary_login,
-    )
+    result = evaluate(fetched["comments"])
+    if comments_changed:
+        # Unrelated comment churn need not manufacture an approval boundary.
+        # Delegate relevance to the complete policy, including reflection keys,
+        # marks and reviewer attribution -- not only count or approval. Unknown
+        # projections cannot establish stability, even when they match.
+        again_result = evaluate((second or {}).get("comments") or [])
+        if (
+            result["status"] != "ok"
+            or again_result["status"] != "ok"
+            or _policy_view(result) != _policy_view(again_result)
+        ):
+            return _unknown("evidence_changed_during_evaluation", current_head=final_head)
     # The PR body, for the reflection's acceptance points. It is not evidence
     # the count rests on, so a body edited between the two reads leaves the
     # count standing; but acceptance must bind the body as it now is, so the

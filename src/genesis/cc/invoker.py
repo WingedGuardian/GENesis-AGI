@@ -18,14 +18,16 @@ import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 
-from genesis.cc import final_status, roster
+from genesis.cc import final_status, oom, roster
 from genesis.cc.checkout_lock import CheckoutAdmission, admit_launch
 from genesis.cc.child_env import pin_dispatched_env
 from genesis.cc.exceptions import (
     CCError,
     CCMCPError,
+    CCMemoryPressureError,
     CCNetworkOfflineError,
     CCOverloadedError,
     CCProcessError,
@@ -37,6 +39,8 @@ from genesis.cc.exceptions import (
     CCTimeoutError,
 )
 from genesis.cc.provider_readiness import (
+    contained_provider,
+    isolated_provider,
     probing_provider,
     provider_status_isolated,
     rate_limit_rejected,
@@ -53,6 +57,7 @@ from genesis.cc.types import (
 )
 from genesis.memory.provenance import ORIGIN_EXTERNAL_UNTRUSTED
 from genesis.observability.spans import SpanKind, start_span
+from genesis.util.execution_privacy import private_execution
 from genesis.util.inflight import inflight
 from genesis.util.proc_kill import (
     ProcessCleanupUncertain,
@@ -65,6 +70,20 @@ from genesis.util.proc_kill import (
 from genesis.util.systemd import literal_scope_args
 
 logger = logging.getLogger(__name__)
+
+
+def _contained_call(method):
+    @wraps(method)
+    async def run(self, invocation, *args, **kwargs):
+        policy = invocation.peer_segment
+        if policy is None:
+            return await method(self, invocation, *args, **kwargs)
+        policy.validate(invocation)
+        invocation = replace(invocation, confirm_cleanup=True)
+        with private_execution(), isolated_provider(contained=True):
+            async with policy.invocation():
+                return await method(self, invocation, *args, **kwargs)
+    return run
 
 # Free-text status matching in ``_classify_error``. A bare substring match on
 # "429" also hit identifiers that merely contain the digits (UUIDs, request
@@ -237,6 +256,9 @@ def set_oom_score_adj(pid: int, score: int = 500) -> None:
 # The sibling probe-then-commit sites (.claude/mcp/run-codebase-memory,
 # scripts/lib/code_intel_index.sh) already set their own properties at probe
 # time for this reason; this was the one that did not.
+# IOWeight takes effect only where the user manager has the io controller; it
+# is kept for hosts that delegate io, and the infrastructure posture check
+# (infra_profile/cgroup_io.py) names it on hosts where it is inert.
 _SCOPE_PROPERTIES = ("IOWeight=100", "MemoryHigh=62%", "MemoryMax=75%")
 _SCOPE_DESCRIPTION = "Genesis CC session"
 
@@ -1521,7 +1543,9 @@ def _stderr_bg_truncated(stderr_text: str | None) -> bool:
     return bool(stderr_text) and _BG_TRUNCATION_MARKER in stderr_text
 
 
-def _unreplayable_after_drop(dropped: int, outcome: str) -> CCStreamTruncatedError:
+def _unreplayable_after_drop(
+    dropped: int, outcome: str, *, cc_session_id: str | None = None,
+) -> CCStreamTruncatedError:
     """The no-retry error for a run whose stream we could not fully read.
 
     A drop is not only a lost-ANSWER problem; it is a lost-EVIDENCE problem. The
@@ -1534,11 +1558,36 @@ def _unreplayable_after_drop(dropped: int, outcome: str) -> CCStreamTruncatedErr
     ``outcome`` names what the run reported, so the message says which shape hit
     it rather than inviting a guess.
     """
-    return CCStreamTruncatedError(
+    error = CCStreamTruncatedError(
         f"CC stream dropped {dropped} over-limit line(s) "
         f"(limit={_STREAM_LINE_LIMIT} bytes) and {outcome}. The run must not be "
         "replayed: the tool calls behind the dropped line may already have run."
     )
+    error.cc_session_id = cc_session_id
+    return error
+
+
+def _reported_cli_id(value: object) -> str | None:
+    """Keep an opaque reported identity; blanks and nonstrings are unknown."""
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _record_cc_identity(span, observed: CCOutput | CCError | None, returned: bool) -> None:
+    """Advisory metadata only; never mask execution or expose private IDs."""
+    with contextlib.suppress(Exception):
+        from genesis.util.execution_privacy import private_execution_active
+
+        if private_execution_active():
+            return
+        if isinstance(observed, CCOutput):
+            sid, source = _reported_cli_id(observed.session_id), "cc_output"
+        elif isinstance(observed, CCError):
+            sid, source = _reported_cli_id(observed.cc_session_id), "classified_result"
+        else:
+            sid, source = None, "unknown"
+        span.set_attr("cc_session_id", sid)
+        span.set_attr("cc_identity_source", source if sid is not None else "unknown")
+        span.set_attr("cc_outcome", "returned" if returned else "not_returned")
 
 
 async def _emit_bg_truncation_event(cc_session_id: str) -> None:
@@ -1575,17 +1624,162 @@ async def _emit_bg_truncation_event(cc_session_id: str) -> None:
 # ``cc.invocation_failed`` coalescing. A burst of identical failures (a rate
 # limit hitting every caller of one lane, a network outage parking every
 # dispatch) would otherwise emit one event per call. One event per
-# (error_class, caller_tag, routed model) per window keeps the signal while bounding the
-# volume; the count swallowed in between rides on the NEXT emitted event
-# (``coalesced``), so the omission is declared, never silent. Untagged calls
-# (caller_tag None) are never coalesced: they share no identity to key on.
+# (error_class, caller_tag, routed model, session) per window keeps the signal
+# while bounding the volume; the count swallowed in between rides on the NEXT
+# emitted event for the same key (``coalesced``), so the omission is declared,
+# never silent. Untagged calls (caller_tag None) are never coalesced: they share
+# no identity to key on.
+# The active session (session_context) is part of the key (#4342): one caller
+# tag is shared by every inbox batch, each batch runs under its own manager
+# session, and without the session two batches failing the same way inside the
+# window merged into one event, with the swallowed count landing on whichever
+# session failed next. Calls outside a session scope key on None, as before.
 # 60s: short enough that a recurring failure re-surfaces within a minute, long
 # enough to collapse one incident's fan-out burst into one row.
 _FAILURE_EVENT_COALESCE_S = 60.0
-# (error_class, caller_tag, roster_model) -> [monotonic time of last emit,
-# suppressed since]. Keyed on a small closed set (exception classes x call-site
-# tags x roster models) — bounded.
-_failure_event_state: dict[tuple[str, str | None, str], list[float]] = {}
+# (error_class, caller_tag, roster_model, session_id) -> [monotonic time of last
+# emit, suppressed since, monotonic time of the last failure (emitted or
+# suppressed)]. Session ids are an open set and most sessions are
+# one-shot (an inbox batch, an ego cycle), so a session's swallowed count usually
+# has no "next event" of its own to ride on. Each claim therefore retires every
+# entry whose window has passed, and any count it still owes is declared in an
+# event of its own, against its own session (or None)
+# (_declare_retired_counts). A session that goes quiet makes no further claim,
+# so a runtime-owned sweeper (run_failure_count_sweeper) does the same retiring
+# on a timer; without it a quiet session's count waited for an unrelated later
+# failure, or was lost at exit. A declared count is back-dated to its last
+# failure, so it never reads as a fresh error. Unscoped entries (session None,
+# a tagged call made outside any session scope) are retired the same way: a
+# tagged background caller that fails inside the window and then stops would
+# otherwise keep its count until a same-key failure that may never come.
+_FailureKey = tuple[str, str | None, str, str | None]
+_failure_event_state: dict[_FailureKey, list[float]] = {}
+
+
+def _sweep_failure_event_state(now: float) -> list[tuple[_FailureKey, list[float]]]:
+    """Retire expired coalescing entries; return the retired ones that owe a count."""
+    owed: list[tuple[_FailureKey, list[float]]] = []
+    for key, state in list(_failure_event_state.items()):
+        if now - state[0] < _FAILURE_EVENT_COALESCE_S:
+            continue
+        del _failure_event_state[key]
+        if state[1]:
+            owed.append((key, state))
+    return owed
+
+
+def _put_back_owed(key: _FailureKey, state: list[float]) -> None:
+    """Return an undeclared owed count to the coalescing state.
+
+    If the key has been re-claimed meanwhile, the count is added to that live
+    entry (it rides on the key's next event) instead of being dropped.
+    """
+    current = _failure_event_state.get(key)
+    if current is None:
+        _failure_event_state[key] = state
+    else:
+        current[1] += state[1]
+        current[2] = max(current[2], state[2])
+
+
+async def _declare_retired_counts(bus, owed: list[tuple[_FailureKey, list[float]]]) -> None:
+    """Emit the count each retired entry still owed, attributed to its session.
+
+    The event stands for ``coalesced`` failures that were swallowed and never
+    re-reported (``retired=True``), not for a new failure. Never raises an
+    ordinary error: a failed emit puts the entry back so a later claim retries
+    the declaration. A cancellation puts back every count after the one being
+    declared (which the bus had already accepted), then propagates. That relies
+    on ``GenesisEventBus.emit`` accepting an event before its first await; a bus
+    that awaits first would lose the current count on cancellation instead.
+    """
+    for index, (key, state) in enumerate(owed):
+        try:
+            await _declare_retired_count(bus, key, state)
+        except Exception:
+            _put_back_owed(key, state)
+            logger.debug("cc.invocation_failed retired-count emit failed", exc_info=True)
+        except BaseException:
+            # The bus accepts an event (ring + write queue) before its first
+            # await, so a cancellation can only land after the current entry was
+            # accepted, while a listener runs. Put back only the entries after it;
+            # restoring this one too would declare its count twice.
+            for undeclared_key, undeclared_state in owed[index + 1 :]:
+                _put_back_owed(undeclared_key, undeclared_state)
+            raise
+
+
+async def _declare_retired_count(bus, key: _FailureKey, state: list[float]) -> None:
+    """Emit one retired entry's owed count (see ``_declare_retired_counts``).
+
+    The event is back-dated to the entry's last failure: it reports failures
+    that already happened, and stamping it "now" would make a long-finished
+    session's error look active again to every recency consumer.
+    """
+    from genesis.cc import exceptions as cc_exceptions
+    from genesis.observability.session_context import session_scope
+    from genesis.observability.types import Severity, Subsystem
+
+    error_class, caller_tag, roster_model, session_id = key
+    count = int(state[1])
+    exc_type = getattr(cc_exceptions, error_class, None)
+    is_limit = isinstance(exc_type, type) and issubclass(
+        exc_type, (CCRateLimitError, CCQuotaExhaustedError)
+    )
+    message = f"CC invocation failed ({error_class}) for {caller_tag}"
+    if roster_model and roster_model != roster.CLAUDE:
+        message += f" via {roster_model}"
+    message += f" ({count} similar failure(s) coalesced; no later failure was reported)"
+    # Emitted under the entry's own session, not whichever one triggered the
+    # sweep: the bus fills a None session_id from the ambient session, so an
+    # unscoped count retired inside another session's claim would be stored
+    # against that unrelated session.
+    with session_scope(session_id):
+        await bus.emit(
+            Subsystem.PROVIDERS,
+            Severity.WARNING if is_limit else Severity.ERROR,
+            "cc.invocation_failed",
+            message,
+            occurred_seconds_ago=max(0.0, time.monotonic() - state[2]),
+            error_class=error_class,
+            roster_model=roster_model,
+            session_id=session_id,
+            caller_tag=caller_tag,
+            coalesced=count,
+            retired=True,
+        )
+
+
+async def declare_settled_failure_counts() -> int:
+    """Retire expired coalescing entries now and declare the counts they owe.
+
+    The same retiring a claim does, without waiting for a claim: a session that
+    goes quiet after a swallowed failure makes none. Returns how many entries
+    were declared (or put back on a failed emit). No-ops without a bus, so
+    nothing is retired that could not be declared.
+    """
+    bus = _runtime_event_bus()
+    if bus is None:
+        return 0
+    owed = _sweep_failure_event_state(time.monotonic())
+    if owed:
+        await _declare_retired_counts(bus, owed)
+    return len(owed)
+
+
+async def run_failure_count_sweeper(interval_s: float = _FAILURE_EVENT_COALESCE_S) -> None:
+    """Runtime-owned loop: every ``interval_s``, declare settled failure counts.
+
+    Started at bootstrap and cancelled at shutdown (GenesisRuntime). A count is
+    declared at most one window plus one interval after its session's last
+    emitted event. Never exits on an ordinary error.
+    """
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await declare_settled_failure_counts()
+        except Exception:
+            logger.debug("cc.invocation_failed failure-count sweep failed", exc_info=True)
 
 
 def _runtime_event_bus():
@@ -1634,17 +1828,22 @@ async def _emit_invocation_failed_event(
     unrelated subsystems under ``(class, None)`` would hide one behind another.
     The routed roster model is part of the key and the payload: one caller tag
     can reach native Claude and a peer endpoint, and those are separate outages.
+    So is the active session (#4342): one caller tag is shared by many sessions,
+    and each session's failures are coalesced and attributed separately.
     Same bus resolution as ``_emit_bg_truncation_event``: no-ops when the
     runtime/bus is absent and never raises — observability must not mask the
     real error the caller is about to receive.
     """
+    from genesis.observability.session_context import get_session_id
     from genesis.util.execution_privacy import private_execution_active
 
     if private_execution_active():
         return  # Managed receipts expose classified failures, not raw provider data.
     is_limit = isinstance(exc, (CCRateLimitError, CCQuotaExhaustedError))
-    key: tuple[str, str | None, str] | None = None
+    key: _FailureKey | None = None
     prev_state: list[float] | None = None
+    owed: list[tuple[_FailureKey, list[float]]] = []
+    declaring = False
     try:
         if invocation.caller_tag == PROBE_CALLER_TAG and is_limit:
             return
@@ -1660,20 +1859,25 @@ async def _emit_invocation_failed_event(
         ):
             roster_model = invocation.model_id_override or "routed"
         coalesced = 0
+        session_id = get_session_id()
         if invocation.caller_tag is not None:
-            key = (error_class, invocation.caller_tag, roster_model)
+            key = (error_class, invocation.caller_tag, roster_model, session_id)
             now = time.monotonic()
             prev_state = _failure_event_state.get(key)
             if prev_state is not None and now - prev_state[0] < _FAILURE_EVENT_COALESCE_S:
                 prev_state[1] += 1
+                prev_state[2] = now
                 key = None  # suppressed: nothing to roll back
                 return
             coalesced = int(prev_state[1]) if prev_state is not None else 0
+            owed = _sweep_failure_event_state(now)
+            # This key's own expired entry is carried by `coalesced` above, not
+            # declared separately.
+            owed = [(k, st) for k, st in owed if k != key]
             # Claimed BEFORE the await so concurrent failures coalesce instead of
             # racing to emit; rolled back below if the emit itself fails.
-            _failure_event_state[key] = [now, 0]
+            _failure_event_state[key] = [now, 0, now]
 
-        from genesis.observability.session_context import get_session_id
         from genesis.observability.types import Severity, Subsystem
 
         severity = Severity.WARNING if is_limit else Severity.ERROR
@@ -1701,20 +1905,33 @@ async def _emit_invocation_failed_event(
             streaming=streaming,
             model=str(invocation.model),
             roster_model=roster_model,
-            session_id=get_session_id(),
+            session_id=session_id,
             caller_tag=invocation.caller_tag,
             coalesced=coalesced,
         )
+        declaring = True  # from here _declare_retired_counts owns every put-back
+        if owed:
+            await _declare_retired_counts(bus, owed)
     except Exception:
         # The emit failed: do not leave a window open for an event that never
         # landed. Restore the prior state (keeping its suppressed count) so the
-        # next failure retries the bus instead of being coalesced away.
+        # next failure retries the bus instead of being coalesced away, and put
+        # back the retired entries whose counts were never declared.
         if key is not None:
             if prev_state is None:
                 _failure_event_state.pop(key, None)
             else:
                 _failure_event_state[key] = prev_state
+        for owed_key, owed_state in owed:
+            _put_back_owed(owed_key, owed_state)
         logger.debug("cc.invocation_failed event emit failed", exc_info=True)
+    except BaseException:
+        # Cancelled before the declarations began: the retired counts were taken
+        # out of the state and never declared, so put them back.
+        if not declaring:
+            for owed_key, owed_state in owed:
+                _put_back_owed(owed_key, owed_state)
+        raise
 
 
 def cc_span_settings_path(env_pins: dict[str, str] | None = None) -> str | None:
@@ -1948,7 +2165,7 @@ class CCInvoker:
                 claude_path,
             )
 
-    async def _cc_version(self) -> tuple[int, int, int] | None:
+    async def _cc_version(self, invocation=None) -> tuple[int, int, int] | None:
         """The version of the CC binary this invoker runs, or None if unreadable.
 
         Keyed by the resolved file's (path, inode, mtime), so an update that
@@ -1965,6 +2182,10 @@ class CCInvoker:
         per window; the answer itself is never lost, only its cost reading
         degrades to additive.
         """
+        if invocation is not None and invocation.peer_segment is not None:
+            from genesis.cc.peer_helpers import version
+
+            return await version(self, invocation)
         resolved = shutil.which(self._claude_path)
         if not resolved:
             self._warn_version_once(self._claude_path, "binary not found")
@@ -2015,10 +2236,11 @@ class CCInvoker:
             why,
         )
 
-    async def _with_cost_semantics(self, output: CCOutput) -> CCOutput:
+    async def _with_cost_semantics(self, output: CCOutput, invocation=None) -> CCOutput:
         """Stamp whether ``output.cost_usd`` is a running total (see
         ``cost_is_cumulative_for``). The one place the flag is set."""
-        return replace(output, cost_is_cumulative=cost_is_cumulative_for(await self._cc_version()))
+        version = await self._cc_version() if invocation is None else await self._cc_version(invocation)
+        return replace(output, cost_is_cumulative=cost_is_cumulative_for(version))
 
     @property
     def working_dir(self) -> str | None:
@@ -2031,7 +2253,7 @@ class CCInvoker:
 
     async def _fire_downgrade_callback(self, output: CCOutput) -> None:
         """Invoke model downgrade callback if applicable. Never raises."""
-        if probing_provider():
+        if probing_provider() or contained_provider():
             return
         if not output.downgraded or not self._on_model_downgrade:
             return
@@ -2348,6 +2570,8 @@ class CCInvoker:
     def _build_args(
         self, inv: CCInvocation, *, settings_pins: dict[str, str] | None = None
     ) -> list[str]:
+        if inv.peer_segment is not None:
+            inv.peer_segment.validate(inv)
         args = [self._claude_path, "-p"]
         # Roster routing: when model_id_override is set, model selection comes
         # entirely from ANTHROPIC_MODEL (set in _build_env). A --model flag here
@@ -2402,8 +2626,13 @@ class CCInvoker:
         # so skip strict under bare. strict is safe with any other config state:
         # with a --mcp-config it pins to those servers; with none it yields zero
         # servers cleanly (probe-verified) — the secure-by-default posture.
-        if inv.strict_mcp_config and not inv.bare:
+        if inv.strict_mcp_config and not inv.bare and inv.peer_segment is None:
             args.append("--strict-mcp-config")
+        if inv.peer_segment is not None:
+            args += inv.peer_segment.cli_flags()
+            if inv.peer_segment.tools:
+                args += ["--allowedTools", ",".join(inv.peer_segment.tools)]
+            return args  # Never prepare owner hooks/settings or protected context.
         # Register the dispatch hooks (span capture, Bash allowlist enforcement,
         # the main-checkout guard) for this session. Dispatched sessions run with
         # a cwd outside any git repo, so CC never loads the repo's
@@ -2458,6 +2687,15 @@ class CCInvoker:
     _CC_SANDBOX_TMPDIR = Path.home() / ".genesis" / "cc-tmp"
 
     def _build_env(self, inv: CCInvocation | None = None) -> dict[str, str]:
+        if inv is not None and inv.peer_segment is not None:
+            env = inv.peer_segment.environment(inv)
+            env.update({name: "" for name in _GH_CREDENTIAL_ENV})
+            if inv.claude_code_tmpdir:
+                # Both, as the ordinary path keeps them: the CLI's own temp files
+                # follow TMPDIR, which would otherwise fall back to /tmp.
+                env["CLAUDE_CODE_TMPDIR"] = inv.claude_code_tmpdir
+                env["TMPDIR"] = inv.claude_code_tmpdir
+            return env
         env = dict(os.environ)
         env.pop("CLAUDECODE", None)
         env.pop("CLAUDE_CODE_ENTRYPOINT", None)
@@ -2706,6 +2944,8 @@ class CCInvoker:
         # UNCONDITIONAL: every dispatched session, allowlisted or not. See
         # `_assert_no_gh_credentials` — gating this on the allowlist is what made
         # the pin decorative once no profile declared one.
+        if inv.peer_segment is not None:
+            inv.peer_segment.pin_environment(env, inv.working_dir)
         _assert_no_gh_credentials(env)
         if inv.bash_allowlist:
             _assert_hardening_present(env, tuple(inv.bash_allowlist))
@@ -2713,6 +2953,14 @@ class CCInvoker:
         # so no later layer can turn function hooks back on (review).
         pin_dispatched_env(env)
         return env
+
+    async def _launch_args(self, invocation, args, env):
+        if invocation.peer_segment is not None:
+            invocation.peer_segment.validate(invocation)
+            return invocation.peer_segment.launch_args(
+                args, env, invocation.working_dir, _SCOPE_PROPERTIES,
+            )
+        return [*await _get_scope_args(), *args]
 
     def _register_proc(
         self, key: str, proc: asyncio.subprocess.Process, *, confirm_cleanup: bool = False
@@ -2781,6 +3029,25 @@ class CCInvoker:
         *,
         result: dict | None = None,
     ) -> CCError:
+        """Classify once, retaining only a reported structured-result CLI ID."""
+        parsed_stdout = _cli_result_payload(stdout_text)
+        err = CCInvoker._classify_error_kind(
+            stderr_text, stdout_text, parsed_stdout=parsed_stdout, result=result,
+        )
+        with contextlib.suppress(Exception):
+            payload = result if isinstance(result, dict) else parsed_stdout
+            if isinstance(payload, dict) and payload.get("type") == "result":
+                err.cc_session_id = _reported_cli_id(payload.get("session_id"))
+        return err
+
+    @staticmethod
+    def _classify_error_kind(
+        stderr_text: str,
+        stdout_text: str = "",
+        *,
+        parsed_stdout: dict | None,
+        result: dict | None = None,
+    ) -> CCError:
         """Classify CC output into a typed CC exception.
 
         Checks both stderr and stdout — when CC runs in streaming-JSON
@@ -2800,7 +3067,6 @@ class CCInvoker:
         # the blob carries dozens of numbers (durations, token counts, costs)
         # and UUIDs, so a text match over it can read "output_tokens":529 as an
         # overload or a UUID's "429" as a rate limit.
-        parsed_stdout = _cli_result_payload(stdout_text)
         payload = result if isinstance(result, dict) else parsed_stdout
         pattern_parts = [stderr_text]
         if parsed_stdout is None:
@@ -2977,6 +3243,7 @@ class CCInvoker:
         except Exception:
             logger.debug("network preflight check errored — proceeding", exc_info=True)
 
+    @_contained_call
     async def run(self, invocation: CCInvocation) -> CCOutput:
         """Run a dispatched CC session (traced; see ``_run_traced``).
 
@@ -3039,19 +3306,27 @@ class CCInvoker:
                 "streaming": False,
             },
         ) as span:
-            output = replace(
-                await self._run_inner(invocation, admission),
-                roster_model=roster_model,
-            )
-            output = _split_final_status(invocation, output)
-            with contextlib.suppress(Exception):
-                span.set_attr("cost_usd", output.cost_usd)
-                span.set_attr("input_tokens", output.input_tokens)
-                span.set_attr("output_tokens", output.output_tokens)
-                span.set_attr("model_used", output.model_used)
-                if output.is_error:
-                    span.set_status_error(output.error_message or "CC session error")
-            return output
+            observed = None
+            returned = False
+            try:
+                observed = await self._run_inner(invocation, admission)
+                output = replace(observed, roster_model=roster_model)
+                output = _split_final_status(invocation, output)
+                with contextlib.suppress(Exception):
+                    span.set_attr("cost_usd", output.cost_usd)
+                    span.set_attr("input_tokens", output.input_tokens)
+                    span.set_attr("output_tokens", output.output_tokens)
+                    span.set_attr("model_used", output.model_used)
+                    if output.is_error:
+                        span.set_status_error(output.error_message or "CC session error")
+                returned = True
+                return output
+            except CCError as exc:
+                if observed is None:
+                    observed = exc
+                raise
+            finally:
+                _record_cc_identity(span, observed, returned)
 
     async def _apply_login_fallback(
         self,
@@ -3088,9 +3363,18 @@ class CCInvoker:
         try:
             from genesis.cc.login_health import fallback_env_if_login_dead
 
-            fb = await fallback_env_if_login_dead(cc_path=self._claude_path)
+            if inv is not None and inv.peer_segment is not None:
+                from genesis.cc.peer_helpers import logged_out
+
+                fb = await fallback_env_if_login_dead(
+                    cc_path=self._claude_path, probe=lambda: logged_out(self, inv), use_cache=False,
+                )
+            else:
+                fb = await fallback_env_if_login_dead(cc_path=self._claude_path)
             if fb:
                 return {**env, **fb}
+        except ProcessCleanupUncertain:
+            raise
         except Exception:
             logger.debug("login fallback check failed", exc_info=True)
         return env
@@ -3135,11 +3419,16 @@ class CCInvoker:
 
         proc = None
         reg_key: str | None = None
+        evidence = None
         try:
-            scope_args = await _get_scope_args()
-            proc = await asyncio.create_subprocess_exec(
-                *scope_args,
-                *args,
+            launch = await self._launch_args(invocation, args, env)
+            # Managed when a scope prefix wraps the CLI (always, for a peer).
+            baseline = await asyncio.to_thread(
+                oom.capture_baseline, managed=len(launch) > len(args)
+            )
+            create = spawn_owned if invocation.confirm_cleanup else asyncio.create_subprocess_exec
+            proc = await create(
+                *launch,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -3152,7 +3441,7 @@ class CCInvoker:
             )
             admission.release()
             reg_key = invocation.session_key or f"pid:{proc.pid}"
-            reg_key = self._register_proc(reg_key, proc)
+            reg_key = self._register_proc(reg_key, proc, confirm_cleanup=invocation.confirm_cleanup)
             logger.info("CC subprocess spawned (PID %s)", proc.pid)
             set_oom_score_adj(proc.pid, 500)
             if invocation.on_spawn is not None:
@@ -3168,6 +3457,11 @@ class CCInvoker:
                 proc.communicate(input=invocation.prompt.encode()),
                 timeout=invocation.timeout_s,
             )
+            evidence = await asyncio.to_thread(oom.capture_finish, baseline, proc.returncode)
+        except ProcessCleanupUncertain as exc:
+            if exc.process is not None:
+                self._register_proc(f"pid:{exc.process.pid}", exc.process, confirm_cleanup=True)
+            raise
         except FileNotFoundError:
             logger.error(
                 "Claude CLI not found at %r. Ensure @anthropic-ai/claude-code "
@@ -3215,13 +3509,13 @@ class CCInvoker:
             raise CCTimeoutError(f"Timeout after {invocation.timeout_s}s") from None
         finally:
             if reg_key is not None:
-                self._unregister_proc(reg_key)
-                # Don't leak a still-running proc on an abnormal exit (e.g. task
-                # cancellation); communicate() reaps it on the normal path.
-                if proc is not None and proc.returncode is None:
-                    # Group-kill: a bare proc.kill() would orphan the claude
-                    # tree's MCP/helper children on cancellation.
-                    kill_process_group(proc)
+                if invocation.confirm_cleanup:
+                    await self._confirm_registered_exit(proc, reg_key)
+                else:
+                    self._unregister_proc(reg_key)
+                    # Ordinary calls retain their existing reap behavior.
+                    if proc is not None and proc.returncode is None:
+                        kill_process_group(proc)
 
         elapsed = int((time.monotonic() - start) * 1000)
         logger.info(
@@ -3239,12 +3533,14 @@ class CCInvoker:
                 stderr_text[:500] or "(no stderr)",
                 stdout_text[:500] or "(no stdout)",
             )
-            err = self._classify_error(stderr_text, stdout_text)
+            err = oom.attribute_error(evidence, self._classify_error(stderr_text, stdout_text))
+            if isinstance(err, CCMemoryPressureError):
+                raise err
             await self._notify_status_change(err)
             raise err
 
         output = self._parse_output(stdout.decode(errors="replace"), invocation, elapsed)
-        output = await self._with_cost_semantics(output)
+        output = await self._with_cost_semantics(output, invocation) if invocation.peer_segment else await self._with_cost_semantics(output)
         if _stderr_bg_truncated(stderr.decode(errors="replace")):
             output = replace(output, bg_truncated=True)
             logger.warning(
@@ -3274,6 +3570,7 @@ class CCInvoker:
             await self._fire_empty_output_callback(invocation, output)
         return output
 
+    @_contained_call
     async def run_streaming(
         self,
         invocation: CCInvocation,
@@ -3321,19 +3618,27 @@ class CCInvoker:
                 "streaming": True,
             },
         ) as span:
-            output = replace(
-                await self._run_streaming_inner(invocation, on_event, admission),
-                roster_model=roster_model,
-            )
-            output = _split_final_status(invocation, output)
-            with contextlib.suppress(Exception):
-                span.set_attr("cost_usd", output.cost_usd)
-                span.set_attr("input_tokens", output.input_tokens)
-                span.set_attr("output_tokens", output.output_tokens)
-                span.set_attr("model_used", output.model_used)
-                if output.is_error:
-                    span.set_status_error(output.error_message or "CC session error")
-            return output
+            observed = None
+            returned = False
+            try:
+                observed = await self._run_streaming_inner(invocation, on_event, admission)
+                output = replace(observed, roster_model=roster_model)
+                output = _split_final_status(invocation, output)
+                with contextlib.suppress(Exception):
+                    span.set_attr("cost_usd", output.cost_usd)
+                    span.set_attr("input_tokens", output.input_tokens)
+                    span.set_attr("output_tokens", output.output_tokens)
+                    span.set_attr("model_used", output.model_used)
+                    if output.is_error:
+                        span.set_status_error(output.error_message or "CC session error")
+                returned = True
+                return output
+            except CCError as exc:
+                if observed is None:
+                    observed = exc
+                raise
+            finally:
+                _record_cc_identity(span, observed, returned)
 
     async def _run_streaming_inner(
         self,
@@ -3389,11 +3694,14 @@ class CCInvoker:
         )
 
         try:
-            scope_args = await _get_scope_args()
+            launch = await self._launch_args(invocation, args, env)
+            # Managed when a scope prefix wraps the CLI (always, for a peer).
+            baseline = await asyncio.to_thread(
+                oom.capture_baseline, managed=len(launch) > len(args)
+            )
             create = spawn_owned if invocation.confirm_cleanup else asyncio.create_subprocess_exec
             proc = await create(
-                *scope_args,
-                *args,
+                *launch,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -3459,6 +3767,7 @@ class CCInvoker:
         rate_limit_raw: dict | None = None
         timed_out = False
         terminated_after_result = False
+        evidence = None
         line_count = 0
         oversized_dropped = 0
         # Buffer overruns, which is NOT the same number. A physical line much
@@ -3617,6 +3926,25 @@ class CCInvoker:
 
                     event = StreamEvent.from_raw(event_raw)
 
+                    if event.event_type == "init":
+                        # The init event names the model that actually runs; it
+                        # must name the effort that was actually DISPATCHED too
+                        # (#5151). ``dispatched_effort`` is read off the CLI
+                        # args above: "n/a" when --effort was omitted for a
+                        # model that takes none, so the header's stored effort
+                        # must not ride along to that run. The relay reads it
+                        # back in ``set_running_model``.
+                        event = replace(
+                            event,
+                            raw={
+                                **(event.raw or {}),
+                                "effort": (
+                                    "" if dispatched_effort == "n/a"
+                                    else dispatched_effort
+                                ),
+                            },
+                        )
+
                     # Log CC version from init event (pure observability)
                     if etype == "system" and event_raw.get("subtype") == "init":
                         cc_version = event_raw.get("version", "unknown")
@@ -3669,6 +3997,11 @@ class CCInvoker:
 
                     if on_event:
                         await on_event(event)
+            if not terminated_after_result:
+                # EOF can precede the child watcher's returncode update. Wait
+                # passively, then freeze evidence BEFORE confirmed/survivor cleanup.
+                await reap_bounded(proc)
+                evidence = await asyncio.to_thread(oom.capture_finish, baseline, proc.returncode)
         except TimeoutError:
             timed_out = True
             logger.error(
@@ -3778,6 +4111,14 @@ class CCInvoker:
         if event_types:
             logger.info("CC stream events: %s", " → ".join(event_types))
 
+        if evidence is not None and evidence.correlated:
+            cause = (
+                CCRateLimitError("CC rate limited (stream event)", raw_event=rate_limit_raw)
+                if rate_limit_rejected(rate_limit_raw)
+                else self._classify_error(stderr_str, "".join(collected_text))
+            )
+            raise oom.attribute_error(evidence, cause)
+
         if timed_out:
             partial = "".join(collected_text)
             # A drop OUTRANKS the timeout, for the same reason it outranks the
@@ -3810,7 +4151,7 @@ class CCInvoker:
 
         if result_data is not None:
             output = self._parse_result_dict(result_data, invocation, elapsed)
-            output = await self._with_cost_semantics(output)
+            output = await self._with_cost_semantics(output, invocation) if invocation.peer_segment else await self._with_cost_semantics(output)
             # () is a real report ("the runtime watched and saw no tool_use"),
             # distinct from None ("nothing watched"). A `if tools_seen:` guard
             # here would silently downgrade the former to the latter on every
@@ -3871,7 +4212,7 @@ class CCInvoker:
                 await self._notify_status_change(err)
                 if oversized_dropped:
                     raise _unreplayable_after_drop(
-                        oversized_dropped, "CC reported an error result"
+                        oversized_dropped, "CC reported an error result", cc_session_id=err.cc_session_id,
                     ) from err
                 raise err
 
@@ -3954,6 +4295,9 @@ class CCInvoker:
                 oversized_dropped,
                 "NO result event arrived — the result line was almost certainly one of them",
             )
+
+        if invocation.peer_segment is not None and proc.returncode != 0:
+            raise CCProcessError("Contained peer exited without a result")
 
         # No result event — treat collected text as response (success path)
         output = CCOutput(

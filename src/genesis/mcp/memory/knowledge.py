@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from datetime import UTC, datetime
 
+from genesis.caller_context import caller_context
 from genesis.mcp.shared_paths import ingestion_input, probe_resume_file
 from genesis.memory import graph_expansion
 from genesis.memory.provenance import label_result_dicts, wrap_external_recall
@@ -16,7 +18,11 @@ from genesis.memory.reference_ops import (
     REFERENCE_PROJECT as _REFERENCE_PROJECT,
 )
 from genesis.memory.reference_ops import (
+    compose_body,
     delete_reference_entry,
+    display_name,
+    holds_secret,
+    reveal_meta,
 )
 from genesis.security import immunity_shadow
 from genesis.security.card_shapes import contains_card_number
@@ -304,6 +310,10 @@ async def _ingest_knowledge_unit(
     collection: str = "knowledge_base",
     memory_type: str = "knowledge",
     origin_class: str | None = None,
+    held_value: str | None = None,
+    held_detail: str | None = None,
+    entry_key: str | None = None,
+    report_name: bool = False,
 ) -> str:
     """MCP-side wrapper around :func:`ingest_knowledge_unit`.
 
@@ -311,6 +321,13 @@ async def _ingest_knowledge_unit(
     delegates to the pure-Python helper in ``genesis.memory.knowledge_ingest``.
     Keeps the MCP dispatch surface thin so the same ingestion pipeline can
     run from non-MCP contexts (e.g. the extraction_job reference extractor).
+
+    Returns the unit id. With ``report_name`` (``reference_store`` only: the
+    ``knowledge_ingest`` tool promises a bare unit id), when a credential's
+    searchable name differs from the identifier asked for (an identifier that
+    carried its value is masked, a long one capped, a missing one named),
+    `` (stored as: <name>)`` follows it, so the caller can find the entry
+    again. The key itself is never in the reply.
     """
     memory_mod = _memory_mod()
     memory_mod._require_init()
@@ -320,7 +337,7 @@ async def _ingest_knowledge_unit(
 
     from genesis.memory.knowledge_ingest import ingest_knowledge_unit
 
-    return await ingest_knowledge_unit(
+    stored = await ingest_knowledge_unit(
         store=memory_mod._store,
         db=memory_mod._db,
         content=content,
@@ -336,7 +353,21 @@ async def _ingest_knowledge_unit(
         collection=collection,
         memory_type=memory_type,
         origin_class=origin_class,
+        held_value=held_value,
+        held_detail=held_detail,
+        entry_key=entry_key,
     )
+    stored_as = getattr(stored, "name", None)
+    candidates = getattr(stored, "candidates", ())
+    note = f" (new entry; the name also matches {', '.join(candidates)}: pass entry_key to update one)" if candidates else ""
+    if (
+        not report_name
+        or not holds_secret(project, domain)
+        or stored_as is None
+        or stored_as == concept
+    ):
+        return f"{stored}{note}" if note and report_name else stored
+    return f"{stored} (stored as: {stored_as}){note}"
 
 
 @mcp.tool()
@@ -500,6 +531,7 @@ async def reference_store(
     description: str,
     tags: list[str] | None = None,
     source: dict | None = None,
+    entry_key: str | None = None,
 ) -> str:
     """Store a persistent reference entry (credential, URL, IP, persona pointer, etc).
 
@@ -513,12 +545,20 @@ async def reference_store(
 
     ``identifier`` is the human-readable name (e.g. "ExampleForum
     login"). It becomes the unique key ``concept`` field — use the same
-    identifier across re-stores to get upsert semantics.
+    identifier across re-stores to get upsert semantics. A credential is
+    stored under an opaque key (``cred-...``) instead and found again by its
+    full name, compared without regard to case or spacing.
+
+    ``entry_key`` (credentials only): the key ``reference_lookup`` returned
+    for an entry. The write updates that entry and keeps the name it records
+    (``identifier`` is not used); a key no entry holds is refused. Text that
+    merely looks like a key, passed as ``identifier``, is a name.
 
     ``value`` is the raw value (password, URL string, IP address, file path,
-    etc.). Stored plaintext in the knowledge_units table, so an entry holding
-    a payment card number in any field is refused (the planned card vault
-    is tracked in #3172).
+    etc.). Stored plaintext (a credential's value and description are held
+    outside the search index: it is found by its identifier and tags, where
+    its value is masked), so an entry holding a payment card
+    number in any field is refused (card vault: #3172).
 
     ``description`` is REQUIRED. An IP without "what is this" or a credential
     without "what service" is useless 10 sessions later. Describes the
@@ -529,9 +569,11 @@ async def reference_store(
     added automatically.
 
     ``source`` is optional provenance (``session_id``, ``captured_via``,
-    ``captured_at``). Surfaced in the body for audit trails.
+    ``captured_at``). Shown in the body; held for credentials.
 
-    Returns the unit_id of the stored row.
+    Returns the stored row's unit_id, followed by
+    `` (stored as: <name>)`` when a credential's searchable name differs from
+    the identifier given (it carried its value and was masked, or was capped).
     """
     # The reference store keeps values in plaintext, so a payment card number
     # never goes in, whichever field carries it. The refusal does not echo it, and
@@ -551,6 +593,8 @@ async def reference_store(
             "reference_store: description is required — every reference "
             "entry needs context for future lookups"
         )
+    if entry_key is not None and kind != "credentials":
+        raise ValueError("reference_store: entry_key is only for credentials")
     if not identifier or not identifier.strip():
         raise ValueError("reference_store: identifier is required")
     if not value or not value.strip():
@@ -609,6 +653,11 @@ async def reference_store(
         collection="episodic_memory",
         memory_type="episodic",
         origin_class=session_origin_from_env(),
+        # A credential's value and description, as given: held out whole, so a
+        # multi-line value is never split by how its lines look (#2426).
+        **({"held_value": value, "held_detail": description} if kind == "credentials" else {}),
+        entry_key=entry_key,
+        report_name=True,
     )
     return unit_id
 
@@ -628,13 +677,29 @@ async def _log_credential_access(
     memory_mod = _memory_mod()
     assert memory_mod._db is not None
     now_iso = datetime.now(UTC).isoformat()
+    # Stamped here, from the server's own caller context, so a caller cannot
+    # claim another client through ``accessor_context``.
+    client = caller_context().profile
     try:
-        await memory_mod._db.executemany(
-            "INSERT INTO credential_access_log "
-            "(unit_id, accessor_context, accessed_at, query_match_score) "
-            "VALUES (?, ?, ?, ?)",
-            [(uid, accessor_context, now_iso, query_match_score) for uid in unit_ids],
-        )
+        try:
+            await memory_mod._db.executemany(
+                "INSERT INTO credential_access_log "
+                "(unit_id, accessor_context, accessed_at, query_match_score, client) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(uid, accessor_context, now_iso, query_match_score, client) for uid in unit_ids],
+            )
+        except sqlite3.OperationalError as exc:
+            # Code can reach an MCP process before the server restart that
+            # applies the column's migration; keep the audit row, lose the label.
+            if "no column named client" not in str(exc):
+                raise
+            logger.warning("credential_access_log has no client column yet; row kept without it")
+            await memory_mod._db.executemany(
+                "INSERT INTO credential_access_log "
+                "(unit_id, accessor_context, accessed_at, query_match_score) "
+                "VALUES (?, ?, ?, ?)",
+                [(uid, accessor_context, now_iso, query_match_score) for uid in unit_ids],
+            )
         await memory_mod._db.commit()
     except Exception:
         logger.warning(
@@ -679,9 +744,11 @@ async def reference_lookup(
     Recorded in ``credential_access_log`` for any credentials-kind entry
     that matches, so we keep an audit trail of sensitive lookups.
 
-    Returns a list of dicts: ``{unit_id, concept, body, domain, tags,
+    Returns a list of dicts: ``{unit_id, concept, name, body, domain, tags,
     confidence, source_doc, ingested_at, origin}`` where ``origin`` is
-    ``"vector"``, ``"fts"``, or ``"both"``. When a credentials-kind entry
+    ``"vector"``, ``"fts"``, or ``"both"``. ``name`` is the entry's searchable
+    name; a credential's ``concept`` is its opaque key, which
+    ``reference_store(entry_key=...)`` takes. When a credentials-kind entry
     surfaces, an audit row is written to ``credential_access_log``.
     """
     memory_mod = _memory_mod()
@@ -778,19 +845,29 @@ async def reference_lookup(
             continue
         if domain_filter and row.get("domain") != domain_filter:
             continue
-        full_rows.append(
-            {
-                "unit_id": row["id"],
-                "concept": row["concept"],
-                "body": row["body"],
-                "domain": row["domain"],
-                "tags": row["tags"],
-                "confidence": row["confidence"],
-                "source_doc": row["source_doc"],
-                "ingested_at": row["ingested_at"],
-                "origin": info["origin"],
-            }
-        )
+        # A credential's value is held out of the indexed body (#2426); this
+        # tool is where it is put back, and every credential row it returns is
+        # logged to credential_access_log below.
+        body, value_missing = await compose_body(memory_mod._db, row)
+        entry = {
+            "unit_id": row["id"],
+            "concept": row["concept"],
+            # A credential's searchable name (masked); its concept is the key.
+            "name": display_name(row),
+            "body": body,
+            "domain": row["domain"],
+            "tags": row["tags"],
+            "confidence": row["confidence"],
+            "source_doc": row["source_doc"],
+            "ingested_at": row["ingested_at"],
+            "origin": info["origin"],
+        }
+        if value_missing:
+            entry["value_missing"] = True
+        if holds_secret(_REFERENCE_PROJECT, row["domain"]):
+            # The caller metadata held with the value (#2426), put back here.
+            entry["meta"] = await reveal_meta(memory_mod._db, row)
+        full_rows.append(entry)
         if len(full_rows) >= limit:
             break
 
@@ -805,7 +882,11 @@ async def reference_lookup(
     # Audit trail: log access for any credentials-kind entry that surfaces,
     # regardless of whether it came from the vector or FTS path.
     credential_hits = [
-        row["unit_id"] for row in full_rows if row["domain"] == "reference.credentials"
+        # The same case-insensitive rule that decides whether a value is held
+        # out, so a row stored under another spelling is still logged.
+        row["unit_id"]
+        for row in full_rows
+        if holds_secret(_REFERENCE_PROJECT, row["domain"])
     ]
     if credential_hits:
         await _log_credential_access(

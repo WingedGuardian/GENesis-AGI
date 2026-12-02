@@ -280,7 +280,10 @@ Verify before any commit:
   and says so. `preflight` checks without running. It is not a way around the
   full-suite rule: test targets must still be named, and do not count on the
   full-suite guard to see inside the wrapper. Guide:
-  `docs/reference/resource-budget.md`.
+  `docs/reference/resource-budget.md`. An ad-hoc `systemd-run` launch must pass
+  `--collect` (or go through `genesis.hostmetrics run`, which does), because a
+  failed transient unit is otherwise never unloaded and they pile up in the
+  failed list.
 - **Deleting user or project data goes through the trash, not `rm`.** A file or
   directory you did not create in this session (memory and plans, config, a
   deliverable, notes) goes to `… -m genesis.trash put PATH --reason R`, which
@@ -303,7 +306,7 @@ Verify before any commit:
   block.
 - **Anything a hook prints to CC's context has a hard, measured ceiling**
   (CLAUDE.md "Hook Output Persistence"). The SessionStart injection is therefore
-  four `--part` entries with per-part budgets, CI ceilings on every tracked
+  five `--part` entries with per-part budgets, CI ceilings on every tracked
   identity file (`tests/test_scripts/test_context_injection_budget.py`), and a
   watcher over the harness's own filings. Adding protocol text to an identity
   file is a budget decision: put DETAIL in a reference doc and a pointer in the

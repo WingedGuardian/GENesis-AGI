@@ -16,6 +16,7 @@ from genesis.cc.context_injector import ContextInjector
 from genesis.cc.exceptions import (
     CCError,
     CCMCPError,
+    CCMemoryPressureError,
     CCNetworkOfflineError,
     CCQuotaExhaustedError,
     CCRateLimitError,
@@ -41,6 +42,7 @@ from genesis.cc.types import (
     StreamEvent,
     is_owner_attended_channel,
     model_name_supports_effort,
+    model_supports_effort,
     origin_delivery_supported,
     session_origin_for_channel,
     task_detected_origin,
@@ -138,6 +140,8 @@ _CAPPED_AFTER_TOOLS_NOTICE = (
 
 
 def _replay_notice(exc: CCReplayUnsafeError) -> str:
+    if isinstance(exc, CCMemoryPressureError):
+        return str(exc)
     if isinstance(exc, CCStreamTruncatedError):
         return _TRUNCATION_NOTICE
     return (
@@ -150,6 +154,52 @@ def _replay_notice(exc: CCReplayUnsafeError) -> str:
 #: Every contingency reply opens with this. Imported by the Telegram handler,
 #: which must not stack the home model's `[Model / Effort]` prefix above it.
 CONTINGENCY_HEADER_PREFIX = "[Contingency mode"
+
+#: Replies the loop writes itself rather than a model: the Telegram relay header
+#: names a model, so these carry none. Prefixes, because some interpolate an error.
+#: The settings confirmation is matched whole instead (``is_non_model_reply``).
+NON_MODEL_REPLY_PREFIXES = (
+    CONTINGENCY_HEADER_PREFIX,  # carries its own [Contingency mode via ...] label
+    "[Genesis ",  # timeout and error replies
+    "[MCP error",
+    "[Rate limit reached",  # rate_limit_park.resume_copy
+    "\u26a0\ufe0f Genesis ",  # _TRUNCATION_NOTICE, _CAPPED_AFTER_TOOLS_NOTICE
+    "\u26a0\ufe0f This attempt ",  # _replay_notice, incl. the memory-pressure kill
+)
+_MODEL_WORDS = "|".join(re.escape(m.value.title()) for m in CCModel)
+_EFFORT_WORDS = "|".join(re.escape(e.value) for e in EffortLevel)
+#: Exactly what ``_settings_confirmation`` writes, so a model answer that only
+#: starts with "Model: " or "Effort: " keeps its header.
+_SETTINGS_CONFIRMATION = re.compile(
+    rf"Model: (?:{_MODEL_WORDS})(?: \| Effort: (?:{_EFFORT_WORDS}))?"
+    rf"|Effort: (?:{_EFFORT_WORDS})|Settings unchanged\."
+)
+
+
+def _settings_confirmation(model: CCModel | None, effort: EffortLevel | None) -> str:
+    """The reply to an intent-only message (no CC run): what changed."""
+    parts = []
+    if model is not None:
+        parts.append(f"Model: {model.value.title()}")
+    if effort is not None:
+        parts.append(f"Effort: {effort.value}")
+    return " | ".join(parts) if parts else "Settings unchanged."
+
+
+def is_non_model_reply(text: str) -> bool:
+    """True for a reply the loop wrote itself, which carries no model header.
+
+    A notice can also start a LATER paragraph (#5151): ``final_reply`` puts
+    held model text in front of a loop notice, so the reply no longer starts
+    with it — but the notice is still the loop's, not the model's, and a
+    header over it would name a model that did not write it.
+    """
+    if _SETTINGS_CONFIRMATION.fullmatch(text):
+        return True
+    return any(
+        text.startswith(prefix) or f"\n\n{prefix}" in text
+        for prefix in NON_MODEL_REPLY_PREFIXES
+    )
 
 # Delimiters of the recap a FRESH turn carries in its system prompt. The home
 # CC session reads it there; `_try_contingency` lifts it OUT, because for the
@@ -287,6 +337,12 @@ _BG_RESEARCH_ROUTING = (
     "That background session runs to completion and delivers the finished outcome — "
     "success or failure — back to this exact conversation. Keep quick answers and short "
     "tool use inline as usual."
+    "\n\n## Answer first\n"
+    "The user is often waiting on the answer. When they ask for a specific fact (what "
+    "was said, what a value is, what happened when), read the obvious source and write "
+    "the direct answer before any further tool call. Then stop, or say what you are "
+    "still checking and continue briefly; anything long goes to the background lane "
+    "above. Do not hold the answer back to search wider or to polish it first."
 )
 
 
@@ -295,6 +351,13 @@ _BG_RESEARCH_ROUTING = (
 # describes the HOME model and effort, and the peer runs a different one — so
 # something has to be able to find it again after composition.
 _SESSION_CONTROL_HEADING = "\n\n## Changing your own model / effort\n"
+# Its own section so the strip below keeps it: it is true for whichever model
+# answers, a failover peer included (#3846).
+_REPLY_HEADER_BLOCK = (
+    "\n\n## Reply header\n"
+    "This channel prints the model/effort header itself: do not begin a reply "
+    "with a [model / effort] line."
+)
 
 
 def _strip_session_control_block(prompt: str | None) -> str | None:
@@ -310,7 +373,8 @@ def _strip_session_control_block(prompt: str | None) -> str | None:
     Bounded by the NEXT top-level section, or the end of the prompt. Verified
     against the builder's output: the block is exactly one `## ` heading plus
     one paragraph and contains no nested section, so the next `\\n\\n## ` is
-    always the start of a different fragment.
+    always the start of a different fragment. The builder appends
+    ``_REPLY_HEADER_BLOCK`` as that next fragment, so it survives on purpose.
     """
     if not prompt or _SESSION_CONTROL_HEADING not in prompt:
         return prompt
@@ -412,7 +476,38 @@ def _session_control_block(
         "the belief that you cannot. If it is absent from this session, or "
         "returns an error, report that verbatim rather than a change that did "
         "not happen."
+        + _REPLY_HEADER_BLOCK
     )
+
+
+def _dispatched_effort(model: CCModel, effort: EffortLevel) -> EffortLevel | str:
+    """The effort a run actually runs with: "" for a model that takes none.
+
+    The invoker omits --effort for such a model, so the announced header must
+    not name the stored effort — the run never used it (#5151).
+    """
+    return effort if model_supports_effort(model) else ""
+
+
+async def _announce_session_opened(
+    on_event: Callable[[StreamEvent], Awaitable[None]] | None,
+    model: CCModel | str,
+    effort: EffortLevel | str,
+) -> None:
+    """Tell the caller this run OPENS a CC session rather than resuming one,
+    or hands the turn to a failover peer.
+
+    Telegram prints its own model/effort header on such a reply, because the
+    session is told not to write one. Callers that do not know the event ignore it.
+
+    ``effort`` is the effort actually dispatched — "" when the model takes
+    none — so the header never names an effort the run did not use (#5151).
+    """
+    if on_event:
+        await on_event(StreamEvent(
+            event_type="session_opened",
+            raw={"model": str(model), "effort": str(effort)},
+        ))
 
 
 def _apply_research_routing(system_prompt: str | None, channel) -> str | None:
@@ -575,9 +670,7 @@ class ConversationLoop:
         model = intent.model_override or (
             CCModel(session["model"]) if session and session.get("model") else self._default_model
         )
-        effort = intent.effort_override or (
-            EffortLevel(session["effort"]) if session and session.get("effort") else self._default_effort
-        )
+        effort = self._resolve_effort(intent, model, session, channel)
 
         # Get or create session, persist any model/effort changes
         session = await self._session_mgr.get_or_create_foreground(
@@ -597,7 +690,10 @@ class ConversationLoop:
         chat_ref = str(chat_id) if chat_id else user_id.replace("tg-", "")
 
         async with self._get_lock(session["id"]):
-            await self._persist_overrides(session, model, effort)
+            session, model, effort = await self._resolve_under_lock(session, intent, channel)
+            effort = await self._persist_overrides(
+                session, model, effort, effort_explicit=bool(intent.effort_override),
+            )
 
             # First message: full system prompt, no resume
             # Subsequent: resume with cc_session_id, no system prompt
@@ -899,9 +995,7 @@ class ConversationLoop:
         model = intent.model_override or (
             CCModel(session["model"]) if session and session.get("model") else self._default_model
         )
-        effort = intent.effort_override or (
-            EffortLevel(session["effort"]) if session and session.get("effort") else self._default_effort
-        )
+        effort = self._resolve_effort(intent, model, session, channel)
 
         session = await self._session_mgr.get_or_create_foreground(
             user_id=user_id, channel=channel, model=model, effort=effort,
@@ -917,10 +1011,13 @@ class ConversationLoop:
         chat_ref = str(chat_id) if chat_id else user_id.replace("tg-", "")
 
         async with self._get_lock(session["id"]):
+            session, model, effort = await self._resolve_under_lock(session, intent, channel)
             # Capture old values before persisting overrides (for change feedback)
             old_model = session.get("model")
             old_effort = session.get("effort")
-            await self._persist_overrides(session, model, effort)
+            effort = await self._persist_overrides(
+                session, model, effort, effort_explicit=bool(intent.effort_override),
+            )
 
             # Emit immediate feedback on model/effort changes
             if on_event:
@@ -939,12 +1036,10 @@ class ConversationLoop:
             # no remaining text) — persist overrides and return confirmation
             # without invoking CC subprocess.
             if intent.intent_only:
-                parts = []
-                if str(model) != old_model:
-                    parts.append(f"Model: {model.value.title()}")
-                if str(effort) != old_effort:
-                    parts.append(f"Effort: {effort.value}")
-                return " | ".join(parts) if parts else "Settings unchanged."
+                return _settings_confirmation(
+                    model if str(model) != old_model else None,
+                    effort if str(effort) != old_effort else None,
+                )
 
             # Session recovery detection: if session was reset or this is
             # a fresh session (no cc_session_id) with recent message history,
@@ -1385,6 +1480,8 @@ class ConversationLoop:
         on_event: Callable[[StreamEvent], Awaitable[None]] | None,
     ) -> tuple[Any, dict]:
         """Streaming variant of _try_invoke with resume-failure recovery."""
+        if not was_resume:
+            await _announce_session_opened(on_event, model, _dispatched_effort(model, effort))
         try:
             output = await self._invoker.run_streaming(invocation, on_event=on_event)
             return output, session
@@ -1420,6 +1517,7 @@ class ConversationLoop:
                 session_id=session["id"], session_key=invocation.session_key,
                 channel=channel,
             )
+            await _announce_session_opened(on_event, model, _dispatched_effort(model, effort))
             output = await self._invoker.run_streaming(fresh_inv, on_event=on_event)
             return output, session
 
@@ -1575,6 +1673,15 @@ class ConversationLoop:
         next three lines, and predicting it before the loop got it wrong for a
         non-matching peer and for the retry (both measured)."""
         inv = peer_inv  # fresh by default (failover_invocations set resume=None)
+        # A different model answers from here, even on a sticky resume, so the
+        # reply gets a header naming it (the peer is told not to write one); the
+        # peer's init event then names the exact model.
+        if on_event is not None:
+            await _announce_session_opened(
+                on_event,
+                peer_inv.model_id_override or peer_name,
+                _dispatched_effort(peer_inv.model, peer_inv.effort),
+            )
         if (
             sticky
             and sticky.get("roster_model") == peer_name
@@ -1845,6 +1952,8 @@ class ConversationLoop:
                     await record_fallback(self._db, peer_name,
                                           peer_inv.model_id_override or str(peer_inv.model),
                                           success=False)
+                    if isinstance(unsafe, CCMemoryPressureError):
+                        return _replay_notice(unsafe)
                     if unsafe.__cause__ is not None:
                         await _record_peer(peer_availability.note_failure, peer_name, unsafe.__cause__)
                     # The SAME hazard as the re-run inside `_run_failover_peer`,
@@ -1863,8 +1972,8 @@ class ConversationLoop:
                     # the peer refusing, and `note_failure` would decline it as
                     # evidence anyway.
                     logger.warning(
-                        "failover peer %s lost its answer to an over-limit stream "
-                        "line — abandoning failover rather than replaying the "
+                        "failover peer %s stopped after potentially completed "
+                        "work — abandoning failover rather than replaying the "
                         "prompt on another peer",
                         peer_name, exc_info=True,
                     )
@@ -2017,20 +2126,82 @@ class ConversationLoop:
         )
         return new_session
 
+    def _resolve_effort(self, intent, model: CCModel, session, channel) -> EffortLevel:
+        """Explicit effort > the channel's per-model default on a model switch (#4854)
+        > the session's stored effort > the config default."""
+        if intent.effort_override:
+            return intent.effort_override
+        switching = intent.model_override and (
+            not session or session.get("model") != str(model)
+        )
+        if switching:
+            try:
+                from genesis.channels.config import default_effort_for_model
+
+                per_model = default_effort_for_model(str(channel), str(model))
+            except Exception:
+                logger.warning("Per-model effort lookup failed", exc_info=True)
+                per_model = None
+            if per_model:
+                return per_model
+        if session and session.get("effort"):
+            return EffortLevel(session["effort"])
+        return self._default_effort
+
+    async def _resolve_under_lock(
+        self, session: dict, intent, channel,
+    ) -> tuple[dict, CCModel, EffortLevel]:
+        """Re-read the session row once the session lock is held, and resolve the
+        turn's model and effort from that one read.
+
+        ``session`` was read before the lock, and ``/model``, ``/effort`` and
+        ``session_config`` write the row without it, so the snapshot may be stale.
+        Resolving both fields from the same fresh row keeps the turn's model and
+        effort a matching pair. A failed read keeps the snapshot."""
+        try:
+            fresh = await cc_sessions.get_by_id(self._db, session["id"]) or session
+        except Exception:
+            logger.warning("Session re-read under the lock failed", exc_info=True)
+            fresh = session
+        model = intent.model_override or (
+            CCModel(fresh["model"]) if fresh.get("model") else self._default_model
+        )
+        return fresh, model, self._resolve_effort(intent, model, fresh, channel)
+
     async def _persist_overrides(
-        self, session: dict, model: CCModel, effort: EffortLevel,
-    ) -> None:
-        """If model or effort changed from what the session stores, update DB."""
+        self, session: dict, model: CCModel, effort: EffortLevel, *, effort_explicit: bool,
+    ) -> EffortLevel:
+        """If model or effort changed from what the session stores, update DB.
+
+        Returns the effort the turn should run with. An explicit effort is always
+        written with a model change, so one that equals the stored effort is not
+        replaced by the per-model default (#4854). An inferred effort is never
+        written over a model change: ``session`` is a snapshot taken before the
+        session lock, so its effort may be stale, and the atomic model-only update
+        decides the effort from the row as it is. The turn then runs with the
+        effort that update stored, returned by the write itself. ``session`` is
+        the row read under the lock (``_resolve_under_lock``), so with nothing to
+        write the resolved effort is already the row's own. When the channel
+        configures a default for the new model, a real switch takes that default
+        even over an effort set while the switch waited: that effort was chosen
+        for the old model.
+        """
         new_model = str(model) if str(model) != session.get("model") else None
-        new_effort = str(effort) if str(effort) != session.get("effort") else None
-        if new_model or new_effort:
-            await cc_sessions.update_model_effort(
-                self._db, session["id"], model=new_model, effort=new_effort,
-            )
-            logger.info(
-                "Session %s updated: model=%s effort=%s",
-                session["id"][:8], model, effort,
-            )
+        if effort_explicit:
+            new_effort = str(effort) if new_model or str(effort) != session.get("effort") else None
+        else:
+            new_effort = None  # an inferred effort is never written; the row keeps its own
+        if not (new_model or new_effort):
+            return effort
+        stored = await cc_sessions.apply_model_effort(
+            self._db, session["id"], model=new_model, effort=new_effort,
+        )
+        applied = EffortLevel(stored) if stored else effort
+        logger.info(
+            "Session %s updated: model=%s effort=%s",
+            session["id"][:8], model, applied,
+        )
+        return applied
 
     async def _build_topic_context(self, thread_id: str) -> str | None:
         """Build topic-specific context for the conversation system prompt.
@@ -2290,6 +2461,9 @@ class ConversationLoop:
                 chat_id,
                 thread_id=int(thread_id) if thread_id else None,
                 limit=self.RECOVERY_CONTEXT_MESSAGES,
+                # Interim progress rows are narration around the turn, not its
+                # answer; leaving them out keeps the budget on the turns (#4849).
+                exclude_senders=("genesis-progress",),
             )
             if not messages:
                 return ""
@@ -2400,6 +2574,8 @@ class ConversationLoop:
         replay, which is the hazard itself. A truncated turn degrades or says
         so; it never queues itself for a re-run.
         """
+        if isinstance(exc, CCMemoryPressureError):
+            return _replay_notice(exc)
         self._fire_failure_detection(
             "stream_truncated" if isinstance(exc, CCStreamTruncatedError) else "replay_unsafe"
         )
