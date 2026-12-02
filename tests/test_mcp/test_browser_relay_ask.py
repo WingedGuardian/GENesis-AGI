@@ -14,7 +14,9 @@ import pytest
 
 from genesis.caller_context import CallerContext, request_caller
 from genesis.mcp.health import browser
+from genesis.payments import release_client
 
+_REAL_REQUEST_ACTION = release_client.request_action  # before the rig fakes it
 RELAYED = CallerContext(owner_relay=True, relay_peer="muse")
 HOST = "shop.example"
 
@@ -33,6 +35,8 @@ class FakeVault:
         self._open: dict | None = None
 
     async def request_action(self, host, title, label, action, *, focus=False, relay_peer=None):
+        if not host:
+            return {"ok": False, "error": "bad host"}
         binding = (host, action, label, focus)
         if self._open is not None and self._open["binding"] == binding:
             return {"ok": True, "nonce": self._open["nonce"], "attached": True}
@@ -585,3 +589,108 @@ async def test_the_keep_alive_touches_only_the_page_that_asked(rig, monkeypatch)
     with request_caller(RELAYED):
         await browser.browser_click("#go")
     assert moved == [], "the page that asked is no longer driven: nothing is touched"
+
+
+# -- Codex round 1 ------------------------------------------------------------
+
+
+async def test_long_page_text_is_cut_so_the_ask_fits_the_vaults_line(rig, monkeypatch):
+    """The vault reads one line of at most 4096 bytes: a long title or label
+    still reaches the owner, and the consume carries the same cut label."""
+    import json
+
+    from genesis.payments import vault_service
+
+    vault, click, _fill, use = rig
+    label = "Buy now " + "\U0001f6d2" * 5000  # each escapes to 12 bytes of JSON
+    long_host = "a" * 63 + "." + "b" * 63 + "." + "c" * 63 + "." + "d" * 56 + ".shop"
+    page = use(_page(label=label, focused=label, title="\U0001f6d2" * 5000))
+    page.url = f"https://{long_host}/checkout"
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result == {"clicked": "#go"}
+    (sent,) = vault.requests
+    assert len(sent["label"]) == len(sent["title"]) == browser._RELAY_TEXT_CHARS
+    assert sent["host"] == long_host and len(long_host) == 253
+    wire = []  # the real client's request line, as release_client._ask writes it
+
+    async def ask(payload, *_a):
+        wire.append((json.dumps(payload) + "\n").encode())
+        return {"ok": True}
+
+    monkeypatch.setattr(release_client, "_ask", ask)
+    peer = "m" * 64  # the longest peer id identifier() admits
+    await _REAL_REQUEST_ACTION(
+        sent["host"], sent["title"], sent["label"], "fill_enter", focus=True, relay_peer=peer
+    )
+    assert len(wire[0]) <= vault_service._MAX_REQUEST, len(wire[0])
+    assert vault.consumes == [("n1", long_host, sent["label"], "click", False)]
+    click.assert_awaited_once()
+
+
+@pytest.mark.parametrize("host", ["a" * 250 + ".shop", "bücher.shop"])
+async def test_a_host_the_vault_cannot_take_is_refused(rig, host):
+    vault, click, _fill, use = rig
+    page = use(_page())
+    page.url = f"https://{host}/checkout"
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_refused"  # the vault refuses it: bad host
+    click.assert_not_awaited()
+
+
+async def test_a_page_that_closes_during_the_hold_ends_its_ask(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    page = use(_page())
+    vault.outcome = "pending"
+    monkeypatch.setattr(browser, "_RELAY_HOLD_S", 5.0)
+
+    async def close_popup():
+        page.is_closed.return_value = True
+
+    vault.during_hold = close_popup
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_refused"
+    assert vault.cancels == ["n1"]
+    assert browser._relay_open == {}
+    click.assert_not_awaited()
+
+
+async def test_a_new_ask_first_ends_an_earlier_ask_whose_page_has_closed(rig, monkeypatch):
+    vault, _click, _fill, use = rig
+    gone = _page()
+    gone.is_closed.return_value = True
+    browser._relay_open["n0"] = gone
+    use(_page())
+    with request_caller(RELAYED):
+        await browser.browser_click("#go")
+    assert vault.cancels == ["n0"]
+    assert "n0" not in browser._relay_open
+
+
+async def test_a_padded_label_is_collapsed_before_the_cut(rig):
+    vault, _click, _fill, use = rig
+    label = "\n" + " " * 300 + "Place   order\n" + " " * 300
+    use(_page(label=label, focused=label))
+    with request_caller(RELAYED):
+        await browser.browser_click("#go")
+    assert vault.requests[0]["label"] == "Place order"
+    assert vault.consumes[0][2] == "Place order"
+
+
+async def test_an_ask_whose_cancel_fails_stays_tracked_for_the_next_sweep(rig, monkeypatch):
+    vault, _click, _fill, _use = rig
+    gone = _page()
+    gone.is_closed.return_value = True
+    browser._relay_open["n0"] = gone
+    monkeypatch.setattr(
+        browser.release_client,
+        "cancel_action",
+        AsyncMock(side_effect=browser.release_client.ReleaseClientError("down")),
+    )
+    await browser._cancel_open_relay_asks()
+    assert "n0" in browser._relay_open
+    monkeypatch.setattr(browser.release_client, "cancel_action", vault.cancel_action)
+    await browser._cancel_open_relay_asks()
+    assert vault.cancels == ["n0"] and "n0" not in browser._relay_open

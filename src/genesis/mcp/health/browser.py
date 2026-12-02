@@ -4122,6 +4122,10 @@ class _RelayApproval:
         self.binding: tuple | None = None  # (host, action, label, focus), once consumed
 
 
+def _relay_text(text) -> str:
+    return " ".join(str(text or "").split())[:_RELAY_TEXT_CHARS]
+
+
 def _relay_binding(page, label: str, action: str, focus: bool) -> tuple:
     return (_relay_host(page), action, " ".join(label.split()), focus)
 
@@ -4132,15 +4136,23 @@ _relay_approval: contextvars.ContextVar[_RelayApproval | None] = contextvars.Con
 # Nonces asked here and not seen to end, with the page each asked on: ended
 # (action_cancel) when that page is gone, after any browser layer closes.
 _relay_open: dict[str, object] = {}
+# Page text sent to the vault, cut here: the vault reads one request line of at
+# most 4096 bytes (vault_service._MAX_REQUEST) and shows 80 cleaned characters.
+# Two strings of 120, each character escaped to at most 12 bytes of JSON, plus a
+# 253-byte host stay under it. The ask and the consume cut alike, after collapsing
+# whitespace (a nested button's label carries its source indentation).
+_RELAY_TEXT_CHARS = 120
+_RELAY_HOST_CHARS = 253  # a DNS name's limit; a longer one is sent empty and refused
 
 
 def _relay_host(page) -> str:
     from urllib.parse import urlsplit
 
     try:
-        return urlsplit(page.url).hostname or ""  # lowercased, no port
+        host = urlsplit(page.url).hostname or ""  # lowercased, no port
     except Exception:
         return ""
+    return host if host.isascii() and len(host) <= _RELAY_HOST_CHARS else ""
 
 
 async def _relay_gate(page, label, action: str, refusal: dict, *, focus: bool = False) -> dict | None:
@@ -4150,7 +4162,7 @@ async def _relay_gate(page, label, action: str, refusal: dict, *, focus: bool = 
     action and label it reads now (a mismatch spends it). Otherwise the
     refusal, with the ask attached while relay_purchase_approval is on.
     """
-    label = str(label or "")
+    label = _relay_text(label)
     approval = _relay_approval.get()
     if approval is not None and not approval.used:
         approval.used = True
@@ -4181,7 +4193,7 @@ async def _relay_gate(page, label, action: str, refusal: dict, *, focus: bool = 
         title = await asyncio.wait_for(page.title(), timeout=3.0)
     except Exception:
         title = ""
-    ask = {"host": _relay_host(page), "title": str(title or ""), "label": label}
+    ask = {"host": _relay_host(page), "title": _relay_text(title), "label": label}
     return {**refusal, "_relay_ask": {**ask, "action": action, "focus": focus}}
 
 
@@ -4194,6 +4206,11 @@ async def _relay_hold(nonce: str, ctx, page=None) -> str:
     fails, step = 0, 0
     while True:
         _touch()
+        if page is not None and _page_gone(page):
+            # The page that asked is gone (a popup closed): its ask ends now, so
+            # it cannot hold the one open slot against the next purchase.
+            await _end_relay_ask(nonce)
+            return "cancelled"
         try:
             state = (await release_client.action_status(nonce)).get("state")
             fails = 0
@@ -4234,6 +4251,7 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
     ask = result.pop("_relay_ask", None) if isinstance(result, dict) else None
     if ask is None:
         return result
+    await _cancel_open_relay_asks()  # an earlier ask whose page has closed since
     try:
         reply = await release_client.request_action(
             ask["host"],
@@ -4276,18 +4294,30 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
     return final
 
 
+def _page_gone(page) -> bool:
+    try:
+        return page is None or page.is_closed()
+    except Exception:
+        return True
+
+
 async def _cancel_open_relay_asks() -> None:
-    """A browser layer closed: the asks whose page is gone end (action_cancel),
-    best effort. An ask on a page still open is left to its session."""
+    """End the asks whose page is gone (action_cancel), best effort: after a
+    browser layer closes, and before a new ask. An ask on a page still open is
+    left to its session."""
     for nonce, page in list(_relay_open.items()):
-        try:
-            gone = page is None or page.is_closed()
-        except Exception:
-            gone = True
-        if gone:
-            _relay_open.pop(nonce, None)
-            with contextlib.suppress(Exception):
-                await release_client.cancel_action(nonce)
+        if _page_gone(page):
+            await _end_relay_ask(nonce)
+
+
+async def _end_relay_ask(nonce: str) -> None:
+    """action_cancel; the nonce stays tracked if the vault cannot be reached,
+    so the next sweep tries again."""
+    try:
+        await release_client.cancel_action(nonce)
+    except Exception:
+        return
+    _relay_open.pop(nonce, None)
 
 
 @_redacted
