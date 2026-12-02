@@ -1826,6 +1826,64 @@ class TestSpecCheck:
         done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
         assert done.returncode == 2 and "could not verify the spec check" in done.stderr
 
+    @pytest.mark.parametrize(
+        "body", ["Spec: x-design.md, y-design.md\n", "Spec: x-design.md\nSpec: y-design.md\n"]
+    )
+    def test_an_unverified_spec_named_second_still_holds(self, box, body):
+        """AM-3, PR #5248 round 1: a name a newer run left unverified is a reviewed name,
+        so naming it after a CLEAN spec owes it as naming it first does (no file needed)."""
+        folder = "~/.genesis/output/specs"
+        _agent(box, prompt=f"Review against {folder}/y-design.md", text="DONE", name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, body))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "y-design.md" in done.stderr, done.stderr
+
+    def test_a_reviewed_sibling_spec_shaped_like_a_report_is_owed(self, box):
+        """AM-3: a reviewed spec named `<X stem>.v2.md` on the Spec line is owed, not read
+        as X's report."""
+        v2 = NAMED.replace("x-design.md", "x-design.v2.md")
+        contra = CONTRA.replace("x-design.md", "x-design.v2.md")
+        _agent(box, prompt=v2, text=contra, name="agent-v")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-v", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md, x-design.v2.md\n"))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_contradiction_recorded_under_a_report_name_holds_its_spec(self, box):
+        """AM-3: a CONTRADICTS naming X's report is X's family, as its could-not-verify is."""
+        contra = CONTRA.replace("CONTRADICTS x-design.md", "CONTRADICTS x-design.analysis.md")
+        _agent(box, prompt=BOTH, text=contra, name="agent-r")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-r", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_body_naming_no_spec_owes_what_a_branch_naming_review_left(self, box):
+        """AM-2: an unverified name from a review naming this branch holds a no-spec
+        create too, though a newer review not naming the branch printed a verdict."""
+        _agent(box, prompt=HERE, text="DONE", name="agent-h")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-h", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
+    def test_an_unreadable_body_owes_what_a_branch_naming_review_left(self, box):
+        """AM-2: a malformed line from a review naming this branch holds a create whose
+        body cannot be read, though a newer non-naming review printed a valid verdict and
+        no run named a spec (so the unreadable-body refusal would not fire)."""
+        _agent(box, prompt="Review the branch feat/x.", text="Spec check: oops", name="agent-m")
+        _agent(box, prompt="Review the diff.", text="Spec check: NOT GIVEN", name="agent-n")
+        _ended(box, "agent-m", 1_000_000)
+        _ended(box, "agent-n", 1_000_001)
+        done = _srun(box, 'gh pr create --title "t" --body "$BODY"')
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
     def test_naming_another_spec_does_not_set_aside_a_contradiction_about_this_branch(self, box):
         """A CONTRADICTS from a review that named this branch holds the create even when
         the body names a different, CLEAN spec (a copied or mistaken Spec: line)."""
