@@ -75,3 +75,10 @@ context was not retained. Independent companion and scoped unpaired-result proof
 remain eligible; unsupported relationships stay unknown.
 See the [store and reader contract](../../src/genesis/transcript_analytics/README.md)
 for source selection, retention, reconciliation and snapshot details.
+
+`ingest --timer` exits 75 while waiting for the default Claude Code projects
+directory to appear on a first run. The analytics store must be absent or
+empty and its path must be inspectable. When a root binding or stored data is
+present, a missing projects directory remains an error. An inaccessible
+directory, dangling link, or missing nondefault projects directory also
+reports an error. Manual ingest always reports a missing projects directory.

@@ -1152,7 +1152,8 @@ PYEOF
         # Read-only: print the host body-schema JSON (system identity, storage
         # pool, virtualization stack + this container's limits.*). Consumed by
         # the container's infra_profile host-plane collector. No mutation, no
-        # secrets, no sudo.
+        # secrets. One read-only `sudo -n cat` of the container cgroup's io.max
+        # (cgroup_ops.read_io_max); -n never waits for a password.
         INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
         VENV_PY="$INSTALL_DIR/.venv/bin/python"
         if [ ! -x "$VENV_PY" ]; then

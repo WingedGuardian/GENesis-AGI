@@ -70,6 +70,10 @@ class ScrubberUnavailable(RuntimeError):
     """The secret scrubber cannot be loaded; refusing to write anything."""
 
 
+class FirstRunProjectsMissing(RuntimeError):
+    """The scheduled ingest is waiting for the first default projects directory."""
+
+
 class SourceIdentityConflict(ValueError):
     """A placement key cannot select two distinct full source identities."""
 
@@ -112,6 +116,28 @@ def _make_directory(path: Path):
         if directory.parent == directory:
             break
         _fsync_directory(directory.parent)
+
+
+def _nearest_existing(path: Path) -> tuple[Path, int]:
+    """Inspect a path or its nearest existing ancestor without following its link."""
+    while True:
+        try:
+            return path, path.lstat().st_mode
+        except FileNotFoundError:
+            if path == path.parent:
+                raise
+            path = path.parent
+
+
+def _fresh_store(data: Path) -> bool:
+    """Prove an empty real store or a path not yet created under a real directory."""
+    candidate, mode = _nearest_existing(data)
+    if not stat.S_ISDIR(mode):
+        return False
+    if candidate != data:
+        return True
+    with os.scandir(data) as entries:
+        return next(entries, None) is None
 
 
 def srckey(rel: str) -> str:
@@ -623,6 +649,7 @@ def ingest(
     since_days: float | None = None,
     lock_path: Path | None = None,
     adopt_projects_root: bool = False,
+    skip_missing_projects: bool = False,
 ) -> dict:
     if since_days is not None and (
         isinstance(since_days, bool)
@@ -649,6 +676,19 @@ def ingest(
     t0 = time.monotonic()
     cutoff = time.time() - since_days * 86400 if since_days else None
     with locks.writer(lock_path or DEFAULT_LOCK):
+        if skip_missing_projects:
+            try:
+                projects.lstat()
+            except FileNotFoundError:
+                # A missing leaf and a broken parent link both produce ENOENT.
+                parent, mode = _nearest_existing(projects.parent)
+                if stat.S_ISLNK(mode):
+                    mode = parent.stat().st_mode
+                if not stat.S_ISDIR(mode):
+                    raise NotADirectoryError(f"cannot use {parent} as a projects directory") from None
+                if _fresh_store(data):
+                    raise FirstRunProjectsMissing from None
+                raise
         _make_directory(data)
         os.chmod(data, 0o700)
         root = _projects_root(data, projects, adopt=adopt_projects_root)

@@ -736,7 +736,8 @@ gate works, its exemption categories, and the unit rules for size bounds:
   an issue handed to Devin, owe all nine. An issue OPENS with a plain-words
   summary of what is wrong or wanted, before its premise section: the form is
   supporting material, not the issue, and what it has no slot for is otherwise
-  lost.
+  lost. Its `## What happens` and `## Expected` sections are required too; the
+  filing gates refuse a body without them (`.claude/docs/premise-check.md`).
   In a plan or PR body, `1. Problem: as #<N>` stands for items 1 to 5 when that
   issue answers them; an issue writes its own.
 - **Rework is a contract with two sides.** A send-back's spec is

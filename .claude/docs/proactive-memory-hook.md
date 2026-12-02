@@ -116,7 +116,8 @@ anything, because it stopped before it could tell.
 fsync) delays the process exit until that I/O returns; the hook's own SQLite
 connections therefore run `synchronous=NORMAL` (no per-commit fsync under WAL,
 as the server does), but connections opened by shared CRUD code
-(`upsert_sync`, `touch_terminal_session_row_sync`) keep the default. A C call
+(`upsert_sync`, `register_terminal_session_sync`, `touch_terminal_session_row_sync`)
+keep the default. A C call
 that holds the GIL (a regex or JSON parse over a huge prompt) delays the timer.
 
 ## Observability

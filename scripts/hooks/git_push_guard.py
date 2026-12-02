@@ -8294,6 +8294,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_enforcement_commit.py",
             "scripts/review_enforcement_prompt.py",
             "scripts/review_invalidate_on_commit.py",
+            "scripts/structured_answer_capture.py",
             "scripts/surface_handoffs.py",
             "scripts/surface_open_prs.py",
             "scripts/surface_pr_updates.py",
@@ -17171,8 +17172,8 @@ def _first_push_needs_pr_text(branch: str) -> str:
         f"most 256 characters; otherwise it "
         f"fails after the push and leaves the branch with no PR. It may also "
         f"carry --no-maintainer-edit. Values must be literal: no `$`, backtick, "
-        f"backslash, `*`, `?`, `[`, `{{` or `~` anywhere in the create (put the "
-        f"body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
+        f"backslash, `*`, `?`, `[`, `{{`, `~`, a newline or a carriage return "
+        f"anywhere in the create (put the body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
         f"--milestone/-m or --project/-p: gh fails the whole create on a name it "
         f"cannot resolve, after the push — add them once the PR exists, with "
         f"`gh pr edit --add-label …` etc. Never --draft/-d, --web, --dry-run, "

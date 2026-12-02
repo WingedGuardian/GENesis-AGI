@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -19,6 +20,40 @@ def _deletion_window_any(monkeypatch):
     (test_deletion_window.py) delete this override and set the window
     explicitly."""
     monkeypatch.setenv("GUARDIAN_DELETION_WINDOW", "any")
+
+
+@pytest.fixture(autouse=True)
+def _no_incus_holder(monkeypatch):
+    """live_drop.hold starts `incus exec` into the container; no test runs
+    incus. Its client here is a local holder that takes no lock (update.lock
+    reads free to the hold); test_live_drop_hold.py drives the real resolver."""
+    from genesis.guardian import live_drop
+
+    async def _local(*_args, **kw):
+        return await asyncio.create_subprocess_exec(
+            "sh", "-c", "echo GENESIS_HOLD; exec head -c 1 >/dev/null", **kw
+        )
+
+    monkeypatch.setattr(live_drop, "_spawn", _local, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reread_still_fails(monkeypatch):
+    """The last-moment check reads its failed probes again (#5182); suites that
+    hand it a snapshot read Genesis as still down and not paused, and no test
+    runs a real probe or pause read. Tests of the re-read set them back."""
+    from genesis.guardian import check
+
+    async def _same(_config, snapshot):
+        return snapshot
+
+    async def _not_paused(_config):
+        from genesis.guardian.health_signals import PauseState
+
+        return PauseState(paused=False)
+
+    monkeypatch.setattr(check, "reread_failed", _same)
+    monkeypatch.setattr(check, "check_pause_state", _not_paused)  # its stand-down re-check
 
 
 @pytest.fixture(autouse=True)
