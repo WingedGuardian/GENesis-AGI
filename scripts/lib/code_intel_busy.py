@@ -26,6 +26,7 @@ PHASES = {
     "readiness",
     "inflight",
     "native",
+    "owner-loss",
     "pending-list",
     "claim",
     "disabled-claim",
@@ -54,8 +55,8 @@ def _interval(value):
         raise ValueError("invalid observation interval")
 
 
-def _identity(kind, interval):
-    raw = json.dumps([kind, interval], sort_keys=True).encode()
+def _identity(kind, evidence):
+    raw = json.dumps([kind, evidence], sort_keys=True).encode()
     return "code-intel-busy:" + hashlib.sha256(raw).hexdigest()
 
 
@@ -336,6 +337,8 @@ def _enqueue(captured, kind, item, snapshot):
     )
     base = Path(os.environ.get("GENESIS_HOME") or str(Path.home() / ".genesis")).expanduser()
     environment = dict(os.environ, GENESIS_ALERT_QUEUE_ROOT=str(base / "alerts/queue"))
+    # An older queued body can only acknowledge the aggregate it contains.
+    delivery_key = _identity(kind, item) if item["count"] > 1 else item["key"]
     command = [
         "/bin/bash",
         "--noprofile",
@@ -348,7 +351,7 @@ def _enqueue(captured, kind, item, snapshot):
         "code_intel",
         "Code-intel queue health",
         body,
-        item["key"],
+        delivery_key,
     ]
     # No pass_fds: the notifier receives neither fd8 nor the source capsule.
     # The coordinator owns the whole worker process group's deadline.

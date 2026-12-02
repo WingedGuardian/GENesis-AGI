@@ -259,6 +259,19 @@ def test_the_graph_projection_units_use_only_shared_tokens():
         )
 
 
+def test_analytics_timer_starts_the_supervised_cli_with_a_quoted_interpreter():
+    service = TEMPLATE_DIR / "genesis-transcript-analytics.service.template"
+    timer = TEMPLATE_DIR / "genesis-transcript-analytics.timer.template"
+    service_lines = service.read_text().splitlines()
+    assert (
+        'ExecStart="__VENV_EXEC__/bin/python" -m genesis transcripts ingest --timer'
+        in service_lines
+    )
+    assert "SuccessExitStatus=75" in service_lines
+    assert "UMask=0077" in service_lines
+    assert "OnCalendar=hourly" in timer.read_text().splitlines()
+
+
 #: The graph engine's own tokens: the four paths inside the version-tag copy
 #: the engine check places (three binaries and the copy's digest file). The
 #: version-pinned deps path token (`__FALKORDB_VERSION__`) is retired with the
@@ -376,6 +389,16 @@ def test_the_shared_inventory_lists_every_persistent_timer():
         "these Persistent=true timers are not in GENESIS_PERSISTENT_TIMERS, so "
         f"their schedule stamps survive an uninstall: {sorted(missing)}"
     )
+
+
+def test_queue_sweep_units_are_stopped_during_uninstall():
+    uninstall = (REPO / "scripts" / "uninstall.sh").read_text(encoding="utf-8")
+    start = uninstall.rindex("for unit in genesis-watchdog.timer genesis-watchdog.service")
+    end = uninstall.index("; do", start)
+    unit_loop = uninstall[start:end]
+
+    assert "genesis-pr-queue-sweep.timer" in unit_loop
+    assert "genesis-pr-queue-sweep.service" in unit_loop
 
 
 # NOT CHECKED HERE, deliberately: whether each persistent timer is also

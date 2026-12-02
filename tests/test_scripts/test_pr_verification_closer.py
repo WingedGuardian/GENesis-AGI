@@ -39,6 +39,12 @@ import pytest
 
 from genesis.session_awareness.pr_recording import PrMetadata
 from tests.conftest import private_module
+from tests.fixtures.verification_sources import (
+    MERGE_SHA,
+    simple_receipt,
+    stub_legacy_writer_review,
+    writer_source,
+)
 from tests.test_session_awareness.conftest import build_pr_verifications
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pr_verification.py"
@@ -47,9 +53,15 @@ _prv = private_module("pr_verification_under_test", _SCRIPT)
 REPO = "owner/repo"
 OTHER = "owner/fork"
 NOW = "2026-09-20T11:00:00+00:00"
-#: The PR's merge commit as the stubbed GitHub lookup reports it. Every document
-#: below names its first 12 characters, the form a validator usually copies.
-MERGE_SHA = "deadbeef1234" + "0" * 28
+#: The date every close in these tests is judged on: before EVENT_GAP's trigger, so a
+#: close may still store it as a recheck. The refusal of a due trigger is tested
+#: with its own dates below.
+CLOSE_DAY = datetime(2026, 11, 1, tzinfo=UTC).date()
+
+
+@pytest.fixture(autouse=True)
+def _close_before_the_fixture_dates(monkeypatch):
+    monkeypatch.setattr(_prv, "_today", lambda: CLOSE_DAY)
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +76,7 @@ def _no_real_github(monkeypatch):
 
     monkeypatch.setattr(_prv, "gh_pr_metadata", fake)
     from genesis.session_awareness import pr_tracking
+    stub_legacy_writer_review(monkeypatch)
     monkeypatch.setattr(pr_tracking, "public_receipt", lambda *a: "synthetic task covers concern")
     return calls
 
@@ -234,8 +247,11 @@ def test_unlinked_finding_saves_measurement_without_completing_tracking(tmp_path
 
 
 def test_pending_tracking_retains_measurement_before_close_only_e2e_gate(tmp_path, monkeypatch):
+    from genesis.session_awareness import pr_verification_sources
+
     _seed(tmp_path / "genesis.db")
     monkeypatch.setattr(_prv, "gh_pr_metadata", lambda *a: PrMetadata(MERGE_SHA, "E2E: run timer"))
+    monkeypatch.setattr(pr_verification_sources, "acquire_sources", lambda *a: pytest.fail("opened full sources"))
     doc = _doc(findings=[dict(summary="timer defect", disposition="not yet filed")])
     assert _run(tmp_path, doc, route=False) == 4
     assert _row(tmp_path / "genesis.db")["verdict"] == "pass-mechanical"
@@ -1337,14 +1353,22 @@ def test_print_schema_carries_no_progress_as_a_real_bool(capsys):
 
 
 def test_a_declared_no_progress_says_when_the_row_is_offered_again(tmp_path, capsys):
+    from tests.test_scripts.test_verification_readers import _w
+
     db = tmp_path / "genesis.db"
     _seed(db)
-    assert _run(tmp_path, _doc(gaps=[UNDONE_GAP], no_progress=True)) == 0
+    doc = simple_receipt(_with_tracking(_doc(gaps=[UNDONE_GAP], no_progress=True)))
+    assert _run(tmp_path, doc, route=False) == 0
     out = capsys.readouterr().out
     after = re.search(r"declared no progress: offered again after (\S+ \S+) UTC", out)
     assert after, out
-    last = datetime.fromisoformat(_row(db)["last_attempt_at"])
+    stored = _row(db)
+    assert json.loads(stored["evidence"])["completeness"]["evidence_sha256"] == doc["completeness"]["evidence_sha256"]
+    last = datetime.fromisoformat(stored["last_attempt_at"])
     assert after.group(1) == (last + timedelta(days=7)).astimezone(UTC).strftime("%Y-%m-%d %H:%M")
+    _w._print_verification_backlog(str(db))
+    backlog = capsys.readouterr().out
+    assert f"OPEN  {REPO}#7" in backlog and "ATTEMPTED 1x  not-yet-done" in backlog
     assert _candidates(db) == []
 
 
@@ -1479,11 +1503,13 @@ _REAL_METADATA = _prv.gh_pr_metadata
 @pytest.mark.parametrize("dry_run", [False, True])
 @pytest.mark.parametrize("target", ["claim", "gap"])
 def test_declared_e2e_mapping_allows_the_existing_close(tmp_path, monkeypatch, dry_run, target):
+    from genesis.session_awareness import pr_verification_sources
     db = tmp_path / "genesis.db"
     _seed(db)
     before = _row(db)
     step = "measure the next timer run"
     monkeypatch.setattr(_prv, "gh_pr_metadata", lambda *a: PrMetadata(MERGE_SHA, "E2E: " + step))
+    monkeypatch.setattr(pr_verification_sources, "acquire_sources", lambda *a: writer_source(*a, "E2E: " + step))
     doc = _doc(e2e=[{"step": step, target: 0}], gaps=[EVENT_GAP] if target == "gap" else [])
     assert _run(tmp_path, doc, *(["--dry-run"] if dry_run else [])) == 0
     stored = _row(db)
@@ -1500,10 +1526,12 @@ def test_missing_declared_e2e_coverage_refuses_without_writing(tmp_path, monkeyp
     import shutil
     import subprocess
 
+    from genesis.session_awareness import pr_verification_sources
     db = tmp_path / "genesis.db"
     _seed(db)
     before = _row(db)
     step = "restart the timer and measure its next scheduled run"
+    monkeypatch.setattr(pr_verification_sources, "acquire_sources", lambda *a: writer_source(*a, "E2E: " + step))
     monkeypatch.setattr(_prv, "gh_pr_metadata", _REAL_METADATA)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _Proc(
@@ -1606,3 +1634,47 @@ def test_gh_merge_commit_without_gh_installed_names_it(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     with pytest.raises(LookupError, match="not installed"):
         _REAL_GH(REPO, 7)
+
+
+def test_a_dry_run_prints_the_completeness_prompts_before_its_record(tmp_path, capsys):
+    db = tmp_path / "genesis.db"
+    _seed(db)
+    doc = _doc(gaps=[_gap("only CI ran it")])
+    assert _run(tmp_path, doc, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "pr_verification: check: gaps/0 is a method gap" in out
+    assert out.index("check:") < out.index("DRY RUN")
+
+
+def test_an_open_record_prints_the_prompts_too(tmp_path, capsys):
+    db = tmp_path / "genesis.db"
+    _seed(db)
+    doc = _doc_for("not-yet-done", gaps=[UNDONE_GAP, _gap("only CI ran it")])
+    assert _run(tmp_path, doc, "--note", "the test file is owed") == 0
+    assert "pr_verification: check: gaps/1 is a method gap" in capsys.readouterr().out
+    assert _row(db)["status"] == "open"
+
+
+@pytest.mark.parametrize("day", ["2026-11-02", "2026-11-03"])
+def test_a_close_with_a_date_gate_already_come_is_refused_and_writes_nothing(
+    tmp_path, capsys, monkeypatch, day
+):
+    db = tmp_path / "genesis.db"
+    _seed(db)
+    monkeypatch.setattr(_prv, "_today", lambda: datetime.fromisoformat(day).date())
+    assert _run(tmp_path, _doc(gaps=[EVENT_GAP])) == 2
+    err = capsys.readouterr().err
+    assert "gaps/0 (trigger 2026-11-02)" in err
+    assert _row(db)["status"] == "open", "nothing written"
+
+
+def test_a_passing_document_with_tracking_pending_is_recorded_not_refused(tmp_path, capsys, monkeypatch):
+    """The date refusal gates the effective close, as E2E coverage does: an attempt
+    that stays open because routing is pending records its measurement (exit 4)."""
+    db = tmp_path / "genesis.db"
+    _seed(db)
+    monkeypatch.setattr(_prv, "_today", lambda: datetime(2026, 11, 3, tzinfo=UTC).date())
+    doc = _doc(gaps=[EVENT_GAP], findings=[{"summary": "reachable defect", "disposition": "reported in chat"}])
+    assert _run(tmp_path, doc, route=False) == 4
+    assert "date has already come" not in capsys.readouterr().err
+    assert _row(db)["status"] == "open"

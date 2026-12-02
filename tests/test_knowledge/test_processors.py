@@ -4,10 +4,13 @@ from pathlib import Path
 
 import pytest
 
+from genesis.knowledge.processors.audio import AudioProcessor
 from genesis.knowledge.processors.base import ProcessedContent
+from genesis.knowledge.processors.image import ImageProcessor
 from genesis.knowledge.processors.pdf import PDFProcessor
 from genesis.knowledge.processors.registry import build_default_registry
 from genesis.knowledge.processors.text import TextProcessor
+from genesis.knowledge.processors.video import VideoProcessor
 from genesis.knowledge.processors.web import WebProcessor
 from genesis.knowledge.processors.youtube import YouTubeProcessor
 
@@ -70,6 +73,27 @@ async def test_pdf_processor_can_handle():
     assert processor.can_handle("document.pdf")
     assert processor.can_handle("DOCUMENT.PDF")
     assert not processor.can_handle("document.txt")
+
+
+async def test_audio_processor_can_handle():
+    processor = AudioProcessor()
+    assert processor.can_handle("song.mp3")
+    assert processor.can_handle("SONG.OGG")
+    assert not processor.can_handle("movie.mp4")
+
+
+async def test_image_processor_can_handle():
+    processor = ImageProcessor()
+    assert processor.can_handle("photo.png")
+    assert processor.can_handle("PHOTO.JPG")
+    assert not processor.can_handle("document.pdf")
+
+
+async def test_video_processor_can_handle():
+    processor = VideoProcessor()
+    assert processor.can_handle("movie.mp4")
+    assert processor.can_handle("MOVIE.MKV")
+    assert not processor.can_handle("song.mp3")
 
 
 # ─── WebProcessor ───────────────────────────────────────────────────────────

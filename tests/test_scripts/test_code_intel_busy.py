@@ -225,6 +225,40 @@ def test_lost_ack_replays_same_key_and_does_not_recount_interval(tmp_path, monke
     assert read(tmp_path)["pending"] == {}
 
 
+def test_delayed_ack_cannot_clear_a_newer_notice_body(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    captured = SimpleNamespace(
+        buffers={"scripts/lib/alert_queue.sh": (ROOT / "scripts/lib/alert_queue.sh").read_bytes()}
+    )
+    attempts = count()
+
+    def enqueue(kind, item, snapshot):
+        return busy._enqueue(captured, kind, item, f"{snapshot}\nAttempt {next(attempts)}")
+
+    def lose_ack(*args):
+        assert enqueue(*args)
+        return False
+
+    assert tick(tmp_path, 0, enqueue)
+    assert not tick(tmp_path, DUE, lose_ack)
+    first = read(tmp_path)["pending"]["prolonged_busy"]
+    assert not tick(tmp_path, DUE + 1, lambda *args: False, "nonbusy")
+    assert not tick(tmp_path, DUE + 2, lambda *args: False)
+    assert not tick(tmp_path, 2 * DUE + 2, lose_ack)
+    grown = read(tmp_path)["pending"]["prolonged_busy"]
+    assert grown["key"] == first["key"] and grown["count"] == 2
+    assert tick(tmp_path, 2 * DUE + 3, enqueue)
+    assert read(tmp_path)["pending"] == {}
+
+    notices = [
+        json.loads(path.read_text()) for path in (tmp_path / "alerts/queue").glob("*.json")
+    ]
+    assert len(notices) == 2
+    assert len({notice["dedupe_key"] for notice in notices}) == 2
+    revised = next(notice for notice in notices if "intervals represented: 2." in notice["body"])
+    assert json.dumps(grown["latest"], sort_keys=True) in revised["body"]
+
+
 def test_holder_snapshot_ignores_waiters_and_sanitizes_comm(tmp_path):
     directory = tmp_path / "index-requests"
     directory.mkdir()

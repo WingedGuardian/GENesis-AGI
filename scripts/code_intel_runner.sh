@@ -251,6 +251,15 @@ case "$reconcile_rc" in 0) ;;
     *) _log "native reconciliation failed — stopping tick without claiming new work"; exit 76 ;;
 esac
 
+reconcile_rc=0
+TICK_PHASE=owner-loss
+_marker reconcile-orphans >> "$LOG_FILE" 2>&1 || reconcile_rc=$?
+case "$reconcile_rc" in
+    0) ;;
+    75) TICK_OUTCOME=busy; _log "queue busy at owner-loss reconciliation — deferring"; exit 0 ;;
+    *) _log "owner-loss reconciliation failed — stopping tick without claiming new work"; exit 76 ;;
+esac
+
 list_rc=0
 TICK_PHASE=pending-list
 _queue_capture list-legs --nul || list_rc=$?

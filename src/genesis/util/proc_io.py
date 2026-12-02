@@ -22,6 +22,7 @@ import contextlib
 import os
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -85,6 +86,118 @@ def read_stat(pid: int) -> tuple[str, str, int, int, int] | None:
         return None
 
 
+# Tri-state reads for code that ACTS on the answer (the stop tools): a missing
+# entry is positive evidence the process is gone; any other failure is no
+# evidence of anything, and must never read as gone, stopped or empty.
+GONE = "gone"
+UNREADABLE = "unreadable"
+_PF_KTHREAD = 0x00200000  # include/linux/sched.h; ``flags`` is stat field 9
+
+
+@dataclass(frozen=True)
+class Stat:
+    """One read of ``/proc/<pid>/stat`` (fields counted after the LAST ``)``)."""
+
+    comm: str
+    state: str
+    ppid: int
+    pgid: int
+    flags: int
+    threads: int
+    starttime: int
+
+    @property
+    def exited(self) -> bool:
+        """Every thread has exited. A leader that exited while other threads
+        run also reads ``Z``, with more than one thread: that process is alive
+        and still holds its memory (MEASURED: Z, 2 threads, 216 MB resident in
+        its live task)."""
+        return self.state in ("Z", "X") and self.threads <= 1
+
+    @property
+    def kernel_thread(self) -> bool:
+        """From the PF_KTHREAD flag, never from an empty argv: a zombie leader
+        with live threads has an empty cmdline too."""
+        return bool(self.flags & _PF_KTHREAD)
+
+
+def probe_stat(pid: int) -> Stat | str:
+    """``Stat``, ``GONE`` (no such pid) or ``UNREADABLE`` (EACCES, EIO, malformed)."""
+    try:
+        raw = (Path(_PROC) / str(pid) / "stat").read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return GONE
+    except OSError:
+        return UNREADABLE
+    try:
+        comm = raw[raw.index("(") + 1 : raw.rindex(")")]
+        after = raw[raw.rindex(")") + 2 :].split()
+        return Stat(
+            comm=comm,
+            state=after[0],
+            ppid=int(after[1]),
+            pgid=int(after[2]),
+            flags=int(after[6]),
+            threads=int(after[17]),
+            starttime=int(after[19]),
+        )
+    except (ValueError, IndexError):
+        return UNREADABLE
+
+
+def _vm_kb(text: str) -> int | None:
+    """VmRSS + VmSwap in kB, or None when the status carries no VmRSS line."""
+    rss = swap = None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            rss = int(line.split()[1])
+        elif line.startswith("VmSwap:"):
+            swap = int(line.split()[1])
+    return None if rss is None else rss + (swap or 0)
+
+
+def held_kb(pid: int) -> int | str:
+    """The process's RAM + swap in kB, ``GONE`` or ``UNREADABLE``.
+
+    A leader that exited while other threads run carries no Vm lines in its own
+    status (MEASURED), so the figure is read from a live task's status, which
+    reports the whole process. A process with no task left that reports memory
+    holds none (0); so does a kernel thread, which has no Vm lines at all.
+    """
+    base = Path(_PROC) / str(pid)
+    try:
+        text = (base / "status").read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return GONE
+    except OSError:
+        return UNREADABLE
+    try:
+        own = _vm_kb(text)
+        if own is not None:
+            return own
+        try:
+            tids = os.listdir(base / "task")
+        except (FileNotFoundError, ProcessLookupError):
+            return GONE
+        except OSError:
+            return UNREADABLE
+        for tid in sorted(tids):
+            if tid == str(pid):
+                continue
+            try:
+                task = (base / "task" / tid / "status").read_bytes().decode("utf-8", "replace")
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # that thread exited meanwhile
+            except OSError:
+                return UNREADABLE
+            figure = _vm_kb(task)
+            if figure is not None:
+                return figure
+        return 0
+    except (ValueError, IndexError):
+        return UNREADABLE
+
+
 def read_starttime(pid: int) -> int | None:
     """The pid's start time (field 22 of ``/proc/<pid>/stat``, in clock ticks), or None.
 
@@ -110,7 +223,8 @@ def rank_by_io_rate(
 
     Returns ``(rates, readable, total_rate, churn)``: the top ``top_n`` entries
     (keys pid, comm, read_rate, write_rate, total_rate in bytes/s,
-    read_bytes_cumulative, write_bytes_cumulative); how many of ``pids`` had a
+    read_bytes_cumulative, write_bytes_cumulative, and starttime: the identity
+    the second sample read, None when unreadable); how many of ``pids`` had a
     readable first sample; the summed rate over ALL measured pids, not just the
     top ones (the denominator a reader needs: a stall with a small total was
     caused by something this caller cannot see); and ``churn`` =
@@ -133,6 +247,10 @@ def rank_by_io_rate(
         ranked, since neither a delta nor a from-zero measure is trustworthy and
         the Guardian acts on this ranking. Unreadable at both is treated as the
         same process (``stat`` is world-readable, so that is a gone or fake pid).
+        Each later counter read (the second sample's, and ``pid_source``'s) has
+        a start-time read on each side; when the two differ, the pid was reused
+        between them and the counters may be either process's, so the sample is
+        dropped (a first-sample pid counts as ``exited``).
     A rate divides by the time between that pid's two reads, measured, since a
     sleep under heavy I/O pressure overruns its request. ``time.sleep`` never
     returns early (PEP 475 retries it after a signal), so the measured time is
@@ -141,7 +259,7 @@ def rank_by_io_rate(
     churn = {"exited": 0, "started": 0}
     t0: dict[int, tuple[dict, float, int | None]] = {}
     for pid in pids:
-        # Start time BEFORE the counters here (after them at the second read):
+        # Start time BEFORE the counters here (on both sides at later reads):
         # a pid reused between the two reads then shows as a changed start time
         # instead of pairing one process's counters with the next one's identity.
         started_at = read_starttime(pid)
@@ -155,7 +273,9 @@ def rank_by_io_rate(
     begun = time.monotonic()
     time.sleep(sample_interval_s)
 
-    def _rate(pid: int, after: dict, before: dict | None, since: float) -> dict:
+    def _rate(
+        pid: int, after: dict, before: dict | None, since: float, started_at: int | None
+    ) -> dict:
         elapsed = max(time.monotonic() - since, sample_interval_s)
         delta_read = max(0, after["read_bytes"] - (before["read_bytes"] if before else 0))
         delta_write = max(0, after["write_bytes"] - (before["write_bytes"] if before else 0))
@@ -167,31 +287,37 @@ def rank_by_io_rate(
             "total_rate": (delta_read + delta_write) / elapsed,
             "read_bytes_cumulative": after["read_bytes"],
             "write_bytes_cumulative": after["write_bytes"],
+            "starttime": started_at,
         }
 
     rates: list[dict] = []
     for pid, (before, read_at, started_at) in t0.items():
+        read_before = read_starttime(pid)
         after = read_proc_io(pid)
         if after is None:
             churn["exited"] += 1  # its I/O in the interval is unreadable, not zero
             continue
         now_started_at = read_starttime(pid)
+        if now_started_at != read_before:
+            churn["exited"] += 1  # reused between the reads: whose counters is unknown
+            continue
         if now_started_at == started_at:
-            rates.append(_rate(pid, after, before, read_at))
+            rates.append(_rate(pid, after, before, read_at, now_started_at))
             continue
         churn["exited"] += 1  # the first process is gone; its pid was reused
         if started_at is not None and now_started_at is not None:
             churn["started"] += 1  # a new process, all of its I/O within the interval
-            rates.append(_rate(pid, after, None, begun))
+            rates.append(_rate(pid, after, None, begun, now_started_at))
     if pid_source is not None:
         known = set(pids)
         for pid in pid_source():
             if pid in known:
                 continue
+            started_at = read_starttime(pid)
             after = read_proc_io(pid)
-            if after is not None:
+            if after is not None and read_starttime(pid) == started_at:
                 churn["started"] += 1
-                rates.append(_rate(pid, after, None, begun))
+                rates.append(_rate(pid, after, None, begun, started_at))
 
     rates.sort(key=lambda x: x["total_rate"], reverse=True)
     return rates[:top_n], len(t0), sum(r["total_rate"] for r in rates), churn

@@ -41,6 +41,7 @@ def notice(consumer):
     [
         ("reconcile-inflight", "inflight"),
         ("reconcile-native", "native"),
+        ("reconcile-orphans", "owner-loss"),
         ("list-legs", "pending-list"),
         ("claim-native", "claim"),
         ("should-escalate", "escalation"),

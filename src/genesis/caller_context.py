@@ -21,6 +21,13 @@ it on every Claude Code child, and stdio MCP servers inherit it:
 - ``CLAUDECODE``: set by Claude Code in the shells and MCP servers it starts.
 - ``CODEX_THREAD_ID``: set by Codex in the shells it runs commands in (not in
   its MCP servers, which get a filtered environment).
+- ``GENESIS_OWNER_RELAY=1``: a session answering a same-owner peer that holds
+  the ``owner_relay`` grant. Read into :attr:`CallerContext.owner_relay`; the
+  browser tools refuse purchase-like controls for it.
+- ``GENESIS_BUILDER_KEY``: set by ``scripts/cc-slot.sh launch`` (its launch
+  mode lands in #4700) in a builder slot the board launcher started (the Build
+  move's key). Read into
+  :attr:`CallerContext.builder_key`; the builder guard keys on it.
 
 The last two feed :func:`client_kind`, a label for records, never a permission.
 
@@ -86,6 +93,8 @@ LEGACY_SESSION_ID_ENV = "CLAUDE_SESSION_ID"
 PROFILE_ENV = "GENESIS_CALLER_PROFILE"
 CLAUDE_CODE_ENV = "CLAUDECODE"
 CODEX_THREAD_ENV = "CODEX_THREAD_ID"
+BUILDER_KEY_ENV = "GENESIS_BUILDER_KEY"
+OWNER_RELAY_ENV = "GENESIS_OWNER_RELAY"
 
 IDENTITY_ENV_VARS = frozenset(
     {
@@ -98,6 +107,8 @@ IDENTITY_ENV_VARS = frozenset(
         PROFILE_ENV,
         CLAUDE_CODE_ENV,
         CODEX_THREAD_ENV,
+        BUILDER_KEY_ENV,
+        OWNER_RELAY_ENV,
     }
 )
 
@@ -132,6 +143,11 @@ class CallerContext:
     profile: str | None = None
     claude_code: str | None = None
     codex_thread: str | None = None
+    builder_key: str | None = None
+    # A relayed session: purchase-like browser controls are refused. False is
+    # the default so an explicit caller keeps its behaviour; a caller of
+    # unknown scope sets it (see _LOST_SCOPE_CALLER).
+    owner_relay: bool = False
 
     @property
     def unsupervised_dispatched(self) -> bool:
@@ -145,7 +161,7 @@ _REQUEST_CALLER: ContextVar[CallerContext | None] = ContextVar(
 _shared_service = False
 #: Work that lost its request scope. The literal is provenance's
 #: ``ORIGIN_EXTERNAL_UNTRUSTED``; provenance imports this module, so a test pins it.
-_LOST_SCOPE_CALLER = CallerContext(origin="external_untrusted")
+_LOST_SCOPE_CALLER = CallerContext(origin="external_untrusted", owner_relay=True)
 _warned_sites: set[tuple[str, int]] = set()
 
 
@@ -166,6 +182,7 @@ def enter_shared_service() -> None:
         os.environ.pop(name, None)
     os.environ[CC_SESSION_ENV] = "1"
     os.environ[SESSION_ORIGIN_ENV] = _LOST_SCOPE_CALLER.origin
+    os.environ[OWNER_RELAY_ENV] = "1"  # _LOST_SCOPE_CALLER.owner_relay
 
 
 def caller_context_from_env() -> CallerContext:
@@ -187,6 +204,8 @@ def caller_context_from_env() -> CallerContext:
         profile=env.get(PROFILE_ENV) or None,
         claude_code=env.get(CLAUDE_CODE_ENV),
         codex_thread=env.get(CODEX_THREAD_ENV),
+        builder_key=env.get(BUILDER_KEY_ENV),
+        owner_relay=env.get(OWNER_RELAY_ENV) == "1",
     )
 
 
@@ -283,12 +302,19 @@ def dispatched_child_env(base: Mapping[str, str] | None = None) -> dict[str, str
     what an unmarked session means everywhere else. The supervised marker is
     dropped: nobody watches this child, even when its parent was an
     owner-attended conversation. So are the parent's session and transcript
-    ids and its client label, which the child is not. The origin class is kept, so a child of an
+    ids and its client label, which the child is not, and a builder slot's key: the
+    child is not that builder. The origin class is kept, so a child of an
     external-influenced session stays classified as one.
     """
     env = dict(os.environ if base is None else base)
     env[CC_SESSION_ENV] = "1"
-    for name in (SUPERVISED_ENV, SESSION_ID_ENV, TRANSCRIPT_ID_ENV, LEGACY_SESSION_ID_ENV):
+    for name in (
+        SUPERVISED_ENV,
+        SESSION_ID_ENV,
+        TRANSCRIPT_ID_ENV,
+        LEGACY_SESSION_ID_ENV,
+        BUILDER_KEY_ENV,
+    ):
         env.pop(name, None)
     drop_client_label(env)
     return env

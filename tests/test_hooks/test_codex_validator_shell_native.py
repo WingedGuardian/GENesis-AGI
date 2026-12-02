@@ -37,6 +37,7 @@ FILES = (
     "scripts/hooks/codex_validator_shell.py",
     "scripts/hooks/codex_validator_patch.py",
     "scripts/hooks/shell_parse.py",
+    "scripts/hooks/shell_words.py",
     "src/genesis/__init__.py",
     "src/genesis/eval/__init__.py",
     "src/genesis/eval/qualification/__init__.py",
