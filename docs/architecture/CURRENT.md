@@ -1113,7 +1113,9 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `GENESIS_ROSTER_MODEL` taking precedence, NOT from `cc_sessions.model` — on a
   live install that column is dominated by the literal string `unknown`.
   Liveness comes ONLY from `session_heartbeats`. `cc_sessions.pid` is set on
-  foreground rows since #1706 (MEASURED 2026-11-13 over rows started in the last
+  foreground rows since #1706 (at session start, and again, best effort, on each
+  prompt of an interactive session, which also creates a row whose registration
+  failed and refreshes `model` from the session's cached model) (MEASURED 2026-11-13 over rows started in the last
   three days: 91 of 91 checkpointed and 4 of 4 active rows carry one, 0 of 7
   completed rows do), but one process can carry several session rows (one pid
   on 2 rows after a `/clear`, another on 4), and the row's

@@ -1807,6 +1807,31 @@ def _extract_genesis_summary(session_id: str) -> str | None:
         return None
 
 
+def _refresh_terminal_row(db_path: Path, session_id: str, model: str | None) -> None:
+    """Prompt-time truth repair for this session's terminal ``cc_sessions`` row.
+
+    An interactive session re-runs the session-start registration write (create
+    the row when missing, reopen it, stamp the claude pid), so a registration
+    that failed at session start, or a conversation resumed into another claude
+    process, heals at the next prompt. The pid is what the reaper and the MCP
+    session stamp (#4909) key on. A headless run, or no claude ancestor, only
+    touches an existing row: session start registers none for it, by the same
+    test (``register_cc_session``).
+    """
+    from register_cc_session import _claude_ancestor, _is_headless
+
+    from genesis.db.crud.cc_sessions import (
+        register_terminal_session_sync,
+        touch_terminal_session_row_sync,
+    )
+
+    found = _claude_ancestor(os.getppid())
+    if found is not None and not _is_headless(found[1]):
+        register_terminal_session_sync(str(db_path), session_id, pid=found[0], model=model)
+    else:
+        touch_terminal_session_row_sync(str(db_path), session_id)
+
+
 def _heartbeat_write(
     db_path: Path,
     session_id: str,
@@ -1828,7 +1853,6 @@ def _heartbeat_write(
         model = cached_model(session_id)
         topic = resolve_topic(db_path, session_id, deadline=deadline)
 
-        from genesis.db.crud.cc_sessions import touch_terminal_session_row_sync
         from genesis.db.crud.session_heartbeats import upsert_sync
 
         upsert_sync(
@@ -1841,11 +1865,12 @@ def _heartbeat_write(
             deadline=deadline,
         )
         # Prompt-time truth repair for the terminal session row: advance the
-        # reaper's idle clock and undo an adoption-era 'completed' lie the
-        # moment the user types (2026-09-04 ghost). Same best-effort posture.
-        # It takes no deadline (its own 1 s lock wait), so skip it once spent.
+        # reaper's idle clock, undo an adoption-era 'completed' lie the moment
+        # the user types (2026-09-04 ghost), and create or re-pid the row of an
+        # interactive session. Same best-effort posture. It takes no deadline
+        # (its own 1 s lock wait), so skip it once spent.
         if not _deadline_expired(deadline):
-            touch_terminal_session_row_sync(str(db_path), session_id)
+            _refresh_terminal_row(db_path, session_id, model)
     except Exception:
         pass  # Best-effort — never block
 
