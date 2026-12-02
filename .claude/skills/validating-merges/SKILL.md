@@ -147,10 +147,11 @@ to end first, as the reference's pilot, and report its cost and findings before
 proposing a batch; run at most two reviewers at once, counting each stage.
 
 **Write commands that no guard refuses or asks about.** The credentials guard
-expands a `*` it cannot prove is literal, quoted or not, so a raw `sqlite3` or
-`python -c` query with `count(*)` run from the checkout reads as touching the
-credentials file. Prefer `python -m genesis db query "<sql>"`, which is exempt;
-otherwise write `count(1)`, name columns and use explicit paths. A command whose
+expands a `*` it cannot prove is literal, quoted or not, so a `python -c` query
+with `count(*)` run from the checkout reads as touching the credentials file.
+Query with `python -m genesis db query "<sql>"`, which is exempt (sqlite3 itself
+is for the scratch copy only, under "Hard limits"); otherwise write
+`count(1)`, name columns and use explicit paths. A command whose
 prose names the credentials file trips the same guard. The box-wide pytest lock
 is a refusal, not a guard denial: another session holds it. Wait on it with
 `python3 scripts/pytest_lock_wait.py` (in the background if other rows can be
@@ -779,12 +780,22 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
   document), never under `~/tmp`. `scripts/disk_hygiene.sh` removes a direct
   child of `~/tmp` once nothing inside it has changed for 7 days (fewer under
   disk pressure), so a paused validation loses everything it kept there.
-- **A scratch database is built from a copy.** Make it with
-  `sqlite3 'file:<live db>?mode=ro' '.backup <scratch path>'`, the form both
-  clients' guards accept. The guards check the source, not the destination
-  (#5165), so name a destination under the evidence folder yourself, and call
-  the file `scratch.db`: a SQL word such as `update` in the path is refused. A
-  plain file copy of a database in WAL mode can miss committed writes. Delete
+- **sqlite3 is used in one form only, by both clients: the scratch copy.**
+  `sqlite3 -init /dev/null -readonly 'file:<live db>?mode=ro' '.backup <scratch path>'`,
+  with `-readonly` always present and the source always written as that
+  single-quoted `file:…?mode=ro` URI, run as a command of its own after the
+  `cd … || exit` line (nothing chained before or after it), into a file that
+  does not exist yet (remove an earlier copy first), where the
+  scratch path is ONE absolute path of plain characters under the
+  evidence folder (no `~`, `$`, quotes or spaces), and the file is called
+  `scratch.db` (a SQL word such as `update` in the path is refused). Every
+  other sqlite3 invocation, reads included, goes through
+  `python -m genesis db query --db <path> "<sql>"` instead. The Codex role
+  guard refuses any other sqlite3 shape and checks the destination like a
+  redirect (#5165); for a Claude validator this is the same rule, held by this
+  text. The copy draws an advisory warning about touching the live database;
+  it is expected and blocks nothing. A plain file copy of a database in WAL
+  mode can miss committed writes. Delete
   the copy when its row closes (`python -m genesis.trash put <path> --reason
   …`; the Codex role guard does not admit it yet, #5162) and say so in the
   evidence document; nothing else prunes it, and a copy of the live database
