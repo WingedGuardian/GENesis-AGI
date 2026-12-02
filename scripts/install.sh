@@ -1731,6 +1731,7 @@ if [ -f /run/host/container-manager ] || grep -q "lxc" /proc/1/environ 2>/dev/nu
     echo "      incus config set <container> limits.cpu 8"
     echo "      incus config device set <container> root limits.read 190MB"
     echo "      incus config device set <container> root limits.write 90MB"
+    echo "      (the disk limits apply only on physical-device storage, not on device-mapper/LVM, loop-file or md storage)"
 fi
 echo ""
 

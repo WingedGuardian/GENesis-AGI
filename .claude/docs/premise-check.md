@@ -53,13 +53,21 @@ what fixing it looks like. The form is supporting material for that summary, not
 replacement for it: a body that is only the form leaves out whatever the form has no
 slot for, and readers skip what is not in the fixed shape. The pre-filing hook
 (`scripts/hooks/issue_premise_gate.py`) refuses a body with fewer than 200
-characters of prose before its `## Premise checks` or `## Verification` section;
+characters of prose before its first section heading (`## What happens`,
+`## Expected`, `## Premise checks` or `## Verification`; owner 2026-12-02: the
+summary stands alone, so the narrative sections never count toward it);
 headings are not counted, so a `## Summary` heading over the paragraph is fine, and
-text after the form does not count. The server label job applies the same rule as
+text after the first of those headings, at any depth, does not count. The server label job applies the same rule as
 the `summary-missing` label: added to an issue created from 2026-11-28 that lacks a
 summary (bug-form reports exempt), and removed once a summary is there.
 
-The shape every issue body takes, in this order:
+The shape every issue body takes, in this order. The `## What happens` and
+`## Expected` sections are required too (owner, 2026-12-01): each is a heading
+whose text starts with that name, with prose under it. The pre-filing hook and
+`scripts/file_tracker_issue.py` refuse a body without them, and the label job adds
+`sections-missing` to an issue created from 2026-12-02 that lacks one (bug-form
+reports exempt; the feature form asks for both as fields). Order is the
+convention, not checked.
 
 ```markdown
 ## Summary
