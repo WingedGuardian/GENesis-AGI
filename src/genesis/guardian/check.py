@@ -42,7 +42,7 @@ from genesis.guardian.deletion_window import resolve_window
 from genesis.guardian.diagnosis import DiagnosisEngine
 from genesis.guardian.diagnosis_writer import write_diagnosis_result
 from genesis.guardian.dialogue import DialogueStatus, build_request, send_dialogue
-from genesis.guardian.health_signals import collect_all_signals
+from genesis.guardian.health_signals import check_pause_state, collect_all_signals, reread_failed
 from genesis.guardian.pool import (
     _TIER_RANK as _POOL_TIER_RANK,
 )
@@ -2135,7 +2135,9 @@ class _LastMoment:
     """execute()'s still_stands for an approved action: the verdict read
     right before it runs, kept so check.py applies its effects once the
     engine has put the state back (SF-1). ``since``: a kept approval's date,
-    which expires at _KEPT_APPROVAL_MAX_S (#5099 item 2)."""
+    which expires at _KEPT_APPROVAL_MAX_S (#5099 item 2). A verdict that
+    stands reads its failed probes again first: a fast failure is as old as
+    the slowest probe and the pause check after it (#5182)."""
 
     def __init__(self, config, since: str | None = None) -> None:
         self._config, self._since = config, since
@@ -2153,6 +2155,14 @@ class _LastMoment:
             self.verdict = "expired"
             return self.verdict
         self.verdict, self.snapshot = await _approval_verdict(self._config)
+        if self.verdict == "stands":
+            self.snapshot = await reread_failed(self._config, self.snapshot)
+            if self.snapshot.all_alive:
+                self.verdict = "recovered"
+            else:  # the re-read took time: the stand-downs again, as fresh as before it
+                self.snapshot.pause_state = await check_pause_state(self._config)
+                if _stood_down(self._config, self.snapshot):
+                    self.verdict = "stood_down"
         if self.verdict == "stands" and self._expired():  # the health read takes time
             self.verdict = "expired"
         return self.verdict

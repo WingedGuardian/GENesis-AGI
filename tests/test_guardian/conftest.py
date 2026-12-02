@@ -38,6 +38,25 @@ def _no_incus_holder(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reread_still_fails(monkeypatch):
+    """The last-moment check reads its failed probes again (#5182); suites that
+    hand it a snapshot read Genesis as still down and not paused, and no test
+    runs a real probe or pause read. Tests of the re-read set them back."""
+    from genesis.guardian import check
+
+    async def _same(_config, snapshot):
+        return snapshot
+
+    async def _not_paused(_config):
+        from genesis.guardian.health_signals import PauseState
+
+        return PauseState(paused=False)
+
+    monkeypatch.setattr(check, "reread_failed", _same)
+    monkeypatch.setattr(check, "check_pause_state", _not_paused)  # its stand-down re-check
+
+
+@pytest.fixture(autouse=True)
 def _cc_canary_stubbed(request, monkeypatch):
     """run_check runs the recovery-brain auth canary on a healthy tick, and the
     canary makes one real `claude -p` call. Suites that drive run_check are not

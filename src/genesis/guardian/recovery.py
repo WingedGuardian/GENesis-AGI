@@ -128,14 +128,14 @@ def _verdict_s(config: GuardianConfig) -> float:
     plus _http_get_async's 2 s grace each, 5 s apart) or the ping's two tries;
     then check_pause_state (5 s plus the grace over HTTP, then a 5 s exec); then
     the suspicious checks, the slowest the memory read's two execs or the API
-    depth read. 61 s at the ProbeConfig defaults."""
+    depth read, which run only when every probe is alive; otherwise the failed
+    probes read again (reread_failed, the same slowest probe) and the pause
+    check again. 82 s at the ProbeConfig defaults."""
     p = config.probes
     http = p.http_timeout_s + 2
-    return (
-        max(2 * http + 5, 2 * p.probe_timeout_s + 0.5)
-        + 12  # check_pause_state
-        + max(2 * p.probe_timeout_s, http)
-    )
+    probes = max(2 * http + 5, 2 * p.probe_timeout_s + 0.5)
+    pause = 12  # check_pause_state
+    return probes + pause + max(max(2 * p.probe_timeout_s, http), probes + pause)
 
 
 class _Held(str):
@@ -1047,6 +1047,14 @@ class RecoveryEngine:
                 "retry did not run"
             )
             if not ok and newer:
+                # Listed again: the first listing is minutes old by now. Only
+                # what both call newer is deleted (within the bound), and
+                # nothing once the healthy snapshot is gone (as on main).
+                fresh = await self._snapshots.list_snapshots()
+                newer = [
+                    n for n in fresh[: fresh.index(healthy)] if n in newer
+                ] if healthy in fresh else []
+            if not ok and newer:  # newer in both listings
                 # Never retried unheld (SF-4); a restore that stopped the
                 # container leaves the retry to go on (_unheld).
                 if await self._unheld(hold):

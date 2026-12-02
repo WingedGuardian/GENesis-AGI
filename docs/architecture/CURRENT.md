@@ -2987,10 +2987,12 @@ verified: 204c69c1f 2026-11-22
   resolver holds every update.lock it found while a holder child prints a
   handshake line and waits on its stdin; the host releases it by closing that
   stdin (bounded by the action's own timeouts plus the approval verdict judged
-  inside it, 61 s at the defaults: 150 s + that for a restart, the restore
+  inside it, 82 s at the defaults: 150 s + that for a restart, the restore
   timeout x (2 + newer snapshots) + 60 + that for a rollback, which checks
   the hold before each newer-snapshot delete and before its retry, and stops
-  once the hold ended). A container stop ends the holder with it. In the
+  once the hold ended; after a failed restore it lists the snapshots again
+  inside the hold and deletes only those newer than the healthy one in both
+  listings, none once the healthy one is gone). A container stop ends the holder with it. In the
   hold's own mode the resolver makes an absent `locks/` dir in an existing
   Genesis home and takes its lock, so a deploy cannot create it after the
   scan; a run that finds no Genesis home at all reads free, as the probe
@@ -3017,13 +3019,18 @@ verified: 204c69c1f 2026-11-22
   that worked still succeeds. An approved action's approval is judged again right before it
   runs (after the snapshot): health back, a stand-down, or a kept
   frozen-gate approval past 2 h (#5099, its age read again after the health
-  read) runs nothing, the state goes back as before the checkpoint, and then
+  read) runs nothing. A verdict that stands first reads its failed probes
+  again (`health_signals.reread_failed`, by a name-to-probe registry): a fast
+  failure is as old as the slowest probe and the pause check after it, so
+  every failed probe now alive makes it "recovered", and the kept snapshot
+  carries the fresh reads to the state machine; a re-read that raises, or a
+  name with no probe, keeps its failure. When nothing runs, the state goes back as before the checkpoint, and then
   the usual effects apply; a verdict read that raises puts the state back
   too, then raises. RESTART_CONTAINER and SNAPSHOT_ROLLBACK are judged once,
   inside their hold, right before `incus restart` or the first restore (so
   before any delete), not in execute(): the hold's branch reads, handshake and
   the rollback's snapshot listing all come first. Each hold's bound gains the
-  verdict's worst case (61 s at the default probe timeouts), and a hold that
+  verdict's worst case (82 s at the default probe timeouts, the re-read and the stand-down re-check included), and a hold that
   ended during the verdict, with the container not stopped, runs nothing and
   waits as a held lock does. So for these two a held lock now wins over a
   recovered Genesis: the episode waits on the lock rather than standing down,

@@ -1669,7 +1669,7 @@ async def test_each_hold_is_bounded_by_its_own_actions_timeouts(monkeypatch):
         await engine._restart_container("genesis")
         await engine._snapshot_rollback()
     verdict = _verdict_s(engine._config)
-    assert verdict == 61  # at the ProbeConfig defaults
+    assert verdict == 82  # ProbeConfig defaults: probes + pause, then the re-read + pause again
     assert bounds == [150 + verdict, RESTORE_TIMEOUT_S * 4 + 60 + verdict]
 
 
@@ -1873,7 +1873,9 @@ def test_the_armed_cleanup_is_bounded_inside_the_container():
 
 
 _STUBS = {
-    "sudo": '[ "$1" = -n ] && shift\nexec "$@"',
+    # the cache drop is answered here, never run: no test writes /proc/sys
+    "sudo": '[ "$1" = -n ] && shift\n'
+    'case "$*" in *drop_caches*) echo "$*" >> "$HOME/dropped"; exit 0;; esac\nexec "$@"',
     "find": "exec sleep 60",  # a cleanup that never ends on its own
     # `timeout` stuck on a child in uninterruptible I/O never returns
     "stuck-timeout": "exec sleep 60",
@@ -1950,6 +1952,8 @@ async def test_a_stalled_cleanup_still_reaches_the_queued_restart(tmp_path, monk
     assert (home / "queued").exists(), "the stalled cleanup never reached the restart"
     assert ok and "the cleanup failed" in detail, detail
     assert time.monotonic() - t0 < 8
+    if not stuck:  # the cache drop was asked for, and answered by the stub
+        assert "drop_caches" in (home / "dropped").read_text()
     assert _sh(live_drop._LOCK_PROBE, home / ".genesis").returncode == 0  # released
 
 
@@ -2096,25 +2100,29 @@ def _acted(box, snaps) -> bool:
     return bool(box.sent("incus restart") or box.sent("incus start")) or snaps.restore.await_count > 0
 
 
+@pytest.mark.parametrize("verdict", ["recovered", "stood_down"])
 @pytest.mark.parametrize("action", _IN_HOLD)
 async def test_genesis_recovering_during_the_hold_handshake_runs_nothing(
-    tmp_path, monkeypatch, action
+    tmp_path, monkeypatch, action, verdict
 ):
     """The verdict reads "stands" until the hold's client starts, then Genesis
-    is back: nothing reaches incus, and the end state is a DENY's (the counters
-    as before the APPROVE, the latch clear once check.py applies it)."""
+    is back (or the Guardian stands down): nothing reaches incus, and the end
+    state is a DENY's (the counters as before the APPROVE, the latch clear once
+    check.py applies it); a recovery is also handed to the state machine."""
     from genesis.guardian import check
+    from genesis.guardian.health_signals import HealthSnapshot, SignalResult
 
     order = []
     _spawn_seen(monkeypatch, order)
-    snap = MagicMock()
-    snap.pause_state.paused = False
+    back = verdict == "recovered"
+    snap = HealthSnapshot(signals={"health_api": SignalResult("health_api", back, 1.0, "", "t")})
+    named = verdict
 
-    async def verdict(_config):
+    async def judged(_config):
         order.append("verdict")
-        return ("stood_down" if "hold" in order else "stands"), snap
+        return (named if "hold" in order else "stands"), snap
 
-    monkeypatch.setattr(check, "_approval_verdict", verdict)
+    monkeypatch.setattr(check, "_approval_verdict", judged)
     engine, path, before = _episode(tmp_path)
     snaps = _rollback_snapshots(engine)
     last = check._LastMoment(engine._config)
@@ -2122,9 +2130,18 @@ async def test_genesis_recovering_during_the_hold_handshake_runs_nothing(
     with _patched(box):
         result = await engine.execute(_drop_diagnosis(action), still_stands=last)
     assert not _acted(box, snaps), box.calls
-    assert result.stood_down and not result.waiting and result.detail == "stood_down"
+    assert result.stood_down and not result.waiting and result.detail == verdict
     assert _on_disk(path) == before == engine._sm.state.to_dict()
-    assert await last.apply(result, engine._sm, AsyncMock(), action.value)
+    channel = AsyncMock()
+    with patch.object(engine._sm, "process") as process:
+        assert await last.apply(result, engine._sm, channel, action.value)
+    said = channel.send_text.await_args.args[0]
+    assert ("recovered on its own before it started" if back
+            else "paused (or the Guardian stood down) just before it started") in said, said
+    if back:
+        process.assert_called_once_with(snap)
+    else:
+        process.assert_not_called()
     assert engine._sm.state.down_alert_sent is False
 
 
@@ -2202,10 +2219,14 @@ async def test_the_held_actions_are_judged_once_inside_the_hold(monkeypatch, act
     snaps = _rollback_snapshots(engine)
     snaps.restore.side_effect = lambda _n: order.append("act") or True
     box = LockBox()
-    with _patched(box), _back():
+
+    async def container(*args, **kw):  # the act recorded when incus receives it
+        if args[:2] in (("incus", "restart"), ("incus", "start")):
+            order.append("act")
+        return await box(*args, **kw)
+
+    with _patched(container), _back():
         result = await engine.execute(_drop_diagnosis(action), still_stands=still_stands)
-    if box.sent("incus restart"):
-        order.append("act")
     assert order == ["hold", "verdict", "act"] and not result.stood_down
 
 
@@ -2260,3 +2281,84 @@ async def test_a_rollback_with_no_healthy_snapshot_is_judged_before_it_fails(ver
     assert isinstance(detail, recovery._StoodDown) is stood, detail
     assert (detail == "recovered") if stood else detail.startswith("No healthy snapshot")
     snaps.restore.assert_not_awaited()
+
+
+# ── #5182 round 3: what the act runs on is read again right before it ─────────
+
+
+@pytest.mark.parametrize(
+    "action", [RecoveryAction.RESTART_CONTAINER, RecoveryAction.RESTART_SERVICES]
+)
+async def test_a_probe_back_on_its_re_read_runs_nothing(tmp_path, monkeypatch, action):
+    """CodeRabbit 4732079801: the heartbeat fails at once, and Genesis is back
+    while the pause check is still pending. The real collection keeps the stale
+    failure; its re-read finds it alive, so the verdict is "recovered" and
+    nothing runs, for a held action and an execute()-level one alike."""
+    from genesis.guardian import check, health_signals
+    from genesis.guardian.health_signals import PauseState, SignalResult
+
+    back = []
+
+    def probe(name, alive=lambda: True):
+        async def read(_config):
+            return SignalResult(name, alive(), 1.0, "", "t")
+        return AsyncMock(side_effect=read)
+
+    probes = {n: probe(n) for n in _probe_names()}
+    probes["heartbeat_canary"] = probe("heartbeat_canary", lambda: bool(back))
+    for name, mock in probes.items():
+        monkeypatch.setattr(health_signals, f"probe_{name}", mock)
+
+    async def pause(_config):  # pending while Genesis comes back
+        back.append(1)
+        return PauseState(paused=False)
+
+    monkeypatch.setattr(health_signals, "check_pause_state", pause)
+    monkeypatch.setattr(check, "reread_failed", health_signals.reread_failed)
+    engine, path, before = _episode(tmp_path)
+    engine._config.maintenance_file = str(tmp_path / "maintenance")
+    engine._config.state_dir = str(tmp_path)
+    snaps = _rollback_snapshots(engine)
+    ran = AsyncMock(return_value=(True, "ran"))
+    last = check._LastMoment(engine._config)
+    box = LockBox()
+    with _patched(box), patch.object(engine, "_restart_services", ran):
+        result = await engine.execute(_drop_diagnosis(action), still_stands=last)
+    assert not _acted(box, snaps) and not ran.await_count, box.calls
+    assert result.stood_down and result.detail == "recovered"
+    assert last.snapshot.all_alive and last.snapshot.signals["heartbeat_canary"].alive
+    assert probes["heartbeat_canary"].await_count == 2  # read, then read again
+    assert all(m.await_count == 1 for n, m in probes.items() if n != "heartbeat_canary")
+    assert _on_disk(path) == before
+
+
+def _probe_names():
+    return ("container_exists", "icmp_reachable", "health_api",
+            "heartbeat_canary", "log_freshness", "io_saturation")
+
+
+@pytest.mark.parametrize(
+    "fresh,deleted",
+    [
+        (("guardian-n3", "guardian-n1", "guardian-h"), ["guardian-n1"]),
+        (("guardian-n1",), []),  # the healthy snapshot is gone: delete nothing
+    ],
+)
+async def test_a_failed_restore_deletes_only_what_both_listings_call_newer(fresh, deleted):
+    """Class audit (round 3): the listing that sized the hold is minutes old by
+    a failed restore; it is read again inside the hold, and only a snapshot
+    newer than the healthy one in both is deleted. No healthy snapshot in the
+    fresh listing, nothing is deleted and nothing is retried (as on main)."""
+    engine = _engine()
+    snaps = _rollback_snapshots(
+        engine, restore=[False, True], listed=("guardian-n2", "guardian-n1", "guardian-h")
+    )
+    snaps.list_snapshots = AsyncMock(side_effect=[
+        ["guardian-n2", "guardian-n1", "guardian-h"], list(fresh),
+    ])
+    with _patched(LockBox()):
+        ok, detail = await engine._snapshot_rollback()
+    assert snaps.list_snapshots.await_count == 2
+    assert [c.args[0] for c in snaps.delete.await_args_list] == deleted
+    assert ok is bool(deleted), detail
+    assert snaps.restore.await_count == 1 + bool(deleted)
