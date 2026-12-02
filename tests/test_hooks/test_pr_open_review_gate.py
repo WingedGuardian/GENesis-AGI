@@ -1775,7 +1775,8 @@ class TestSpecCheck:
         ],
     )
     def test_a_plain_push_before_the_create_leaves_the_body_readable(self, box, before, opens):
-        """AM-36: the push guard requires the first push and its create in one command."""
+        """#5215: the push guard's own first push, joined to the create, leaves the body
+        readable (pr_body_reader._trusted_push); any other earlier git step does not."""
         _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
         done = _srun(box, before + _body_file(box, "Spec: x-design.md\n"))
         if opens:
