@@ -1495,6 +1495,106 @@ async def test_run_streaming_success(invoker):
 
 
 @pytest.mark.asyncio
+async def test_run_streaming_init_carries_no_effort_when_none_was_dispatched(invoker):
+    """#5151: the init event names the effort actually dispatched — "" for a
+    Haiku run, which the invoker never passes --effort — so the relay's
+    retitle cannot restore the stored effort."""
+    events = [
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "hello"}]},
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "hello",
+            "session_id": "s1",
+            "total_cost_usd": 0.05,
+            "duration_ms": 500,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {"claude-sonnet-4-6": {}},
+        },
+    ]
+    data = _make_stream_lines(*events)
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout = _make_async_stdout(data)
+    mock_proc.stdin = _make_mock_stdin()
+    mock_proc.stderr = _make_mock_stderr()
+    mock_proc.wait = AsyncMock()
+    mock_proc.terminate = MagicMock()
+    mock_proc.returncode = 0
+
+    collected: list[StreamEvent] = []
+
+    async def on_event(ev: StreamEvent):
+        collected.append(ev)
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        await invoker.run_streaming(
+            CCInvocation(prompt="hello", model=CCModel.HAIKU, effort=EffortLevel.HIGH),
+            on_event=on_event,
+        )
+
+    init = next(e for e in collected if e.event_type == "init")
+    assert init.raw == {
+        "type": "system",
+        "subtype": "init",
+        "session_id": "s1",
+        "effort": "",
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_streaming_init_carries_the_dispatched_effort(invoker):
+    """#5151: the same annotation for a run that DID take an effort — an Opus
+    run dispatched at high effort names it on its init event."""
+    events = [
+        {"type": "system", "subtype": "init", "session_id": "s1"},
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "hello"}]},
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "hello",
+            "session_id": "s1",
+            "total_cost_usd": 0.05,
+            "duration_ms": 500,
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+            "modelUsage": {"claude-sonnet-4-6": {}},
+        },
+    ]
+    data = _make_stream_lines(*events)
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout = _make_async_stdout(data)
+    mock_proc.stdin = _make_mock_stdin()
+    mock_proc.stderr = _make_mock_stderr()
+    mock_proc.wait = AsyncMock()
+    mock_proc.terminate = MagicMock()
+    mock_proc.returncode = 0
+
+    collected: list[StreamEvent] = []
+
+    async def on_event(ev: StreamEvent):
+        collected.append(ev)
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        await invoker.run_streaming(
+            CCInvocation(prompt="hello", model=CCModel.OPUS, effort=EffortLevel.HIGH),
+            on_event=on_event,
+        )
+
+    init = next(e for e in collected if e.event_type == "init")
+    assert init.raw["effort"] == "high"
+
+
+@pytest.mark.asyncio
 async def test_run_streaming_timeout_returns_partial(invoker, monkeypatch):
     # Spy killpg — never issue the real syscall against a mock pid (see
     # test_run_timeout).

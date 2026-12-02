@@ -2,7 +2,9 @@
 
 Shared by the PreToolUse gates that judge a create by its body, so the rules are
 one: a ``--body`` literal with no ``$`` or backtick, a ``--body-file`` no earlier
-step of the same command can have written, the quoted heredoc on ``-F -``, or the
+step of the same command can have written (the push guard's own first-push
+``git push`` counts as writing nothing when the command is exactly that push and
+the create), the quoted heredoc on ``-F -``, or the
 excised ``--body "$(cat <<'EOF' ...)"`` idiom.
 Anything else is unknown (None), and each caller decides what unknown means.
 
@@ -29,9 +31,16 @@ _CWD_CHANGERS = frozenset({"cd", "pushd", "popd"})
 #: inside it. Deliberately not the plan gate's 8 MB cap.
 _MAX_BODY_BYTES = 256 * 1024
 #: The CLOSED allow-list of programs an earlier step may run and still leave a body
-#: file readable (owner ruling): none of them can write a file. Deliberately not `rg`
+#: file readable (owner ruling): none of them can write a file. A plain `git push` is
+#: the one addition (AM-36, `_plain_push`). Deliberately not `rg`
 #: or `ag` (`--pre` runs a program), nor any other read-only tool: unlisted passes.
 _INERT = frozenset({"cd", "echo", "grep", "true", "test", "["})
+#: The flags a plain ``git push`` may carry and still count as inert (AM-36). Closed:
+#: ``--receive-pack`` and ``--exec`` (and their prefixes) name a program git runs.
+_PLAIN_PUSH_FLAGS = frozenset({"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose"})
+#: A push word the shell passes unchanged: argv holds words before expansion, so a
+#: brace, `$`, substitution or glob could still become `--exec=...` after this check.
+_PUSH_WORD = re.compile(r"[A-Za-z0-9._/:@^+-]+")
 _TEE = re.compile(r"(?<![\w-])tee(?![\w-])")
 #: The only `>` spellings the rule above exempts, each matched as a WHOLE
 #: whitespace-delimited token of the raw command: neither can write the body file.
@@ -107,10 +116,29 @@ def _read_body(path: str) -> str | None:
         os.close(fd)
 
 
+def _plain_push(seg) -> bool:
+    """``git push`` with only ``_PLAIN_PUSH_FLAGS`` and literal words, and no ``ext::``-style
+    remote (a transport that runs a command)."""
+    return (
+        seg.exe == "git"
+        and seg.argv[1:2] == ["push"]
+        and all(
+            _PUSH_WORD.fullmatch(w)
+            and "::" not in w
+            and (not w.startswith("-") or w in _PLAIN_PUSH_FLAGS)
+            for w in seg.argv[2:]
+        )
+    )
+
+
 def _inert(seg) -> bool:
     """The segment runs a program on ``_INERT`` directly: its first raw word is that
-    program (no ``NAME=value`` before it, no wrapper), and a grep has no ``--pre*``."""
-    if seg.exe not in _INERT:
+    program (no ``NAME=value`` before it, no wrapper), and a grep has no ``--pre*``.
+
+    A plain ``git push`` counts too (AM-36): the push guard requires a branch's first
+    push and its ``gh pr create`` in one command, and a push whose only flags are in
+    ``_PLAIN_PUSH_FLAGS`` writes no body file."""
+    if seg.exe not in _INERT and not _plain_push(seg):
         return False
     try:
         words = shlex.split(seg.raw.lstrip("({! \t"), comments=True)
@@ -121,14 +149,88 @@ def _inert(seg) -> bool:
     return not (seg.exe == "grep" and any(w.startswith("--pre") for w in seg.argv[1:]))
 
 
-def _writes_nothing_before(earlier, raw: str) -> bool:
-    """No earlier step can have written the body file: each runs an ``_INERT``
-    program, and the raw command has no ``>`` (quoted or not) outside the two exempt
-    whole tokens in ``_STDERR_TOKENS``, and no ``tee``."""
+#: The options a trusted first-step push may carry (#5215, spec D1): none of them
+#: names a program or writes a worktree file. Unlisted means untrusted.
+_PUSH_FLAGS = frozenset({"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--no-verify"})
+#: Starts with neither `-` (an option) nor `:` (a `:br` refspec deletes a branch).
+_REFSPEC = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/:-]*")
+#: No character of these may appear before the first `&&`: the push guard's own
+#: `_SINGLE_PUSH_FORBIDDEN` (a test keeps the two equal), plus `#` (a comment;
+#: today the argv comparison in `_trusted_push` refuses it first). It covers the
+#: separators and, with them, `\r`: shlex splits words on it and bash does not, so
+#: `git push origin<CR>./r` would read as remote `origin` while bash pushes to the
+#: local path `origin<CR>./r` and runs that repository's hooks.
+_PUSH_TEXT_FORBIDDEN = frozenset(";&|<>(){}$`\\\n\r*?[#")
+
+
+def _trusted_push(seg, raw: str) -> bool:
+    """``seg`` is the push guard's own first-push step: a top-level plain
+    ``git push [flags] [origin [refspec]]`` and the whole text before the
+    command's first ``&&`` (#5215). Any other remote word is out because git takes
+    a word that names no remote as a path (``r`` reaches ``<toplevel>/r.git``),
+    and a push to a local repository runs that repository's hooks.
+
+    Residual, stated rather than refused: anything in effect when the push runs
+    can still run a program, or write a file, after the body file was read. That
+    is a hook (pre-push, reference-transaction, which ``--no-verify`` does not
+    skip, or one under ``core.hooksPath``); git config (``remote.origin.url``,
+    ``pushurl``, ``receivepack`` or ``vcs`` re-pointed,
+    ``url.*.insteadOf``/``pushInsteadOf``, ``core.sshCommand``,
+    ``core.askPass``, a ``credential.helper`` other than the default,
+    ``push.gpgSign``, ``push.recurseSubmodules``, the ``trace2`` targets, and for
+    a bare ``git push`` the branch's ``remote``/``pushRemote`` and
+    ``remote.pushDefault``); a legacy ``.git/remotes/origin`` or
+    ``.git/branches/origin`` file; a ``git`` earlier on ``PATH``, or a shell alias
+    or function named ``git``; and variables the hook cannot see
+    (``GIT_SSH_COMMAND``, ``GIT_EXEC_PATH``, ``GIT_CONFIG_*``). The hook, config
+    and file members need an earlier command to set them up; the rest are the
+    environment the session runs in, which this hook cannot see. A process
+    started earlier (a background job, another session) can also rewrite the
+    file while the push runs; the push widens that window from milliseconds to a
+    network round trip. The push also writes inside the git directory (``-u``
+    rewrites its config), so a body file there is read before the push and
+    published after it."""
+    if seg.depth or seg.exe != "git" or seg.raw.lstrip()[:1] in ("!", "(", "{"):
+        return False
+    try:
+        words = shlex.split(seg.raw, comments=True)
+    except ValueError:
+        return False
+    if words != list(seg.argv) or words[:2] != ["git", "push"]:
+        return False
+    left = raw.partition("&&")[0]
+    if any(c in _PUSH_TEXT_FORBIDDEN for c in left):
+        return False
+    try:
+        if shlex.split(left) != words:
+            return False
+    except ValueError:
+        return False
+    positionals = []
+    for word in words[2:]:
+        if word.startswith("-"):
+            if word not in _PUSH_FLAGS:
+                return False
+        else:
+            positionals.append(word)
+    if len(positionals) > 2 or (positionals and positionals[0] != "origin"):
+        return False
+    return len(positionals) < 2 or bool(_REFSPEC.fullmatch(positionals[1]))
+
+
+def _writes_nothing_before(segments, k: int, raw: str) -> bool:
+    """No step before the create at ``k`` can have written the body file: each runs an
+    ``_INERT`` program, and the raw command has no ``>`` (quoted or not) outside the
+    two exempt whole tokens in ``_STDERR_TOKENS``, and no ``tee``. Or the command is
+    exactly the push guard's two steps, a trusted push and the create: a step after
+    the create may run while gh reads the file (``create & cp …``, ``create | cp …``),
+    so a third step leaves the push untrusted."""
     words = _TOKEN_SPLIT.split(raw)
     if any(">" in w and w not in _STDERR_TOKENS for w in words) or _TEE.search(raw):
         return False
-    return all(_inert(s) for s in earlier)
+    if k == 1 and len(segments) == 2 and _trusted_push(segments[0], raw):
+        return True
+    return all(_inert(s) for s in segments[:k])
 
 
 def _body_file(value, k, seg, segments, raw, cwd_ok, cwd, heredoc):
@@ -141,7 +243,7 @@ def _body_file(value, k, seg, segments, raw, cwd_ok, cwd, heredoc):
         return None
     if "<(" in raw or ">(" in raw:
         return None  # a process substitution runs with no segment of its own
-    if k and not _writes_nothing_before(segments[:k], raw):
+    if k and not _writes_nothing_before(segments, k, raw):
         return None  # an earlier step may write it: the file now is stale
     path = os.path.expanduser(value)
     if not os.path.isabs(path):

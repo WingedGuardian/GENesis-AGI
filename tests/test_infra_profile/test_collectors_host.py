@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from genesis.infra_profile.collectors.host import HOST_SECTIONS, collect_host
+from genesis.infra_profile.collectors.host import ALL_HOST_SECTIONS, HOST_SECTIONS, collect_host
 from genesis.infra_profile.types import (
     PLANE_HOST,
     STATUS_ERROR,
@@ -62,16 +62,45 @@ _LIVE_BLOB = {
 }
 
 
+# GuardianRemote.provision_status() returns the gateway's provision-status JSON:
+# {"ok": cap.detected, "capacity": asdict(HostCapacity), "backup": ...}
+# (guardian/__main__.py). Synthetic disk names and values.
+_LIVE_STATUS = {
+    "ok": True,
+    "action": "provision-status",
+    "capacity": {
+        "detected": True,
+        "disks": {"scsi0": 34359738368, "scsi1": 34359738368},
+        "disk_limits": {
+            "scsi0": {"iops_rd": "500", "mbps_wr": "90"},
+            "scsi1": {"iops_wr": "300"},
+        },
+        "disk_limits_detail": "ok",
+        "detail": "ok",
+    },
+    "backup": {"age_days": 1.0},
+}
+
+
 class _FakeRemote:
-    def __init__(self, response):
+    def __init__(self, response, status=None):
         self._response = response
+        self._status = _LIVE_STATUS if status is None else status
 
     async def host_profile(self) -> dict:
         return self._response
 
+    async def provision_status(self) -> dict:
+        if isinstance(self._status, BaseException):
+            raise self._status
+        return self._status
+
 
 class _RaisingRemote:
     async def host_profile(self) -> dict:
+        raise OSError("ssh binary missing")
+
+    async def provision_status(self) -> dict:
         raise OSError("ssh binary missing")
 
 
@@ -79,7 +108,7 @@ async def test_no_guardian_is_unavailable() -> None:
     available, reason, sections = await collect_host(None)
     assert available is False
     assert "no guardian" in reason
-    assert [s.name for s in sections] == list(HOST_SECTIONS)
+    assert [s.name for s in sections] == list(ALL_HOST_SECTIONS)
     assert all(s.status == STATUS_UNAVAILABLE and s.plane == PLANE_HOST for s in sections)
 
 
@@ -136,7 +165,7 @@ async def test_live_blob_splits_facts_and_metrics() -> None:
     assert available is True
     assert reason is None
     by_name = {s.name: s for s in sections}
-    assert set(by_name) == set(HOST_SECTIONS)
+    assert set(by_name) == set(ALL_HOST_SECTIONS)
     assert all(s.status == STATUS_OK and s.plane == PLANE_HOST for s in sections)
 
     system = by_name["host_system"]
@@ -233,3 +262,133 @@ async def test_missing_section_in_blob_is_unavailable_not_empty_ok() -> None:
     assert virt.facts == {} and virt.metrics == {}
     others = [s for s in sections if s.name != "host_virt"]
     assert all(s.status == STATUS_OK for s in others)
+
+
+# ── hypervisor_disks (built from provision-status, not the host-profile blob) ──
+def _hv(sections):
+    return next(s for s in sections if s.name == "hypervisor_disks")
+
+
+async def test_hypervisor_disks_ok_carries_limit_maps_as_facts() -> None:
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB))
+    hv = _hv(sections)
+    assert hv.status == STATUS_OK and hv.plane == PLANE_HOST
+    assert hv.facts == {
+        "disks": {
+            "scsi0": {"iops_rd": "500", "mbps_wr": "90"},
+            "scsi1": {"iops_wr": "300"},
+        }
+    }
+    assert hv.metrics == {}
+    # Not read from the host-profile blob: the blob loop is unchanged.
+    assert "hypervisor_disks" not in HOST_SECTIONS
+
+
+async def test_hypervisor_disks_unconfigured_sentinel_is_unavailable() -> None:
+    status = {"ok": False, "action": "provision-status",
+              "error": "provisioning disabled or unconfigured"}
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB, status))
+    hv = _hv(sections)
+    assert hv.status == STATUS_UNAVAILABLE
+    assert "not configured" in hv.error
+
+
+async def test_hypervisor_disks_older_guardian_is_unavailable() -> None:
+    capacity = {k: v for k, v in _LIVE_STATUS["capacity"].items()
+                if k not in ("disk_limits", "disk_limits_detail")}
+    _, _, sections = await collect_host(
+        _FakeRemote(_LIVE_BLOB, dict(_LIVE_STATUS, capacity=capacity)),
+    )
+    hv = _hv(sections)
+    assert hv.status == STATUS_UNAVAILABLE
+    assert "guardian predates" in hv.error
+
+
+async def test_hypervisor_disks_unavailable_in_force_read_is_unavailable() -> None:
+    capacity = dict(_LIVE_STATUS["capacity"], disk_limits=None,
+                    disk_limits_detail="in-force read not supported: HTTP 400")
+    _, _, sections = await collect_host(
+        _FakeRemote(_LIVE_BLOB, dict(_LIVE_STATUS, capacity=capacity)),
+    )
+    hv = _hv(sections)
+    assert hv.status == STATUS_UNAVAILABLE
+    assert hv.error.startswith("in-force read not supported")
+
+
+async def test_hypervisor_disks_other_failure_is_failed() -> None:
+    undetected = {"ok": False, "action": "provision-status",
+                  "capacity": {"detected": False, "detail": "vm config read failed: 401"}}
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB, undetected))
+    assert _hv(sections).status == STATUS_ERROR
+    assert "vm config read failed" in _hv(sections).error
+
+    ssh = {"ok": False, "action": "provision-status", "error": "timeout"}
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB, ssh))
+    assert _hv(sections).status == STATUS_ERROR
+
+
+async def test_hypervisor_disks_raise_is_failed_and_other_sections_survive() -> None:
+    available, _, sections = await collect_host(
+        _FakeRemote(_LIVE_BLOB, OSError("ssh reset")),
+    )
+    assert available is True
+    assert _hv(sections).status == STATUS_ERROR
+    assert all(s.status == STATUS_OK for s in sections if s.name != "hypervisor_disks")
+
+
+async def test_plane_wide_failure_reports_hypervisor_disks_unavailable() -> None:
+    remote = _FakeRemote({"ok": False, "action": "host-profile", "error": "timeout"})
+    _, _, sections = await collect_host(remote)
+    assert _hv(sections).status == STATUS_UNAVAILABLE
+
+
+def _wire(answer: dict) -> dict:
+    """What GuardianRemote.provision_status() really returns for an ``ok: false``
+    answer: the guardian exits 1, so ``_as_json`` wraps its JSON line as a STRING
+    in ``error``. Built through the real method, never by hand."""
+    import json
+
+    from genesis.guardian.remote import GuardianRemote
+
+    return GuardianRemote._as_json(False, json.dumps(answer), "provision-status")
+
+
+async def test_hypervisor_disks_wire_wrapped_sentinel_is_unavailable() -> None:
+    status = _wire({"ok": False, "action": "provision-status",
+                    "error": "provisioning disabled or unconfigured"})
+    assert isinstance(status["error"], str) and status["error"].startswith("{")  # the real shape
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB, status))
+    hv = _hv(sections)
+    assert hv.status == STATUS_UNAVAILABLE
+    assert "not configured" in hv.error
+
+
+async def test_hypervisor_disks_wire_wrapped_undetected_capacity_is_failed() -> None:
+    """The real undetected-capacity answer (built from the guardian's own
+    dataclass and backup block) is longer than ``_as_json`` keeps, so it cannot
+    be decoded: it must still read failed, never unavailable."""
+    import dataclasses
+
+    from genesis.guardian.provisioning.base import HostCapacity
+
+    answer = {
+        "ok": False,
+        "action": "provision-status",
+        "capacity": dataclasses.asdict(
+            HostCapacity(detected=False, detail="vm config read failed: 401"),
+        ),
+        "backup": {"age_days": None, "require_recent_backup": True,
+                   "backup_max_age_days": 7, "in_flight_upid": ""},
+    }
+    status = _wire(answer)
+    _, _, sections = await collect_host(_FakeRemote(_LIVE_BLOB, status))
+    hv = _hv(sections)
+    assert hv.status == STATUS_ERROR
+    assert hv.error.startswith("provision-status:")
+
+
+def test_non_dict_capacity_never_raises() -> None:
+    from genesis.infra_profile.hypervisor_disks import section_from_status
+
+    for status in ({"ok": False, "error": '{"capacity": "str"}'}, {"ok": False, "capacity": [1]}):
+        assert section_from_status(status).status == STATUS_ERROR

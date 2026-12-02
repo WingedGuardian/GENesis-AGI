@@ -1,0 +1,1 @@
+- **Audio, image and video processors now have `can_handle` coverage.** The knowledge processor tests assert that each processor accepts its supported extensions (case-insensitively) and rejects an unrelated one, matching the existing text and PDF tests (#1467).

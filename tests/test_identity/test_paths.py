@@ -170,7 +170,11 @@ def test_no_reader_builds_a_path_to_a_resolved_file_itself():
         _ROOT / "src/genesis/identity/paths.py",
         _ROOT / "src/genesis/dashboard/routes/config.py",
     }
-    skip_functions: dict[Path, set[str]] = {}
+    # The conversation pointer names CONVERSATION.md when no source exists; it
+    # never reads the file.
+    skip_functions: dict[Path, set[str]] = {
+        _ROOT / "scripts/genesis_session_context.py": {"_conversation_pointer"},
+    }
     offenders = []
     for base in ("src", "scripts"):
         for py in (_ROOT / base).rglob("*.py"):

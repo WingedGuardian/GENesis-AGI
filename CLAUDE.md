@@ -733,7 +733,10 @@ gate works, its exemption categories, and the unit rules for size bounds:
   8. Evidence: every outside-behaviour claim and number, measured or cited.
   9. Shape: expected size in counted lines (`python3 scripts/pr_shape.py --base origin/main`), and the split or the `Shape:` reason. The rule (`.claude/docs/premise-check.md`, step 6): under 500 is the target, 500-1,000 carries a `Shape:` reason, and over 1,000 needs user approval. It is a guideline the session weighs; from 500 to 1,000 a stated reason is enough. Prefer one concern per PR (one mechanism a reviewer can accept or reject alone).
   An issue owes items 1 to 5 (and 6 to 9 if it writes any of them); a plan, and
-  an issue handed to Devin, owe all nine.
+  an issue handed to Devin, owe all nine. An issue OPENS with a plain-words
+  summary of what is wrong or wanted, before its premise section: the form is
+  supporting material, not the issue, and what it has no slot for is otherwise
+  lost.
   In a plan or PR body, `1. Problem: as #<N>` stands for items 1 to 5 when that
   issue answers them; an issue writes its own.
 - **Rework is a contract with two sides.** A send-back's spec is

@@ -42,6 +42,12 @@ class HostCapacity:
     # QEMU guest agent enabled? None = unknown. Informational: with the agent a
     # vzdump is filesystem-consistent (fsfreeze); without it, crash-consistent.
     vm_agent_enabled: bool | None = None
+    # Per-disk IO limits IN FORCE (disk name → {limit key: raw PVE value}),
+    # from a separate ``current=1`` config read; an empty map is a disk with
+    # none. None = the in-force read failed or is unsupported, the reason in
+    # ``disk_limits_detail``; capacity detection never depends on it.
+    disk_limits: dict[str, dict[str, str]] | None = None
+    disk_limits_detail: str = ""
     detail: str = ""
 
 

@@ -110,7 +110,12 @@ foreground session, when the hook can read the body in full:
 `scripts/hooks/issue_premise_gate.py` blocks a body the premise gate would label
 `premises-missing` and names the missing answers (`.claude/docs/premise-check.md`, "At plan
 and issue time"). Add the section and run the command again. Anything the hook cannot read
-in full passes, and the server label still applies afterwards.
+in full passes, and the server label still applies afterwards. The same hook refuses a body
+with fewer than 200 characters of prose before that section: an issue opens with a
+plain-words summary, and the premise answers support it (`premise-check.md`, "An issue
+opens with a summary"). `scripts/file_tracker_issue.py` applies the same two checks itself,
+since it calls gh from Python where the hook cannot see it: after its privacy scan and
+before any network call, it refuses such a body with exit `2`, nothing posted.
 
 Exit codes: `0` filed (or dry-run clean) · `2` refused — **nothing was posted**, that
 is a hard guarantee · `3` an identical title already exists · `4` **INDETERMINATE** ·
