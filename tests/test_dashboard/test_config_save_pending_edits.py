@@ -101,6 +101,19 @@ const out = {};
   pending.shift()(ok({version: "s2", content: "steering resolved"})); await save;
   out.version = store.configModal.version;
   out.editor = store._configEditor.value;
+  // A save that fails after the modal moved on leaves the new file's message alone.
+  // (_initConfigEditor clears `saving` when it builds the new editor.)
+  store._configEditor = editorOf("conversation text");
+  store.configModal.saveError = null; store.configModal.saving = false;
+  const failing = store.saveConfigFile(); await tick();
+  // The response arrives for the current editor; the editor changes while its body is read.
+  let body;
+  const parsed = new Promise(r => { body = r; });
+  pending.shift()({ok: false, json: () => parsed}); await tick();
+  store._configEditor = editorOf("another file");
+  body({error: "STEERING.md changed since you opened it"});
+  await failing;
+  out.staleError = store.configModal.saveError;
   // Two opens answered out of order: the newest one wins.
   const a = store.openConfigFile({name: "A.yaml"}); await tick();
   const b = store.openConfigFile({name: "B.yaml"}); await tick();
@@ -133,6 +146,7 @@ def test_a_late_response_never_touches_another_editor_or_file():
     assert result["version"] == "c1"
     assert result["editor"] == "conversation text"
     assert result["opened"] == ["B.yaml", "B text"]
+    assert result["staleError"] is None
 
 
 _FILE_SAVE_HARNESS = r"""

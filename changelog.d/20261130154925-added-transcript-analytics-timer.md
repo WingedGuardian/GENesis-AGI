@@ -1,0 +1,1 @@
+- Provision an opt-in hourly transcript analytics timer and the opportunity-scan skill. Install and bootstrap provision DuckDB and PyArrow only after persistent opt-in.

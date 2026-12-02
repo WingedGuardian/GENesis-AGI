@@ -268,3 +268,53 @@ def test_deleting_the_replace_note_turns_the_pin_off(cfg):
     assert resp.status_code == 200, resp.get_json()
     assert not is_replace(local.read_text())
     assert "is replaced by" not in read_identity("STEERING.md", identity)
+
+
+def _save(client, content, version, name="STEERING.md"):
+    return client.put(f"/api/genesis/config-files/{name}", json={"content": content, "version": version})
+
+
+def test_a_cr_only_replace_layer_stays_pinned_when_edited(cfg):
+    from genesis.identity.paths import REPLACE_MARKER, is_replace
+
+    client, identity = cfg
+    local = identity / "STEERING.local.md"
+    local.write_bytes(f"{REPLACE_MARKER}\r{_SHIPPED.rstrip()}\r".replace("\n", "\r").encode())
+    data = _open(client)
+    resp = _save(client, data["content"].rstrip() + "\n\nmore\n", data["version"])
+    assert resp.status_code == 200, resp.get_json()
+    assert is_replace(local.read_text())
+
+
+def test_a_replace_layer_stays_pinned_when_the_shipped_file_is_absent(cfg):
+    from genesis.identity.paths import REPLACE_MARKER, is_replace
+
+    client, identity = cfg
+    (identity / "STEERING.md").unlink()
+    local = identity / "STEERING.local.md"
+    local.write_text(f"{REPLACE_MARKER}\nmine\n")
+    data = _open(client)
+    resp = _save(client, data["content"].rstrip() + "\n\nmore\n", data["version"])
+    assert resp.status_code == 200, resp.get_json()
+    assert is_replace(local.read_text()) and "more" in local.read_text()
+
+
+def test_an_unchanged_save_writes_nothing(cfg):
+    client, identity = cfg
+    local = identity / "STEERING.local.md"
+    local.write_text("---\n\nlocal rule\n")
+    before = local.stat()
+    data = _open(client)
+    resp = _save(client, data["content"], data["version"])
+    assert resp.status_code == 200, resp.get_json()
+    after = local.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_a_memory_file_named_local_md_is_not_refused_as_a_layer(cfg):
+    import genesis.dashboard.routes.config as config_mod
+
+    client, _identity = cfg
+    assert not config_mod._misspelled_layer("memory/project_note.local.md")
+    resp = _save(client, "note\n", None, name="memory/project_note.local.md")
+    assert resp.status_code != 403, resp.get_json()

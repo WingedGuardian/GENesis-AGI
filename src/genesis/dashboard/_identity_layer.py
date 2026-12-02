@@ -105,18 +105,22 @@ def save_layer(
                 return {
                     "error": f"{name} changed since you opened it; reload it and edit again"
                 }, 409
-            # A replace layer stays one while the owner keeps its note (ruling
-            # e35396ac): an unchanged save never lets shipped changes back in.
-            pinned = existing is not None and identity_paths.is_replace(existing)
-            try:
-                layer = identity_paths.layer_for(name, default, content, pinned=pinned)
-            except ValueError:
-                return {
-                    "error": f"an empty {name} would drop every shipped line; remove text selectively",
-                }, 422
-            if layer or existing is not None:
-                identity_paths.write_atomic(local, layer)
-            saved = identity_paths.read_identity(name, identity_dir)
+            if content == current:
+                # Nothing changed: write nothing, and the layer keeps its kind.
+                layer, saved = existing or "", current
+            else:
+                # A replace layer stays one while the owner keeps its note (ruling
+                # e35396ac): a save never lets shipped changes back in.
+                pinned = existing is not None and identity_paths.is_replace(existing)
+                try:
+                    layer = identity_paths.layer_for(name, default, content, pinned=pinned)
+                except ValueError:
+                    return {
+                        "error": f"an empty {name} would drop every shipped line; remove text selectively",
+                    }, 422
+                if layer or existing is not None:
+                    identity_paths.write_atomic(local, layer)
+                saved = identity_paths.read_identity(name, identity_dir)
     except Exception as exc:
         logger.error("Failed to save identity layer %s: %s", name, exc, exc_info=True)
         return {"error": "write failed"}, 500
@@ -127,5 +131,5 @@ def save_layer(
         "path": str(local),
         "version": version(saved),
         "content": saved,
-        "replaced": layer.startswith(identity_paths.REPLACE_MARKER),
+        "replaced": identity_paths.is_replace(layer),
     }, 200

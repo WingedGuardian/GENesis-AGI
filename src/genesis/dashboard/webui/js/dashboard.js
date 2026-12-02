@@ -3944,6 +3944,8 @@
           const el = document.getElementById("config-ace-editor");
           if (!el || !window.ace) return;
           if (this._configEditor) { this._configEditor.destroy(); this._configEditor = null; }
+          // A save still pending for the editor being replaced can no longer clear this.
+          this.configModal.saving = false;
           const editor = window.ace.edit(el);
           editor.setTheme("ace/theme/twilight");
           const mode = this.configModal.syntax === "yaml" ? "ace/mode/yaml" : "ace/mode/markdown";
@@ -3998,6 +4000,7 @@
                 : "Saved";
             } else {
               const data = await resp.json().catch(() => ({}));
+              if (this._configEditor !== editor) return;
               this.configModal.saveError = data.error || "Save failed";
             }
           } catch (e) {

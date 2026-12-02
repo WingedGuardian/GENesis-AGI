@@ -194,6 +194,8 @@ def _misspelled_layer(name: str) -> bool:
     The identity resolvers key on the last path segment, so ``x/STEERING.md``
     would otherwise reach the tracked file and skip the layer path entirely.
     """
+    if name.startswith("memory/"):
+        return False  # auto-memory files resolve in the memory directory first
     base = name.rsplit("/", 1)[-1]
     return name != base and (bool(_layer_name(base)) or base.endswith(".local.md"))
 
@@ -248,7 +250,7 @@ def config_file_update(name: str):
 
     if _misspelled_layer(name):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
-    if name.endswith(".local.md"):
+    if name.endswith(".local.md") and not name.startswith("memory/"):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
     layer = _layer_name(name)
     if layer:

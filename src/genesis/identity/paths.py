@@ -102,8 +102,10 @@ def _read_text(path: Path) -> str:
 
 
 def is_replace(text: str) -> bool:
-    """Whether a local layer's *text* opens with the replace marker (BOM ignored)."""
-    return text.lstrip("\ufeff").partition("\n")[0].strip() == REPLACE_MARKER
+    """Whether a local layer's *text* opens with the replace marker (BOM ignored,
+    CRLF and CR read as LF, as the resolver reads it)."""
+    first = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").partition("\n")[0]
+    return first.strip() == REPLACE_MARKER
 
 
 def _replaces(local: Path) -> bool:
@@ -199,7 +201,9 @@ def layer_for(name: str, default: str | None, effective: str, *, pinned: bool = 
     if kept_note:
         effective = effective[len(note):].lstrip("\n")
     if default is None:
-        return effective
+        # No shipped file: the resolver shows the body alone, without a note, so a
+        # pinned layer keeps its marker for when the shipped file comes back.
+        return f"{REPLACE_MARKER}\n{effective}" if pinned and effective.strip() else effective
     default = default.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if not effective.strip():
         raise ValueError(f"an empty {name} would drop every shipped line; remove text selectively")
