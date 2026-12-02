@@ -4644,8 +4644,12 @@ verified: 242ea4a32 2026-11-30
   selection or activation. See `docs/reference/qualification-continuation.md`.
   The paired judge screen freezes the original Flash archive and a 30-case
   sample. A separate four-call probe plan can establish exact gateway identity
-  with its own source, price and spending decision. Screen requests run serially
-  under a separate decision. Interrupted reports retain verified prefixes,
+  with its own source, price and spending decision. An exact three-probe
+  continuation can carry one settled and acknowledged proof from a stopped
+  plan. It binds the original evidence and verifies the new owner and child
+  journals before screen admission. Receipt waiting is bounded and reads
+  generation metadata. Screen requests run serially under a separate decision.
+  Interrupted reports retain verified prefixes,
   unresolved liabilities and detached receipt evidence. See
   `docs/reference/qualification-runner.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference
