@@ -23,7 +23,13 @@ from genesis.infra_profile.types import PLANE_HOST, SectionResult
 
 logger = logging.getLogger(__name__)
 
-HOST_SECTIONS = ("host_system", "host_storage_pool", "host_virt", "host_time")
+HOST_SECTIONS = (
+    "host_system",
+    "host_storage_pool",
+    "host_virt",
+    "host_time",
+    "container_disk_limits",
+)
 # Every host-plane section, including those built from another gateway answer
 # than the host-profile blob (``hypervisor_disks``, from provision-status).
 ALL_HOST_SECTIONS = (*HOST_SECTIONS, hypervisor_disks.SECTION)
@@ -65,6 +71,10 @@ def _split(name: str, raw: dict[str, Any], fact_keys: frozenset[str]) -> Section
     # reading — review 2026-07-13).
     if "error" in raw:
         return SectionResult.failed(name, str(raw["error"]), plane=PLANE_HOST)
+    # A section that cannot apply on this host (no incus, say) says so with a
+    # reason: unavailable, not failed, so it never reads as a fault.
+    if set(raw) == {"unavailable"}:
+        return SectionResult.unavailable(name, str(raw["unavailable"]), plane=PLANE_HOST)
     facts = {k: v for k, v in raw.items() if k in fact_keys}
     metrics = {k: v for k, v in raw.items() if k not in fact_keys}
     return SectionResult(name=name, plane=PLANE_HOST, facts=facts, metrics=metrics)
@@ -121,11 +131,17 @@ _TIME_FACTS = frozenset(
     }
 )
 
+# Container disk IO limits: what Incus has configured is a fact; the host-side
+# io.max reading is a metric, so a read hiccup (a container restart, a sudo
+# failure) flipping it between empty and unreadable mints no drift.
+_CONTAINER_DISK_FACTS = frozenset({"configured", "root_limits", "cc_tmp_limits"})
+
 _FACT_KEYS = {
     "host_system": _SYSTEM_FACTS,
     "host_storage_pool": _STORAGE_FACTS,
     "host_virt": _VIRT_FACTS,
     "host_time": _TIME_FACTS,
+    "container_disk_limits": _CONTAINER_DISK_FACTS,
 }
 
 

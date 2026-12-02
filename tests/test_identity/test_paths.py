@@ -170,7 +170,11 @@ def test_no_reader_builds_a_path_to_a_resolved_file_itself():
         _ROOT / "src/genesis/identity/paths.py",
         _ROOT / "src/genesis/dashboard/routes/config.py",
     }
-    skip_functions: dict[Path, set[str]] = {}
+    # The conversation pointer names CONVERSATION.md when no source exists; it
+    # never reads the file.
+    skip_functions: dict[Path, set[str]] = {
+        _ROOT / "scripts/genesis_session_context.py": {"_conversation_pointer"},
+    }
     offenders = []
     for base in ("src", "scripts"):
         for py in (_ROOT / base).rglob("*.py"):
@@ -217,3 +221,124 @@ def test_a_replace_layer_never_reads_the_shipped_file(ident):
         "_[The shipped STEERING.md is replaced by STEERING.local.md.]_\n\nmy rules\n"
     )
     assert [p.name for p in effective_sources("STEERING.md", ident)] == ["STEERING.local.md"]
+
+
+# ── #5046 round 1: layer_for decides an append by structure ─────────────
+
+_SHIPPED = "# Steering\n\nShipped rule.\n"
+
+
+@pytest.mark.parametrize(
+    ("edited", "added"),
+    [
+        ("# Steering\n\nShipped rule.\n---\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.\n---\n\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.\n\n   ---\n\nnew rule\n", "new rule"),
+        ("# Steering\n\nShipped rule.  \n\nnew rule\n", "new rule"),
+        ("# Steering\r\rShipped rule.\r\rnew rule\r", "new rule"),
+        ("# Steering\n\nShipped rule.\n\n    code line\n    more code\n", "    code line\n    more code"),
+        ("# Steering\n\nShipped rule.\n\n\tnested item\n", "\tnested item"),
+    ],
+)
+def test_an_addition_after_the_shipped_text_is_an_append(edited, added):
+    from genesis.identity.paths import compose, layer_for
+
+    layer = layer_for("STEERING.md", _SHIPPED, edited)
+    assert not layer.startswith(REPLACE_MARKER), layer
+    assert layer == "---\n\n" + added + "\n"
+    assert compose("STEERING.md", _SHIPPED, layer).endswith(added + "\n")
+
+
+def test_a_change_to_the_shipped_text_is_a_replace():
+    from genesis.identity.paths import layer_for
+
+    layer = layer_for("STEERING.md", _SHIPPED, "# Steering\n\nShipped rule, edited.\n\nnew rule\n")
+    assert layer.startswith(REPLACE_MARKER)
+
+
+def test_compose_keeps_a_hand_written_layers_indentation():
+    from genesis.identity.paths import compose
+
+    out = compose("STEERING.md", _SHIPPED, "\n    code line\n")
+    assert out.endswith("\n    code line\n"), out
+
+
+def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
+    import os
+    import threading
+
+    (ident / "STEERING.md").write_text(_SHIPPED, encoding="utf-8")
+    os.mkfifo(ident / "STEERING.local.md")
+    outcome = []
+
+    def read():
+        try:
+            read_identity("STEERING.md", ident)
+            outcome.append("returned")
+        except OSError:
+            outcome.append("raised")
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert outcome == ["raised"]
+    assert effective_sources("STEERING.md", ident)  # no hang either
+
+
+def test_write_atomic_stages_in_the_private_directory(ident, monkeypatch):
+    import os
+
+    from genesis.identity import paths
+
+    target = ident / "STEERING.local.md"
+    (ident / paths.STAGING_DIR).mkdir(mode=0o700)
+    (ident / paths.STAGING_DIR / "STEERING.local.md.tmp").write_text("left by a killed write")
+    seen = []
+    real = os.replace
+
+    def spy(src, dst):
+        seen.append((Path(src).parent.name, Path(src).name))
+        return real(src, dst)
+
+    monkeypatch.setattr(paths.os, "replace", spy)
+    paths.write_atomic(target, "---\n\nrule\n")
+    assert seen == [(paths.STAGING_DIR, "STEERING.local.md.tmp")]
+    assert target.read_text() == "---\n\nrule\n"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in ident.iterdir()) == [paths.STAGING_DIR, "STEERING.local.md"]
+    assert list((ident / paths.STAGING_DIR).iterdir()) == []
+
+
+def test_write_atomic_refuses_a_symlinked_staging_dir(ident, tmp_path):
+    from genesis.identity import paths
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (ident / paths.STAGING_DIR).symlink_to(elsewhere)
+    with pytest.raises(OSError):
+        paths.write_atomic(ident / "STEERING.local.md", "x")
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_directory_at_a_layer_leaks_no_descriptor(ident):
+    import os
+
+    from genesis.identity.paths import read_regular
+
+    (ident / "STEERING.md").write_text(_SHIPPED, encoding="utf-8")
+    (ident / "STEERING.local.md").mkdir()
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(20):
+        with pytest.raises(OSError):
+            read_identity("STEERING.md", ident)
+        with pytest.raises(OSError):
+            read_regular(ident / "STEERING.local.md")
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_crlf_and_cr_layers_read_as_lf(ident):
+    (ident / "STEERING.md").write_bytes(b"# Steering\r\n\r\nShipped rule.\r\n")
+    (ident / "STEERING.local.md").write_bytes(b"---\r\rlocal rule\r")
+    text = read_identity("STEERING.md", ident)
+    assert "\r" not in text
+    assert text == "# Steering\n\nShipped rule.\n\n---\n\nlocal rule\n"

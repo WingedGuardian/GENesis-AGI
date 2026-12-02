@@ -740,3 +740,181 @@ def test_summary_chars_stops_at_the_form_and_skips_headings() -> None:
     assert gate.summary_chars("> quoted\n- item\n\n## Verification\n") == len("quoted") + len(
         "item"
     )
+
+
+# -- the sections-missing label (owner, 2026-12-01) ----------------------------
+
+_SECTIONS_NEW = "2026-12-03T00:00:00Z"  # created after SECTIONS_EPOCH
+_SECTIONS = (
+    "## What happens\nThe guard reports a merged migration as deleted on main at abc123.\n\n"
+    "## Expected\nOnly a real deletion is reported, as docs/x.md:40 states.\n\n"
+)
+_NINE_FULL = _NINE_SUMMARISED.replace("## Premise checks", _SECTIONS + "## Premise checks", 1)
+
+
+def test_missing_sections_names_each_absent_section_in_order() -> None:
+    assert gate.missing_sections(_NINE_SUMMARISED) == ["What happens", "Expected"]
+    assert gate.missing_sections(_NINE_FULL) == []
+    only_one = _NINE_SUMMARISED.replace(
+        "## Premise checks", "## Expected\nIt passes.\n\n## Premise checks", 1
+    )
+    assert gate.missing_sections(only_one) == ["What happens"]
+
+
+def test_a_heading_with_nothing_under_it_does_not_count() -> None:
+    empty = _NINE_SUMMARISED.replace(
+        "## Premise checks", "## What happens\n\n## Expected\n\n## Premise checks", 1
+    )
+    assert gate.missing_sections(empty) == ["What happens", "Expected"]
+
+
+def test_any_heading_depth_and_a_longer_title_count() -> None:
+    """The issue form renders its fields as ### headings."""
+    body = "### What happens today\nIt crashes.\n\n### Expected behaviour\nIt passes.\n"
+    assert gate.missing_sections(body) == []
+
+
+def test_a_quoted_or_listed_heading_does_not_count() -> None:
+    body = "> ## What happens\n> It crashes.\n\n- ## Expected\n  It passes.\n"
+    assert gate.missing_sections(body) == ["What happens", "Expected"]
+
+
+def test_a_new_issue_without_sections_gets_the_label() -> None:
+    plan = gate.decide(_event("opened", _NINE_SUMMARISED, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL in plan.add
+    plan = gate.decide(_event("opened", _NINE_FULL, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_adding_the_sections_removes_the_label_even_on_an_old_issue() -> None:
+    plan = gate.decide(_event("edited", _NINE_FULL, labels=[gate.SECTIONS_LABEL], created=_OLD))
+    assert gate.SECTIONS_LABEL in plan.remove
+
+
+def test_an_issue_from_before_the_sections_epoch_is_never_newly_labelled() -> None:
+    plan = gate.decide(_event("edited", _NINE_SUMMARISED, created=_SUMMARY_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_a_bug_form_report_is_exempt_from_the_sections_label() -> None:
+    headings = gate._bug_form_headings()
+    body = "\n\n".join(f"{h}\n\nshort" for h in headings) + "\n"
+    assert gate.missing_sections(body) == []
+    plan = gate.decide(_event("opened", body, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_the_sections_label_is_created_before_it_is_added() -> None:
+    assert gate.SECTIONS_LABEL in gate._LABEL_DEFS
+
+
+def test_the_feature_form_asks_for_every_required_section() -> None:
+    """A web-form issue renders each field as a ### heading, so the form must carry
+    a required field per section or every form-filed issue is labelled."""
+    import yaml
+
+    form = yaml.safe_load(
+        (gate.BUG_FORM.parent / "feature_request.yml").read_text(encoding="utf-8")
+    )
+    required = {
+        item["attributes"]["label"]
+        for item in form["body"]
+        if isinstance(item, dict) and (item.get("validations") or {}).get("required")
+    }
+    assert set(gate.REQUIRED_SECTIONS) <= required
+def test_a_section_holding_only_a_code_block_is_named_as_empty_not_absent() -> None:
+    body = "## What happens\n```\n$ cmd\nTraceback\n```\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(body) == ["What happens"]
+    msg = gate.sections_message(["What happens"], body)
+    assert "heading is there but" in msg and "has no sentence under it" in msg
+    assert "The body has no" not in msg
+
+
+def test_an_absent_section_is_named_as_absent() -> None:
+    msg = gate.sections_message(["What happens", "Expected"], "## Summary\nx\n")
+    assert "The body has no `## What happens` and `## Expected` section." in msg
+    assert "heading is there" not in msg
+
+
+def test_a_deeper_subheading_stays_inside_its_section() -> None:
+    body = "## What happens\n### Details\nIt crashes.\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(body) == []
+    shallower = "### What happens\n## Other\nIt crashes.\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(shallower) == ["What happens"]
+
+
+def test_the_issue_form_empty_placeholder_is_not_prose() -> None:
+    body = "### What happens\n\n_No response_\n\n### Expected\n\nIt passes.\n"
+    assert gate.missing_sections(body) == ["What happens"]
+
+
+def test_the_devin_label_event_also_syncs_the_sections_label() -> None:
+    plan = gate.decide(
+        _event(
+            "labeled",
+            _NINE_SUMMARISED,
+            labels=["devin-ready"],
+            label="devin-ready",
+            created=_SECTIONS_NEW,
+        )
+    )
+    assert gate.SECTIONS_LABEL in plan.add
+# -- round 1: nesting and the stand-alone summary (PR 5275) --------------------
+
+_P = "It does a thing."
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        # A required subheading inside the other section keeps the outer one open.
+        (f"## What happens\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        (f"## What happens\n\n{_P}\n\n## Expected\n\n### What happens after the fix\n\n{_P}", []),
+        # One paragraph under a nested required heading fills both (a decision).
+        (f"## What happens\n\n### Expected output\n\n{_P}", []),
+        # A non-required sibling subheading leaves the stack intact.
+        (
+            f"## What happens\n\n### Details\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}",
+            [],
+        ),
+        # A shallower unrelated heading closes both.
+        (
+            f"## What happens\n\n### Expected output\n\n## Other\n\n{_P}\n\n## Expected\n\n{_P}",
+            ["What happens"],
+        ),
+        # The premise form never counts as narrative, at any depth.
+        (
+            f"## What happens\n\n{_P}\n\n## Expected\n\n### Premise checks\n\n1. Observed: x",
+            ["Expected"],
+        ),
+        # Siblings at different depths.
+        (f"### What happens\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        # Whole words only: "Expectedly" is not "Expected".
+        (f"## Expectedly nothing\n\n{_P}\n\n## What happens\n\n{_P}", ["Expected"]),
+    ],
+)
+def test_section_nesting_and_titles(body: str, missing: list[str]) -> None:
+    assert gate.missing_sections(body) == missing
+
+
+def test_the_summary_count_stops_at_the_first_narrative_section() -> None:
+    """Owner 2026-12-02: the summary stands alone; What happens never pads it."""
+    body = (
+        "## Summary\n\nShort one.\n\n## What happens\n\n"
+        + "x" * 220
+        + "\n\n## Expected\n\nok\n\n## Premise checks\n\n1. a"
+    )
+    assert gate.summary_chars(body) == len("Short one.")
+    assert gate.summary_short({"body": body})
+
+
+def test_the_summary_count_stops_at_a_form_rendered_section() -> None:
+    body = "### Summary\n\nShort one.\n\n### What happens\n\n" + "x" * 220
+    assert gate.summary_chars(body) == len("Short one.")
+
+
+def test_an_expected_subheading_inside_the_summary_ends_the_count() -> None:
+    """The accepted edge of the stand-alone rule: any required-section heading,
+    at any depth, ends the summary."""
+    body = "## Summary\n\n" + "y" * 100 + "\n\n### Expected output\n\n" + "x" * 220
+    assert gate.summary_chars(body) == 100

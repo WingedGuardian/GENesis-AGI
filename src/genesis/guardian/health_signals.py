@@ -760,6 +760,42 @@ async def check_pause_state(config: GuardianConfig) -> PauseState:
 
 # ── Collectors ──────────────────────────────────────────────────────────
 
+#: Each liveness probe by the name it stamps on its SignalResult: the map
+#: reread_failed takes back to the probe. By attribute name, resolved at call
+#: time, so a patched probe is the one read.
+_PROBES = {
+    "container_exists": "probe_container_exists",
+    "icmp_reachable": "probe_icmp_reachable",
+    "health_api": "probe_health_api",
+    "heartbeat_canary": "probe_heartbeat_canary",
+    "log_freshness": "probe_log_freshness",
+    "io_saturation": "probe_io_saturation",
+}
+
+
+async def reread_failed(config: GuardianConfig, snapshot: HealthSnapshot) -> HealthSnapshot:
+    """The failed probes of ``snapshot`` read again, in parallel, their fresh
+    results put in its place (#5182): a fast failure is as old as the slowest
+    probe and the pause check after it. A re-read that raises, or a name with
+    no probe, keeps its failure. A cancel propagates."""
+    failed = [s.name for s in snapshot.failed_signals]
+    names = [n for n in failed if n in _PROBES]
+    for name in set(failed) - set(names):
+        logger.warning("No probe reads %s again; its failure stands", name)
+    fresh = await asyncio.gather(
+        *(globals()[_PROBES[n]](config) for n in names), return_exceptions=True,
+    )
+    for name, result in zip(names, fresh, strict=True):
+        if isinstance(result, SignalResult) and result.name == name:
+            snapshot.signals[name] = result
+        else:
+            logger.warning(
+                "Re-read of %s failed; its failure stands", name,
+                exc_info=result if isinstance(result, BaseException) else None,
+            )
+    return snapshot
+
+
 
 async def collect_all_signals(config: GuardianConfig) -> HealthSnapshot:
     """Run all 6 probes in parallel, then suspicious checks if healthy."""

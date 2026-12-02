@@ -630,7 +630,9 @@ rather than reporting a false isolation.
 `~/.genesis/cc-tmp`, made writable by the container user via a `chown` from
 container-root (no `security.shifted` — a fresh volume mounts owned by
 container-root, and chown maps to the correct unprivileged host uid). Root's
-`limits.read`/`limits.write` IO caps are mirrored onto the device. Size defaults
+`limits.read`/`limits.write` IO caps are mirrored onto the device (they take
+effect only where the storage pool sits on a physical block device; the
+infrastructure posture check reports which). Size defaults
 to 2 GiB (`CCTMPVOL_SIZE_GIB`).
 
 **How installs get it.** Fresh installs: `scripts/host-setup.sh` applies it at
