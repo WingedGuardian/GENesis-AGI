@@ -31,9 +31,16 @@ _CWD_CHANGERS = frozenset({"cd", "pushd", "popd"})
 #: inside it. Deliberately not the plan gate's 8 MB cap.
 _MAX_BODY_BYTES = 256 * 1024
 #: The CLOSED allow-list of programs an earlier step may run and still leave a body
-#: file readable (owner ruling): none of them can write a file. Deliberately not `rg`
+#: file readable (owner ruling): none of them can write a file. A plain `git push` is
+#: the one addition (AM-36, `_plain_push`). Deliberately not `rg`
 #: or `ag` (`--pre` runs a program), nor any other read-only tool: unlisted passes.
 _INERT = frozenset({"cd", "echo", "grep", "true", "test", "["})
+#: The flags a plain ``git push`` may carry and still count as inert (AM-36). Closed:
+#: ``--receive-pack`` and ``--exec`` (and their prefixes) name a program git runs.
+_PLAIN_PUSH_FLAGS = frozenset({"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose"})
+#: A push word the shell passes unchanged: argv holds words before expansion, so a
+#: brace, `$`, substitution or glob could still become `--exec=...` after this check.
+_PUSH_WORD = re.compile(r"[A-Za-z0-9._/:@^+-]+")
 _TEE = re.compile(r"(?<![\w-])tee(?![\w-])")
 #: The only `>` spellings the rule above exempts, each matched as a WHOLE
 #: whitespace-delimited token of the raw command: neither can write the body file.
@@ -109,10 +116,29 @@ def _read_body(path: str) -> str | None:
         os.close(fd)
 
 
+def _plain_push(seg) -> bool:
+    """``git push`` with only ``_PLAIN_PUSH_FLAGS`` and literal words, and no ``ext::``-style
+    remote (a transport that runs a command)."""
+    return (
+        seg.exe == "git"
+        and seg.argv[1:2] == ["push"]
+        and all(
+            _PUSH_WORD.fullmatch(w)
+            and "::" not in w
+            and (not w.startswith("-") or w in _PLAIN_PUSH_FLAGS)
+            for w in seg.argv[2:]
+        )
+    )
+
+
 def _inert(seg) -> bool:
     """The segment runs a program on ``_INERT`` directly: its first raw word is that
-    program (no ``NAME=value`` before it, no wrapper), and a grep has no ``--pre*``."""
-    if seg.exe not in _INERT:
+    program (no ``NAME=value`` before it, no wrapper), and a grep has no ``--pre*``.
+
+    A plain ``git push`` counts too (AM-36): the push guard requires a branch's first
+    push and its ``gh pr create`` in one command, and a push whose only flags are in
+    ``_PLAIN_PUSH_FLAGS`` writes no body file."""
+    if seg.exe not in _INERT and not _plain_push(seg):
         return False
     try:
         words = shlex.split(seg.raw.lstrip("({! \t"), comments=True)

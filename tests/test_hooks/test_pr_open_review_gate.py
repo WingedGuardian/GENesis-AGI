@@ -1744,6 +1744,68 @@ class TestSpecCheck:
         assert done.returncode == 2 and "Spec: x-design.md" in done.stderr
 
     @pytest.mark.parametrize(
+        ("before", "opens"),
+        [
+            ("git push -u origin HEAD && ", True),
+            ("git -C . push -u origin HEAD && ", False),
+            ("git commit -q -m x && ", False),
+            ("git push --receive-pack=x ../r.git HEAD && ", False),
+            ("git push --exec=x ../r.git HEAD && ", False),
+            ("git push --set-upstream origin HEAD && ", True),
+            ("git push -u -- origin HEAD && ", False),
+            ("git push --force-with-lease -u origin HEAD && ", False),
+            ("git push ../r.git {--exec=x,HEAD} && ", False),
+            ("git push -u origin $X && ", False),
+            ('git push -u origin "$(echo --exec=x)" && ', False),
+            ("git push ext::sh HEAD && ", False),
+        ],
+        ids=[
+            "first-push-shape",
+            "push-with-option-first",
+            "other-git-step",
+            "receive-pack",
+            "exec",
+            "set-upstream",
+            "double-dash",
+            "unlisted-flag",
+            "brace-expansion",
+            "variable",
+            "substitution",
+            "ext-transport",
+        ],
+    )
+    def test_a_plain_push_before_the_create_leaves_the_body_readable(self, box, before, opens):
+        """AM-36: the push guard requires the first push and its create in one command."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
+        done = _srun(box, before + _body_file(box, "Spec: x-design.md\n"))
+        if opens:
+            assert done.returncode == 0, done.stderr
+            # The body really is read after the push: a spec with no verdict refuses.
+            done = _srun(box, before + _body_file(box, "Spec: y-design.md\n", name="b2.md"))
+            assert done.returncode == 2 and "Spec: y-design.md" in done.stderr
+        else:
+            assert done.returncode == 2 and "could not read the PR body" in done.stderr
+
+    def test_a_verdict_name_without_md_counts_only_when_that_spec_exists(self, box):
+        """AM-35: reviewers drop the `.md` (2 of 4 measured runs)."""
+        home = box.tmp / "gh"
+        env = {"GENESIS_HOME": str(home)}
+        for text in ("Spec check: CLEAN x-design", "Spec check: CONTRADICTS `x-design`"):
+            _agent(box, prompt="Review.", text=text)
+            done = _srun(box, extra_env=env)
+            assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "x-design.md").write_text("# x\n")
+        done = _srun(box, extra_env=env)
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert _srun(box, f"{CREATE} {DEPART}", extra_env=env).returncode == 0
+        _agent(box, prompt=HERE, text="Spec check: CLEAN x-design", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"), extra_env=env)
+        assert done.returncode == 0, done.stderr
+
+    @pytest.mark.parametrize(
         "spelling",
         [
             "@~/.genesis/output/specs/x-design.md",
