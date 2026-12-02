@@ -88,7 +88,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
+    "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
     "_check_codex_round_escalation",
@@ -108,6 +110,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_neighbours_are_inert",
     "_open_pr_count_for_branch",
     "_open_prs_for_branch",
+    "_other_route_rewrite",
     "_parse_push_porcelain",
     "_past_terminal_push_deny",
     "_past_terminal_route_deny",
@@ -142,7 +145,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "d0782c8307f2eb84f1e8e4ea3511157a499d51abd69ea009cd2a8c646be2e179"
+PUBLISHING_GUARD_DIGEST = "ee524e1b5b9e46e4ff8383223a40a59f4a450c353abd9a2a6e8aa0f9dad3a10e"
 
 
 def direct_publishing_allowance(request, guard):

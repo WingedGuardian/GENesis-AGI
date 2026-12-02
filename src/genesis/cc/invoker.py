@@ -3926,6 +3926,25 @@ class CCInvoker:
 
                     event = StreamEvent.from_raw(event_raw)
 
+                    if event.event_type == "init":
+                        # The init event names the model that actually runs; it
+                        # must name the effort that was actually DISPATCHED too
+                        # (#5151). ``dispatched_effort`` is read off the CLI
+                        # args above: "n/a" when --effort was omitted for a
+                        # model that takes none, so the header's stored effort
+                        # must not ride along to that run. The relay reads it
+                        # back in ``set_running_model``.
+                        event = replace(
+                            event,
+                            raw={
+                                **(event.raw or {}),
+                                "effort": (
+                                    "" if dispatched_effort == "n/a"
+                                    else dispatched_effort
+                                ),
+                            },
+                        )
+
                     # Log CC version from init event (pure observability)
                     if etype == "system" and event_raw.get("subtype") == "init":
                         cc_version = event_raw.get("version", "unknown")

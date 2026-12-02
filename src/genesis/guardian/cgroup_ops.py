@@ -25,7 +25,7 @@ from pathlib import Path
 
 from genesis.guardian._subprocess import run_subprocess as _run_subprocess
 from genesis.guardian.health_signals import parse_psi_content
-from genesis.util.proc_io import rank_by_io_rate, read_proc_io
+from genesis.util.proc_io import rank_by_io_rate, read_proc_io, read_starttime
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +111,48 @@ async def read_swap_max(container: str) -> str | None:
     except Exception as exc:
         logger.warning("Failed to read memory.swap.max for %s: %s", container, exc)
         return None
+
+
+async def read_io_max(container: str) -> tuple[str, list[str]]:
+    """Read io.max for the container's cgroup: is any IO limit held by the kernel?
+
+    Returns ``(state, entries)``:
+
+    - ``("entries", lines)``: at least one line carries a real limit;
+    - ``("empty", [])``: read fine and no line limits anything. A line whose
+      every value is ``max`` counts as empty: it is what ``relieve_io_max``
+      leaves behind;
+    - ``("unreadable", [])``: a non-zero exit or an exception (container
+      stopped, cgroup v1, a non-standard layout, no passwordless sudo).
+
+    Not ``read_swap_max``'s ``strip() or None``: that folds an empty file into
+    "unreadable", and empty is the answer here. Read through ``sudo -n`` for
+    the same ownership reason as ``read_swap_max``; ``-n`` never waits for a
+    password, so a missing sudo rule fails at once instead of on the timeout.
+    """
+    io_max_path = _cgroup_path(container) / "io.max"
+    try:
+        rc, stdout, _stderr = await _run_subprocess(
+            "sudo",
+            "-n",
+            "cat",
+            str(io_max_path),
+            timeout=10.0,
+        )
+    except Exception as exc:
+        logger.warning("Failed to read io.max for %s: %s", container, exc)
+        return ("unreadable", [])
+    if rc != 0:
+        return ("unreadable", [])
+    entries = []
+    for line in stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        values = [part.partition("=")[2] for part in fields[1:]]
+        if any(value and value != "max" for value in values):
+            entries.append(line.strip())
+    return ("entries", entries) if entries else ("empty", [])
 
 
 async def activate_swap_max(container: str) -> bool:
@@ -315,7 +357,7 @@ def find_top_io_pids_rate(
 
     Each entry is a dict with keys:
       pid, comm, read_rate, write_rate, total_rate (bytes/sec),
-      read_bytes_cumulative, write_bytes_cumulative.
+      read_bytes_cumulative, write_bytes_cumulative, starttime.
 
     PIDs that disappear between samples are silently skipped.
     Returns an empty list on any error.
@@ -328,7 +370,7 @@ def find_top_io_pids_rate(
 
 
 async def kill_pid(
-    pid: int, sig: int = signal.SIGKILL, *, container: str = "",
+    pid: int, sig: int = signal.SIGKILL, *, container: str = "", expect_start: int | None = None,
 ) -> bool:
     """Kill a process via sudo kill.
 
@@ -337,6 +379,8 @@ async def kill_pid(
       - pid > 1 (prevents init kill)
       - If container is specified, verifies the PID belongs to that
         container's cgroup before killing (prevents host process kill)
+      - With ``expect_start``, the pid's /proc starttime must still be it,
+        read right before the kill (a reused pid is another process)
     Returns True on success.
     """
     if pid <= 1:
@@ -351,6 +395,10 @@ async def kill_pid(
                 pid, container, len(cgroup_pids),
             )
             return False
+
+    if expect_start is not None and read_starttime(pid) != expect_start:
+        logger.error("Refusing to kill pid %d — it changed identity since it was sampled", pid)
+        return False
 
     try:
         rc, stdout, stderr = await _run_subprocess(

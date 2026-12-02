@@ -59,6 +59,30 @@ async def test_the_init_event_retitles_the_header():
 
 
 @pytest.mark.asyncio
+async def test_an_init_event_carrying_an_effort_replaces_the_stored_one():
+    """#5151: the init event carries the effort actually dispatched, so a
+    retitle takes that effort rather than the stored one."""
+    s = _streamer()
+    on_event = _on_event(s)
+    await on_event(
+        StreamEvent(event_type="init", raw={"model": "claude-opus-5-5", "effort": "low"})
+    )
+    assert s._prefix == "[Opus 5.5 / Low]"
+
+
+@pytest.mark.asyncio
+async def test_an_init_retitle_flushes_the_fresh_draft():
+    """#5151: a fresh draft still shows the requested model until the next text
+    event, so the retitle is flushed at once."""
+    s = _streamer()
+    on_event = _on_event(s)
+    await on_event(StreamEvent(event_type="init", raw={"model": "claude-sonnet-5-5"}))
+    assert s._prefix == "[Sonnet 5.5 / High]"
+    s.bot.send_message_draft.assert_awaited_once()
+    assert s.bot.send_message_draft.await_args.kwargs["text"] == "[Sonnet 5.5 / High]"
+
+
+@pytest.mark.asyncio
 async def test_a_failover_peers_init_retitles_a_disabled_streamer():
     """Home init, a rate limit (which disables the draft), then the peer's init.
     The final header names the peer."""
@@ -69,8 +93,11 @@ async def test_a_failover_peers_init_retitles_a_disabled_streamer():
     rejected = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}
     await on_event(StreamEvent(event_type="rate_limit_event", raw=rejected))
     assert not s.enabled
-    await on_event(StreamEvent(event_type="init", raw={"model": "glm-5.3[1m]"}))
-    assert s._prefix == "[glm-5.3 / High]"
+    # The peer's init carries the effort it was actually dispatched with (the
+    # invoker annotates it, #5151): "" here, because the peer took none — so
+    # the retitle must not restore the stored "High" from the home run.
+    await on_event(StreamEvent(event_type="init", raw={"model": "glm-5.3[1m]", "effort": ""}))
+    assert s._prefix == "[glm-5.3]"
 
 
 # ── When the relay shows the header ─────────────────────────────────────────
@@ -155,6 +182,33 @@ def test_a_reply_the_loop_wrote_gets_no_header(reply):
     assert _with_model_prefix(_streamer(prefix="[Opus 5.5 / High]"), reply) == reply
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _CAPPED_AFTER_TOOLS_NOTICE,
+        _TRUNCATION_NOTICE,
+        *(resume_copy(mode, None) for mode in ("live", "propose_only", "off")),
+        _replay_notice(CCReplayUnsafeError("stopped after tools ran")),
+    ],
+)
+def test_a_notice_after_held_text_gets_no_header(reply):
+    """#5151: final_reply puts held model text in front of a loop notice, so the
+    reply no longer starts with it — but the notice is still the loop's, and
+    a header over it would name a model that did not write it."""
+    held = "The answer so far."
+    assert _with_model_prefix(_streamer(prefix="[Opus 5.5 / High]"), f"{held}\n\n{reply}") == (
+        f"{held}\n\n{reply}"
+    )
+
+
+def test_model_text_followed_by_more_model_text_keeps_its_header():
+    """Only a loop notice in a later paragraph suppresses the header."""
+    reply = "The answer so far.\n\nAnd the rest of it."
+    assert _with_model_prefix(_streamer(prefix="[Opus 5.5 / High]"), reply) == (
+        "[Opus 5.5 / High]\n" + reply
+    )
+
+
 def test_every_settings_confirmation_is_recognised():
     from genesis.cc.conversation import _settings_confirmation, is_non_model_reply
     from genesis.cc.types import CCModel, EffortLevel
@@ -223,7 +277,9 @@ async def test_the_gap_rule(monkeypatch, seconds_ago, expected):
 # ── The conversation loop announces a session-opening run ─────────────────
 
 
-async def _run(was_resume, *, fail_resume=False):
+async def _run(
+    was_resume, *, fail_resume=False, model=CCModel.OPUS, effort=EffortLevel.HIGH
+):
     events: list[StreamEvent] = []
 
     async def on_event(ev):
@@ -245,8 +301,8 @@ async def _run(was_resume, *, fail_resume=False):
         session={"id": "s1"},
         was_resume=was_resume,
         prompt_text="hi",
-        model=CCModel.OPUS,
-        effort=EffortLevel.HIGH,
+        model=model,
+        effort=effort,
         user_id="tg-1",
         channel=ChannelType.TELEGRAM,
         thread_id=None,
@@ -269,6 +325,45 @@ async def test_a_resumed_run_does_not():
 @pytest.mark.asyncio
 async def test_a_stale_resume_retried_fresh_announces_it():
     assert len(await _run(was_resume=True, fail_resume=True)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_haiku_run_announces_no_effort():
+    """#5151: the invoker never passes Haiku an effort setting, so the announced
+    header names none — the stored effort is not the dispatched one."""
+    opened = await _run(was_resume=False, model=CCModel.HAIKU, effort=EffortLevel.MAX)
+    assert [e.raw for e in opened] == [{"model": "haiku", "effort": ""}]
+
+
+@pytest.mark.asyncio
+async def test_a_failover_peer_announces_the_effort_it_actually_took():
+    """#5151: a roster peer inherits the home invocation's model, so a Haiku
+    session's peer announces no effort even though the session stores one."""
+    from genesis.cc.types import CCInvocation
+
+    events: list[StreamEvent] = []
+
+    async def on_event(ev):
+        events.append(ev)
+
+    peer_inv = CCInvocation(
+        prompt="hi",
+        model=CCModel.HAIKU,
+        effort=EffortLevel.MAX,
+        model_id_override="glm-5.3[1m]",
+    )
+    fake = SimpleNamespace(
+        _invoke_peer=AsyncMock(return_value="out"),
+    )
+    await ConversationLoop._run_failover_peer(
+        fake,
+        "glm",
+        peer_inv,
+        sticky=None,
+        on_event=on_event,
+    )
+    opened = [e for e in events if e.event_type == "session_opened"]
+    assert [e.raw for e in opened] == [{"model": "glm-5.3[1m]", "effort": ""}]
 
 
 # ── The session is told not to write its own header ───────────────────────
@@ -355,6 +450,7 @@ async def test_the_gap_prefix_for_a_haiku_session_names_no_effort(monkeypatch):
     msg = SimpleNamespace(message_id=42, chat=SimpleNamespace(type="private", id=1), message_thread_id=None)
     s = await _handler_messages._make_streamer(_ctx_for_gap(prev), msg, SimpleNamespace(id=7), None)
     assert s._prefix == "[Haiku]"
+    assert s._prefix_effort == ""  # the row's effort must not be stored for a later retitle (#5151)
 
 
 # ── The gap rule in group and topic chats (#4869 review, round 4) ────────────

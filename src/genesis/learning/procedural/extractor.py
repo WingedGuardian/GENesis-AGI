@@ -209,7 +209,7 @@ async def _cross_type_duplicate(
         match = _JSON_BLOCK_RE.search(result.content or "")
         data = json.loads(match.group(1) if match else (result.content or ""))
         rw = data.get("redundant_with")
-        if isinstance(rw, int) and 1 <= rw <= len(top):
+        if type(rw) is int and 1 <= rw <= len(top):
             # A suppressing verdict is only as trustworthy as the provider that
             # produced it, and only one of them has been measured. An unknown or
             # missing provider lands here too and is treated the same way —

@@ -410,6 +410,33 @@ def test_verified_manifest_requires_exact_marker_and_selection_binding(field, va
         archive.pool_rows(manifest, snapshot, generation=generation)
 
 
+def test_shell_pooled_snapshot_restores_matching_formats_without_preference(sandbox, tmp_path, legacy_pair):
+    host = sandbox['offsite'] / 'Genesis/archive-host'
+    _snapshot(sandbox, 'archive-host', _NEW)
+    offsite = host / _NEW
+    (offsite / 'COMPLETE').write_text('genesis-snapshot 1\ntranscript-pool 1\n')
+    (offsite / 'transcripts').mkdir()
+    (host / 'transcript-objects').mkdir()
+    _root, staging, scratch, password, plain, _encrypted = legacy_pair(password=b'testpass')
+    project = str(sandbox['gd']).replace('/', '-')
+    capture, name = payload(tmp_path, relative=f'{project}/a.jsonl', content=plain)
+    archive.crypt(capture, staging / name, password)
+    manifest = offsite / 'transcripts/manifest-v1.json.gpg'
+    rows = archive.pool_manifest(
+        staging, manifest, f'Genesis/archive-host/{_NEW}', scratch, password
+    )
+    assert {capture_name for capture_name, _object_id, _size in rows} == {'a.jsonl.gpg', name}
+    for capture_name, object_id, _size in rows:
+        (host / 'transcript-objects' / object_id).write_bytes((staging / capture_name).read_bytes())
+
+    result = _run(sandbox, host_override='archive-host')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'transcript restore incomplete' not in result.stdout + result.stderr
+    target = sandbox['home'] / '.claude/projects' / project / 'a.jsonl'
+    assert target.read_bytes() == plain
+    assert target.stat().st_mtime_ns == 1234567890000000000
+
+
 def test_freshness_uses_recorded_mtime_not_cipher_mtime(tmp_path, monkeypatch):
     root, cipher, scratch, name = selection_setup(tmp_path, monkeypatch)
     destination = root / 'p/a.jsonl'

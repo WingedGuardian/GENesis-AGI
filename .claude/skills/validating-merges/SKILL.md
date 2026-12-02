@@ -101,19 +101,57 @@ concerns and send any derived closing verdict (`pass-mechanical` or
 with a preview refusal. Record open verdicts as usual and save a closing
 document as
 `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
-instead. The sealed Codex validator cannot write there (its writable roots are
-`~/tmp/validator`, `~/.genesis/output/validator-runs` and `prv-*` outputs), so
-it saves the document as
-`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json` and
-names it in the run log. The owner, or a validating session after the owner has
+instead. Both validator clients use this one folder; the Codex validator names
+the file in its run log. A document left under the old Codex name,
+`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`, is
+moved into the shared folder by the next validator that finds it (step 2 of
+the loop). The owner, or a validating session after the owner has
 reviewed the saved document and said to, closes the row with it and deletes the
 file.
 
+**Lifting the hold, batch by batch.** The completeness receipt is the review a
+held document waits for; releasing it stays the owner's call, one batch at a
+time.
+
+0. Once, before the first batch: confirm both installed close writers (CLI and
+   MCP) are current and verified against fresh source snapshots, as the last
+   section of `references/completeness-review.md` says, and report that to the
+   owner separately from any release.
+
+Then, for each held document:
+
+1. Dry-run its close first
+   (`scripts/pr_verification.py close --pr <N> --evidence-file <held file> --dry-run`).
+   A refusal that names only the missing receipt is expected. Any other refusal
+   (the row is already closed, the PR, its tracking or its deployment moved)
+   means no review is spent: the document goes back through validation, or to
+   the owner if its row is already closed.
+2. Prepare its packet in a new private directory under
+   `~/.genesis/output/validator-runs/`, with `<owner>/<repo>` taken from the
+   document's `repo` field:
+   `.venv/bin/python scripts/verification_review.py prepare --repo <owner>/<repo> --pr <N> --output <dir> --evidence <held file>`.
+3. Run Stage A and then Stage B in fresh contexts, exactly as
+   `references/completeness-review.md` says. Write a copy of the held document
+   in the same directory with the review as its top-level `completeness` and no
+   other field changed, and run `verification_review.py check --packet <dir>
+   --inventory <stage A> --evidence <copy>`. It must exit 0.
+4. Dry-run the close with the copy. It must exit 0 and say it CLOSES the row.
+5. Show the owner the batch: for each document the PR, the derived verdict and
+   the Stage B findings. Nothing closes without the owner's yes for that batch.
+6. After the yes, close each row with its copy, read it back with
+   `--verification-log --pr <N>`, and move the held file and its copy out with
+   `python -m genesis.trash put <file> --reason …`.
+
+Cost: one Stage A and one Stage B review per held document. Run one document end
+to end first, as the reference's pilot, and report its cost and findings before
+proposing a batch; run at most two reviewers at once, counting each stage.
+
 **Write commands that no guard refuses or asks about.** The credentials guard
-expands a `*` it cannot prove is literal, quoted or not, so a raw `sqlite3` or
-`python -c` query with `count(*)` run from the checkout reads as touching the
-credentials file. Prefer `python -m genesis db query "<sql>"`, which is exempt;
-otherwise write `count(1)`, name columns and use explicit paths. A command whose
+expands a `*` it cannot prove is literal, quoted or not, so a `python -c` query
+with `count(*)` run from the checkout reads as touching the credentials file.
+Query with `python -m genesis db query "<sql>"`, which is exempt (sqlite3 itself
+is for the scratch copy only, under "Hard limits"); otherwise write
+`count(1)`, name columns and use explicit paths. A command whose
 prose names the credentials file trips the same guard. The box-wide pytest lock
 is a refusal, not a guard denial: another session holds it. Wait on it with
 `python3 scripts/pytest_lock_wait.py` (in the background if other rows can be
@@ -132,6 +170,19 @@ risk, control and finding-routing rules still apply. Read
 Codex external profile retains its health/recall floor and cannot write memories
 or verification records merely because this skill is discoverable.
 
+Validators of both clients are meant to follow one rule set. The Codex-only
+rules below are a known gap against that, tracked in #5162. Until it lands they
+bind as written. Some of them are enforced: by the Codex adapter and
+`validator_role_guard.py` (deploys, service changes, push, merge, raw GitHub
+writes, the `cd … || exit` opener) and by the validator MCP profile. Others,
+such as the shell close writer and code edits made from the shell, rest on this
+text alone, so a command the adapter allows is not permission.
+
+A Codex probe run from a Claude shell needs `sandbox_mode` set to
+`danger-full-access`, in its configuration or as `-s danger-full-access`:
+where the container cannot create user namespaces, the other sandbox modes
+fail every command.
+
 The dedicated launcher's MCP server keys are `genesis_validator_health` and
 `genesis_validator_memory`. Codex tool names use
 `mcp__<server-key>__<tool-name>`:
@@ -143,7 +194,9 @@ The dedicated launcher's MCP server keys are `genesis_validator_health` and
 | Store an authorized measurement memory | genesis_validator_memory | memory_store |
 
 `pr_verification_close` takes evidence_json and an independent pr, with optional
-park, note, verdict expectation and dry_run. Verdicts are derived from the same
+park, note, verdict expectation, dry_run and session_id. Leave session_id out:
+it is read only from a Claude Code caller, and a Codex caller's MCP server has
+no thread id, so its records name no session. Verdicts are derived from the same
 strict document policy described below. Use that tool, **never the shell
 `pr_verification.py close` writer**. A server-forced preview writes no obligation
 or attempt note and discharges nothing. Actual recording stays locked until
@@ -239,6 +292,12 @@ and record what you concluded with
 A closing verdict is held, not recorded ("Hold every closing verdict", in "Rules
 for every validator"): run with `--dry-run` first to learn which verdict the
 document derives.
+
+A Claude Code validator that records through the `pr_verification_close` MCP
+tool instead passes `session_id`: the value of `$CLAUDE_CODE_SESSION_ID` read
+from a Bash call. The MCP server's own copy dates from its start, so after a
+resume or `/clear` it names the conversation before; without `session_id` such a
+record names no session rather than the wrong one (#4909).
 
 Read back what was decided, and on what evidence, with
 
@@ -337,10 +396,15 @@ loop's end.
      database, the table is absent) is an honest empty: sleep the long interval.
 
    A pick can take minutes: the picker has no scan budget yet (#3839).
-2. **Check it is not already waiting for the owner.** If
+2. **Check it is not already waiting for the owner.** First, if a document for
+   this PR is still under the old Codex name
+   (`~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`)
+   and the shared folder below has none for it, move it there; either client
+   may (Codex with an apply_patch move). If both exist, move nothing: the
+   shared one stands, and the owner is told the old-name copy exists. A held
+   document is only ever written for the PR under verification, never another
+   PR's. Then, if
    `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
-   or the Codex validator's
-   `~/.genesis/output/validator-runs/awaiting-review-<owner>-<repo>-<N>.json`
    exists, read the row's `"status"` in `--verification-log --pr <N>` (the
    scoped log lists the PR's rows open and closed alike). `closed`: the file is
    stale; delete it and carry on. `open`: the row is still waiting; do not verify
@@ -710,6 +774,35 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
   through at a scratch location: `GENESIS_DB_PATH` for the counter, and `HOME`
   or `GENESIS_SESSIONS_DIR` for the advisor's fire log (`GENESIS_HOME` alone
   does not move that log). Read the hook for the variables it actually uses.
+- **Keep evidence where it survives an open row.** Evidence documents, scratch
+  databases and copies for a row that is still open go under
+  `~/.genesis/output/` (a `prv-<N>/` folder beside the `prv-<N>.json`
+  document), never under `~/tmp`. `scripts/disk_hygiene.sh` removes a direct
+  child of `~/tmp` once nothing inside it has changed for 7 days (fewer under
+  disk pressure), so a paused validation loses everything it kept there.
+- **sqlite3 is used in one form only, by both clients: the scratch copy.**
+  `sqlite3 -init /dev/null -readonly 'file:<live db>?mode=ro' '.backup <scratch path>'`,
+  with `-readonly` always present and the source always written as that
+  single-quoted `file:…?mode=ro` URI, run as a command of its own after the
+  `cd … || exit` line (nothing chained before or after it), into a file that
+  does not exist yet (remove an earlier copy first), where the
+  scratch path is ONE absolute path of plain characters under the
+  evidence folder (no `~`, `$`, quotes or spaces), and the file is called
+  `scratch.db` (a SQL word such as `update` in the path is refused). Every
+  other sqlite3 invocation, reads included, goes through
+  `python -m genesis db query --db <path> "<sql>"` instead. The Codex role
+  guard refuses any other sqlite3 shape and checks the destination like a
+  redirect (#5165); for a Claude validator this is the same rule, held by this
+  text. The copy draws an advisory warning about touching the live database;
+  it is expected and blocks nothing. A plain file copy of a database in WAL
+  mode can miss committed writes. Delete
+  the copy when its row closes (`python -m genesis.trash put <path> --reason
+  …`; the Codex role guard does not admit it yet, #5162) and say so in the
+  evidence document; nothing else prunes it, and a copy of the live database
+  is gigabytes. The live Genesis database is written only
+  through CRUD modules or MCP tools, never by a script or SQL of your own,
+  and read with `python -m genesis db query`. The push guard's sqlite check is
+  a text match and does not enforce this rule.
 - **A delegated check gets your own check before it closes a row.** When a
   subagent or another session wrote the evidence document, re-derive at least
   one load-bearing claim yourself from ground truth before the real close. A

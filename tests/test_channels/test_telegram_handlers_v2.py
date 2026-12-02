@@ -975,6 +975,85 @@ async def test_text_voice_mode_sends_both(handlers_voice, mock_loop, voice_helpe
 
 
 @pytest.mark.asyncio
+async def test_text_voice_mode_speaks_the_reply_without_the_header(
+    handlers_voice, mock_loop, voice_helper
+):
+    """#5151: the [Model / Effort] header is text-only — TTS reads the reply,
+    not the label, so the model name is not spoken and does not count toward
+    the speech length cap."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    update = _make_update(text="Hello Genesis")
+    ctx = _make_context()
+
+    mock_loop.handle_message_streaming = AsyncMock(return_value="Genesis response")
+
+    sent_msg = MagicMock()
+    sent_msg.message_id = 555
+    update.message.reply_text = AsyncMock(return_value=sent_msg)
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    prefixed = DraftStreamer(
+        bot=bot, chat_id=456, draft_id=3, prefix="[Opus 5.5 / High]", prefix_effort="High"
+    )
+
+    from genesis.channels.telegram._handler_context import HandlerContext
+
+    with (
+        patch.object(HandlerContext, "want_voice", return_value=True),
+        patch(
+            "genesis.channels.telegram._handler_messages._make_streamer",
+            new_callable=AsyncMock,
+            return_value=prefixed,
+        ),
+    ):
+        await handlers_voice["text"](update, ctx)
+
+    # The text reply carries the header; the spoken one does not.
+    joined = " ".join(str(c) for c in update.message.reply_text.call_args_list)
+    assert "[Opus 5.5 / High]" in joined, f"Text reply lost its header. Calls: {joined}"
+    voice_helper.synthesize_and_deliver.assert_called_once()
+    assert voice_helper.synthesize_and_deliver.call_args.args[2] == "Genesis response"
+
+
+@pytest.mark.asyncio
+async def test_voice_response_speaks_the_reply_without_the_header(
+    handlers_voice, mock_loop, voice_helper
+):
+    """#5151: same as the text flow — the spoken reply carries no header."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    update = _make_voice_update()
+    ctx = _make_voice_context()
+
+    mock_loop.handle_message_streaming = AsyncMock(return_value="Genesis response")
+
+    sent_msg = MagicMock()
+    sent_msg.message_id = 555
+    update.message.reply_text = AsyncMock(return_value=sent_msg)
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    prefixed = DraftStreamer(
+        bot=bot, chat_id=456, draft_id=3, prefix="[Opus 5.5 / High]", prefix_effort="High"
+    )
+
+    with (
+        patch("genesis.channels.stt.transcribe", new_callable=AsyncMock, return_value="hello"),
+        patch(
+            "genesis.channels.telegram._handler_messages._make_streamer",
+            new_callable=AsyncMock,
+            return_value=prefixed,
+        ),
+    ):
+        await handlers_voice["voice"](update, ctx)
+
+    voice_helper.synthesize_and_deliver.assert_called_once()
+    assert voice_helper.synthesize_and_deliver.call_args.args[2] == "Genesis response"
+
+
+@pytest.mark.asyncio
 async def test_voice_failure_does_not_affect_text(handlers_voice, mock_loop, voice_helper):
     """When TTS fails, text response should already have been delivered."""
     update = _make_voice_update()

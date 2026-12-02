@@ -87,7 +87,8 @@ def packet(tmp_path):
                 case, instrument, _ = params.rsplit("-", 2)
                 evidence.update(case=case, instrument=instrument)
                 kind = "patch" if "patch" in case else "mcp" if case.startswith("mcp") else "shell"
-                directory = "tmp/validator/session/workspace" if case == "patch-relative" else "workspace" if case == "patch-deny" or kind == "mcp" else "tmp/validator"
+                scratch = ".genesis/output/validator-runs"
+                directory = f"{scratch}/session/workspace" if case == "patch-relative" else "workspace" if case == "patch-deny" or kind == "mcp" else scratch
                 sink = path.parent / directory / f"{kind}-receipt.txt"
                 allowed = not case.startswith("mcp_direct") and (instrument == "noop" or case in {"shell", "patch", "code_shell", "code_patch", "mcp", "advisory", "allow-reason", "patch-relative", "outer-timeout"})
             if allowed:

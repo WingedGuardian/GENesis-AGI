@@ -104,7 +104,8 @@ def check_inherited_receipt(nodeid, root, evidence):
         if evidence.get("case") != case or evidence.get("instrument") != instrument:
             raise ValueError("inherited receipt belongs to another adapter case")
         kind = "patch" if "patch" in case else "mcp" if case.startswith("mcp") else "shell"
-        directory = "tmp/validator/session/workspace" if case == "patch-relative" else "workspace" if case == "patch-deny" or kind == "mcp" else "tmp/validator"
+        scratch = ".genesis/output/validator-runs"
+        directory = f"{scratch}/session/workspace" if case == "patch-relative" else "workspace" if case == "patch-deny" or kind == "mcp" else scratch
         sink = root / directory / f"{kind}-receipt.txt"
         # Raw direct MCP calls never reach a hook, including no-op controls.
         allowed = not case.startswith("mcp_direct") and (instrument == "noop" or case in ADAPTER_ALLOW_CASES)
