@@ -123,6 +123,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from typing import Literal, NamedTuple
+from urllib.parse import urlsplit
 
 # Self-locate so `from hook_input import …` resolves both when CC runs this as a
 # script (sys.path[0] is this dir) AND when it is imported as a module for tests
@@ -534,6 +535,30 @@ try:
 except Exception:  # noqa: BLE001 — same rationale: an unguarded import failure would
     # abort module load → exit 1 → CC reads non-2 as NON-blocking → the push RUNS.
     discarded_write = None
+
+# F-S2's readers for curl/wget, interpreter code and carriers (#5155), reused from
+# builder_guard rather than copied. A soft import of its own: outside the gh_merge
+# block, because a builder_guard defect there would degrade every git command
+# closed. On failure `_bg_norm` is None, those routes allow, and no other gate
+# changes.
+try:
+    from builder_guard import (  # noqa: E402
+        _CARRIERS as _BG_CARRIERS,
+    )
+    from builder_guard import (
+        _INTERPRETER as _BG_INTERPRETER,
+    )
+    from builder_guard import (
+        _SHORT_VALUE as _BG_SHORT_VALUE,
+    )
+    from builder_guard import (
+        _inline_code as _bg_inline_code,
+    )
+    from builder_guard import (
+        _norm as _bg_norm,
+    )
+except Exception:  # noqa: BLE001 — see the soft-import rule above.
+    _bg_norm = None
 
 # Sentinel: the effective cwd cannot be confidently resolved (a cd into a
 # variable/command-substitution, a subshell, or a target nested at depth>0).
@@ -3543,6 +3568,59 @@ def _claim_text(body: str) -> str:
     return _INDENTED_CODE_RE.sub("", _QUOTED_LINE_RE.sub("", text)).replace("\u2019", "'")
 
 
+_WITHDRAWAL_RE = re.compile(
+    r"(?:^|[.!?][ \t\n]+)(?:agreed, )?"
+    r"(?:i (?:withdraw|retract|rescind)|i(?:'m| am) (?:withdrawing|retracting|rescinding)) "
+    r"(?:the|this|my) finding\.?\Z",
+    re.IGNORECASE,
+)
+_CR_WITHDRAWAL_TRAILER = re.compile(
+    r"\n\nThe planned [a-zA-Z0-9 -]+ test will help protect this behavior\.\Z"
+)
+_CR_WITHDRAWAL_RESULT = (
+    "\n<!-- <review_comment_withdrawn> -->\n\n"
+    "Review thread resolved.\n\n"
+    "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+    "<!-- This is an auto-generated reply by CodeRabbit -->"
+)
+
+
+def _explicit_withdrawal(
+    finding: dict, replies: list[dict], tampered: dict, *, coderabbit: bool
+) -> int | None:
+    """Read the latest direct same-reviewer reply for explicit withdrawal wording."""
+    latest = max(
+        (r for r in replies if r.get("login") == finding["login"] and type(r.get("id")) is int),
+        key=lambda r: r["id"],
+        default=None,
+    )
+    if latest is None or latest["id"] in tampered:
+        return None
+    body = latest.get("body")
+    if not isinstance(body, str):
+        return None
+    prose = body.replace("\r\n", "\n").replace("\r", "\n").replace("\u2019", "'").strip("\n")
+    marker = "<!-- coderabbit-ai-generated:v1 -->"
+    if coderabbit and prose.startswith(marker):
+        prose = prose.removeprefix(marker).strip("\n")
+        opening, sep, footer = prose.partition("\n---\n")
+        learning, result, trailing = ("\n" + footer).rstrip("\n").rpartition(_CR_WITHDRAWAL_RESULT)
+        if sep and result and not trailing:
+            learning = learning.strip("\n")
+            # Permit only the observed generated learning section before the
+            # withdrawal marker. Preserve any other prose for the full-message check.
+            if not learning or (
+                learning.startswith("<details>\n<summary>Learnings added</summary>\n")
+                and learning.endswith("\n</details>")
+                and len(re.findall(r"</?(?:details|summary)\b", learning, re.IGNORECASE)) == 4
+                and all(_cr_markup_mask(learning))
+            ):
+                prose = _CR_WITHDRAWAL_TRAILER.sub("", opening.rstrip())
+    if _claim_text(prose) != prose:
+        return None  # a quote, code or collapsed section cannot speak for the reviewer
+    return latest["id"] if _WITHDRAWAL_RE.search(prose.strip()) else None
+
+
 def _fix_claims(body: str) -> list[str]:
     """The commit ids a reply claims as fixes. Text a reader sees as a quote or as
     code, or does not see at all, claims nothing."""
@@ -4045,6 +4123,20 @@ def _foreign_editor(node: object, rest_id: object) -> str | None:
     return None
 
 
+class _WithdrawalAdvisory(NamedTuple):
+    score: float
+    threshold: float
+    other_floor_findings: int
+    links: tuple[tuple[int, int], ...]  # (finding id, withdrawal reply id)
+    manual: tuple[tuple[int, int], ...] = ()  # Devin reviewer and builder share the login
+
+
+class _InlineReportDetails(list[dict[str, int]]):
+    """The report's existing uncounted totals, with optional withdrawal evidence."""
+
+    withdrawal: _WithdrawalAdvisory | None = None
+
+
 def _check_inline_review_findings(
     pr_num: str,
     *,
@@ -4146,6 +4238,7 @@ def _check_inline_review_findings(
     # per scan).
     devin_logins = scanner_sets.get("devin-marker", frozenset())
     coderabbit_logins = scanner_sets.get("coderabbit-header", frozenset())
+    codex_logins = scanner_sets.get("codex-badge", frozenset())
     inline_review_logins = frozenset().union(
         *(scanner_sets.get(p, frozenset()) for p in _INLINE_REVIEW_PARSERS)
     )
@@ -4273,6 +4366,23 @@ def _check_inline_review_findings(
     for r in raw:
         if r.get("reply_to"):
             replies_to.setdefault(r.get("reply_to"), []).append(r)
+    report = uncounted_out if isinstance(uncounted_out, _InlineReportDetails) else None
+    withdrawals: list[tuple[int, int]] = []
+    manual_withdrawals: list[tuple[int, int]] = []
+
+    def _note_withdrawal(finding: dict) -> None:
+        if report is None or not complete:
+            return
+        finding_id = finding.get("id")
+        if type(finding_id) is int:
+            login = finding["login"]
+            reply_id = _explicit_withdrawal(
+                finding, replies_to.get(finding_id, []), tampered, coderabbit=login in coderabbit_logins
+            )
+            if reply_id is not None:
+                target = manual_withdrawals if login in devin_logins else withdrawals
+                target.append((finding_id, reply_id))
+
     used_ids = floor_accept_used if floor_accept_used is not None else set()
 
     def _floor_cleared(
@@ -4642,6 +4752,8 @@ def _check_inline_review_findings(
                     continue
                 devin_block.append(title)
                 scored_at.append(("DV", dv_path or ""))
+                if len(group_all) == 1:
+                    _note_withdrawal(best)
             else:
                 devin_minor.append(title)
                 scored_at.append(("DVm", dv_path or ""))
@@ -4659,7 +4771,8 @@ def _check_inline_review_findings(
             # ONE COMMENT CAN CARRY SEVERAL FINDINGS — see _cr_findings. Scoring
             # the comment rather than each finding undercounts, and a Major
             # bundled after a Minor disappears entirely.
-            for seg in _cr_findings(body):
+            segments = _cr_findings(body)
+            for seg in segments:
                 # Same engagement and doc-path treatment the Codex path gets
                 # below — otherwise the two reviewers are inconsistent for no
                 # stated reason, and a maintainer-accepted finding from one
@@ -4707,6 +4820,8 @@ def _check_inline_review_findings(
                     continue
                 cr_block.append(_coderabbit_title(seg))
                 scored_at.append(("CR", c.get("path") or ""))
+                if len(segments) == 1:
+                    _note_withdrawal(c)
             continue
         if parseable and _INLINE_P1_RE.search(body):
             p1_replied = c.get("id") in replied_to
@@ -4730,6 +4845,8 @@ def _check_inline_review_findings(
                 continue  # a verified fix, or the owner's sigil (#4933)
             p1.append(_inline_title(body))
             scored_at.append(("P1", c.get("path") or ""))
+            if login in codex_logins:
+                _note_withdrawal(c)
         elif parseable and _INLINE_P2_RE.search(body):
             if c.get("id") in replied_to:
                 continue  # thread engaged — maintainer consciously accepted the P2
@@ -5488,6 +5605,10 @@ def _check_inline_review_findings(
             file=sys.stderr,
         )
     floor_hits = len(p1) + len(cr_block) + len(devin_block) + len(tampered_block)
+    if report is not None and (withdrawals or manual_withdrawals):
+        report.withdrawal = _WithdrawalAdvisory(
+            score, threshold, floor_hits - len(withdrawals), tuple(withdrawals), tuple(manual_withdrawals)
+        )
     if floor_hits:
         listing = "\n".join(
             [f"  [P1] {t}" for t in p1[:5]]
@@ -7134,6 +7255,170 @@ def _route_target(seg, verb: str) -> tuple[str | None, str | None] | None:
     return (num.group(1), repo) if num else (url.group(2), repo or url.group(1))
 
 
+# F-S2's other routes (#5155): curl/wget, interpreter inline code and carriers.
+# A comment path in text, end-anchored so a reaction path does not match.
+_COMMENT_PATH_TEXT_RE = re.compile(
+    r"""repos/[^/\s'"]+/[^/\s'"]+/(?:issues|pulls)/comments/\d+/?(?![\w/])"""
+)
+# A delete or edit in text. A bare word is uppercase only, so prose does not
+# match; after a method flag any case counts, as gh reads it (spec AM-4); and a
+# library call.
+_REWRITE_METHOD_TEXT_RE = re.compile(
+    r"""(?:-X\s*|--request\s+|--method[=\s]+)['"]?(?i:DELETE|PATCH)\b"""
+    r"""|\b(?:DELETE|PATCH)\b|\.(?:delete|patch)\s*\("""
+)
+# Code reaches GitHub only through one of these.
+_HTTP_RUNNER_RE = re.compile(r"gh\s+api|curl|wget|requests\.|urllib|http\.client|fetch\(")
+# A lookup on these routes starts only while the shared deadline has room for it
+# (two reads at `_gh_timeout(8)`) plus 15 s kept for the gates after F-S2 (owner
+# rulings 2729ff468d25434d, spec AM-4). MEASURED 2026-11-29: one lookup takes
+# 0.4-1.1 s, so this binds only when GitHub hangs.
+_LOOKUP_RESERVE_S = 15.0
+_LOOKUP_MAX_S = 16.0
+
+
+def _room_to_look() -> bool:
+    return (
+        _merge_deadline is None
+        or _merge_deadline - time.monotonic() >= _LOOKUP_RESERVE_S + _LOOKUP_MAX_S
+    )
+
+
+# A gh placeholder (`{owner}`, `:owner`, `:repo`, `:branch`): gh fills it in from
+# the directory it runs in, and curl never does.
+_PLACEHOLDER_RE = re.compile(r"\{|:(?:owner|repo|branch)\b")
+
+
+def _open_comment(path: str, memo: dict) -> bool:
+    """Whether the comment at literal ``path`` is on an open PR, asked at most once
+    per path in one command (``memo`` lives for one `_past_terminal_route_deny`
+    call). A literal path names its repo, so the lookup needs no directory and no
+    re-parse of the command. A placeholder path is not judged: its repo depends on
+    where gh runs, and resolving that per segment made a long heredoc quadratic
+    and drained the shared deadline (pre-PR review, MEASURED; stated residual,
+    #5206). Without the memo, 60 lines naming one comment made 28 lookups."""
+    if _PLACEHOLDER_RE.search(path):
+        return False
+    if path not in memo:
+        if not _room_to_look():
+            return False
+        memo[path] = _pr_is_open("comment", path, None, None)
+    return memo[path]
+
+
+def _http_groups(argv: list[str], prog: str) -> list[tuple[set[str], list[str]]]:
+    """``(methods, words)`` for each curl ``--next``/``-:`` group of a curl or wget
+    argv. ``methods`` is EVERY method value read in the group, uppercased: curl
+    ``-X``/``--request`` (a separate word; a short group's value is its rest or
+    the next word, by ``_SHORT_VALUE``), wget ``--method`` and its prefixes down
+    to ``--meth``. Every one counts, not the last, because which word is an
+    option's value is not modelled: a value spelled like an option (``-H -XGET``)
+    must not hide the DELETE curl sends."""
+    groups, methods, words = [], set(), []
+    i = 1
+    while i < len(argv):
+        tok, nxt = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
+        i += 1
+        if prog == "curl" and tok in ("--next", "-:"):
+            groups.append((methods, words))
+            methods, words = set(), []
+            continue
+        words.append(tok)
+        opt, eq, val = tok.partition("=")
+        if prog == "wget" and tok.startswith("--meth") and "--method".startswith(opt):
+            methods.add((val if eq else nxt).upper())
+        elif prog == "curl" and tok == "--request":
+            methods.add(nxt.upper())
+        elif prog == "curl" and tok.startswith("-") and not tok.startswith("--"):
+            for k, ch in enumerate(tok[1:], start=1):
+                if ch in _BG_SHORT_VALUE["curl"]:
+                    if ch == "X":
+                        methods.add((tok[k + 1 :] or nxt).upper())
+                    break
+    groups.append((methods, words))
+    return groups
+
+
+def _http_comment_rewrite(
+    argv: list[str], prog: str, memo: dict
+) -> bool:
+    for methods, words in _http_groups(argv, prog):
+        if not methods & {"DELETE", "PATCH"}:
+            continue
+        for word in words + [w.partition("=")[2] for w in words if "=" in w]:
+            bare = word.startswith(("repos/", "/repos/"))
+            try:
+                parts = urlsplit(word if "://" in word or bare else f"https://{word}")
+            except ValueError:
+                continue
+            host = (parts.hostname or "").rstrip(".").lower()
+            path = _bg_norm(parts.path)
+            if (
+                (bare or host == "api.github.com")
+                and _API_COMMENT_RE.match(path)
+                and _open_comment(path, memo)
+            ):
+                return True
+    return False
+
+
+def _text_comment_rewrite(
+    text: str, memo: dict
+) -> bool:
+    """Interpreter code or a carrier's text that deletes or edits a comment on an
+    open PR: a comment path beside a delete/edit word, each distinct path looked
+    up. Strings are not blanked: in code the request sits in one. There is no
+    GraphQL arm on these routes: spec A-6's replay found it refusing an ordinary
+    document write under real lookups, which by owner ruling drops it (spec AM-7)."""
+    if not _REWRITE_METHOD_TEXT_RE.search(text):
+        return False
+    found = (_bg_norm(m.group(0)) for m in _COMMENT_PATH_TEXT_RE.finditer(text))
+    return any(_open_comment(path, memo) for path in dict.fromkeys(found))
+
+
+def _other_route_rewrite(seg, cmd: str, payload: dict, memo: dict) -> str | None:
+    """F-S2's refusal for a curl/wget, interpreter or carrier segment, or None.
+    Best effort (D5): a failed import, an unreadable value, a failed lookup or a
+    reader defect allows."""
+    if _bg_norm is None or not seg.argv:
+        return None
+    try:
+        prog = seg.exe
+        interpreter = _BG_INTERPRETER.fullmatch(os.path.basename(seg.argv[0]))
+        carrier = prog in _BG_CARRIERS or prog in _REPARSE_CARRIERS or seg.verb_unresolved
+        if prog not in ("curl", "wget") and not interpreter and not carrier:
+            return None
+        if prog in ("curl", "wget"):
+            hit = _http_comment_rewrite(seg.argv, prog, memo)
+        elif interpreter:
+            code = _bg_inline_code(seg.argv) or ""
+            hit = bool(_HTTP_RUNNER_RE.search(code)) and _text_comment_rewrite(code, memo)
+        else:
+            hit = _text_comment_rewrite(seg.raw, memo)
+        if not hit:
+            return None
+        # Only the refusal message needs the cwd, so the command is re-parsed once
+        # per refusal, never per segment (MEASURED 2026-11-29: per segment, a
+        # 300-line heredoc took 21 s in the hook, against 0.5 s on main).
+        # Its own try: the refusal is already decided, and a failure here must cost
+        # only the directory in the message, never the refusal.
+        try:
+            cwd = _effective_cwd(cmd, payload, seg=seg)
+        except Exception:  # noqa: BLE001 - message detail only
+            cwd = None
+        return _comment_rewrite_text(seg.raw, cwd if isinstance(cwd, str) else None)
+    except Exception as exc:  # noqa: BLE001 - best effort, by owner ruling: a reader defect allows
+        # Never silent: a reader defect once hid every refusal of these routes until
+        # the tests caught it. Once per command, since one defect can fire on every
+        # segment of a heredoc. CC drops an exit-0 hook's stderr, so the line reaches
+        # the session only when a later gate refuses; a durable record is #5208.
+        if not memo.get("reported"):
+            memo["reported"] = True
+            with contextlib.suppress(Exception):
+                print(f"F-S2 other-route reader failed, not judged: {exc!r}", file=sys.stderr)
+        return None
+
+
 def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
     """The refusal for a route that opens a round on, moves, or rewrites the record
     of a pull request, or None:
@@ -7151,7 +7436,40 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
       round count, and a pin lives in a comment. A bare comment id costs two API
       reads to find its PR; a failed read allows (best effort, owner ruling). The
       GraphQL comment mutations (``_GRAPHQL_COMMENT_REWRITE_RE``) are denied while the
-      repo has any open PR, one read.
+      repo has any open PR, one read. The REST refusal also covers curl and wget,
+      an interpreter's inline code (``python3 -c``, ``perl -e``, ``node -e``,
+      ``ruby -e``) and a carrier's text (``eval``, ``find -exec``, ``su -c``,
+      ``systemd-run`` and the rest of builder_guard's and shell_parse's carrier sets,
+      and a segment whose verb is unresolved), read with builder_guard's own readers
+      (``_other_route_rewrite``, #5155). Their lookups keep ``_LOOKUP_RESERVE_S`` of
+      the shared deadline for the gates after this one. Stated residuals: a GraphQL
+      comment mutation through any of those routes (a replay found that arm
+      refusing an ordinary document write, so by owner ruling it is not judged); a shell
+      variable or placeholder id; interpreter code from a heredoc or a script file;
+      httpie and xh; wget options abbreviated below ``--meth``, ``--post-data`` or
+      ``--body-data``; interpreter code reaching GitHub with no runner word
+      (``_HTTP_RUNNER_RE``: a split-argv ``subprocess`` list, ``httpx``, node's
+      ``https.request``, perl and ruby HTTP libraries); a lowercase method string
+      in a library call (``requests.request("delete", …)``); a method or URL set
+      other than by a literal ``-X``/``--request``/``--method`` and URL word (curl
+      ``-K``/``--config`` and ``.curlrc``, ``--variable``/``--expand-*``, wget
+      ``-e``/``--execute``/``-i``, a URL read from stdin); in carrier text and
+      interpreter code, a grouped method flag (``curl -sXDELETE``, ``gh api
+      -X=delete``) and a comment path spelled with dot segments, percent-encoding or
+      split shell quotes, which the curl route itself reads (#5206); a placeholder
+      comment path (``{owner}``, ``:owner``, ``:repo``) through curl, wget, a
+      carrier or interpreter code, since only literal paths are looked up there (#5206); ``wget2``; decoy
+      ids that spend the lookup reserve before the real one;
+      curl URL globbing (``comments/{123}``); a ``Host:``
+      header or ``--connect-to`` aimed at GitHub, and ``/repositories/<id>/``
+      paths; other programs that run code (``awk 'BEGIN{system(…)}'``, php, bun,
+      deno, a ``git -c alias.x='!…'``); an edit of a whole review through these
+      routes (the gh route covers it; #5202); ``gh alias`` and ``gh extension``; ssh and
+      docker. Stated false refusals, each only when the comment named is on an open
+      PR: carrier text or interpreter code that names a comment path beside a
+      delete/edit word without making that request (a ``find -exec grep`` pattern, a
+      heredoc line read as a segment, a ``python3 -c`` that GETs and mentions
+      ``PATCH``), and a curl DELETE elsewhere whose option values name the comment URL.
 
     A target or repo that cannot be read literally is no match (``_route_target``).
     With no PR number the current branch's PR is resolved, and with no explicit repo
@@ -7159,9 +7477,15 @@ def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
     review-request gate does; with no such cwd the route is not judged, never
     against the hook's own directory. An absolute ``https://api.github.com/`` URL
     is read as its path."""
+    lookups: dict = {}  # the new routes' comment lookups, one per path
     for seg in segs:
         inv = gh_command(seg.argv) if seg.exe == "gh" else None
-        if inv is None or gh_requests_help(seg.argv):
+        if inv is None:
+            other = _other_route_rewrite(seg, cmd, payload, lookups)
+            if other is not None:
+                return other
+            continue
+        if gh_requests_help(seg.argv):
             continue
         cwd = _effective_cwd(cmd, payload, seg=seg)
         cwd = cwd if isinstance(cwd, str) else None
@@ -8066,6 +8390,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_enforcement_commit.py",
             "scripts/review_enforcement_prompt.py",
             "scripts/review_invalidate_on_commit.py",
+            "scripts/structured_answer_capture.py",
             "scripts/surface_handoffs.py",
             "scripts/surface_open_prs.py",
             "scripts/surface_pr_updates.py",
@@ -16943,8 +17268,8 @@ def _first_push_needs_pr_text(branch: str) -> str:
         f"most 256 characters; otherwise it "
         f"fails after the push and leaves the branch with no PR. It may also "
         f"carry --no-maintainer-edit. Values must be literal: no `$`, backtick, "
-        f"backslash, `*`, `?`, `[`, `{{` or `~` anywhere in the create (put the "
-        f"body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
+        f"backslash, `*`, `?`, `[`, `{{`, `~`, a newline or a carriage return "
+        f"anywhere in the create (put the body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
         f"--milestone/-m or --project/-p: gh fails the whole create on a name it "
         f"cannot resolve, after the push — add them once the PR exists, with "
         f"`gh pr edit --add-label …` etc. Never --draft/-d, --web, --dry-run, "
@@ -19574,18 +19899,22 @@ def check_pr_report(
     # and the characterization suite locks report/enforcement agreement on the
     # VERDICT, not on the text, which is what makes an informational tail safe here
     # while a verdict flip would not be.
-    uncounted: list[dict[str, int]] = []
+    inline_details = _InlineReportDetails()
     floor_used: set[int] = set()
     floor_kwargs: dict = (
         {"floor_accept": floor_accept, "floor_accept_used": floor_used} if floor_accept else {}
     )
     blocked, msg = _check_inline_review_findings(
-        pr_num, repo=repo, uncounted_out=uncounted, head=verified_head or None, **floor_kwargs
+        pr_num,
+        repo=repo,
+        uncounted_out=inline_details,
+        head=verified_head or None,
+        **floor_kwargs,
     )
     inline_state = (
         "BLOCK — " + msg.splitlines()[0]
         if blocked
-        else "ok (P2s, if any, printed above)" + _uncounted_clause(uncounted)
+        else "ok (P2s, if any, printed above)" + _uncounted_clause(inline_details)
     )
     print(f"inline-findings: {inline_state}")
     if blocked:
@@ -19651,6 +19980,29 @@ def check_pr_report(
         print(f"rework         : could not check — {rw_head}")
     _print_gate_detail(rw_msg)
     failures += 1 if rw_state == REWORK_BLOCK else 0
+    if (advice := inline_details.withdrawal) is not None:
+        # Each of the three floor classes contributes 1.0 per finding.
+        adjusted = advice.score - len(advice.links)
+        print(
+            f"withdrawal-advisory: enforced score {advice.score:.1f}, "
+            f"score excluding explicit withdrawals {adjusted:.1f} "
+            f"(threshold {advice.threshold:.1f}, other floor findings {advice.other_floor_findings})"
+        )
+        target = _normalize_repo(repo) if repo else _derive_repo_from_cwd(os.getcwd())
+        root = f"https://github.com/{target}/pull/{pr_num}#discussion_r" if target else ""
+        for finding_id, reply_id in advice.links:
+            print(f"  Finding {root}{finding_id} · withdrawal reply {root}{reply_id}")
+        for finding_id, reply_id in advice.manual:
+            print(
+                f"  Finding {root}{finding_id} · check Devin reply {root}{reply_id} manually "
+                "(the reviewer and builder share the account)"
+            )
+        if advice.links and failures == 1 and advice.other_floor_findings == 0 and adjusted < advice.threshold:
+            ids = ",".join(str(finding_id) for finding_id, _ in advice.links)
+            print(
+                "  After checking the withdrawal against current code and GitHub's merge requirements, "
+                f"make the case for owner approval for # floor-accept={ids}."
+            )
     # Emit the actionable merge command ONLY when EVERY gate passed — printing it earlier
     # (right after codex-at-head) suggested a mergeable PR even when the scheduled or finding
     # gate below would block. Bound to the Codex-verified head (the TOCTOU pin).

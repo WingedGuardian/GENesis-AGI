@@ -45,7 +45,7 @@ def _load():
 
 
 _scrub, _label_kind, _VERSION = _load()
-_ADAPTER_VERSION = "scoped-json-6"
+_ADAPTER_VERSION = "scoped-json-7"
 
 
 def version() -> str | None:
@@ -189,6 +189,9 @@ def _scrub_spans(text, pieces):
 _BOUNDARY_TAIL = 64
 #: The separators main's label arms read after a label and its closing quote.
 _BOUNDARY_SEPARATOR = re.compile(r"[ \t]*[:=]")
+#: The widest gap a label arm reads between a label's closing quote and its
+#: separator: the shared scrubber's quoted-key arm (``[ \t\r\n]{0,256}[:=]``).
+_QUOTED_KEY_SEPARATOR = re.compile(r"[ \t\r\n]{0,256}[:=]")
 
 
 def _scrub_span_boundaries(out, markers, rendered, text):
@@ -224,15 +227,7 @@ def _scrub_span_boundaries(out, markers, rendered, text):
             continue
         start = rendered.find(marker) + len(marker)
         stop = next((s for s in starts if s >= start), len(rendered))
-        window = rendered[start:stop]
-        alone = _scrub(window)
-        probed = _scrub(original[-_BOUNDARY_TAIL:] + window)
-        if not (isinstance(alone, str) and isinstance(probed, str)) or _PLACEHOLDER in (
-            alone,
-            probed,
-        ):
-            raise ValueError("shared scrubber failed")
-        if not probed.endswith(alone):
+        if _tail_owns(original[-_BOUNDARY_TAIL:], rendered[start:stop]):
             raise ValueError("a swallowed span's label owns text after it")
     if not found:
         # Nothing of the protected spans is left, so the protection bought
@@ -244,26 +239,55 @@ def _scrub_span_boundaries(out, markers, rendered, text):
     ends = [at for at, _, _ in found[1:]] + [len(out)]
     for (at, marker, original), stop in reversed(list(zip(found, ends, strict=True))):
         start = at + len(marker)
+        tail = original[-_BOUNDARY_TAIL:]
         newline = out.find("\n", start, stop)
         end = stop if newline < 0 else newline
-        window = out[start:end]
-        if not _BOUNDARY_SEPARATOR.match(window):
-            continue
-        tail = original[-_BOUNDARY_TAIL:]
-        probed = _scrub(tail + window)
-        if not isinstance(probed, str) or probed == _PLACEHOLDER:
-            raise ValueError("shared scrubber failed")
-        if probed == tail + window:
-            continue
-        head = next(
-            (h for h in (tail, _scrub(tail)) if isinstance(h, str) and probed.startswith(h)),
-            None,
-        )
-        kept = probed[len(head) :] if head is not None else None
-        if kept is None or not _is_subsequence(kept.replace("[REDACTED]", ""), window):
-            kept = "[REDACTED]"
-        out = out[:start] + kept + out[end:]
+        kept = _probe_line(tail, out[start:end])
+        if kept is not None:
+            out = out[:start] + kept + out[end:]
+            stop += len(kept) - (end - start)
+        # The line probe reads one separator form on one line; the quoted-key arm
+        # accepts line breaks before its `=` (#5168). When such a separator
+        # follows the span, the policy decides for the rest of the window. A
+        # window that starts any other way holds no value for a label ending the
+        # span, only a value that began inside it and was scrubbed there.
+        window = out[start:stop]
+        if _QUOTED_KEY_SEPARATOR.match(window) and _tail_owns(tail, window):
+            raise ValueError("a span's label owns text past its line")
     return out
+
+
+def _probe_line(tail, window):
+    """The redacted form of ``window`` when the span's ``tail`` owns a value on
+    it after a separator, or None when it owns none."""
+    if not _BOUNDARY_SEPARATOR.match(window):
+        return None
+    probed = _scrub(tail + window)
+    if not isinstance(probed, str) or probed == _PLACEHOLDER:
+        raise ValueError("shared scrubber failed")
+    if probed == tail + window:
+        return None
+    head = next(
+        (h for h in (tail, _scrub(tail)) if isinstance(h, str) and probed.startswith(h)),
+        None,
+    )
+    kept = probed[len(head) :] if head is not None else None
+    if kept is None or not _is_subsequence(kept.replace("[REDACTED]", ""), window):
+        kept = "[REDACTED]"
+    return kept
+
+
+def _tail_owns(tail, window):
+    """Whether a span's original ``tail`` changes how the policy scrubs the text
+    after it: then a label in the span owns some of that text."""
+    alone = _scrub(window)
+    probed = _scrub(tail + window)
+    if not (isinstance(alone, str) and isinstance(probed, str)) or _PLACEHOLDER in (
+        alone,
+        probed,
+    ):
+        raise ValueError("shared scrubber failed")
+    return not probed.endswith(alone)
 
 
 def _is_subsequence(needle, haystack):

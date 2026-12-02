@@ -389,6 +389,7 @@ _CONTAINER_LOCAL_UNITS = {
     "scripts/graph_project_runner.sh": "container-side graph projection only",
     "scripts/inbox_sync.sh": "container-side: mirrors the vault into this user's inbox only",
     "scripts/install_browser_stack.sh": "container-side: installs into this user's caches; never escalates in the unit (NoNewPrivileges)",
+    "scripts/pr_queue_sweep.py": "container-side: read-only GitHub reads and gate reports; writes only its own pr_queue state directory",
     "scripts/star_milestone_check.py": "container-side: one GitHub star-count read + an observation; no deploy/host/guard surface",
     "scripts/tmp_watchgod.sh": "container-side disk guard only",
 }

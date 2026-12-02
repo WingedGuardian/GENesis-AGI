@@ -26,7 +26,8 @@ THE SPEC CHECK has its own axioms.
   BACKGROUND: a normal dispatch never loads the hook; a dispatch in a worktree can run
     the reviewer, and the override is refused there.
   WHAT IT READS: the last non-empty line of each finished, tied ``genesis-architect``
-    run (``Spec check: <CLEAN|CONTRADICTS|NOT GIVEN> <spec>.md``), that run's
+    run (``Spec check: <CLEAN|CONTRADICTS|NOT GIVEN> <spec>.md``; a bare ``<spec>`` counts
+    when ``<spec>.md`` exists in the spec folder, AM-35), that run's
     ``Contradicts:`` lines, and the create's ``Spec:`` line through ``pr_body_reader``.
     A spec-named run with no verdict, a ``Spec:`` line with no verdict, or an unreadable
     body when a spec-named run exists is refused, and no sigil clears it: a reviewer run
@@ -541,6 +542,20 @@ def _spec_name(word: str) -> str | None:
     return name if name.endswith(".md") and name != ".md" else None
 
 
+def _named_spec(word: str) -> str | None:
+    """The spec a verdict or a `Spec:` line names: a `.md` basename, or a bare name whose
+    `<name>.md` exists in the install's spec folder (AM-26, AM-35), so a `Spec: <slug> T-<n>`
+    slice line (piv-slice-epic) is not read as a spec. Reviewers drop the `.md` about half
+    the time (2 of 4 measured runs)."""
+    word = word.strip("`'\"").rstrip(".,;:!?)`'\"")
+    if word.endswith(".md"):
+        return _spec_name(word)
+    name = _spec_name(word + ".md")
+    home = os.environ.get("GENESIS_HOME") or "~/.genesis"
+    folder = os.path.join(os.path.expanduser(home), "output", "specs")
+    return name if name and os.path.isfile(os.path.join(folder, name)) else None
+
+
 def _verdict(text: str) -> tuple[str, str | None] | None:
     """``(CLEAN|CONTRADICTS|NOT GIVEN, spec name)`` from the last non-empty line, or None."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -552,8 +567,8 @@ def _verdict(text: str) -> tuple[str, str | None] | None:
         return None
     grade = match.group(1).upper()
     if grade == "NOT GIVEN":
-        return grade, _spec_name(match.group(2)) if match.group(2) else None
-    name = _spec_name(match.group(2) or "")
+        return grade, _named_spec(match.group(2)) if match.group(2) else None
+    name = _named_spec(match.group(2) or "")
     return (grade, name) if name else None
 
 
@@ -689,17 +704,8 @@ def spec_check_state(
 
 def _body_spec(body: str) -> str | None:
     """The spec a PR body's first spec-naming `Spec:` line names, normalized as a verdict's is."""
-    home = os.environ.get("GENESIS_HOME") or "~/.genesis"
-    folder = os.path.join(os.path.expanduser(home), "output", "specs")
     for match in _BODY_SPEC.finditer(body):
-        word = match.group(1).strip("`'\"").rstrip(".,;:!?)`'\"")
-        if word.endswith(".md"):
-            name = _spec_name(word)
-        else:
-            # AM-26: a bare name counts only when that spec exists, so a `Spec: <slug> T-<n>`
-            # slice line (piv-slice-epic) is not read as a spec.
-            name = _spec_name(word + ".md")
-            name = name if name and os.path.isfile(os.path.join(folder, name)) else None
+        name = _named_spec(match.group(1))
         if name:
             return name
     return None

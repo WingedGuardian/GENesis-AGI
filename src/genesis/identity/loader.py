@@ -439,7 +439,7 @@ class IdentityLoader:
         fsynced, under a lock on the identity directory. No temporary file is
         made, and bytes already in the file are never rewritten, so an owner's
         save is never overwritten; a write that fails partway is taken back
-        whole. The dashboard config editor does not take this lock yet. An editor
+        whole. The dashboard config editor takes the same lock. An editor
         that saves by renaming a new file over this one while the append runs
         leaves the rule in the old file; the writer sees that the path no longer
         names the file it wrote and appends again to the new one. An editor

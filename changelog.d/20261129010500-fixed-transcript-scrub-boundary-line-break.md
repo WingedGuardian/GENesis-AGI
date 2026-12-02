@@ -1,0 +1,1 @@
+- Transcript analytics no longer stores a credential value whose label ends an embedded JSON value and whose `=` or `:` follows on a later line; that text is withheld instead (#5168). Stored sources are re-scrubbed on the next ingest.

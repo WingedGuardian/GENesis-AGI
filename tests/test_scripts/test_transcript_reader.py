@@ -52,8 +52,7 @@ def legacy_pair(tmp_path, monkeypatch):
     for directory in (cipher, scratch, gnupg):
         directory.mkdir(mode=0o700)
     monkeypatch.setenv('GNUPGHOME', str(gnupg))
-    password = b'synthetic-legacy-pair'
-    def make(equal=True, empty=False):
+    def make(equal=True, empty=False, password=b'synthetic-legacy-pair'):
         plain = b'' if empty else b'owned plaintext\n' * 5000
         encrypted = plain if equal else b'owned encrypted copy\n' * 5000
         (cipher / 'a.jsonl').write_bytes(plain)
@@ -92,6 +91,39 @@ def test_duplicate_legacy_does_not_hide_v2_ambiguity(legacy_pair, tmp_path, pref
         assert not root.exists()
     else:
         assert (root / 'p/a.jsonl').read_bytes() == encrypted
+
+
+@pytest.mark.parametrize('empty', [False, True])
+def test_identical_legacy_and_v2_uses_authenticated_source_time(legacy_pair, tmp_path, empty):
+    root, cipher, scratch, password, plain, _encrypted = legacy_pair(empty=empty)
+    capture, name = payload(tmp_path, relative='p/a.jsonl', content=plain)
+    archive.crypt(capture, cipher / name, password)
+    target = root / 'p/a.jsonl'
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'existing')
+    newer = 1234567890000000001
+    os.utime(target, ns=(newer, newer))
+
+    assert not archive.restore_set(cipher, root, 'p', scratch, password)
+    assert target.read_bytes() == b'existing'
+    assert not archive.restore_set(cipher, root, 'p', scratch, password, force=True, dry_run=True)
+    assert target.read_bytes() == b'existing'
+    assert not archive.restore_set(cipher, root, 'p', scratch, password, force=True)
+    assert target.read_bytes() == plain
+    assert target.stat().st_mtime_ns == 1234567890000000000
+
+
+def test_one_matching_legacy_encoding_cannot_hide_a_differing_copy(legacy_pair, tmp_path):
+    root, cipher, scratch, password, plain, encrypted = legacy_pair(equal=False)
+    capture, name = payload(tmp_path, relative='p/a.jsonl', content=encrypted)
+    archive.crypt(capture, cipher / name, password)
+
+    assert archive.restore_set(cipher, root, 'p', scratch, password)
+    assert not root.exists()
+    assert not archive.restore_set(
+        cipher, root, 'p', scratch, password, preferences=('p/a.jsonl=legacy-plain',)
+    )
+    assert (root / 'p/a.jsonl').read_bytes() == plain
 
 
 @pytest.mark.parametrize('selected', ['a.jsonl', 'a.jsonl.gpg'])
@@ -215,6 +247,33 @@ def test_incomparable_legacy_v2_is_conflict_even_force(tmp_path, monkeypatch, ca
     assert 'incomparable' in capsys.readouterr().err
     assert not archive.restore_set(cipher, root, 'p', scratch, b'p', preferences=['p/a.jsonl=legacy'])
     assert (root / 'p/a.jsonl').read_bytes() == b'legacy'
+
+def test_shell_pooled_snapshot_restores_matching_formats_without_preference(sandbox, tmp_path, legacy_pair):
+    host = sandbox['offsite'] / 'Genesis/archive-host'
+    _snapshot(sandbox, 'archive-host', _NEW)
+    offsite = host / _NEW
+    (offsite / 'COMPLETE').write_text('genesis-snapshot 1\ntranscript-pool 1\n')
+    (offsite / 'transcripts').mkdir()
+    (host / 'transcript-objects').mkdir()
+    _root, staging, scratch, password, plain, _encrypted = legacy_pair(password=b'testpass')
+    project = str(sandbox['gd']).replace('/', '-')
+    capture, name = payload(tmp_path, relative=f'{project}/a.jsonl', content=plain)
+    archive.crypt(capture, staging / name, password)
+    manifest = offsite / 'transcripts/manifest-v1.json.gpg'
+    rows = archive.pool_manifest(
+        staging, manifest, f'Genesis/archive-host/{_NEW}', scratch, password
+    )
+    assert {capture_name for capture_name, _object_id, _size in rows} == {'a.jsonl.gpg', name}
+    for capture_name, object_id, _size in rows:
+        (host / 'transcript-objects' / object_id).write_bytes((staging / capture_name).read_bytes())
+
+    result = _run(sandbox, host_override='archive-host')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'transcript restore incomplete' not in result.stdout + result.stderr
+    target = sandbox['home'] / '.claude/projects' / project / 'a.jsonl'
+    assert target.read_bytes() == plain
+    assert target.stat().st_mtime_ns == 1234567890000000000
+
 
 def test_freshness_uses_recorded_mtime_not_cipher_mtime(tmp_path, monkeypatch):
     root, cipher, scratch, name = selection_setup(tmp_path, monkeypatch)

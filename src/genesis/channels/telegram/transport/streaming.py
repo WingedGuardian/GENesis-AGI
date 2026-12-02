@@ -136,14 +136,22 @@ class DraftStreamer:
         """
         self._enabled = False
 
-    def set_running_model(self, model_id: str) -> None:
+    def set_running_model(self, model_id: str, effort: str | None = None) -> None:
         """Name the model Claude Code reports it is running in the prefix (#4850).
 
         The prefix is built from the session row before the turn starts; the row
         can name a different model than the one that answers. The effort is
         rechecked for that model (``header_text``): a run handed to a model that
         takes no effort setting shows none.
+
+        ``effort`` is the effort the run was actually dispatched with, carried
+        on the init event by the invoker (#5151). ``None`` keeps the stored
+        effort — an init that says nothing about effort — while a value,
+        including "", replaces it, so a Haiku run or a roster peer that took
+        no effort does not regain the stored one on retitle.
         """
+        if effort is not None:
+            self._prefix_effort = effort_label(effort)
         if self._prefix and model_id:
             self._prefix = header_text(model_id, self._prefix_effort) or self._prefix
 

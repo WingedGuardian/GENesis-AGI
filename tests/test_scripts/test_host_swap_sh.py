@@ -18,6 +18,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIB = REPO_ROOT / "scripts" / "lib" / "host_swap.sh"
 INSTALL_GUARDIAN = REPO_ROOT / "scripts" / "install_guardian.sh"
@@ -449,6 +451,9 @@ def test_legacy_unit_counts_as_ours_for_foreign_guard(tmp_path):
     assert res.returncode == 0
     assert "external zram" not in res.stdout
     assert _unit(tmp_path).is_file()  # migrated + reinstalled
+    # The one-time migration still restarts, even with zram swapping: the
+    # no-live-resize rule covers an update to an already-installed unit only.
+    assert "restart zram-swap.service" in _log(tmp_path)
 
 
 def test_failed_write_keeps_legacy_unit(tmp_path):
@@ -522,3 +527,194 @@ def test_guardian_paths_include_the_lib_everywhere():
     assert "scripts/lib/host_swap.sh" in UPDATE_SH.read_text()
     assert "scripts/lib/host_swap.sh" in WATCHDOG.read_text()
     assert "scripts/lib/host_swap.sh" in DEPLOY_HEALTH.read_text()
+
+
+# ── per-install cap and no live resize ──────────────────────────────────────
+
+_MEMINFO_64G = "MemTotal:       67108864 kB\nMemFree:        1000000 kB\n"
+_ZRAM_ACTIVE = "/dev/zram0 partition 4194300 4194300 100\n"
+
+
+def _conf(tmp_path, text: str) -> None:
+    conf = tmp_path / "etc" / "genesis" / "host-swap.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(text)
+
+
+def test_per_install_conf_raises_the_cap(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)  # half = 32768 MiB
+    _conf(tmp_path, "# local\ncap_gib = 12\n")
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.stdout.splitlines()[0] == "12288"
+
+
+def test_env_cap_wins_over_the_conf(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, "cap_gib=12\n")
+    res = _run(env, fn="_hostswap_size_mib", extra_env={"HOSTSWAP_CAP_GIB": "6"})
+    assert res.stdout.splitlines()[0] == "6144"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["cap_gib=0\n", "cap_gib=abc\n", "cap_gib=5000\n", "cap_gib=$(touch {sentinel})\n", "cap=12\n"],
+)
+def test_a_malformed_conf_falls_back_to_the_default(tmp_path, text):
+    # The sentinel is absolute: _run keeps pytest's cwd, so a relative one
+    # would land outside tmp_path and the assert below could never fail.
+    sentinel = tmp_path / "pwned"
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, text.format(sentinel=sentinel))
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "4096"
+    assert not sentinel.exists()
+
+
+def test_a_new_size_never_restarts_a_swapping_device(tmp_path):
+    """A restart swapoffs the live device: every page it holds comes back in one
+    burst. An update is written and enabled, and applies at the next boot."""
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _run(env)  # first install, 4096 MiB
+    (tmp_path / "swaps").write_text("Filename Type Size Used Priority\n" + _ZRAM_ACTIVE)
+    restarts = _log(tmp_path).count("restart")
+    enables = _log(tmp_path).count("enable zram-swap.service")
+    _conf(tmp_path, "cap_gib=12\n")
+    res = _run(env)
+    assert res.returncode == 0, res.stderr
+    assert "--size 12288MiB" in _unit(tmp_path).read_text()
+    assert "applies at next boot" in res.stdout
+    assert _log(tmp_path).count("restart") == restarts
+    assert _log(tmp_path).count("enable zram-swap.service") == enables + 1
+    # A later run before the reboot still reports the pending size, never
+    # "already in place" alone while the live device is the old size.
+    again = _run(env)
+    assert "pending: the active zram device is 4095MiB; 12288MiB applies at next boot" in (
+        again.stdout
+    )
+    assert _log(tmp_path).count("restart") == restarts
+
+
+def test_a_new_size_restarts_when_no_device_is_swapping(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _run(env)
+    restarts = _log(tmp_path).count("restart")
+    _conf(tmp_path, "cap_gib=12\n")
+    res = _run(env)
+    assert "zram swap unit installed" in res.stdout
+    assert _log(tmp_path).count("restart") == restarts + 1
+
+
+def test_an_unreadable_conf_warns_and_uses_the_default(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, "cap_gib=12\n")
+    # Stub the read rather than chmod the file: root reads a mode-000 file, so a
+    # permission-based test would pass or fail by who runs it.
+    _fail_reads_of(tmp_path, "host-swap.conf")
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "cannot read" in res.stderr
+
+
+@pytest.mark.parametrize("text", ["cap_gib=12 # raised\n", "cap_gib=0\n", "# nothing\n"])
+def test_a_conf_without_a_valid_cap_warns(tmp_path, text):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, text)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "no valid cap_gib" in res.stderr
+
+
+def test_a_crlf_conf_line_is_read(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, "cap_gib=12\r\n")
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.stdout.splitlines()[0] == "12288"
+
+
+@pytest.mark.parametrize("value", ["08x", "0", "99999", "-1"])
+def test_an_invalid_env_cap_warns_and_falls_back_to_the_conf(tmp_path, value):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _conf(tmp_path, "cap_gib=12\n")
+    res = _run(env, fn="_hostswap_size_mib", extra_env={"HOSTSWAP_CAP_GIB": value})
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "12288"
+    assert "HOSTSWAP_CAP_GIB" in res.stderr
+
+
+def test_a_leading_zero_env_cap_is_decimal(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    res = _run(env, fn="_hostswap_size_mib", extra_env={"HOSTSWAP_CAP_GIB": "08"})
+    assert res.stdout.splitlines()[0] == "8192"
+
+
+def _fail_reads_of(tmp_path, name: str) -> None:
+    """A `cat` stub on the sandbox PATH that fails for any path ending in
+    ``name`` and passes everything else to the real cat; the sudo stub runs its
+    command as given, so `sudo -n cat` fails the same way."""
+    stub = tmp_path / "bin" / "cat"
+    stub.write_text(
+        "#!/bin/bash\n"
+        f'for a in "$@"; do case "$a" in *{name}) exit 1;; esac; done\n'
+        'exec /bin/cat "$@"\n'
+    )
+    stub.chmod(0o755)
+
+
+def _privileged_only_conf(tmp_path, readable_via_sudo: bool) -> None:
+    """Simulate a root-only /etc/genesis: no file is visible at the sandbox path
+    (so the unprivileged [[ -e ]] is false), plain `cat` cannot read it, and only
+    commands run through the sudo stub see it (`cat` when readable_via_sudo,
+    `test -e` always)."""
+    hidden = tmp_path / "root-only-host-swap.conf"
+    hidden.write_text("cap_gib=12\n")
+    serve = f'exec /bin/cat "{hidden}"' if readable_via_sudo else "exit 1"
+    cat = tmp_path / "bin" / "cat"
+    cat.write_text(
+        "#!/bin/bash\n"
+        'for a in "$@"; do case "$a" in *genesis/host-swap.conf) '
+        f'[ -n "$SUDO_STUB" ] && {serve}; exit 1;; esac; done\n'
+        'exec /bin/cat "$@"\n'
+    )
+    cat.chmod(0o755)
+    test_stub = tmp_path / "bin" / "test"
+    test_stub.write_text(
+        "#!/bin/bash\n"
+        'if [ -n "$SUDO_STUB" ] && [ "$1" = "-e" ]; then case "$2" in *genesis/host-swap.conf) exit 0;; esac; fi\n'
+        'exec /usr/bin/test "$@"\n'
+    )
+    test_stub.chmod(0o755)
+    sudo = tmp_path / "bin" / "sudo"
+    sudo.write_text('#!/bin/bash\n[ "$1" = "-n" ] && shift\nSUDO_STUB=1 exec "$@"\n')
+    sudo.chmod(0o755)
+
+
+def test_a_conf_hidden_from_the_unprivileged_user_is_still_read(tmp_path):
+    """A root-only /etc/genesis hides the conf from an unprivileged existence
+    check; the privileged read must still find the cap (Codex P2, PR 5276).
+    Fails on a lib that gates the read on [[ -e ]]."""
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _privileged_only_conf(tmp_path, readable_via_sudo=True)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "12288", res.stderr
+    assert "WARNING" not in res.stderr
+
+
+def test_a_conf_only_root_can_see_but_not_read_warns(tmp_path):
+    """Both reads fail but sudo sees the file: say so instead of treating it as
+    absent. Fails if the privileged existence check is dropped."""
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _privileged_only_conf(tmp_path, readable_via_sudo=False)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "cannot read" in res.stderr
+
+
+def test_an_absent_conf_is_silent(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "WARNING" not in res.stderr

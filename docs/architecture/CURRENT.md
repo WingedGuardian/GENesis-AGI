@@ -664,13 +664,17 @@ agent's. Attribution is per process: one Claude Code process's conversations and
 agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
-**Ruling candidates (2026-11-28, memory spec Amendment A PR 2a: dark until its
-capture hook ships)** — `scripts/structured_answers.py` reads answered
+**Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
+once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
+runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
 the answer record) into the `ruling_candidates` table, one row per answered
 question: the question, its options, the answer, the labels it chose, any free
 text, notes, code/PR anchors (`entity_anchors`), session, branch and time. Only
-`entrypoint == "cli"` records count (an SDK harness can answer the tool itself;
+`entrypoint == "cli"` results of a main-session `AskUserQuestion` call in the same
+transcript count (an SDK harness can answer the tool itself, and another tool's
+answer-shaped result is not an answer;
 sub-agent records are skipped). Every stored text passes the known-values
 redaction then the pattern scrub, after the label match; `redaction` records
 `patterns_only` when the known values did not load. Rows are keyed by
@@ -1113,7 +1117,9 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   `GENESIS_ROSTER_MODEL` taking precedence, NOT from `cc_sessions.model` — on a
   live install that column is dominated by the literal string `unknown`.
   Liveness comes ONLY from `session_heartbeats`. `cc_sessions.pid` is set on
-  foreground rows since #1706 (MEASURED 2026-11-13 over rows started in the last
+  foreground rows since #1706 (at session start, and again, best effort, on each
+  prompt of an interactive session, which also creates a row whose registration
+  failed and refreshes `model` from the session's cached model) (MEASURED 2026-11-13 over rows started in the last
   three days: 91 of 91 checkpointed and 4 of 4 active rows carry one, 0 of 7
   completed rows do), but one process can carry several session rows (one pid
   on 2 rows after a `/clear`, another on 4), and the row's
@@ -2073,6 +2079,15 @@ start/stop settings, native clients and rollout remain separate. Ordinary sessio
 selection remains unchanged. See `docs/reference/shared-mcp-http.md`. That scoped check
 (5a3de4eee, 2026-11-08) does not requalify the other channels/interfaces subsystems.
 
+The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
+credentials and forwards shared-only RPC through the qualified SDK dispatcher.
+It preserves request IDs, reports uncertain outcomes without resending tools,
+retires failed generations for later requests and handles stdin EOF with
+cancellable pipe output. This remains inert groundwork: caller-path integration,
+the local/bookmark union, per-tool stages, native-client checks and matched
+measurements still gate registration changes. See
+`docs/reference/mcp-shared-forwarder.md`.
+
 The neural monitor includes the non-routing **Fallback** observation, and the
 dashboard labels the shared fallback indicator as last successful/observed use.
 Individual managed provider selection remains scoped to its native receipt;
@@ -2162,7 +2177,7 @@ the shared banner is not an assertion about all concurrent sessions.
   `cc_sessions.satellite_id` (added via `_migrate_add_columns`, not the base
   `CREATE TABLE` — mirrors `last_extracted_*`) persists the device for the optional
   `per_device` scope; default `global`.
-- **dashboard/**: Flask blueprint at `/genesis` (~53 route modules);
+- **dashboard/**: Flask blueprint at `/genesis` (~54 route modules);
   `_async_route` bridges sync Flask onto the runtime event loop; heartbeat
   thread detects degraded-but-alive Flask; web terminal (its WebSocket accepts
   same-origin handshakes only: `routes/terminal._refuse_cross_origin_terminal`).
@@ -3005,10 +3020,66 @@ verified: 204c69c1f 2026-11-22
   lock itself; exit 75, a failed lookup (74) or a lock file flock cannot
   open (66, 73), like the drop's exit 200 or its deploy-marker refusal, is
   a wait too. Confirmed off `live` it is main's
-  plain command. A wait where nothing ran costs no attempt (counters, backoff stamp
+  plain command. **Held across the action (#5058):** RESTART_CONTAINER and
+  SNAPSHOT_ROLLBACK run inside `live_drop.hold`, one `incus exec` whose
+  resolver holds every update.lock it found while a holder child prints a
+  handshake line and waits on its stdin; the host releases it by closing that
+  stdin (bounded by the action's own timeouts plus the approval verdict judged
+  inside it, 82 s at the defaults: 150 s + that for a restart, the restore
+  timeout x (2 + newer snapshots) + 60 + that for a rollback, which checks
+  the hold before each newer-snapshot delete and before its retry, and stops
+  once the hold ended; after a failed restore it lists the snapshots again
+  inside the hold and deletes only those newer than the healthy one in both
+  listings, none once the healthy one is gone). A container stop ends the holder with it. In the
+  hold's own mode the resolver makes an absent `locks/` dir in an existing
+  Genesis home and takes its lock, so a deploy cannot create it after the
+  scan; a run that finds no Genesis home at all reads free, as the probe
+  does. The bare queued restart's command and the probe are unchanged.
+  Exit 75 is a held lock, any other end without the handshake is unreadable
+  (it waits unless the owner approved the frozen gate or incus reports the
+  container stopped); nothing runs then. Stopped at hold time, there is no
+  holder of ours, so a rollback's delete or retry goes on only while incus
+  still reports the container stopped; owner-approved on an unreadable lock,
+  the action runs without the lock, as before. While held, a queueing deploy
+  (`deploy_code_only.sh`, `deploy_candidates`) waits and a `flock -n` one
+  (`update.sh`, `restore.sh`, `bootstrap.sh`) refuses at once; a tick killed
+  mid-hold leaves the holder up to that bound, and the next tick reads the
+  lock held. RESOURCE_CLEAR on `live` runs its cleanup (`sudo -n`) in the
+  queued restart's own exec (in the hold's mode), so the lock is taken once.
+  Each cleanup command is bounded by coreutils `timeout` (30 s for the `find`,
+  10 s for the sync and cache drop, each killed 5 s later), and the cleanup
+  runs in the background, waited on for at most 50 s: `timeout` itself waits
+  on a child stuck in uninterruptible I/O, and an abandoned child holds no
+  lock. So the restart is queued and the lock freed whatever the cleanup
+  does. The cleanup's own status is a `cleanup_rc=` line (`unfinished` when
+  abandoned): a failed or unconfirmed one (no sudo rule, a command that failed
+  or timed out) is logged and named in the restart's detail, and a restart
+  that worked still succeeds. An approved action's approval is judged again right before it
+  runs (after the snapshot): health back, a stand-down, or a kept
+  frozen-gate approval past 2 h (#5099, its age read again after the health
+  read) runs nothing. A verdict that stands first reads its failed probes
+  again (`health_signals.reread_failed`, by a name-to-probe registry): a fast
+  failure is as old as the slowest probe and the pause check after it, so
+  every failed probe now alive makes it "recovered", and the kept snapshot
+  carries the fresh reads to the state machine; a re-read that raises, or a
+  name with no probe, keeps its failure. When nothing runs, the state goes back as before the checkpoint, and then
+  the usual effects apply; a verdict read that raises puts the state back
+  too, then raises. RESTART_CONTAINER and SNAPSHOT_ROLLBACK are judged once,
+  inside their hold, right before `incus restart` or the first restore (so
+  before any delete), not in execute(): the hold's branch reads, handshake and
+  the rollback's snapshot listing all come first. Each hold's bound gains the
+  verdict's worst case (82 s at the default probe timeouts, the re-read and the stand-down re-check included), and a hold that
+  ended during the verdict, with the container not stopped, runs nothing and
+  waits as a held lock does. So for these two a held lock now wins over a
+  recovered Genesis: the episode waits on the lock rather than standing down,
+  and the next wait tick reads health again. The other actions keep their
+  short reads (unit, branch, I/O sample) after the check. The I/O-triage kill checks the sampled process's
+  starttime right before `sudo kill` (the cumulative fallback keeps the
+  cgroup check only); the rate sampler reads the starttime on both sides of
+  each later counter read and drops a sample whose identity changed between
+  them. A wait where nothing ran costs no attempt (counters, backoff stamp
   and drop record put back); one where work ran first (a drop that changed
-  `live`, RESOURCE_CLEAR's cleanup) keeps it, its backoff counted from the
-  end of that work. A waiting episode is CONFIRMED_DEAD
+  `live`) keeps it, its backoff counted from the end of that work. A waiting episode is CONFIRMED_DEAD
   with persisted fields (`waiting_on_update_lock`, `waiting_since`,
   `last_alert_at`, the last written only by `stamp_alert`; `gate_attempt_at`,
   a frozen gate that could not be delivered, so a held alert never delays a
@@ -3017,8 +3088,8 @@ verified: 204c69c1f 2026-11-22
   latched: off `live` the wait ends quietly; on it, free, or the container
   stopped, reopens it into a fresh diagnosis
   and both gates; held sends one EMERGENCY every 2 h and restarts nothing (the
-  first alert says what already ran when a drop or RESOURCE_CLEAR's clean-up
-  ran before the held restart); unreadable on a running container gets no
+  first alert says what already ran when a drop ran before the held
+  restart); unreadable on a running container gets no
   plain alert: its first message, at the next tick, and then one every 2 h, is
   an APPROVE gate for a container restart. A wait that began held gets its
   gate at its first unreadable read, at most once per wait (a persisted
@@ -3250,7 +3321,9 @@ verified: 204c69c1f 2026-11-22
   `true`.
 - **Host zram swap** (`scripts/lib/host_swap.sh`, E-rest E3): a
   compressed-RAM-first swap tier on the host VM — `zram-swap.service` at swap
-  priority 100, sized `min(MemTotal/2, 4GiB)` (`HOSTSWAP_CAP_GIB` override).
+  priority 100, sized `min(MemTotal/2, 4GiB)` (per-install `cap_gib` in
+  `/etc/genesis/host-swap.conf`, or `HOSTSWAP_CAP_GIB`; a new size applies at the
+  next boot, not by a live swapoff).
   Applied by `install_guardian.sh` Step 9c (fresh) and the gateway `redeploy`
   verb (existing installs retrofit on next update; output to stderr, never
   fails a redeploy). Degrades to one-line skips (container vantage, no
@@ -3402,6 +3475,38 @@ verified: 41c7343b3 2026-11-15
   once io is delegated, though weights then still need BFQ or iocost; and
   while a plane stays unverifiable with no row open, the note is not written
   either (the same hold that applies to real gaps).
+  The host plane's `hypervisor_disks` section (`infra_profile/hypervisor_disks.py`,
+  built from the guardian's `provision-status`, whose capacity read adds a
+  `current=1` Proxmox config read for the in-force values) feeds
+  `hypervisor_disks_unlimited`: a real alert naming every VM disk with no IO
+  ceiling in force (no base rate that Proxmox turns into a non-zero throttle;
+  zero values and burst keys alone set none, and the deprecated `bps*` forms
+  count after Proxmox's own conversion to `mbps*`). The disk names are folded into the alert key (`slug[a,b]`, via
+  `_infra_posture_subjects`), so a change in which disks are unlimited
+  re-raises; slugs without subjects keep their bare key. A kill-switch file
+  (`~/.genesis/hypervisor-disk-limits.disabled`, or the absolute path
+  `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names) turns the rule off at
+  the next hourly run, and the plane's relevance check then stops holding an
+  open alert. An unconfigured-provisioning answer resolves the alert rather
+  than holding it. Blind spot: an install with no Proxmox provisioning
+  configured is never checked.
+  Container disk IO limits (`infra_profile/container_io_limits.py`) read two
+  sections: the container plane's `io_limits` (`collectors/io_limits_facts.py`:
+  the root filesystem's backing class from mountinfo's documented fields and
+  sysfs placement, `virtual` / `block` / `unknown`, with the device names as
+  metrics) and the host plane's `container_disk_limits` (`guardian/host_profile.py`:
+  the root device's configured `limits.read`/`limits.write`/`limits.max` from
+  `incus config show --expanded`, and the container cgroup's host-side `io.max`
+  via `cgroup_ops.read_io_max`, a metric). On `virtual` storage, where Incus
+  disk limits cannot apply, `container_io_limits_inert` is an informational
+  note, raised only inside an Incus (`lxc`) container; on `block` storage, `container_io_limits_unset` (none configured) and
+  `container_io_limits_unenforced` (configured, but the kernel holds none) are
+  real alerts. Posture-plane relevance takes the whole sections map, so a
+  failing host section on virtual storage holds nothing. Blind spot: the
+  host-side `io.max` read is unverified on a block-backed install (no such
+  install has been checked); an unreadable read on configured physical-disk
+  limits raises the informational `container_io_limits_unverified` rather than
+  resolving an open alert.
 
 - **Git-health alerts self-heal, slot-scoped (2026-07-16)**: the per-tick cheap
   probe auto-resolves open `git_cheap` observations on pass; the daily deep
@@ -3626,6 +3731,19 @@ verified: 41c7343b3 2026-11-15
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
   one is age-based and passive. `session_awareness/repo_pulse*.py`.
+- **PR queue worklist** (#4519; merged, live verification pending): a
+  read-only hourly sweep
+  (`scripts/pr_queue_sweep.py`,
+  `src/genesis/session_awareness/repo_pulse_gh.py::list_queue_prs`,
+  `scripts/systemd/genesis-pr-queue-sweep.service.template`,
+  `scripts/systemd/genesis-pr-queue-sweep.timer.template`, and the persistent
+  timer inventory in `scripts/uninstall.sh`). The closing-session skill treats
+  its cached list as a lead and reruns the guard
+  (`scripts/hooks/git_push_guard.py`, `--check-pr`) before acting. A parked PR
+  needs a maintainer `## Parked` reason and return condition; the list warns
+  when that comment is missing and shows its age when present. The sweep does
+  not auto-wake parked work or write to GitHub. Live install and timer
+  verification remain pending.
 - **Holdout scenarios** (shipped; per-install data, none in the repo): hidden
   exact checks that builders never see, in `$GENESIS_HOME/holdout/HOLDOUT.md`,
   written only by the `holdout-writer` subagent (regression scenarios from
@@ -3675,9 +3793,10 @@ verified: 41c7343b3 2026-11-15
   and shared CLI recording helpers, with independent PR and actual merge-commit
   checks before previews or writes. CLI and MCP use one empty-safe attempt-note
   formatter and require explicit `e2e` claim/gap mappings for every declared plan
-  before a closing result. Both fetch the PR body with its merge SHA and refuse
-  uncovered or stale declarations, including previews; old evidence still parses
-  and reasoned `E2E: none` declarations need no mapping. The shared source parser
+  before a closing result. Both check the merge SHA first and use a single fresh
+  source snapshot for the close-time E2E and completeness checks, including
+  previews. Old evidence still parses and reasoned `E2E: none` declarations need
+  no mapping. The shared source parser
   also supplies the existing script facade (verified: 2026-11-06).
   Both writers also refuse a closing verdict while an event-gated gap's date has
   come, and print or return advisory completeness prompts (`completeness_prompts`)
@@ -3690,8 +3809,10 @@ verified: 41c7343b3 2026-11-15
   refusal bounds: `docs/reference/verification-review.md`.
   Typed `pr_completeness.CompletenessReview` receipts and the read-only `check`
   command bind a retained independent inventory and evidence to that packet.
-  P2 parses/checks receipts; it does not yet enforce either close writer. Offline
-  checks do not establish live source freshness or reviewer independence.
+  Both close writers require the current receipt before a close or would-close
+  preview. Open and tracking-pending attempts retain their existing path.
+  Checkpoint reports stored receipt binding independently of routing and leaves
+  source freshness unchecked. Retained reviewer execution is separate evidence.
   Fixture lookup injection stays outside the public MCP schema. Its
   server-side calibration gate forces preview until operator opt-in, including
   attempt notes. Real writes use a separate admitted existing-only connection;
@@ -3706,7 +3827,11 @@ verified: 41c7343b3 2026-11-15
   surfaced for inspection rather than hiding later rows. Owed rechecks refuse
   closes before migration, including CLI/MCP previews. Each close and attempt
   records which client wrote it (`closed_by` / `last_attempt_by`, from
-  `caller_context.client_kind()`) and the session (`recorded_session`); the
+  `caller_context.client_kind()`) and the session (`recorded_session`; on the
+  MCP path, for a Claude caller, the full id of this process's newest terminal
+  row when the caller's `session_id` claim prefixes it, else the spawn-time env
+  id only if it is that row, else NULL; a headless run or one with no claude
+  ancestor keeps the env id, #4909); the
   path-rule exemption records `repo-pulse`, existing rows stay NULL, and the
   label decides nothing. Only a PASS verdict discharges
   an obligation; the other verdicts leave the row OPEN and annotate it, so a PR
@@ -4153,7 +4278,7 @@ Self-improvement loops and the instrumentation that keeps them honest.
 ```yaml subsystem-map
 entry: learning-evaluation
 modules: [learning, eval, experimentation, feedback, calibration, ledger, transcript_analytics]
-verified: 3f70a665b 2026-11-15
+verified: 242ea4a32 2026-11-30
 ```
 
 - **eval/ego_runtime**: opt-in canonical proposal-operation probes using fresh
@@ -4194,6 +4319,8 @@ verified: 3f70a665b 2026-11-15
   SQL, disposable cache building and independent live/cache verification. The
   canonical configuration defaults off and accepts the existing private overlay;
   default paths follow the canonical runtime homes while explicit paths win.
+  Timer ingest defers a missing default projects directory only after
+  confirming an absent or empty store under the writer lock.
   Status reads confined snapshot metadata and reports individual source stat or
   fingerprint errors while continuing; bounded SQL previews and streaming CSV
   preserve full query counts without retaining every result row in Python.
@@ -4202,9 +4329,13 @@ verified: 3f70a665b 2026-11-15
   physical records at 1 MiB, withholds oversized/recursive context and reports
   oversized targets unavailable while retaining search rows and original files.
   Applicable result envelopes retain their hash eligibility and are scrubbed.
-  Scheduling arrives in a
-  dependent change. Additional backup
-  and recovery integration is deferred independently of collection and search.
+  Install and bootstrap render an hourly user timer. Persistent opt-in and
+  importable DuckDB and PyArrow are required to arm it. The shell and service
+  must resolve the same source and store paths. A timer already armed
+  can retry after a transient config error because each tick checks config
+  before reading transcripts. The opportunity-scan skill uses the local CLI
+  for on-demand analysis. Additional backup and recovery integration remains
+  independent of collection and search.
   Unknown historical content is excluded from content metrics. Views version 24
   preserves missing call/result hashes as unknown and admits ownership from the
   same evidence used by supported status and delegation; absent envelopes remain
@@ -4511,6 +4642,12 @@ verified: 3f70a665b 2026-11-15
   readers census the complete owner/sibling population; model errors and
   unresolved expense remain separate. This adds no paid authorization, route
   selection or activation. See `docs/reference/qualification-continuation.md`.
+  The paired judge screen freezes the original Flash archive and a 30-case
+  sample. A separate four-call probe plan can establish exact gateway identity
+  with its own source, price and spending decision. Screen requests run serially
+  under a separate decision. Interrupted reports retain verified prefixes,
+  unresolved liabilities and detached receipt evidence. See
+  `docs/reference/qualification-runner.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference
   admission and full Flash gates. Sampled Pro reports completion separately
   from qualification; execution and detached reporting use the same declared
@@ -5021,6 +5158,12 @@ activate shared MCP.
 A 2026-11-07 verification at the same commit covers the request-ownership
 prerequisite below; the other platform descriptions retain their individually
 cited verification dates.
+
+The explicit stdio forwarder now has a read-only P3 header consumer in
+`caller_credentials.forwarder_headers`. It reuses existing identity and
+credential-file validation, creates/repairs nothing and excludes non-null
+caller profiles. Native caller-label integration remains a closing gate on
+the stack; this does not activate routing.
 
 Shared validator-health also has a request-local automatic activity-write opt-out
 around the entire message boundary. It preserves memory counters and the
@@ -5638,8 +5781,10 @@ logger or unrelated exceptions with copied text and no provenance.
   off-site configuration; independently identified Tier-1 audit records restore
   additively with separate provenance. Cache entry points validate selected identity
   and required component inventory structure,
-  and interrupted retirement resumes through fenced tombstones. Identical legacy
-  copies collapse; distinct decoded copies require an explicit encoding choice.
+  and interrupted retirement resumes through fenced tombstones. Identical decoded
+  transcript bytes targeting the same path collapse across legacy and v2 formats.
+  A matching v2 capture supplies its source timestamp. Distinct decoded copies
+  require an explicit encoding choice.
   The standalone transcript capture helper reports an incomplete capture if
   inspection of a selected project fails. A missing optional project is an
   empty input. Reader support precedes new-format capture;
@@ -6770,8 +6915,8 @@ around them. **What exists today:**
 - the builder launcher, which starts one builder in a tmux slot for a card
   moved to Build, once a hand edit has armed it (off by default).
 
-The bookkeeping move to In Review (#4400 Part 2), the Genesis status and the
-dashboard tab are follow-on work. The shipped mode is `off`.
+The bookkeeping move to In Review (#4400 Part 2) and the Genesis status are
+follow-on work. The shipped mode is `off`.
 
 - **Reconciler** (`board/reconciler.py`; bootstrap step `board`,
   `runtime/init/board.py`, a 5-min `CronTrigger` on the learning scheduler,
@@ -6865,6 +7010,12 @@ dashboard tab are follow-on work. The shipped mode is `off`.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
   pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
   including that tick's `writes` block (None on a summary from before #4400).
+  The dashboard's read-only **Board** tab (#4510; `dashboard/routes/board.py`,
+  `GET /api/genesis/board`, `partials/tabs/board.html`) returns this same
+  function's output unchanged, so the tab and the tool cannot disagree, and it
+  never calls GitHub. It fetches on every entry and every 60 s while open,
+  shows each count with its denominator and age, renders a missing value as
+  "unknown", and shows the newest pulse's age beside an older summary's.
   **`board_item`** reads one issue or PR live (nothing while the mode is
   `off`): its card on the configured
   project (matched by owner AND number), GitHub's blocked-by list (flagged when
