@@ -1669,15 +1669,18 @@ async def test_each_hold_is_bounded_by_its_own_actions_timeouts(monkeypatch):
         await engine._restart_container("genesis")
         await engine._snapshot_rollback()
     verdict = _verdict_s(engine._config)
-    assert verdict == 82  # ProbeConfig defaults: probes + pause, then the re-read + pause again
+    assert verdict == 82  # ProbeConfig defaults: probes + pause, then the re-read + pause (counted in sequence)
     assert bounds == [150 + verdict, RESTORE_TIMEOUT_S * 4 + 60 + verdict]
 
 
 @pytest.mark.parametrize("status", ["running", ""])
 async def test_a_rollback_whose_hold_ended_does_not_retry(monkeypatch, status):
+    engine = _engine()
+    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
+
     class Ended(live_drop.Hold):
         def still_held(self) -> bool:
-            return False
+            return snaps.restore.await_count == 0  # ends during the first restore
 
     @contextlib.asynccontextmanager
     async def hold(_config, *, approved, max_s):
@@ -1685,8 +1688,6 @@ async def test_a_rollback_whose_hold_ended_does_not_retry(monkeypatch, status):
 
     monkeypatch.setattr(live_drop, "hold", hold)
     monkeypatch.setattr(live_drop, "container_status", AsyncMock(return_value=status))
-    engine = _engine()
-    snaps = _rollback_snapshots(engine, restore=[False, True], listed=("guardian-n", "guardian-h"))
     ok, detail = await engine._snapshot_rollback()
     assert not ok and "the update.lock hold ended" in detail and "retry did not run" in detail
     snaps.delete.assert_not_awaited()
@@ -1985,13 +1986,19 @@ def _statuses(*said):
 
 
 @pytest.mark.parametrize(
-    "said,retries", [(("stopped", "running"), False), (("stopped",), True)]
+    "said,retries,restores",
+    [
+        (("stopped", "stopped", "running"), False, 1),
+        (("stopped",), True, 2),
+        (("stopped", "running"), False, 0),  # running at the last moment: nothing restored
+    ],
 )
 async def test_an_armed_rollback_with_no_holder_of_ours_retries_only_while_stopped(
-    monkeypatch, said, retries
+    monkeypatch, said, retries, restores
 ):
     """Unreadable at hold time with the container stopped: no holder of ours,
-    so the retry asks the container's status (not a hold that was never held)."""
+    so the last moment and the retry ask the container's status (not a hold
+    that was never held); hold time, last moment, retry, in that order."""
     monkeypatch.setattr(live_drop, "_spawn", _holder("exit 74"))
     monkeypatch.setattr(live_drop, "container_status", _statuses(*said))
     engine = _engine()
@@ -1999,7 +2006,7 @@ async def test_an_armed_rollback_with_no_holder_of_ours_retries_only_while_stopp
     with _patched(LockBox()):
         ok, detail = await engine._snapshot_rollback()
     assert ok is retries, detail
-    assert snaps.restore.await_count == 1 + retries
+    assert snaps.restore.await_count == restores
     assert snaps.delete.await_count == int(retries)
 
 
@@ -2050,6 +2057,29 @@ async def test_a_hold_lost_between_two_deletes_stops_the_batch(monkeypatch):
     assert not ok and "the update.lock hold ended" in detail
     snaps.delete.assert_awaited_once_with("guardian-n2")
     assert snaps.restore.await_count == 1
+
+
+async def test_the_hold_is_checked_at_the_last_moment_without_a_callback(monkeypatch):
+    """No still_stands (a future caller): the approval is not judged, but a
+    hold that ended before the restart still stops it (CodeRabbit 4765735070)."""
+    engine = _engine()
+    assert engine._still_stands is None
+    incus = AsyncMock(return_value=(0, "", ""))
+
+    class Ended(live_drop.Hold):
+        def still_held(self) -> bool:
+            return False
+
+    @contextlib.asynccontextmanager
+    async def hold(_config, *, approved, max_s):
+        yield Ended()
+
+    monkeypatch.setattr(live_drop, "hold", hold)
+    monkeypatch.setattr(live_drop, "container_status", _statuses("running"))
+    with patch("genesis.guardian.recovery._run_subprocess", incus):
+        ok, detail = await engine._restart_container("genesis")
+    assert not ok and "the update.lock hold ended" in detail
+    incus.assert_not_awaited()
 
 
 async def test_a_last_moment_check_that_raises_restores_the_checkpoint(tmp_path):
