@@ -549,3 +549,60 @@ async def test_a_stop_closes_every_request_before_any_notice(ctx):
     refused = [r for r in await ctx.events() if r["event"] == "action_refused"]
     assert len(refused) == 2
     assert ctx.notices == [act.UNUSED_NOTICE], "one notice: only the granted one was approved"
+
+
+async def test_a_stop_sends_the_notice_of_a_close_still_waiting_on_its_row(ctx, monkeypatch):
+    """A grant ended just before the stop: its close waits on the row, and the
+    stop would cancel it; the stop sends the notice, and the close does not again."""
+    nonce = await ctx.granted()
+    real = ctx.svc._audit
+    gate = asyncio.Event()
+
+    async def slow(event, detail=None, **kw):
+        if event == "action_cancelled":
+            await gate.wait()
+        return await real(event, detail, **kw)
+
+    monkeypatch.setattr(ctx.svc, "_audit", slow)
+    cancel = asyncio.ensure_future(ctx.ask({"op": "action_cancel", "nonce": nonce}))
+    await _until(lambda: ctx.svc._actions._open(nonce) is None)
+    await ctx.svc._actions.abort("stopping", stopping=True)
+    assert ctx.notices == [act.UNUSED_NOTICE]
+    gate.set()
+    await cancel
+    await asyncio.sleep(0.05)
+    assert ctx.notices == [act.UNUSED_NOTICE]
+
+
+async def test_a_stop_with_open_requests_still_sends_a_waiting_close_its_notice(
+    ctx, monkeypatch
+):
+    nonce = await ctx.granted()
+    ctx.peer = _me(pid=ctx.peer.pid + 7)
+    ctx.svc._actions._alive = lambda pid, start: True
+    await ctx.request(control_label="Pay now")  # another requester's open request
+    ctx.peer = _me()
+    real = ctx.svc._audit
+    gate = asyncio.Event()
+
+    async def slow(event, detail=None, **kw):
+        if event == "action_cancelled":
+            await gate.wait()
+        return await real(event, detail, **kw)
+
+    monkeypatch.setattr(ctx.svc, "_audit", slow)
+
+    def spawn_dies(coro, name):  # a stop cancels spawned tasks: model that
+        coro.close()
+
+    monkeypatch.setattr(ctx.svc._actions, "_spawn", spawn_dies)
+    cancel = asyncio.ensure_future(ctx.ask({"op": "action_cancel", "nonce": nonce}))
+    await _until(lambda: ctx.svc._actions._open(nonce) is None)
+    ctx.svc._stopped = True  # stop() sets this before it aborts
+    stopping = asyncio.ensure_future(ctx.svc._actions.abort("stopping", stopping=True))
+    await asyncio.sleep(0)
+    gate.set()  # the close's row returns while the abort writes its own rows
+    await stopping
+    await cancel
+    await asyncio.sleep(0.05)
+    assert ctx.notices == [act.UNUSED_NOTICE]

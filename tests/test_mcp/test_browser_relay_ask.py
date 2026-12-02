@@ -17,6 +17,7 @@ from genesis.mcp.health import browser
 from genesis.payments import release_client
 
 _REAL_REQUEST_ACTION = release_client.request_action  # before the rig fakes it
+_REAL_FILL = browser._fill  # likewise
 RELAYED = CallerContext(owner_relay=True, relay_peer="muse")
 HOST = "shop.example"
 
@@ -110,12 +111,15 @@ def rig(monkeypatch):
     fill = AsyncMock(return_value={"filled": "#f"})
     monkeypatch.setattr(browser, "_fill", fill)
     browser._relay_open.clear()
+    browser._relay_revoked.clear()
 
     def use(page):
         monkeypatch.setattr(browser, "_active_page", page)
         return page
 
-    return vault, click, fill, use
+    yield vault, click, fill, use
+    browser._relay_open.clear()  # module state: never left to a later test file
+    browser._relay_revoked.clear()
 
 
 async def test_a_purchase_click_asks_then_clicks_once_on_approve(rig):
@@ -516,12 +520,12 @@ async def test_a_fill_with_more_than_one_submitting_line_break_is_refused_unaske
     monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)  # typed key by key
     use(_page(label="Qty", submit="Buy now"))
     with request_caller(RELAYED):
-        for value in ("1\n\n", "a\nb", "a\nb\n", "\r\n\r\n"):
+        for value in ("1\n\n", "a\nb", "a\nb\n", "\r\n\r\n", "2\r\n", "\n2", "\r2"):
             result = await browser.browser_fill("#f", value)
             assert result["code"] == "relay_purchase_refused", value
             assert "exactly one line break" in result["error"]
         assert vault.requests == []
-        assert (await browser.browser_fill("#f", "2\r\n")) == {"filled": "#f"}
+        assert (await browser.browser_fill("#f", "2\r")) == {"filled": "#f"}
     assert [r["action"] for r in vault.requests] == ["fill_enter"]
     fill.assert_awaited_once()
 
@@ -694,3 +698,303 @@ async def test_an_ask_whose_cancel_fails_stays_tracked_for_the_next_sweep(rig, m
     monkeypatch.setattr(browser.release_client, "cancel_action", vault.cancel_action)
     await browser._cancel_open_relay_asks()
     assert vault.cancels == ["n0"] and "n0" not in browser._relay_open
+
+
+async def test_an_approved_fill_types_exactly_one_enter(rig, monkeypatch):
+    """Through the real key-by-key typing: one approval, one Enter key down."""
+    vault, _click, _fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    monkeypatch.setattr(browser, "_fill", _REAL_FILL)
+    monkeypatch.setattr(browser.asyncio, "sleep", AsyncMock())
+    page = use(_page(label="Qty", submit="Buy now"))
+    page.fill, page.click = AsyncMock(), AsyncMock()
+    page.keyboard.down, page.keyboard.up = AsyncMock(), AsyncMock()
+    with request_caller(RELAYED):
+        assert (await browser.browser_fill("#f", "2\n"))["filled"] == "#f"
+        refused = await browser.browser_fill("#f", "2\r\n")
+    assert refused["code"] == "relay_purchase_refused"
+    downs = [c.args[0] for c in page.keyboard.down.await_args_list]
+    assert downs == ["2"]  # typed without its break; the CRLF value typed nothing
+    page.keyboard.press.assert_awaited_once_with("Enter")  # the one approved Enter
+    assert len(vault.consumes) == 1
+
+
+@pytest.mark.parametrize("key", ["Enter+Enter", "\n+\r", "Enter+a", "Space+Enter", " +Enter"])
+async def test_a_key_string_pressing_more_than_one_submit_or_one_early_is_refused_unasked(
+    rig, key
+):
+    """keyboard.press keys down every "+" token: one approval covers one
+    submitting key, pressed last."""
+    vault, _click, _fill, use = rig
+    page = use(_page())
+    with request_caller(RELAYED):
+        result = await browser.browser_press_key(key)
+    assert result["code"] == "relay_purchase_refused"
+    assert "single submitting key" in result["error"]
+    assert vault.requests == []
+    page.keyboard.press.assert_not_awaited()
+
+
+async def test_a_modifier_then_enter_still_asks_and_a_plain_page_is_untouched(rig):
+    vault, _click, _fill, use = rig
+    page = use(_page())
+    with request_caller(RELAYED):
+        assert (await browser.browser_press_key("Shift+Enter"))["pressed"] == "Shift+Enter"
+    assert [r["action"] for r in vault.requests] == ["key"]
+    page = use(_page(focused="Search"))
+    with request_caller(RELAYED):
+        assert (await browser.browser_press_key("Enter+a"))["pressed"] == "Enter+a"
+    page.keyboard.press.assert_awaited_once_with("Enter+a")
+
+
+def test_key_tokens_matches_playwrights_split():
+    assert browser._key_tokens("Control+Shift+Enter") == ["Control", "Shift", "Enter"]
+    assert browser._key_tokens("+") == ["+"]
+    assert browser._key_tokens("Control++") == ["Control", "+"]
+    assert browser._key_tokens("\n+\r") == ["\n", "\r"]
+
+
+# -- round 2: act right after the check the owner approved ----------------------------
+
+
+async def test_an_approved_click_delays_before_the_consume_not_after(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    use(_page())
+    events = []
+    monkeypatch.setattr(browser, "_human_delay", AsyncMock(side_effect=lambda: events.append("delay")))
+    consume = vault.consume_action
+
+    async def consume_logged(*a, **k):
+        events.append("consume")
+        return await consume(*a, **k)
+
+    monkeypatch.setattr(browser.release_client, "consume_action", consume_logged)
+    click.side_effect = lambda *a, **k: events.append("click") or {"clicked": "#go"}
+    with request_caller(RELAYED):
+        assert await browser.browser_click("#go") == {"clicked": "#go"}
+    assert events == ["delay", "consume", "click"]
+    assert click.await_args_list[-1].kwargs == {"delay": False}
+
+
+async def test_an_approved_fill_types_then_consumes_then_presses_enter(rig, monkeypatch):
+    vault, _click, fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    page = use(_page(label="Qty", submit="Buy now"))
+    events = []
+    fill.side_effect = lambda p, sel, value: events.append(("type", value)) or {"filled": sel}
+    consume = vault.consume_action
+
+    async def consume_logged(*a, **k):
+        events.append("consume")
+        return await consume(*a, **k)
+
+    monkeypatch.setattr(browser.release_client, "consume_action", consume_logged)
+    page.keyboard.press.side_effect = lambda key: events.append(("press", key))
+    with request_caller(RELAYED):
+        assert (await browser.browser_fill("#f", "2\n")) == {"filled": "#f"}
+    assert events == [("type", "2"), "consume", ("press", "Enter")]
+
+
+async def test_an_approved_fill_whose_form_changed_after_typing_presses_nothing(rig, monkeypatch):
+    vault, _click, _fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    page = use(_page(label="Qty", submit="Buy now"))
+    vault.consume_reply = {"ok": False, "error": "changed", "state": "refused"}
+    with request_caller(RELAYED):
+        result = await browser.browser_fill("#f", "2\n")
+    assert result["code"] == "relay_purchase_changed"
+    page.keyboard.press.assert_not_awaited()
+
+
+async def test_switching_off_during_the_hold_ends_the_grant_unused(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    use(_page())
+
+    async def switch_off():
+        monkeypatch.setattr(browser.card_fill, "relay_purchase_approval_enabled", lambda: False)
+
+    vault.during_hold = switch_off
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_refused"
+    assert vault.cancels == ["n1"] and vault.consumes == []
+    click.assert_not_awaited()
+
+
+async def test_a_grant_for_a_page_the_tools_left_does_not_act_on_the_new_one(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    use(_page())
+    other = _page()
+
+    async def move():
+        monkeypatch.setattr(browser, "_active_page", other)
+
+    vault.during_hold = move
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_changed"
+    assert vault.cancels == ["n1"] and vault.consumes == []
+    click.assert_not_awaited()
+
+
+async def test_a_pending_key_ask_reports_the_presses_already_made(rig, monkeypatch):
+    vault, _click, _fill, use = rig
+    page = use(_page())
+    page.evaluate.side_effect = ["Continue", "Buy now"]
+    vault.outcome = "pending"
+    monkeypatch.setattr(browser, "_RELAY_HOLD_S", 0.05)
+    with request_caller(RELAYED):
+        result = await browser.browser_press_key("Enter", count=3)
+    assert result["code"] == "approval_pending"
+    assert result["pressed_before_refusal"] == 1
+
+
+async def test_an_unanswered_vault_keeps_the_ask_tracked(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    use(_page())
+    monkeypatch.setattr(
+        browser.release_client,
+        "action_status",
+        AsyncMock(side_effect=browser.release_client.ReleaseClientError("down")),
+    )
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_refused"
+    assert "n1" in browser._relay_open
+    click.assert_not_awaited()
+
+
+async def test_tinyfish_cleanup_deletes_the_remote_session_before_the_ask_sweep(monkeypatch):
+    import sys
+    import types
+
+    events = []
+    fake = types.ModuleType("genesis.providers.tinyfish_client")
+
+    async def delete(session_id):
+        events.append("delete")
+
+    fake.browser_session_delete = delete
+    monkeypatch.setitem(sys.modules, "genesis.providers.tinyfish_client", fake)
+    monkeypatch.setattr(browser, "_cancel_open_relay_asks", AsyncMock(side_effect=lambda: events.append("sweep")))
+    for name in ("_tinyfish_pw", "_tinyfish_browser", "_tinyfish_page"):
+        monkeypatch.setattr(browser, name, None)
+    monkeypatch.setattr(browser, "_tinyfish_session_id", "s" * 16)
+    await browser._cleanup_tinyfish()
+    assert events == ["delete", "sweep"]
+
+
+# -- round 2 review: only a consumed grant acts --------------------------------------
+
+
+async def test_an_approved_fill_whose_form_no_longer_reads_as_a_purchase_presses_nothing(
+    rig, monkeypatch
+):
+    vault, _click, fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    page = use(_page(label="Qty", submit="Buy now"))
+
+    async def checkout_gone():
+        page.locator.return_value.first.evaluate.side_effect = (
+            lambda script: "Next" if script == browser._NEWLINE_SUBMIT_LABEL_JS else "Qty"
+        )
+
+    vault.during_hold = checkout_gone
+    with request_caller(RELAYED):
+        result = await browser.browser_fill("#f", "2\n")
+    assert result["code"] == "relay_purchase_changed"
+    page.keyboard.press.assert_not_awaited()
+    assert vault.consumes == [] and vault.cancels == ["n1"]  # the grant ends unused
+
+
+async def test_an_approved_fill_whose_focus_moved_after_typing_presses_nothing(rig, monkeypatch):
+    vault, _click, _fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    page = use(_page(label="Qty", submit="Buy now"))
+    target = page.locator.return_value.first
+
+    def read(script):
+        if script == browser._NEWLINE_SUBMIT_LABEL_JS:
+            return "Buy now"
+        return False if "activeElement" in script else "Qty"
+
+    target.evaluate.side_effect = read
+    with request_caller(RELAYED):
+        result = await browser.browser_fill("#f", "2\n")
+    assert result["code"] == "relay_purchase_changed"
+    page.keyboard.press.assert_not_awaited()
+    assert vault.consumes == [] and vault.cancels == ["n1"]
+
+
+async def test_a_field_and_a_submit_that_both_read_as_a_purchase_is_refused_unasked(
+    rig, monkeypatch
+):
+    vault, _click, fill, use = rig
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)
+    use(_page(label="Buy now", submit="Buy now"))
+    with request_caller(RELAYED):
+        result = await browser.browser_fill("#f", "2\n")
+    assert result["code"] == "relay_purchase_refused"
+    assert "both read as a purchase" in result["error"]
+    assert vault.requests == []
+    fill.assert_not_awaited()
+
+
+@pytest.mark.parametrize("key", ["Tab+Enter", "Tab+Space", "a+Enter"])
+async def test_a_key_before_the_submit_is_refused_whatever_the_focus_reads(rig, key):
+    vault, _click, _fill, use = rig
+    page = use(_page(focused="Search"))
+    with request_caller(RELAYED):
+        result = await browser.browser_press_key(key)
+    assert result["code"] == "relay_purchase_refused"
+    assert vault.requests == []
+    page.keyboard.press.assert_not_awaited()
+
+
+async def test_an_approved_press_that_no_longer_reads_as_a_purchase_presses_nothing(rig):
+    vault, _click, _fill, use = rig
+    page = use(_page())
+    page.evaluate.side_effect = ["Buy now", "Continue"]  # the ask, then the re-read
+    with request_caller(RELAYED):
+        result = await browser.browser_press_key("Enter")
+    assert result["code"] == "relay_purchase_changed"
+    page.keyboard.press.assert_not_awaited()
+    assert vault.consumes == [] and vault.cancels == ["n1"]
+
+
+async def test_a_click_rerun_that_consumed_nothing_ends_its_grant(rig):
+    vault, click, _fill, use = rig
+    page = use(_page())
+    target = page.locator.return_value.first
+
+    async def relabel():
+        target.evaluate.side_effect = lambda script: "Continue"
+
+    vault.during_hold = relabel
+    with request_caller(RELAYED):
+        await browser.browser_click("#go")
+    assert vault.consumes == [] and vault.cancels == ["n1"]
+
+
+async def test_a_grant_whose_cancel_failed_is_never_reattached(rig, monkeypatch):
+    vault, click, _fill, use = rig
+    use(_page())
+    other = _page()
+
+    async def move():
+        monkeypatch.setattr(browser, "_active_page", other)
+
+    vault.during_hold = move
+    monkeypatch.setattr(
+        browser.release_client,
+        "cancel_action",
+        AsyncMock(side_effect=browser.release_client.ReleaseClientError("down")),
+    )
+    with request_caller(RELAYED):
+        assert (await browser.browser_click("#go"))["code"] == "relay_purchase_changed"
+        # The vault still holds the grant: a re-call re-attaches to it.
+        vault._open = {"nonce": "n1", "binding": (HOST, "click", "Buy now", False)}
+        again = await browser.browser_click("#go")
+    assert again["code"] == "relay_purchase_refused"
+    assert vault.consumes == []
+    click.assert_not_awaited()

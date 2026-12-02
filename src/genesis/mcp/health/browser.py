@@ -1048,7 +1048,6 @@ async def _cleanup_tinyfish():
         _tinyfish_pw = None
 
     _tinyfish_page = None
-    await _cancel_open_relay_asks()
 
     # Terminate the remote session to stop credit consumption
     if _tinyfish_session_id is not None:
@@ -1071,6 +1070,7 @@ async def _cleanup_tinyfish():
                 exc_info=True,
             )
         _tinyfish_session_id = None
+    await _cancel_open_relay_asks()  # after the delete: a cancelled sweep cannot skip it
 
 
 async def _ensure_tinyfish_browser(url: str | None = None) -> tuple:
@@ -3984,6 +3984,7 @@ _NEWLINE_SUBMIT_LABEL_JS = "(el) => {" + _LABEL_FN + _SUBMIT_FN + r"""
   return label(submitOf(el));
 }"""
 _SUBMIT_KEYS = frozenset({"Enter", "NumpadEnter", "Space", " ", "\n", "\r"})
+_MODIFIER_KEYS = frozenset({"Shift", "Control", "Alt", "Meta", "ControlOrMeta"})
 
 
 # The click's own attach wait (_stealth_click's default timeout).
@@ -4044,17 +4045,43 @@ async def _relay_purchase_refusal(page, selector: str, *, focus: bool = False) -
     return None
 
 
+def _key_tokens(key: str) -> list[str]:
+    """``keyboard.press``'s own split (Playwright's input ``split``): every token
+    gets a keydown, modifier or not, and a "+" right after another is a key."""
+    keys, building = [], ""
+    for ch in key:
+        if ch == "+" and building:
+            keys.append(building)
+            building = ""
+        else:
+            building += ch
+    keys.append(building)
+    return keys
+
+
 async def _relay_key_refusal(page, key: str, *, action: str = "key") -> dict | None:
     """The refusal (or the ask) for a submitting key press in a relayed session,
     or None. ``action`` is ``click`` for the click's own keyboard fallback."""
-    if not _relayed() or (key.rsplit("+", 1)[-1] or key) not in _SUBMIT_KEYS:
+    if not _relayed():
         return None
+    tokens = _key_tokens(key)
+    submits = [t for t in tokens if t in _SUBMIT_KEYS]
+    if not submits:
+        return None
+    first = next(i for i, t in enumerate(tokens) if t in _SUBMIT_KEYS)
+    if any(t not in _MODIFIER_KEYS for t in tokens[:first]):
+        # "Tab+Enter": the Tab can move focus onto a control the read never saw.
+        return {"error": _REFUSE_KEY_MANY, "code": "relay_purchase_refused"}
     try:
-        kind = "space" if (key.rsplit("+", 1)[-1] or key) in {"Space", " "} else "enter"
+        kind = "space" if submits[0] in {"Space", " "} else "enter"
         text = await asyncio.wait_for(page.evaluate(_FOCUSED_LABEL_JS, kind), timeout=3.0)
     except Exception:
         return None  # best effort: what cannot be read is allowed
     if _PURCHASE_WORDS.search(str(text or "")):
+        if len(submits) > 1 or tokens[-1] not in _SUBMIT_KEYS:
+            # "Enter+Enter" presses two; "Enter+a" presses Enter before its last
+            # key. One approval covers one submitting key, pressed last.
+            return {"error": _REFUSE_KEY_MANY, "code": "relay_purchase_refused"}
         refusal = {"error": _REFUSE_PURCHASE, "code": "relay_purchase_refused"}
         return await _relay_gate(page, text, action, refusal)
     return None
@@ -4074,9 +4101,10 @@ async def _relay_fill_refusal(page, selector: str, value: str) -> dict | None:
         return None  # best effort: what cannot be read is allowed
     if _PURCHASE_WORDS.search(str(text or "")):
         refusal = {"error": _REFUSE_NEWLINE, "code": "relay_purchase_refused"}
-        breaks = value.count("\n") + value.count("\r") - value.count("\r\n")
-        if breaks != 1 or "\n" in value.rstrip("\r\n") or "\r" in value.rstrip("\r\n"):
-            # Each line break typed is an Enter: one tap can approve only one.
+        # Typed key by key, "\r" and "\n" are each an Enter (so "\r\n" is two),
+        # and one tap can approve only one.
+        breaks = value.count("\n") + value.count("\r")
+        if breaks != 1 or value[-1] not in "\r\n":
             return {"error": _REFUSE_NEWLINE_MANY, "code": "relay_purchase_refused"}
         return await _relay_gate(page, text, "fill_enter", refusal)
     return None
@@ -4093,6 +4121,17 @@ async def _relay_fill_refusal(page, selector: str, value: str) -> dict | None:
 _RELAY_HOLD_S = 600.0  # one call holds at most this (spec item 7; under CEILING_S)
 _RELAY_STATUS_FAILS = 5  # consecutive unanswered status polls before giving up
 _RELAY_DENIED = "The owner declined this purchase. Do not try it again."
+_REFUSE_KEY_MANY = (
+    "Refused in a relayed session: this key string presses more than one Enter or "
+    "Space, one before its last key, or another key (not a modifier) before one. "
+    "Press a single submitting key, last, after only modifiers; press other keys "
+    "in their own call."
+)
+_REFUSE_FILL_BOTH = (
+    "Refused in a relayed session: this field and the form its line break submits "
+    "both read as a purchase, and one approval covers one action. Fill the value "
+    "without the line break, then press Enter in its own call."
+)
 _REFUSE_NEWLINE_MANY = (
     "Refused in a relayed session: a line break in this field submits a form that reads "
     "as a purchase, and the value holds more than one, or one before its end. One "
@@ -4136,6 +4175,9 @@ _relay_approval: contextvars.ContextVar[_RelayApproval | None] = contextvars.Con
 # Nonces asked here and not seen to end, with the page each asked on: ended
 # (action_cancel) when that page is gone, after any browser layer closes.
 _relay_open: dict[str, object] = {}
+# Grants this process ended whose action_cancel the vault did not take: a
+# re-attach to one is refused, so an ended grant cannot act later.
+_relay_revoked: set[str] = set()
 # Page text sent to the vault, cut here: the vault reads one request line of at
 # most 4096 bytes (vault_service._MAX_REQUEST) and shows 80 cleaned characters.
 # Two strings of 120, each character escaped to at most 12 bytes of JSON, plus a
@@ -4217,7 +4259,7 @@ async def _relay_hold(nonce: str, ctx, page=None) -> str:
         except release_client.ReleaseClientError:
             fails += 1
             if fails >= _RELAY_STATUS_FAILS:
-                return "refused"
+                return "unanswered"  # the vault may still hold it open
             state = "pending"
         if state != "pending":
             return state if isinstance(state, str) else "refused"
@@ -4251,6 +4293,8 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
     ask = result.pop("_relay_ask", None) if isinstance(result, dict) else None
     if ask is None:
         return result
+    # press_key's presses made before the ask: a re-call makes only the rest.
+    made = {k: v for k, v in result.items() if k == "pressed_before_refusal"}
     await _cancel_open_relay_asks()  # an earlier ask whose page has closed since
     try:
         reply = await release_client.request_action(
@@ -4270,13 +4314,29 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
             return {
                 "error": _RELAY_OTHER_PENDING.format(action=action, host=host),
                 "code": "approval_pending",
+                **made,
             }
         return result  # refused by the vault: the #5167 refusal
     nonce = reply["nonce"]
+    if nonce in _relay_revoked:  # a grant this process already ended
+        await _end_relay_ask(nonce)
+        return result
     _relay_open[nonce] = page
     state = await _relay_hold(nonce, ctx, page)
     if state == "pending":
-        return {"error": _RELAY_PENDING, "code": "approval_pending", "nonce": nonce}
+        text = _RELAY_PENDING + (
+            f" {made['pressed_before_refusal']} press(es) were already made: call again "
+            "with the count reduced by that." if made.get("pressed_before_refusal") else ""
+        )
+        return {"error": text, "code": "approval_pending", "nonce": nonce, **made}
+    if state == "granted" and not card_fill.relay_purchase_approval_enabled():
+        await _end_relay_ask(nonce)  # switched off during the hold: the #5167 refusal
+        return result
+    if state == "granted" and _active_page is not page:
+        await _end_relay_ask(nonce)  # the tools now drive another page
+        return {"error": _RELAY_CHANGED, "code": "relay_purchase_changed", **made}
+    if state == "unanswered":
+        return result  # still tracked: a later sweep or re-call settles it
     if state != "granted":
         _relay_open.pop(nonce, None)
         if state == "denied":
@@ -4284,11 +4344,14 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
         if state == "consumed":
             return {"error": _RELAY_DONE, "code": "relay_purchase_done"}
         return result  # expired, refused, cancelled, or the vault gone
-    token = _relay_approval.set(_RelayApproval(nonce))
+    approval = _RelayApproval(nonce)
+    token = _relay_approval.set(approval)
     try:
         final = await (rerun(result) if rerun is not None else run())
     finally:
         _relay_approval.reset(token)
+        if not approval.used:  # nothing consumed it: end it, so it cannot act later
+            await _end_relay_ask(nonce)
     if isinstance(final, dict):
         final.pop("_relay_ask", None)  # a second purchase in one call: the refusal
     return final
@@ -4316,7 +4379,9 @@ async def _end_relay_ask(nonce: str) -> None:
     try:
         await release_client.cancel_action(nonce)
     except Exception:
+        _relay_revoked.add(nonce)
         return
+    _relay_revoked.discard(nonce)
     _relay_open.pop(nonce, None)
 
 
@@ -4349,16 +4414,21 @@ async def _impl_browser_click(selector: str) -> dict:
     async with _page_action(page) as refused:
         if refused:
             return refused
+        approved = _relay_approval.get() is not None
+        if approved:
+            # Under an owner's grant the human delay comes BEFORE the read that
+            # consumes it, so the click follows the check it was approved on.
+            await _human_delay()
         refusal = await _relay_purchase_refusal(page, selector)
         if refusal:
             return refusal
         try:
-            return await _click_and_follow(page, selector)
+            return await _click_and_follow(page, selector, delay=not approved)
         except RelayPurchaseRefused as e:
             return e.result
 
 
-async def _click_and_follow(page, selector: str) -> dict:
+async def _click_and_follow(page, selector: str, *, delay: bool = True) -> dict:
     """The click of _impl_browser_click, its new-tab wait, and the follow."""
     new_pages: list = []
     arrived = asyncio.Event()
@@ -4370,7 +4440,8 @@ async def _click_and_follow(page, selector: str) -> dict:
     sent_error = None
     nav = None
     try:
-        await _human_delay()
+        if delay:
+            await _human_delay()
         wait_s = (
             _NEW_TAB_DECLARED_WAIT_S if await _declares_new_tab(page, selector)
             else _NEW_TAB_WAIT_S
@@ -4879,13 +4950,61 @@ async def _impl_browser_fill(selector: str, value: str) -> dict:
     # _human_type's focus click can open a tab, which a concurrent click's tab
     # watch would otherwise claim as its own (_page_action).
     async with _page_action(page) as refused:
+        approval = _relay_approval.get()
+        if (
+            not refused
+            and approval is not None
+            and not approval.used
+            and value.count("\n") + value.count("\r") == 1
+            and value[-1] in "\r\n"
+            and _types_key_by_key()
+        ):
+            return await _approved_fill_enter(page, selector, value)
+        if not refused:
+            ask = await _relay_fill_refusal(page, selector, value)
+            if ask and "_relay_ask" in ask:
+                focus = await _relay_purchase_refusal(page, selector, focus=True)
+                if focus:
+                    return {"error": _REFUSE_FILL_BOTH, "code": "relay_purchase_refused"}
+            if ask:
+                return ask
         return (
             refused
-            or await _relay_fill_refusal(page, selector, value)
             # The fill clicks its target to focus it: checked like a click.
             or await _relay_purchase_refusal(page, selector, focus=True)
             or await _fill(page, selector, value)
         )
+
+
+async def _approved_fill_enter(page, selector: str, value: str) -> dict:
+    """A fill's one submitting line break, under the owner's grant: type the
+    value without it, then read the form and consume the grant, then press the
+    one Enter, so the Enter follows the check it was approved on."""
+    refusal = await _relay_purchase_refusal(page, selector, focus=True)
+    if refusal:
+        return refusal
+    typed = await _fill(page, selector, value[:-1])
+    if "error" in typed:
+        return typed
+    try:
+        still = await asyncio.wait_for(
+            page.locator(selector).first.evaluate("e => e === document.activeElement"), 3.0
+        )
+    except Exception:
+        still = False
+    refusal = None if still else {"error": _RELAY_CHANGED, "code": "relay_purchase_changed"}
+    refusal = refusal or await _relay_fill_refusal(page, selector, value)
+    approval = _relay_approval.get()
+    if refusal or approval is None or approval.binding is None:
+        # Focus moved, or the read failed or no longer saw the approved purchase:
+        # only a consumed grant presses the Enter.
+        return refusal or {"error": _RELAY_CHANGED, "code": "relay_purchase_changed"}
+    try:
+        await _no_stall(page.keyboard.press("Enter"), "the approved Enter", _layer_of(page))
+    except Exception as e:
+        return {"error": f"Fill typed '{selector}', but its Enter failed: {e}"}
+    _update_remote_url()
+    return {**typed, "url": page.url} if "url" in typed else typed
 
 
 async def _fill(page, selector: str, value: str) -> dict:
@@ -5399,8 +5518,15 @@ async def _impl_browser_press_key(key: str, count: int = 1) -> dict:
                 refusal = await _relay_key_refusal(page, key)
                 if refusal:
                     return {**refusal, "pressed_before_refusal": i}
-                await page.keyboard.press(key)
                 approval = _relay_approval.get()
+                if approval is not None and not approval.used:
+                    # The press that asked no longer reads as the approved purchase.
+                    return {
+                        "error": _RELAY_CHANGED,
+                        "code": "relay_purchase_changed",
+                        "pressed_before_refusal": i,
+                    }
+                await page.keyboard.press(key)
                 if approval is not None and approval.used:
                     # The approved press is made: one tap moves one action.
                     return {"pressed": key, "count": i + 1, "url": page.url}

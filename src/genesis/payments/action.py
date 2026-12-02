@@ -139,6 +139,9 @@ class ActionManager:
         self._alive = alive or (lambda pid, start: start_of(pid, proc_root) == start)
         self._slots: dict[tuple[int, int], _Ask] = {}
         self._recent: OrderedDict[str, str] = OrderedDict()
+        # Unused grants whose "nothing was bought" notice is not yet sent: the
+        # close that ended one sends it, or a stop that comes first does.
+        self._owed: set[str] = set()
 
     # -- rows, tasks, endings ------------------------------------------------
 
@@ -176,10 +179,14 @@ class ActionManager:
         self, ask: _Ask, state: str, event: str, reason: str | None = None, *, stopping=False
     ) -> None:
         if self._end(ask, state):
+            if ask.unused_grant:  # the owner saw "Approved": say nothing was bought
+                self._owed.add(ask.nonce)
             detail = ask.row if reason is None else {**ask.row, "reason": reason}
             await self._row(event, detail, stopping=stopping)
-            if ask.unused_grant:  # the owner saw "Approved": say nothing was bought
-                if stopping:  # the service cancels its tasks next: send it now
+            if ask.nonce in self._owed:
+                self._owed.discard(ask.nonce)
+                # A stop cancels the service's tasks next: send it now, not spawned.
+                if stopping or getattr(self._svc, "_stopped", False):  # the service cancels its tasks next: send it now
                     await self._notify(UNUSED_NOTICE)
                 else:
                     self._spawn(self._notify(UNUSED_NOTICE), "payment-action-notice")
@@ -191,9 +198,13 @@ class ActionManager:
         together, so a slow send costs no other request its row.
         """
         ended = [a for a in list(self._slots.values()) if self._end(a, REFUSED)]
+        self._owed.update(a.nonce for a in ended if a.unused_grant)
         for ask in ended:
             await self._row("action_refused", {**ask.row, "reason": reason}, stopping=stopping)
-        unused = [self._notify(UNUSED_NOTICE) for ask in ended if ask.unused_grant]
+        # Also the notices of closes still waiting on their row: each is sent
+        # once, here or by its close (which sends inline once the stop began).
+        owed, self._owed = self._owed, set()
+        unused = [self._notify(UNUSED_NOTICE) for _ in owed]
         if unused:
             await asyncio.gather(*unused)
 
