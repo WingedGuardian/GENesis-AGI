@@ -606,3 +606,24 @@ async def test_a_stop_with_open_requests_still_sends_a_waiting_close_its_notice(
     await cancel
     await asyncio.sleep(0.05)
     assert ctx.notices == [act.UNUSED_NOTICE]
+
+
+async def test_a_stop_waits_for_a_notice_already_on_its_way(ctx):
+    nonce = await ctx.granted()
+    gate = asyncio.Event()
+    sent = []
+
+    async def slow_notify(text):
+        await gate.wait()
+        sent.append(text)
+        return True
+
+    ctx.reg.notify = slow_notify
+    assert (await ctx.ask({"op": "action_cancel", "nonce": nonce}))["ok"] is True
+    await _until(lambda: ctx.svc._actions._notices)
+    stopping = asyncio.ensure_future(ctx.svc._actions.abort("stopping", stopping=True))
+    await asyncio.sleep(0.05)
+    assert not stopping.done()  # the stop waits for the send in flight
+    gate.set()
+    await stopping
+    assert sent == [act.UNUSED_NOTICE]

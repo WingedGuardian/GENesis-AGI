@@ -112,6 +112,7 @@ def rig(monkeypatch):
     monkeypatch.setattr(browser, "_fill", fill)
     browser._relay_open.clear()
     browser._relay_revoked.clear()
+    browser._relay_asked.clear()
 
     def use(page):
         monkeypatch.setattr(browser, "_active_page", page)
@@ -120,6 +121,7 @@ def rig(monkeypatch):
     yield vault, click, fill, use
     browser._relay_open.clear()  # module state: never left to a later test file
     browser._relay_revoked.clear()
+    browser._relay_asked.clear()
 
 
 async def test_a_purchase_click_asks_then_clicks_once_on_approve(rig):
@@ -972,7 +974,9 @@ async def test_a_click_rerun_that_consumed_nothing_ends_its_grant(rig):
 
     vault.during_hold = relabel
     with request_caller(RELAYED):
-        await browser.browser_click("#go")
+        result = await browser.browser_click("#go")
+    assert result["code"] == "relay_purchase_changed"  # the main read asked: it must consume
+    click.assert_not_awaited()
     assert vault.consumes == [] and vault.cancels == ["n1"]
 
 
@@ -998,3 +1002,57 @@ async def test_a_grant_whose_cancel_failed_is_never_reattached(rig, monkeypatch)
     assert again["code"] == "relay_purchase_refused"
     assert vault.consumes == []
     click.assert_not_awaited()
+
+
+# -- round 3 ---------------------------------------------------------------------------
+
+
+async def test_a_deny_between_calls_reaches_the_repeat(rig, monkeypatch):
+    """The call returned approval_pending; the owner denied before the repeat."""
+    vault, click, _fill, use = rig
+    use(_page())
+    vault.outcome = "pending"
+    monkeypatch.setattr(browser, "_RELAY_HOLD_S", 0.05)
+    with request_caller(RELAYED):
+        assert (await browser.browser_click("#go"))["code"] == "approval_pending"
+        vault.outcome, vault._open = "denied", None  # the vault ended it on the Deny
+        again = await browser.browser_click("#go")
+    assert again["code"] == "relay_purchase_denied"
+    assert len(vault.requests) == 1  # no second prompt to the owner
+    assert "n1" not in browser._relay_open
+    click.assert_not_awaited()
+
+
+async def test_a_repeat_after_an_expired_ask_asks_again(rig, monkeypatch):
+    vault, _click, _fill, use = rig
+    use(_page())
+    vault.outcome = "pending"
+    monkeypatch.setattr(browser, "_RELAY_HOLD_S", 0.05)
+    with request_caller(RELAYED):
+        await browser.browser_click("#go")
+        vault.outcome, vault._open = "expired", None
+
+        async def grant():
+            vault.outcome = "granted"
+
+        vault.during_hold = grant
+        assert await browser.browser_click("#go") == {"clicked": "#go"}
+    assert len(vault.requests) == 2
+
+
+async def test_an_approved_focus_click_whose_field_changed_types_nothing(rig):
+    """The fill's focus click asked; in the re-run its read no longer sees the
+    purchase: nothing is clicked or typed, and the grant ends unused."""
+    vault, _click, fill, use = rig
+    page = use(_page(label="Buy now"))
+    target = page.locator.return_value.first
+
+    async def relabel():
+        target.evaluate.side_effect = lambda script: "Qty"
+
+    vault.during_hold = relabel
+    with request_caller(RELAYED):
+        result = await browser.browser_fill("#f", "2")
+    assert result["code"] == "relay_purchase_changed"
+    fill.assert_not_awaited()
+    assert vault.consumes == [] and vault.cancels == ["n1"]

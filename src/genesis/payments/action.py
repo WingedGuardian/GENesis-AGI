@@ -142,6 +142,7 @@ class ActionManager:
         # Unused grants whose "nothing was bought" notice is not yet sent: the
         # close that ended one sends it, or a stop that comes first does.
         self._owed: set[str] = set()
+        self._notices: set[asyncio.Task] = set()  # notice sends in flight
 
     # -- rows, tasks, endings ------------------------------------------------
 
@@ -186,10 +187,10 @@ class ActionManager:
             if ask.nonce in self._owed:
                 self._owed.discard(ask.nonce)
                 # A stop cancels the service's tasks next: send it now, not spawned.
-                if stopping or getattr(self._svc, "_stopped", False):  # the service cancels its tasks next: send it now
+                if stopping or getattr(self._svc, "_stopped", False):
                     await self._notify(UNUSED_NOTICE)
                 else:
-                    self._spawn(self._notify(UNUSED_NOTICE), "payment-action-notice")
+                    self._notice_later()
 
     async def abort(self, reason: str, *, stopping: bool = False) -> None:
         """Refuse every open request (the service stopping). A dropped key never calls this.
@@ -207,6 +208,15 @@ class ActionManager:
         unused = [self._notify(UNUSED_NOTICE) for _ in owed]
         if unused:
             await asyncio.gather(*unused)
+        # Notices already on their way: the stop cancels tasks next, so let them land.
+        sending = [t for t in self._notices if not t.done()]
+        if sending:
+            await asyncio.gather(*sending, return_exceptions=True)
+
+    def _notice_later(self) -> None:
+        task = self._spawn(self._notify(UNUSED_NOTICE), "payment-action-notice")
+        self._notices.add(task)
+        task.add_done_callback(self._notices.discard)
 
     def _arm(self, ask: _Ask) -> None:
         if ask.timer is not None:
@@ -393,7 +403,7 @@ class ActionManager:
             # Nothing is done without its row: the grant ended unused.
             self._recent[ask.nonce] = REFUSED
             await self._row("action_refused", {**ask.row, "reason": "the audit write failed"})
-            self._spawn(self._notify(UNUSED_NOTICE), "payment-action-notice")
+            self._notice_later()
             return {"ok": False, "error": "the audit write failed", "state": REFUSED}
         return {"ok": True, "state": CONSUMED}
 

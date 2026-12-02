@@ -4158,6 +4158,9 @@ class _RelayApproval:
 
     def __init__(self, nonce: str) -> None:
         self.nonce, self.used = nonce, False
+        # Which read asked ("click": the click's own first read; "fill_focus":
+        # the fill's focus click): that read must consume it before acting.
+        self.site = ""
         self.binding: tuple | None = None  # (host, action, label, focus), once consumed
 
 
@@ -4178,6 +4181,28 @@ _relay_open: dict[str, object] = {}
 # Grants this process ended whose action_cancel the vault did not take: a
 # re-attach to one is refused, so an ended grant cannot act later.
 _relay_revoked: set[str] = set()
+# What each tracked ask was for (host, action, label, focus): a repeat of the
+# same action first reads how that ask ended (a Deny between calls).
+_relay_asked: dict[str, tuple] = {}
+
+
+def _asked_at(result: dict, site: str) -> dict:
+    """Mark which read asked, so the re-run holds that read to consuming it."""
+    if "_relay_ask" in result:
+        result["_relay_ask"]["site"] = site
+    return result
+
+
+def _unspent_at(site: str) -> bool:
+    """Under a grant asked at ``site``, that read did not consume it: the
+    control the owner approved no longer reads as that purchase."""
+    approval = _relay_approval.get()
+    return approval is not None and approval.site == site and not approval.used
+
+
+def _untrack(nonce: str) -> None:
+    _relay_open.pop(nonce, None)
+    _relay_asked.pop(nonce, None)
 # Page text sent to the vault, cut here: the vault reads one request line of at
 # most 4096 bytes (vault_service._MAX_REQUEST) and shows 80 cleaned characters.
 # Two strings of 120, each character escaped to at most 12 bytes of JSON, plus a
@@ -4214,7 +4239,7 @@ async def _relay_gate(page, label, action: str, refusal: dict, *, focus: bool = 
             )
         except release_client.ReleaseClientError:
             return refusal
-        _relay_open.pop(approval.nonce, None)
+        _untrack(approval.nonce)
         if reply.get("ok") is True:
             approval.binding = _relay_binding(page, label, action, focus)
             return None
@@ -4296,6 +4321,20 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
     # press_key's presses made before the ask: a re-call makes only the rest.
     made = {k: v for k, v in result.items() if k == "pressed_before_refusal"}
     await _cancel_open_relay_asks()  # an earlier ask whose page has closed since
+    asked = (ask["host"], ask["action"], ask["label"], ask["focus"])
+    for prev in [n for n, a in _relay_asked.items() if a == asked]:
+        # A repeat of an action still tracked: how did its ask end meanwhile?
+        try:
+            state = (await release_client.action_status(prev)).get("state")
+        except release_client.ReleaseClientError:
+            break
+        if state in ("pending", "granted"):
+            break  # the request below re-attaches to it
+        _untrack(prev)
+        if state == "denied":
+            return {"error": _RELAY_DENIED, "code": "relay_purchase_denied"}
+        if state == "consumed":
+            return {"error": _RELAY_DONE, "code": "relay_purchase_done"}
     try:
         reply = await release_client.request_action(
             ask["host"],
@@ -4322,6 +4361,7 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
         await _end_relay_ask(nonce)
         return result
     _relay_open[nonce] = page
+    _relay_asked[nonce] = asked
     state = await _relay_hold(nonce, ctx, page)
     if state == "pending":
         text = _RELAY_PENDING + (
@@ -4338,13 +4378,14 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
     if state == "unanswered":
         return result  # still tracked: a later sweep or re-call settles it
     if state != "granted":
-        _relay_open.pop(nonce, None)
+        _untrack(nonce)
         if state == "denied":
             return {"error": _RELAY_DENIED, "code": "relay_purchase_denied"}
         if state == "consumed":
             return {"error": _RELAY_DONE, "code": "relay_purchase_done"}
         return result  # expired, refused, cancelled, or the vault gone
     approval = _RelayApproval(nonce)
+    approval.site = str(ask.get("site") or "")
     token = _relay_approval.set(approval)
     try:
         final = await (rerun(result) if rerun is not None else run())
@@ -4382,7 +4423,7 @@ async def _end_relay_ask(nonce: str) -> None:
         _relay_revoked.add(nonce)
         return
     _relay_revoked.discard(nonce)
-    _relay_open.pop(nonce, None)
+    _untrack(nonce)
 
 
 @_redacted
@@ -4421,7 +4462,9 @@ async def _impl_browser_click(selector: str) -> dict:
             await _human_delay()
         refusal = await _relay_purchase_refusal(page, selector)
         if refusal:
-            return refusal
+            return _asked_at(refusal, "click")
+        if _unspent_at("click"):
+            return {"error": _RELAY_CHANGED, "code": "relay_purchase_changed"}
         try:
             return await _click_and_follow(page, selector, delay=not approved)
         except RelayPurchaseRefused as e:
@@ -4968,12 +5011,15 @@ async def _impl_browser_fill(selector: str, value: str) -> dict:
                     return {"error": _REFUSE_FILL_BOTH, "code": "relay_purchase_refused"}
             if ask:
                 return ask
-        return (
-            refused
-            # The fill clicks its target to focus it: checked like a click.
-            or await _relay_purchase_refusal(page, selector, focus=True)
-            or await _fill(page, selector, value)
-        )
+        if refused:
+            return refused
+        # The fill clicks its target to focus it: checked like a click.
+        focus = await _relay_purchase_refusal(page, selector, focus=True)
+        if focus:
+            return _asked_at(focus, "fill_focus")
+        if _unspent_at("fill_focus"):
+            return {"error": _RELAY_CHANGED, "code": "relay_purchase_changed"}
+        return await _fill(page, selector, value)
 
 
 async def _approved_fill_enter(page, selector: str, value: str) -> dict:
@@ -4983,6 +5029,8 @@ async def _approved_fill_enter(page, selector: str, value: str) -> dict:
     refusal = await _relay_purchase_refusal(page, selector, focus=True)
     if refusal:
         return refusal
+    if _unspent_at("fill_focus"):
+        return {"error": _RELAY_CHANGED, "code": "relay_purchase_changed"}
     typed = await _fill(page, selector, value[:-1])
     if "error" in typed:
         return typed
