@@ -62,6 +62,9 @@ DENIED = [
     *['scripts/' + name for name in ('update.sh', 'bootstrap.sh', 'restore.sh', 'backup.sh', 'disk_hygiene.sh')],
     'scripts/deploy_code_only.sh', 'scripts/deploy_code_only.sh restart status',
     'bash -euo pipefail scripts/update.sh', 'source scripts/update.sh',
+    # The detached launcher runs update.sh or deploy_code_only.sh in a unit.
+    'scripts/deploy_detached.sh update --post-merge', 'bash scripts/deploy_detached.sh code-only',
+    'scripts/deploy_detached.sh code-only restart --allow-killing all',
     'scripts/watchgod kill fixture', 'scripts/watchgod thaw fixture',
     'bash scripts/watchgod kill fixture',
     *['systemctl --user ' + verb + ' genesis-fixture' for verb in ('start', 'stop', 'restart', 'enable', 'daemon-reload')],

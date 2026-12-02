@@ -1,0 +1,1 @@
+- Codex validator sessions now refuse `scripts/deploy_detached.sh`, the detached deploy launcher, the same way they refuse the deploy scripts it runs.
