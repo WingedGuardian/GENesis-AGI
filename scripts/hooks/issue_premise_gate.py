@@ -16,10 +16,11 @@ the five ``## Verification`` answers for one labelled ``bug`` and created before
 create owes the Problem block too). The block names the
 missing section and numbers, shows the format, and points at ``python3
 scripts/premise_gate.py check <number>``. It also BLOCKS a body with no summary
-ahead of its form, ``premise_gate.summary_short``: fewer than ``SUMMARY_MIN_CHARS``
-characters of rendered prose before its ``## Premise checks`` or ``##
-Verification`` section (owner, 2026-11-20: an issue opens with a plain-words
-summary; the form supports it). A bug-form body is exempt and an unparseable one
+ahead of its first section heading, ``premise_gate.summary_short``: fewer than
+``SUMMARY_MIN_CHARS`` characters of rendered prose before its first ``## What
+happens``, ``## Expected``, ``## Premise checks`` or ``## Verification`` heading
+(owner, 2026-11-20: an issue opens with a plain-words summary; 2026-12-02: the
+summary stands alone). A bug-form body is exempt and an unparseable one
 passes, as on the server, which labels the same bodies ``summary-missing``. In
 the same way it BLOCKS a body without its narrative sections,
 ``premise_gate.sections_short``: a ``## What happens`` and a ``## Expected``
@@ -232,8 +233,9 @@ def _on_alarm(_signum, _frame):
 def _summary_message(chars: int) -> str:
     """The fix for a body whose summary is missing or too short, for the agent."""
     return (
-        f"The body has {chars} characters of prose before its premise or verification "
-        f"section (all of it, when it has neither); an issue opens with a summary of at "
+        f"The body has {chars} characters of prose before its first section heading "
+        f"(What happens, Expected, Premise checks or Verification; all of it, when it has "
+        f"none); an issue opens with a summary of at "
         f"least {pg.SUMMARY_MIN_CHARS}.\n"
         "Start the body with a plain-words summary: what is wrong or wanted, who or what "
         "it affects, and what fixing it looks like, in a sentence or a short paragraph "
@@ -495,7 +497,7 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
     if short:
         parts.append(
             f"BLOCKED (issue summary first): {where} would publish an issue with no "
-            f"summary ahead of its form (body read from {found[1]}).\n"
+            f"summary ahead of its first section heading (body read from {found[1]}).\n"
             + _summary_message(chars)
         )
     if sections:

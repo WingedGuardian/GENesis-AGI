@@ -859,3 +859,62 @@ def test_the_devin_label_event_also_syncs_the_sections_label() -> None:
         )
     )
     assert gate.SECTIONS_LABEL in plan.add
+# -- round 1: nesting and the stand-alone summary (PR 5275) --------------------
+
+_P = "It does a thing."
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        # A required subheading inside the other section keeps the outer one open.
+        (f"## What happens\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        (f"## What happens\n\n{_P}\n\n## Expected\n\n### What happens after the fix\n\n{_P}", []),
+        # One paragraph under a nested required heading fills both (a decision).
+        (f"## What happens\n\n### Expected output\n\n{_P}", []),
+        # A non-required sibling subheading leaves the stack intact.
+        (
+            f"## What happens\n\n### Details\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}",
+            [],
+        ),
+        # A shallower unrelated heading closes both.
+        (
+            f"## What happens\n\n### Expected output\n\n## Other\n\n{_P}\n\n## Expected\n\n{_P}",
+            ["What happens"],
+        ),
+        # The premise form never counts as narrative, at any depth.
+        (
+            f"## What happens\n\n{_P}\n\n## Expected\n\n### Premise checks\n\n1. Observed: x",
+            ["Expected"],
+        ),
+        # Siblings at different depths.
+        (f"### What happens\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        # Whole words only: "Expectedly" is not "Expected".
+        (f"## Expectedly nothing\n\n{_P}\n\n## What happens\n\n{_P}", ["Expected"]),
+    ],
+)
+def test_section_nesting_and_titles(body: str, missing: list[str]) -> None:
+    assert gate.missing_sections(body) == missing
+
+
+def test_the_summary_count_stops_at_the_first_narrative_section() -> None:
+    """Owner 2026-12-02: the summary stands alone; What happens never pads it."""
+    body = (
+        "## Summary\n\nShort one.\n\n## What happens\n\n"
+        + "x" * 220
+        + "\n\n## Expected\n\nok\n\n## Premise checks\n\n1. a"
+    )
+    assert gate.summary_chars(body) == len("Short one.")
+    assert gate.summary_short({"body": body})
+
+
+def test_the_summary_count_stops_at_a_form_rendered_section() -> None:
+    body = "### Summary\n\nShort one.\n\n### What happens\n\n" + "x" * 220
+    assert gate.summary_chars(body) == len("Short one.")
+
+
+def test_an_expected_subheading_inside_the_summary_ends_the_count() -> None:
+    """The accepted edge of the stand-alone rule: any required-section heading,
+    at any depth, ends the summary."""
+    body = "## Summary\n\n" + "y" * 100 + "\n\n### Expected output\n\n" + "x" * 220
+    assert gate.summary_chars(body) == 100

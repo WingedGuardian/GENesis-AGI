@@ -148,7 +148,7 @@ def premise_refusal(body: str) -> str:
     if premise_gate.summary_short(issue):
         chars = premise_gate.summary_chars(body)
         reasons.append(
-            f"The body has {chars} characters of prose before its premise section; an "
+            f"The body has {chars} characters of prose before its first section heading; an "
             f"issue opens with a plain-words summary of at least "
             f"{premise_gate.SUMMARY_MIN_CHARS} (.claude/docs/premise-check.md, \"An "
             "issue opens with a summary\")."

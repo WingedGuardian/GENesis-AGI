@@ -26,7 +26,8 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    already carries is still removed once its answers are complete.
    The same event also brings ``summary-missing`` in line: an issue opens with a
    plain-words summary of what is wrong or wanted, at least ``SUMMARY_MIN_CHARS``
-   of prose before its form section (owner, 2026-11-20). It is added only to an
+   of prose before its first section heading (What happens, Expected, Premise
+   checks or Verification; owner 2026-11-20, boundary 2026-12-02). It is added only to an
    issue created from ``SUMMARY_EPOCH``, never to a bug-form report, and removed
    once a summary is there. ``sections-missing`` works the same way for the
    narrative sections (``REQUIRED_SECTIONS``: ``## What happens`` and
@@ -97,7 +98,7 @@ MISSING_LABEL = "premises-missing"
 #: Answer 2 says ``Stated: nowhere``: nothing states the behaviour the issue asks
 #: for, so it is a proposal, not a fix (``plan_premise_gate.is_proposal``).
 PROPOSAL_LABEL = "proposal"
-#: The body has no summary ahead of its form (``summary_chars``).
+#: The body has no summary ahead of its first section heading (``summary_chars``).
 SUMMARY_LABEL = "summary-missing"
 #: An issue opens with a plain-words summary of what is wrong or wanted (owner,
 #: 2026-11-20: "every issue gives a summary of the actual problem first"). The
@@ -327,12 +328,37 @@ def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:
         plan.remove.append(PROPOSAL_LABEL)
 
 
+#: Each required section's title rule: the name at the start of the heading,
+#: as whole words (so "Expectedly" is not "Expected").
+_SECTION_TITLE = {
+    name: re.compile(r"\s+".join(map(re.escape, name.split())) + r"\b", re.IGNORECASE)
+    for name in REQUIRED_SECTIONS
+}
+
+
+def _heading_kind(tokens, i: int) -> tuple[int, str, str | None] | None:
+    """``(depth, kind, name)`` for a top-level heading at ``tokens[i]``, else None.
+    ``kind`` is ``form`` (the premise or verification section), ``required`` (a
+    ``REQUIRED_SECTIONS`` title, ``name`` set) or ``other``. One classifier for
+    the summary count and the section scan, so they agree where a section ends."""
+    tok = tokens[i]
+    if tok.type != "heading_open" or tok.level != 0:
+        return None
+    depth = int(tok.tag[1:]) if tok.tag[1:].isdigit() else 1
+    title = _plan_doc._visible_text(tokens[i + 1]).strip() if i + 1 < len(tokens) else ""
+    if _plan_doc._PREMISE_TITLE.match(title) or VERIFICATION_TITLE.match(title):
+        return depth, "form", None
+    name = next((n for n in REQUIRED_SECTIONS if _SECTION_TITLE[n].match(title)), None)
+    return depth, ("required" if name else "other"), name
+
+
 def summary_chars(body: str) -> int | None:
-    """Characters of rendered prose before ``body``'s first form section
-    (``## Premise checks`` or ``## Verification``; the whole body when it has
-    neither), or None without a parser. Headings are not counted, so a
-    ``## Summary`` heading over the paragraph is fine; paragraphs, list items
-    and quotes count as they render. Text after the form does not count."""
+    """Characters of rendered prose before ``body``'s first section heading: a
+    form section (``## Premise checks`` or ``## Verification``) or a required
+    narrative section (``## What happens``, ``## Expected``; owner 2026-12-02,
+    the summary must stand alone), or the whole body when it has none; None
+    without a parser. Headings are not counted, so a ``## Summary`` heading over
+    the paragraph is fine; paragraphs, list items and quotes count as they render."""
     parsed = _plan_doc._blocks(body or "")
     if parsed is None:
         return None
@@ -340,10 +366,8 @@ def summary_chars(body: str) -> int | None:
     count = 0
     for i, tok in enumerate(tokens):
         if tok.type == "heading_open":
-            title = _plan_doc._visible_text(tokens[i + 1]).strip() if i + 1 < len(tokens) else ""
-            if tok.level == 0 and (
-                _plan_doc._PREMISE_TITLE.match(title) or VERIFICATION_TITLE.match(title)
-            ):
+            kind = _heading_kind(tokens, i)
+            if kind and kind[1] in ("form", "required"):
                 return count
         elif tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
             count += len(_plan_doc._rendered_text(tok).strip())
@@ -352,7 +376,7 @@ def summary_chars(body: str) -> int | None:
 
 def summary_short(issue: dict) -> bool:
     """Whether ``issue`` lacks its summary: fewer than ``SUMMARY_MIN_CHARS`` of
-    prose before its form. A bug-form report is exempt (its Description field is
+    prose before its first section heading. A bug-form report is exempt (its Description field is
     the summary), and an unreadable body is never called short."""
     body = issue.get("body") or ""
     if is_bug_form(body):
@@ -378,33 +402,36 @@ _NO_RESPONSE = "No response"
 
 def _section_scan(body: str) -> tuple[set[str], set[str]] | None:
     """``(present, filled)``: the ``REQUIRED_SECTIONS`` whose heading appears, and
-    those with prose under it; None without a parser. A section is a top-level
-    heading whose text starts with its name (case-insensitive) and runs to the next
-    heading of the same or a shallower depth, so a ``###`` subheading stays inside
-    a ``##`` section. Prose is rendered inline text: a code block, an image or an
-    HTML comment alone is not, and neither is GitHub's empty-field placeholder."""
+    those with prose under it; None without a parser. Sections nest: every open
+    required section sits on a stack, a heading pops each open section at the same
+    or a deeper depth, and prose fills every section still open, so a
+    ``### Expected output`` inside ``## What happens`` leaves What happens open.
+    The premise or verification heading closes them all, so the form's answers
+    never count as narrative. Prose is rendered inline text: a code block, an
+    image or an HTML comment alone is not, and neither is GitHub's empty-field
+    placeholder."""
     parsed = _plan_doc._blocks(body or "")
     if parsed is None:
         return None
     _, _, tokens = parsed
     present: set[str] = set()
     filled: set[str] = set()
-    current: str | None = None
-    depth = 0
+    stack: list[tuple[str, int]] = []
     for i, tok in enumerate(tokens):
-        if tok.type == "heading_open" and tok.level == 0:
-            level = int(tok.tag[1:]) if tok.tag[1:].isdigit() else 1
-            title = _plan_doc._visible_text(tokens[i + 1]).strip() if i + 1 < len(tokens) else ""
-            name = next((n for n in REQUIRED_SECTIONS if title.lower().startswith(n.lower())), None)
-            if name:
-                current, depth = name, level
+        kind = _heading_kind(tokens, i)
+        if kind:
+            depth, what, name = kind
+            while stack and stack[-1][1] >= depth:
+                stack.pop()
+            if what == "form":
+                stack.clear()
+            elif what == "required" and name:
+                stack.append((name, depth))
                 present.add(name)
-            elif current and level <= depth:
-                current = None
-        elif current and tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
+        elif stack and tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
             text = _plan_doc._rendered_text(tok).strip()
             if text and text != _NO_RESPONSE:
-                filled.add(current)
+                filled.update(n for n, _ in stack)
     return present, filled
 
 

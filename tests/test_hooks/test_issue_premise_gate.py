@@ -1349,7 +1349,7 @@ def test_a_body_that_is_only_the_premise_form_is_refused(monkeypatch, capsys):
     code, _, err = _call(monkeypatch, capsys, _create(_b(FORM_ONLY)))
     assert code == 2
     assert "BLOCKED (issue summary first)" in err
-    assert "has 0 characters of prose before its premise or verification section" in err
+    assert "has 0 characters of prose before its first section heading" in err
     assert "BLOCKED (issue premise check)" not in err  # the answers themselves are fine
 
 
