@@ -10,6 +10,20 @@ body:
     validations:
       required: true
   - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: The behaviour today, with the command, output and commit where there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What should happen instead, and where that is stated (or "nowhere", for a new idea).
+    validations:
+      required: true
+  - type: textarea
     id: solution
     attributes:
       label: Proposed solution

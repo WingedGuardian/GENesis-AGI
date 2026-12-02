@@ -121,8 +121,10 @@ _HOME_RE_CACHE: dict[str, re.Pattern[str]] = {}
 
 def premise_refusal(body: str) -> str:
     """Why ``body`` may not be filed as a new issue, or "": the premise answers the
-    server gate would label ``premises-missing``, and the summary it would label
-    ``summary-missing`` (``premise_gate.owed_message``, ``summary_short``).
+    server gate would label ``premises-missing``, the summary it would label
+    ``summary-missing`` and the narrative sections it would label
+    ``sections-missing`` (``premise_gate.owed_message``, ``summary_short``,
+    ``sections_short``).
 
     The pre-filing hook (``hooks/issue_premise_gate.py``) checks a ``gh issue
     create`` command; this script calls gh from Python, which no hook sees, so it
@@ -151,6 +153,9 @@ def premise_refusal(body: str) -> str:
             f"{premise_gate.SUMMARY_MIN_CHARS} (.claude/docs/premise-check.md, \"An "
             "issue opens with a summary\")."
         )
+    missing = premise_gate.sections_short(issue)
+    if missing:
+        reasons.append(premise_gate.sections_message(missing, body).rstrip("\n"))
     return "\n".join(reasons)
 
 

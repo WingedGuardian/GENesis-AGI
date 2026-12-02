@@ -59,7 +59,13 @@ text after the form does not count. The server label job applies the same rule a
 the `summary-missing` label: added to an issue created from 2026-11-28 that lacks a
 summary (bug-form reports exempt), and removed once a summary is there.
 
-The shape every issue body takes, in this order:
+The shape every issue body takes, in this order. The `## What happens` and
+`## Expected` sections are required too (owner, 2026-12-01): each is a heading
+whose text starts with that name, with prose under it. The pre-filing hook and
+`scripts/file_tracker_issue.py` refuse a body without them, and the label job adds
+`sections-missing` to an issue created from 2026-12-02 that lacks one (bug-form
+reports exempt; the feature form asks for both as fields). Order is the
+convention, not checked.
 
 ```markdown
 ## Summary

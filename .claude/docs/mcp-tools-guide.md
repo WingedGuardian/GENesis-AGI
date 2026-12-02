@@ -113,7 +113,8 @@ and issue time"). Add the section and run the command again. Anything the hook c
 in full passes, and the server label still applies afterwards. The same hook refuses a body
 with fewer than 200 characters of prose before that section: an issue opens with a
 plain-words summary, and the premise answers support it (`premise-check.md`, "An issue
-opens with a summary"). `scripts/file_tracker_issue.py` applies the same two checks itself,
+opens with a summary"). It also refuses a body without a `## What happens` and an
+`## Expected` section, each with prose under it. `scripts/file_tracker_issue.py` applies the same checks itself,
 since it calls gh from Python where the hook cannot see it: after its privacy scan and
 before any network call, it refuses such a body with exit `2`, nothing posted.
 

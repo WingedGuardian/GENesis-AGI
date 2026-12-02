@@ -56,6 +56,12 @@ _AFTER = "2026-01-01T00:00:00Z"
 SIX = """## Summary
 The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
+
 ## Premise checks
 1. n/a — no outside behaviour.
 2. Searched scripts/ for x; nothing.
@@ -68,6 +74,12 @@ The thing in `scripts/x.py` compares against the wrong base, so a guard reports 
 PARTIAL = """## Summary
 The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
 
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
+
 ## Premise checks
 1. n/a — no outside behaviour.
 2.
@@ -79,6 +91,12 @@ The thing in `scripts/x.py` compares against the wrong base, so a guard reports 
 
 VERIFIED = """## Problem
 It breaks: running the guard on a fresh main crashes with a traceback instead of a verdict, so every PR that touches a migration fails CI. It should report the migration and exit cleanly; the crash and its command are under Verification.
+
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
 
 ## Verification
 1. Reproduced on a fresh main.
@@ -93,6 +111,12 @@ MISSING = "Just a short note about the thing."
 #: answer 5 lacking its ``Wrong fix:`` label, so the parity check covers both forms.
 NEW_PROBLEM = """## Summary
 The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
+
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
 
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
@@ -391,6 +415,12 @@ def test_2_a_partial_body_names_exactly_the_missing_answers(monkeypatch, capsys,
 
 _PROBLEM = """## Summary
 The thing in `scripts/x.py` compares against the wrong base, so a guard reports a migration merged after checkout as deleted and blocks an unrelated PR. Fixing it means comparing against the merge base, so only a real deletion is reported.
+
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
 
 ## Premise checks
 1. Observed: the guard reports a merged migration as deleted (main at abc123); not a stale tree.
@@ -1393,6 +1423,42 @@ def test_the_hook_and_the_server_agree_on_the_summary_from_its_epoch(monkeypatch
     issue = {"number": 1, "body": text, "labels": [], "created_at": "2999-01-01T00:00:00Z"}
     plan = gate.decide({"action": "opened", "issue": issue})
     code, _, err = _call(monkeypatch, capsys, _create(_b(text)))
-    labelled = {"premises-missing", gate.SUMMARY_LABEL} & set(plan.add)
+    labelled = {"premises-missing", gate.SUMMARY_LABEL, gate.SECTIONS_LABEL} & set(plan.add)
     assert (code == 2) == bool(labelled), (body, plan.add, err)
     assert ("BLOCKED (issue summary first)" in err) == (gate.SUMMARY_LABEL in plan.add)
+
+
+# -- narrative sections (owner, 2026-12-01) ------------------------------------
+
+#: A complete body minus its two narrative sections.
+NO_SECTIONS = NEW_PROBLEM.split("## What happens", 1)[0] + "## Premise checks" + (
+    NEW_PROBLEM.split("## Premise checks", 1)[1]
+)
+
+
+def test_a_body_without_its_sections_is_refused_naming_them(monkeypatch, capsys, tmp_path):
+    body = _file(tmp_path, NO_SECTIONS, "no_sections.md")
+    code, _, err = _call(monkeypatch, capsys, _create("-F", str(body)))
+    assert code == 2
+    assert "BLOCKED (issue sections)" in err and "`## What happens` and `## Expected`" in err
+    assert "BLOCKED (issue summary first)" not in err
+    assert "BLOCKED (issue premise check)" not in err
+
+
+def test_a_dispatched_session_is_never_blocked_for_sections(monkeypatch, capsys):
+    code, out, err = _call(monkeypatch, capsys, _create(_b(NO_SECTIONS)), dispatched=True)
+    assert (code, out, err) == (0, "", "")
+
+
+@pytest.mark.parametrize("body", ["complete", "no_sections", "bugform"])
+def test_the_hook_and_the_server_agree_on_the_sections(monkeypatch, capsys, tmp_path, body):
+    """Parity: the hook refuses exactly the bodies the server labels
+    ``sections-missing`` on an issue created after ``SECTIONS_EPOCH``."""
+    text = {"complete": NEW_PROBLEM, "no_sections": NO_SECTIONS, "bugform": _bug_form_body()}[
+        body
+    ]
+    issue = {"number": 1, "body": text, "labels": [], "created_at": "2999-01-01T00:00:00Z"}
+    plan = gate.decide({"action": "opened", "issue": issue})
+    path = _file(tmp_path, text, "parity.md")
+    _, _, err = _call(monkeypatch, capsys, _create("-F", str(path)))
+    assert ("BLOCKED (issue sections)" in err) == (gate.SECTIONS_LABEL in plan.add)

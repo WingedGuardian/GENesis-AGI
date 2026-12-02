@@ -20,7 +20,11 @@ ahead of its form, ``premise_gate.summary_short``: fewer than ``SUMMARY_MIN_CHAR
 characters of rendered prose before its ``## Premise checks`` or ``##
 Verification`` section (owner, 2026-11-20: an issue opens with a plain-words
 summary; the form supports it). A bug-form body is exempt and an unparseable one
-passes, as on the server, which labels the same bodies ``summary-missing``. It
+passes, as on the server, which labels the same bodies ``summary-missing``. In
+the same way it BLOCKS a body without its narrative sections,
+``premise_gate.sections_short``: a ``## What happens`` and a ``## Expected``
+heading, each with prose under it (owner, 2026-12-01: the documented shape is
+enforced, not recommended); the server labels those ``sections-missing``. It
 asks for work, never for approval, so the agent can satisfy it alone.
 
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
@@ -241,8 +245,15 @@ def _summary_message(chars: int) -> str:
     )
 
 
-def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None] | None:
-    """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body))``, parsing each text once and
+def _sections_text(issue: dict, body: str) -> str:
+    """The sections block's fix message, or "" when the body has them."""
+    missing = pg.sections_short(issue)
+    return pg.sections_message(missing, body) if missing else ""
+
+
+def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | None:
+    """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body),
+    the sections message or "")``, parsing each text once and
     within what is left of ``_PARSE_LIMIT_S``; None when the clock ran out (could not
     check).
 
@@ -260,7 +271,12 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None] | None:
             signal.setitimer(signal.ITIMER_REAL, left)
             with plan_doc.reuse_parses():
                 body = issue.get("body") or ""
-                return pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body)
+                return (
+                    pg.owed_message(issue),
+                    pg.summary_short(issue),
+                    pg.summary_chars(body),
+                    _sections_text(issue, body),
+                )
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _ParseTimeout:
@@ -456,13 +472,14 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             f"Premise check did not run for `gh issue {inv.subcommand}` (segment {k + 1} of "
             f"{len(segments)} in this command): reading the answers in the body (from "
             f"{found[1]}) outlasted this hook's {_PARSE_LIMIT_S:g} s parse limit, so it was "
-            f"not checked. The server gate still labels it `{pg.MISSING_LABEL}` if answers "
-            "are owed; after filing, `python3 scripts/premise_gate.py check <number>` shows "
-            "what it reads."
+            f"not checked. The server gate still labels it `{pg.MISSING_LABEL}`, "
+            f"`{pg.SUMMARY_LABEL}` or `{pg.SECTIONS_LABEL}` if anything is owed; after "
+            "filing, `python3 scripts/premise_gate.py check <number>` shows the premise "
+            "answers it reads."
         )
         return None
-    message, short, chars = read
-    if not message and not short:
+    message, short, chars, sections = read
+    if not message and not short and not sections:
         return None
     where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
     parts = []
@@ -480,6 +497,12 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             f"BLOCKED (issue summary first): {where} would publish an issue with no "
             f"summary ahead of its form (body read from {found[1]}).\n"
             + _summary_message(chars)
+        )
+    if sections:
+        parts.append(
+            f"BLOCKED (issue sections): {where} would publish an issue without its "
+            f"narrative sections; the server labels such an issue `{pg.SECTIONS_LABEL}` "
+            f"(body read from {found[1]}).\n" + sections
         )
     return "\n\n".join(parts)
 
