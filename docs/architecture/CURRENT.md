@@ -4327,9 +4327,13 @@ verified: 242ea4a32 2026-11-30
   physical records at 1 MiB, withholds oversized/recursive context and reports
   oversized targets unavailable while retaining search rows and original files.
   Applicable result envelopes retain their hash eligibility and are scrubbed.
-  Scheduling arrives in a
-  dependent change. Additional backup
-  and recovery integration is deferred independently of collection and search.
+  Install and bootstrap render an hourly user timer. Persistent opt-in and
+  importable DuckDB and PyArrow are required to arm it. The shell and service
+  must resolve the same source and store paths. A timer already armed
+  can retry after a transient config error because each tick checks config
+  before reading transcripts. The opportunity-scan skill uses the local CLI
+  for on-demand analysis. Additional backup and recovery integration remains
+  independent of collection and search.
   Unknown historical content is excluded from content metrics. Views version 24
   preserves missing call/result hashes as unknown and admits ownership from the
   same evidence used by supported status and delegation; absent envelopes remain
