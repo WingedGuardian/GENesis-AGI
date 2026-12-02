@@ -12,7 +12,9 @@
 # Adaptive by design (no machine constants): device size is computed at apply
 # time as min(MemTotal/2, HOSTSWAP_CAP_GIB) — zram-generator's own upstream
 # default formula — so a 2 GiB VPS gets 1 GiB and a 64 GiB workstation caps at
-# 4 GiB. The systemd unit is self-contained (fixed /dev/zram0, no genesis-path
+# 4 GiB by default (a per-install cap_gib in /etc/genesis/host-swap.conf, or
+# HOSTSWAP_CAP_GIB, raises it). A new size never resizes a swapping device live:
+# it applies at the next boot. The systemd unit is self-contained (fixed /dev/zram0, no genesis-path
 # dependencies) and survives removal of the install dir.
 #
 # Degrades gracefully: not-systemd, container vantage (zram needs the real
@@ -39,9 +41,48 @@ HOSTSWAP_UNIT_DIR="${HOSTSWAP_UNIT_DIR:-/usr/local/lib/systemd/system}"
 HOSTSWAP_SYSTEMD_RUNTIME_DIR="${HOSTSWAP_SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
 HOSTSWAP_MEMINFO="${HOSTSWAP_MEMINFO:-/proc/meminfo}"
 HOSTSWAP_PROC_SWAPS="${HOSTSWAP_PROC_SWAPS:-/proc/swaps}"
-HOSTSWAP_CAP_GIB="${HOSTSWAP_CAP_GIB:-4}"
+# The size cap, in GiB. An explicit HOSTSWAP_CAP_GIB wins; otherwise a per-install
+# `cap_gib=<N>` line in $HOSTSWAP_ETC_ROOT/genesis/host-swap.conf (read, never
+# sourced; it survives redeploys and removal of the install dir); otherwise 4.
+HOSTSWAP_CAP_GIB="${HOSTSWAP_CAP_GIB:-}"
+_HOSTSWAP_DEFAULT_CAP_GIB=4
 
 _HOSTSWAP_UNIT_NAME="zram-swap.service"
+
+# _hostswap_cap_gib — the effective cap (see HOSTSWAP_CAP_GIB above): a whole
+# number of GiB from 1 to 1024. An env or conf value outside that is ignored with
+# a warning on stderr, never half-applied. The conf is root-owned, so an
+# unreadable one is read through sudo -n (the caller has already checked that
+# sudo works); one that still cannot be read warns, because silently falling back
+# would render a smaller unit and shrink zram at the next boot.
+_hostswap_valid_cap() {
+    [[ "$1" =~ ^[0-9]{1,4}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 1024 ))
+}
+
+_hostswap_cap_gib() {
+    local conf="$HOSTSWAP_ETC_ROOT/genesis/host-swap.conf" text="" v=""
+    if [[ -n "$HOSTSWAP_CAP_GIB" ]]; then
+        if _hostswap_valid_cap "$HOSTSWAP_CAP_GIB"; then
+            echo "$(( 10#$HOSTSWAP_CAP_GIB ))"
+            return 0
+        fi
+        echo "  WARNING: HOSTSWAP_CAP_GIB='$HOSTSWAP_CAP_GIB' is not a whole number of GiB from 1 to 1024 — ignored." >&2
+    fi
+    if [[ -e "$conf" ]]; then
+        if ! text="$(cat "$conf" 2>/dev/null)" && ! text="$(sudo -n cat "$conf" 2>/dev/null)"; then
+            echo "  WARNING: cannot read $conf — using the default cap (${_HOSTSWAP_DEFAULT_CAP_GIB} GiB)." >&2
+            echo "$_HOSTSWAP_DEFAULT_CAP_GIB"
+            return 0
+        fi
+        v="$(printf '%s\n' "$text" | tr -d '\r' | sed -n 's/^[[:space:]]*cap_gib[[:space:]]*=[[:space:]]*\([0-9]\{1,4\}\)[[:space:]]*$/\1/p' | tail -1)"
+        if [[ -n "$v" ]] && _hostswap_valid_cap "$v"; then
+            echo "$(( 10#$v ))"
+            return 0
+        fi
+        echo "  WARNING: $conf has no valid cap_gib=<1-1024> line — using the default cap (${_HOSTSWAP_DEFAULT_CAP_GIB} GiB)." >&2
+    fi
+    echo "$_HOSTSWAP_DEFAULT_CAP_GIB"
+}
 
 # _hostswap_size_mib — min(MemTotal/2, cap) in MiB, from /proc/meminfo.
 # Echoes the integer; echoes nothing when MemTotal is unreadable (caller skips).
@@ -52,7 +93,7 @@ _hostswap_size_mib() {
         return 0
     fi
     half_mib=$(( kb / 1024 / 2 ))
-    cap_mib=$(( HOSTSWAP_CAP_GIB * 1024 ))
+    cap_mib=$(( $(_hostswap_cap_gib) * 1024 ))
     if (( half_mib > cap_mib )); then
         echo "$cap_mib"
     else
@@ -176,6 +217,8 @@ host_swap_apply() {
 
     _HOSTSWAP_CHANGED=""
     _HOSTSWAP_FAILED=""
+    local had_unit=""
+    [[ -f "$unit_path" ]] && had_unit=1
     _hostswap_install_unit "$(_hostswap_unit_content "$size_mib")"
 
     # Migrate a legacy /etc-installed unit (pre-2026-07-16 installs): it would
@@ -204,7 +247,17 @@ host_swap_apply() {
     # "active" unit. `restart` always re-runs ExecStop (frees the old device)
     # then ExecStart (fresh device), which is what actually applies/heals.
     # `enable` (without --now) just sets boot persistence.
-    if [[ -n "$_HOSTSWAP_CHANGED" ]]; then
+    if [[ -n "$_HOSTSWAP_CHANGED" && -n "$had_unit" ]] \
+        && grep -q '^/dev/zram' "$HOSTSWAP_PROC_SWAPS" 2>/dev/null; then
+        # An UPDATE to our own unit (a new size, or any other change) while zram is swapping: write
+        # it and keep boot persistence, but do NOT restart. A restart swapoffs
+        # the live device, pulling every page it holds back into RAM (or out to
+        # disk swap) in one burst, under the redeploy verb's 60 s timeout that
+        # can kill it midway. The new size applies at the next boot.
+        sudo systemctl daemon-reload 2>/dev/null || true
+        sudo systemctl enable "$_HOSTSWAP_UNIT_NAME" 2>/dev/null || true
+        echo "  + zram swap unit updated (size ${size_mib}MiB) — applies at next boot (the active device is not resized live)."
+    elif [[ -n "$_HOSTSWAP_CHANGED" ]]; then
         # Best-effort: a hiccup here must never abort the caller — the unit is
         # on disk and the next boot applies it regardless.
         sudo systemctl daemon-reload 2>/dev/null || true
@@ -231,6 +284,17 @@ host_swap_apply() {
             echo "  zram swap unit already in place (size ${size_mib}MiB) — re-enabled for boot."
         else
             echo "  zram swap unit already in place (size ${size_mib}MiB)."
+        fi
+        # A deferred size stays visible until the reboot that applies it:
+        # compare the unit's size with the live /dev/zram0 (mkswap keeps one
+        # page, so allow 1 MiB of slack).
+        local live_kib live_mib
+        live_kib="$(awk '$1 == "/dev/zram0" {print $3}' "$HOSTSWAP_PROC_SWAPS" 2>/dev/null | head -1)"
+        if [[ "$live_kib" =~ ^[0-9]+$ ]]; then
+            live_mib=$(( live_kib / 1024 ))
+            if (( size_mib - live_mib > 1 || live_mib - size_mib > 1 )); then
+                echo "  pending: the active zram device is ${live_mib}MiB; ${size_mib}MiB applies at next boot."
+            fi
         fi
     fi
 
