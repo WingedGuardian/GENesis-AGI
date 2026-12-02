@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -144,24 +143,50 @@ def test_decide(veto, ja, jb, aud, verdict):
     assert decision.mark is (verdict == judges.MARK)
 
 
-# ── the calls, against a fake router ────────────────────────────────────────
+# ── the calls, against a fake headless runner ───────────────────────────────
 
 
-class FakeRouter:
+def _site_of(prompt):
+    if prompt.startswith("You are reviewing"):
+        return judges.JUDGE_A_SITE
+    if prompt.startswith("SESSION MATERIAL"):
+        return judges.JUDGE_B_SITE
+    if prompt.startswith("You are an adversarial auditor"):
+        return judges.AUDITOR_SITE
+    raise AssertionError("unknown prompt")
+
+
+def _envelope(text):
+    return json.dumps({"type": "result", "is_error": False, "result": text})
+
+
+class FakeHeadless:
+    """Stands in for run_headless_json. Answers per site: model text, a status
+    dict (timeout / failed / raw stdout), or an exception."""
+
     def __init__(self, answers):
-        self.answers = answers  # call_site_id -> content | Exception | "FAIL"
+        self.answers = answers
         self.calls = []
 
-    async def route_call(self, call_site_id, messages, **kwargs):
-        self.calls.append((call_site_id, messages, kwargs))
-        answer = self.answers.get(call_site_id, "FAIL")
+    async def __call__(self, prompt, *, model, timeout_s, **kwargs):
+        site = _site_of(prompt)
+        self.calls.append((site, prompt, model, timeout_s, kwargs))
+        answer = self.answers[site]
         if isinstance(answer, Exception):
             raise answer
-        if answer == "FAIL":
-            return SimpleNamespace(success=False, error="Unknown call site: x", content=None)
-        return SimpleNamespace(
-            success=True, content=answer, served_model="served/model", model_id="model", error=None
-        )
+        if isinstance(answer, dict):
+            return answer
+        return {"status": "ok", "stdout": _envelope(answer), "served_model": f"claude-{model}-x"}
+
+
+@pytest.fixture
+def headless(monkeypatch):
+    def install(answers):
+        fake = FakeHeadless(answers)
+        monkeypatch.setattr(judges, "run_headless_json", fake)
+        return fake
+
+    return install
 
 
 _DONE = '{"verdict":"DONE","confidence":"high","reason":"handed off"}'
@@ -176,54 +201,62 @@ def _sites(answer_a=_DONE, answer_b=_DONE, audit='{"verdict":"CONFIRM","reason":
     }
 
 
-async def test_classify_marks_when_every_stage_agrees(transcript):
-    router = FakeRouter(_sites())
-    decision = await judges.classify(router, transcript, **_CONTEXT)
+async def test_classify_marks_when_every_stage_agrees(transcript, headless):
+    fake = headless(_sites())
+    decision = await judges.classify(transcript, **_CONTEXT)
     assert decision.mark
-    assert decision.judge_a.model == "served/model"
-    sites = [c[0] for c in router.calls]
-    assert sorted(sites[:2]) == sorted([judges.JUDGE_A_SITE, judges.JUDGE_B_SITE])
-    assert sites[2] == judges.AUDITOR_SITE
-    for _, messages, kwargs in router.calls:
-        assert kwargs["temperature"] == 0.0
-        assert kwargs["max_tokens"] == judges.MAX_TOKENS
-        assert "{session_block}" not in messages[0]["content"]
+    assert decision.judge_a.model == "claude-sonnet-x"  # the served id, not the alias
+    assert decision.audit.model == "claude-opus-x"
+    by_site = {c[0]: c for c in fake.calls}
+    assert [c[0] for c in fake.calls][2] == judges.AUDITOR_SITE
+    assert by_site[judges.JUDGE_A_SITE][2] == by_site[judges.JUDGE_B_SITE][2] == "sonnet"
+    assert by_site[judges.AUDITOR_SITE][2] == "opus"
+    for _, prompt, _, timeout_s, kwargs in fake.calls:
+        assert timeout_s == judges.TIMEOUT_S
+        assert kwargs == {}  # default claude_path / no_mcp_config, as the other judges
+        assert "{session_block}" not in prompt
     # the auditor reads the wider excerpt, not the judges' one
-    assert len(router.calls[2][1][0]["content"]) > len(router.calls[0][1][0]["content"])
+    assert len(by_site[judges.AUDITOR_SITE][1]) > len(by_site[judges.JUDGE_A_SITE][1])
 
 
-async def test_classify_skips_the_auditor_unless_both_judges_say_done_high(transcript):
-    router = FakeRouter(_sites(answer_b='{"verdict":"DONE","confidence":"medium","reason":"r"}'))
-    decision = await judges.classify(router, transcript, **_CONTEXT)
+async def test_classify_skips_the_auditor_unless_both_judges_say_done_high(transcript, headless):
+    fake = headless(_sites(answer_b='{"verdict":"DONE","confidence":"medium","reason":"r"}'))
+    decision = await judges.classify(transcript, **_CONTEXT)
     assert decision.verdict == judges.ABSTAIN
-    assert judges.AUDITOR_SITE not in [c[0] for c in router.calls]
+    assert judges.AUDITOR_SITE not in [c[0] for c in fake.calls]
 
 
-async def test_classify_makes_no_call_when_a_veto_fires(transcript):
-    router = FakeRouter(_sites())
+async def test_classify_makes_no_call_when_a_veto_fires(transcript, headless):
+    fake = headless(_sites())
     ledger = [{"text": "still open", "status": "open"}]
-    decision = await judges.classify(router, transcript, **{**_CONTEXT, "ledger": ledger})
+    decision = await judges.classify(transcript, **{**_CONTEXT, "ledger": ledger})
     assert decision.verdict == judges.VETO and decision.veto == "A"
-    assert router.calls == []
+    assert fake.calls == []
+
+
+_TIMEOUT = {"status": "timeout"}
+_FAILED = {"status": "failed", "reason": "exit_1"}
 
 
 @pytest.mark.parametrize(
     "sites",
     [
-        _sites(answer_a="FAIL"),  # missing route / failed call
-        _sites(answer_b=RuntimeError("boom")),  # the call raised
-        _sites(answer_a="I think it is done."),  # unparseable
-        _sites(audit="FAIL"),
-        _sites(audit=TimeoutError()),
+        _sites(answer_a=_TIMEOUT),
+        _sites(answer_b=_FAILED),
+        _sites(answer_b=RuntimeError("boom")),  # the runner raised
+        _sites(answer_a="I think it is done."),  # unparseable answer
+        _sites(answer_a={"status": "ok", "stdout": "not json", "served_model": None}),
+        _sites(
+            answer_a={"status": "ok", "stdout": json.dumps({"is_error": True, "result": _DONE})}
+        ),
+        _sites(answer_a={"status": "ok", "stdout": json.dumps({"result": None})}),
+        _sites(audit=_TIMEOUT),
+        _sites(audit=_FAILED),
         _sites(audit="CONFIRM, probably"),
     ],
 )
-async def test_classify_never_marks_on_a_failure(sites, transcript):
-    decision = await judges.classify(FakeRouter(sites), transcript, **_CONTEXT)
+async def test_classify_never_marks_on_a_failure(sites, transcript, headless):
+    headless(sites)
+    decision = await judges.classify(transcript, **_CONTEXT)
     assert decision.verdict == judges.FAILED
     assert not decision.mark
-
-
-async def test_classify_with_no_router_fails_closed(transcript):
-    decision = await judges.classify(None, transcript, **_CONTEXT)
-    assert decision.verdict == judges.FAILED

@@ -3,9 +3,15 @@
 A session is marked only when every stage agrees it is finished: no veto, judge A
 and judge B both answer DONE with high confidence, and the auditor (a different,
 stronger model told to refute by default) answers CONFIRM. A wrong mark hides live
-work from the owner and a missing one costs little, so every failure (no route,
-a failed call, an unparseable answer, an exception) ends as FAILED, never DONE,
-and there are no fallback models: the session is simply judged again next run.
+work from the owner and a missing one costs little, so every failure (a timeout,
+a failed call, unreadable output, an unparseable answer) ends as FAILED, never
+DONE, and there are no fallback models: the session is simply judged again next run.
+
+Every call is headless Claude Code (``session_awareness.headless``), never an API
+provider: session excerpts go only to Anthropic, on the subscription (owner
+ruling 2026-12-02). The child runs in safe mode with every tool denied, from the
+shared ambient-judge directory, so its transcript never lands in the interactive
+project folder the picker (and the marking sweep) reads.
 
 The prompts are the owner-editable CAPS files beside this module, filled by a
 plain string replace because they contain literal JSON braces.
@@ -20,17 +26,24 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from genesis.cc.resume_marker import render, vetoes
+from genesis.session_awareness.headless import run_headless_json
 
 logger = logging.getLogger(__name__)
 
 JUDGE_A_SITE = "resume_done_judge_a"
 JUDGE_B_SITE = "resume_done_judge_b"
 AUDITOR_SITE = "resume_done_auditor"
-# Measured: 1 of 40 judge answers was cut off at 600 tokens, 0 of 40 at 4,000.
-MAX_TOKENS = 4000
+# Claude Code ALIASES, not dated ids, the same choice as the other headless
+# judges (headless.HEADLESS_JUDGE_MODEL): they follow the newest Sonnet / Opus the
+# pinned Claude Code resolves. The id that actually served is recorded per call.
+JUDGE_MODEL = "sonnet"
+AUDITOR_MODEL = "opus"
+# A hung-process guard, not a latency budget: the sweep is offline and a timeout
+# only means no mark this run. Same bound as repo_pulse's long-prompt judge
+# (PULSE_TIMEOUT_S); measured over the API, a judge answered in seconds.
+TIMEOUT_S = 240.0
 
 _PROMPT_DIR = Path(__file__).resolve().parent
 JUDGE_A_PROMPT = "RESUME_JUDGE_A.md"
@@ -125,43 +138,47 @@ class Decision:
         return self.verdict == MARK
 
 
-async def _call(router: Any, site: str, prompt: str, parser) -> tuple[dict | None, str | None, str]:
-    """Route one call. Returns ``(parsed, model, error)``; ``parsed`` is None on any failure."""
-    if router is None:
-        return None, None, "no router"
+async def _call(site: str, model: str, prompt: str, parser) -> tuple[dict | None, str | None, str]:
+    """One headless call. Returns ``(parsed, served_model, error)``; ``parsed`` is None on any failure."""
     try:
-        result = await router.route_call(
-            call_site_id=site,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
-            max_tokens=MAX_TOKENS,
-            # The prompt carries transcript text; a replay could act on nothing.
-            suppress_dead_letter=True,
-        )
-    except Exception as exc:
+        result = await run_headless_json(prompt, model=model, timeout_s=TIMEOUT_S)
+    except Exception as exc:  # run_headless_json never raises; belt and braces
         logger.warning("resume marker: %s call raised %s", site, type(exc).__name__)
         return None, None, f"call raised {type(exc).__name__}"
-    if not getattr(result, "success", False):
-        return None, None, f"call failed: {(getattr(result, 'error', None) or '')[:200]}"
-    model = getattr(result, "served_model", None) or getattr(result, "model_id", None)
-    parsed = parser(getattr(result, "content", None))
+    status = result.get("status")
+    if status != "ok":
+        reason = result.get("reason") or status
+        logger.info("resume marker: %s call %s", site, reason)
+        return None, None, f"call {status}: {str(reason)[:200]}"
+    served = result.get("served_model")
+    try:
+        envelope = json.loads(result.get("stdout") or "")
+    except ValueError:
+        envelope = None
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("is_error")
+        or not isinstance(envelope.get("result"), str)
+    ):
+        return None, served, "unreadable output"
+    parsed = parser(envelope["result"])
     if parsed is None:
-        return None, model, "unparseable answer"
-    return parsed, model, ""
+        return None, served, "unparseable answer"
+    return parsed, served, ""
 
 
-async def judge(router: Any, site: str, prompt_name: str, block: str) -> StageResult:
+async def judge(site: str, prompt_name: str, block: str) -> StageResult:
     parsed, model, error = await _call(
-        router, site, fill(load_prompt(prompt_name), block), parse_judge
+        site, JUDGE_MODEL, fill(load_prompt(prompt_name), block), parse_judge
     )
     if parsed is None:
         return StageResult("ABSTAIN", "low", error, model, failed=True)
     return StageResult(parsed["verdict"], parsed["confidence"], parsed["reason"], model)
 
 
-async def audit(router: Any, block: str) -> StageResult:
+async def audit(block: str) -> StageResult:
     parsed, model, error = await _call(
-        router, AUDITOR_SITE, fill(load_prompt(AUDITOR_PROMPT), block), parse_audit
+        AUDITOR_SITE, AUDITOR_MODEL, fill(load_prompt(AUDITOR_PROMPT), block), parse_audit
     )
     if parsed is None:
         return StageResult("UNSURE", None, error, model, failed=True)
@@ -206,7 +223,6 @@ def decide(
 
 
 async def classify(
-    router: Any,
     transcript_path: str | Path,
     *,
     mission: str | None,
@@ -223,13 +239,12 @@ async def classify(
         mission=mission, origin_prompt=origin_prompt, ledger=ledger, transcript=transcript
     )
     ja, jb = await asyncio.gather(
-        judge(router, JUDGE_A_SITE, JUDGE_A_PROMPT, block),
-        judge(router, JUDGE_B_SITE, JUDGE_B_PROMPT, block),
+        judge(JUDGE_A_SITE, JUDGE_A_PROMPT, block),
+        judge(JUDGE_B_SITE, JUDGE_B_PROMPT, block),
     )
     audit_result = None
     if ja.done_high and jb.done_high:
         audit_result = await audit(
-            router,
             render.audit_block(
                 transcript_path,
                 mission=mission,
