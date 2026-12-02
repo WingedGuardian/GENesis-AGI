@@ -605,12 +605,10 @@ def test_a_new_size_restarts_when_no_device_is_swapping(tmp_path):
 def test_an_unreadable_conf_warns_and_uses_the_default(tmp_path):
     env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
     _conf(tmp_path, "cap_gib=12\n")
-    conf = tmp_path / "etc" / "genesis" / "host-swap.conf"
-    conf.chmod(0)
-    try:
-        res = _run(env, fn="_hostswap_size_mib")
-    finally:
-        conf.chmod(0o644)
+    # Stub the read rather than chmod the file: root reads a mode-000 file, so a
+    # permission-based test would pass or fail by who runs it.
+    _fail_reads_of(tmp_path, "host-swap.conf")
+    res = _run(env, fn="_hostswap_size_mib")
     assert res.returncode == 0, res.stderr
     assert res.stdout.splitlines()[0] == "4096"
     assert "cannot read" in res.stderr
@@ -646,3 +644,74 @@ def test_a_leading_zero_env_cap_is_decimal(tmp_path):
     env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
     res = _run(env, fn="_hostswap_size_mib", extra_env={"HOSTSWAP_CAP_GIB": "08"})
     assert res.stdout.splitlines()[0] == "8192"
+
+
+def _fail_reads_of(tmp_path, name: str) -> None:
+    """A `cat` stub on the sandbox PATH that fails for any path ending in
+    ``name`` and passes everything else to the real cat; the sudo stub runs its
+    command as given, so `sudo -n cat` fails the same way."""
+    stub = tmp_path / "bin" / "cat"
+    stub.write_text(
+        "#!/bin/bash\n"
+        f'for a in "$@"; do case "$a" in *{name}) exit 1;; esac; done\n'
+        'exec /bin/cat "$@"\n'
+    )
+    stub.chmod(0o755)
+
+
+def _privileged_only_conf(tmp_path, readable_via_sudo: bool) -> None:
+    """Simulate a root-only /etc/genesis: no file is visible at the sandbox path
+    (so the unprivileged [[ -e ]] is false), plain `cat` cannot read it, and only
+    commands run through the sudo stub see it (`cat` when readable_via_sudo,
+    `test -e` always)."""
+    hidden = tmp_path / "root-only-host-swap.conf"
+    hidden.write_text("cap_gib=12\n")
+    serve = f'exec /bin/cat "{hidden}"' if readable_via_sudo else "exit 1"
+    cat = tmp_path / "bin" / "cat"
+    cat.write_text(
+        "#!/bin/bash\n"
+        'for a in "$@"; do case "$a" in *genesis/host-swap.conf) '
+        f'[ -n "$SUDO_STUB" ] && {serve}; exit 1;; esac; done\n'
+        'exec /bin/cat "$@"\n'
+    )
+    cat.chmod(0o755)
+    test_stub = tmp_path / "bin" / "test"
+    test_stub.write_text(
+        "#!/bin/bash\n"
+        'if [ -n "$SUDO_STUB" ] && [ "$1" = "-e" ]; then case "$2" in *genesis/host-swap.conf) exit 0;; esac; fi\n'
+        'exec /usr/bin/test "$@"\n'
+    )
+    test_stub.chmod(0o755)
+    sudo = tmp_path / "bin" / "sudo"
+    sudo.write_text('#!/bin/bash\n[ "$1" = "-n" ] && shift\nSUDO_STUB=1 exec "$@"\n')
+    sudo.chmod(0o755)
+
+
+def test_a_conf_hidden_from_the_unprivileged_user_is_still_read(tmp_path):
+    """A root-only /etc/genesis hides the conf from an unprivileged existence
+    check; the privileged read must still find the cap (Codex P2, PR 5276).
+    Fails on a lib that gates the read on [[ -e ]]."""
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _privileged_only_conf(tmp_path, readable_via_sudo=True)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "12288", res.stderr
+    assert "WARNING" not in res.stderr
+
+
+def test_a_conf_only_root_can_see_but_not_read_warns(tmp_path):
+    """Both reads fail but sudo sees the file: say so instead of treating it as
+    absent. Fails if the privileged existence check is dropped."""
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    _privileged_only_conf(tmp_path, readable_via_sudo=False)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "cannot read" in res.stderr
+
+
+def test_an_absent_conf_is_silent(tmp_path):
+    env = _sandbox(tmp_path, meminfo=_MEMINFO_64G)
+    res = _run(env, fn="_hostswap_size_mib")
+    assert res.stdout.splitlines()[0] == "4096"
+    assert "WARNING" not in res.stderr

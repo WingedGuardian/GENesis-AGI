@@ -68,18 +68,18 @@ _hostswap_cap_gib() {
         fi
         echo "  WARNING: HOSTSWAP_CAP_GIB='$HOSTSWAP_CAP_GIB' is not a whole number of GiB from 1 to 1024 — ignored." >&2
     fi
-    if [[ -e "$conf" ]]; then
-        if ! text="$(cat "$conf" 2>/dev/null)" && ! text="$(sudo -n cat "$conf" 2>/dev/null)"; then
-            echo "  WARNING: cannot read $conf — using the default cap (${_HOSTSWAP_DEFAULT_CAP_GIB} GiB)." >&2
-            echo "$_HOSTSWAP_DEFAULT_CAP_GIB"
-            return 0
-        fi
+    # Read first, decide "absent" last: a root-only /etc/genesis hides the file
+    # from an unprivileged existence check, so only a failed sudo -n test -e
+    # (after both reads failed) means there is no conf.
+    if text="$(cat "$conf" 2>/dev/null)" || text="$(sudo -n cat "$conf" 2>/dev/null)"; then
         v="$(printf '%s\n' "$text" | tr -d '\r' | sed -n 's/^[[:space:]]*cap_gib[[:space:]]*=[[:space:]]*\([0-9]\{1,4\}\)[[:space:]]*$/\1/p' | tail -1)"
         if [[ -n "$v" ]] && _hostswap_valid_cap "$v"; then
             echo "$(( 10#$v ))"
             return 0
         fi
         echo "  WARNING: $conf has no valid cap_gib=<1-1024> line — using the default cap (${_HOSTSWAP_DEFAULT_CAP_GIB} GiB)." >&2
+    elif [[ -e "$conf" ]] || sudo -n test -e "$conf" 2>/dev/null; then
+        echo "  WARNING: cannot read $conf — using the default cap (${_HOSTSWAP_DEFAULT_CAP_GIB} GiB)." >&2
     fi
     echo "$_HOSTSWAP_DEFAULT_CAP_GIB"
 }
