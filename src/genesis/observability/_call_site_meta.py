@@ -661,6 +661,32 @@ _CALL_SITE_META: dict[str, dict] = {
         "cc_model": "Haiku",
         "model_tier": "cc",
     },
+    # /resume done-marker classifier (cc/resume_marker/judges.py). wired=False
+    # until the morning sweep that calls it lands; remove it then.
+    "resume_done_judge_a": {
+        "description": "/resume done-marker judge A: decides whether an idle interactive session is finished (DONE / NOT_DONE / ABSTAIN with a confidence) from its last 6 turns, mission and ledger. Sonnet, no fallback: a failure means no mark this run.",
+        "category": "assessment",
+        "frequency": "Once each morning per unmarked idle session (after vetoes)",
+        "model_tier": "frontier",
+        "wired": False,
+        "see_also": ["resume_done_judge_b", "resume_done_auditor"],
+    },
+    "resume_done_judge_b": {
+        "description": '/resume done-marker judge B: the same session framed as "who is it waiting on?" (itself / the owner / nobody). Both judges must say DONE/high before the auditor runs. Sonnet, no fallback.',
+        "category": "assessment",
+        "frequency": "Once each morning per unmarked idle session (after vetoes)",
+        "model_tier": "frontier",
+        "wired": False,
+        "see_also": ["resume_done_judge_a", "resume_done_auditor"],
+    },
+    "resume_done_auditor": {
+        "description": "/resume done-marker auditor: refute-by-default review of a session both judges called DONE/high, on a wider 12-turn excerpt. Only CONFIRM marks the session with a leading check in /resume. Opus, no fallback.",
+        "category": "assessment",
+        "frequency": "Only when both judges say DONE/high",
+        "model_tier": "frontier",
+        "wired": False,
+        "see_also": ["resume_done_judge_a", "resume_done_judge_b"],
+    },
     "model_fusion": {
         # Non-routing, on-demand paid consult: the deliberate MCP tool POSTs
         # OpenRouter Fusion over raw httpx (NOT through the router), then records

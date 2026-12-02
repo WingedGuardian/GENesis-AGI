@@ -190,7 +190,16 @@ def test_load_full_yaml(monkeypatch):
     # 2026-09-15: 61 → 63 after desk_primary + desk_fast added (the desktop
     # assistant's two lanes behind /v1/desk/chat/completions — capable for
     # control-tag turns, fast for turns composed during a live call).
-    assert len(cfg.call_sites) == 63
+    # 2026-12-02: 63 → 66 after resume_done_judge_a / _judge_b / _auditor added
+    # (the /resume done-marker classifier; single-provider chains, no fallback).
+    assert len(cfg.call_sites) == 66
+    for site, provider in (
+        ("resume_done_judge_a", "openrouter-sonnet"),
+        ("resume_done_judge_b", "openrouter-sonnet"),
+        ("resume_done_auditor", "openrouter-opus"),
+    ):
+        assert cfg.call_sites[site].chain == [provider]  # no fallback (unmeasured)
+        assert cfg.call_sites[site].dispatch == "api"
     assert "dream_cycle_relationship_classify" in cfg.call_sites  # MW-2 classifier (2026-08-10)
     assert "desk_primary" in cfg.call_sites  # desktop assistant, capable lane (2026-09-15)
     assert "desk_fast" in cfg.call_sites  # desktop assistant, fast phone lane (2026-09-15)

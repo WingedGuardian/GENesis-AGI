@@ -1,0 +1,229 @@
+"""The done-marker judges: prompt loading, answer parsing, and the decision.
+
+The rule under test is that a session is marked only when no veto fired, both
+judges said DONE with high confidence, and the auditor said CONFIRM, and that
+every failure (no route, a failed call, an unparseable answer, an exception)
+ends without a mark.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from genesis.cc.resume_marker import judges
+from genesis.cc.resume_marker.judges import StageResult, decide
+
+_GOLDEN = Path(__file__).resolve().parents[1] / "fixtures" / "resume_marker_golden.json"
+
+
+@pytest.fixture
+def transcript(tmp_path):
+    """The synthetic transcript; its last turn is a DONE-looking ending with no veto."""
+    path = tmp_path / "session.jsonl"
+    path.write_text(json.loads(_GOLDEN.read_text())["transcript"])
+    return path
+
+
+# ── prompts ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "name", [judges.JUDGE_A_PROMPT, judges.JUDGE_B_PROMPT, judges.AUDITOR_PROMPT]
+)
+def test_prompt_has_one_placeholder_and_keeps_its_json_braces(name):
+    template = judges.load_prompt(name)
+    assert template.count(judges.PLACEHOLDER) == 1
+    filled = judges.fill(template, "BLOCK {with} braces")
+    assert judges.PLACEHOLDER not in filled
+    assert "BLOCK {with} braces" in filled
+    assert '{"verdict":"' in filled  # the literal JSON answer shape survives the fill
+
+
+def test_judge_prompts_ask_for_the_judge_shape_and_the_auditor_for_its_own():
+    assert '"confidence":"high|medium|low"' in judges.load_prompt(judges.JUDGE_A_PROMPT)
+    assert '"confidence":"high|medium|low"' in judges.load_prompt(judges.JUDGE_B_PROMPT)
+    assert '"verdict":"CONFIRM|REFUTE|UNSURE"' in judges.load_prompt(judges.AUDITOR_PROMPT)
+
+
+# ── parsing ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            '{"verdict":"DONE","confidence":"high","reason":"merged"}',
+            {"verdict": "DONE", "confidence": "high", "reason": "merged"},
+        ),
+        (
+            '```json\n{"verdict":"not_done","confidence":"HIGH","reason":"r"}\n```',
+            {"verdict": "NOT_DONE", "confidence": "high", "reason": "r"},
+        ),
+        (
+            'Here you go: {"verdict":"ABSTAIN","confidence":"low"} thanks',
+            {"verdict": "ABSTAIN", "confidence": "low", "reason": ""},
+        ),
+        ('{"verdict":"MAYBE","confidence":"high"}', None),
+        ('{"verdict":"DONE","confidence":"certain"}', None),
+        ('{"verdict":"DONE",', None),
+        ("no json at all", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_parse_judge(content, expected):
+    assert judges.parse_judge(content) == expected
+
+
+def test_parse_judge_caps_the_reason():
+    got = judges.parse_judge('{"verdict":"DONE","confidence":"high","reason":"%s"}' % ("x" * 900))
+    assert len(got["reason"]) == 300
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ('{"verdict":"CONFIRM","reason":"ok"}', {"verdict": "CONFIRM", "reason": "ok"}),
+        ('{"verdict":"refute","reason":"quote"}', {"verdict": "REFUTE", "reason": "quote"}),
+        ('{"verdict":"DONE","reason":"x"}', None),
+        ("garbage", None),
+        (None, None),
+    ],
+)
+def test_parse_audit(content, expected):
+    assert judges.parse_audit(content) == expected
+
+
+# ── decide() truth table ─────────────────────────────────────────────────────
+
+
+def _j(verdict="DONE", confidence="high", failed=False):
+    return StageResult(verdict, confidence, "r", "m", failed=failed)
+
+
+def _a(verdict="CONFIRM", failed=False):
+    return StageResult(verdict, None, "r", "m", failed=failed)
+
+
+@pytest.mark.parametrize(
+    ("veto", "ja", "jb", "aud", "verdict"),
+    [
+        (None, _j(), _j(), _a(), judges.MARK),
+        ("A", _j(), _j(), _a(), judges.VETO),
+        ("B", None, None, None, judges.VETO),
+        (None, _j(), _j("NOT_DONE"), None, judges.NOT_DONE),
+        (None, _j("NOT_DONE", "low"), _j(), None, judges.NOT_DONE),
+        (None, _j(), _j("DONE", "medium"), None, judges.ABSTAIN),
+        (None, _j("ABSTAIN", "high"), _j(), None, judges.ABSTAIN),
+        (None, _j(), _j(), _a("REFUTE"), judges.REFUTED),
+        (None, _j(), _j(), _a("UNSURE"), judges.ABSTAIN),
+        # an answered NOT_DONE settles it even beside a failed or missing judge
+        (None, _j(failed=True), _j("NOT_DONE"), None, judges.NOT_DONE),
+        (None, _j("NOT_DONE", "medium"), _j(failed=True), None, judges.NOT_DONE),
+        (None, None, _j("NOT_DONE"), None, judges.NOT_DONE),
+        # a failed judge's placeholder never counts as a NOT_DONE answer
+        (None, _j("NOT_DONE", failed=True), _j(), _a(), judges.FAILED),
+        # every failure: never a mark, and FAILED so it is never cached
+        (None, _j(failed=True), _j(), _a(), judges.FAILED),
+        (None, _j(), _j(failed=True), _a(), judges.FAILED),
+        (None, _j(), _j(), _a(failed=True), judges.FAILED),
+        (None, _j(), _j(), None, judges.FAILED),
+        (None, None, _j(), _a(), judges.FAILED),
+        # a failed judge whose placeholder verdict reads DONE/high still fails
+        (None, _j("DONE", "high", failed=True), _j(), _a(), judges.FAILED),
+        (None, _j(), _j(), _a("CONFIRM", failed=True), judges.FAILED),
+    ],
+)
+def test_decide(veto, ja, jb, aud, verdict):
+    decision = decide(veto, "why" if veto else None, ja, jb, aud)
+    assert decision.verdict == verdict
+    assert decision.mark is (verdict == judges.MARK)
+
+
+# ── the calls, against a fake router ────────────────────────────────────────
+
+
+class FakeRouter:
+    def __init__(self, answers):
+        self.answers = answers  # call_site_id -> content | Exception | "FAIL"
+        self.calls = []
+
+    async def route_call(self, call_site_id, messages, **kwargs):
+        self.calls.append((call_site_id, messages, kwargs))
+        answer = self.answers.get(call_site_id, "FAIL")
+        if isinstance(answer, Exception):
+            raise answer
+        if answer == "FAIL":
+            return SimpleNamespace(success=False, error="Unknown call site: x", content=None)
+        return SimpleNamespace(
+            success=True, content=answer, served_model="served/model", model_id="model", error=None
+        )
+
+
+_DONE = '{"verdict":"DONE","confidence":"high","reason":"handed off"}'
+_CONTEXT = {"mission": "Add a retry", "origin_prompt": "Please add a retry", "ledger": []}
+
+
+def _sites(answer_a=_DONE, answer_b=_DONE, audit='{"verdict":"CONFIRM","reason":"none"}'):
+    return {
+        judges.JUDGE_A_SITE: answer_a,
+        judges.JUDGE_B_SITE: answer_b,
+        judges.AUDITOR_SITE: audit,
+    }
+
+
+async def test_classify_marks_when_every_stage_agrees(transcript):
+    router = FakeRouter(_sites())
+    decision = await judges.classify(router, transcript, **_CONTEXT)
+    assert decision.mark
+    assert decision.judge_a.model == "served/model"
+    sites = [c[0] for c in router.calls]
+    assert sorted(sites[:2]) == sorted([judges.JUDGE_A_SITE, judges.JUDGE_B_SITE])
+    assert sites[2] == judges.AUDITOR_SITE
+    for _, messages, kwargs in router.calls:
+        assert kwargs["temperature"] == 0.0
+        assert kwargs["max_tokens"] == judges.MAX_TOKENS
+        assert "{session_block}" not in messages[0]["content"]
+    # the auditor reads the wider excerpt, not the judges' one
+    assert len(router.calls[2][1][0]["content"]) > len(router.calls[0][1][0]["content"])
+
+
+async def test_classify_skips_the_auditor_unless_both_judges_say_done_high(transcript):
+    router = FakeRouter(_sites(answer_b='{"verdict":"DONE","confidence":"medium","reason":"r"}'))
+    decision = await judges.classify(router, transcript, **_CONTEXT)
+    assert decision.verdict == judges.ABSTAIN
+    assert judges.AUDITOR_SITE not in [c[0] for c in router.calls]
+
+
+async def test_classify_makes_no_call_when_a_veto_fires(transcript):
+    router = FakeRouter(_sites())
+    ledger = [{"text": "still open", "status": "open"}]
+    decision = await judges.classify(router, transcript, **{**_CONTEXT, "ledger": ledger})
+    assert decision.verdict == judges.VETO and decision.veto == "A"
+    assert router.calls == []
+
+
+@pytest.mark.parametrize(
+    "sites",
+    [
+        _sites(answer_a="FAIL"),  # missing route / failed call
+        _sites(answer_b=RuntimeError("boom")),  # the call raised
+        _sites(answer_a="I think it is done."),  # unparseable
+        _sites(audit="FAIL"),
+        _sites(audit=TimeoutError()),
+        _sites(audit="CONFIRM, probably"),
+    ],
+)
+async def test_classify_never_marks_on_a_failure(sites, transcript):
+    decision = await judges.classify(FakeRouter(sites), transcript, **_CONTEXT)
+    assert decision.verdict == judges.FAILED
+    assert not decision.mark
+
+
+async def test_classify_with_no_router_fails_closed(transcript):
+    decision = await judges.classify(None, transcript, **_CONTEXT)
+    assert decision.verdict == judges.FAILED
