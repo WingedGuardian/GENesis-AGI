@@ -215,6 +215,21 @@ class TestUpidThreeHopParity:
 class TestDiskLimitsValidation:
     """provision-disk-limits (#5161): the same value pattern as the container (AM-12)."""
 
+    @pytest.fixture(autouse=True)
+    def _src_tree(self, sandbox):
+        main = sandbox["home"] / ".local/share/genesis-guardian/src/genesis/guardian/__main__.py"
+        main.parent.mkdir(parents=True)
+        main.write_text('if "--provision-disk-limits" in sys.argv: ...\n')
+        sandbox["main"] = main
+
+    def test_an_older_src_tree_is_refused_before_the_cli_runs(self, sandbox):
+        # Without the guard the flag falls through to run_check() (CodeRabbit, PR #5296).
+        sandbox["main"].write_text('if "--provision-grow-disk" in sys.argv: ...\n')
+        r = _run(sandbox, "provision-disk-limits scsi1 iops_rd=500")
+        assert r.returncode == 1 and r.stdout == ""
+        result = json.loads(r.stderr)
+        assert result["outcome"] == "refused" and "predates" in result["error"]
+
     def test_valid_forwards_disk_and_limits(self, sandbox):
         r = _run(sandbox, "provision-disk-limits scsi1 iops_rd=500,mbps_wr=40.5")
         assert r.returncode == 0, r.stderr

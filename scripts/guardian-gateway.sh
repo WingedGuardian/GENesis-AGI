@@ -1259,6 +1259,12 @@ PYEOF
             echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian venv not found"}' >&2
             exit 1
         fi
+        # Skew guard (see test-alert): an old src tree has no --provision-disk-limits
+        # branch, and the flag would fall through main()'s if-chain into run_check().
+        if ! grep -q -- '--provision-disk-limits' "$INSTALL_DIR/src/genesis/guardian/__main__.py" 2>/dev/null; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian src predates provision-disk-limits; run update to redeploy"}' >&2
+            exit 1
+        fi
         PYTHONPATH="$INSTALL_DIR/src" \
         GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
         GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
