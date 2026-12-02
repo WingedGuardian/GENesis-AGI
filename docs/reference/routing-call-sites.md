@@ -118,17 +118,19 @@ consolidation (dream cycle), which remains unbuilt.
 
 ### Awaiting Their Caller — /resume Done-Marker (3)
 
-The classifier in `cc/resume_marker/judges.py` invokes these; the morning sweep
-that calls the classifier is not built yet, so they are `wired: False` until it
-lands. Each chain has ONE provider and no fallback: the fallback models were
-never measured with these prompts, and a failed call only means the session is
-not marked this run. All three shed under REDUCED degradation (`_L2_SKIP`).
+The classifier in `cc/resume_marker/judges.py` makes these calls; the morning
+sweep that calls the classifier is not built yet, so they are `wired: False`
+until it lands. They follow the `repo_pulse` / `ambient_arbiter` shape: headless
+Claude Code (`dispatch: cli`, empty chain, never routed, so routing degradation
+does not apply), no API fallback, and a failed call only means the session is
+not marked this run. Session excerpts go only to Anthropic, via headless Claude
+Code.
 
-| Site | Chain | What It Does |
-|------|-------|-------------|
-| `resume_done_judge_a` | `openrouter-sonnet` | DONE / NOT_DONE / ABSTAIN on an idle interactive session (prompt `RESUME_JUDGE_A.md`) |
-| `resume_done_judge_b` | `openrouter-sonnet` | Same session, framed "who is it waiting on?" (prompt `RESUME_JUDGE_B.md`) |
-| `resume_done_auditor` | `openrouter-opus` | Refute-by-default check, run only when both judges say DONE/high; only CONFIRM marks (prompt `RESUME_AUDITOR.md`) |
+| Site | Model (CC alias) | What It Does |
+|------|------------------|-------------|
+| `resume_done_judge_a` | `sonnet` | DONE / NOT_DONE / ABSTAIN on an idle interactive session (prompt `RESUME_JUDGE_A.md`) |
+| `resume_done_judge_b` | `sonnet` | Same session, framed "who is it waiting on?" (prompt `RESUME_JUDGE_B.md`) |
+| `resume_done_auditor` | `opus` | Refute-by-default check, run only when both judges say DONE/high; only CONFIRM marks (prompt `RESUME_AUDITOR.md`) |
 
 ## Not Duplicates (Confirmed Distinct)
 
@@ -161,8 +163,10 @@ see the linked commit / PR.
 
 Added `resume_done_judge_a`, `resume_done_judge_b` (Sonnet) and
 `resume_done_auditor` (Opus) for the done-marker classifier (63 → 66 call
-sites). They are grouped under Evaluation on the neural monitor and stay
-`wired: False` until the sweep that calls the classifier lands.
+sites). They run as headless Claude Code, so session excerpts go only to
+Anthropic. They are grouped under Evaluation on the
+neural monitor and stay `wired: False` until the sweep that calls the
+classifier lands.
 
 ### 2026-07-13 — Removed orphaned legacy ego call sites
 

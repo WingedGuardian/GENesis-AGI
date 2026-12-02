@@ -9,13 +9,8 @@ from genesis.routing.types import DegradationLevel
 if TYPE_CHECKING:
     from genesis.resilience.state import ResilienceStateMachine
 
-# L2 (Reduced) skips these call sites. The resume_done_* sites (the /resume
-# done-marker) shed here: a skipped call is a failed stage, so the session is
-# simply not marked this run and is judged again on the next.
-_L2_SKIP = {
-    "12_surplus_brainstorm", "13_morning_report", "judge", "crag_grade",
-    "resume_done_judge_a", "resume_done_judge_b", "resume_done_auditor",
-}
+# L2 (Reduced) skips these call sites
+_L2_SKIP = {"12_surplus_brainstorm", "13_morning_report", "judge", "crag_grade"}
 
 # L3 (Essential) only keeps these call sites.
 # Note: "2_triage" removed from this set 2026-05-10 alongside its removal from
