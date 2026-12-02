@@ -108,9 +108,10 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             control_path = caller / "direct-control.txt"
             control_path.write_text("CALLER direct control")
             valid = {"argument": "source", "original": "case-0/note.txt", "actual": actual_path}
+            url_identity = {**valid, "original": "https://example.org/synthetic"}
             hints = [None, {}, {**valid, "extra": True}, {**valid, "argument": "directory"},
                      {**valid, "original": 3}, {**valid, "actual": "/different.txt"},
-                     {**valid, "original": "https://example.org/synthetic"}]
+                     url_identity]
             refused = []
             async with httpx.AsyncClient(trust_env=False, headers={
                 **headers, "Accept": "application/json, text/event-stream",
@@ -132,7 +133,10 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                         response = await control.post(url, json=request)
                         reply = unpack(response)
                         assert reply["id"] == "bad-hint" and reply["result"]["isError"], reply
-                        assert "Invalid caller file identity metadata" in reply["result"]["content"][0]["text"]
+                        expected_error = "Invalid caller file identity metadata"
+                        if endpoint == "/mcp/v1" and hint is url_identity:
+                            expected_error = "URL identity cannot replace a file source"
+                        assert expected_error in reply["result"]["content"][0]["text"]
                         assert events.read_text() == before
                         refused.append({"endpoint": endpoint, "status": response.status_code, "reply": reply})
                     request = frame("old-relative", "tools/call", name="knowledge_ingest_source",
