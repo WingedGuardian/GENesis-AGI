@@ -7,6 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from genesis.eval.qualification.pinned import ENDPOINT
 from genesis.routing.config import load_config_from_string
 from genesis.routing.litellm_delegate import LiteLLMDelegate
 
@@ -57,7 +58,7 @@ async def test_shipped_openrouter_flash_serializes_1017_and_excludes_deepinfra(m
 
     assert result.success
     assert len(requests) == 1
-    assert str(requests[0].url) == "https://openrouter.ai/api/v1/chat/completions"
+    assert str(requests[0].url) == ENDPOINT + "/chat/completions"
     body = json.loads(requests[0].content)
     assert body["model"] == model
     assert body["provider"] == {"ignore": ["deepinfra"]}
