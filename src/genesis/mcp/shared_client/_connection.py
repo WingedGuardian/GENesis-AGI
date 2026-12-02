@@ -15,7 +15,7 @@ from mcp.shared.inbound import NAME_BEARING_METHODS, encode_header_value
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR
 
-from genesis.mcp.shared_paths import forwarder_url, prepare_params
+from genesis.mcp.shared_paths import SharedPathError, forwarder_url, prepare_params
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +280,8 @@ class RemotePeer:
                 if gate is not None:
                     gate.succeeded = True
             return reply
+        except SharedPathError as error:
+            raise MCPError(INVALID_REQUEST, str(error)) from None
         except MCPError as error:
             uncertain = _unknown_outcome(error)
             if generation is not None:

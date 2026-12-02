@@ -11,6 +11,10 @@ from genesis.caller_context import in_shared_service
 BASE_ENDPOINT = "/mcp"
 FORWARDER_ENDPOINT = "/mcp/v1"
 IDENTITY_META = "genesis/callerPath"
+INPUT_META = "genesis/callerFileIntent"
+RESUME_FILE = "resume-file"
+RESUME_TEXT = "resume-text"
+_UNRESOLVED_PLAN_HOME = "unresolved-plan-home"
 
 
 class SharedPathError(ValueError):
@@ -52,31 +56,66 @@ def forwarder_url(base):
     return base + "/v1"
 
 
-def _unchanged(rule, value):
+def task_submit_input_error(plan_path, description):
+    """Return the first tool validation error before interpreting its plan path."""
+    if not plan_path or not plan_path.strip():
+        return "plan_path is required"
+    if not description or not description.strip():
+        return "description is required"
+    return None
+
+
+def _unchanged(rule, value, arguments):
+    description = arguments.get("description")
     return ((rule.optional_empty and value == "")
-            or (rule.mode == "plan" and not value.strip())
+            or (rule.mode == "plan" and
+                (description is None or isinstance(description, str)) and
+                task_submit_input_error(value, description) is not None)
             or (rule.mode == "document" and value.startswith("pi-"))
             or (rule.mode == "source" and _registry().get_url_processor(value) is not None))
+
+
+def _with_input_kind(params, metadata, kind):
+    return {**params, "_meta": {**(metadata or {}), INPUT_META: kind}}
+
+
+def _prepare_resume(params, metadata, argument, path):
+    try:
+        if not path.exists():
+            return _with_input_kind(params, metadata, RESUME_TEXT)
+        actual = str(path.absolute())
+    except OSError:
+        raise SharedPathError("Resume input could not be checked for a file") from None
+    prepared = {**params, "arguments": {**params["arguments"], argument: actual}}
+    return _with_input_kind(prepared, metadata, RESUME_FILE)
 
 
 def prepare_params(service, method, params):
     """Copy only known caller-file arguments; retain all unrelated wire values."""
     if method != "tools/call" or not isinstance(params, dict):
         return params
-    rule = _RULES.get((service, params.get("name")))
+    name = params.get("name")
+    rule = _RULES.get((service, name)) if isinstance(name, str) else None
     arguments, metadata = params.get("arguments"), params.get("_meta")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise SharedPathError("Invalid shared tool metadata")
+    if isinstance(metadata, dict) and (IDENTITY_META in metadata or INPUT_META in metadata):
+        raise SharedPathError("Caller file metadata is reserved for the forwarder")
     if rule is None or not isinstance(arguments, dict):
         return params
-    if isinstance(metadata, dict) and IDENTITY_META in metadata:
-        raise SharedPathError("Caller file metadata is reserved for the forwarder")
     value = arguments.get(rule.argument)
-    if not isinstance(value, str) or _unchanged(rule, value):
+    if not isinstance(value, str) or _unchanged(rule, value, arguments):
         return params
     path = Path(value.strip() if rule.mode == "plan" else value)
-    if rule.mode == "resume" and not path.exists():
-        return params
+    if rule.mode == "resume":
+        return _prepare_resume(params, metadata, rule.argument, path)
     if rule.mode in {"user", "document", "plan"}:
-        path = path.expanduser()
+        try:
+            path = path.expanduser()
+        except RuntimeError:
+            if rule.mode != "plan":
+                raise
+            return _with_input_kind(params, metadata, _UNRESOLVED_PLAN_HOME)
     actual = str(path.absolute())
     if actual == value:
         return params
@@ -94,6 +133,7 @@ class _Scope:
     rule: _Rule | None
     actual: object
     original: str | None
+    input_kind: str | None
 
 
 _SCOPE: ContextVar[_Scope | None] = ContextVar("genesis_shared_file_scope", default=None)
@@ -111,21 +151,38 @@ def _original(rule, value, hint, versioned):
     return hint["original"]
 
 
+def _input_kind(rule, value, kind, versioned):
+    if versioned and rule is not None and isinstance(value, str):
+        if rule.mode == "resume" and (
+            kind == RESUME_TEXT or (kind == RESUME_FILE and Path(value).is_absolute())
+        ):
+            return kind
+        if rule.mode == "plan" and kind == _UNRESOLVED_PLAN_HOME and value.strip().startswith("~"):
+            return kind
+    raise SharedPathError("Invalid caller file intent metadata")
+
+
 @contextmanager
 def request_paths(service, tool, arguments, metadata, *, versioned, metadata_available=True):
     """Admit the actual HTTP interpretation and reset its request-local binding."""
     rule = _RULES.get((service, tool))
     if rule is not None and not metadata_available:
         raise SharedPathError("Shared file request metadata is unavailable")
-    value = (arguments or {}).get(rule.argument) if rule is not None else None
+    arguments = arguments or {}
+    value = arguments.get(rule.argument) if rule is not None else None
     original = None
+    kind = None
     if isinstance(metadata, dict) and IDENTITY_META in metadata:
         original = _original(rule, value, metadata[IDENTITY_META], versioned)
-    if rule is not None and isinstance(value, str) and not _unchanged(rule, value):
-        absolute = Path(value).is_absolute()
-        if not absolute and (rule.mode != "resume" or not versioned):
-            raise SharedPathError("Shared file calls require an absolute path or updated forwarder")
-    token = _SCOPE.set(_Scope(tool, rule, value, original))
+    if isinstance(metadata, dict) and INPUT_META in metadata:
+        kind = _input_kind(rule, value, metadata[INPUT_META], versioned)
+    if (
+        kind is None and rule is not None and isinstance(value, str)
+        and not _unchanged(rule, value, arguments) and (rule.mode != "resume" or not versioned)
+        and not Path(value.strip() if rule.mode == "plan" else value).is_absolute()
+    ):
+        raise SharedPathError("Shared file calls require an absolute path or updated forwarder")
+    token = _SCOPE.set(_Scope(tool, rule, value, original, kind))
     try:
         yield
     finally:
@@ -157,6 +214,15 @@ def ingestion_input(tool, argument, value):
     return (value if original is None else original), options
 
 
-def probe_resume_file(value):
+def resume_read_mode(value):
     scope = _current("resume_review", "resume_source", value)
-    return scope is None or Path(value).is_absolute()
+    if scope is None:
+        return "ordinary"
+    if scope.input_kind is not None:
+        return scope.input_kind
+    return "shared-auto" if Path(value).is_absolute() else RESUME_TEXT
+
+
+def task_plan_home_unresolved(value):
+    scope = _current("task_submit", "plan_path", value)
+    return scope is not None and scope.input_kind == _UNRESOLVED_PLAN_HOME

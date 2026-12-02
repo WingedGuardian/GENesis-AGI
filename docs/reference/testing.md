@@ -600,12 +600,15 @@ and valid unhinted absolute inputs. Both HTTP routes retain auth/authority,
 envelope/body, catalog and shared session-cap/cleanup tests. A missing-route
 fixture models an older backend's route table at startup and after rollback;
 this does not certify an installed older release. Actual wrappers additionally
-refuse lost scope before orchestrator/runtime construction. Ordinary API tests
+refuse lost scope before orchestrator/runtime construction. Resume checks cover
+disappearing files, an absolute-looking literal that becomes a file, and
+non-regular input. The task cases cover required fields and failed home
+expansion in both protocol eras. Ordinary API tests
 cover cache states, copied originals, batch spelling/symlinks, tree keys/HOME
 guards and real PDF extraction with pool shutdown.
 They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 383 cases. Installation, collection, test or report-check failure
+and a floor of 387 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. Ordinary skip-budget changes require observed
 skip identities; this workflow does not raise that budget automatically.

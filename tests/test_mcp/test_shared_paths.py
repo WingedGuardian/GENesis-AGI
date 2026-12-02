@@ -6,7 +6,6 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 import asyncio
 import hashlib
 import json
-import signal
 import sys
 from pathlib import Path
 
@@ -15,7 +14,7 @@ import pytest
 
 from genesis.knowledge.manifest import ManifestManager
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
-from tests.test_mcp.test_shared_forwarder import frame, receive, send
+from tests.test_mcp.test_shared_forwarder import frame, receive, send, stop_child
 from tests.test_mcp.test_shared_http_runtime import unpack
 
 
@@ -105,8 +104,9 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             # Exercise the public metadata seam on the actual backend. No
             # malformed/misbound hint may reach its orchestrator constructor.
             events = tmp_path / "path-events.jsonl"
-            before = events.read_text()
             actual_path = str(caller / "case-0/note.txt")
+            control_path = caller / "direct-control.txt"
+            control_path.write_text("CALLER direct control")
             valid = {"argument": "source", "original": "case-0/note.txt", "actual": actual_path}
             hints = [None, {}, {**valid, "extra": True}, {**valid, "argument": "directory"},
                      {**valid, "original": 3}, {**valid, "actual": "/different.txt"},
@@ -118,19 +118,28 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                 "mcp-name": "knowledge_ingest_source",
             }) as control:
                 for endpoint in ("/mcp", "/mcp/v1"):
+                    request = frame("direct-control", "tools/call", name="knowledge_ingest_source",
+                                    arguments={"source": str(control_path), "project_type": "synthetic"})
+                    url = f"http://127.0.0.1:{install.port}" + endpoint
+                    reply = unpack(await control.post(url, json=request))
+                    assert reply["id"] == "direct-control" and not reply["result"].get("isError"), reply
+                    assert reply["result"]["structuredContent"]["source"] == str(control_path)
+                    before = events.read_text()
                     for hint in hints + ([valid] if endpoint == "/mcp" else []):
                         request = frame("bad-hint", "tools/call", name="knowledge_ingest_source",
                                         arguments={"source": actual_path, "project_type": "synthetic"})
                         request["params"]["_meta"]["genesis/callerPath"] = hint
-                        response = await control.post(f"http://127.0.0.1:{install.port}" + endpoint, json=request)
+                        response = await control.post(url, json=request)
                         reply = unpack(response)
-                        assert reply.get("error") or reply["result"].get("isError"), reply
+                        assert reply["id"] == "bad-hint" and reply["result"]["isError"], reply
+                        assert "Invalid caller file identity metadata" in reply["result"]["content"][0]["text"]
                         assert events.read_text() == before
                         refused.append({"endpoint": endpoint, "status": response.status_code, "reply": reply})
                     request = frame("old-relative", "tools/call", name="knowledge_ingest_source",
                                     arguments={"source": "case-0/note.txt", "project_type": "synthetic"})
-                    reply = unpack(await control.post(f"http://127.0.0.1:{install.port}" + endpoint, json=request))
-                    assert reply.get("error") or reply["result"].get("isError"), reply
+                    reply = unpack(await control.post(url, json=request))
+                    assert reply["id"] == "old-relative" and reply["result"]["isError"], reply
+                    assert "absolute path or updated forwarder" in reply["result"]["content"][0]["text"]
                     assert events.read_text() == before
             request = frame("native-conflict", "tools/call", name="knowledge_ingest_source",
                             arguments={"source": "case-0/note.txt", "project_type": "synthetic"})
@@ -160,8 +169,5 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             frontend.stdin.close()
             assert await asyncio.wait_for(frontend.wait(), 30) == 0
         finally:
-            for child in (frontend, backend):
-                if child is not None and child.returncode is None:
-                    child.send_signal(signal.SIGTERM)
-                    await asyncio.wait_for(child.wait(), 60)
+            await asyncio.gather(stop_child(frontend), stop_child(backend))
     assert not mismatches, ("CALLER_PATH_SEMANTICS", mismatches)

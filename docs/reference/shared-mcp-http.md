@@ -40,9 +40,10 @@ does not prevent ordinary body execution on this stack.
 Both exact MCP routes pass through raw-envelope admission. Shared tool
 middleware binds the actual request's path interpretation and public FastMCP
 request metadata for the tool continuation, then resets that scope. Ingestion
-identity hints cannot retarget a nested call's arguments. Missing shared scope
-refuses at the ingestion/resume wrapper before constructing its provider-facing
-consumer; ordinary wrappers retain their defaults. See
+identity hints cannot retarget a nested call's arguments. Caller-file intent
+applies only on the versioned route to the tool and input that carry it.
+An unreadable selected resume file returns an error before review. Missing
+shared scope refuses at the file-aware wrappers before their consumers run. See
 [caller-file semantics](mcp-shared-forwarder.md#caller-files-and-backend-compatibility).
 
 The entire validated caller participates in the SDK session principal. Every

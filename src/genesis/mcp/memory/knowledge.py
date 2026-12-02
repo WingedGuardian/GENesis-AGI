@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 import sqlite3
+import stat
 from datetime import UTC, datetime
+from pathlib import Path
 
 from genesis.caller_context import caller_context
-from genesis.mcp.shared_paths import ingestion_input, probe_resume_file
+from genesis.mcp.shared_paths import RESUME_FILE, ingestion_input, resume_read_mode
 from genesis.memory import graph_expansion
 from genesis.memory.provenance import label_result_dicts, wrap_external_recall
 from genesis.memory.reference_ops import (
@@ -1060,6 +1064,39 @@ async def knowledge_ingest_batch(
     }
 
 
+def _open_regular_resume(path, flags):
+    # Check the opened descriptor so a lookup/open race cannot block on a pipe.
+    fd = os.open(path, flags | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Resume input is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_shared_resume_text(path):
+    if not path.is_file():
+        raise OSError("Resume input is not a regular file")
+    with open(path, encoding="utf-8", errors="replace", opener=_open_regular_resume) as stream:
+        return stream.read()
+
+
+async def _resume_file_text(path, *, shared):
+    if path.suffix.lower() == ".pdf":
+        # PDF parsing is isolated in the existing time-limited worker pool.
+        from genesis.knowledge.pdf_extract import extract_pdf_text
+
+        if shared and not await asyncio.to_thread(path.is_file):
+            raise OSError("Resume input is not a regular file")
+        text, _sections, _pages = await extract_pdf_text(str(path))
+        return text
+    if shared:
+        return await asyncio.to_thread(_read_shared_resume_text, path)
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 @mcp.tool()
 async def resume_review(
     resume_source: str,
@@ -1077,11 +1114,21 @@ async def resume_review(
         job_description: Optional job description text or URL for alignment scoring.
         knowledge_domains: Optional list of KB domains to query (default: all).
     """
-    probe_file = probe_resume_file(resume_source)
-    from pathlib import Path
+    mode = resume_read_mode(resume_source)
 
     from genesis.knowledge.applications.resume_review import ResumeReviewer
+    from genesis.knowledge.pdf_extract import PDFExtractionError
     from genesis.runtime._core import GenesisRuntime
+
+    resume_text = resume_source
+    source_path = Path(resume_source)
+    try:
+        if mode == RESUME_FILE or (mode == "shared-auto" and await asyncio.to_thread(source_path.exists)):
+            resume_text = await _resume_file_text(source_path, shared=True)
+    except PDFExtractionError as exc:
+        return {"error": f"Resume PDF could not be parsed: {exc}"}
+    except (OSError, RuntimeError, ValueError):
+        return {"error": "Resume file could not be read"}
 
     rt = GenesisRuntime.instance()
     if rt._router is None:
@@ -1091,25 +1138,11 @@ async def resume_review(
     if rt._router is None:
         return {"error": "Router not available — standalone bootstrap failed"}
 
-    # Resolve resume text
-    resume_text = resume_source
-    source_path = Path(resume_source)
-    if probe_file and source_path.exists():
-        if source_path.suffix.lower() == ".pdf":
-            # Extract via the crash/hang-isolated pool (PyMuPDF is not
-            # thread-safe and can crash on adversarial PDFs). Return a
-            # structured error rather than throwing through the MCP boundary.
-            from genesis.knowledge.pdf_extract import (
-                PDFExtractionError,
-                extract_pdf_text,
-            )
-
-            try:
-                resume_text, _sections, _pages = await extract_pdf_text(str(source_path))
-            except PDFExtractionError as exc:
-                return {"error": f"Resume PDF could not be parsed: {exc}"}
-        else:
-            resume_text = source_path.read_text(encoding="utf-8", errors="replace")
+    if mode == "ordinary" and source_path.exists():
+        try:
+            resume_text = await _resume_file_text(source_path, shared=False)
+        except PDFExtractionError as exc:
+            return {"error": f"Resume PDF could not be parsed: {exc}"}
 
     reviewer = ResumeReviewer(router=rt._router)
     result = await reviewer.review(

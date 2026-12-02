@@ -22,6 +22,7 @@ import aiosqlite
 
 from genesis.env import db_busy_timeout_ms, genesis_db_path
 from genesis.mcp.health import mcp
+from genesis.mcp.shared_paths import task_plan_home_unresolved, task_submit_input_error
 
 logger = logging.getLogger(__name__)
 
@@ -135,10 +136,11 @@ async def _impl_task_submit(
     When running as MCP child process, creates the DB row directly
     and the main server's dispatch_cycle picks it up.
     """
-    if not plan_path or not plan_path.strip():
-        return {"error": "plan_path is required"}
-    if not description or not description.strip():
-        return {"error": "description is required"}
+    error = task_submit_input_error(plan_path, description)
+    if error is not None:
+        return {"error": error}
+    if task_plan_home_unresolved(plan_path):
+        return {"error": "Invalid plan path: Could not determine home directory."}
 
     plan_path = plan_path.strip()
     description = description.strip()

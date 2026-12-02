@@ -2092,8 +2092,10 @@ retires failed generations for later requests and handles stdin EOF with
 cancellable pipe output. Its versioned `/mcp/v1` endpoint shares the same SDK
 manager and guards as `/mcp`; nine immediate file fields use caller-cwd
 interpretation, and ingestion keeps original cache/manifest identities while
-reading the caller file. Missing shared scope and invalid supplied identity hints
-refuse before ingestion/resume consumers. Ordinary stdio retains its defaults.
+reading the caller file. The caller's resume file/text decision travels with
+the request. Task submission validates required input before path interpretation.
+Missing shared scope and invalid supplied hints refuse before file consumers.
+Ordinary stdio retains its defaults.
 This remains inert groundwork: the local/bookmark union, per-tool stages,
 native-client checks and matched measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
