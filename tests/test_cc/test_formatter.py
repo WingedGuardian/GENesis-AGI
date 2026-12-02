@@ -95,3 +95,25 @@ def test_split_parts_have_balanced_fences(text):
     strip = lambda value: value.replace("```", "").replace("\n", "")  # noqa: E731
     assert strip("".join(parts)) == strip(text)
 
+
+
+@pytest.mark.parametrize(
+    ("text", "max_len"),
+    [
+        ("```\nx\n```", 8),
+        ("```python\n" + "x" * 20 + "\n```", 8),
+        ("```\nx\n```", 4),
+        ("```\nx\n```", 1),
+        ("plain text", 0),
+    ],
+)
+def test_split_refuses_a_limit_too_small_to_progress(text, max_len):
+    with pytest.raises(ValueError, match="max_len"):
+        fmt._split_preserving_code(text, max_len)
+
+
+def test_split_small_limit_that_still_progresses():
+    parts = fmt._split_preserving_code("```\n" + "x" * 20 + "\n```", 9)
+    assert all(len(part) <= 9 and part.count("```") % 2 == 0 for part in parts)
+    assert "".join(parts).count("x") == 20
+    assert fmt._split_preserving_code("abcdef", 1) == list("abcdef")

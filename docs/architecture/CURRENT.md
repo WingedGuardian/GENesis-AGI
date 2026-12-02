@@ -664,13 +664,17 @@ agent's. Attribution is per process: one Claude Code process's conversations and
 agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
-**Ruling candidates (2026-11-28, memory spec Amendment A PR 2a: dark until its
-capture hook ships)** — `scripts/structured_answers.py` reads answered
+**Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
+once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
+runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
 the answer record) into the `ruling_candidates` table, one row per answered
 question: the question, its options, the answer, the labels it chose, any free
 text, notes, code/PR anchors (`entity_anchors`), session, branch and time. Only
-`entrypoint == "cli"` records count (an SDK harness can answer the tool itself;
+`entrypoint == "cli"` results of a main-session `AskUserQuestion` call in the same
+transcript count (an SDK harness can answer the tool itself, and another tool's
+answer-shaped result is not an answer;
 sub-agent records are skipped). Every stored text passes the known-values
 redaction then the pattern scrub, after the label match; `redaction` records
 `patterns_only` when the known values did not load. Rows are keyed by
