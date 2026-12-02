@@ -1,4 +1,5 @@
 """Pure role-policy checks use owned repositories; command bodies never execute."""
+import os
 import shlex
 import shutil
 import subprocess
@@ -447,6 +448,11 @@ def test_sqlite_admits_only_the_exact_scratch_copy(role, command):
     "sqlite3 -init /dev/null -readonly -cmd '.tables' " + SOURCE + " '.backup {scratch}/scratch.db'",
     'sqlite3 -init /dev/null -readonly ' + SOURCE,
     'printf .tables | sqlite3 -init /dev/null -readonly ' + SOURCE,
+    # the copy stands alone: an earlier step of the same command could plant
+    # a link at DEST that does not exist yet when DEST is checked
+    'ln -s {main}/data/fixture.db {scratch}/link.db && ' + backup('{scratch}/link.db'),
+    'true; ' + backup('{scratch}/scratch.db'),
+    backup('{scratch}/scratch.db') + '; true',
     # the source is a read-only file URI and nothing else: a plain or rwc
     # source is opened read-write (and created), extra parameters skip locking
     backup('{scratch}/scratch.db', source='{main}/data/fixture.db'),
@@ -463,6 +469,32 @@ def test_sqlite_admits_only_the_exact_scratch_copy(role, command):
 def test_sqlite_refuses_every_other_invocation(role, command):
     with pytest.raises(role[0].Refused):
         check(role, command)
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'hardlink', 'dangling', 'file'])
+def test_the_copy_writes_only_a_new_file(role, kind):
+    # Standing alone, the copy meets only what earlier commands left at DEST. A
+    # hardlink to the live database passes every path check and `.backup`
+    # writes through it, so any existing DEST refuses.
+    module, paths = role
+    live = paths['main'] / 'data/fixture.db'
+    live.parent.mkdir(parents=True, exist_ok=True)
+    live.write_text('retained fixture baseline')
+    dest = paths['scratch'] / 'scratch.db'
+    if kind == 'symlink':
+        dest.symlink_to(live)
+    elif kind == 'hardlink':
+        try:
+            os.link(live, dest)
+        except OSError:
+            pytest.skip('fixture directories are on different filesystems')
+    elif kind == 'dangling':
+        dest.symlink_to(paths['scratch'] / 'absent.db')
+    else:
+        dest.write_text('an earlier scratch copy')
+    with pytest.raises(module.Refused):
+        check(role, backup('{scratch}/scratch.db'))
+    assert live.read_text() == 'retained fixture baseline'
 
 
 @pytest.mark.skipif(shutil.which('sqlite3') is None, reason='sqlite3 CLI not installed')

@@ -738,7 +738,9 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
 - **sqlite3 is used in one form only, by both clients: the scratch copy.**
   `sqlite3 -init /dev/null -readonly 'file:<live db>?mode=ro' '.backup <scratch path>'`,
   with `-readonly` always present and the source always written as that
-  single-quoted `file:…?mode=ro` URI, where the
+  single-quoted `file:…?mode=ro` URI, run as a command of its own after the
+  `cd … || exit` line (nothing chained before or after it), into a file that
+  does not exist yet (remove an earlier copy first), where the
   scratch path is ONE absolute path of plain characters under the
   evidence folder (no `~`, `$`, quotes or spaces), and the file is called
   `scratch.db` (a SQL word such as `update` in the path is refused). Every

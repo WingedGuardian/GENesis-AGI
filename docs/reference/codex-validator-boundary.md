@@ -217,7 +217,12 @@ copy `sqlite3 -init /dev/null -readonly 'file:SRC?mode=ro' '.backup DEST'`: the
 source is that exact read-only file URI and nothing else, so no option word can
 take its slot and leave sqlite3 reading stdin, and `-readonly` opens the source
 database read-only even if the shell globs the URI's `?` away (a reader of a WAL
-database may still create its `-wal`/`-shm` sidecars, as any reader does); DEST must be
+database may still create its `-wal`/`-shm` sidecars, as any reader does). The
+copy must be the command's only step after the anchor, so no earlier step of the
+same command can plant a link at DEST before it is checked, and DEST must not
+exist yet, since a hardlink to a protected database left by an earlier command
+passes every path check. A link planted after the check (by a background job)
+is a filesystem race outside this guard (#5252). DEST must be
 one absolute plain-character path and passes the same output check as a shell
 redirect, and visible write keywords refuse. Every other sqlite3 invocation
 refuses (#5165); reads use the sanctioned read-only `genesis db query --db`.

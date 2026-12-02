@@ -644,9 +644,14 @@ _SQLITE_REFUSAL = ("Validators run sqlite3 only as the scratch copy "
                    "read a database with `python -m genesis db query --db PATH`")
 
 
-def _sqlite(segment, context, command, git):
+def _sqlite(segment, context, command, git, alone):
     if _is_sqlite_write(command) or SQL_WRITES.search(command):
         raise Refused('Validator SQLite input contains a write keyword')
+    if not alone:
+        # DEST is checked here, before the command runs: a link planted by an
+        # earlier step of the same command (`ln -s <live db> x.db && sqlite3 …
+        # '.backup x.db'`) would not exist yet.
+        raise Refused('Validators run the sqlite3 copy as a command of its own, after the cd anchor')
     argv = segment.argv[1:]
     if len(argv) != 5 or argv[:3] != ['-init', '/dev/null', '-readonly']:
         raise Refused(_SQLITE_REFUSAL)
@@ -658,6 +663,12 @@ def _sqlite(segment, context, command, git):
     if source is None:
         raise Refused(_SQLITE_REFUSAL)
     _check_output(destination[1], context, git)
+    if os.path.lexists(destination[1]):
+        # Only a new file: a hardlink to a protected database made by an earlier
+        # command is invisible to any path check, and `.backup` writes through
+        # it. A link planted after this check (a background job) is a
+        # filesystem race, outside this guard (#5252).
+        raise Refused('Validator sqlite3 copy writes only a new file; DEST already exists')
     target = _path(unquote(source[1]), context.directory, home_unknown=context.home_unknown, resolve=False)
     if target is None or not context.namespace:
         raise Refused('Validator SQLite target is unresolved')
@@ -686,6 +697,7 @@ def check_command(command, cwd):
     scopes = {(): Context(Path(cwd).resolve(), repository_unknown=any(os.environ.get(k) for k in REPO_VARS))}
     parents, kinds = {}, {(): 'root'}
     git = _Git()
+    steps = [segment for segment in segments if segment.position[0] >= ANCHOR.match(command).end()]
     for segment in segments:
         if segment.position[0] < ANCHOR.match(command).end():
             continue
@@ -710,7 +722,7 @@ def check_command(command, cwd):
         elif name in {'curl', 'wget'}:
             _network(segment, program, git)
         elif name == 'sqlite3':
-            _sqlite(segment, program, command, git)
+            _sqlite(segment, program, command, git, alone=len(steps) == 1)
         elif name == 'systemd-run':
             raise Refused('Validators cannot launch system services')
         elif name == 'systemctl' and '--user' in argv:
