@@ -67,10 +67,9 @@ of these hold:
   step is proven unable to write it. An earlier step may write a file without
   looking like a writer (``rg --pre``, a process substitution), so the proof is a
   CLOSED allow-list (``_INERT``): every earlier segment runs ``cd``, ``echo``,
-  ``grep``, ``true``, ``test`` or ``[`` as its first raw word, or is a plain
-  ``git push`` (``pr_body_reader._plain_push``, AM-36); no ``NAME=value``
+  ``grep``, ``true``, ``test`` or ``[`` as its first raw word (no ``NAME=value``
   before it, no wrapper such as ``env`` or ``command``, a substitution's own
-  segment counted too; no grep word starts ``--pre``; and the raw command
+  segment counted too), no grep word starts ``--pre``, and the raw command
   contains no ``tee`` and no ``>`` character, quoted or not, except in a token
   (delimited by whitespace, ``;``, ``&&`` or ``||``) that is exactly ``2>&1`` or
   ``2>/dev/null``. One more earlier step is trusted: the push guard's own
