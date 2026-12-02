@@ -88,7 +88,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
+    "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
     "_check_codex_round_escalation",
@@ -143,7 +145,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "97ccb00a43b0f1016e21278cb27c9c4f962e64267f03190d0a0c7dbd64b983a8"
+PUBLISHING_GUARD_DIGEST = "ee524e1b5b9e46e4ff8383223a40a59f4a450c353abd9a2a6e8aa0f9dad3a10e"
 
 
 def direct_publishing_allowance(request, guard):
