@@ -1,0 +1,1 @@
+- A weekly dream cycle with a failed phase now records why in its job health (for example `entity_resolution (failed: ReadTimeout: timed out)`), including the error type when the error has no message, instead of only the phase name, so the cause can be read after the log has rotated.
