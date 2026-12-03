@@ -7,10 +7,11 @@ already marked, have had no timestamped entry for ``idle_hours`` (24 by owner
 ruling), and have no live process: no fresh heartbeat, and every recorded pid
 provably dead. Any doubt about liveness counts as live.
 
-A session whose transcript size, last-entry timestamp and judge prompts are
-unchanged since its stored verdict is not judged again. A marked session gets
-one appended ``custom-title`` line, written only in ``live`` mode, only after
-liveness, size and last entry are checked again, and through the strip hook's
+A session whose transcript size, last-entry timestamp, judge prompts and
+charter/ledger are unchanged since its stored verdict is not judged again. A
+marked session gets one appended ``custom-title`` line, written only in ``live``
+mode, only after liveness, size, last entry and the open-ledger veto are checked
+again, and through the strip hook's
 own ``title_line`` so the hook recognises it. The file's mtime is left as the
 append sets it: the picker orders by the last timestamped entry, and a title
 line has none (measured). The same pass re-applies the strip hook's rule to
@@ -34,7 +35,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from genesis.cc.resume_marker import config, judges
+from genesis.cc.resume_marker import config, judges, vetoes
 from genesis.db.crud import resume_marks, session_heartbeats
 from genesis.env import cc_project_dir, repo_root
 from genesis.util.proc_io import claude_pid_dead
@@ -73,6 +74,20 @@ def prompt_hash() -> str:
     text = "\0".join(
         judges.load_prompt(n)
         for n in (judges.JUDGE_A_PROMPT, judges.JUDGE_B_PROMPT, judges.AUDITOR_PROMPT)
+    )
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def context_hash(ctx: dict) -> str:
+    """Hash of the charter and ledger the judges read (from :func:`session_context`).
+
+    Another session can add, reopen or close this session's ledger rows without
+    touching its transcript, so a verdict is only as current as this hash.
+    """
+    text = json.dumps(
+        [ctx.get("mission"), ctx.get("origin_prompt"), ctx.get("ledger") or []],
+        sort_keys=True,
+        ensure_ascii=False,
     )
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -266,6 +281,9 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
     """Append the ✓ title if nothing changed since judging. Returns what happened."""
     if await is_live(db, session_id, now=now):
         return "live"
+    ctx = await session_context(db, session_id)
+    if vetoes.veto(ctx["ledger"], None)[0]:
+        return "ledger_open"  # a row opened since judging; the next run re-judges it
     facts = await asyncio.to_thread(read_facts, path)
     if facts.marked:
         return "already_marked"
@@ -403,7 +421,7 @@ async def run_sweep(
             judged = {"size_at_judge": facts.size, "last_entry_ts_at_judge": facts.last_entry_ts}
             await resume_marks.upsert_verdict(
                 db, session_id=sid, verdict=decision.verdict, prompt_hash=phash,
-                **judged, **_store_kwargs(decision),
+                context_hash=context_hash(ctx), **judged, **_store_kwargs(decision),
             )  # fmt: skip
             if decision.mark:
                 to_write.append((sid, path, judged))
@@ -476,7 +494,15 @@ async def _triage(db, sid, path, now, idle, phash, queues, limit) -> str | None:
     if age < idle:
         return "recent"
     key = (quick.size, quick.last_entry_ts, phash)
-    if row and (row["size_at_judge"], row["last_entry_ts_at_judge"], row.get("prompt_hash")) == key:
+    if (
+        row
+        and (row["size_at_judge"], row["last_entry_ts_at_judge"], row.get("prompt_hash")) == key
+        # A named session is never marked whatever its ledger says.
+        and (
+            row.get("veto") == "named"
+            or row.get("context_hash") == context_hash(await session_context(db, sid))
+        )
+    ):
         # A mark written after this verdict is current; one older than it was
         # stripped before the session was judged MARK again, so write again.
         if row["verdict"] != judges.MARK or (row.get("marked_at") or "") >= row["judged_at"]:

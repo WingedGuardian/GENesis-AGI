@@ -2293,12 +2293,17 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
         "cc_sessions.lesson_built_through",
     )
 
-    # The judge-prompt hash in the done-marker's rejudge key. Mirrored in
-    # migration 20261202200205_resume_marks_prompt_hash for the runner.
+    # The judge-prompt and charter/ledger hashes in the done-marker's rejudge
+    # key. Mirrored in migration 20261202200205_resume_marks_judge_keys.
     await _try_alter(
         db,
         "ALTER TABLE resume_marks ADD COLUMN prompt_hash TEXT",
         "resume_marks.prompt_hash",
+    )
+    await _try_alter(
+        db,
+        "ALTER TABLE resume_marks ADD COLUMN context_hash TEXT",
+        "resume_marks.context_hash",
     )
 
     # Which labelled client a credentials lookup came from. Mirrored in

@@ -7,7 +7,7 @@ overwrites its verdict columns and keeps ``marked_at`` / ``stripped_seen_at``,
 which record what was done to the transcript, not what was decided about it.
 Retention: :func:`delete_missing`, run by the sweep against the transcripts on disk.
 Schema authority: migrations 20261202192656_resume_marks and
-20261202200205_resume_marks_prompt_hash.
+20261202200205_resume_marks_judge_keys.
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ _VERDICT_COLUMNS = (
     "last_entry_ts_at_judge",
     "judged_at",
     "prompt_hash",
+    "context_hash",
 )
 
 
@@ -70,6 +71,7 @@ async def upsert_verdict(
     audit_model: str | None = None,
     judged_at: str | None = None,
     prompt_hash: str | None = None,
+    context_hash: str | None = None,
 ) -> None:
     """Insert or overwrite a session's verdict. Raises ValueError for FAILED or an unknown verdict."""
     if verdict not in STORED_VERDICTS:
@@ -93,6 +95,7 @@ async def upsert_verdict(
         "last_entry_ts_at_judge": last_entry_ts_at_judge,
         "judged_at": judged_at or _now(),
         "prompt_hash": prompt_hash,
+        "context_hash": context_hash,
     }
     cols = ", ".join(_VERDICT_COLUMNS)
     marks = ", ".join("?" for _ in _VERDICT_COLUMNS)

@@ -340,6 +340,7 @@ async def test_a_mark_judged_again_after_a_strip_is_written_again(db, folder, se
         await resume_marks.upsert_verdict(
             db, session_id=sid, verdict="MARK", size_at_judge=facts.size,
             last_entry_ts_at_judge=facts.last_entry_ts, prompt_hash=sweep.prompt_hash(),
+            context_hash=sweep.context_hash(await sweep.session_context(db, sid)),
             judged_at="2026-12-02T06:00:00+00:00",
         )  # fmt: skip
         await resume_marks.mark(db, sid, marked_at=marked)
@@ -368,3 +369,38 @@ def test_the_quick_read_stops_at_the_entrypoint():
     data = "".join(json.dumps(r) + "\n" for r in rows).encode()
     assert sweep._head(data, need_prompt=False) == ("cli", None)
     assert sweep._head(data)[0] == "cli"
+
+
+async def _open_row(db, sid, status="open"):
+    await db.execute(
+        "INSERT INTO session_ledger (id, session_id, text, status, created_at, updated_at) "
+        "VALUES (?, ?, 'merge the PR', ?, ?, ?)",
+        (f"r-{sid}", sid, status, OLD, OLD),
+    )
+    await db.commit()
+
+
+async def test_a_cached_mark_is_judged_again_when_the_ledger_reopens(db, folder, settings):
+    sid = SID + "70"
+    path = write(folder, sid, entries())
+    await sweep_run(db, Router(), folder, settings, mode="dry")
+    assert (await resume_marks.get(db, sid))["verdict"] == "MARK"
+    await _open_row(db, sid)  # another session opens an obligation; the transcript is unchanged
+    summary = await sweep_run(db, Router(), folder, settings)
+    assert summary["marked"] == 0 and "✓" not in path.read_text()
+    assert (await resume_marks.get(db, sid))["veto"] == "A"
+    await db.execute("UPDATE session_ledger SET status = 'done' WHERE session_id = ?", (sid,))
+    await db.commit()
+    summary = await sweep_run(db, Router(), folder, settings)  # closed: judged again, not cached
+    assert summary["marked"] == 1 and "✓" in path.read_text()
+
+
+async def test_write_mark_refuses_a_session_with_an_open_ledger_row(db, folder):
+    sid = SID + "71"
+    path = write(folder, sid, entries())
+    facts = sweep.read_facts(path)
+    judged = {"size_at_judge": facts.size, "last_entry_ts_at_judge": facts.last_entry_ts}
+    await _open_row(db, sid, status="in_progress")
+    before = path.read_bytes()
+    assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "ledger_open"
+    assert path.read_bytes() == before

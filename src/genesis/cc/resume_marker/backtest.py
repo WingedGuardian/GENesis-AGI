@@ -63,14 +63,18 @@ def label_sets(
 
 
 def score(marks: set[str], must_not: set[str], should: set[str]) -> dict:
+    """Wrong marks fail the gate. Precision and its bound count only labelled marks:
+    an unlabelled mark is unknown, never assumed right, and is listed on its own."""
     wrong = sorted(marks & must_not)
-    right = len(marks) - len(wrong)
+    right = len(marks & should)
+    labelled = right + len(wrong)
     return {
         "marks": len(marks),
         "wrong_marks": wrong,
-        "wrong_rate": round(len(wrong) / len(marks), 4) if marks else None,
-        "precision": round(right / len(marks), 4) if marks else None,
-        "precision_wilson_lower_95": wilson_lower(right, len(marks)),
+        "labelled_marks": labelled,
+        "wrong_rate": round(len(wrong) / labelled, 4) if labelled else None,
+        "precision": round(right / labelled, 4) if labelled else None,
+        "precision_wilson_lower_95": wilson_lower(right, labelled),
         "recall": round(len(marks & should) / len(should), 4) if should else None,
         "recall_counts": [len(marks & should), len(should)],
         "unlabelled_marks": sorted(marks - must_not - should),

@@ -37,6 +37,9 @@ JOB_ID = "resume_marker_sweep"
 # 25 / 2 * 720 s = 2.5 h in the worst case.
 TIMEOUT_S = 3 * 3600
 REFUSED_EXIT = 2
+# Time for a SIGTERM'd sweep to cancel: each judge's group kill is immediate and
+# its reap is bounded at 30 s (util.proc_kill.DEFAULT_REAP_TIMEOUT_S).
+GRACE_S = 60.0
 
 
 def sweep_command() -> list[str]:
@@ -60,19 +63,37 @@ async def run_child(argv: list[str], timeout_s: float = TIMEOUT_S) -> tuple[int,
     try:
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
     except BaseException:  # a timeout, or the job cancelled at shutdown
-        # The judges' own claude processes run in sessions of their own, so
-        # this does not reach them; each ends on its 240 s timeout or answer.
-        if proc.returncode is None and proc.pid and proc.pid > 1:  # killpg(1) hits every process
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(proc.wait())
+        await stop_child(proc)
         raise
     try:
         summary = json.loads(stdout or b"{}")
     except ValueError:
         summary = {}
     return proc.returncode, summary if isinstance(summary, dict) else {}
+
+
+async def stop_child(proc, grace_s: float = GRACE_S) -> None:
+    """SIGTERM first, SIGKILL after ``grace_s``.
+
+    The judges' claude processes run in sessions of their own, so no signal to
+    the sweep's group reaches them, and their 240 s timeout runs inside the sweep.
+    SIGTERM makes the sweep cancel its work (``__main__``), and the headless
+    runner's cancellation path kills each judge's process group before the
+    sweep exits; SIGKILL is the fallback for a sweep that does not.
+    """
+    if proc.returncode is not None or not proc.pid or proc.pid <= 1:  # killpg(1) hits every process
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        await asyncio.shield(asyncio.wait_for(proc.wait(), grace_s))
+    except BaseException as exc:  # the grace ran out, or a second cancellation
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(BaseException):
+            await asyncio.shield(proc.wait())
+        if not isinstance(exc, TimeoutError):
+            raise  # a cancellation stays a cancellation
 
 
 def _wire_resume_marker_job(scheduler, rt) -> None:

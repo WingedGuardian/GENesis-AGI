@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import json
 import logging
+import signal
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +58,10 @@ async def _backtest(args) -> int:
 
 
 async def _run(*, dry: bool) -> int:
+    # The morning job stops a sweep with SIGTERM. Cancelling the task lets the
+    # headless runner kill each in-flight judge's process group on the way out.
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+
     import aiosqlite
 
     from genesis.cc.resume_marker.sweep import run_sweep

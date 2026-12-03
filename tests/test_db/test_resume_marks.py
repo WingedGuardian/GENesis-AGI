@@ -15,7 +15,7 @@ from genesis.db.crud import resume_marks
 from genesis.db.schema._tables import TABLES
 
 MIGRATION = "20261202192656_resume_marks"
-PROMPT_HASH_MIGRATION = "20261202200205_resume_marks_prompt_hash"
+JUDGE_KEYS_MIGRATION = "20261202200205_resume_marks_judge_keys"
 
 
 def _migration(name=MIGRATION):
@@ -36,7 +36,7 @@ async def conn(tmp_path):
     try:
         for _ in range(2):  # idempotent
             await _migration().up(db)
-            await _migration(PROMPT_HASH_MIGRATION).up(db)
+            await _migration(JUDGE_KEYS_MIGRATION).up(db)
         await db.commit()
         yield db
     finally:
@@ -121,8 +121,8 @@ async def test_delete_missing(conn):
     assert await resume_marks.delete_missing(conn, ["keep"]) == 0
 
 
-async def test_prompt_hash_on_both_build_paths(tmp_path):
-    """The base path adds the column after creating the table; the migration skips a missing table."""
+async def test_judge_keys_on_both_build_paths(tmp_path):
+    """The base path adds the columns after creating the table; the migration skips a missing table."""
     from genesis.db.schema import create_all_tables
 
     async with aiosqlite.connect(str(tmp_path / "base.db")) as db:
@@ -130,14 +130,15 @@ async def test_prompt_hash_on_both_build_paths(tmp_path):
         cols = [
             r[1] for r in await (await db.execute("PRAGMA table_info(resume_marks)")).fetchall()
         ]
-        assert cols[-1] == "prompt_hash"
+        assert cols[-2:] == ["prompt_hash", "context_hash"]
     async with aiosqlite.connect(str(tmp_path / "empty.db")) as db:
-        await _migration(PROMPT_HASH_MIGRATION).up(db)  # no table: a no-op
+        await _migration(JUDGE_KEYS_MIGRATION).up(db)  # no table: a no-op
 
 
 async def test_record_stripped_only_after_a_mark_and_once(conn):
-    await _upsert(conn, prompt_hash="abc")
-    assert (await resume_marks.get(conn, "s1"))["prompt_hash"] == "abc"
+    await _upsert(conn, prompt_hash="abc", context_hash="def")
+    row = await resume_marks.get(conn, "s1")
+    assert (row["prompt_hash"], row["context_hash"]) == ("abc", "def")
     assert not await resume_marks.record_stripped(conn, "s1")  # never marked
     await resume_marks.mark(conn, "s1")
     assert await resume_marks.record_stripped(conn, "s1", seen_at="t1")

@@ -71,7 +71,10 @@ auditor that must CONFIRM. Every stage's answer is stored in `resume_marks`.
 A failed call is not stored, so that session is judged again next morning. A
 session whose transcript size, last-entry timestamp and judge prompts
 (`RESUME_JUDGE_A.md`, `RESUME_JUDGE_B.md`, `RESUME_AUDITOR.md`, hashed) are
-unchanged since its stored verdict is not judged again. At most two sessions
+unchanged since its stored verdict, and whose charter and ledger hash the same,
+is not judged again: another session can open or close a ledger row without
+touching the transcript. Just before writing, the open-ledger veto is applied
+again. At most two sessions
 are judged at once and 25 per run (`max_judged_per_run`); the rest wait for
 the next run, so the first mornings on an install with a long history work
 through the backlog a little at a time. Each judged stage's verdict (never its
@@ -123,7 +126,9 @@ later count as open. The database is opened read-only and nothing is written
 to a transcript or `resume_marks`. It prints marks made, wrong marks (a
 session the audit found WRONG or AMBIGUOUS, or one both labellers called not
 done, unless `--done` rules it finished), precision with its 95% Wilson lower
-bound (weak while marks are few), and recall, and exits 1 on any wrong mark.
+bound over labelled marks only (weak while they are few; marks with no label
+are listed separately and never counted as right), and recall, and exits 1 on
+any wrong mark.
 It makes model calls through the classifier's own transport.
 
 `python -m genesis.cc.resume_marker run` runs one sweep now in the configured

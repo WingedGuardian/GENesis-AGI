@@ -104,9 +104,19 @@ def test_label_sets_and_the_owner_override():
 def test_score_counts_wrong_marks_and_reports_a_wilson_bound():
     result = backtest.score({"done1", "nd1", "x"}, {"nd1"}, {"done1", "both1"})
     assert result["wrong_marks"] == ["nd1"] and not result["passed"]
-    assert result["wrong_rate"] == pytest.approx(1 / 3, abs=1e-3)
+    assert result["wrong_rate"] == pytest.approx(1 / 2, abs=1e-3)  # of the 2 labelled marks
     assert result["recall_counts"] == [1, 2] and result["unlabelled_marks"] == ["x"]
-    clean = backtest.score({"done1"} | {f"d{i}" for i in range(9)}, {"nd1"}, {"done1"})
-    assert clean["passed"] and clean["precision"] == 1.0
+    done = {f"d{i}" for i in range(10)}
+    clean = backtest.score(done, {"nd1"}, done)
+    assert clean["passed"] and clean["precision"] == 1.0 and clean["labelled_marks"] == 10
     assert clean["precision_wilson_lower_95"] == pytest.approx(0.7225, abs=1e-3)
     assert backtest.wilson_lower(0, 0) is None
+
+
+def test_unlabelled_marks_never_raise_precision():
+    only_unknown = backtest.score({"u1", "u2"}, set(), set())
+    assert only_unknown["precision"] is None and only_unknown["precision_wilson_lower_95"] is None
+    assert only_unknown["unlabelled_marks"] == ["u1", "u2"] and only_unknown["labelled_marks"] == 0
+    one = backtest.score({"done1"}, set(), {"done1"})
+    padded = backtest.score({"done1"} | {f"u{i}" for i in range(20)}, set(), {"done1"})
+    assert padded["precision_wilson_lower_95"] == one["precision_wilson_lower_95"]
