@@ -1439,6 +1439,22 @@ CODEX_CASES = {
                  "To use Codex here, [create an environment for this repo](https://example.com).")],
         "codex completed at head 2026-11-13T10:30:00Z (1h 30m); "
         "last mention read as a task, not a review request"),
+    "task-reply-keeps-an-earlier-real-request": (
+        [_ask("2026-11-13T10:05:00Z"),
+         _ask("2026-11-13T10:06:00Z", body="Status: comment `@codex review` after fixes."),
+         _bounce("2026-11-13T10:06:12Z", "To use Codex here, [create an environment](x).")],
+        "codex requested 2026-11-13T10:05:00Z (1h 55m), no reaction; previous: no state; "
+        "last mention read as a task, not a review request"),
+    "receipt-after-a-stale-state-line": (
+        [_summary("running", sha="c" * 40), _ask("2026-11-13T10:40:00Z", eyes=[
+            "chatgpt-codex-connector[bot]"]),
+         _bounce("2026-11-13T10:50:00Z", "<!-- codex-review-receipt:v1 -->\n\nCodex Review: "
+                 "Didn't find any major issues.\n\n**Reviewed commit:** `bbbbbbbbbb`")],
+        "codex completed at head 2026-11-13T10:50:00Z (1h 10m)"),
+    "receipt-for-an-older-commit": (
+        [_bounce("2026-11-13T10:50:00Z", "<!-- codex-review-receipt:v1 -->\n"
+                 "**Reviewed commit:** `cccccccccc`")],
+        "codex: no comment request at head; last: completed at ccccccc"),
     "null-state-fields-are-unparsed": (
         [_summary("x", state='{"code_review": {"commit_sha": null, "status": null}}')],
         "codex state unparsed; codex: no comment request at head"),

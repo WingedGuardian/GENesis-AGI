@@ -481,6 +481,13 @@ def _read_state_comments(pr: dict, result: dict, now: datetime) -> None:
 # replies are plain comments. Events are ordered by time, newest wins: a review can
 # be picked up (eyes) and still never report back, e.g. on a limit mid-review.
 _CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", re.DOTALL)
+# A clean review also posts a receipt comment naming the commit, and the state line
+# can stay behind it (READ live: a receipt for the head while the state line still
+# said running for the previous commit), so a receipt counts as completed there.
+_CODEX_RECEIPT_RE = re.compile(
+    r"<!--\s*codex-review-receipt:v1\s*-->.*?Reviewed commit:\**\s*`([0-9a-fA-F]{7,40})`",
+    re.DOTALL,
+)
 _CODEX_BOUNCES = (
     ("usage limits", re.compile(r"reached your Codex usage limits", re.IGNORECASE)),
     ("error", re.compile(r"Codex Review:\s*Something went wrong", re.IGNORECASE)),
@@ -497,6 +504,7 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
     state = request = bounce = None
     unparsed = False
     task_replies = []
+    requests = []
     for comment in comments:
         if not isinstance(comment, dict):
             continue
@@ -521,6 +529,11 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
                 if updated and (state is None or updated > state[0]):
                     state = (updated, sha, status)
                 continue
+            receipt = _CODEX_RECEIPT_RE.search(body)
+            if receipt:
+                if created and (state is None or created > state[0]):
+                    state = (created, receipt.group(1), "completed")
+                continue
             if created and _CODEX_TASK_REPLY.search(body):
                 task_replies.append(created)
                 continue
@@ -531,7 +544,7 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
         # A bot's own receipt quotes "@codex review", so only a person's comment asks.
         if kind == "Bot" or created is None or anchor is None or created <= anchor:
             continue
-        if guard._CODEX_MENTION_RE.search(body) and (request is None or created > request[0]):
+        if guard._CODEX_MENTION_RE.search(body):
             nodes = (comment.get("reactions") or {}).get("nodes") or []
             # A reaction's user is typed `User` and already carries the `[bot]`
             # suffix (READ live), so it is compared raw, not via _graphql_author.
@@ -540,16 +553,25 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
                 and node["user"].get("login") == CODEX_LOGIN
                 for node in nodes
             )
-            request = (created, eyes)
+            requests.append((created, eyes))
 
-    answered_as_task = bool(request) and any(stamp > request[0] for stamp in task_replies)
-    if answered_as_task and not (bounce and bounce[0] > request[0]):
-        request = None
+    # Each task reply cancels the newest mention before it, the one it answered;
+    # an earlier real request it did not answer stays live. The reply does not name
+    # its mention, so two mentions seconds apart cannot be told apart.
+    live = sorted(requests)
+    for reply in sorted(task_replies):
+        answered = [row for row in live if row[0] < reply]
+        if answered:
+            live.remove(answered[-1])
+    request = live[-1] if live else None
+    answered_as_task = bool(requests) and max(requests) not in live
 
     def when(stamp: datetime) -> str:
         return f"{_stamp(stamp)} ({_age(_stamp(stamp), now)})"
 
-    at_head = state is not None and bool(head_sha) and state[1].casefold() == head_sha.casefold()
+    # A receipt names the commit by a 10-character prefix; the state line in full.
+    at_head = (state is not None and bool(head_sha) and len(state[1]) >= 7
+               and head_sha.casefold().startswith(state[1].casefold()))
     if state is None:
         previous = "no state"
     else:
@@ -571,7 +593,7 @@ def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now:
         text = "codex: head time unknown, requests not read" + (f"; last: {previous}" if state else "")
     else:
         text = "codex: no comment request at head" + (f"; last: {previous}" if state else "")
-    if answered_as_task and request is None:
+    if answered_as_task:
         text += "; last mention read as a task, not a review request"
     if unparsed:
         text = "codex state unparsed; " + text
