@@ -275,7 +275,7 @@ _TOKEN_LABEL = (  # noqa: S105 - credential label regex, not a value
 # as the value would hide the real secret from the later match.
 _NOT_NEXT_LABEL = (
     r"(?!(?:" + _TOKEN_LABEL + r"|(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin))"
-    r"\s*(?:is[ \t]*:|[:=]))"
+    r"\s*(?:is[ \t]*:|is\s+|[:=]))"
 )
 _CREDENTIAL_TOKEN_PATTERN = re.compile(
     # (?<![A-Za-z]) (not \b) so an underscore-joined prefix still matches, e.g.

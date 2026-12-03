@@ -1293,3 +1293,15 @@ class TestLabelIsColon:
     def test_token_is_colon_then_equals_label_same_line(self):
         out = s.scrub("api_key is: password=hunter2here")
         assert "hunter2here" not in out
+
+
+class TestLabelIsColonThenIsLabel:
+    """``label is: <label> is value``: the inner ``is `` assignment must still be cut."""
+
+    def test_password_is_colon_then_is_label(self):
+        out = s.scrub("password is: password is hunter2here")
+        assert "hunter2here" not in out
+
+    def test_token_is_colon_then_is_label(self):
+        out = s.scrub("api_key is: secret_access_key is abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out

@@ -766,3 +766,14 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
 def test_detects_credential_assignment_is_colon(sep):
     result = scan_outbound(f"the password {sep} hunter2here")
     assert "credential_assignment" in result.detected
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_redacts_value_on_line_after_is_colon_label(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} password:\nhunter2here"
+    redacted, found = redact_credentials(text)
+    assert "hunter2here" not in redacted
+    assert found
+    assert scan_outbound(redacted).safe
