@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -363,6 +364,51 @@ class TestWorklist:
             await _persist_worklist(db, _clusters_of_sizes(3, 2), weekly_run_id="replacement")
 
         assert await pending() == prior
+
+    @pytest.mark.asyncio
+    async def test_publication_after_a_failed_link_insert_does_not_wait_on_the_shared_connection(
+        self, db, monkeypatch,
+    ):
+        """A failed insert's implicit transaction is settled before the owned writer opens."""
+        from genesis.db.crud import memory_links
+        from genesis.memory import dream_cycle
+
+        async def racing_cross_wing_scan(*, db, **_kwargs):
+            link = dict(source_id="a", target_id="b", link_type="related_to", created_at="t")
+            await memory_links.create(db, **link)
+            # The real scan ignores a duplicate link the same way.
+            with contextlib.suppress(sqlite3.IntegrityError):
+                await memory_links.create(db, **link)
+            assert db.in_transaction
+            return [], {}
+
+        clusters = _clusters_of_sizes(3, 2)
+        monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
+        monkeypatch.setattr(dream_cycle, "_read_mem_available_mb", lambda: None)
+        monkeypatch.setattr(
+            dream_cycle, "_scroll_and_group",
+            AsyncMock(return_value={("memory", "store"): [{"id": "a"}, {"id": "b"}]}),
+        )
+        monkeypatch.setattr(dream_cycle, "_cluster_bucket", AsyncMock(return_value=clusters))
+        monkeypatch.setattr(dream_cycle, "_cross_wing_scan", racing_cross_wing_scan)
+        for phase_path in (
+            "dream_link_repair.run_link_repair",
+            "dream_entity_scan.run_entity_resolution",
+            "dream_orphan_detection.run_orphan_detection",
+            "dream_centrality.run_centrality_recompute",
+        ):
+            monkeypatch.setattr(f"genesis.memory.{phase_path}", AsyncMock(return_value={}))
+
+        report = await asyncio.wait_for(
+            run(qdrant=MagicMock(), db=db, router=AsyncMock(), store=AsyncMock(), dry_run=True),
+            timeout=4,
+        )
+
+        assert report["worklist_enqueued"] == 2
+        assert not any(entry["phase"] == "worklist_persist" for entry in report["errors"])
+        assert not db.in_transaction
+        queue = DeferredWorkQueue(db)
+        assert await queue.count_pending(work_type=WORKLIST_WORK_TYPE) == 2
 
     @pytest.mark.asyncio
     async def test_failed_write_then_failed_close_raises_the_write_with_a_note(self, db, monkeypatch):

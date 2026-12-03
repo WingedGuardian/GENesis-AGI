@@ -289,6 +289,19 @@ async def run(
         logger.warning("Cross-wing scan failed", exc_info=True)
         report["cross_wing_findings"] = []
         report["errors"].append({"phase": "cross_wing", "error": error_summary(exc)})
+    finally:
+        # A link insert that failed after its implicit BEGIN leaves the shared
+        # connection holding the write lock, so the owned writers for the
+        # worklist and centrality would wait on it until busy_timeout. Commit,
+        # not rollback: a rollback would discard other tasks' pending statements.
+        if db.in_transaction:
+            try:
+                await db.commit()
+            except Exception:
+                logger.warning(
+                    "Dream cycle %s: settling the shared connection failed",
+                    run_id[:8], exc_info=True,
+                )
 
     # Phase 2c — Importance shield. Remove high-salience members (percentile
     # activation / centrality, or a confidence floor) from clusters BEFORE they
