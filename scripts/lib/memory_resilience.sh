@@ -96,7 +96,10 @@ _memres_install_dropin() {
     # files is what makes this necessary (managed_etc.sh header).
     local path="$1" content="$2"
     shift 2
-    genesis_etc_migrate "$path" "$@"
+    if ! genesis_etc_migrate "$path" "$@"; then
+        _MEMRES_FAILED=1
+        return 0
+    fi
     genesis_etc_put "$path" "$content" "" dropin
     case "$GENESIS_ETC_RESULT" in
         written|taken) _MEMRES_CHANGED=1 ;;

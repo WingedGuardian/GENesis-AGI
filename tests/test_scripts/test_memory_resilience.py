@@ -799,3 +799,25 @@ def test_a_fifo_drop_in_is_kept_without_blocking(tmp_path):
     result = _run(env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "not a regular file" in result.stdout
+
+
+def test_a_failed_migration_write_is_not_kept_as_a_hand_edit(tmp_path):
+    """A V1 drop-in whose stamp write fails partway is put back and reported, not
+    kept as edited by the put that follows."""
+    env = _stage(tmp_path)
+    path = Path(_dropins(env)["user_slice"])
+    path.parent.mkdir(parents=True)
+    v1 = "[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=60%\n"
+    path.write_text(v1)
+    mark = tmp_path / "failed-once"
+    sudo = tmp_path / "bin/sudo"
+    sudo.write_text(_SUDO_STUB.replace(
+        'exec "$@"',
+        f'if [ "$1" = tee ] && [[ "$2" == */user.slice.d/genesis-oomd.conf ]] && [ ! -e "{mark}" ]; then\n'
+        f'    : > "{mark}"; head -c 7 > "$2"; exit 1\nfi\nexec "$@"',
+    ))
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert path.read_text() == v1
+    assert "NOT fully applied" in result.stdout
+    assert "edited by hand" not in result.stdout

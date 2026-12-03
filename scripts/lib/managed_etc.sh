@@ -187,6 +187,35 @@ genesis_etc_put() {
     return 0
 }
 
+# A write that failed partway leaves a damaged file, which the next run would
+# read as a hand edit and keep forever. Put the original bytes back from the
+# put's snapshot (or remove a file this put created). When that fails too, keep
+# the snapshot and name it, as genesis_etc_rollback does for sshd.
+_genesis_etc_undo_failed_write() {
+    local path="$1"
+    if [[ "$GENESIS_ETC_EXISTED" == 1 ]]; then
+        [[ -n "${GENESIS_ETC_SNAPSHOT:-}" ]] || return 0
+        _genesis_etc_original_intact "$path" "$GENESIS_ETC_SNAPSHOT" && return 0
+        if sudo tee "$path" < "$GENESIS_ETC_SNAPSHOT" >/dev/null 2>&1 \
+            && _genesis_etc_original_intact "$path" "$GENESIS_ETC_SNAPSHOT"; then
+            echo "  The previous $path was put back."
+            return 0
+        fi
+        echo "  WARNING: could not restore $path. Original bytes retained at $GENESIS_ETC_SNAPSHOT"
+        GENESIS_ETC_SNAPSHOT=""  # retained: finalize must not remove it
+        return 0
+    fi
+    # shellcheck disable=SC2016  # $1 is expanded by the inner sh, not here
+    if sudo /bin/sh -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$path" 2>/dev/null; then
+        return 0
+    fi
+    if ! sudo rm -f -- "$path" 2>/dev/null \
+        || ! sudo /bin/sh -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$path" 2>/dev/null; then
+        echo "  WARNING: could not remove the partly written $path."
+    fi
+    return 0
+}
+
 # genesis_etc_migrate <path> <old content>...
 # Run before a put whose content changed. A drop-in still holding one of the
 # EARLIER unstamped Genesis contents is Genesis's own, not a hand edit: stamp it
@@ -194,6 +223,8 @@ genesis_etc_put() {
 # that follows replaces it instead of keeping it as edited. Only a regular file
 # is read, tested in the same sudo call that reads it: a FIFO, or a symlink to
 # one, would block `cat` forever, and the put keeps those unwritten anyway.
+# Returns 1 when an old content was found and its stamp write failed
+# (GENESIS_ETC_RESULT says why); 0 otherwise.
 genesis_etc_migrate() {
     local path="$1" old snap
     shift
@@ -205,7 +236,15 @@ genesis_etc_migrate() {
     for old in "$@"; do
         if [ -s "$snap" ] && _genesis_etc_equal "$snap" "$old"; then
             genesis_etc_put "$path" "$old" "" dropin
-            break
+            rm -f -- "$snap"
+            # A failed or uninspected stamp is reported, not masked by the put
+            # that follows (it would read a damaged file as a hand edit). A stamp
+            # that failed with the original intact is "unchanged": the old file
+            # is still in effect, and the next run tries the migration again.
+            case "$GENESIS_ETC_RESULT" in
+                failed|uninspected) return 1 ;;
+            esac
+            return 0
         fi
     done
     rm -f -- "$snap"
@@ -293,6 +332,8 @@ _genesis_etc_put_impl() {
             GENESIS_ETC_RESULT="unchanged"
         else
             echo "  WARNING: could not write $path (read-only /etc?) — not applied."
+            # The validate caller (sshd) rolls back itself, before validation.
+            [[ "${GENESIS_ETC_DEFERRED:-}" == validate ]] || _genesis_etc_undo_failed_write "$path"
         fi
         return 0
     fi

@@ -1434,7 +1434,8 @@ fi
 JOURNALD_CONTENT=$'[Journal]\nSystemMaxUse='"${JOURNAL_CAP_MB}M"
 # A drop-in still holding the earlier, unstamped 200M content is Genesis's own,
 # not a hand edit (genesis_etc_migrate, lib/managed_etc.sh).
-genesis_etc_migrate "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M'
+genesis_etc_migrate "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' \
+    || _bootstrap_etc_failed "$JOURNALD_DROP_IN"
 genesis_etc_put "$JOURNALD_DROP_IN" "$JOURNALD_CONTENT" "" dropin
 case "$GENESIS_ETC_RESULT" in
     written|taken)

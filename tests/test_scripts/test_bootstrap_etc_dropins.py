@@ -558,3 +558,51 @@ def test_a_fifo_journald_drop_in_is_kept_without_blocking(tmp_path, via_symlink)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "not a regular file" in result.stdout
     assert "systemctl restart systemd-journald" not in _calls(env)
+
+
+def _fail_journald_write_once(env, tmp_path):
+    """The next tee to the journald drop-in writes 7 bytes and fails."""
+    sudo = Path(env["PATH"].split(":")[0]) / "sudo"
+    sudo.write_text(sudo.read_text().replace(
+        'exec "$@"',
+        'if [ "$1" = tee ] && [[ "$2" == */genesis-size-cap.conf ]] && [ ! -e "$JOURNALD_FAIL_MARK" ]; then\n'
+        '    : > "$JOURNALD_FAIL_MARK"; head -c 7 > "$2"; exit 1\nfi\nexec "$@"',
+    ))
+    env["JOURNALD_FAIL_MARK"] = str(tmp_path / "journald-write-failed")
+
+
+def test_a_failed_migration_write_stops_bootstrap_and_restores_the_old_drop_in(tmp_path):
+    """Codex P2: the failed stamp must not be masked as kept-edited, nor leave '[Journa'."""
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    journald.write_text(JOURNALD)
+    _fail_journald_write_once(env, tmp_path)
+    result = _run(env)
+    assert result.returncode != 0
+    assert journald.read_text() == JOURNALD
+    assert "was edited by hand" not in result.stdout
+    assert "systemctl restart systemd-journald" not in _calls(env)
+
+
+def test_a_failed_new_cap_write_restores_the_stamped_file_and_the_next_run_writes_it(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    journald.write_text(_stamped(JOURNALD))
+    _fail_journald_write_once(env, tmp_path)
+    _run(env)
+    assert journald.read_text() == _stamped(JOURNALD)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert journald.read_text() == _stamped(_journald_with(640))
+
+
+def test_a_failed_first_write_leaves_no_partial_drop_in(tmp_path):
+    env = _stage(tmp_path)
+    journald, _ = _paths(env)
+    _fail_journald_write_once(env, tmp_path)
+    _run(env)
+    assert not journald.exists()
