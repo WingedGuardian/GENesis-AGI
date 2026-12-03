@@ -760,3 +760,22 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
         scan_outbound(clean + _NVAPI)
     with pytest.raises(AssertionError, match="per-shape redactor ran"):
         output_scanner.redact_credentials(clean + _NVAPI)
+
+
+@pytest.mark.parametrize(
+    "text", ["the password is: hunter2here", "the secret is: hunter2here", "token is : abcdefgh12"]
+)
+def test_credential_assignment_sees_label_is_colon(text):
+    assert "credential_assignment" in scan_outbound(text).detected
+
+
+def test_credential_assignment_ignores_prose_is():
+    assert "credential_assignment" not in scan_outbound("the token is important").detected
+
+
+@pytest.mark.parametrize("text", ["the password is: hunter2here", "api_key is= hunter2here"])
+def test_redact_credentials_cuts_label_is_colon(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, found = redact_credentials(text)
+    assert "hunter2here" not in out and "credential_assignment" in found

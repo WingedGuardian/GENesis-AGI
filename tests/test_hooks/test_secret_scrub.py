@@ -1248,3 +1248,39 @@ class TestQuotedKeyCredentials:
     def test_joined_label_lookalikes_are_kept(self, key):
         text = '{"' + key + '": "v1"}'
         assert s.scrub(text) == text
+
+
+# "label is: value": the word "is" followed by a colon (issue #5322). Invented values.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the password is: hunter2here",
+        "password is : hunter2here",
+        "my pin is: 4821",
+        "the api key is: abcdefgh12345678",
+        "access token is:abcdefgh12345678",
+    ],
+)
+def test_label_is_colon_value_is_redacted(text):
+    out = s.scrub(text)
+    assert "[REDACTED]" in out and "hunter2here" not in out and "abcdefgh12345678" not in out
+    assert "4821" not in out
+
+
+@pytest.mark.parametrize("text", ["this is: fine", "the password policy is strict"])
+def test_prose_with_is_colon_is_kept(text):
+    assert s.scrub(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pin is: password: hunter2here",
+        "pin: password: hunter2here",
+        "pass is: pwd= hunter2here",
+        "password is= hunter2here",
+    ],
+)
+def test_a_label_is_never_taken_as_the_value_of_another(text):
+    out = s.scrub(text)
+    assert "hunter2here" not in out and "[REDACTED]" in out
