@@ -6640,7 +6640,22 @@ verified: 81bbdb0a9 2026-11-08
   with `claude -p --model <m> --debug-file <f>` when the catalog or installed
   plugins grow, or for a model with a smaller window.
   The shared guard parser (`scripts/hooks/shell_parse.py`) carries nested
-  structural uncertainty and heredoc completeness independently. Proven inert
+  structural uncertainty and heredoc completeness independently. It reads a
+  launcher's payload as a segment of its own, marked `Segment.carried_by`
+  (`_launcher_payloads`, #2997): `find -exec/-execdir/-ok/-okdir`, `busybox` and
+  `toybox` applets, `flock`, a `-c alias.<sub>=` git alias, `git submodule
+  foreach`, `git rebase --exec`, `git bisect run` and a `git-<verb>` binary. A
+  payload that runs in another directory adds an ancestor fact the validator
+  reads as "directory unknown". A payload only ever adds segments: one that is
+  over the per-segment count, over its own work budget, too deep or unreadable
+  is dropped alone, never blinding the command, and kept as text on its
+  launcher's `Segment.dropped`; a payload's whole subtree runs on its own work
+  budget. The push guard refuses a push, merge or PR create found in a payload
+  rather than judging it as typed, refuses a dropped payload that names git or
+  gh, and refuses a modelled launcher whose text spells a gated operation it
+  misread. A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
+  shell, `--config-env` aliases, the launchers listed below) are tracked on
+  #4561. Proven inert
   fragments retain narrow relief; complex valid heredoc forms can still be
   refused. See `docs/reference/shell-parse-completeness.md` for the boundary.
   For hash-free scanner inputs, its unquoted scanner consumes backslash/non-newline
@@ -6665,9 +6680,9 @@ verified: 81bbdb0a9 2026-11-08
   `destructive_command_guard` and `protected_paths_guard` refuse on either cause
   when the command names a removal, as on any blind spot. Not reported: the
   same quoting in any other option or operand, or in the payload of a launcher
-  outside `_NESTED` (here-string or pipe into a shell, `busybox`, `find -exec`,
-  `parallel`, `taskset`, `ssh`, `trap`, `at`, `$SHELL -c`, positional-argument
-  or substitution-built scripts, variable-named programs). Guards that do not
+  the parser does not open (here-string or pipe into a shell, `parallel`,
+  `taskset`, `ssh`, `trap`, `at`, `$SHELL -c`, positional-argument or
+  substitution-built scripts, variable-named programs). Guards that do not
   read the blind spot (`full_suite_guard`, `worktree_cwd_guard`,
   `pr_open_review_gate`, `issue_premise_gate`) are unchanged by it.
   Codex's local CLI also has a budget-only shell action hook in
