@@ -492,6 +492,11 @@ _LAUNCHER_GATED_PHRASE = re.compile(
     rf"|(?<![\w.-])gh{_PHRASE_OPTION}{{0,{_PHRASE_OPTION_LIMIT}}}"
     r"\s+pr\s+(?:merge|create)(?![\w-])"
 )
+# The gated verbs a program named by find's `{}` may be handed: git's push or
+# merge, or gh's `pr merge` / `pr create`.
+_FOUND_PROGRAM_GATED = re.compile(
+    r"(?<![\w-])(?:push|merge)(?![\w-])|(?<![\w-])pr\s+(?:merge|create)(?![\w-])"
+)
 # A dropped payload's text naming a program the gate checks. Deliberately broad:
 # the parse could not read the payload, so what it runs is unknown, and this is the
 # rule a typed unreadable command gets (refuse when it names git or gh).
@@ -502,9 +507,12 @@ def _modelled_launcher(seg) -> bool:
     """A segment of a launcher whose payload the parser reads (`_launcher_payloads`).
 
     The push guard refuses such a segment when its text names a gated operation
-    and no carried gated segment came out of it: the payload was misread or
-    dropped (too many, over budget, unreadable), and a dropped payload must not
-    be a way past the gate (#2997)."""
+    and no carried gated segment came out of it. Usually the payload was misread
+    or dropped (too many, over budget, unreadable), and a dropped payload must not
+    be a way past the gate (#2997). The rule cannot tell that from a payload read
+    fine that only carries the phrase as data (`find -exec grep 'git push'`), so
+    that is refused too: MEASURED 1 of 261,204 recorded commands, and the message
+    names the way out."""
     exe, argv = seg.exe, seg.argv
     if exe == "find":
         return any(t in ("-exec", "-execdir", "-ok", "-okdir") for t in argv)
@@ -17622,6 +17630,25 @@ def _run_merge_and_push_gates() -> int:
                 f"BLOCKED: this command runs `{shlex.join(carried[0].argv)}` inside "
                 f"`{carried[0].carried_by}`, where the push and merge gates cannot check "
                 "it. Run it as its own command so the gate can check it.",
+                file=sys.stderr,
+            )
+            return 2
+        # A carried program that is find's `{}` is whatever file find matched
+        # (`find /usr/bin -name 'g[i]t' -exec {} push …`), so no git or gh word is
+        # there to read. Refused when its words carry a gated verb (owner ruling
+        # 2026-12-03); a script run this way with the word `push` in its arguments
+        # is the false refusal, judged rare.
+        found_program = next(
+            (s for s in segs if s.carried_by and "{}" in s.exe
+             and _FOUND_PROGRAM_GATED.search(" ".join(s.argv[1:]))),
+            None,
+        )
+        if found_program is not None:
+            print(
+                f"BLOCKED: this command runs `{shlex.join(found_program.argv)}` inside "
+                f"`{found_program.carried_by}`, where `{{}}` is whatever file it found, so "
+                "the push and merge gates cannot tell which program runs. Run the git or "
+                "gh command on its own so the gate can check it.",
                 file=sys.stderr,
             )
             return 2

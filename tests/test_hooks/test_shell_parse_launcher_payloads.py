@@ -242,6 +242,16 @@ def test_a_dropped_payload_is_kept_on_its_launcher():
     assert len(find.dropped) == 1 and find.dropped[0].startswith("sh -c ")
 
 
+def test_foreach_keeps_its_later_arguments_as_data():
+    """git runs `sh -c '<first> "$@"'`: only the first word is shell source.
+    Joining them all as source invented a carried `rm` from a quoted argument,
+    which the destructive guard then refused (review finding, real git checked)."""
+    carried = _carried("git submodule foreach printf '%s\\n' 'x; rm -rf /tmp/q; git push'")
+    assert [exe for exe, _, _ in carried] == ["printf"], carried
+    carried = _carried("git submodule foreach 'git push' origin HEAD")
+    assert ("git", ["git", "push", "origin", "HEAD"], "git submodule foreach") in carried
+
+
 def test_carried_by_names_the_innermost_launcher():
     """A segment names the launcher that runs it, not the outermost one: the
     push guard's refusal quotes it, and only that launcher's grammar placed it."""
@@ -265,3 +275,62 @@ def test_ordinary_find_exec_shell_with_substitutions_stays_readable():
     segs, blind = sp.analyze_checked(f"find . -name '*.py' -exec sh -c '{script}' _ {{}} \\;")
     assert blind is None, blind.cause
     assert any(s.exe == "grep" and s.carried_by == "find" for s in segs)
+def test_a_plain_alias_value_is_split_the_way_git_splits_it():
+    """git splits a plain alias value itself (split_cmdline, no shell): `|`, `;`
+    and ` #` in it are data, and inside double quotes a backslash drops before any
+    character. Spliced in as shell text, a `|rm` became a carried segment (a false
+    refusal) and a `#` hid the words after it; split with shlex, `"pu\\sh"` was
+    read as `pu\\sh` while git ran `push` (reviews measured each against git 2.43)."""
+    carried = _carried("git -c 'alias.t=log --format=x|rm -rf /tmp/q' t")
+    assert [exe for exe, _, _ in carried] == ["git"], carried
+    carried = _carried('git -c "alias.pp=-C #" pp push origin HEAD')
+    assert ("git", ["git", "-C", "#", "push", "origin", "HEAD"], "git alias") in carried
+    carried = _carried(r"""git -c 'alias.p="pu\sh"' p origin HEAD""")
+    assert ("git", ["git", "push", "origin", "HEAD"], "git alias") in carried
+    carried = _carried(r"""git submodule foreach git -c 'alias.p="pu\sh"' p""")
+    assert any(argv[:2] == ["git", "push"] for _, argv, _ in carried), carried
+
+
+@pytest.mark.parametrize(
+    ("value", "words"),
+    [
+        ('"a\\$b"', ["a$b"]),
+        ("'a\\sb'", ["a\\sb"]),
+        ('a"b c"d', ["ab cd"]),
+        ("x ", ["x", ""]),
+        ('"\\#"', ["#"]),
+        ('"open', None),
+        ("trail\\", None),
+    ],
+)
+def test_git_split_cmdline_matches_git(value, words):
+    """Rows measured against git 2.43 (`alias.zz=rev-parse --sq-quote <text>`
+    prints the words git split); the real-git oracle file re-measures them."""
+    assert sp._git_split_cmdline(value) == words
+
+
+def test_a_find_payload_holding_an_action_word_is_opened_and_kept_unread():
+    """`find -name -exec -exec CMD \\;`: find takes the first `-exec` as the
+    pattern, so the parser cannot know where the payload starts. The span is still
+    opened (what it may run stays visible to every guard) and is also kept on
+    `dropped`, where the push gate's names-git rule decides."""
+    segs, blind = sp.analyze_checked(r"find . -name -exec -exec git -c alias.p=x p \;")
+    assert blind is None
+    (find,) = [s for s in segs if s.exe == "find"]
+    assert find.dropped == ("-exec git -c alias.p=x p",)
+    carried = _carried(r"find . -exec sh -c 'rm -rf /tmp/q' -exec \;")
+    assert "rm" in [exe for exe, _, _ in carried], carried
+    carried = _carried(r"find . -exec grep -l x {} \;")
+    assert [exe for exe, _, _ in carried] == ["grep"]
+
+
+def test_a_foreach_that_resets_its_positional_words_is_also_kept_unread():
+    """git runs `sh -c '<first> "$@"'`; a first word that runs `set --` changes
+    what "$@" holds (MEASURED: `foreach 'set -- version; git' x` ran `git
+    version`), so the quoted data may not be what runs."""
+    segs, _ = sp.analyze_checked("git submodule foreach 'set -- push; git' x")
+    (git,) = [s for s in segs if s.exe == "git" and not s.carried_by]
+    assert git.dropped
+    segs, _ = sp.analyze_checked("git submodule foreach printf '%s' x")
+    (git,) = [s for s in segs if s.exe == "git" and not s.carried_by]
+    assert not git.dropped

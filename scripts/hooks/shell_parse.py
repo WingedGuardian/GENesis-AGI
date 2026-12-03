@@ -4191,7 +4191,49 @@ def _git_alias_payload(argv: list[str], k: int) -> tuple[str, bool] | None:
     tail = (" " + shlex.join(argv[k + 1:])) if len(argv) > k + 1 else ""
     if value.startswith("!"):
         return value[1:] + tail, True
-    return shlex.join(["git", *globals_]) + " " + value + tail, False
+    # A plain value is split by git itself (no shell), so `|`, `;`, `$(…)` and
+    # ` #` in it are data: spliced in as shell text they invented segments, and a
+    # `#` hid every word after it, the gated verb included (git reads `-C #` as an
+    # option value). git's own rules, not shlex's: a review measured `"pu\sh"`
+    # running a push that shlex read as `pu\sh`.
+    words = _git_split_cmdline(value)
+    if words is None:
+        return None
+    return shlex.join(["git", *globals_, *words, *argv[k + 1:]]), False
+
+
+def _git_split_cmdline(value: str) -> list[str] | None:
+    """git's ``split_cmdline`` (alias.c), which splits a plain alias value.
+
+    No shell: whitespace splits, ``'`` and ``"`` quote, and a backslash takes the
+    next character literally except inside single quotes, so ``"pu\\sh"`` is
+    ``push`` (shlex keeps that backslash). The first word starts at the first
+    character, so a leading space gives an empty first word, as in git. A
+    trailing backslash or an unclosed quote is None: git refuses that alias."""
+    words, word, quoted, i = [], [], "", 0
+    while i < len(value):
+        c = value[i]
+        if not quoted and c in " \t\n\r":
+            words.append("".join(word))
+            word = []
+            while i + 1 < len(value) and value[i + 1] in " \t\n\r":
+                i += 1
+        elif not quoted and c in "'\"":
+            quoted = c
+        elif c == quoted:
+            quoted = ""
+        else:
+            if c == "\\" and quoted != "'":
+                i += 1
+                if i == len(value):
+                    return None
+                c = value[i]
+            word.append(c)
+        i += 1
+    if quoted:
+        return None
+    words.append("".join(word))
+    return words
 
 
 def _rebase_exec_payloads(rest: list[str]) -> list[str]:
@@ -4234,16 +4276,18 @@ def _rebase_exec_payloads(rest: list[str]) -> list[str]:
     return out
 
 
-def _launcher_payloads(argv: list[str]) -> list[tuple[str, str, bool]]:
+def _launcher_payloads(argv: list[str]) -> list[tuple[str, str, bool | None]]:
     """``(command, launcher, runs elsewhere)`` for each command a launcher in
     ``argv`` runs, read from its own grammar. ``launcher`` is the spelling a
     refusal names. Empty for anything else, and for any form whose grammar this
     table does not model: a missed form keeps today's behaviour (the payload is
-    simply not read), so the table can only ADD what guards see (#2997)."""
+    simply not read), so the table can only ADD what guards see (#2997). "Runs
+    elsewhere" is None for a payload whose start is unknown; the caller keeps it
+    unread on ``Segment.dropped``."""
     if not argv:
         return []
     name = _basename(argv[0])
-    out: list[tuple[str, str, bool]] = []
+    out: list[tuple[str, str, bool | None]] = []
     if name == "find":
         i = 1
         while i < len(argv):
@@ -4255,7 +4299,17 @@ def _launcher_payloads(argv: list[str]) -> list[tuple[str, str, bool]]:
             while j < len(argv) and not (argv[j] == ";" or (argv[j] == "+" and argv[j - 1] == "{}")):
                 j += 1
             if j < len(argv) and j > i + 1:  # find refuses an action with no terminator
-                out.append((shlex.join(argv[i + 1:j]), "find", elsewhere))
+                words = argv[i + 1:j]
+                out.append((shlex.join(words), "find", elsewhere))
+                # An action word inside the span may be a predicate's VALUE read as an
+                # action (`-name -exec -exec git … \;`: find takes the first `-exec`
+                # as the pattern), so where the payload starts is unknown. The span is
+                # still opened (what it may run stays visible to every guard) and is
+                # ALSO kept unread (None) on `dropped`, where the push gate's
+                # names-git rule decides; a review measured the opened span alone,
+                # read as a command named `-exec`, passing the gate.
+                if any(word in _FIND_EXEC for word in words):
+                    out.append((shlex.join(words), "find", None))
             i = j + 1
     elif name in ("busybox", "toybox"):
         if len(argv) > 1 and not argv[1].startswith("-"):
@@ -4281,8 +4335,17 @@ def _launcher_payloads(argv: list[str]) -> list[tuple[str, str, bool]]:
                 while j < len(rest) and rest[j] in ("--recursive", "-q", "--quiet"):
                     j += 1
                 if j < len(rest):
-                    # git joins the words with spaces and hands them to a shell.
-                    out.append((" ".join(rest[j:]), "git submodule foreach", True))
+                    # git runs `sh -c '<first> "$@"'`: the first word is shell source,
+                    # the rest stay data (MEASURED, git 2.43: `foreach printf '%s'
+                    # 'a; b'` prints `a; b`), so only the first is left unquoted.
+                    args = rest[j + 1:]
+                    payload = rest[j] + (" " + shlex.join(args) if args else "")
+                    out.append((payload, "git submodule foreach", True))
+                    # A first word that resets or reads the positional words
+                    # (`'set -- push; git' x`) changes what "$@" holds, so the data
+                    # the payload keeps quoted may not be what runs: also unread.
+                    if args and re.search(r"\bset\b|\bshift\b|\$", rest[j]):
+                        out.append((payload, "git submodule foreach", None))
         elif sub == "rebase":
             out.extend((cmd, "git rebase --exec", True) for cmd in _rebase_exec_payloads(rest))
         elif sub == "bisect" and rest[:1] == ["run"] and len(rest) > 1:
@@ -5290,9 +5353,15 @@ def _analyze_bounded(
             except ValueError:
                 payloads = []
                 launcher_segment.dropped = (raw,)
+        # Rows marked None are kept unread on `dropped` (their opened twin, if
+        # any, is a separate row); the payload limit counts opened rows only.
+        unread = tuple(p for p, _, elsewhere in payloads if elsewhere is None)
+        payloads = [row for row in payloads if row[2] is not None]
         if len(payloads) > LAUNCHER_PAYLOAD_LIMIT:
-            launcher_segment.dropped = tuple(p for p, _, _ in payloads)
+            launcher_segment.dropped += tuple(p for p, _, _ in payloads)
             payloads = []
+        if unread:
+            launcher_segment.dropped += unread
         for payload, launcher, elsewhere in payloads:
             carried_info[len(nested)] = (launcher, elsewhere)
             nested.append((payload, None, False, "carried"))

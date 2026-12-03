@@ -117,6 +117,14 @@ def test_benign_launcher_use_is_not_refused_as_carried(command, tmp_path):
 UNREAD = {
     "rebase-misread": "git rebase --strategy-option -x --exec 'git push origin HEAD' HEAD~1",
     "find-misread": "find . -name -exec -exec git push origin HEAD \\;",
+    # A predicate's value that is an action word moves where the payload starts;
+    # in an alias spelling the phrase cannot read either (a review measured exit 0).
+    **{
+        f"find-misread-alias{action}": f"find . -maxdepth 1 -name {action} {action} "
+        "git -c alias.p=push p \\;"
+        for action in ("-exec", "-ok", "-execdir")
+    },
+    "find-misread-later-action": "find . -name -exec -name x -exec git -c alias.p=push p \\;",
     "find-over-limit": "find . -maxdepth 0 "
     + " ".join(["-exec true \\;"] * 16)
     + " -exec gh pr merge 5 --squash --admin \\;",
@@ -210,3 +218,35 @@ def test_the_gated_phrase_scan_is_linear_in_option_words():
         assert time.perf_counter() - started < 1.5, len(text)
     for text in ("git --no-pager push", "git -C /a push", "git -c a.b=c merge x"):
         assert guard._LAUNCHER_GATED_PHRASE.search(text), text
+
+
+ROUND1 = {
+    # git drops a backslash inside double quotes; shlex kept it (a review measured
+    # the foreach form passing once the alias was split with shlex).
+    "alias-backslash": r"""git -c 'alias.p="pu\sh"' p origin HEAD""",
+    "foreach-alias-backslash": r"""git submodule foreach git -c 'alias.p="pu\sh"' p""",
+    # find's `{}` is whatever file it matched, so no git word is there to read.
+    "found-program": r"find /usr/bin -maxdepth 1 -name 'g[i]t' -exec {} push origin HEAD \;",
+    "found-program-gh": r"find /usr/bin -maxdepth 1 -name 'g[h]' -exec {} pr merge 1 \;",
+}
+ROUND1_UNREAD = {
+    # The first word resets what "$@" holds, so the quoted data is not what runs.
+    "foreach-set-reset": "git submodule foreach 'set -- push origin HEAD; git' x",
+}
+
+
+@pytest.mark.parametrize("command", [pytest.param(c, id=k) for k, c in ROUND1.items()])
+def test_round_one_spellings_are_refused(command, tmp_path):
+    result = _run(command, dispatched=False, cwd=tmp_path)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("command", [pytest.param(c, id=k) for k, c in ROUND1_UNREAD.items()])
+def test_a_reset_foreach_is_refused_as_unread(command, tmp_path):
+    result = _run(command, dispatched=False, cwd=tmp_path)
+    assert result.returncode == 2 and _UNREAD_MARK in result.stderr, result.stderr
+
+
+def test_a_found_program_without_a_gated_verb_is_not_refused(tmp_path):
+    result = _run(r"find . -name '*.sh' -exec {} --version \;", dispatched=False, cwd=tmp_path)
+    assert result.returncode != 2, result.stderr

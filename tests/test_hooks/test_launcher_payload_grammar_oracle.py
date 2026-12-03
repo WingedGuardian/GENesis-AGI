@@ -156,3 +156,25 @@ def test_a_form_the_program_rejects_is_not_opened(program, command, repo):
     assert MARK not in _real(command, repo), "the real program ran a form assumed rejected"
     segs, _ = sp.analyze_checked(command)
     assert not any(s.carried_by for s in segs)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['a b', '"pu\\sh"', '"a\\$b"', "'a\\sb'", 'a\\ b', 'a"b c"d', '"x\\"y"', "x ",
+     '"\\#"', "a#b", "''", '"open', "trail\\"],
+)
+def test_the_alias_splitter_matches_real_git(text, repo):
+    """`alias.zz=rev-parse --sq-quote <text>` makes git print, quoted, exactly the
+    words its own split_cmdline made of <text>; the parser's port must agree,
+    including refusing what git refuses."""
+    import shlex
+
+    p = subprocess.run(
+        ["git", "-c", f"alias.zz=rev-parse --sq-quote {text}", "zz"],
+        cwd=repo, capture_output=True, text=True, timeout=60, env=_env(repo),
+    )
+    mine = sp._git_split_cmdline(f"rev-parse --sq-quote {text}")
+    if p.returncode != 0:
+        assert mine is None, (text, p.stderr)
+    else:
+        assert mine is not None and mine[2:] == shlex.split(p.stdout), (text, p.stdout)
