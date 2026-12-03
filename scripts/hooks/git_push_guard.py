@@ -3568,6 +3568,59 @@ def _claim_text(body: str) -> str:
     return _INDENTED_CODE_RE.sub("", _QUOTED_LINE_RE.sub("", text)).replace("\u2019", "'")
 
 
+_WITHDRAWAL_RE = re.compile(
+    r"(?:^|[.!?][ \t\n]+)(?:agreed, )?"
+    r"(?:i (?:withdraw|retract|rescind)|i(?:'m| am) (?:withdrawing|retracting|rescinding)) "
+    r"(?:the|this|my) finding\.?\Z",
+    re.IGNORECASE,
+)
+_CR_WITHDRAWAL_TRAILER = re.compile(
+    r"\n\nThe planned [a-zA-Z0-9 -]+ test will help protect this behavior\.\Z"
+)
+_CR_WITHDRAWAL_RESULT = (
+    "\n<!-- <review_comment_withdrawn> -->\n\n"
+    "Review thread resolved.\n\n"
+    "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+    "<!-- This is an auto-generated reply by CodeRabbit -->"
+)
+
+
+def _explicit_withdrawal(
+    finding: dict, replies: list[dict], tampered: dict, *, coderabbit: bool
+) -> int | None:
+    """Read the latest direct same-reviewer reply for explicit withdrawal wording."""
+    latest = max(
+        (r for r in replies if r.get("login") == finding["login"] and type(r.get("id")) is int),
+        key=lambda r: r["id"],
+        default=None,
+    )
+    if latest is None or latest["id"] in tampered:
+        return None
+    body = latest.get("body")
+    if not isinstance(body, str):
+        return None
+    prose = body.replace("\r\n", "\n").replace("\r", "\n").replace("\u2019", "'").strip("\n")
+    marker = "<!-- coderabbit-ai-generated:v1 -->"
+    if coderabbit and prose.startswith(marker):
+        prose = prose.removeprefix(marker).strip("\n")
+        opening, sep, footer = prose.partition("\n---\n")
+        learning, result, trailing = ("\n" + footer).rstrip("\n").rpartition(_CR_WITHDRAWAL_RESULT)
+        if sep and result and not trailing:
+            learning = learning.strip("\n")
+            # Permit only the observed generated learning section before the
+            # withdrawal marker. Preserve any other prose for the full-message check.
+            if not learning or (
+                learning.startswith("<details>\n<summary>Learnings added</summary>\n")
+                and learning.endswith("\n</details>")
+                and len(re.findall(r"</?(?:details|summary)\b", learning, re.IGNORECASE)) == 4
+                and all(_cr_markup_mask(learning))
+            ):
+                prose = _CR_WITHDRAWAL_TRAILER.sub("", opening.rstrip())
+    if _claim_text(prose) != prose:
+        return None  # a quote, code or collapsed section cannot speak for the reviewer
+    return latest["id"] if _WITHDRAWAL_RE.search(prose.strip()) else None
+
+
 def _fix_claims(body: str) -> list[str]:
     """The commit ids a reply claims as fixes. Text a reader sees as a quote or as
     code, or does not see at all, claims nothing."""
@@ -4070,6 +4123,20 @@ def _foreign_editor(node: object, rest_id: object) -> str | None:
     return None
 
 
+class _WithdrawalAdvisory(NamedTuple):
+    score: float
+    threshold: float
+    other_floor_findings: int
+    links: tuple[tuple[int, int], ...]  # (finding id, withdrawal reply id)
+    manual: tuple[tuple[int, int], ...] = ()  # Devin reviewer and builder share the login
+
+
+class _InlineReportDetails(list[dict[str, int]]):
+    """The report's existing uncounted totals, with optional withdrawal evidence."""
+
+    withdrawal: _WithdrawalAdvisory | None = None
+
+
 def _check_inline_review_findings(
     pr_num: str,
     *,
@@ -4171,6 +4238,7 @@ def _check_inline_review_findings(
     # per scan).
     devin_logins = scanner_sets.get("devin-marker", frozenset())
     coderabbit_logins = scanner_sets.get("coderabbit-header", frozenset())
+    codex_logins = scanner_sets.get("codex-badge", frozenset())
     inline_review_logins = frozenset().union(
         *(scanner_sets.get(p, frozenset()) for p in _INLINE_REVIEW_PARSERS)
     )
@@ -4298,6 +4366,23 @@ def _check_inline_review_findings(
     for r in raw:
         if r.get("reply_to"):
             replies_to.setdefault(r.get("reply_to"), []).append(r)
+    report = uncounted_out if isinstance(uncounted_out, _InlineReportDetails) else None
+    withdrawals: list[tuple[int, int]] = []
+    manual_withdrawals: list[tuple[int, int]] = []
+
+    def _note_withdrawal(finding: dict) -> None:
+        if report is None or not complete:
+            return
+        finding_id = finding.get("id")
+        if type(finding_id) is int:
+            login = finding["login"]
+            reply_id = _explicit_withdrawal(
+                finding, replies_to.get(finding_id, []), tampered, coderabbit=login in coderabbit_logins
+            )
+            if reply_id is not None:
+                target = manual_withdrawals if login in devin_logins else withdrawals
+                target.append((finding_id, reply_id))
+
     used_ids = floor_accept_used if floor_accept_used is not None else set()
 
     def _floor_cleared(
@@ -4667,6 +4752,8 @@ def _check_inline_review_findings(
                     continue
                 devin_block.append(title)
                 scored_at.append(("DV", dv_path or ""))
+                if len(group_all) == 1:
+                    _note_withdrawal(best)
             else:
                 devin_minor.append(title)
                 scored_at.append(("DVm", dv_path or ""))
@@ -4684,7 +4771,8 @@ def _check_inline_review_findings(
             # ONE COMMENT CAN CARRY SEVERAL FINDINGS — see _cr_findings. Scoring
             # the comment rather than each finding undercounts, and a Major
             # bundled after a Minor disappears entirely.
-            for seg in _cr_findings(body):
+            segments = _cr_findings(body)
+            for seg in segments:
                 # Same engagement and doc-path treatment the Codex path gets
                 # below — otherwise the two reviewers are inconsistent for no
                 # stated reason, and a maintainer-accepted finding from one
@@ -4732,6 +4820,8 @@ def _check_inline_review_findings(
                     continue
                 cr_block.append(_coderabbit_title(seg))
                 scored_at.append(("CR", c.get("path") or ""))
+                if len(segments) == 1:
+                    _note_withdrawal(c)
             continue
         if parseable and _INLINE_P1_RE.search(body):
             p1_replied = c.get("id") in replied_to
@@ -4755,6 +4845,8 @@ def _check_inline_review_findings(
                 continue  # a verified fix, or the owner's sigil (#4933)
             p1.append(_inline_title(body))
             scored_at.append(("P1", c.get("path") or ""))
+            if login in codex_logins:
+                _note_withdrawal(c)
         elif parseable and _INLINE_P2_RE.search(body):
             if c.get("id") in replied_to:
                 continue  # thread engaged — maintainer consciously accepted the P2
@@ -5513,6 +5605,10 @@ def _check_inline_review_findings(
             file=sys.stderr,
         )
     floor_hits = len(p1) + len(cr_block) + len(devin_block) + len(tampered_block)
+    if report is not None and (withdrawals or manual_withdrawals):
+        report.withdrawal = _WithdrawalAdvisory(
+            score, threshold, floor_hits - len(withdrawals), tuple(withdrawals), tuple(manual_withdrawals)
+        )
     if floor_hits:
         listing = "\n".join(
             [f"  [P1] {t}" for t in p1[:5]]
@@ -19803,18 +19899,22 @@ def check_pr_report(
     # and the characterization suite locks report/enforcement agreement on the
     # VERDICT, not on the text, which is what makes an informational tail safe here
     # while a verdict flip would not be.
-    uncounted: list[dict[str, int]] = []
+    inline_details = _InlineReportDetails()
     floor_used: set[int] = set()
     floor_kwargs: dict = (
         {"floor_accept": floor_accept, "floor_accept_used": floor_used} if floor_accept else {}
     )
     blocked, msg = _check_inline_review_findings(
-        pr_num, repo=repo, uncounted_out=uncounted, head=verified_head or None, **floor_kwargs
+        pr_num,
+        repo=repo,
+        uncounted_out=inline_details,
+        head=verified_head or None,
+        **floor_kwargs,
     )
     inline_state = (
         "BLOCK — " + msg.splitlines()[0]
         if blocked
-        else "ok (P2s, if any, printed above)" + _uncounted_clause(uncounted)
+        else "ok (P2s, if any, printed above)" + _uncounted_clause(inline_details)
     )
     print(f"inline-findings: {inline_state}")
     if blocked:
@@ -19880,6 +19980,29 @@ def check_pr_report(
         print(f"rework         : could not check — {rw_head}")
     _print_gate_detail(rw_msg)
     failures += 1 if rw_state == REWORK_BLOCK else 0
+    if (advice := inline_details.withdrawal) is not None:
+        # Each of the three floor classes contributes 1.0 per finding.
+        adjusted = advice.score - len(advice.links)
+        print(
+            f"withdrawal-advisory: enforced score {advice.score:.1f}, "
+            f"score excluding explicit withdrawals {adjusted:.1f} "
+            f"(threshold {advice.threshold:.1f}, other floor findings {advice.other_floor_findings})"
+        )
+        target = _normalize_repo(repo) if repo else _derive_repo_from_cwd(os.getcwd())
+        root = f"https://github.com/{target}/pull/{pr_num}#discussion_r" if target else ""
+        for finding_id, reply_id in advice.links:
+            print(f"  Finding {root}{finding_id} · withdrawal reply {root}{reply_id}")
+        for finding_id, reply_id in advice.manual:
+            print(
+                f"  Finding {root}{finding_id} · check Devin reply {root}{reply_id} manually "
+                "(the reviewer and builder share the account)"
+            )
+        if advice.links and failures == 1 and advice.other_floor_findings == 0 and adjusted < advice.threshold:
+            ids = ",".join(str(finding_id) for finding_id, _ in advice.links)
+            print(
+                "  After checking the withdrawal against current code and GitHub's merge requirements, "
+                f"make the case for owner approval for # floor-accept={ids}."
+            )
     # Emit the actionable merge command ONLY when EVERY gate passed — printing it earlier
     # (right after codex-at-head) suggested a mergeable PR even when the scheduled or finding
     # gate below would block. Bound to the Codex-verified head (the TOCTOU pin).
