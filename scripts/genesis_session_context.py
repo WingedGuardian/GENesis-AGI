@@ -369,6 +369,71 @@ def _conversation_pointer(ipaths) -> str:
         "directly when conversation protocol matters."
     )
 
+def _steering_within(ipaths, fits) -> str | None:
+    """STEERING text that *fits*, keeping its structure and the NEWEST rules whole.
+
+    For a resolved STEERING that does not fit its part (#5175): the oldest
+    captured rules are left out first, behind one notice that names the local
+    file holding them. Kept whatever the size: every block of the shipped file
+    under an append layer, and every block with a structure line
+    (``paths.is_structure``: a heading, a note, a comment), which the steering
+    writer refuses in a rule. So under a replace layer, which carries the
+    shipped sections as its own text, a heading-less shipped block counts as a
+    rule. The one notice stands where the oldest left-out rule was, so rules
+    left out under a later hand-written heading carry no mark of their own.
+    The text is composed from one read of both layers through the resolver,
+    cut where the steering writer cuts rules.
+
+    The newest rule is never left out, so a single rule (or a hand-written file
+    with no separators) is returned as None and truncates as before. When the
+    text is still too long with every older rule left out, that text is returned
+    anyway, for the caller to truncate: shipped text, the notice and the newest
+    rule's start. None also when the resolver is older than this hook: the
+    caller then degrades the whole text as before.
+
+    Leaving out one more rule always shortens the text (a block and its
+    separator go; the notice grows by at most a digit and a plural), so the
+    fewest rules to leave out is found by bisection: a few joins, not one per
+    rule, whatever the rule count.
+    """
+    name = "STEERING.md"
+    try:
+        shipped, local = ipaths.read_layers(name, _IDENTITY_DIR)
+        full = ipaths.compose(name, shipped, local)
+        split, is_structure = ipaths.split_blocks, ipaths.is_structure
+    except (AttributeError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    if local is None or not full:
+        return None
+    blocks = split(full.strip())
+    # Under an append layer the shipped file's blocks come first and stay.
+    protected = 0 if ipaths.is_replace(local) or not shipped else len(split(shipped.strip()))
+    rules = [i for i, block in enumerate(blocks) if i >= protected and block.strip() and not is_structure(block)]
+    if len(rules) < 2:
+        return None
+    where = ipaths.local_path(name, _IDENTITY_DIR)
+
+    def without(dropped: int) -> str:
+        gone = set(rules[:dropped])
+        notice = (
+            f"\n_[{dropped} older captured steering rule{'s' if dropped != 1 else ''} "
+            f"(of {len(rules)}) not shown for size; read {where} for "
+            f"{'them' if dropped != 1 else 'it'}.]_\n"
+        )
+        kept = [notice if i == rules[0] else b for i, b in enumerate(blocks) if i not in gone or i == rules[0]]
+        return "\n---\n".join(kept).strip()
+
+    # The newest rule is never left out: with every older one gone and the text
+    # still too long, the caller's truncation keeps as much of it as fits.
+    lo, hi = 1, len(rules) - 1
+    if not fits(without(hi)):
+        return without(hi)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if fits(without(mid)) else (mid + 1, hi)
+    return without(lo)
+
+
 #: The tail a truncated identity file appends (see the truncation branch). Sized
 #: generously; only its LENGTH is used, as the reserve's floor (a notice naming a
 #: local layer as well is longer, and is reserved at its own length).
@@ -1091,6 +1156,13 @@ def _emit_body() -> tuple[str, str, str] | None:
                     pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
                     notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
+                    # Over its room, STEERING leaves out its OLDEST captured
+                    # rules, not the newest the end-cut would take (#5175).
+                    shorter=(
+                        (lambda fits, ip=_ipaths: _steering_within(ip, fits))
+                        if name == "STEERING.md"
+                        else None
+                    ),
                 )
                 first = False
 

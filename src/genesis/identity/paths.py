@@ -40,6 +40,10 @@ REPLACE_MARKER = "<!-- genesis: replace -->"
 #: A line that is this once stripped separates two blocks (two steering rules).
 SEPARATOR = "---"
 _LAYER_SEPARATOR = f"\n\n{SEPARATOR}\n\n"
+#: A line that could pass for file structure: a heading, an HTML comment (the
+#: replace marker is one), or a `_[` note like the resolver's own. The steering
+#: writer refuses a rule with one, so a block with one is never a captured rule.
+STRUCTURE_LINE = re.compile(r"^\s*(#|_\[)|<!--")
 
 
 def sources(name: str, identity_dir: Path) -> list[Path]:
@@ -180,6 +184,11 @@ def split_blocks(text: str) -> list[str]:
             current.append(line)
     blocks.append("\n".join(current))
     return blocks
+
+
+def is_structure(text: str) -> bool:
+    """Whether any line of *text* is a STRUCTURE_LINE."""
+    return any(STRUCTURE_LINE.search(line) for line in text.splitlines())
 
 
 def _replace_note(name: str) -> str:
