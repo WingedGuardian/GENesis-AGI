@@ -268,3 +268,28 @@ async def test_state_must_be_text_or_json_and_types_must_be_supported():
     with pytest.raises(ValueError, match="score"):
         await dc.decide_many("s", [dc.Ask("s", score)], backend=_backend(fake))
     assert fake.sent == []
+
+
+async def test_usage_is_recorded_to_cost_events_and_a_failed_write_never_raises():
+    import aiosqlite
+
+    from genesis.db.schema import create_all_tables
+
+    batch = dc.DecisionBatch(
+        decisions={}, model_version="jev-1.13.0", input_tokens=520, output_tokens=65
+    )
+    async with aiosqlite.connect(":memory:") as db:
+        await create_all_tables(db)
+        await dc.record_usage(db, batch, call_site="ruling_judge")
+        rows = await (
+            await db.execute(
+                "SELECT event_type, provider, model, input_tokens, output_tokens, cost_usd, cost_known FROM cost_events"
+            )
+        ).fetchall()
+    assert rows == [("api_call", "typesafe", "jev-1.13.0", 520, 65, 0.0, 0)]
+
+    class Broken:
+        async def execute(self, *_a, **_k):
+            raise RuntimeError("db down")
+
+    await dc.record_usage(Broken(), batch, call_site="ruling_judge")  # logged, not raised

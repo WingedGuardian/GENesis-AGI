@@ -213,6 +213,40 @@ class TypesafeBackend:
         await self.aclose()
 
 
+async def record_usage(db: Any, batch: DecisionBatch, *, call_site: str) -> None:
+    """Write one ``cost_events`` row for a decision request (observability only).
+
+    The provider reports tokens but no price, so the row carries the tokens
+    with ``cost_known=False``. A failed write is logged and never raised: cost
+    tracking must not stop the work it measures.
+    """
+    import uuid
+    from datetime import UTC, datetime
+
+    from genesis.db.crud import cost_events
+
+    try:
+        await cost_events.create(
+            db,
+            id=str(uuid.uuid4()),
+            event_type="api_call",
+            provider="typesafe",
+            model=batch.model_version,
+            input_tokens=batch.input_tokens,
+            output_tokens=batch.output_tokens,
+            cost_usd=0.0,
+            cost_known=False,
+            metadata={
+                "call_site": call_site,
+                "answers": len(batch.decisions),
+                "malformed": len(batch.malformed),
+            },
+            created_at=datetime.now(UTC).isoformat(),
+        )
+    except Exception as exc:  # noqa: BLE001 - observability must not fail the caller
+        logger.warning("decision usage not recorded (%s)", type(exc).__name__)
+
+
 def api_key() -> str | None:
     """The key from the environment, else from secrets.env; None when absent or unreadable."""
     key = os.environ.get(KEY_NAME, "").strip()
