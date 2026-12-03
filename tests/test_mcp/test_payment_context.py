@@ -42,6 +42,9 @@ CARD_REF = "card_" + "ab12" * 3
 # frozen-clock-ok: 3-year margin; the test expiry stays valid for any run shorter than that
 YEAR = datetime.now(UTC).year + 3
 CVC = "".join(secrets.choice(string.digits[1:]) for _ in range(3))
+# The negative URL case appends 9. Redraw the leading digit if that makes an expiry.
+if f"{CVC}9" == f"12{YEAR % 100:02d}":
+    CVC = secrets.choice(string.digits[2:]) + CVC[1:]
 NAME = "Zq" + "".join(secrets.choice(string.ascii_lowercase) for _ in range(8))
 POSTAL = "Q" + "".join(secrets.choice(string.digits) for _ in range(4)) + "X"
 EMAIL = "zq" + "".join(secrets.choice(string.ascii_lowercase) for _ in range(6)) + "@example.org"
@@ -2406,7 +2409,7 @@ def test_the_url_guard_blocks_every_typed_value_as_a_whole_parameter(url):
 @pytest.mark.parametrize(
     "url",
     [
-        f"{SHOPX}?qty={CVC}99",  # five digits cannot equal the CVC or compact expiry
+        f"{SHOPX}?qty={CVC}9",  # the CVC inside a longer value: not equal
         f"{SHOPX}?qty=9{CVC}",
         f"{SHOPX}?order={CVC}{CVC}",
         f"https://shop.example.com/a{CVC}b/x",
