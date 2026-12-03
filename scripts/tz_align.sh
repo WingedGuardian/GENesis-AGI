@@ -88,6 +88,9 @@ elif last.get("error") == "denied":
     print("denied")
 elif last.get("ok") is True and last.get("container") in ("set", "unchanged", "no-incus"):
     print("ok changed=%s container=%s" % (str(last.get("changed")).lower(), last["container"]))
+elif last.get("ok") is True and last.get("container") == "failed":
+    # ok means the host leg succeeded: its move is confirmed whatever the container did.
+    print("hostonly changed=%s container=failed" % str(last.get("changed")).lower())
 else:
     print("failed")
 '
@@ -126,15 +129,23 @@ apply_zone() {
     rc=$?
     # The reply goes in on stdin, which has no size limit (a single argv word does).
     verdict="$(printf '%s' "$resp" | "$VENV_PY" -c "$VERDICT_PY")" || verdict="nojson"
+    # A confirmed host move starts the cooldown whatever the container leg did,
+    # so a failing container clock cannot let the host be moved again at once.
     case "$verdict" in
-        ok\ *)
-            log "host and container clocks at $zone (${verdict#ok })"
+        ok\ *|hostonly\ *)
             if [[ "$verdict" == *"changed=true"* ]]; then
                 mkdir -p "$(dirname "$LAST_MOVE")" 2>/dev/null || true
                 printf '%s %s\n' "$(date +%s)" "$zone" > "$LAST_MOVE.tmp" \
                     && mv -f "$LAST_MOVE.tmp" "$LAST_MOVE"
-            fi
+            fi ;;
+    esac
+    case "$verdict" in
+        ok\ *)
+            log "host and container clocks at $zone (${verdict#ok })"
             return 0 ;;
+        hostonly\ *)
+            log "could not set the clocks to $zone: the host clock is set (${verdict#hostonly }), the container clock is not"
+            return 3 ;;
         denied)
             log "the host gateway predates set-timezone — clocks left alone until it is updated"
             return 0 ;;

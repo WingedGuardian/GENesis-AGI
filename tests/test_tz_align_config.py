@@ -62,6 +62,15 @@ def test_effective_mode(cfg_file, body, mode):
     assert tza.effective_mode() == mode
 
 
+def test_a_dangling_base_config_link_reads_as_off(cfg_file):
+    """A base config that is a broken symlink is damage, not absence: the
+    owner's linked ``mode: off`` that went missing must not read as live."""
+    cfg_file.symlink_to(cfg_file.parent / "gone.yaml")
+    assert not cfg_file.exists() and cfg_file.is_symlink()
+    assert tza.effective_mode() == "off"
+    assert tza.load_config()["mode"] == "off"
+
+
 def test_the_kill_switch_forces_off(cfg_file, monkeypatch):
     cfg_file.write_text("mode: live\n")
     monkeypatch.setenv("GENESIS_TZ_ALIGN_DISABLED", "1")

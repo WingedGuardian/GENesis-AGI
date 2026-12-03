@@ -49,7 +49,10 @@ def _read() -> dict[str, Any] | None:
     path = _base_path()
     base: dict[str, Any] = {}
     try:
-        if path.exists():
+        # A dangling symlink reports exists() False, but it is a file that is
+        # there and cannot be read (a linked `mode: off` gone missing), so it
+        # reads as damaged, never as absent.
+        if path.exists() or path.is_symlink():
             loaded = yaml.safe_load(path.read_text())
             if loaded is not None and not isinstance(loaded, dict):
                 raise ValueError(f"{path} is not a mapping")

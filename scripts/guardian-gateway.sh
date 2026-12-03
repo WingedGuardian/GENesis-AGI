@@ -1119,7 +1119,8 @@ PYEOF
         _TZ_CT=""
         _tz_yaml="${HOME}/.local/share/genesis-guardian/config/guardian.yaml"
         if [ -f "$_tz_yaml" ]; then
-            _TZ_CT="$(awk -F':' '/^container_name:/ {sub(/^[^:]*:/,""); gsub(/[" '"'"']/,""); print; exit}' "$_tz_yaml" 2>/dev/null)" || _TZ_CT=""
+            # A trailing "# comment" is YAML, not part of the name: drop it first.
+            _TZ_CT="$(awk -F':' '/^container_name:/ {sub(/^[^:]*:/,""); sub(/[ \t]+#.*$/,""); gsub(/[" '"'"']/,""); print; exit}' "$_tz_yaml" 2>/dev/null)" || _TZ_CT=""
         fi
         _TZ_CT="${_TZ_CT:-genesis}"
         _tz_ct_zone() {
@@ -1151,7 +1152,8 @@ PYEOF
         # Read-only: print the host body-schema JSON (system identity, storage
         # pool, virtualization stack + this container's limits.*). Consumed by
         # the container's infra_profile host-plane collector. No mutation, no
-        # secrets, no sudo.
+        # secrets. One read-only `sudo -n cat` of the container cgroup's io.max
+        # (cgroup_ops.read_io_max); -n never waits for a password.
         INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
         VENV_PY="$INSTALL_DIR/.venv/bin/python"
         if [ ! -x "$VENV_PY" ]; then

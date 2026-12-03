@@ -429,7 +429,7 @@ def test_a_guard_still_blocks_when_the_helper_is_absent(tmp_path):
     guard = _HOOKS / "protected_paths_guard.py"
     sandbox = tmp_path / "hooks"
     sandbox.mkdir()
-    for name in ("hook_input.py", "shell_parse.py", guard.name):
+    for name in ("hook_input.py", "shell_parse.py", "shell_words.py", guard.name):
         (sandbox / name).write_text((_HOOKS / name).read_text())
     # discarded_write.py deliberately NOT copied.
     # Derived from the guard's own _PROTECTED_RELATIVE joined to THIS install's

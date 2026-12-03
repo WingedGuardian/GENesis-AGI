@@ -552,6 +552,9 @@ const SITE_META = {
     'voice_conversation': { name: 'Voice', category: 'core' },
     'judge': { name: 'Eval Judge', category: 'assessment' },
     'contribution_gate': { name: 'Contrib Gate', category: 'assessment' },
+    'resume_done_judge_a': { name: 'Done Judge A', category: 'assessment' },
+    'resume_done_judge_b': { name: 'Done Judge B', category: 'assessment' },
+    'resume_done_auditor': { name: 'Done Auditor', category: 'assessment' },
 };
 
 // Category colors (used in detail panel category badge)
@@ -2139,8 +2142,9 @@ const SUBSYSTEM_GROUPS = {
     },
     evaluation: {
         name: 'Evaluation', domId: 'sub-evaluation',
-        desc: 'Judging and gating \u2014 the eval judge and the upstream-contribution gate',
-        sites: ['judge', 'contribution_gate'],
+        desc: 'Judging and gating \u2014 the eval judge, the upstream-contribution gate, and the /resume done-marker judges and auditor',
+        sites: ['judge', 'contribution_gate', 'resume_done_judge_a', 'resume_done_judge_b',
+                'resume_done_auditor'],
     },
 };
 

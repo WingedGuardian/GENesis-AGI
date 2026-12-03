@@ -422,6 +422,29 @@ def test_only_a_real_host_move_is_stamped(tmp_path, changed, stamped):
         assert zone == "Europe/Paris" and abs(int(at) - time.time()) < 60
 
 
+@pytest.mark.parametrize("changed,stamped", [(True, True), (False, False)])
+def test_a_host_move_is_stamped_even_when_the_container_failed(tmp_path, changed, stamped):
+    """ok:true means the host leg succeeded: a confirmed host move starts the
+    cooldown whatever the container did, and the container failure still fails
+    the unit."""
+    h = Harness(tmp_path)
+    h.zone("Europe/Paris")
+    h.gateway(_ok(container="failed", changed=changed))
+    proc = h.run()
+    assert proc.returncode == 3, proc.stdout
+    assert "container clock" in proc.stdout
+    p = h.root / ".genesis" / "state" / "tz_align_last_move"
+    assert p.exists() is stamped
+    if stamped:
+        at, zone = p.read_text().split()
+        assert zone == "Europe/Paris" and abs(int(at) - time.time()) < 60
+        # The next run, to another zone, waits out the cooldown.
+        h.zone("Asia/Tokyo")
+        proc = h.run()
+        assert proc.returncode == 0 and "60-min cooldown" in proc.stdout
+        assert len(h.ssh_calls()) == 1
+
+
 def test_the_cooldown_is_for_the_host_only(tmp_path):
     h = Harness(tmp_path, guardian=False)
     h.zone("Europe/Paris")
