@@ -777,3 +777,20 @@ def test_redacts_value_on_line_after_is_colon_label(sep):
     assert "hunter2here" not in redacted
     assert found
     assert scan_outbound(redacted).safe
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password is: "password:\nhunter2hunter2"',
+        "password is= password:\nhunter2hunter2",
+        'password is= "password:\nhunter2hunter2"',
+        "password is= password is= hunter2hunter2",
+    ],
+)
+def test_redacts_nested_label_after_is_separator(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    redacted, found = redact_credentials(text)
+    assert "hunter2hunter2" not in redacted
+    assert found
