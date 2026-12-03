@@ -2406,7 +2406,7 @@ def test_the_url_guard_blocks_every_typed_value_as_a_whole_parameter(url):
 @pytest.mark.parametrize(
     "url",
     [
-        f"{SHOPX}?qty={CVC}9",  # the CVC inside a longer value: not equal
+        f"{SHOPX}?qty={CVC}99",  # five digits cannot equal the CVC or compact expiry
         f"{SHOPX}?qty=9{CVC}",
         f"{SHOPX}?order={CVC}{CVC}",
         f"https://shop.example.com/a{CVC}b/x",
