@@ -371,18 +371,26 @@ def redact_credentials(content: str) -> tuple[str, list[str]]:
 
 
 # Wider than the location detectors above, for text leaving this machine: a user
-# directory keeps no part of its user name, and private addresses beyond RFC 1918
-# (loopback, carrier-grade NAT as used by Tailscale, IPv6 unique-local, *.ts.net
-# names) are replaced too, as is an email address. The detectors keep their own
-# (narrower) shapes, which other callers rely on.
+# directory keeps no part of its user name; private addresses beyond RFC 1918
+# (loopback, link-local, carrier-grade NAT as used by Tailscale, IPv6
+# unique-local) and private-network names (.ts.net, .local, .internal,
+# .home.arpa, .lan) are replaced too, as are email addresses. Names and IPv6 are
+# matched case-insensitively. The detectors above keep their own (narrower)
+# shapes, which other callers rely on.
 _LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("email", re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")),
+    ("email", re.compile(r"(?i)\b[\w.+-]+@(?:[\w-]+(?:\.[\w-]+)+|localhost)\b")),
     ("home_path", re.compile(r"(?:/home/|/Users/)[^/\s'\"`]+|/root\b|~/\.genesis\b")),
-    ("home_path", re.compile(r"(?i)\b[A-Z]:\\Users\\[^\\\s'\"]+")),
-    ("private_host", re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.ts\.net\b")),
+    ("home_path", re.compile(r"(?i)[a-z]:\\Users\\[^\\'\"\r\n]+")),
+    (
+        "private_host",
+        re.compile(r"(?i)\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|internal|home\.arpa|lan)\b"),
+    ),
     ("private_ip", re.compile(r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
+    ("private_ip", re.compile(r"\b169\.254\.\d{1,3}\.\d{1,3}\b")),
     ("private_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-    ("private_ip", re.compile(r"(?i)\bfd[0-9a-f]{2}:[0-9a-f:]*[0-9a-f]\b")),
+    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f:]*[0-9a-f]\b")),
+    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f:]*[0-9a-f]\b")),
+    ("private_ip", re.compile(r"(?<![\w:])::1(?![\w:])")),
 )
 
 
@@ -395,6 +403,14 @@ def redact_locations(content: str) -> str:
     for name in sorted(LOCATION_FINDINGS):
         content = _DETECTORS[name].sub(f"[location:{name}]", content)
     return content
+
+
+def scan_leaving(content: str) -> set[str]:
+    """The ``_LEAVING_LOCATIONS`` kinds still present in ``content``, in the same
+    two control-normalised views ``scan_outbound_normalised`` uses: the backstop
+    for ``redact_locations``, so a shape it missed withholds rather than leaks."""
+    views = {content, _invisible_replaced(content, ""), _invisible_replaced(content, " ")}
+    return {name for name, pattern in _LEAVING_LOCATIONS for v in views if pattern.search(v)}
 
 
 def _cut_assignments(content: str) -> tuple[str, list[str]]:

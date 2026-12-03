@@ -786,3 +786,39 @@ def test_redact_locations_keeps_ordinary_numbers():
 
     text = "PR #5303, version 1.13.0, public 1.2.3.4"
     assert redact_locations(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BOX.TAIL1234.TS.NET",
+        "box.Tail1234.Ts.Net",
+        "printer.local",
+        "nas.home.arpa",
+        "db.internal",
+        "router.lan",
+        "C:\\Users\\Alice Smith\\proj",
+        "XC:\\Users\\bob",
+        "::1",
+        "fe80::1",
+        "169.254.1.1",
+        "fc00::1",
+        "bob@localhost",
+    ],
+)
+def test_wider_locations_never_survive(text):
+    from genesis.security.output_scanner import redact_locations, scan_leaving
+
+    out = redact_locations(f"see {text} here")
+    assert "[location:" in out and not scan_leaving(out)
+    for part in ("Smith", "tail1234", "bob", "printer", "nas", "router", "fe80", "fc00"):
+        if part.lower() in text.lower():
+            assert part.lower() not in out.lower()
+
+
+def test_scan_leaving_sees_through_invisible_characters():
+    from genesis.security.output_scanner import scan_leaving
+
+    assert scan_leaving("box.tail1234\u200b.ts.net")
+    assert scan_leaving("100\u200b.64.1.2")
+    assert not scan_leaving("PR #5303, version 1.13.0, public 1.2.3.4, fd:12::1")

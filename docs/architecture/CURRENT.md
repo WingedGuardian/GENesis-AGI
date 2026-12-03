@@ -696,12 +696,14 @@ stamp under `~/.genesis/session_awareness/`; the worker runs
 `genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
 dispatched sessions. Each run scrubs every candidate through one fail-closed
 egress function (known secret values, the shared credential scrubber, location
-placeholders, a final scan; nothing is sent when the known values or the scrubber
-fail to load, and a row with any other finding is stored `skipped_secret`), asks
+and email placeholders backed by a final scan of the same table, and a credential
+scan; nothing is sent when the known values or the scrubber fail to load, a row
+with any other finding is stored `skipped_secret`, and text that cannot be encoded
+is never sent), asks
 the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the
 shared headless runner) for a one-sentence restatement that must not copy the
 owner's free text. Verdicts go to `ruling_verdicts` (one row per source item,
-per-stage state, attempts, `judge_version`); a provider-wide fault never uses an
+per-stage state, attempts, `judge_version`; SQL in `db/crud/ruling_verdicts.py`); answers are stored as they land, and a provider-wide fault never uses an
 attempt. Batch sizes and limits live in the module docstring. Nothing reads
 verdicts as rulings; per-anchor scope stays `not_run` until PR 3a-3. Levers:
 `config/ruling_judge.yaml` (`mode: off | shadow`) and

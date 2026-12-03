@@ -57,6 +57,9 @@ class FakeClient:
         )
 
     async def system_one(self, *, state, questions):
+        from typesafe_sdk._core.json import serialize
+
+        serialize({"state": state})  # the SDK's own body encoder: raises as the real one does
         self.sent.append(state)
         if self.exc:
             raise self.exc
@@ -72,6 +75,7 @@ def _haiku(monkeypatch, sentence="Release work waits for a green CI run.", statu
     calls = []
 
     async def fake(prompt, **kw):
+        prompt.encode()  # the headless runner encodes the prompt for stdin
         calls.append(prompt)
         if status != "ok":
             return {"status": status}
@@ -466,16 +470,19 @@ async def test_captured_text_cannot_forge_another_items_block(db, egress, monkey
 
 
 async def test_a_row_that_cannot_be_encoded_never_stops_the_run(db, egress, monkeypatch):
-    _haiku(monkeypatch)
-    await _candidate(db, "good")
-    await _candidate(db, "bad")
+    calls = _haiku(monkeypatch)
+    await _candidate(db, "bad", asked="2026-12-01T00:00:00Z")  # newest: first in line
+    await _candidate(db, "good", asked="2026-11-01T00:00:00Z")
     await db.execute(
-        "UPDATE ruling_candidates SET chosen_json = ? WHERE id = 'bad'", ('["\\ud800"]',)
+        "UPDATE ruling_candidates SET options_json = ? WHERE id = 'bad'",
+        ('[{"label": "Yes", "description": "a \\ud83d b"}]',),
     )
     await db.commit()
-    await _judge(db, egress, FakeClient())
+    client = FakeClient()
+    await _judge(db, egress, client)
     verdicts = await _verdicts(db)
-    assert set(verdicts) == {"bad", "good"} and verdicts["good"]["status"] == "done"
+    assert verdicts["bad"]["status"] == "failed" and verdicts["good"]["status"] == "done"
+    assert len(client.sent) == 1 and len(calls) == 1  # only the good row went out
 
 
 async def test_judge_batch_itself_refuses_without_the_known_values(db, monkeypatch):
@@ -504,3 +511,111 @@ async def test_an_unreadable_haiku_reply_uses_no_attempt(db, egress, monkeypatch
     await _judge(db, egress, FakeClient())
     v = (await _verdicts(db))["c1"]
     assert (v["stage_jev"], v["stage_haiku"], v["attempts"]) == ("done", "not_run", 0)
+
+
+# --- review round 1 (Codex, CodeRabbit, GLM, class audit) ------------------------
+
+
+async def test_text_is_sent_exactly_as_the_scrub_returned_it(db, egress, monkeypatch):
+    calls = _haiku(monkeypatch)
+    split_ip = "host at 10.0.<external-content>0.5 and box.tail1234.ts.<external-content>net"
+    await _candidate(db, "c1", free=split_ip)
+    client = FakeClient()
+    await _judge(db, egress, client)
+    for sent in (client.sent[0], calls[0]):
+        assert "10.0.0.5" not in sent and "tail1234" not in sent
+
+
+async def test_a_location_split_by_an_invisible_character_is_withheld(db, egress, monkeypatch):
+    calls = _haiku(monkeypatch)
+    await _candidate(db, "c1", free="ping box.tail1234\u200b.ts.net or 100\u200b.64.1.2")
+    client = FakeClient()
+    await _judge(db, egress, client)
+    assert (await _verdicts(db))["c1"]["status"] == "skipped_secret"
+    assert client.sent == [] and calls == []
+
+
+async def test_haiku_stops_at_its_first_failed_call(db, egress, monkeypatch):
+    calls = _haiku(monkeypatch, status="timeout")
+    for i in range(rj.HAIKU_BATCH + 5):  # two batches' worth
+        await _candidate(db, f"c{i:02d}")
+    await _judge(db, egress, FakeClient())
+    assert len(calls) == 1
+
+
+async def test_each_haiku_batch_is_stored_before_the_next_call(db, egress, monkeypatch):
+    seen = []
+
+    async def fake(prompt, **kw):
+        seen.append(
+            (await (await db.execute(
+                "SELECT count(*) FROM ruling_verdicts WHERE stage_haiku = 'done'"
+            )).fetchone())[0]
+        )  # fmt: skip
+        ids = re.findall(r'^<item-[0-9a-f]{16} id="(r\d+)">$', prompt, re.M)
+        result = json.dumps({"sentences": {i: "A sentence." for i in ids}})
+        return {"status": "ok", "stdout": json.dumps({"result": result}), "served_model": "h"}
+
+    monkeypatch.setattr("genesis.session_awareness.headless.run_headless_json", fake)
+    for i in range(rj.HAIKU_BATCH + 5):
+        await _candidate(db, f"c{i:02d}")
+    await _judge(db, egress, FakeClient())
+    assert seen == [0, rj.HAIKU_BATCH]  # batch 1 was in the database when batch 2 went out
+
+
+async def test_each_decision_answer_is_stored_as_it_lands(db, egress, monkeypatch):
+    _haiku(monkeypatch)
+    monkeypatch.setattr(rj, "JEV_IN_FLIGHT", 1)
+    seen = []
+
+    class Counting(FakeClient):
+        async def system_one(self, *, state, questions):
+            seen.append(
+                (await (await db.execute(
+                    "SELECT count(*) FROM ruling_verdicts WHERE stage_jev = 'done'"
+                )).fetchone())[0]
+            )  # fmt: skip
+            return await super().system_one(state=state, questions=questions)
+
+    for i in range(3):
+        await _candidate(db, f"c{i}")
+    await _judge(db, egress, Counting())
+    # Each answer is stored as it lands, before the run ends: the first is in the
+    # database by the time the last request goes out.
+    assert seen[0] == 0 and seen[-1] >= 1
+
+
+def test_the_rendering_is_pinned_to_its_version():
+    row = {
+        "header": "Ship",
+        "question": "Ship it?",
+        "options_json": json.dumps([{"label": "Yes", "description": "ship now"}]),
+        "chosen_json": json.dumps(["Yes"]),
+        "free_text": "after CI",
+        "notes_json": json.dumps({"notes": "tell me"}),
+    }
+    # Changing state_text changes what the models judge: bump RENDER_REV with it.
+    assert rj.RENDER_REV == "1"
+    assert rj.state_text(row) == (
+        "Topic: Ship\nQuestion the assistant asked: Ship it?\n- option Yes: ship now\n"
+        "Owner chose: Yes\nOwner wrote: after CI\nOwner's note: tell me"
+    )
+
+
+def test_a_rendering_change_changes_the_judge_version(monkeypatch):
+    base = rj.judge_version(SPECS)
+    monkeypatch.setattr(rj, "RENDER_REV", "2")
+    assert rj.judge_version(SPECS) != base
+
+
+async def test_an_unencodable_model_sentence_is_refused_not_stored(db, egress, monkeypatch):
+    async def fake(prompt, **kw):
+        ids = re.findall(r'^<item-[0-9a-f]{16} id="(r\d+)">$', prompt, re.M)
+        result = '{"sentences": {' + ", ".join(f'"{i}": "bad \\ud83d end"' for i in ids) + "}}"
+        return {"status": "ok", "stdout": json.dumps({"result": result}), "served_model": "h"}
+
+    monkeypatch.setattr("genesis.session_awareness.headless.run_headless_json", fake)
+    await _candidate(db, "c1")
+    counts = await _judge(db, egress, FakeClient())
+    v = (await _verdicts(db))["c1"]
+    assert v["restatement"] is None and v["attempts"] == 1 and counts["incomplete"] == 1

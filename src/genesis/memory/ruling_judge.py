@@ -40,12 +40,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import aiosqlite
 import yaml
 
 logger = logging.getLogger(__name__)
 
 JUDGE_REV = "1"
+#: Bump with any change to ``state_text``'s output (a golden test pins it).
+RENDER_REV = "1"
 BATCH = 50
 JEV_IN_FLIGHT = 4
 HAIKU_BATCH = 20
@@ -130,10 +131,18 @@ class _Egress:
             LOCATION_FINDINGS,
             redact_locations,
             scan_diagnostic_controls,
+            scan_leaving,
             scan_outbound_normalised,
         )
+        from genesis.security.sanitizer import strip_boundary_markers
 
         try:
+            # Text that cannot be encoded can never be sent, and would break the
+            # request body for every other item in it: refuse it here.
+            text.encode("utf-8")
+            # Markers are removed first, so nothing rewrites the text after the scrub:
+            # what is sent is exactly what this returns.
+            text = strip_boundary_markers(text)
             # Redaction can erase the prefix that marks a control-split secret.
             if scan_diagnostic_controls(text) - LOCATION_FINDINGS:
                 return None
@@ -141,14 +150,18 @@ class _Egress:
             if failed or scrubbed is None:
                 return None
             scrubbed = redact_locations(scrubbed)
-            return None if scan_outbound_normalised(scrubbed) else scrubbed
+            # Any credential finding, or any location the redaction missed (in the
+            # control-normalised views too), withholds the text.
+            if scan_outbound_normalised(scrubbed) or scan_leaving(scrubbed):
+                return None
+            return scrubbed
         except Exception as exc:  # the type only: a message could carry the text
             logger.warning("ruling_judge: scrub failed (%s); text withheld", type(exc).__name__)
             return None
 
 
 def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _strings(value: Any) -> list[str]:
@@ -175,8 +188,11 @@ def state_text(row: dict) -> str:
 
 
 def judge_version(specs: dict) -> str:
-    """Changes when the question wording, its options or the Haiku prompt change."""
-    parts = [JUDGE_REV, _HAIKU_PROMPT]
+    """Changes when what decides a verdict changes: the question wording and options,
+    the Haiku prompt, how a candidate is rendered (``RENDER_REV``) and the copy rule.
+    A change to the scrub alone does not re-judge finished rows; it re-checks the
+    rows it withheld (``scrub_stamp``)."""
+    parts = [JUDGE_REV, RENDER_REV, str(COPY_RUN_WORDS), _HAIKU_PROMPT]
     for name in (_KIND, _SESSION):
         spec = specs[name]
         parts.append(spec.instructions)
@@ -209,54 +225,6 @@ def parse_sentences(stdout_text: str, ids: set[str]) -> dict[str, str]:
     if not isinstance(found, dict):
         return {}
     return {k: v.strip() for k, v in found.items() if k in ids and isinstance(v, str)}
-
-
-_FROM = """
-SELECT c.*, v.judge_version AS v_version, v.status AS v_status, v.stage_jev, v.stage_haiku,
-       v.attempts, v.jev_kind, v.kind_probs_json, v.kind_confidence, v.session_only,
-       v.restatement, v.jev_model, v.haiku_model, v.scrub_stamp
-FROM ruling_candidates c
-LEFT JOIN ruling_verdicts v ON v.source_kind = 'structured' AND v.source_id = c.id
-"""
-#: Items a stage still owes, least recently tried first, at most RETRY_SHARE a run:
-#: a lasting outage of one stage cannot hold the backlog behind the same rows.
-_SELECT_RETRY = (
-    _FROM
-    + """
-WHERE v.status = 'incomplete' AND v.judge_version = :version
-ORDER BY v.judged_at ASC
-LIMIT :limit
-"""
-)
-_SELECT_NEW = (
-    _FROM
-    + """
-WHERE v.source_id IS NULL
-   OR v.judge_version != :version
-   OR (v.status = 'skipped_secret' AND COALESCE(v.scrub_stamp, '') != :stamp)
-ORDER BY c.source = 'hook' DESC, COALESCE(c.asked_at, c.captured_at) DESC
-LIMIT :limit
-"""
-)
-
-_UPSERT = """
-INSERT INTO ruling_verdicts (
-    source_kind, source_id, judge_version, source_hash, scrub_stamp, status,
-    stage_jev, stage_haiku, jev_kind, kind_probs_json, kind_confidence, session_only,
-    restatement, jev_model, haiku_model, attempts, judged_at)
-VALUES (:source_kind, :source_id, :judge_version, :source_hash, :scrub_stamp, :status,
-    :stage_jev, :stage_haiku, :jev_kind, :kind_probs_json, :kind_confidence, :session_only,
-    :restatement, :jev_model, :haiku_model, :attempts, :judged_at)
-ON CONFLICT (source_kind, source_id) DO UPDATE SET
-    judge_version = excluded.judge_version, source_hash = excluded.source_hash,
-    scrub_stamp = excluded.scrub_stamp, status = excluded.status,
-    stage_jev = excluded.stage_jev, stage_haiku = excluded.stage_haiku,
-    jev_kind = excluded.jev_kind, kind_probs_json = excluded.kind_probs_json,
-    kind_confidence = excluded.kind_confidence, session_only = excluded.session_only,
-    restatement = excluded.restatement, jev_model = excluded.jev_model,
-    haiku_model = excluded.haiku_model, attempts = excluded.attempts,
-    judged_at = excluded.judged_at
-"""
 
 
 def _carry(row: dict, version: str) -> dict:
@@ -321,33 +289,31 @@ def _apply_jev(v: dict, result: Any) -> None:
     )
 
 
-async def _ask_haiku(items: list[dict], egress: _Egress) -> None:
-    """Fill ``restatement`` for each item, in batches; a failed call leaves stage not_run."""
-    from genesis.security.sanitizer import strip_boundary_markers
+async def _ask_haiku(items: list[dict], egress: _Egress, persist: Any) -> None:
+    """Fill ``restatement`` in batches, storing each batch as it lands. The first
+    failed or unreadable call ends the stage for this run: its items wait."""
     from genesis.session_awareness.headless import HEADLESS_JUDGE_MODEL, run_headless_json
 
     for start in range(0, len(items), HAIKU_BATCH):
         batch = items[start : start + HAIKU_BATCH]
         ids = {f"r{i}": item for i, item in enumerate(batch, start=1)}
         # A random tag per call: captured text cannot close its own block and
-        # open another item's, because it cannot know the tag.
+        # open another item's, because it cannot know the tag. The text inside is
+        # exactly what the scrub returned.
         tag = f"item-{secrets.token_hex(8)}"
-        blocks = [
-            f'<{tag} id="{rid}">\n{strip_boundary_markers(item["sent"]).replace(tag, "")}\n</{tag}>'
-            for rid, item in ids.items()
-        ]
+        blocks = [f'<{tag} id="{rid}">\n{item["sent"]}\n</{tag}>' for rid, item in ids.items()]
         reply = await run_headless_json(
             _HAIKU_PROMPT.replace("<item>", f"<{tag}>") + "\n".join(blocks),
             model=HEADLESS_JUDGE_MODEL,
             timeout_s=HAIKU_TIMEOUT_S,
         )
         if reply.get("status") != "ok":
-            logger.warning("ruling_judge: Haiku call %s", reply.get("status"))
-            continue  # outage: these items wait, no attempt used
+            logger.warning("ruling_judge: Haiku call %s; stage ends", reply.get("status"))
+            return  # outage: these and later items wait, no attempt used
         found = parse_sentences(reply["stdout"], set(ids))
         if not found:  # no readable reply at all: a model-level fault, like an outage
-            logger.warning("ruling_judge: Haiku reply unreadable; items wait")
-            continue
+            logger.warning("ruling_judge: Haiku reply unreadable; stage ends")
+            return
         for rid, item in ids.items():
             v, sentence = item["v"], found.get(rid)
             clean = egress.clean(sentence) if sentence else sentence
@@ -355,6 +321,7 @@ async def _ask_haiku(items: list[dict], egress: _Egress) -> None:
                 v["attempts"] += 1
                 continue
             v.update(stage_haiku="done", restatement=clean, haiku_model=reply.get("served_model"))
+        await persist(batch)
 
 
 def _finish(v: dict) -> str:
@@ -369,16 +336,22 @@ def _status(item: dict) -> str:
     return "skipped_secret" if item["sent"] is None else _finish(item["v"])
 
 
+_EMPTY = dict.fromkeys(
+    ("jev_kind", "kind_probs_json", "kind_confidence", "session_only", "restatement",
+     "jev_model", "haiku_model"),
+)  # fmt: skip
+
+
 async def _store(db: Any, items: list[dict], version: str, stamp: str) -> None:
-    """Upsert every item's verdict as it stands; called after each stage."""
+    """Upsert each item's verdict as it stands, then commit."""
+    from genesis.db.crud import ruling_verdicts
+
     now = datetime.now(UTC).isoformat()
     for item in items:
-        await db.execute(
-            _UPSERT,
+        await ruling_verdicts.upsert(
+            db,
             {
-                "jev_kind": None, "kind_probs_json": None, "kind_confidence": None,
-                "session_only": None, "restatement": None, "jev_model": None,
-                "haiku_model": None,
+                **_EMPTY,
                 **item["v"],
                 "source_kind": SOURCE, "source_id": item["row"]["id"],
                 "judge_version": version, "source_hash": item["hash"],
@@ -389,34 +362,49 @@ async def _store(db: Any, items: list[dict], version: str, stamp: str) -> None:
 
 
 async def judge_batch(db: Any, specs: dict, backend: Any, egress: _Egress) -> dict:
-    """Judge up to ``BATCH`` candidates; returns counts. Writes only ``ruling_verdicts``."""
+    """Judge up to ``BATCH`` candidates; returns counts. Writes only ``ruling_verdicts``.
+
+    The unit of storage is the unit of spend: each decision-model answer and each
+    Haiku batch is stored as it lands, so a killed run re-buys nothing it finished.
+    """
+    from genesis.db.crud import ruling_verdicts
+
     if not egress.ready:
         return {"selected": 0, "scrub_unavailable": True}
     version = judge_version(specs)
-    params = {"version": version, "stamp": egress.stamp}
-    retry = await (await db.execute(_SELECT_RETRY, {**params, "limit": RETRY_SHARE})).fetchall()
-    new = await (await db.execute(_SELECT_NEW, {**params, "limit": BATCH - len(retry)})).fetchall()
+    rows = await ruling_verdicts.select_due(
+        db, version=version, stamp=egress.stamp, retry_limit=RETRY_SHARE, batch_limit=BATCH
+    )
     items = []
-    for row in [dict(r) for r in [*retry, *new]]:
+    for row in rows:
         item = {"row": row, "v": _carry(row, version), "free": row.get("free_text"), "bad": False}
         try:
             text = state_text(row)
+            # Encodable or not sent at all: an unencodable item is refused here,
+            # inside its own boundary, never inside a shared request.
             item.update(hash=_digest(text), sent=egress.clean(text))
         except (ValueError, TypeError, KeyError):  # a malformed capture: never sent
-            item.update(hash=_digest(repr(sorted(row.items()))), sent=None, bad=True)
+            item.update(hash=_digest(ascii(sorted(row.items()))), sent=None, bad=True)
         items.append(item)
+    await _store(db, [i for i in items if i["sent"] is None], version, egress.stamp)
 
     live = [i for i in items if i["sent"] is not None]
-    gate, halt = asyncio.Semaphore(JEV_IN_FLIGHT), {}
-    need_jev = [i for i in live if i["v"]["stage_jev"] != "done"]
-    results = await asyncio.gather(*(_ask_jev(i, specs, backend, db, gate, halt) for i in need_jev))
-    for item, result in zip(need_jev, results, strict=True):
-        _apply_jev(item["v"], result)
+    gate, halt, lock = asyncio.Semaphore(JEV_IN_FLIGHT), {}, asyncio.Lock()
+
+    async def judge_one(item: dict) -> None:
+        _apply_jev(item["v"], await _ask_jev(item, specs, backend, db, gate, halt))
+        async with lock:  # one shared connection
+            await _store(db, [item], version, egress.stamp)
+
+    await asyncio.gather(*(judge_one(i) for i in live if i["v"]["stage_jev"] != "done"))
     if halt:
         logger.warning("ruling_judge: decision model %s; affected items wait", halt["kind"])
-    await _store(db, items, version, egress.stamp)  # a run killed during Haiku keeps Jev's work
-    await _ask_haiku([i for i in live if i["v"]["stage_haiku"] != "done"], egress)
-    await _store(db, items, version, egress.stamp)
+
+    async def persist(batch: list[dict]) -> None:
+        await _store(db, batch, version, egress.stamp)
+
+    await _ask_haiku([i for i in live if i["v"]["stage_haiku"] != "done"], egress, persist)
+    await _store(db, live, version, egress.stamp)
     counts = {"selected": len(items), "done": 0, "incomplete": 0, "failed": 0, "skipped_secret": 0}
     for item in items:
         counts[_status(item)] += 1
@@ -453,6 +441,7 @@ async def run_once(db_path: Path | str) -> dict:
 
 async def _run_locked(db_path: Path | str) -> dict:
     from genesis.db.connection import connect_aiosqlite_rw
+    from genesis.db.crud import ruling_verdicts
     from genesis.decisions import load_registry
     from genesis.decisions.client import backend_from_install
     from genesis.env import repo_root
@@ -468,14 +457,6 @@ async def _run_locked(db_path: Path | str) -> dict:
         return {"status": "no_db"}
     # existing_only: never create a database where the live one should be.
     async with backend, connect_aiosqlite_rw(db_path, existing_only=True, timeout=10) as db:
-        db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA busy_timeout=5000")
-        found = await (
-            await db.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
-                " AND name IN ('ruling_candidates', 'ruling_verdicts')"
-            )
-        ).fetchone()
-        if found[0] != 2:
+        if not await ruling_verdicts.prepare(db):
             return {"status": "no_table"}  # the server creates it at its next start
         return {"status": "ok", **await judge_batch(db, specs, backend, egress)}
