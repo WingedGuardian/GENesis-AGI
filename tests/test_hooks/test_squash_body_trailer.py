@@ -1194,3 +1194,52 @@ def test_every_gate_the_merge_branch_runs_has_a_receipt_row():
     called = set(re.findall(r"\b(_check_[a-z0-9_]+|_require_match_head|_pr_ci_status)\(", src[start:end]))
     assert called - _ADVISORY <= set(_GATE_ROW), f"gate(s) with no receipt row: {called - _ADVISORY - set(_GATE_ROW)}"
     assert set(_GATE_ROW.values()) == set(_mod._RECEIPT_ROWS)
+
+
+def _report_inline_using_floor(monkeypatch):
+    def inline(n, repo=None, uncounted_out=None, head=None, floor_accept=(), floor_accept_used=None, **_kw):
+        if floor_accept_used is not None:
+            floor_accept_used.update(floor_accept)
+        return False, ""
+
+    monkeypatch.setattr(_mod, "_check_inline_review_findings", inline)
+
+
+def test_check_pr_blocks_a_floor_accept_merge_the_arm_would_refuse_for_a_reserved_line(
+    monkeypatch, capsys
+):
+    """Codex P2 / Devin: with a sigil on the printed merge and a gate-only trailer
+    key in the PR body, the arm refuses, so the report must not say MERGEABLE."""
+    _report_env(monkeypatch)
+    _report_inline_using_floor(monkeypatch)
+    monkeypatch.setenv("_TEST_GH_PR_BODY", BODY + "\nGate-verdict: PASSED")
+    rc = _mod.check_pr_report("5", repo="o/r", floor_accept=frozenset({7}))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "body-file      : BLOCK" in out and "'Gate-verdict'" in out
+    assert "merge-with" not in out and "verdict        : 1 gate(s) would block" in out
+
+
+def test_check_pr_without_a_sigil_still_passes_a_reserved_line_and_names_it(monkeypatch, capsys):
+    """The printed merge is plain, which the arm allows (no receipt)."""
+    _report_env(monkeypatch)
+    monkeypatch.setenv("_TEST_GH_PR_BODY", BODY + "\nGate-verdict: PASSED")
+    rc = _mod.check_pr_report("5", repo="o/r")
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "--body-file" not in _merge_with_line(out)
+    assert "refused until that line is reworded" in out
+
+
+def test_check_pr_floor_accept_with_an_unproducible_file_passes_and_points_at_the_arm(
+    monkeypatch, capsys
+):
+    """Any other preparation failure is the arm's too: it goes on with no receipt."""
+    _report_env(monkeypatch)
+    _report_inline_using_floor(monkeypatch)
+    monkeypatch.setenv("_TEST_GH_PR_COMMITS", "__error__")
+    rc = _mod.check_pr_report("5", repo="o/r", floor_accept=frozenset({7}))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert _merge_with_line(captured.out).endswith("# floor-accept=7")
+    assert "use the command that refusal prints" in captured.err

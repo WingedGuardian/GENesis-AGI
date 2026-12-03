@@ -20319,12 +20319,38 @@ def check_pr_report(
                 "sigils appended.",
                 file=sys.stderr,
             )
+    elif body_head and body_why and (_key := reserved_trailer_key(_pr_body_text(pr_num, repo))):
+        # The merge arm refuses an override merge it cannot give a body file when
+        # the cause is a PR-body line starting with a gate-only trailer key, so
+        # the report must not call that merge ready. With --floor-accept the
+        # printed merge carries a sigil, so this row blocks; without it the
+        # printed merge is plain (allowed), and a sigil merge is named as refused.
+        msg = (
+            f"the PR body has a line starting with {_key!r}:, a trailer key only "
+            "the gate writes, so a merge under an override sigil is refused until "
+            "that line is reworded (then re-run --check-pr)"
+        )
+        if floor_used:
+            failures += 1
+            print(f"body-file      : BLOCK — {msg}")
+        else:
+            print(f"body-file      : none here ({msg})")
     else:
         print(
             "body-file      : none here"
             + (f" ({body_why})" if body_why else "")
             + "; a merge without one carries no receipt"
         )
+        if body_why and floor_used:
+            # Any other failure is the arm's too: it retries at the merge, goes on
+            # with no receipt if it still cannot write the file, and refuses with
+            # the body-file command to use if it now can.
+            print(
+                "NOTE: the merge-with command below has no --body-file because the "
+                "file could not be prepared; if the merge is refused for want of one, "
+                "use the command that refusal prints.",
+                file=sys.stderr,
+            )
     if failures == 0 and verified_head:
         merge_cmd = _suggested_merge_cmd(pr_num, verified_head, repo)
         if body_path:
