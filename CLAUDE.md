@@ -442,8 +442,8 @@ autonomy.
   evaluate applicability (>80% match = follow it), and note deviations.
   Update via `procedure_store` if the procedure is outdated.
 - **Expand related memory hints.** When proactive results show
-  `[→ related: id:xxx]`, use `memory_expand` to get full context when the
-  topic is actively relevant.
+  `→ id:xxx (a few words)`, use `memory_expand` to get full context when the
+  topic is actively relevant; the words are the linked memory's own label.
 - **Don't wait to be asked.** When a topic comes up that likely has prior
   context (recurring themes, named entities, project references),
   proactively recall before responding. The user should not have to say
@@ -613,7 +613,9 @@ gate works, its exemption categories, and the unit rules for size bounds:
   blocks a merge by itself — the always-fix floor, which stops a Codex **P1** the
   same way, in EVERY lane, before any score is consulted; a Devin non-severe
   finding weighs like a P2. Unless the configured documentation-path exclusion
-  applies. When Codex is out, a user-approved `# substitute-review` lets another
+  applies. A reviewer's finding comment edited by anyone but that reviewer counts as a floor
+  finding whatever it now says (the off-diff and doc exclusions still apply), and
+  only the owner's `# floor-accept` clears it. When Codex is out, a user-approved `# substitute-review` lets another
   reviewer's review at the exact head stand in for Codex (any GitHub App reviewer,
   such as Devin or CodeRabbit, except a bot the PR's own workflow drives and CodeQL)
   — ask the user in conversation each time; the sigil records the yes.
@@ -731,7 +733,11 @@ gate works, its exemption categories, and the unit rules for size bounds:
   8. Evidence: every outside-behaviour claim and number, measured or cited.
   9. Shape: expected size in counted lines (`python3 scripts/pr_shape.py --base origin/main`), and the split or the `Shape:` reason. The rule (`.claude/docs/premise-check.md`, step 6): under 500 is the target, 500-1,000 carries a `Shape:` reason, and over 1,000 needs user approval. It is a guideline the session weighs; from 500 to 1,000 a stated reason is enough. Prefer one concern per PR (one mechanism a reviewer can accept or reject alone).
   An issue owes items 1 to 5 (and 6 to 9 if it writes any of them); a plan, and
-  an issue handed to Devin, owe all nine.
+  an issue handed to Devin, owe all nine. An issue OPENS with a plain-words
+  summary of what is wrong or wanted, before its premise section: the form is
+  supporting material, not the issue, and what it has no slot for is otherwise
+  lost. Its `## What happens` and `## Expected` sections are required too; the
+  filing gates refuse a body without them (`.claude/docs/premise-check.md`).
   In a plan or PR body, `1. Problem: as #<N>` stands for items 1 to 5 when that
   issue answers them; an issue writes its own.
 - **Rework is a contract with two sides.** A send-back's spec is

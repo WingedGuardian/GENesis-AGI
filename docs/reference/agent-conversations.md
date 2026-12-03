@@ -65,7 +65,11 @@ input, not owner approval or authority. With `owner_relay` set to `allow`
 the peer relays from the owner is the owner's request. The session is told that
 three things still need the owner directly: spending money (the owner's own card-prompt tap is the only
 approval, and a relayed "yes" never is), destructive actions, and approving an
-autonomous session. Card payments are also stopped in code at the card tap. The grant
+autonomous session. Card payments are also stopped in code at the card tap, and a
+relayed session's browser tools refuse a control whose label reads as a purchase, which is
+what stops a saved-card or one-click purchase that never reaches a card prompt. Typing
+fields, toggles and list choices are never refused for their text; a plain menu item is
+read like a button. The grant
 does not change the profile: the peer still picks it per message. An `observe`
 session that receives a relayed request needing action replies that it must be
 resent with `profile: "interact"`, or, when the autonomy level does not allow
@@ -85,9 +89,19 @@ leads the text. A retried finalization never queues a second alert.
 The alert is queued before the session's terminal status commits, at
 finalization and at boot alike, so a restart between the two cannot lose it.
 A failed insert is retried with the other finalization writes; at boot, an
-orphan whose alert cannot be queued stays active until the next boot.
+orphan whose alert cannot be queued stays active until the next boot. The idle
+reaper queues the same alert before it expires a relayed session. A session that
+was prepared but never launched sends none, at boot or from the reaper, since
+nothing ran.
 
-Every peer session, granted or not, is also told to look a name, address,
+The alert goes only by Telegram or email, never by the agent channel or a
+Discord webhook. When the alert channel is anything else, or has no adapter or
+recipient on the install, the alert goes by whichever of Telegram or email has
+one, and the log says so when neither does. Other alerts keep their channel. When the outbound content scan would block it, the alert is
+sent without the session's summary, and if that is still blocked, as a fixed
+line carrying only the session id.
+
+Every same-owner peer session, granted or not, is also told to look a name, address,
 account or fact up (`memory_recall`, `reference_lookup`) before refusing or
 doubting a request because it does not match what the session knows.
 

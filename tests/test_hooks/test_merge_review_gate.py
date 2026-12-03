@@ -6975,9 +6975,10 @@ class TestUncountedFindingsReachTheRow:
         I excluded every recognised review login from this bucket, reasoning that
         another path already handles them. VERIFIED FALSE by reading all three
         readers: `_check_pr_review_findings` reads `issues/N/comments`, the inline
-        scanner reads `pulls/N/comments`, and `_codex_reviews`'s jq projection
-        keeps `{login, commit_id, state}` and discards `body`. NOTHING in this
-        file reads a Codex or Advanced-Security review BODY.
+        scanner reads `pulls/N/comments`, and `_codex_reviews` reads a review's
+        body only to tell a thread-reply wrapper from a review (#5069), never for
+        findings. NOTHING in this file reads a Codex or Advanced-Security review
+        body for FINDINGS.
 
         So the narrowing re-created a silent drop for the reviewers we trust
         MOST, inside the change written to remove silent drops. Being recognised

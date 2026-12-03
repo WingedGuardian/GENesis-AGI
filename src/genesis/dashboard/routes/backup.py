@@ -654,12 +654,12 @@ def _backup_health(
     #     extras_detail names the partial ones (signed-in viewers only, #4304).
     if _extras_incomplete(lb, resolved_backend):
         reason = (
-            "Some configured extra directories or identity files were not "
+            "Some configured extra directories, identity or config files were not "
             "fully backed up in the last run; the backup log names them."
         )
         if extras_detail:
             reason = (
-                "Some configured extra directories or identity files were not "
+                "Some configured extra directories, identity or config files were not "
                 f"fully backed up in the last run. Partial: {extras_detail}. "
                 "The backup log has the rest."
             )
@@ -991,6 +991,11 @@ def backup_log():
                 "--unit",
                 _SERVICE_UNIT,
                 f"_SYSTEMD_INVOCATION_ID={invocation}",
+                # The service's own output carries _SYSTEMD_INVOCATION_ID; the
+                # manager's Starting/Finished/exit-status lines carry
+                # USER_INVOCATION_ID. A bare "+" ORs the two matches (#3814).
+                "+",
+                f"USER_INVOCATION_ID={invocation}",
                 "--no-pager",
                 "--output=cat",
                 "--all",

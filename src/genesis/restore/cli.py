@@ -40,6 +40,8 @@ def run(args: argparse.Namespace) -> int:
         cmd.append("--force")
     if getattr(args, "refresh_snapshot", False):
         cmd.append("--refresh-snapshot")
+    if (snapshot := getattr(args, "snapshot", None)) is not None:
+        cmd.extend(["--snapshot", snapshot])
     if getattr(args, "database_only", False):
         cmd.append("--database-only")
 
@@ -83,7 +85,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--refresh-snapshot", action="store_true",
-        help="Select the latest complete off-site snapshot instead of resuming the pinned selection",
+        help="Select a new off-site snapshot instead of resuming the pinned selection",
+    )
+    p.add_argument(
+        "--snapshot", metavar="YYYYMMDDTHHMMSSZ",
+        help="Request an exact complete off-site snapshot by its UTC stamp",
     )
     p.add_argument(
         "--transcript-preference", action="append", default=[], metavar="PATH=legacy|legacy-plain|legacy-encrypted|v2",

@@ -353,6 +353,12 @@ to an item quotes the first one's `New:` as its `Old:` and names that `AM-n`;
 the newest is the one judged. When one item has needed two amendments in one
 build, any further departure on it is an `intent-change`.
 
+When an amendment's reason is a claim about how an external system behaves, the
+question that asks for it, and the revision entry's premise line, name every
+stage of that system's code path you read
+(genesis-development, "What an external system DOES with a value"). The owner
+rules on the amendment as written, so an unchecked stage becomes their ruling.
+
 **The PR body** of a build from a spec carries `Spec: <spec file name>`,
 `Amended: <AM and PC ids, with the plan's slug when a PC is named> | none`,
 `Departures:` (the builder's detail changes, the last reviewer's `Differs:`
@@ -997,7 +1003,8 @@ these are the GATES that make it enforceable:
   incrementally guess-and-patch toward it. Incremental spec discovery is how a
   review loop runs 7 rounds. (Origin: PR #1281 — the onboarding floor's key
   list was wrong three times until it was derived from the router's own
-  `load_config` + call-site chains.)
+  `load_config` + call-site chains.) For a claim about how an EXTERNAL system
+  behaves, see genesis-development, "What an external system DOES with a value".
 - **Spec required-sets: enforce the WHOLE set at once, and lock it with ONE
   test.** The spec-facing corollary of the rule above. When a change must make
   code satisfy a canonical spec's *required-set* — a prompt's required JSON
@@ -2114,6 +2121,27 @@ every remote names another repo, or git said the directory is no repository or h
 "could not verify". The override is the way through. A heredoc body reads as commands here, so
 text that mentions a create goes through the Write tool.
 
+**A spec-named review is read too.** When a finished, tied `genesis-architect` run's last
+line is `Spec check: CONTRADICTS <spec>.md`, the create is refused with that run's
+`Contradicts:` lines until the owner answers ("Building from a spec") and either a new
+review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` on the
+create (logged; refused in a dispatched session). A run whose prompt names a spec in the
+install's spec folder and whose last line is no verdict is "could not verify" until a newer
+run's verdict names that spec, or a newer run whose prompt names it prints any verdict. A body whose `Spec:` line names a spec (a `.md` name, or one in the spec folder; a
+`Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
+`CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
+be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
+`--body` with no `$` or backtick). A plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, with nothing after the create, counts as writing nothing, so
+`git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
+run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
+ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the
+records cannot be read in time, it needs `# departure-approved` together with
+`# pr-review-waived`, since no review was verified either.
+
 **Not covered:** Codex CLI sessions (they do not run these hooks), a normal dispatched
 session (it runs outside any repo, so repo hooks never load), the server-side openers
 (`autonomy/executor/pr_open.py`, `contribution/pr_opener.py`), spellings the parser cannot
@@ -2144,7 +2172,8 @@ A blocked call, `secrets.env` and ask keys:
   those names before creating the PR and fails the whole create on one it
   cannot resolve, after the push; add them with `gh pr edit` once the PR
   exists). Its values must be LITERAL: no `$`, backtick, backslash, `*`, `?`,
-  `[`, `{` or `~` anywhere in the create, quoted or not. The create must be one
+  `[`, `{`, `~`, newline or carriage return anywhere in the create, quoted or
+  not (a body that needs one goes in `--body-file`). The create must be one
   gh accepts with no terminal (MEASURED, gh 2.101): a non-empty title AND a
   body (`--body`, or `--body-file` naming a regular file in the push's
   directory that the hook can actually open and read as UTF-8, never `-`; not
@@ -2488,7 +2517,15 @@ Standard open-source workflow: PRs go directly to the public repo.
   banned, so a rebased pushed branch diverges from its remote with no way to
   publish the rewrite. A merge commit on a *branch* is fine — the squash erases
   it at PR merge; "squash only" above governs merging into main, not
-  reconciling a branch.
+  reconciling a branch. The same holds for a **stacked PR's base**: bring a
+  fixed base branch in with a merge (`--no-ff`), never `rebase --onto`. A
+  rebase also strands an open round's reflection: the commit gate credits it
+  only behind the reviewed head, which the rebase rewrites away, so every fix
+  commit is then refused.
+- **A gate that says "ask the owner" means ask.** Do it even when you caused
+  the block yourself and judge the block correct. Never rewrite history (reset,
+  re-merge, sigils) to get past the gate: that judgment is the one the message
+  reserves for the owner.
 - **In a reconciliation merge, the base wins on policy.** The merge commit may
   DELETE from your branch (a rule main superseded, a test that pinned your
   now-dead behavior); it may never re-litigate main. Scope, precisely: base

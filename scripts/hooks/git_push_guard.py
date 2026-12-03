@@ -123,6 +123,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from typing import Literal, NamedTuple
+from urllib.parse import urlsplit
 
 # Self-locate so `from hook_input import …` resolves both when CC runs this as a
 # script (sys.path[0] is this dir) AND when it is imported as a module for tests
@@ -225,6 +226,7 @@ try:
     )
     from review_findings import (
         enforced_logins,
+        is_reply_wrapper,
         is_substitute_candidate,
         primary_reviewer_login,
     )
@@ -257,6 +259,9 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
 
     def is_substitute_candidate(login, user_type):  # type: ignore[no-redef]
         return False
+
+    def is_reply_wrapper(state, body, top_level):  # type: ignore[no-redef]
+        raise RuntimeError(_REVIEW_FINDINGS_ERROR)
 
     def _cr_severity(body):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
@@ -347,6 +352,7 @@ try:
     # Inside this block on purpose: a broken module degrades the guard closed
     # (degraded_exit below) instead of exiting 1, which the harness reads as allow.
     from gh_merge import (  # noqa: E402
+        _graphql_code,
         api_merge_reason,
         body_file_path,
         body_file_path_problem,
@@ -378,7 +384,9 @@ try:
         analyze_checked,
         commit_skips_hooks,
         gh_api_request,
+        gh_bool,
         gh_command,
+        gh_option_values,
         gh_pr_subcommand,
         gh_requests_help,
         git_subcommand,
@@ -533,6 +541,30 @@ except Exception:  # noqa: BLE001 — same rationale: an unguarded import failur
     # abort module load → exit 1 → CC reads non-2 as NON-blocking → the push RUNS.
     discarded_write = None
 
+# F-S2's readers for curl/wget, interpreter code and carriers (#5155), reused from
+# builder_guard rather than copied. A soft import of its own: outside the gh_merge
+# block, because a builder_guard defect there would degrade every git command
+# closed. On failure `_bg_norm` is None, those routes allow, and no other gate
+# changes.
+try:
+    from builder_guard import (  # noqa: E402
+        _CARRIERS as _BG_CARRIERS,
+    )
+    from builder_guard import (
+        _INTERPRETER as _BG_INTERPRETER,
+    )
+    from builder_guard import (
+        _SHORT_VALUE as _BG_SHORT_VALUE,
+    )
+    from builder_guard import (
+        _inline_code as _bg_inline_code,
+    )
+    from builder_guard import (
+        _norm as _bg_norm,
+    )
+except Exception:  # noqa: BLE001 — see the soft-import rule above.
+    _bg_norm = None
+
 # Sentinel: the effective cwd cannot be confidently resolved (a cd into a
 # variable/command-substitution, a subshell, or a target nested at depth>0).
 # Callers MUST fail closed on it — block the merge, do not soften a force push.
@@ -648,7 +680,7 @@ def _resolve_against(current, target: str):
     return os.path.normpath(os.path.join(current, target))
 
 
-def _effective_cwd(cmd: str, payload: dict, seg=None):
+def _effective_cwd(cmd: str, payload: dict, seg=None, *, apply_dash_c: bool = True):
     """The ABSOLUTE directory where a SINGLE target segment actually runs.
 
     Returns ``str`` (resolved), ``None`` (no cwd info → run in the hook's own
@@ -687,7 +719,9 @@ def _effective_cwd(cmd: str, payload: dict, seg=None):
         if seg_redirects_repo(seg):
             return _CWD_UNKNOWN
         dash_c = _seg_dash_C(getattr(seg, "argv", None))
-        if dash_c is not None:
+        # ``apply_dash_c=False``: the shell's own directory, for text that reruns
+        # the command as typed (its ``-C`` then applies once, as it did here).
+        if dash_c is not None and apply_dash_c:
             return _resolve_against(cur, dash_c)
     return cur
 
@@ -2046,6 +2080,26 @@ _DEVIN_REPORT_PARTS = (
 #: bodies (PRs #2100-#3820) was 732 characters.
 _DEVIN_REPORT_MAX_CHARS = 2048
 _DEVIN_FOUND_RE = re.compile(r"\*\*Devin Review\*\* found (\d{1,4}) (?:new )?potential issues?")
+#: CodeRabbit's own count of the inline comments a review posted (the pattern
+#: ``review_findings`` keys its declares-findings test on).
+_CR_POSTED_RE = re.compile(r"\*\*Actionable comments posted: (\d{1,4})\*\*")
+
+
+def _stated_inline_count(login: str, body: str, devin: frozenset, coderabbit: frozenset) -> int | None:
+    """How many inline comments a review body says it posted, or None when it
+    states no single count. Read for Devin and CodeRabbit only, with no length
+    cap (unlike ``_is_settled_devin_report``): a long body still states a count.
+
+    MEASURED 2026-11-26 over 866 merged PRs: Devin 314 of 314 counted reviews
+    agree with the comments present; CodeRabbit 347 of 352 (5 short by one, one
+    of them a proven deletion). So a shortfall is a NOTE, never a block: the
+    review-body channel is advisory at every severity (owner ruling 2026-09-09).
+    """
+    rx = _DEVIN_FOUND_RE if login in devin else _CR_POSTED_RE if login in coderabbit else None
+    if rx is None:
+        return None
+    counts = rx.findall(body or "")
+    return int(counts[0]) if len(counts) == 1 else None
 
 
 def _is_settled_devin_report(body: str, posted: int) -> bool:
@@ -3520,6 +3574,59 @@ def _claim_text(body: str) -> str:
     return _INDENTED_CODE_RE.sub("", _QUOTED_LINE_RE.sub("", text)).replace("\u2019", "'")
 
 
+_WITHDRAWAL_RE = re.compile(
+    r"(?:^|[.!?][ \t\n]+)(?:agreed, )?"
+    r"(?:i (?:withdraw|retract|rescind)|i(?:'m| am) (?:withdrawing|retracting|rescinding)) "
+    r"(?:the|this|my) finding\.?\Z",
+    re.IGNORECASE,
+)
+_CR_WITHDRAWAL_TRAILER = re.compile(
+    r"\n\nThe planned [a-zA-Z0-9 -]+ test will help protect this behavior\.\Z"
+)
+_CR_WITHDRAWAL_RESULT = (
+    "\n<!-- <review_comment_withdrawn> -->\n\n"
+    "Review thread resolved.\n\n"
+    "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+    "<!-- This is an auto-generated reply by CodeRabbit -->"
+)
+
+
+def _explicit_withdrawal(
+    finding: dict, replies: list[dict], tampered: dict, *, coderabbit: bool
+) -> int | None:
+    """Read the latest direct same-reviewer reply for explicit withdrawal wording."""
+    latest = max(
+        (r for r in replies if r.get("login") == finding["login"] and type(r.get("id")) is int),
+        key=lambda r: r["id"],
+        default=None,
+    )
+    if latest is None or latest["id"] in tampered:
+        return None
+    body = latest.get("body")
+    if not isinstance(body, str):
+        return None
+    prose = body.replace("\r\n", "\n").replace("\r", "\n").replace("\u2019", "'").strip("\n")
+    marker = "<!-- coderabbit-ai-generated:v1 -->"
+    if coderabbit and prose.startswith(marker):
+        prose = prose.removeprefix(marker).strip("\n")
+        opening, sep, footer = prose.partition("\n---\n")
+        learning, result, trailing = ("\n" + footer).rstrip("\n").rpartition(_CR_WITHDRAWAL_RESULT)
+        if sep and result and not trailing:
+            learning = learning.strip("\n")
+            # Permit only the observed generated learning section before the
+            # withdrawal marker. Preserve any other prose for the full-message check.
+            if not learning or (
+                learning.startswith("<details>\n<summary>Learnings added</summary>\n")
+                and learning.endswith("\n</details>")
+                and len(re.findall(r"</?(?:details|summary)\b", learning, re.IGNORECASE)) == 4
+                and all(_cr_markup_mask(learning))
+            ):
+                prose = _CR_WITHDRAWAL_TRAILER.sub("", opening.rstrip())
+    if _claim_text(prose) != prose:
+        return None  # a quote, code or collapsed section cannot speak for the reviewer
+    return latest["id"] if _WITHDRAWAL_RE.search(prose.strip()) else None
+
+
 def _fix_claims(body: str) -> list[str]:
     """The commit ids a reply claims as fixes. Text a reader sees as a quote or as
     code, or does not see at all, claims nothing."""
@@ -3919,6 +4026,123 @@ class _FixEvidence:
         return why
 
 
+#: One reviewer comment's author and edit history, for up to 50 node ids (#5001).
+_EDIT_HISTORY_QUERY = (
+    "query($ids:[ID!]!){nodes(ids:$ids){... on PullRequestReviewComment{"
+    "fullDatabaseId author{__typename login} "
+    "userContentEdits(first:100){totalCount nodes{editor{__typename login} "
+    "deletedBy{__typename login}}}}}}"
+)
+_EDIT_HISTORY_BATCH = 50
+
+
+def _edit_histories(node_ids: list, rest_ids: list) -> list | None:
+    """The ``nodes`` answer for ``node_ids`` (at most ``_EDIT_HISTORY_BATCH``), or
+    None when the read fails or its answer is not a list of that length.
+
+    Tests inject via ``_TEST_GH_EDIT_HISTORY``: ``clean`` (no edits on any
+    comment), ``__error__`` (the read fails), or a JSON object mapping a REST
+    comment id to its node (a missing id answers ``clean``)."""
+    raw = os.environ.get("_TEST_GH_EDIT_HISTORY")
+    if raw is not None:
+        if raw == "__error__":
+            return None
+        given = {} if raw == "clean" else json.loads(raw)
+        clean = {"__typename": "Bot", "login": "reviewer"}
+        return [
+            given.get(
+                str(rid),
+                {"fullDatabaseId": str(rid), "author": clean, "userContentEdits": {"totalCount": 0, "nodes": []}},
+            )
+            for rid in rest_ids
+        ]
+    if not all(isinstance(n, str) and n for n in node_ids):
+        return None  # a comment with no node id cannot be looked up
+    args = ["gh", "api", "graphql", "-f", f"query={_EDIT_HISTORY_QUERY}"]
+    for n in node_ids:
+        args += ["-f", f"ids[]={n}"]
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=_gh_timeout(10))
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout or "{}")
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("errors"):
+        return None
+    nodes = (data.get("data") or {}).get("nodes") if isinstance(data.get("data"), dict) else None
+    if not isinstance(nodes, list) or len(nodes) != len(node_ids):
+        return None
+    return nodes
+
+
+#: ``_foreign_editor``'s answer for a node it cannot read: a retry, never a tamper.
+_HISTORY_UNREADABLE = "\x00unreadable"
+
+
+def _foreign_editor(node: object, rest_id: object) -> str | None:
+    """Who other than its author edited a reviewer comment, or None when only its
+    author did (or nobody). ``_HISTORY_UNREADABLE`` when the node is missing, of
+    another type, another comment's, or malformed: the caller retries rather than
+    calling that an edit. A history longer than one read is a floor entry.
+
+    The REST id is matched against ``fullDatabaseId``, never the deprecated
+    ``databaseId``, which cannot hold a 64-bit id; it is a BigInt sent as a JSON
+    string, normalised as ``review_budget._node_id`` does.
+
+    Identity is GraphQL ``(__typename, login)`` on both sides: REST spells a bot
+    ``name[bot]`` and GraphQL ``name``, so mixing them would make every own edit
+    look foreign (MEASURED, 2026-11-24)."""
+    if not isinstance(node, dict):
+        return _HISTORY_UNREADABLE
+    raw = node.get("fullDatabaseId")
+    # Bounded before int(): past 4,300 digits int() raises.
+    if isinstance(raw, str) and len(raw) <= 20 and raw.isascii() and raw.isdigit():
+        raw = int(raw)
+    if type(raw) is not int or raw != rest_id:
+        return _HISTORY_UNREADABLE
+    author = node.get("author")
+    if not isinstance(author, dict) or not author.get("login"):
+        return "an unknown account"
+    who = (author.get("__typename"), author.get("login"))
+    edits = node.get("userContentEdits")
+    if not isinstance(edits, dict):
+        return _HISTORY_UNREADABLE
+    rows = edits.get("nodes")
+    if not isinstance(rows, list) or not isinstance(edits.get("totalCount"), int):
+        return _HISTORY_UNREADABLE
+    if edits["totalCount"] > len(rows):
+        # Owner ruling 2026-11-25: a floor entry the sigil clears, never a retry
+        # block, which no sigil reaches and a retry cannot clear.
+        return "an account in an edit history too long to read"
+    for row in rows:
+        if not isinstance(row, dict):
+            return _HISTORY_UNREADABLE
+        for field in ("editor", "deletedBy"):
+            actor = row.get(field)
+            if field == "deletedBy" and actor is None:
+                continue
+            if not isinstance(actor, dict) or not actor.get("login"):
+                return "an unknown account"
+            if (actor.get("__typename"), actor.get("login")) != who:
+                return str(actor.get("login"))
+    return None
+
+
+class _WithdrawalAdvisory(NamedTuple):
+    score: float
+    threshold: float
+    other_floor_findings: int
+    links: tuple[tuple[int, int], ...]  # (finding id, withdrawal reply id)
+    manual: tuple[tuple[int, int], ...] = ()  # Devin reviewer and builder share the login
+
+
+class _InlineReportDetails(list[dict[str, int]]):
+    """The report's existing uncounted totals, with optional withdrawal evidence."""
+
+    withdrawal: _WithdrawalAdvisory | None = None
+
+
 def _check_inline_review_findings(
     pr_num: str,
     *,
@@ -4016,12 +4240,74 @@ def _check_inline_review_findings(
         repo,
         ".[] | {id: .id, reply_to: .in_reply_to_id, login: .user.login, "
         "type: .user.type, assoc: .author_association, path: .path, body: .body, "
-        "review_id: .pull_request_review_id, orig: .original_commit_id}",
+        "review_id: .pull_request_review_id, orig: .original_commit_id, node: .node_id}",
     )
     if raw is None:
         if force:
             return _waived_unread("an unreadable inline scan")
         return _scan_unreadable("inline review comments")
+
+    # The known-format registry decides which parser reads which login (read ONCE
+    # per scan).
+    devin_logins = scanner_sets.get("devin-marker", frozenset())
+    coderabbit_logins = scanner_sets.get("coderabbit-header", frozenset())
+    codex_logins = scanner_sets.get("codex-badge", frozenset())
+    inline_review_logins = frozenset().union(
+        *(scanner_sets.get(p, frozenset()) for p in _INLINE_REVIEW_PARSERS)
+    )
+    codeql_logins = scanner_sets.get("codeql", frozenset())
+
+    def _parseable(login: str, utype: str) -> bool:
+        # WHOSE OUTPUT MAY BE PARSED FOR SEVERITY (see the classify loop).
+        return (utype == "Bot" or login in inline_review_logins) and login not in codeql_logins
+
+    def _believed(login: str, utype: str) -> bool:
+        # Every author whose comment the classify loop can score: the badge
+        # parsers' population, plus the CodeRabbit branch, which keys on the
+        # login alone (GitHub can type an App as `User`).
+        return _parseable(login, utype) or login in coderabbit_logins
+
+    # #5001: a reviewer comment edited by anyone but its reviewer. Read for every
+    # top-level comment the classify loop below may believe (`_believed`, the one
+    # predicate both use) and each reviewer's replies to its own comments (the
+    # Resolved route), never only the ones that score now: an edit that clears a
+    # finding is one that stops it scoring (a P1 made a P3, a stripped badge).
+    # MEASURED 0 foreign edits in 4,222 comments of the three named reviewers.
+    _author_of = {c.get("id"): c.get("login") for c in raw if c.get("id") is not None}
+    watched = [
+        c
+        for c in raw
+        if _believed(c.get("login") or "", c.get("type") or "")
+        and (not c.get("reply_to") or _author_of.get(c.get("reply_to")) == c.get("login"))
+    ]
+    tampered: dict[object, str] = {}
+    unread = cut = 0
+    for i in range(0, len(watched), _EDIT_HISTORY_BATCH):
+        batch = watched[i : i + _EDIT_HISTORY_BATCH]
+        if _merge_deadline is not None and time.monotonic() >= _merge_deadline:
+            cut += len(batch)
+            continue
+        nodes = _edit_histories([c.get("node") for c in batch], [c.get("id") for c in batch])
+        if nodes is None:
+            unread += len(batch)
+            continue
+        for c, node in zip(batch, nodes, strict=True):
+            editor = _foreign_editor(node, c.get("id"))
+            if editor is _HISTORY_UNREADABLE:
+                unread += 1
+            elif editor is not None:
+                tampered[c.get("id")] = editor
+    if unread or cut:
+        # One retry block, never a floor entry per comment: a transient failure
+        # must not teach the owner to sigil fixed findings. Not waived by
+        # '# review-override' (owner ruling, 2026-11-25).
+        parts = [f"unreadable for {unread}"] if unread else []
+        if cut:
+            parts.append(f"not read before the merge deadline for {cut}")
+        return True, (
+            f"edit history {' and '.join(parts)} reviewer comment(s), so the gate "
+            f"cannot tell whether a finding was edited after it was posted; retry."
+        )
 
     # Build replied_to over ALL accumulated pages BEFORE classifying, so a P1 on an
     # early page acknowledged by a reply on a later page is treated as engaged (never
@@ -4048,14 +4334,8 @@ def _check_inline_review_findings(
         and c.get("type") == "Bot"
         and (c.get("login") or "") == _login_of.get(c.get("reply_to"))
         and (c.get("body") or "").lstrip().split("\n", 1)[0].startswith(_BOT_SELF_RESOLVED_LEAD)
+        and c.get("id") not in tampered
     }
-    # The known-format registry decides which parser reads which login (read ONCE
-    # per scan).
-    devin_logins = scanner_sets.get("devin-marker", frozenset())
-    coderabbit_logins = scanner_sets.get("coderabbit-header", frozenset())
-    inline_review_logins = frozenset().union(
-        *(scanner_sets.get(p, frozenset()) for p in _INLINE_REVIEW_PARSERS)
-    )
     # Every Devin-format structure is keyed by (login, finding_id), never the bare
     # id: two reviewers' ids can collide, and one reviewer's answered finding must
     # never clear another's. Same-login duplicate copies still group.
@@ -4099,9 +4379,28 @@ def _check_inline_review_findings(
     for r in raw:
         if r.get("reply_to"):
             replies_to.setdefault(r.get("reply_to"), []).append(r)
+    report = uncounted_out if isinstance(uncounted_out, _InlineReportDetails) else None
+    withdrawals: list[tuple[int, int]] = []
+    manual_withdrawals: list[tuple[int, int]] = []
+
+    def _note_withdrawal(finding: dict) -> None:
+        if report is None or not complete:
+            return
+        finding_id = finding.get("id")
+        if type(finding_id) is int:
+            login = finding["login"]
+            reply_id = _explicit_withdrawal(
+                finding, replies_to.get(finding_id, []), tampered, coderabbit=login in coderabbit_logins
+            )
+            if reply_id is not None:
+                target = manual_withdrawals if login in devin_logins else withdrawals
+                target.append((finding_id, reply_id))
+
     used_ids = floor_accept_used if floor_accept_used is not None else set()
 
-    def _floor_cleared(group: list[dict], paths: list | None = None) -> bool:
+    def _floor_cleared(
+        group: list[dict], paths: list | None = None, sigil_copies: list[dict] | None = None
+    ) -> bool:
         """Whether a floor finding (one comment, or a Devin group) is cleared.
 
         A fix is tried first, so an id named in ``# floor-accept`` is only spent on a
@@ -4109,7 +4408,14 @@ def _check_inline_review_findings(
         commit (MEASURED 0 of 23), so on a thread carrying it Devin's own replies may
         supply the id; the id still has to pass the whole test. ``paths`` names the
         files a duplicated finding scored on: each one needs its own fix.
+
+        ``sigil_copies`` (default ``group``) is the copies whose ids the sigil may name and the
+        block reports: a Devin group's untouched copies, while its edited ones still
+        lend their reply threads. A yes to an edit never clears the twin (owner
+        ruling, 2026-11-25).
         """
+        sigil_copies = group if sigil_copies is None else sigil_copies
+        sigil_ids = {cp.get("id") for cp in sigil_copies}
         key = tuple(cp.get("id") for cp in group)
         if key in floor_verdicts:
             return floor_verdicts[key]
@@ -4134,7 +4440,9 @@ def _check_inline_review_findings(
                 own = [
                     r.get("body") or ""
                     for r in thread
-                    if r.get("type") == "Bot" and r.get("login") == cp.get("login")
+                    if r.get("type") == "Bot"
+                    and r.get("login") == cp.get("login")
+                    and r.get("id") not in tampered
                 ]
                 sources.append((cp, own, True))
         rested_on_devin = False
@@ -4161,7 +4469,7 @@ def _check_inline_review_findings(
             if rested_on_devin:
                 floor_devin_only.add(key)
         if not cleared:
-            named = {i for i in key if i in floor_accept}
+            named = {i for i in key if i in floor_accept and i in sigil_ids}
             if named and _is_dispatched():
                 floor_refused.update(named)
                 why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
@@ -4169,7 +4477,7 @@ def _check_inline_review_findings(
                 used_ids.update(named)
                 cleared = True
         if not cleared:
-            floor_unmet.append((group[0].get("id"), why, open_path))
+            floor_unmet.append((sigil_copies[0].get("id"), why, open_path))
         floor_verdicts[key] = cleared
         return cleared
 
@@ -4202,13 +4510,17 @@ def _check_inline_review_findings(
     cr_unknown: list[str] = []  # a severity header naming a level we don't know
     cr_doc_skipped: list[str] = []  # CodeRabbit Critical/Major on a doc path
     unmatched_bot: list[tuple[str, str]] = []  # (login, title) — read, unrecognised
+    tampered_block: list[str] = []  # edited by someone else — the floor, sigil only (#5001)
+    # (title, path, "off_diff" | "doc"): edited, but excluded the way the finding
+    # would be — surfaced, never scored.
+    tampered_excluded: list[tuple[str, str, str]] = []
+    tampered_seen: set = set()
     # Which of those carry a P3 badge: informational by design (no parser
     # scores P3), so they are not format drift. Indices into unmatched_bot.
     informational: set[int] = set()
     # Which logins the registry knows at all, and which of them is CodeQL: the
     # unrecognised bucket is printed in three parts (see the NOTEs below).
     known_review_logins = frozenset().union(*scanner_sets.values())
-    codeql_logins = scanner_sets.get("codeql", frozenset())
     # Off-diff findings (issue #1728): (title, path) — surfaced, never scored.
     cr_off_diff: list[tuple[str, str]] = []
     off_diff_p1: list[tuple[str, str]] = []
@@ -4272,6 +4584,15 @@ def _check_inline_review_findings(
                 return "doc", sev
         return "scored", sev
 
+    def _tamper_excluded(path: str | None) -> bool:
+        # The exclusions an edited finding keeps (the floor's reading of the doc
+        # lever: excluded only under `skip`), shared by the edited-finding branch.
+        return _off_diff(path) or (_is_doc_path(path or "") and _doc_findings_mode() == "skip")
+
+    # A Devin finding posted twice: its edited copies are one edited entry, and its
+    # untouched copies are judged on their own text in the Devin branch, so a yes to
+    # the edit never clears an untouched copy (owner ruling, 2026-11-25).
+
     for c in raw:
         login, utype = c.get("login") or "", c.get("type") or ""
         body = c.get("body") or ""
@@ -4292,6 +4613,52 @@ def _check_inline_review_findings(
         # not by an assumption about who wrote it.
         if c.get("reply_to"):
             continue  # replies aren't findings
+        if c.get("id") in tampered:
+            # FIRST, before the maintainer-reply skip and every severity parse: the
+            # current text is not the reviewer's, so nothing in it is believed. The
+            # path is REST metadata an edit cannot change, so its exclusions stand.
+            path = c.get("path")
+            # Known limit: the group key is the finding id in the CURRENT text, so an
+            # edit can move a copy into another group. The edit itself still blocks
+            # until the sigil, and a floor copy needs a fix sha that no Resolved
+            # reply carries; only the original text would close it, which is not read.
+            fid = _devin_finding(body)[0] if login in devin_logins else None
+            group = devin_copies.get((login, fid), [c]) if fid is not None else [c]
+            gkey = tuple(cp.get("id") for cp in group)
+            if _tamper_excluded(path):
+                if ("excluded", gkey) not in tampered_seen:
+                    tampered_seen.add(("excluded", gkey))
+                    tampered_excluded.append(
+                        (
+                            f"[edited by {tampered[c.get('id')]}] {_inline_title(body)}",
+                            path or "",
+                            "off_diff" if _off_diff(path) else "doc",
+                        )
+                    )
+                continue
+            # The finding's in-scope edited copies: one entry, cleared only by their ids.
+            edited = tuple(
+                cp.get("id")
+                for cp in group
+                if cp.get("id") in tampered and not _tamper_excluded(cp.get("path"))
+            )
+            if edited in tampered_seen:
+                continue
+            tampered_seen.add(edited)
+            named = {i for i in edited if i in floor_accept}
+            why = (
+                f"edited by {tampered[c.get('id')]} after the reviewer posted it; "
+                "only the owner's sigil clears it"
+            )
+            if named and _is_dispatched():
+                floor_refused.update(named)
+                why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
+            elif named:
+                used_ids.update(named)
+                continue
+            tampered_block.append(f"[edited by {tampered[c.get('id')]}] {_inline_title(body)}")
+            floor_unmet.append((c.get("id"), why, path))
+            continue
         # WHOSE OUTPUT MAY BE PARSED FOR SEVERITY — deliberately the SAME
         # population the removed filter used to admit: a Bot, or an allowlisted
         # review account. Widening WHO IS SEEN must not widen WHO IS BELIEVED.
@@ -4308,9 +4675,7 @@ def _check_inline_review_findings(
         # unrecognised branch: SURFACED, never scored, never blocking.
         # CodeQL is surface-only (`review_findings.KNOWN_FORMATS`): its body is
         # never searched for a severity badge, so it reaches only the CodeQL NOTE.
-        parseable = (
-            utype == "Bot" or login in inline_review_logins
-        ) and login not in codeql_logins
+        parseable = _parseable(login, utype)
         if login in devin_logins and utype == "Bot":
             # EXCLUSIVE and terminal, and placed BEFORE the badge branches below:
             # Devin quotes guard output and code in its findings, so a body can
@@ -4330,7 +4695,12 @@ def _check_inline_review_findings(
             if dkey in devin_seen:
                 continue  # another post of a finding already classified
             devin_seen.add(dkey)
-            copies = devin_copies.get(dkey, [c])
+            # An edited copy's TEXT is not the reviewer's: the tampered branch
+            # answered for it, so severity and scope are read from untouched copies
+            # only. Its reply THREAD is still the finding's, so clearing reads the
+            # whole group, as `answered` (devin_cleared) does.
+            group_all = devin_copies.get(dkey, [c])
+            copies = [cp for cp in group_all if cp.get("id") not in tampered]
             # Drift is a fact about a COMMENT, so every unreadable copy is
             # reported: before dedup can fold it into a readable sibling under
             # the same id, and before clearing, for the reason given above.
@@ -4387,12 +4757,16 @@ def _check_inline_review_findings(
             elif disp == "doc":
                 devin_doc_skipped.append(title)
             elif sev == "floor":
-                if _floor_cleared(copies, [t[0].get("path") for t in eligible if t[2] == "floor"]):
-                    if tuple(cp.get("id") for cp in copies) in floor_devin_only:
+                if _floor_cleared(
+                    group_all, [t[0].get("path") for t in eligible if t[2] == "floor"], sigil_copies=copies
+                ):
+                    if tuple(cp.get("id") for cp in group_all) in floor_devin_only:
                         _list_self_withdrawn(dkey, copies, always=True)
                     continue
                 devin_block.append(title)
                 scored_at.append(("DV", dv_path or ""))
+                if len(group_all) == 1:
+                    _note_withdrawal(best)
             else:
                 devin_minor.append(title)
                 scored_at.append(("DVm", dv_path or ""))
@@ -4410,7 +4784,8 @@ def _check_inline_review_findings(
             # ONE COMMENT CAN CARRY SEVERAL FINDINGS — see _cr_findings. Scoring
             # the comment rather than each finding undercounts, and a Major
             # bundled after a Minor disappears entirely.
-            for seg in _cr_findings(body):
+            segments = _cr_findings(body)
+            for seg in segments:
                 # Same engagement and doc-path treatment the Codex path gets
                 # below — otherwise the two reviewers are inconsistent for no
                 # stated reason, and a maintainer-accepted finding from one
@@ -4458,6 +4833,8 @@ def _check_inline_review_findings(
                     continue
                 cr_block.append(_coderabbit_title(seg))
                 scored_at.append(("CR", c.get("path") or ""))
+                if len(segments) == 1:
+                    _note_withdrawal(c)
             continue
         if parseable and _INLINE_P1_RE.search(body):
             p1_replied = c.get("id") in replied_to
@@ -4481,6 +4858,8 @@ def _check_inline_review_findings(
                 continue  # a verified fix, or the owner's sigil (#4933)
             p1.append(_inline_title(body))
             scored_at.append(("P1", c.get("path") or ""))
+            if login in codex_logins:
+                _note_withdrawal(c)
         elif parseable and _INLINE_P2_RE.search(body):
             if c.get("id") in replied_to:
                 continue  # thread engaged — maintainer consciously accepted the P2
@@ -4598,6 +4977,21 @@ def _check_inline_review_findings(
         if not c.get("reply_to") and c.get("review_id") is not None:
             key = (c.get("login") or "", c.get("review_id"))
             posted_by_review[key] = posted_by_review.get(key, 0) + 1
+    # #5001: a review that says it posted more inline comments than are present
+    # had some deleted. Advisory only (see `_stated_inline_count`), and only on a
+    # complete inline read, where a shortfall cannot be a page that failed.
+    # Reviews are read after the comments, so a review posted in between can
+    # only add a spurious note, never a block.
+    possibly_deleted: list[tuple[str, object, int, int]] = []
+    if complete:
+        for review in reviews:
+            r_login = review.get("login") or ""
+            stated = _stated_inline_count(
+                r_login, review.get("body") or "", devin_logins, coderabbit_logins
+            )
+            present = posted_by_review.get((r_login, review.get("id")), 0)
+            if stated is not None and present < stated:
+                possibly_deleted.append((r_login, review.get("id"), stated, present))
     for review in reviews:
         # Same deadline discipline as the fetch loop this follows: the parse is
         # the one CPU-bound phase here, and a PR with many re-reviews multiplies
@@ -4658,9 +5052,10 @@ def _check_inline_review_findings(
             # review login on the grounds that they are "already handled by
             # another path". They are not, for BODIES: `_check_pr_review_findings`
             # reads `issues/N/comments`, the inline scanner reads
-            # `pulls/N/comments`, and `_codex_reviews`'s jq projection keeps
-            # `{login, commit_id, state}` and discards `body` entirely. So NOTHING
-            # in this file reads a Codex or Advanced-Security review BODY, and
+            # `pulls/N/comments`, and `_codex_reviews` reads a body only to tell
+            # a thread-reply wrapper from a review (#5069), never for findings.
+            # So NOTHING in this file reads a Codex or Advanced-Security review
+            # BODY for findings, and
             # excluding them re-created a silent drop for the reviewers we trust
             # MOST — inside the change written to remove silent drops.
             #
@@ -4827,6 +5222,19 @@ def _check_inline_review_findings(
         for bot_login, title in strangers[:_UNRECOGNISED_LISTED]:
             print(f"  [unrecognised reviewer: {bot_login}] {title}", file=sys.stderr)
         _print_listing_rest(len(strangers))
+    if possibly_deleted:
+        print(
+            f"NOTE: PR #{pr_num} — {len(possibly_deleted)} review(s) state more inline "
+            f"comments than are present, so some may have been deleted. NOT scored "
+            f"(advisory, #5001); read the review and ask who removed what:",
+            file=sys.stderr,
+        )
+        for r_login, r_id, stated, present in possibly_deleted[:5]:
+            print(
+                f"  [possibly deleted: {stated} stated, {present} present] review {r_id} "
+                f"({_one_safe_line(r_login)})",
+                file=sys.stderr,
+            )
     if unclassified_reviews:
         # The SECOND channel's version of the same silent drop. Logins only — no
         # body text: this NOTE's line 0 is not the one `check_pr_report` renders
@@ -4884,6 +5292,16 @@ def _check_inline_review_findings(
                 f"({_safe_report_path(fpath)})",
                 file=sys.stderr,
             )
+    if tampered_excluded:
+        print(
+            f"NOTE: PR #{pr_num} — {len(tampered_excluded)} reviewer comment(s) edited "
+            f"by someone other than their reviewer, on a file outside this PR's diff "
+            f"or a skipped documentation path — NOT scored, as the finding would not be:",
+            file=sys.stderr,
+        )
+        for title, fpath, kind in tampered_excluded[:5]:
+            where = "off-diff" if kind == "off_diff" else "doc"
+            print(f"  [{where}] {title} ({_safe_report_path(fpath)})", file=sys.stderr)
     if off_diff_p1 or off_diff_p2:
         print(
             f"NOTE: PR #{pr_num} — {len(off_diff_p1)} [P1] + {len(off_diff_p2)} "
@@ -4956,6 +5374,7 @@ def _check_inline_review_findings(
         + _CR_BLOCKING_WEIGHT * len(cr_block)
         + len(devin_block)
         + _INLINE_P2_SCORE_WEIGHT * len(devin_minor)
+        + len(tampered_block)
     )
     if devin_analysis:
         print(
@@ -5120,6 +5539,7 @@ def _check_inline_review_findings(
                         + len(doc_skipped_p2)
                         + len(cr_doc_skipped)
                         + len(devin_doc_skipped)
+                        + sum(1 for t in tampered_excluded if t[2] == "doc")
                     ),
                     "below_major": len(cr_advisory),
                     "off_diff": (
@@ -5127,6 +5547,7 @@ def _check_inline_review_findings(
                         + len(off_diff_p1)
                         + len(off_diff_p2)
                         + len(devin_off_diff)
+                        + sum(1 for t in tampered_excluded if t[2] == "off_diff")
                     ),
                     "unanchored": (
                         len(outside_critical) + len(outside_major) + len(outside_minor)
@@ -5196,12 +5617,24 @@ def _check_inline_review_findings(
             f"NOTE: PR #{pr_num} — '# floor-accept' id {unused} {state} on this PR; it waived nothing.",
             file=sys.stderr,
         )
-    floor_hits = len(p1) + len(cr_block) + len(devin_block)
+    floor_hits = len(p1) + len(cr_block) + len(devin_block) + len(tampered_block)
+    if report is not None and (withdrawals or manual_withdrawals):
+        report.withdrawal = _WithdrawalAdvisory(
+            score, threshold, floor_hits - len(withdrawals), tuple(withdrawals), tuple(manual_withdrawals)
+        )
     if floor_hits:
         listing = "\n".join(
             [f"  [P1] {t}" for t in p1[:5]]
             + [f"  [CodeRabbit Critical/Major] {t}" for t in cr_block[:5]]
             + [f"  [Devin severe] {t}" for t in devin_block[:5]]
+            + [f"  {_one_safe_line(t)}" for t in tampered_block[:5]]
+        )
+        edited = (
+            f"\n{len(tampered_block)} reviewer comment(s) were edited by someone other "
+            "than their reviewer: a fix reply cannot clear those; only the owner's "
+            "'# floor-accept=<id>' can."
+            if tampered_block
+            else ""
         )
         reasons = "\n".join(
             f"  finding {fid} ({_safe_report_path(fpath) if fpath else 'no file'}): "
@@ -5213,6 +5646,7 @@ def _check_inline_review_findings(
         return True, (
             f"always-fix floor: {len(p1)} unresolved [P1] + {len(cr_block)} "
             f"CodeRabbit Critical/Major + {len(devin_block)} Devin severe "
+            f"+ {len(tampered_block)} edited reviewer "
             f"finding(s), none cleared by a 'Fixed in <sha>' reply naming a later PR "
             f"commit that touches the finding's file "
             f"(review score {score:.1f}). Severity blocks in EVERY lane (this "
@@ -5222,6 +5656,7 @@ def _check_inline_review_findings(
             f"Fix it and reply in-thread with a line that starts 'Fixed in <sha>.' (the "
             f"fix commit, not a merge; any explanation after it). Otherwise ask the owner, "
             f"and on their yes append '# floor-accept=<id>[,<id>]' to the merge command."
+            f"{edited}"
         )
     if force:
         # '# review-override': no floor finding this scan read is open.
@@ -5541,15 +5976,16 @@ def _pr_base_sha(pr_num: str, repo: str | None = None) -> str | None:
 
 
 def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY review record ``{login, type, commit_id, state, has_body}`` on the PR,
+    """EVERY review record ``{login, type, commit_id, state, has_body, body}`` on the PR,
     oldest-first, or
     None on any API/parse error. The one implementation behind both the Codex reader
     below and the substitute-review lookup, so they parse GitHub's answer the same
     way. It is NOT one fetch: the substitute path calls it again after the Codex
     check, which costs a second read on that path only. Same seam as before: ``_TEST_GH_CODEX_REVIEWS`` (one JSON object
-    per line, ``{login, commit_id[, state][, type]}``; missing ``state`` = active;
-    missing ``type`` reads as a Bot exactly when the login carries the ``[bot]``
-    suffix, which a human login cannot)."""
+    per line, ``{login, commit_id[, state][, type][, body]}``; missing ``state`` =
+    active; missing ``type`` reads as a Bot exactly when the login carries the
+    ``[bot]`` suffix, which a human login cannot; ``body`` is kept only when the
+    line carries the key, so a record without one is never read as blank)."""
     raw = os.environ.get("_TEST_GH_CODEX_REVIEWS")
     if raw is None:
         try:
@@ -5561,7 +5997,7 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, type: .user.type, commit_id: .commit_id, "
-                    "state: .state, has_body: (((.body // \"\") | length) > 0)}",
+                    "state: .state, has_body: (((.body // \"\") | length) > 0), body: .body}",
                 ],
                 capture_output=True,
                 text=True,
@@ -5576,16 +6012,21 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
         except Exception:
             return None
     records: list[dict] = []
-    for line in (raw or "").splitlines():
+    # Split on "\n" only, as _fetch_comments_paged does: the body is projected now
+    # (#5069), and str.splitlines() also breaks on U+0085 and other separators gh
+    # emits literally inside a JSON string, which would drop the whole review.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
+        # A record that does not parse is an unreadable read, never a skipped one:
+        # dropping it could lift a dismissed review's veto (CodeRabbit, #5150).
         try:
             obj = json.loads(line)
         except Exception:
-            continue
+            return None
         if not isinstance(obj, dict):
-            continue
+            return None
         login = obj.get("login") or ""
         utype = obj.get("type")
         if not isinstance(utype, str):
@@ -5602,28 +6043,45 @@ def _pr_review_records(pr_num: str, repo: str | None = None) -> list[dict] | Non
                 "has_body": bool(obj.get("has_body", True)),
             }
         )
+        if "body" in obj:
+            records[-1]["body"] = obj["body"]
     return records
 
 
 def _codex_reviews(pr_num: str, repo: str | None = None) -> list[dict] | None:
-    """EVERY Codex review record ``{commit_id, state}`` on the PR, oldest-first,
+    """EVERY Codex review record ``{commit_id, state, reply_wrapper}`` on the PR, oldest-first,
     or None on any API/parse error (distinct from ``[]`` = query succeeded, no
     Codex review). INCLUDES ``DISMISSED`` reviews — consumers filter per their
     need: freshness (``_codex_review_commit_ids``) skips dismissed (a dismissed
-    review vouches for NO commit); the escalation counter COUNTS them (a
-    dismissed round already RAN and consumed the review budget — #1385 round-5:
-    3 dismissed rounds must still trip the 3-round cap). Uses GitHub's
+    review vouches for NO commit). The round counter does not read this: it
+    counts rounds from review_budget's own query, dismissed ones included. Uses GitHub's
     authoritative per-review ``commit_id`` (immune to prefix grinding); the
     ``/pulls/N/reviews`` endpoint returns reviews oldest-first. Tests inject via
     ``_TEST_GH_CODEX_REVIEWS`` (one JSON object per line: ``{login,
     commit_id[, state]}``; missing ``state`` = active). Fail-safe: None on error.
+
+    ``reply_wrapper`` marks the record GitHub makes for a reply inside a thread
+    (#5069): ``review_findings.is_reply_wrapper``, the predicate the round
+    counter also calls. This REST read has no comment list, and the predicate
+    reads an absent list as empty, so here a COMMENTED review with a blank body
+    is a wrapper even when it carries inline comments, which the round counter
+    would count as a review (0 of 29 real Codex reviews had that shape,
+    2026-11-28). For freshness that can only block. For the clean-signal veto
+    it drops the veto (an allow direction), which needs a blank-body review at
+    head beside a clean comment naming that head; the inline-findings scan still
+    reads its comments. A record whose line has no ``body`` key is never
+    a wrapper.
     """
     records = _pr_review_records(pr_num, repo=repo)
     primary = _primary_reviewer_login()
     if records is None or primary is None:
         return None
     return [
-        {"commit_id": r["commit_id"], "state": r["state"]}
+        {
+            "commit_id": r["commit_id"],
+            "state": r["state"],
+            "reply_wrapper": "body" in r and is_reply_wrapper(r["state"], r["body"], None),
+        }
         for r in records
         if r["login"] == primary
     ]
@@ -5633,14 +6091,19 @@ def _codex_review_commit_ids(pr_num: str, repo: str | None = None) -> list[str] 
     """NON-DISMISSED Codex review commit oids, oldest-first, or None on error.
 
     Freshness identity — a dismissed review vouches for no commit, so the #1366
-    reviewed-head gate must not treat its sha as reviewed. ROUND COUNTING
+    reviewed-head gate must not treat its sha as reviewed. Neither does a
+    thread-reply wrapper (#5069): it names the head at reply time, unreviewed. ROUND COUNTING
     (where dismissed rounds still ran) is ``review_budget.evaluate_pr``'s, not
     this function's. Consumer: ``_latest_codex_reviewed_sha`` (last entry).
     """
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         return None
-    return [r["commit_id"] for r in reviews if r["state"] != "DISMISSED" and r["commit_id"]]
+    return [
+        r["commit_id"]
+        for r in reviews
+        if r["state"] != "DISMISSED" and not r["reply_wrapper"] and r["commit_id"]
+    ]
 
 
 def _latest_codex_reviewed_sha(pr_num: str, repo: str | None = None) -> str | None:
@@ -6511,6 +6974,10 @@ def _check_past_terminal(
 
     - The budget unreadable: block, at any round count, since unknown cannot tell
       below terminal from past it.
+    - Pins (``genesis-pin`` comments, the owner's "merge at head X"; F-B2), at any
+      round count: a ``pin_error`` blocks, and otherwise ``head`` must equal every
+      pinned head exactly. A pin only restricts: past terminal the rules below
+      must hold as well, so a pin never loosens them.
     - Below terminal: pass.
     - Past terminal: pass only when ``head`` (the merge's ``--match-head-commit``)
       is the terminal head, or is the budget's current head and reaches the
@@ -6528,9 +6995,32 @@ def _check_past_terminal(
             f"the review budget is unreadable ({errors}); an agent merge needs a readable "
             f"budget at any round count. Retry, or {owner_route}."
         )
+    merging = (head or "").strip().lower()
+    pins = budget.get("pin_heads") or []
+    pin_error = budget.get("pin_error") or (None if isinstance(pins, list) else "malformed_pins")
+    if pin_error:
+        named = ", ".join(str(p) for p in pins) if isinstance(pins, list) else "unreadable"
+        why = {
+            "malformed_pin": "a maintainer's comment starts with a `genesis-pin` marker "
+            "whose first line is not exactly `<!-- genesis-pin head=<full 40-hex sha> -->`",
+            "pin_not_in_pr": "a pin names a commit that is not in the PR",
+            "pins_disagree": "two pins name different heads",
+        }.get(str(pin_error), "the pins could not be read")
+        return True, (
+            f"the PR's `genesis-pin` comments cannot be honoured ({pin_error}: {why}; "
+            f"pinned: {named or 'none'}). Only the owner moves or removes a pin — {owner_route}."
+        )
+    pins = [str(p).lower() for p in pins]
+    if any(merging != pin for pin in pins):
+        return True, (
+            f"an agent merges only at the owner's pinned head {', '.join(pins)} (a "
+            f"`genesis-pin` comment), and this merge is bound to {merging or 'no head'}. "
+            f"Only the owner moves or removes a pin — {owner_route}."
+        )
+    pin_note = f", merging at the pinned head {merging[:12]}" if pins else ""
     state = budget.get("terminal_state")
     if state == "below":
-        return False, "below terminal"
+        return False, "below terminal" + pin_note
     lane_limit = (
         _review_budget.GATE_DISCOVERY_ROUND_LIMIT
         if budget.get("gate_surface")
@@ -6544,18 +7034,573 @@ def _check_past_terminal(
             f"merge or send back is the owner's call — {owner_route}."
         )
     terminal = terminal.lower()
-    merging = (head or "").strip().lower()
     if merging and merging == terminal:
-        return False, f"past terminal, merging at the terminal head {terminal[:12]}"
+        return False, f"past terminal, merging at the terminal head {terminal[:12]}" + pin_note
     current = str(budget.get("current_head") or "").lower()
     if merging and merging == current and _reaches_over_empty_commits(budget, merging, terminal):
         return False, (
             f"past terminal, head {merging[:12]} reaches the terminal head "
-            f"{terminal[:12]} over empty commits only"
+            f"{terminal[:12]} over empty commits only" + pin_note
         )
     return True, (
         f"past round {lane_limit} the PR moved off its terminal head {terminal}; "
         f"merge or send back is the owner's call — {owner_route}."
+    )
+
+
+# ── Past-terminal route friction (owner ruling 3f6ad6fb, 2026-11-25) ──────────
+# The guarantee is the merge check above; these denies only make the common
+# routes that move a past-terminal head, or open a round on it, fail early.
+# VERDICT: deny, on a POSITIVE match only (an owner-approved escalation after a
+# measured incident). AUDIENCE: the agent. BACKGROUND: a dispatched session is
+# denied the same way (its pushes were already denied outright). Every lookup
+# that fails returns "no match", so unknown evidence keeps today's behaviour
+# (plan note R-S4); only the merge check blocks on it.
+_CODEX_MENTION_RE = re.compile(r"(?<![\w@])@codex\b", re.IGNORECASE)
+_API_PR_THREAD_RE = re.compile(r"/?repos/([^/\s]+/[^/\s]+)/(?:issues|pulls)/(\d+)/(?:comments|reviews)/?\Z")
+_API_COMMENT_RE = re.compile(r"/?repos/[^/\s]+/[^/\s]+/(?:issues|pulls)/comments/(\d+)/?\Z")
+# GraphQL mutations that delete, edit or hide a PR comment or a whole review (the
+# review names mirror builder_guard's list). A match is denied while the repo has any
+# open PR: resolving the target node to its PR would need the node id out of the
+# query or its variables, and this is the simpler of the two rules. Matched only in
+# a document that is a mutation, outside its strings and comments
+# (``gh_merge._graphql_code``).
+_GRAPHQL_COMMENT_REWRITE_RE = re.compile(
+    r"\b(?:deleteIssueComment|updateIssueComment|minimizeComment"
+    r"|deletePullRequestReviewComment|updatePullRequestReviewComment"
+    r"|updatePullRequestReview)\b"
+)
+_GRAPHQL_MUTATION_RE = re.compile(r"\bmutation\b")
+# A whole review (REST): deleting one removes it and its comments, and lowers the
+# round count, as deleting a comment does.
+_API_REVIEW_RE = re.compile(r"/?repos/([^/\s]+/[^/\s]+)/pulls/(\d+)/reviews/\d+/?\Z")
+
+
+def _graphql_rewrites_comment(query: str) -> bool:
+    code = _graphql_code(query)
+    return bool(_GRAPHQL_MUTATION_RE.search(code) and _GRAPHQL_COMMENT_REWRITE_RE.search(code))
+
+
+def _off_terminal_head(budget: dict) -> bool:
+    """For an ``@codex`` request: the PR head is not literally the terminal head.
+    Unlike the merge check there is no empty-commit allowance, because a review
+    at any other sha opens a round."""
+    current = str(budget.get("current_head") or "").lower()
+    return current != str(budget.get("terminal_head") or "").lower()
+
+
+def _owner_command(raw: str, cwd: str | None) -> str:
+    """The command the owner reruns. A deny aborts the whole Bash call, so a
+    ``cd`` earlier in it never ran: name the directory the segment ran in. The
+    command text is kept as typed, so a caller passes the directory BEFORE any
+    ``git -C`` (the push path's ``shell_cwd``), and that ``-C`` applies once."""
+    raw = raw.strip()
+    return f"cd {shlex.quote(cwd)} && {raw}" if cwd else raw
+
+
+def _past_terminal(budget) -> bool:
+    """A READABLE budget (``status: ok``) that is past terminal."""
+    return (
+        isinstance(budget, dict)
+        and budget.get("status") == "ok"
+        and budget.get("terminal_state") == "past"
+    )
+
+
+def _past_terminal_route_text(
+    what: str, pr_num: str, budget: dict, raw: str, cwd: str | None = None
+) -> str:
+    terminal = str(budget.get("terminal_head") or "")[:12]
+    return (
+        f"BLOCKED: {what} on PR #{pr_num}, which is past its terminal review round "
+        f"(terminal head {terminal}). Past terminal there are two choices: merge at the "
+        "terminal head with the remaining issues filed, or send the PR back. Anything "
+        f"else is the owner's call: the owner can run `! {_owner_command(raw, cwd)}` (a "
+        "bang command runs no hook)."
+    )
+
+
+def _push_dest_branches(argv: list[str], cur: str | None) -> list[str]:
+    """The branches a ``git push`` writes or deletes on the remote, from argv: the
+    DESTINATION of each refspec (``HEAD``/``@`` read as the current branch), or the
+    current branch for a push with no refspec (R-S1). A ``+`` force refspec is not a
+    positional; a force push to the public repo is blocked before this is asked.
+    Stated residual: ``--all``/``--mirror``, ``push.default=upstream`` to a
+    differently-named branch and configured push refspecs are read as the current
+    branch only (or nothing), so they keep today's behaviour."""
+    specs = _push_positionals(argv)[1:]
+    if not specs:
+        return [cur] if cur and "--tags" not in argv else []
+    out = []
+    for spec in specs:
+        src, sep, dst = spec.partition(":")
+        name = dst if sep else src
+        name = (cur or "") if name in ("HEAD", "@") else name.removeprefix("refs/heads/")
+        if name and not name.startswith("refs/") and name not in ("main", "master"):
+            out.append(name)
+    return out
+
+
+def _open_prs_for_branch(
+    branch: str, cwd: str | None, push_urls: set[str]
+) -> list[tuple[str, str]]:
+    """``[(number, OWNER/REPO)]`` of the open same-repository PRs headed by
+    ``branch``, in the repo gh resolves at ``cwd``; empty on any failure. As in
+    ``_open_pr_count_for_branch``, a PR counts only when every push URL names its
+    repository (read from the PR's own URL, so it costs no second call): gh may
+    resolve a different repo than the one the push reaches. A response that fills
+    the ``--limit`` window is a truncated read: unknown, so empty (best effort).
+    Stated residual: a FORK PR (``isCrossRepository``) is never matched, so a push
+    to a fork's head branch keeps today's behaviour. Seam
+    ``_TEST_GH_BRANCH_PRS``: a JSON object mapping a branch to ``gh pr list --json
+    number,url,isCrossRepository`` rows."""
+    raw = os.environ.get("_TEST_GH_BRANCH_PRS")
+    try:
+        if raw is not None:
+            rows = json.loads(raw).get(branch, [])
+        else:
+            got = subprocess.run(
+                ["gh", "pr", "list", "--head", branch, "--state", "open", "--json",
+                 "number,url,isCrossRepository", "--limit", str(_PR_LIST_WINDOW)],
+                capture_output=True, text=True, timeout=_gh_timeout(10.0), cwd=cwd or None,
+            )
+            rows = json.loads(got.stdout) if got.returncode == 0 else []
+    except Exception:  # noqa: BLE001 - friction: an unanswerable lookup matches nothing
+        return []
+    if not isinstance(rows, list) or len(rows) >= _PR_LIST_WINDOW:
+        return []
+    out = []
+    for row in rows:
+        url = _PR_URL_RE.match(str(row.get("url") or "")) if isinstance(row, dict) else None
+        if (
+            url
+            and row.get("isCrossRepository") is False
+            and _urls_name_repo(push_urls, f"https://github.com/{url.group(1)}")
+        ):
+            out.append((url.group(2), url.group(1)))
+    return out
+
+
+def _past_terminal_push_deny(
+    seg, cur: str | None, remote: str | None, cwd: str | None, shell_cwd: str | None = None
+) -> str | None:
+    """The refusal for a ``git push`` whose destination is the head branch of a
+    past-terminal PR, or None. One PR lookup per destination branch, and one budget
+    read only when that branch heads an open PR. A destination proven off origin,
+    a branch with no open PR, a failed lookup, an unreadable budget and a dry run
+    (it moves nothing) are None. ``shell_cwd`` is the directory before any
+    ``git -C``: the owner reruns the command as typed, so its ``-C`` applies once."""
+    if _push_is_dry_run(seg) or not _push_dest_meets_origin(remote, cwd, False):
+        return None
+    urls = _push_dest_urls(remote, cwd=cwd) if remote else set()
+    for branch in _push_dest_branches(seg.argv, cur):
+        for pr_num, repo in _open_prs_for_branch(branch, cwd, urls):
+            budget = _terminal_budget(pr_num, repo)
+            if _past_terminal(budget):
+                what = f"this push moves the head of '{branch}'"
+                return _past_terminal_route_text(what, pr_num, budget, seg.raw, shell_cwd or cwd)
+    return None
+
+
+def _pr_is_open(kind: str, ident: str, repo: str | None, cwd: str | None) -> bool:
+    """Whether ``ident`` is an OPEN pull request (``kind`` "pr"; "" is the current
+    branch's), a comment on one (``kind`` "comment"; ``ident`` is the endpoint), or
+    (``kind`` "repo") whether the repo has any open PR. False on any failed read:
+    best effort, by owner ruling. Seam ``_TEST_GH_PR_STATE``: a JSON object mapping
+    ``"pr:<n>"``, ``"comment:<id>"`` or ``"repo:"`` to ``OPEN``/``CLOSED``/``ISSUE``."""
+    raw = os.environ.get("_TEST_GH_PR_STATE")
+    if raw is not None:
+        key = ident if kind != "comment" else (_API_COMMENT_RE.match(ident) or [None, ""])[1]
+        try:
+            return str(json.loads(raw).get(f"{kind}:{key}") or "").upper() == "OPEN"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _route_gh(*args: str) -> str:
+        got = subprocess.run(
+            ["gh", *args], capture_output=True, text=True, timeout=_gh_timeout(8), cwd=cwd or None
+        )
+        return got.stdout.strip() if got.returncode == 0 else ""
+
+    try:
+        if kind == "pr":
+            target = [ident] if ident else []
+            return _route_gh("pr", "view", *target, *_repo_args(repo), "--json", "state", "--jq", ".state") == "OPEN"
+        if kind == "repo":
+            got = _route_gh("pr", "list", *_repo_args(repo), "--state", "open", "--limit", "1",
+                     "--json", "number", "--jq", "length")
+            return got.isdigit() and int(got) > 0
+        parent = _route_gh("api", ident.lstrip("/"), "--jq", ".issue_url // .pull_request_url")
+        parent = parent.removeprefix("https://api.github.com/")
+        if not parent.startswith("repos/"):
+            return False
+        jq = 'if (.pull_request != null or .head != null) then .state else "issue" end'
+        return _route_gh("api", parent, "--jq", jq) == "open"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _route_target(seg, verb: str) -> tuple[str | None, str | None] | None:
+    """``(pr_number, explicit_repo)`` of a ``gh pr|issue comment``, ``gh pr review``
+    or ``gh pr update-branch`` segment: its first bare word after ``verb`` (a number,
+    ``#N`` or a PR URL); a None number means no target (the current branch's PR).
+    None when the target or the repo cannot be read literally (an expansion such as
+    ``"$N"``, a branch name, an unmodelled flag): no match, never a judgement of some
+    other PR (best effort, owner ruling)."""
+    argv = seg.argv
+    if verb == "comment":
+        tok, bad = _comment_positional(argv)
+        if bad or _unresolvable_identity(argv) is not None:
+            return None
+        words = [tok] if tok else []
+    else:
+        words, skip = [], False
+        for tok in argv[argv.index(verb) + 1:] if verb in argv else []:
+            if skip or tok in ("-b", "--body", "-F", "--body-file", "-R", "--repo"):
+                skip = not skip
+                continue
+            if not tok.startswith("-"):
+                words.append(tok)
+    repo = _comment_repo(argv)
+    if repo is not None and ("$" in repo or "`" in repo):
+        return None
+    if not words:
+        return None, repo
+    num, url = _PR_NUMBER_RE.match(words[0]), _PR_URL_RE.match(words[0])
+    if not (num or url):
+        return None
+    return (num.group(1), repo) if num else (url.group(2), repo or url.group(1))
+
+
+# F-S2's other routes (#5155): curl/wget, interpreter inline code and carriers.
+# A comment path in text, end-anchored so a reaction path does not match.
+_COMMENT_PATH_TEXT_RE = re.compile(
+    r"""repos/[^/\s'"]+/[^/\s'"]+/(?:issues|pulls)/comments/\d+/?(?![\w/])"""
+)
+# A delete or edit in text. A bare word is uppercase only, so prose does not
+# match; after a method flag any case counts, as gh reads it (spec AM-4); and a
+# library call.
+_REWRITE_METHOD_TEXT_RE = re.compile(
+    r"""(?:-X\s*|--request\s+|--method[=\s]+)['"]?(?i:DELETE|PATCH)\b"""
+    r"""|\b(?:DELETE|PATCH)\b|\.(?:delete|patch)\s*\("""
+)
+# Code reaches GitHub only through one of these.
+_HTTP_RUNNER_RE = re.compile(r"gh\s+api|curl|wget|requests\.|urllib|http\.client|fetch\(")
+# A lookup on these routes starts only while the shared deadline has room for it
+# (two reads at `_gh_timeout(8)`) plus 15 s kept for the gates after F-S2 (owner
+# rulings 2729ff468d25434d, spec AM-4). MEASURED 2026-11-29: one lookup takes
+# 0.4-1.1 s, so this binds only when GitHub hangs.
+_LOOKUP_RESERVE_S = 15.0
+_LOOKUP_MAX_S = 16.0
+
+
+def _room_to_look() -> bool:
+    return (
+        _merge_deadline is None
+        or _merge_deadline - time.monotonic() >= _LOOKUP_RESERVE_S + _LOOKUP_MAX_S
+    )
+
+
+# A gh placeholder (`{owner}`, `:owner`, `:repo`, `:branch`): gh fills it in from
+# the directory it runs in, and curl never does.
+_PLACEHOLDER_RE = re.compile(r"\{|:(?:owner|repo|branch)\b")
+
+
+def _open_comment(path: str, memo: dict) -> bool:
+    """Whether the comment at literal ``path`` is on an open PR, asked at most once
+    per path in one command (``memo`` lives for one `_past_terminal_route_deny`
+    call). A literal path names its repo, so the lookup needs no directory and no
+    re-parse of the command. A placeholder path is not judged: its repo depends on
+    where gh runs, and resolving that per segment made a long heredoc quadratic
+    and drained the shared deadline (pre-PR review, MEASURED; stated residual,
+    #5206). Without the memo, 60 lines naming one comment made 28 lookups."""
+    if _PLACEHOLDER_RE.search(path):
+        return False
+    if path not in memo:
+        if not _room_to_look():
+            return False
+        memo[path] = _pr_is_open("comment", path, None, None)
+    return memo[path]
+
+
+def _http_groups(argv: list[str], prog: str) -> list[tuple[set[str], list[str]]]:
+    """``(methods, words)`` for each curl ``--next``/``-:`` group of a curl or wget
+    argv. ``methods`` is EVERY method value read in the group, uppercased: curl
+    ``-X``/``--request`` (a separate word; a short group's value is its rest or
+    the next word, by ``_SHORT_VALUE``), wget ``--method`` and its prefixes down
+    to ``--meth``. Every one counts, not the last, because which word is an
+    option's value is not modelled: a value spelled like an option (``-H -XGET``)
+    must not hide the DELETE curl sends."""
+    groups, methods, words = [], set(), []
+    i = 1
+    while i < len(argv):
+        tok, nxt = argv[i], argv[i + 1] if i + 1 < len(argv) else ""
+        i += 1
+        if prog == "curl" and tok in ("--next", "-:"):
+            groups.append((methods, words))
+            methods, words = set(), []
+            continue
+        words.append(tok)
+        opt, eq, val = tok.partition("=")
+        if prog == "wget" and tok.startswith("--meth") and "--method".startswith(opt):
+            methods.add((val if eq else nxt).upper())
+        elif prog == "curl" and tok == "--request":
+            methods.add(nxt.upper())
+        elif prog == "curl" and tok.startswith("-") and not tok.startswith("--"):
+            for k, ch in enumerate(tok[1:], start=1):
+                if ch in _BG_SHORT_VALUE["curl"]:
+                    if ch == "X":
+                        methods.add((tok[k + 1 :] or nxt).upper())
+                    break
+    groups.append((methods, words))
+    return groups
+
+
+def _http_comment_rewrite(
+    argv: list[str], prog: str, memo: dict
+) -> bool:
+    for methods, words in _http_groups(argv, prog):
+        if not methods & {"DELETE", "PATCH"}:
+            continue
+        for word in words + [w.partition("=")[2] for w in words if "=" in w]:
+            bare = word.startswith(("repos/", "/repos/"))
+            try:
+                parts = urlsplit(word if "://" in word or bare else f"https://{word}")
+            except ValueError:
+                continue
+            host = (parts.hostname or "").rstrip(".").lower()
+            path = _bg_norm(parts.path)
+            if (
+                (bare or host == "api.github.com")
+                and _API_COMMENT_RE.match(path)
+                and _open_comment(path, memo)
+            ):
+                return True
+    return False
+
+
+def _text_comment_rewrite(
+    text: str, memo: dict
+) -> bool:
+    """Interpreter code or a carrier's text that deletes or edits a comment on an
+    open PR: a comment path beside a delete/edit word, each distinct path looked
+    up. Strings are not blanked: in code the request sits in one. There is no
+    GraphQL arm on these routes: spec A-6's replay found it refusing an ordinary
+    document write under real lookups, which by owner ruling drops it (spec AM-7)."""
+    if not _REWRITE_METHOD_TEXT_RE.search(text):
+        return False
+    found = (_bg_norm(m.group(0)) for m in _COMMENT_PATH_TEXT_RE.finditer(text))
+    return any(_open_comment(path, memo) for path in dict.fromkeys(found))
+
+
+def _other_route_rewrite(seg, cmd: str, payload: dict, memo: dict) -> str | None:
+    """F-S2's refusal for a curl/wget, interpreter or carrier segment, or None.
+    Best effort (D5): a failed import, an unreadable value, a failed lookup or a
+    reader defect allows."""
+    if _bg_norm is None or not seg.argv:
+        return None
+    try:
+        prog = seg.exe
+        interpreter = _BG_INTERPRETER.fullmatch(os.path.basename(seg.argv[0]))
+        carrier = prog in _BG_CARRIERS or prog in _REPARSE_CARRIERS or seg.verb_unresolved
+        if prog not in ("curl", "wget") and not interpreter and not carrier:
+            return None
+        if prog in ("curl", "wget"):
+            hit = _http_comment_rewrite(seg.argv, prog, memo)
+        elif interpreter:
+            code = _bg_inline_code(seg.argv) or ""
+            hit = bool(_HTTP_RUNNER_RE.search(code)) and _text_comment_rewrite(code, memo)
+        else:
+            hit = _text_comment_rewrite(seg.raw, memo)
+        if not hit:
+            return None
+        # Only the refusal message needs the cwd, so the command is re-parsed once
+        # per refusal, never per segment (MEASURED 2026-11-29: per segment, a
+        # 300-line heredoc took 21 s in the hook, against 0.5 s on main).
+        # Its own try: the refusal is already decided, and a failure here must cost
+        # only the directory in the message, never the refusal.
+        try:
+            cwd = _effective_cwd(cmd, payload, seg=seg)
+        except Exception:  # noqa: BLE001 - message detail only
+            cwd = None
+        return _comment_rewrite_text(seg.raw, cwd if isinstance(cwd, str) else None)
+    except Exception as exc:  # noqa: BLE001 - best effort, by owner ruling: a reader defect allows
+        # Never silent: a reader defect once hid every refusal of these routes until
+        # the tests caught it. Once per command, since one defect can fire on every
+        # segment of a heredoc. CC drops an exit-0 hook's stderr, so the line reaches
+        # the session only when a later gate refuses; a durable record is #5208.
+        if not memo.get("reported"):
+            memo["reported"] = True
+            with contextlib.suppress(Exception):
+                print(f"F-S2 other-route reader failed, not judged: {exc!r}", file=sys.stderr)
+        return None
+
+
+def _past_terminal_route_deny(segs, cmd: str, payload: dict) -> str | None:
+    """The refusal for a route that opens a round on, moves, or rewrites the record
+    of a pull request, or None:
+
+    - ``gh pr update-branch N`` on a past-terminal PR (it moves the head);
+    - an ``@codex`` mention (``gh pr|issue comment N``, ``gh api …/issues/N/comments``,
+      ``gh pr review N``) on a past-terminal PR whose head is off the terminal head.
+      At the terminal head it opens no round and is unchanged (F-B3). An issue
+      number reads as an unknown budget, so it is never matched (R-S3). A
+      ``gh pr comment`` that ``_check_codex_round_escalation`` treats as a review
+      request is left to it, so it costs one budget read, not two;
+    - F-S2: an agent's delete or edit of a comment on ANY open PR
+      (``--delete-last``/``--edit-last``, ``gh api -X DELETE|PATCH
+      …/{issues,pulls}/comments/<id>``): deleting a reviewer's comment lowers the
+      round count, and a pin lives in a comment. A bare comment id costs two API
+      reads to find its PR; a failed read allows (best effort, owner ruling). The
+      GraphQL comment mutations (``_GRAPHQL_COMMENT_REWRITE_RE``) are denied while the
+      repo has any open PR, one read. The REST refusal also covers curl and wget,
+      an interpreter's inline code (``python3 -c``, ``perl -e``, ``node -e``,
+      ``ruby -e``) and a carrier's text (``eval``, ``find -exec``, ``su -c``,
+      ``systemd-run`` and the rest of builder_guard's and shell_parse's carrier sets,
+      and a segment whose verb is unresolved), read with builder_guard's own readers
+      (``_other_route_rewrite``, #5155). Their lookups keep ``_LOOKUP_RESERVE_S`` of
+      the shared deadline for the gates after this one. Stated residuals: a GraphQL
+      comment mutation through any of those routes (a replay found that arm
+      refusing an ordinary document write, so by owner ruling it is not judged); a shell
+      variable or placeholder id; interpreter code from a heredoc or a script file;
+      httpie and xh; wget options abbreviated below ``--meth``, ``--post-data`` or
+      ``--body-data``; interpreter code reaching GitHub with no runner word
+      (``_HTTP_RUNNER_RE``: a split-argv ``subprocess`` list, ``httpx``, node's
+      ``https.request``, perl and ruby HTTP libraries); a lowercase method string
+      in a library call (``requests.request("delete", …)``); a method or URL set
+      other than by a literal ``-X``/``--request``/``--method`` and URL word (curl
+      ``-K``/``--config`` and ``.curlrc``, ``--variable``/``--expand-*``, wget
+      ``-e``/``--execute``/``-i``, a URL read from stdin); in carrier text and
+      interpreter code, a grouped method flag (``curl -sXDELETE``, ``gh api
+      -X=delete``) and a comment path spelled with dot segments, percent-encoding or
+      split shell quotes, which the curl route itself reads (#5206); a placeholder
+      comment path (``{owner}``, ``:owner``, ``:repo``) through curl, wget, a
+      carrier or interpreter code, since only literal paths are looked up there (#5206); ``wget2``; decoy
+      ids that spend the lookup reserve before the real one;
+      curl URL globbing (``comments/{123}``); a ``Host:``
+      header or ``--connect-to`` aimed at GitHub, and ``/repositories/<id>/``
+      paths; other programs that run code (``awk 'BEGIN{system(…)}'``, php, bun,
+      deno, a ``git -c alias.x='!…'``); an edit of a whole review through these
+      routes (the gh route covers it; #5202); ``gh alias`` and ``gh extension``; ssh and
+      docker. Stated false refusals, each only when the comment named is on an open
+      PR: carrier text or interpreter code that names a comment path beside a
+      delete/edit word without making that request (a ``find -exec grep`` pattern, a
+      heredoc line read as a segment, a ``python3 -c`` that GETs and mentions
+      ``PATCH``), and a curl DELETE elsewhere whose option values name the comment URL.
+
+    A target or repo that cannot be read literally is no match (``_route_target``).
+    With no PR number the current branch's PR is resolved, and with no explicit repo
+    the repo is derived, from the command's own resolved cwd only, as the
+    review-request gate does; with no such cwd the route is not judged, never
+    against the hook's own directory. An absolute ``https://api.github.com/`` URL
+    is read as its path."""
+    lookups: dict = {}  # the new routes' comment lookups, one per path
+    for seg in segs:
+        inv = gh_command(seg.argv) if seg.exe == "gh" else None
+        if inv is None:
+            other = _other_route_rewrite(seg, cmd, payload, lookups)
+            if other is not None:
+                return other
+            continue
+        if gh_requests_help(seg.argv):
+            continue
+        cwd = _effective_cwd(cmd, payload, seg=seg)
+        cwd = cwd if isinstance(cwd, str) else None
+        verb = (inv.group, inv.subcommand)
+        api = gh_api_request(seg.argv) if inv.group == "api" else None
+        target: tuple[str | None, str | None] | None = (None, None)
+        body = None
+        if verb in (("pr", "comment"), ("issue", "comment")):
+            target = _route_target(seg, "comment")
+            if target is None:
+                continue  # an unresolvable identity is no match (best effort)
+            # Each flag on its own: gh_bool keeps only the LAST value it reads, so a
+            # `--delete-last=false` would otherwise cancel an `--edit-last`.
+            flags = any(
+                gh_bool(gh_option_values(seg.argv, frozenset({name})), frozenset({name}))
+                for name in ("--delete-last", "--edit-last")
+            )
+            if flags:
+                num, repo = target
+                if (num or cwd) and (repo or cwd) and _pr_is_open("pr", num or "", repo, cwd):
+                    return _comment_rewrite_text(seg.raw, cwd)
+            elif (
+                verb == ("pr", "comment")
+                and target[0]
+                and _comment_review_request(seg.argv)[2] is not False
+            ):
+                continue  # a numbered review request: _check_codex_round_escalation judges it
+            body = _comment_body(seg.argv)[0]
+        elif api is not None and api.endpoint:
+            endpoint = api.endpoint.removeprefix("https://api.github.com/")
+            literal = "{" not in endpoint and ":owner" not in endpoint
+            if endpoint.lstrip("/") == "graphql":
+                queries = [v for k, v in api.fields if k == "query"]
+                if (
+                    any(_graphql_rewrites_comment(q) for q in queries)
+                    and cwd
+                    and _pr_is_open("repo", "", None, cwd)
+                ):
+                    return _comment_rewrite_text(seg.raw, cwd)
+                continue
+            if api.method in ("DELETE", "PATCH") and _API_COMMENT_RE.match(endpoint):
+                if (literal or cwd) and _pr_is_open("comment", endpoint, None, cwd):
+                    return _comment_rewrite_text(seg.raw, cwd)
+                continue
+            review = _API_REVIEW_RE.match(endpoint)
+            # An edit only: GitHub deletes only a PENDING review, which counts no
+            # round, so denying a review delete would protect nothing.
+            if review and api.method in ("PUT", "PATCH"):
+                repo = review.group(1) if literal else None
+                if (repo or cwd) and _pr_is_open("pr", review.group(2), repo, cwd):
+                    return _comment_rewrite_text(seg.raw, cwd)
+                continue
+            thread = _API_PR_THREAD_RE.match(endpoint)
+            if not (thread and api.method == "POST"):
+                continue
+            target = (thread.group(2), thread.group(1) if literal else None)
+            files = {v for _, v in gh_option_values(seg.argv, frozenset({"-F", "--field"})) if v}
+            body = " ".join(
+                v
+                for k, v in api.fields
+                if k == "body" and not (v.startswith("@") and f"{k}={v}" in files)
+            )
+        elif verb in (("pr", "review"), ("pr", "update-branch")):
+            target = _route_target(seg, inv.subcommand)
+            if target is None:
+                continue
+            if verb == ("pr", "review"):
+                tail = ["comment", *seg.argv[seg.argv.index("review") + 1:]]
+                body = _comment_body(tail)[0]
+        update = verb == ("pr", "update-branch")
+        if not update and not (body and _CODEX_MENTION_RE.search(body)):
+            continue
+        num, repo = target
+        if num is None and not repo and cwd:
+            num = _resolve_pr_number("", cwd=cwd)
+        if not repo and cwd:
+            repo = _derive_repo_from_cwd(cwd)
+        if not num or not repo:
+            continue
+        budget = _terminal_budget(num, repo)
+        if not _past_terminal(budget):
+            continue
+        if update:
+            what = "this update-branch moves the head"
+            return _past_terminal_route_text(what, num, budget, seg.raw, cwd)
+        if _off_terminal_head(budget):
+            what = "this @codex mention opens a round"
+            return _past_terminal_route_text(what, num, budget, seg.raw, cwd)
+    return None
+
+
+def _comment_rewrite_text(raw: str, cwd: str | None = None) -> str:
+    return (
+        "BLOCKED: this command deletes or edits a comment on an open pull request. "
+        "Deleting a reviewer's comment lowers the review round count, and a pinned "
+        "head lives in a comment, so an agent does neither on an open PR. Post a new "
+        f"comment instead; the owner can run `! {_owner_command(raw, cwd)}` (a bang "
+        "command runs no hook)."
     )
 
 
@@ -6878,6 +7923,14 @@ def _check_codex_round_escalation(segs, cmd: str = "", payload: dict | None = No
             except Exception as exc:  # noqa: BLE001 - unknown asks/denies; never crashes open.
                 result = {"status": "unknown", "errors": [f"evaluator_raised:{type(exc).__name__}"]}
 
+        # Past terminal with the head moved off the terminal head, the ask past the
+        # limit becomes a deny (owner ruling 3f6ad6fb), for a positive request only;
+        # at the terminal head it stays the ask below (F-B3).
+        if body_signal is True and _past_terminal(result) and _off_terminal_head(result):
+            what = "this review request opens a round"
+            seg_cwd = effective_cwd if isinstance(effective_cwd, str) else None
+            return "deny", _past_terminal_route_text(what, pr_num, result, seg.raw, seg_cwd)
+
         if result.get("status") == "ok" and result.get("confirmation_exempt"):
             marker = _review_budget.confirmation_marker(
                 str(result.get("current_head") or "")
@@ -7038,8 +8091,8 @@ def _codex_clean_signal_at_head(
     - the comment is authored by the configured Codex login with ``type == "Bot"``;
     - its abbreviated id resolves repo-wide to exactly ``head``; a 422 (ambiguous or
       unknown) refuses it. Matching the head implies the commit is the PR's;
-    - NO Codex review object exists at ``head`` in any state (dismissed included),
-      and NO Codex issue comment on the PR carries findings — Codex usually files
+    - NO Codex review object exists at ``head`` in any state (dismissed included;
+      a thread-reply wrapper is none, #5069), and NO Codex issue comment on the PR carries findings — Codex usually files
       findings as a review object, but MEASURED on 2 of 339 PRs it posted them as a
       `💡` issue comment with no review object while the summary read Completed;
     - no non-Codex edit or deleted edit revision exists on any Codex comment;
@@ -7129,7 +8182,12 @@ def _codex_clean_signal_at_head(
     if reviews is None:
         note["reason"] = "Codex's reviews on this PR could not be read"
         return None
-    if any((r.get("commit_id") or "").lower() == head for r in reviews):
+    # A thread-reply wrapper is no review object: it carries no findings, and
+    # the freshness check above already ignores it (#5069).
+    if any(
+        (r.get("commit_id") or "").lower() == head and not r.get("reply_wrapper")
+        for r in reviews
+    ):
         note["reason"] = "a Codex review object (dismissed or pending) sits at the head"
         return None
     looked_up: set[str] = set()
@@ -7349,6 +8407,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_enforcement_commit.py",
             "scripts/review_enforcement_prompt.py",
             "scripts/review_invalidate_on_commit.py",
+            "scripts/structured_answer_capture.py",
             "scripts/surface_handoffs.py",
             "scripts/surface_open_prs.py",
             "scripts/surface_pr_updates.py",
@@ -9355,22 +10414,28 @@ def _scheduled_gate_applies(repo: str | None) -> bool:
     return target.strip().lower() == canonical.strip().lower()
 
 
-def _parse_scheduled_jsonl(raw: str | None) -> list[dict]:
+def _parse_scheduled_jsonl(raw: str | None) -> list[dict] | None:
     """Parse the ``{login, author_association, body}`` JSONL shape into a list of
-    dicts, SKIPPING any malformed/non-object line (fail-closed: a dropped line can
-    only make a marker go UNSEEN → a false block, never a false pass). Mirrors
-    ``_codex_reviews``' per-line tolerance."""
+    dicts, or None when any record does not parse as an object (#5163).
+
+    Records split on "\n" only: jq escapes a newline inside a string but emits U+0085,
+    U+2028 and U+2029 literally, and ``str.splitlines()`` breaks on them, so a body
+    holding one was cut into fragments that were dropped. A dropped row is not a safe
+    loss here: the scan keeps the owner's LAST decisive statement, so losing a later
+    refusal lets an earlier clean verdict stand. An unparseable record therefore makes
+    the whole read unreadable, which the gate refuses."""
     rows: list[dict] = []
-    for line in (raw or "").splitlines():
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except Exception:
-            continue
-        if isinstance(obj, dict):
-            rows.append(obj)
+            return None
+        if not isinstance(obj, dict):
+            return None
+        rows.append(obj)
     return rows
 
 
@@ -9421,7 +10486,10 @@ def _scheduled_review_rows(pr_num: str, repo: str | None = None) -> list[dict] |
                 return None
         except Exception:
             return None
-        rows.extend(_parse_scheduled_jsonl(result.stdout))
+        parsed = _parse_scheduled_jsonl(result.stdout)
+        if parsed is None:
+            return None
+        rows.extend(parsed)
     return rows
 
 
@@ -11457,7 +12525,9 @@ def _stale_base_counts(path: str) -> bool:
     return not _is_doc_path(path)
 
 
-def _stale_base_note(pr_num: str, repo: str | None = None, head: str | None = None) -> str | None:
+def _stale_base_note(
+    pr_num: str, repo: str | None = None, head: str | None = None, past_terminal: bool = False
+) -> str | None:
     """A NOTE when the PR's newest CI run predates base commits touching its code.
 
     WHY: a ``pull_request`` run tests the PR merged onto its base AS IT STOOD when
@@ -11581,14 +12651,23 @@ def _stale_base_note(pr_num: str, repo: str | None = None, head: str | None = No
     if unread and overlaps:
         lines.append(f"{len(unread)} of {len(paths)} code path(s) were not checked.")
     update = " ".join(["gh pr update-branch", pr_num, *_repo_args(repo)])
-    lines += [
+    lines.append(
         "Weigh it before merging: do those changes interact with this PR's? Most "
-        "overlaps merge cleanly.",
-        f"If they may, update the branch ({update}, or a merge or rebase) so CI runs "
-        f"on the current base.",
-        "That moves the head, so the review gate then needs a review of the new head.",
-        "Re-running the old run does not help: a re-run tests the same merge commit.",
-    ]
+        "overlaps merge cleanly."
+    )
+    if past_terminal:
+        # F-S5: past terminal an agent's update is denied (it moves the head).
+        lines.append(
+            "This PR is past its terminal review round, so do not update the branch: "
+            f"if they may, send it back, or the owner runs `! {update}`."
+        )
+    else:
+        lines += [
+            f"If they may, update the branch ({update}, or a merge or rebase) so CI "
+            f"runs on the current base.",
+            "That moves the head, so the review gate then needs a review of the new head.",
+        ]
+    lines.append("Re-running the old run does not help: a re-run tests the same merge commit.")
     return "\n".join(lines)
 
 
@@ -16343,8 +17422,8 @@ def _first_push_needs_pr_text(branch: str) -> str:
         f"most 256 characters; otherwise it "
         f"fails after the push and leaves the branch with no PR. It may also "
         f"carry --no-maintainer-edit. Values must be literal: no `$`, backtick, "
-        f"backslash, `*`, `?`, `[`, `{{` or `~` anywhere in the create (put the "
-        f"body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
+        f"backslash, `*`, `?`, `[`, `{{`, `~`, a newline or a carriage return "
+        f"anywhere in the create (put the body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
         f"--milestone/-m or --project/-p: gh fails the whole create on a name it "
         f"cannot resolve, after the push — add them once the PR exists, with "
         f"`gh pr edit --add-label …` etc. Never --draft/-d, --web, --dry-run, "
@@ -16919,6 +17998,14 @@ def _run_merge_and_push_gates() -> int:
         if _merge_deadline is None:
             _merge_deadline = time.monotonic() + _MERGE_GATE_BUDGET_S
 
+        # ── Past-terminal route friction, and comment rewrites on open PRs ──
+        # Before the round gate, so its deny wins over that gate's ask. See
+        # `_past_terminal_route_deny`; dispatched sessions are denied the same way.
+        route_deny = _past_terminal_route_deny(segs, cmd, payload)
+        if route_deny is not None:
+            print(route_deny, file=sys.stderr)
+            return 2
+
         # ── Codex round-authorization gate (`gh pr comment … @codex review`) ──
         # Review rounds (heads that drew findings; before the round-rule cutover,
         # heads Codex reviewed) decide when standing authorization ends. A dispatched session cannot
@@ -17148,6 +18235,16 @@ def _run_merge_and_push_gates() -> int:
                 # this only relaxes RE-approval of an already-approved branch).
                 cur = _current_branch(cwd=pcwd)
                 push_remote = _effective_push_remote(push_segs[0], cur, cwd=pcwd)
+                # Past terminal, a push onto the PR's head branch is denied, in any
+                # spelling (`_past_terminal_push_deny`). Dispatched sessions were
+                # denied above, so they are denied the same way.
+                _shell = _effective_cwd(cmd, payload, seg=push_segs[0], apply_dash_c=False)
+                terminal_deny = None if pcwd_unknown else _past_terminal_push_deny(
+                    push_segs[0], cur, push_remote, pcwd, _shell if isinstance(_shell, str) else None
+                )
+                if terminal_deny is not None:
+                    print(terminal_deny, file=sys.stderr)
+                    return 2
                 if (
                     not pcwd_unknown
                     and cur
@@ -19088,18 +20185,22 @@ def check_pr_report(
     # and the characterization suite locks report/enforcement agreement on the
     # VERDICT, not on the text, which is what makes an informational tail safe here
     # while a verdict flip would not be.
-    uncounted: list[dict[str, int]] = []
+    inline_details = _InlineReportDetails()
     floor_used: set[int] = set()
     floor_kwargs: dict = (
         {"floor_accept": floor_accept, "floor_accept_used": floor_used} if floor_accept else {}
     )
     blocked, msg = _check_inline_review_findings(
-        pr_num, repo=repo, uncounted_out=uncounted, head=verified_head or None, **floor_kwargs
+        pr_num,
+        repo=repo,
+        uncounted_out=inline_details,
+        head=verified_head or None,
+        **floor_kwargs,
     )
     inline_state = (
         "BLOCK — " + msg.splitlines()[0]
         if blocked
-        else "ok (P2s, if any, printed above)" + _uncounted_clause(uncounted)
+        else "ok (P2s, if any, printed above)" + _uncounted_clause(inline_details)
     )
     print(f"inline-findings: {inline_state}")
     if blocked:
@@ -19109,7 +20210,9 @@ def check_pr_report(
     # owner ruling 2026-10-28) — ADVISORY: a stderr NOTE only, never a row in the
     # verdict, and never run by the merge arm.
     try:
-        stale_note = _stale_base_note(pr_num, repo=repo, head=verified_head)
+        stale_note = _stale_base_note(
+            pr_num, repo=repo, head=verified_head, past_terminal=_past_terminal(_term_budget)
+        )
     except Exception:  # noqa: BLE001 - an advisory NOTE never takes the report down.
         stale_note = None
     if stale_note:
@@ -19163,6 +20266,29 @@ def check_pr_report(
         print(f"rework         : could not check — {rw_head}")
     _print_gate_detail(rw_msg)
     failures += 1 if rw_state == REWORK_BLOCK else 0
+    if (advice := inline_details.withdrawal) is not None:
+        # Each of the three floor classes contributes 1.0 per finding.
+        adjusted = advice.score - len(advice.links)
+        print(
+            f"withdrawal-advisory: enforced score {advice.score:.1f}, "
+            f"score excluding explicit withdrawals {adjusted:.1f} "
+            f"(threshold {advice.threshold:.1f}, other floor findings {advice.other_floor_findings})"
+        )
+        target = _normalize_repo(repo) if repo else _derive_repo_from_cwd(os.getcwd())
+        root = f"https://github.com/{target}/pull/{pr_num}#discussion_r" if target else ""
+        for finding_id, reply_id in advice.links:
+            print(f"  Finding {root}{finding_id} · withdrawal reply {root}{reply_id}")
+        for finding_id, reply_id in advice.manual:
+            print(
+                f"  Finding {root}{finding_id} · check Devin reply {root}{reply_id} manually "
+                "(the reviewer and builder share the account)"
+            )
+        if advice.links and failures == 1 and advice.other_floor_findings == 0 and adjusted < advice.threshold:
+            ids = ",".join(str(finding_id) for finding_id, _ in advice.links)
+            print(
+                "  After checking the withdrawal against current code and GitHub's merge requirements, "
+                f"make the case for owner approval for # floor-accept={ids}."
+            )
     # Emit the actionable merge command ONLY when EVERY gate passed — printing it earlier
     # (right after codex-at-head) suggested a mergeable PR even when the scheduled or finding
     # gate below would block. Bound to the Codex-verified head (the TOCTOU pin).

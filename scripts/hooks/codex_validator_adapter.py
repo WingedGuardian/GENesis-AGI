@@ -86,7 +86,10 @@ def patch_events(payload: dict) -> list[dict]:
     for name in patch_targets(command):
         target = Path(name)
         target = target if target.is_absolute() else cwd / target
-        roots = [home / "tmp/validator", output / "validator-runs"]
+        # Scratch lives under the output tree, which disk hygiene never prunes
+        # (a ~/tmp child goes after 7 quiet days, fewer under disk pressure). The held-verdict folder is
+        # the one both validator clients save closing documents in.
+        roots = [output / "validator-runs", output / "pr-verifications/awaiting-review"]
         if target.is_relative_to(output):
             first = target.relative_to(output).parts
             if first and first[0].startswith("prv-") and first[0] != "prv-":

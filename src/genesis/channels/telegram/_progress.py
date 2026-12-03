@@ -234,6 +234,12 @@ class TurnProgress:
         if len(text) < MIN_PROGRESS_CHARS or now - self._last_sent < MIN_PROGRESS_INTERVAL_S:
             return
         self._last_sent = now
+        # The turn's header rides on the first model-written message, which this
+        # is; it is settled only when the whole unit is accepted, so a failed
+        # send leaves it owed to the final reply.
+        header = self._streamer.owed_header if self._streamer is not None else ""
+        if header:
+            text = header + "\n" + text
         if len(text) <= TELEGRAM_MAX_LENGTH:
             parts = [text]
         else:
@@ -255,6 +261,8 @@ class TurnProgress:
             finally:
                 self._message_sent()
             self._any_delivered = True  # on screen, so no status snapshot after it
+        if header:
+            self._streamer.header_delivered(header)
         self._held = []
         self._upto = len(self._seen)  # a tool call just ended the segment
 

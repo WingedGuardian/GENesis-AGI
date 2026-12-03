@@ -1,0 +1,1 @@
+- Card payment approvals no longer fail on installs whose Claude Code sessions set `PYTHONPATH` (for example a pytest route in user settings): the health MCP server now starts without `PYTHON*` variables, which the payment vault refuses.

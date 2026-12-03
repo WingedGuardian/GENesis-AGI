@@ -106,6 +106,7 @@ GH_CALLERS = {
     "_commit_at_prefix": "api commits/<sha>",
     "_commit_info": "api commits/<sha> (the no-change note)",
     "_commit_touched_files": "api commits/<sha> --paginate",
+    "_edit_histories": "api graphql, stored document edit_history (reviewer comment edits)",
     "_classify_post_review_delta": "api compare/<a>...<b>",
     "_pr_contribution": "api compare/<a>...<b>",
     "_sha_is_ancestor": "api compare/<a>...<b>",
@@ -155,13 +156,15 @@ def _check_run(name: str, conclusion: str, run_id: int, workflow: str = "CI") ->
 
 
 def _codex_review(commit: str, review_id: int = 7001) -> dict:
+    # A real review carries its body. A COMMENTED review with an empty one is the
+    # wrapper GitHub makes for a thread reply, which counts as no review (#5069).
     return {
         "id": review_id,
         "user": _user(CODEX, "Bot"),
         "author_association": "NONE",
         "commit_id": commit,
         "state": "COMMENTED",
-        "body": "",
+        "body": f"Codex review.\n\n**Reviewed commit:** `{commit[:10]}`",
         "submitted_at": "2026-01-02T03:04:05Z",
     }
 
@@ -364,6 +367,7 @@ def _codex_inline(
     """An inline Codex finding on a file the PR changes, in the badge form Codex posts."""
     return {
         "id": comment_id,
+        "node_id": f"PRRC_{comment_id}",
         "in_reply_to_id": None,
         "pull_request_review_id": review_id,
         "user": _user(CODEX, "Bot"),
@@ -384,6 +388,18 @@ def _stale_review_state() -> dict:
     """Codex reviewed an older commit, and the branch changed code since."""
     state = _green_state()
     state["api"][f"pulls/{PR}/reviews"] = [_codex_review(STALE)]
+    # The no-change note reads the reviewed commit and walks back from the head.
+    # Their trees differ and the head has no parent here, so the walk ends with no note.
+    state["api"][f"commits/{STALE}"] = {
+        "sha": STALE,
+        "commit": {"tree": {"sha": "5" * 40}},
+        "parents": [{"sha": BASE_TIP}],
+    }
+    state["api"][f"commits/{HEAD}"] = {
+        "sha": HEAD,
+        "commit": {"tree": {"sha": "6" * 40}},
+        "parents": [],
+    }
     state["graphql"]["codex_signal"] = _codex_thread([])
     state["graphql"]["base_ref"] = {"data": {"repository": {"ref": {"target": {"oid": BASE_TIP}}}}}
     state["api"][f"compare/{STALE}...{HEAD}"] = _compare(STALE, "6" * 40, 60)
@@ -581,6 +597,7 @@ def _answered_p1_state() -> dict:
     }
     owner_review = {
         **_codex_review(HEAD, review_id=7101),
+        "body": "",
         "user": _user(OWNER_LOGIN),
         "author_association": "OWNER",
         "submitted_at": "2026-01-02T05:00:00Z",
@@ -600,6 +617,93 @@ def test_a_maintainer_answered_p1_passes(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
     assert rows["verdict"] == "MERGEABLE (all gates pass)"
+
+
+@pytest.mark.parametrize("other_block", [None, "floor", "score", "ci", "footer", "hidden_marker", "summary"])
+def test_a_coderabbit_withdrawal_reports_both_scores_without_clearing_the_floor(tmp_path, other_block):
+    state = _green_state()
+    state["graphql"]["codex_signal"] = _codex_thread([])
+    finding = _codex_inline()
+    finding["user"] = _user("coderabbitai[bot]", "Bot")
+    finding["body"] = "_🩺 Stability_ | _🟠 Major_ | _⚡ Quick win_\n\n**Honor dry-run.**"
+    reply = {
+        **finding,
+        "id": 9102,
+        "node_id": "PRRC_9102",
+        "in_reply_to_id": 9101,
+        "body": (
+            "<!-- coderabbit-ai-generated:v1 -->\n\n"
+            "@example-owner You’re right. Dry-run exits before the stop call. "
+            "I withdraw the finding.\n\nThe planned full-script test will help protect this behavior.\n\n"
+            "---\n\n<details>\n<summary>Learnings added</summary>\nExample\n</details>\n\n"
+            "<!-- <review_comment_withdrawn> -->\n\nReview thread resolved.\n\n"
+            "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+            "<!-- This is an auto-generated reply by CodeRabbit -->"
+        ),
+    }
+    comments = [finding, reply]
+    if other_block == "floor":
+        comments.append(_codex_inline(comment_id=9103))
+    elif other_block == "score":
+        comments.extend(_codex_inline("P2", comment_id=cid) for cid in range(9103, 9109))
+    elif other_block == "ci":
+        state["pr_view"]["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+    elif other_block == "footer":
+        reply["body"] += "\n\n<sub>The original finding still stands.</sub>"
+    elif other_block == "hidden_marker":
+        marker = "<!-- <review_comment_withdrawn> -->\n\n"
+        reply["body"] = reply["body"].replace(marker, "").replace("Example\n", "Example\n" + marker)
+    elif other_block == "summary":
+        reply["body"] = reply["body"].replace(
+            "Example\n</details>",
+            "Example\n</details>\n<details>\n<summary>The finding still stands.</summary>\n</details>",
+        )
+    state["api"][f"pulls/{PR}/comments"] = comments
+    proc, rows, _ = _report(tmp_path, state)
+    assert proc.returncode == 1, proc.stdout
+    assert rows["inline-findings"].startswith("BLOCK")
+    assert rows["verdict"] == f"{2 if other_block == 'ci' else 1} gate(s) would block"
+    assert "merge-with" not in rows
+    if other_block in {"footer", "hidden_marker", "summary"}:
+        assert "withdrawal-advisory" not in rows
+        return
+    adjusted = {None: 0.0, "floor": 1.0, "score": 3.0, "ci": 0.0}[other_block]
+    assert (
+        f"enforced score {adjusted + 1:.1f}, score excluding explicit withdrawals {adjusted:.1f}"
+        in rows["withdrawal-advisory"]
+    )
+    assert f"/pull/{PR}#discussion_r9101" in proc.stdout
+    assert f"/pull/{PR}#discussion_r9102" in proc.stdout
+    assert ("owner approval for # floor-accept=9101" in proc.stdout) == (other_block is None)
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_a_finding_edited_by_the_owner_blocks(tmp_path, edited):
+    """#5001: a Codex P1 the owner edited down to a P2 is read through the real edit
+    history query and blocks as an edited finding; the same P2 left as posted does
+    not block on its own."""
+    state = _green_state()
+    state["api"][f"pulls/{PR}/comments"] = [_codex_inline("P2")]
+    if edited:
+        state["edit_history"] = {
+            "PRRC_9101": {
+                "fullDatabaseId": "9101",
+                "author": {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")},
+                "userContentEdits": {
+                    "totalCount": 1,
+                    "nodes": [
+                        {"editor": {"__typename": "User", "login": OWNER_LOGIN}, "deletedBy": None}
+                    ],
+                },
+            }
+        }
+    proc, rows, calls = _report(tmp_path, state)
+    assert any("ids[]=PRRC_9101" in c["argv"] for c in calls), "the edit history was not read"
+    if edited:
+        assert rows["inline-findings"].startswith("BLOCK"), rows["inline-findings"]
+        assert f"[edited by {OWNER_LOGIN}]" in proc.stdout, proc.stdout
+    else:
+        assert rows["inline-findings"].startswith("ok"), rows["inline-findings"]
 
 
 @pytest.mark.parametrize(("at_head", "clears"), [("d" * 40, True), ("c" * 40, False)])
@@ -1090,6 +1194,17 @@ def test_the_review_budget_answer_carries_only_what_the_document_selects(tmp_pat
     assert "files" not in pull
 
 
+def test_the_review_budget_answer_serves_comment_author_association(tmp_path):
+    """GitHub answers ``authorAssociation`` on every comment node the budget reads
+    (the pin rule needs it), so the replayed answer has the same shape."""
+    doc = GRAPHQL_DOCUMENTS["review_budget"]
+    proc = _fake_gh(tmp_path, ["api", "graphql", "-f", f"query={doc}", *_VARS])
+    assert proc.returncode == 0, proc.stderr
+    nodes = json.loads(proc.stdout)["data"]["repository"]["pullRequest"]["comments"]["nodes"]
+    assert nodes, "the replayed fixture carries no issue comment, so this checks nothing"
+    assert all(isinstance(n.get("authorAssociation"), str) for n in nodes), nodes
+
+
 def _module_strings(path: Path) -> tuple[dict[str, str], ast.Module]:
     """Module-level string constants of ``path``, read as text and never imported:
     the corpus mutates these files, and an import would hand the test the mutant."""
@@ -1142,6 +1257,7 @@ def _live_graphql_documents() -> dict[str, str]:
     live = {
         "base_ref": base_ref[0],
         "codex_signal": guard["_CODEX_SIGNAL_QUERY"],
+        "edit_history": guard["_EDIT_HISTORY_QUERY"],
         "blob_oids": guard["_BLOB_OIDS_QUERY"],
         "outside_pr": guard["_OUTSIDE_PR_QUERY"],
         "delivery_changes": _module_strings(_DELIVERY_MARKER)[0]["_CHANGES_Q"],

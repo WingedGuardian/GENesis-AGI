@@ -6,7 +6,8 @@
 #
 # Usage:
 #   scripts/restore.sh [--from <backup-repo-url>] [--dry-run] [--force] [--database-only]
-#                     [--refresh-snapshot] [--transcript-preference PATH=legacy|legacy-plain|legacy-encrypted|v2] (repeatable)
+#                     [--snapshot YYYYMMDDTHHMMSSZ] [--refresh-snapshot]
+#                     [--transcript-preference PATH=legacy|legacy-plain|legacy-encrypted|v2] (repeatable)
 #
 # Environment variables (match backup.sh):
 #   GENESIS_BACKUP_REPO        — Git URL (used when a fresh clone is needed)
@@ -68,6 +69,7 @@ BACKUP_REPO_OVERRIDE=""
 DRY_RUN=false
 FORCE=false
 REFRESH_SNAPSHOT=false
+REQUESTED_SNAPSHOT=""
 _RESTORE_MANAGED=false
 _PV_GAP=""  # set from the selected snapshot's COMPLETE marker (payment_vault <status>)
 DATABASE_ONLY=false
@@ -78,6 +80,12 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=true; shift ;;
         --force) FORCE=true; shift ;;
         --refresh-snapshot) REFRESH_SNAPSHOT=true; shift ;;
+        --snapshot)
+            if [ $# -lt 2 ] || ! python3 "$_SCRIPT_DIR/lib/restore_selection.py" validate-stamp "${2:-}" >/dev/null 2>&1; then
+                echo "Invalid snapshot stamp; expected a UTC date in YYYYMMDDTHHMMSSZ form" >&2
+                exit 2
+            fi
+            REQUESTED_SNAPSHOT="$2"; shift 2 ;;
         --transcript-preference)
             [ $# -ge 2 ] || { echo "Missing transcript preference" >&2; exit 2; }
             _TRANSCRIPT_PREFERENCES+=("--preference=$2"); shift 2 ;;
@@ -108,6 +116,8 @@ _MEMORY_RESTORED=0
 _EVAL_RESTORED=0
 _IDENTITY_RESTORED=0
 _IDENTITY_KEPT=0
+_USER_CONFIG_RESTORED=0
+_USER_CONFIG_KEPT=0
 _EXTRA_RESTORED=0
 # Set by _pull_from_offsite once a snapshot is selected: §4c then restores only
 # the extra archives that snapshot supplied (newline-separated names), never a
@@ -128,7 +138,7 @@ _write_status() {
     _failures_json=$(printf '%s\n' "${_FAILURES[@]:-}" | python3 -c "import json,sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l]))")
     mkdir -p "$(dirname "$_STATUS_FILE")"
     cat > "$_STATUS_FILE" <<STATUSEOF
-{"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","success":$_SUCCESS,"dry_run":$DRY_RUN,"sqlite_restored":$_SQLITE_RESTORED,"qdrant_restored":$_QDRANT_RESTORED,"transcripts_restored":$_TRANSCRIPT_RESTORED,"memory_restored":$_MEMORY_RESTORED,"eval_restored":$_EVAL_RESTORED,"identity_restored":$_IDENTITY_RESTORED,"identity_kept":$_IDENTITY_KEPT,"extra_restored":$_EXTRA_RESTORED,"cc_memory_restored":$_CCMEM_RESTORED,"overlays_restored":$_OVERLAYS_RESTORED,"secrets_restored":$_SECRETS_RESTORED,"duration_s":$_duration,"failures":$_failures_json}
+{"timestamp":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","success":$_SUCCESS,"dry_run":$DRY_RUN,"sqlite_restored":$_SQLITE_RESTORED,"qdrant_restored":$_QDRANT_RESTORED,"transcripts_restored":$_TRANSCRIPT_RESTORED,"memory_restored":$_MEMORY_RESTORED,"eval_restored":$_EVAL_RESTORED,"identity_restored":$_IDENTITY_RESTORED,"identity_kept":$_IDENTITY_KEPT,"user_config_restored":$_USER_CONFIG_RESTORED,"user_config_kept":$_USER_CONFIG_KEPT,"extra_restored":$_EXTRA_RESTORED,"cc_memory_restored":$_CCMEM_RESTORED,"overlays_restored":$_OVERLAYS_RESTORED,"secrets_restored":$_SECRETS_RESTORED,"duration_s":$_duration,"failures":$_failures_json}
 STATUSEOF
 }
 # ── Deploy-in-progress marker ────────────────────────────────────────
@@ -150,6 +160,7 @@ source "$_SCRIPT_DIR/lib/deploy_marker.sh"
 _SQL_TMP=""
 _QDRANT_TMP=""
 _DB_STAGE=""
+_SELECTED_MARKER_TMP=""
 _rm_stage() {  # remove a §4c staging tree, which may hold read-only dirs; never fatal
     [ -n "${1:-}" ] && [ -e "$1" ] || return 0
     chmod -R u+rwx -- "$1" 2>/dev/null || true
@@ -157,7 +168,7 @@ _rm_stage() {  # remove a §4c staging tree, which may hold read-only dirs; neve
     [ ! -e "$1" ]
 }
 _cleanup_plaintext() {
-    rm -f "${_SQL_TMP:-}" "${_QDRANT_TMP:-}" "${_XT_TAR:-}" "${_XT_ERR:-}" 2>/dev/null || true
+    rm -f "${_SQL_TMP:-}" "${_QDRANT_TMP:-}" "${_XT_TAR:-}" "${_XT_ERR:-}" "$_SELECTED_MARKER_TMP" 2>/dev/null || true
     _rm_stage "${_XT_STAGE:-}" || true  # §4c plaintext staging
     if [ -n "${_DB_STAGE:-}" ]; then
         rm -f "$_DB_STAGE" "$_DB_STAGE-journal" "$_DB_STAGE-wal" "$_DB_STAGE-shm" 2>/dev/null || true
@@ -455,13 +466,15 @@ confirm() {
 
 # ── Obtain backup repo ───────────────────────────────────────────────
 _EXPLICIT_LOCAL_SOURCE=false
-if [ -n "$BACKUP_REPO_OVERRIDE" ]; then
-    if [ -d "$BACKUP_REPO_OVERRIDE/.git" ] || [ -d "$BACKUP_REPO_OVERRIDE" ]; then
-        # Treat as local path
-        BACKUP_DIR="$BACKUP_REPO_OVERRIDE"
-        _EXPLICIT_LOCAL_SOURCE=true
-        log "Using backup source: $BACKUP_DIR"
-    elif [ "$(_backend_resolve)" != none ] && ! $DATABASE_ONLY; then
+if [ -n "$BACKUP_REPO_OVERRIDE" ] && { [ -d "$BACKUP_REPO_OVERRIDE/.git" ] || [ -d "$BACKUP_REPO_OVERRIDE" ]; }; then
+    BACKUP_DIR="$BACKUP_REPO_OVERRIDE"
+    _EXPLICIT_LOCAL_SOURCE=true
+    log "Using backup source: $BACKUP_DIR"
+elif [ -n "$REQUESTED_SNAPSHOT" ]; then
+    [ -z "$BACKUP_REPO_OVERRIDE" ] || die "with --snapshot, --from must name an existing local directory"
+    [ "$(_backend_resolve)" != none ] || die "--snapshot requires a configured off-site backend"
+elif [ -n "$BACKUP_REPO_OVERRIDE" ]; then
+    if [ "$(_backend_resolve)" != none ] && ! $DATABASE_ONLY; then
         log "Off-site recovery does not require a Tier-1 clone"
     else
         log "Cloning backup repo from $BACKUP_REPO_OVERRIDE..."
@@ -482,7 +495,8 @@ elif [ ! -d "$BACKUP_DIR/.git" ] && [ ! -d "$BACKUP_DIR" ]; then
     fi
 fi
 
-if [ -d "$BACKUP_DIR/.git" ] && { [ "$(_backend_resolve)" = none ] || $DATABASE_ONLY; }; then
+if { [ -z "$REQUESTED_SNAPSHOT" ] || $_EXPLICIT_LOCAL_SOURCE; } \
+    && [ -d "$BACKUP_DIR/.git" ] && { [ "$(_backend_resolve)" = none ] || $DATABASE_ONLY; }; then
     (cd "$BACKUP_DIR" && git pull --rebase --quiet 2>/dev/null) || log "git pull failed, continuing with local backup state"
 fi
 
@@ -495,7 +509,7 @@ _AUDIT_SRC="$BACKUP_DIR/audit/merge_overrides"
 _pull_from_offsite() {
     backend_init
     trap 'backend_cleanup' RETURN
-    local be identity workspace_root pinned snap host_dir off_host latest hosts names rc marker component destination fname listing stage
+    local be identity workspace_root pinned snap host_dir off_host latest hosts dates names rc marker component destination fname listing stage
     be="$(backend_name)"
     [ "$be" = none ] && return 0
     # Hook audit records are self-contained Tier-1 payloads, not snapshot state.
@@ -513,7 +527,10 @@ _pull_from_offsite() {
     _EXTRA_FROM_SNAPSHOT=true
     _TRANSCRIPTS_PULLED=""
     _EXTRA_PULLED=""
-    if $DRY_RUN; then log "off-site: (dry-run) would resume or select a snapshot via $be"; return 0; fi
+    if $DRY_RUN && [ -z "$REQUESTED_SNAPSHOT" ]; then
+        log "off-site: (dry-run) would resume or select a snapshot via $be"
+        return 0
+    fi
     workspace_root="$HOME/backups/.genesis-restore"
     python3 - "$workspace_root" "$BACKUP_DIR" "$GENESIS_DIR" "${_BACKEND_LOCAL_ROOT:-}" <<'PYBOUNDARY' || die "restore workspace overlaps a backup or recovery target"
 import pathlib
@@ -527,7 +544,10 @@ for raw in sys.argv[2:]:
         raise SystemExit(1)
 PYBOUNDARY
     identity="$be:${_BACKEND_LOCAL_ROOT:-${_BACKEND_NAS:-}}"
-    pinned=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" pinned "$workspace_root") || die "damaged restore selection; no local fallback permitted"
+    local -a pin_identity=()
+    if [ -n "$REQUESTED_SNAPSHOT" ] && ! $REFRESH_SNAPSHOT; then pin_identity+=("$identity"); fi
+    pinned=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" pinned "$workspace_root" "${pin_identity[@]}") \
+        || die "cannot read pinned restore selection; no local fallback permitted"
     _latest_complete() {
         local hd="$1" entries st children
         entries=$(backend_list_dirs_strict "$hd") || return 1
@@ -540,6 +560,12 @@ PYBOUNDARY
     }
     marker=""
     if [ -n "$pinned" ] && ! $REFRESH_SNAPSHOT; then
+        if [ -n "$REQUESTED_SNAPSHOT" ] && {
+            [ "${pinned##*/}" != "$REQUESTED_SNAPSHOT" ] ||
+            { [ -n "${GENESIS_BACKUP_NAS_HOST:-}" ] && [ "${pinned%/*}" != "Genesis/$GENESIS_BACKUP_NAS_HOST" ]; }
+        }; then
+            die "requested snapshot differs from the pinned selection; use --refresh-snapshot to change it"
+        fi
         snap="$pinned"
         log "off-site: resuming pinned snapshot ${snap##*/} (backend: $be)"
     else
@@ -547,27 +573,51 @@ PYBOUNDARY
         off_host="${GENESIS_BACKUP_NAS_HOST:-$(hostname)}"
         hosts=$(backend_list_dirs_strict Genesis) || die "off-site: cannot list source hosts"
         host_dir="Genesis/$off_host"
-        latest=""
-        if grep -Fxq "$off_host" <<<"$hosts"; then
-            rc=0
-            latest=$(_latest_complete "$host_dir") || rc=$?
-            [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die "off-site: cannot inspect source snapshots"
-        elif [ "$(grep -c . <<<"$hosts")" = 1 ]; then
+        if ! grep -Fxq -- "$off_host" <<<"$hosts"; then
+            if [ -n "$REQUESTED_SNAPSHOT" ] && [ -n "${GENESIS_BACKUP_NAS_HOST:-}" ]; then
+                die "off-site: no source snapshots under the configured host"
+            fi
+            [ "$(grep -c . <<<"$hosts")" = 1 ] || die "off-site: no COMPLETE dated snapshot; no restorable payloads found"
             host_dir="Genesis/$hosts"
             log "off-site: no snapshots under host '$off_host' — using the only host: $hosts"
+        fi
+        if [ -n "$REQUESTED_SNAPSHOT" ]; then
+            [[ "$host_dir" =~ ^Genesis/[A-Za-z0-9._-]+$ && "$host_dir" != Genesis/. && "$host_dir" != Genesis/.. ]] \
+                || die "off-site: invalid host for requested snapshot"
+            latest="$REQUESTED_SNAPSHOT"
+            dates=$(backend_list_dirs_strict "$host_dir") || die "off-site: cannot list requested source dates"
+            grep -Fxq "$latest" <<<"$dates" || die "off-site: requested snapshot $latest was not found under $host_dir"
+            listing=$(backend_list_strict "$host_dir/$latest") || die "off-site: cannot inspect requested snapshot $latest"
+            grep -Fxq COMPLETE <<<"$listing" || die "off-site: requested snapshot $latest has no COMPLETE marker"
+        else
             rc=0
             latest=$(_latest_complete "$host_dir") || rc=$?
             [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die "off-site: cannot inspect source snapshots"
+            [ -n "$latest" ] || die "off-site: no COMPLETE dated snapshot; no restorable payloads found"
         fi
-        if [ -z "$latest" ]; then die "off-site: no COMPLETE dated snapshot; no restorable payloads found"; fi
         snap="$host_dir/$latest"
         # Validate the selected marker before publishing selection, including refresh.
-        marker=$(mktemp -p "$GENESIS_BIG_TMP" selected-complete.XXXXXX)
-        if ! backend_get "$snap/COMPLETE" "$marker"; then rm -f "$marker"; die "off-site: cannot validate selected COMPLETE marker"; fi
-        log "off-site: pulling latest snapshot $latest (backend: $be)"
+        _SELECTED_MARKER_TMP=$(mktemp -p "$GENESIS_BIG_TMP" selected-complete.XXXXXX)
+        marker="$_SELECTED_MARKER_TMP"
+        backend_get "$snap/COMPLETE" "$marker" || die "off-site: cannot validate selected COMPLETE marker for $latest"
+        if [ -n "$REQUESTED_SNAPSHOT" ]; then
+            $DRY_RUN || log "off-site: pulling requested snapshot $latest (backend: $be)"
+        else
+            log "off-site: pulling latest snapshot $latest (backend: $be)"
+        fi
+    fi
+    if $DRY_RUN; then
+        if [ -n "$marker" ]; then
+            python3 "$_SCRIPT_DIR/lib/restore_selection.py" validate-marker "$marker" \
+                || die "off-site: invalid COMPLETE marker for $latest"
+        fi
+        log "off-site: (dry-run) would restore requested snapshot ${snap##*/} from ${snap%/*} (backend: $be)"
+        _SUCCESS=true
+        exit 0
     fi
     _RESTORE_WORKSPACE=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" open "$workspace_root" "$identity" "$snap" "$REFRESH_SNAPSHOT" "$marker") || die "cannot open private restore selection"
     [ -z "$marker" ] || rm -f "$marker"
+    _SELECTED_MARKER_TMP=""
     BACKUP_DIR="$_RESTORE_WORKSPACE/view"
     host_dir="${snap%/*}"
 
@@ -636,6 +686,7 @@ PYBOUNDARY
     _selected_pull_component eval eval '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component eval/golden eval/golden '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component identity identity '^[A-Za-z0-9_][A-Za-z0-9._-]*\.gpg$'
+    _selected_pull_component user_config user_config '^[A-Za-z0-9_][A-Za-z0-9._-]*\.gpg$'
     _selected_pull_component creds creds '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component creds/ssh creds/ssh '^[A-Za-z0-9._-]+\.gpg$'
 
@@ -698,7 +749,7 @@ PYBOUNDARY
         fi
         while IFS= read -r fname; do
             case "$fname" in
-                identity/*) warn "off-site: that backup run did not capture $fname; the snapshot holds its last good copy, if any" ;;
+                identity/*|user_config/*) warn "off-site: that backup run did not capture $fname; the snapshot holds its last good copy, if any" ;;
                 *) warn "off-site: snapshot does not hold extra directory $fname (backup skipped it that run)" ;;
             esac
         done < <(awk '$1 == "skipped" {$1=""; sub(/^ /, ""); print}' "$marker" | tr -cd '[:print:]\n')
@@ -712,6 +763,9 @@ PYBOUNDARY
 
 if $_EXPLICIT_LOCAL_SOURCE; then
     log "Using explicit local source without off-site replacement"
+    if [ -n "$REQUESTED_SNAPSHOT" ]; then
+        log "--snapshot applies only to off-site recovery; local source remains selected"
+    fi
     if $REFRESH_SNAPSHOT; then
         log "--refresh-snapshot applies only to off-site recovery; local source remains selected"
     fi
@@ -730,6 +784,10 @@ fi
 # here — matching what the sections actually accept, or the guard false-fails a
 # valid legacy backup.
 _dir_has_file() { [ -d "$1" ] && find "$1" -type f -print -quit 2>/dev/null | grep -q .; }
+# A top-level regular *.gpg file: what §4d and §4e restore (a README is not one).
+_dir_has_flat_gpg() {
+    [ -d "$1" ] && find "$1" -maxdepth 1 -type f -name '*.gpg' -print -quit 2>/dev/null | grep -q .
+}
 _backup_has_payload() {
     local d="$BACKUP_DIR" _m
     { [ -f "$d/data/genesis.sql.gpg" ] || [ -f "$d/data/genesis.sql" ]; } && return 0
@@ -737,7 +795,8 @@ _backup_has_payload() {
     _dir_has_file "$d/transcripts" && return 0
     _dir_has_file "$d/memory" && return 0
     _dir_has_file "$d/eval" && return 0
-    _dir_has_file "$d/identity" && return 0
+    _dir_has_flat_gpg "$d/identity" && return 0
+    _dir_has_flat_gpg "$d/user_config" && return 0
     # §4c restores these; matched to what §4c reads (`*.tar.gpg`), not any file.
     find "$d/extra" -maxdepth 1 -type f -name '*.tar.gpg' -print -quit 2>/dev/null | grep -q . && return 0
     _dir_has_file "$d/creds" && return 0
@@ -783,7 +842,7 @@ for candidate in "$BACKUP_DIR"/data/genesis.sql.gpg "$BACKUP_DIR"/secrets/secret
 done
 # `|| true`: find exits 1 for any start point that is absent (most backups lack
 # some of these), and under pipefail that status hid a match found further on.
-if { find "$BACKUP_DIR"/transcripts "$BACKUP_DIR"/memory "$BACKUP_DIR"/data/qdrant "$BACKUP_DIR"/extra "$BACKUP_DIR"/identity "$BACKUP_DIR"/analytics -name '*.gpg' -print -quit 2>/dev/null || true; } | grep -q .; then
+if { find "$BACKUP_DIR"/transcripts "$BACKUP_DIR"/memory "$BACKUP_DIR"/data/qdrant "$BACKUP_DIR"/extra "$BACKUP_DIR"/identity "$BACKUP_DIR"/user_config "$BACKUP_DIR"/analytics -name '*.gpg' -print -quit 2>/dev/null || true; } | grep -q .; then
     _has_encrypted=true
 fi
 if $_has_encrypted && [ -z "$_BACKUP_PASSPHRASE" ]; then
@@ -1513,6 +1572,124 @@ else
     log "Identity files: no backup directory"
 fi
 
+# ── 4e. User config directory ────────────────────────────────────────
+# ~/.genesis/config (backup §6g): the settings overlays and the other files this
+# install set for itself. Copies are flat, `__` standing for `/`. Every decoded
+# segment is checked, and no parent on the way may be a symlink, so a payload name
+# can never write outside the directory. A newer local file is kept unless --force.
+log "--- User config ---"
+if [ -d "$BACKUP_DIR/user_config" ]; then
+    _UCFG_TARGET="$HOME/.genesis/config"
+    _UCFG_STAMP="${_IDENTITY_STAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
+    if [ -L "$_UCFG_TARGET" ]; then
+        warn "user config: $_UCFG_TARGET is a symlink; not restored through it"
+    else
+        # Nothing is pruned (backup §6g), so a path that turned from a file into a
+        # directory, or back, leaves copies of both layouts. Restoring deepest first
+        # lets the directory layout land; the other side is then a layout conflict,
+        # skipped and counted as kept, and both copies stay in the backup. This
+        # favours the directory (the layout code creates: modules/,
+        # research-profiles/, reflection/); it does not know which side is newer.
+        _ucfg_by_depth() {
+            local f n d
+            while IFS= read -r -d '' f; do
+                n="${f##*/}"
+                d="${n//__/}"
+                printf '%06d\t%s\0' "$(( (${#n} - ${#d}) / 2 ))" "$f"
+            done < <(find "$BACKUP_DIR/user_config" -maxdepth 1 -type f -name '*.gpg' -print0 2>/dev/null)
+        }
+        # A dry run creates nothing, so the directories a real run would make are
+        # recorded here and treated as present: the preview reports the same
+        # conflicts the real run meets.
+        declare -A _ucfg_planned=()
+        while IFS= read -r -d '' src; do
+            src="${src#*$'\t'}"
+            name="${src##*/}"
+            _stem="${name%.gpg}"
+            rel="${_stem//__//}"
+            _ucfg_bad=false
+            # A control byte (a newline would end `read` below early, so only part of
+            # the name would be checked), or a '_' beside a '/' (a path the backup
+            # never writes, since it would not decode back to itself), is refused first.
+            case "$rel" in ''|*[[:cntrl:]]*|/*|*/|*_/*|*/_*) _ucfg_bad=true ;; esac
+            _ucfg_parts=()
+            $_ucfg_bad || IFS='/' read -r -a _ucfg_parts <<< "$rel"
+            for _seg in "${_ucfg_parts[@]}"; do
+                case "$_seg" in ''|.|..) _ucfg_bad=true ;; esac
+            done
+            case "$rel" in genesis.yaml|watchgod.conf|serena-shared.json|codebase-managed.json|codebase-managed.json.*|genesis.malformed-*|*.bak-*|*.tmp) _ucfg_bad=true ;; esac
+            # Containment, checked on the resolved path as well as on the segments.
+            case "$(realpath -m -- "$_UCFG_TARGET/$rel")/" in
+                "$(realpath -m -- "$_UCFG_TARGET")"/?*) ;;
+                *) _ucfg_bad=true ;;
+            esac
+            if $_ucfg_bad; then
+                warn "user config: unexpected payload $(printf '%q' "$name"); skipped"
+                continue
+            fi
+            dst="$_UCFG_TARGET/$rel"
+            _ucfg_dir="$_UCFG_TARGET"
+            _ucfg_file_in_way=false
+            for _seg in "${_ucfg_parts[@]:0:${#_ucfg_parts[@]}-1}"; do
+                _ucfg_dir="$_ucfg_dir/$_seg"
+                if [ -L "$_ucfg_dir" ]; then
+                    _ucfg_bad=true
+                elif [ -e "$_ucfg_dir" ] && [ ! -d "$_ucfg_dir" ]; then
+                    _ucfg_file_in_way=true
+                fi
+            done
+            # A symlink on the way could lead the write outside the directory.
+            if $_ucfg_bad || [ -L "$dst" ]; then
+                warn "user config: $rel runs through a symlink; skipped"
+                continue
+            fi
+            # The other layout of the same path is here: a layout conflict, not a
+            # failure. The copy stays in the backup.
+            if $_ucfg_file_in_way || [ -d "$dst" ] || [ -n "${_ucfg_planned[$rel]:-}" ]; then
+                log "User config: $rel conflicts with the file or directory already at its path; kept as it is (both layouts stay in the backup)"
+                _USER_CONFIG_KEPT=$(( _USER_CONFIG_KEPT + 1 ))
+                continue
+            fi
+            # Freshness cannot be read from mtimes (a downloaded or cloned copy carries
+            # its transfer time), so a file already here is kept unless --force, which
+            # keeps a copy of it first. A fresh box holds only the files the section
+            # never restores (watchgod.conf, serena-shared.json, genesis.yaml).
+            if [ -f "$dst" ]; then
+                if ! $FORCE; then
+                    log "User config: $rel is already here; kept (--force replaces it, keeping a copy)"
+                    _USER_CONFIG_KEPT=$(( _USER_CONFIG_KEPT + 1 ))
+                    continue
+                fi
+                _ucfg_aside="$(_backup_core_home)/restore-displaced/$_UCFG_STAMP/config"
+                if $DRY_RUN; then
+                    log "User config: would move the local $rel aside to $_ucfg_aside/$rel"
+                elif ! { mkdir -p -- "$(dirname "$_ucfg_aside/$rel")" && cp -p -- "$dst" "$_ucfg_aside/$rel"; }; then
+                    warn "user config: could not keep a copy of $rel; not replaced"
+                    continue
+                else
+                    log "User config: the replaced $rel is kept at $_ucfg_aside/$rel"
+                fi
+            fi
+            if $DRY_RUN; then
+                log "User config: would restore $rel → $dst"
+                _USER_CONFIG_RESTORED=$(( _USER_CONFIG_RESTORED + 1 ))
+                _ucfg_p="$(dirname -- "$rel")"
+                while [ "$_ucfg_p" != "." ] && [ "$_ucfg_p" != "/" ]; do
+                    _ucfg_planned[$_ucfg_p]=1
+                    _ucfg_p="$(dirname -- "$_ucfg_p")"
+                done
+                continue
+            fi
+            mkdir -p "$(dirname "$dst")" || { warn "user config: cannot create the directory for $rel"; continue; }
+            decrypt_file "$src" "$dst" || { warn "user config decrypt failed: $rel"; continue; }
+            _USER_CONFIG_RESTORED=$(( _USER_CONFIG_RESTORED + 1 ))
+        done < <(_ucfg_by_depth | sort -z -t $'\t' -k1,1r -k2,2)
+        log "User config: $_USER_CONFIG_RESTORED restored"
+    fi
+else
+    log "User config: no backup directory"
+fi
+
 # ── 4c. Opt-in extra directories (backup.sh §6f) ─────────────────────
 # Each extra/<name>.tar.gpg holds ONE directory, members stored relative to
 # $HOME, restored as a unit by scripts/lib/extra_restore.py (its docstring has
@@ -1547,7 +1724,7 @@ elif [ -f "$_xt_manifest" ] && [ "$(head -1 "$_xt_manifest")" = "genesis-snapsho
     _xt_allowed="$(awk '$1 == "extra" {print $2}' "$_xt_manifest" | grep -E '^[A-Za-z0-9._-]+\.tar\.gpg$' || true)"
     while IFS= read -r _xt_sk; do
         case "$_xt_sk" in
-            identity/*) warn "the last local backup did not capture $_xt_sk; its last good copy, if any, is restored" ;;
+            identity/*|user_config/*) warn "the last local backup did not capture $_xt_sk; its last good copy, if any, is restored" ;;
             *) warn "extra directory ${_xt_sk:-(unnamed entry)} was not in the last local backup; it is not restored" ;;
         esac
     done < <(awk '$1 == "skipped" {$1 = ""; sub(/^ /, ""); print}' "$_xt_manifest" | tr -cd '[:print:]\n')
@@ -1626,10 +1803,21 @@ elif find "$BACKUP_DIR/extra" -maxdepth 1 -type f -name '*.tar.gpg' -print -quit
             _xt_skip "extra archive refused: $name: cannot normalize destination"
             continue
         fi
-        if _xt_core="$(backup_core_overlap "$_xt_resolved")"; then
+        _xt_core_rc=0
+        # A snapshot from before §4e existed holds ~/.genesis/config (or a directory
+        # under it) only as an extra archive; with no user_config/ payload to restore
+        # it from, the archive is it. Only the config entry is left out of the check.
+        _xt_cfg="$(realpath -m -- "$HOME/.genesis/config")"
+        _xt_skip_core=""
+        case "$_xt_resolved/" in
+            "$_xt_cfg"/*)
+                _dir_has_flat_gpg "$BACKUP_DIR/user_config" || _xt_skip_core=config ;;
+        esac
+        _xt_core="$(backup_core_overlap "$_xt_resolved" "$_xt_skip_core")" || _xt_core_rc=$?
+        if [ "$_xt_core_rc" -eq 0 ]; then
             _xt_skip "extra archive refused: $name: ~/$_xt_root overlaps $_xt_core, which the core restore owns"
             continue
-        elif [ "$?" -ne 1 ]; then
+        elif [ "$_xt_core_rc" -ne 1 ]; then
             _xt_skip "extra archive refused: $name: cannot establish core path separation"
             continue
         fi
