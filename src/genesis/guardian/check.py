@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
@@ -38,11 +39,11 @@ from genesis.guardian.alert.telegram import (
 )
 from genesis.guardian.collector import collect_diagnostics
 from genesis.guardian.config import GuardianConfig, load_config, load_secrets
-from genesis.guardian.deletion_window import resolve_window
+from genesis.guardian.deletion_window import resolve_window, still_open
 from genesis.guardian.diagnosis import DiagnosisEngine
 from genesis.guardian.diagnosis_writer import write_diagnosis_result
 from genesis.guardian.dialogue import DialogueStatus, build_request, send_dialogue
-from genesis.guardian.health_signals import collect_all_signals
+from genesis.guardian.health_signals import check_pause_state, collect_all_signals, reread_failed
 from genesis.guardian.pool import (
     _TIER_RANK as _POOL_TIER_RANK,
 )
@@ -62,6 +63,7 @@ from genesis.guardian.snapshots import SnapshotManager
 from genesis.guardian.state_machine import (
     ConfirmationStateMachine,
     GuardianState,
+    _usable,
 )
 
 # genesis.util is import-safe on the host (stdlib-only chain); genesis.observability
@@ -939,7 +941,10 @@ def _routine_delete_guard(config, snapshots, window):
         failed = isinstance(getattr(snapshots, "last_delete_error", None), str)
         stopped = stopped or (failed and not stuck)
         now = datetime.now(UTC)
-        if stopped or (not pressure and not window.contains(now)):
+        # Each boundary re-resolves the window too (still_open): the host
+        # clock's zone can move mid-pass, and the pass's copy would judge the
+        # old one.
+        if stopped or (not pressure and not still_open(config, window, now)):
             return False
         if (pressure or not stuck) and not settled(config, now):
             return False
@@ -948,7 +953,7 @@ def _routine_delete_guard(config, snapshots, window):
             return False
         started = True
         # The stamp itself can block on storage. Do not reuse its start time.
-        return pressure or window.contains(datetime.now(UTC))
+        return pressure or still_open(config, window, datetime.now(UTC))
 
     return allowed
 
@@ -2078,29 +2083,110 @@ def _stood_down(config: GuardianConfig, snapshot) -> bool:
     )
 
 
-async def _approval_stands(config, sm, channel, action: str) -> bool:
+async def _approval_verdict(config) -> tuple[str, object]:
     """After an APPROVE, before any action runs (Gate 2, its deferred wait and
-    the frozen gate; owner rulings eb751244, b5dff1b1): signals read again. A
-    stand-down (maintenance, gateway pause, Genesis paused) holds it, and a
-    healthy Genesis (all_alive, the predicate process() and the deferred wait
-    use; the gate wait's `not failed_signals` is the same test) stands down.
-    Either way nothing runs and the next check decides."""
+    the frozen gate; owner rulings eb751244, b5dff1b1): signals read again, and
+    the verdict with the snapshot it came from. A stand-down (maintenance,
+    gateway pause, Genesis paused) holds it ("stood_down"), and a healthy
+    Genesis (all_alive, the predicate process() and the deferred wait use; the
+    gate wait's `not failed_signals` is the same test) stands down
+    ("recovered"). Pure: _approval_effects applies it."""
     snapshot = await collect_all_signals(config)
     if _stood_down(config, snapshot):
+        return "stood_down", snapshot
+    return ("recovered" if snapshot.all_alive else "stands"), snapshot
+
+
+async def _approval_effects(sm, channel, action: str, verdict: str, snapshot, late=False) -> None:
+    """What a verdict other than "stands" does: said, and nothing runs; the
+    next check decides. ``late``: judged right before the action (#5058),
+    after its "Attempting recovery" alert."""
+    if verdict == "expired":
+        await channel.send_text(
+            f"Your kept approval of {action} expired before it could run (kept over 2 h); "
+            "nothing was run, and the Guardian asks again."
+        )
+        return
+    if verdict == "stood_down":
         await channel.send_text(
             f"Approved {action} did not run: Genesis was paused (or the Guardian "
-            "stood down) during the wait — standing down, no action taken"
+            + ("stood down) just before it started" if late else "stood down) during the wait")
+            + " — standing down, no action taken"
         )
         if snapshot.pause_state.paused:
             sm.process(snapshot)  # PAUSED; a stand-down leaves the state as it is
         sm.clear_down_alert_sent()  # nothing ran: the next check decides (as DENY)
-        return False
-    if snapshot.all_alive:
-        await channel.send_text("✅ Genesis recovered on its own — standing down, no action taken")
-        sm.process(snapshot)
-        sm.clear_down_alert_sent()
-        return False
-    return True
+        return
+    await channel.send_text(
+        f"✅ Approved {action} did not run: Genesis recovered on its own before it started — "
+        "standing down, no action taken" if late
+        else "✅ Genesis recovered on its own — standing down, no action taken"
+    )
+    sm.process(snapshot)
+    sm.clear_down_alert_sent()
+
+
+async def _approval_stands(config, sm, channel, action: str) -> bool:
+    """_approval_verdict, its effects applied: False when nothing may run."""
+    verdict, snapshot = await _approval_verdict(config)
+    if verdict == "stands":
+        return True
+    await _approval_effects(sm, channel, action, verdict, snapshot)
+    return False
+
+
+class _LastMoment:
+    """execute()'s still_stands for an approved action: the verdict read
+    right before it runs, kept so check.py applies its effects once the
+    engine has put the state back (SF-1). ``since``: a kept approval's date,
+    which expires at _KEPT_APPROVAL_MAX_S (#5099 item 2). A verdict that
+    stands reads its failed probes again first: a fast failure is as old as
+    the slowest probe and the pause check after it (#5182)."""
+
+    def __init__(
+        self, config, since: str | None = None, clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._config, self._since = config, since
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self.verdict, self.snapshot = "stands", None
+
+    def _expired(self) -> bool:
+        if self._since is None:
+            return False
+        now = self._clock()
+        given = _usable(self._since, now)
+        return given is None or (now - given).total_seconds() > _KEPT_APPROVAL_MAX_S
+
+    async def __call__(self) -> str:
+        if self._expired():
+            self.verdict = "expired"
+            return self.verdict
+        self.verdict, self.snapshot = await _approval_verdict(self._config)
+        if self.verdict == "stands":
+            # The re-read and the pause read together, so the verdict rests on
+            # observations from one window: read one after the other, health
+            # could return during the second, or a pause start during the first.
+            # What remains is the gap between the faster read ending and the
+            # slower one. Both reads catch Exception themselves, so gather never
+            # leaves one running after the other raises.
+            self.snapshot, pause = await asyncio.gather(
+                reread_failed(self._config, self.snapshot), check_pause_state(self._config),
+            )
+            self.snapshot.pause_state = pause
+            if _stood_down(self._config, self.snapshot):  # _approval_verdict's order
+                self.verdict = "stood_down"
+            elif self.snapshot.all_alive:
+                self.verdict = "recovered"
+        if self.verdict == "stands" and self._expired():  # the health read takes time
+            self.verdict = "expired"
+        return self.verdict
+
+    async def apply(self, result, sm, channel, action: str) -> bool:
+        """True when ``result`` stood down (its effects now applied)."""
+        if getattr(result, "stood_down", False) is not True:
+            return False
+        await _approval_effects(sm, channel, action, self.verdict, self.snapshot, late=True)
+        return True
 
 
 async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, hint) -> bool:
@@ -2190,7 +2276,12 @@ async def _frozen_restart(config, sm, recovery_engine, channel, hours: str, sinc
         sm.clear_down_alert_sent()
         return
     restart = _frozen_restart_diagnosis(hours)
-    result = await recovery_engine.execute(restart, owner_approved_unreadable=True)
+    last = _LastMoment(config, since)
+    result = await recovery_engine.execute(
+        restart, owner_approved_unreadable=True, still_stands=last,
+    )
+    if await last.apply(result, sm, channel, "RESTART_CONTAINER"):
+        return
     if getattr(result, "deferred", False) is True:
         sm.keep_approval(since)
         sm.persist()
@@ -2633,8 +2724,11 @@ async def _execute_recovery_with_approval(
         "Gate-2 approved — executing recovery action %s",
         diagnosis.recommended_action.value,
     )
-    result = await recovery_engine.execute(diagnosis)
     action = diagnosis.recommended_action.value
+    last = _LastMoment(config)
+    result = await recovery_engine.execute(diagnosis, still_stands=last)
+    if await last.apply(result, sm, telegram_channel, action):
+        return
     wait_s = sm.recovery_backoff_remaining_s(action)
     if getattr(result, "deferred", False) is True and wait_s <= _DEFERRED_WAIT_MAX_S:
         # Both gates approved, held by its own backoff (#5007): wait it out here,
@@ -2650,6 +2744,8 @@ async def _execute_recovery_with_approval(
         # during the wait, hold the approved action as they hold a new tick.
         if not await _approval_stands(config, sm, telegram_channel, action):
             return
-        result = await recovery_engine.execute(diagnosis)
+        result = await recovery_engine.execute(diagnosis, still_stands=last)
+        if await last.apply(result, sm, telegram_channel, action):
+            return
     if getattr(result, "deferred", False) is True:  # both gates approved, nothing ran
         await telegram_channel.send_text(f"Approved {action} did not run: {result.detail}")

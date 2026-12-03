@@ -13,9 +13,10 @@ from . import (
     preflight,
     screen_history,
     screen_plan,
+    screen_probe_lineage,
     study_report,
 )
-from .evidence import Campaign, Incomplete, check_directory, digest, sync_directory
+from .evidence import Campaign, Incomplete, digest, sync_directory
 
 
 async def process(plan_path, consent_path=None, *, transport=None):
@@ -29,22 +30,20 @@ async def process(plan_path, consent_path=None, *, transport=None):
         if plan["source"] != study_report.source_identity():
             raise Incomplete("judge screen probe source changed")
         base = pinned.routing()
+        continuation = plan["protocol"] == screen_plan.PROBE_CONTINUATION
+        probes = plan["probes"]
         providers, params, directories, fingerprints = {}, {}, {}, set()
-        for alias, probe in plan["probes"].items():
+        for alias in sorted(probes) if continuation else probes:
+            probe = probes[alias]
             manifest = probe["manifest"]
             binding = manifest["binding"]["transports"][alias]
-            if pinned.frozen_credential_mode(binding) != "shared_existing" or pinned.frozen_receipt_policy(binding) != "single":
-                raise Incomplete("judge screen probe requires exact shared-key receipt binding")
             providers[alias] = replace(base.providers["openrouter-mimo"], name=alias, model_id=alias, params=None)
             params[alias] = binding["params"]
             directories[alias] = Path(probe["directory"])
             fingerprints.add(binding["credential_fingerprint"])
-        if len(fingerprints) != 1 or len({p.parent for p in directories.values()}) != 1:
-            raise Incomplete("judge screen probes need one key and launch root")
-        root = next(iter(directories.values())).parent
-        if root.parent.resolve() != root.parent or any(p.name != digest(alias) for alias, p in directories.items()):
-            raise Incomplete("judge screen probe paths are not canonical")
-        check_directory(root.parent)
+        if len(fingerprints) != 1:
+            raise Incomplete("judge screen probes need one key")
+        root = screen_probe_lineage.probe_root(plan)
         config = replace(base, providers=providers)
         for alias, probe in plan["probes"].items():
             state = accounting.reconstruct([{"kind": "manifest", "manifest": probe["manifest"]}])
@@ -52,19 +51,27 @@ async def process(plan_path, consent_path=None, *, transport=None):
                                 dispatch=False, config=config)
         if root.exists() or root.is_symlink():
             raise Incomplete("judge screen probes already launched")
+        inputs = [plan_input, pricing]
+        seen, carried = set(), {}
+        if continuation:
+            _, history, _ = screen_probe_lineage.prior_proof(stack, plan, inputs)
+            row, = history.state.attempts.values()
+            screen_history.claim(seen, row)
+            carried = {"carried_proofs": 1, "carried_receipt_cost": str(history.state.settled)}
         summary = {"status": "pass", "plan_sha256": digest(plan), "allocation": str(allocation),
-                   "max_new_attempts": plan["max_new_attempts"]}
+                   "max_new_attempts": plan["max_new_attempts"], **carried}
         if consent_path is None:
-            plan_input.check(final=True)
-            pricing.check(final=True)
+            for item in inputs:
+                item.check(final=True)
             return {**summary, "scope": "offline gateway probe plan admission"}
         decision_input = execution.Input(consent_path)
         stack.callback(decision_input.close)
         decision = decision_input.value
+        inputs.append(decision_input)
         screen_plan.verify_probe_authority(plan, decision, pricing)
 
         def unchanged():
-            for item in (plan_input, decision_input, pricing):
+            for item in inputs:
                 item.check(final=True)
             if study_report.source_identity() != plan["source"]:
                 raise Incomplete("judge screen probe source changed")
@@ -72,13 +79,13 @@ async def process(plan_path, consent_path=None, *, transport=None):
         async def admission(_router, _attempt, _info):
             unchanged()
 
-        seen, charges = set(), []
+        charges, children = [], {}
         with execution.comparison_lock(next(iter(fingerprints))):
             unchanged()
             root.mkdir(mode=0o700)
             sync_directory(root.parent)
             with Campaign(root) as owner:
-                owner.append("manifest", manifest={"kind": screen_plan.PROBE_PROTOCOL,
+                owner.append("manifest", manifest={"kind": plan["protocol"],
                                                    "plan_hash": digest(plan), "decision_hash": digest(decision)})
                 try:
                     for alias, directory in directories.items():
@@ -93,13 +100,16 @@ async def process(plan_path, consent_path=None, *, transport=None):
                             await adapter.route_call("judge", [{"role": "user", "content": screen_plan.PROBE_MESSAGE}])
                         ref = {"directory": str(directory), "journal_sha256": preflight.file_hash(directory / "answers.jsonl"),
                                "manifest_hash": digest(manifest), "closure": None}
-                        with lineage.History(ref) as history:
-                            binding = manifest["binding"]["transports"][alias]
-                            screen_plan.verify_gateway_evidence(alias, binding, history, plan, decision)
-                            screen_history.claim(seen, history._state.attempts[spec["id"]])
-                            charges.append(history._state.settled)
+                        history = stack.enter_context(lineage.History(ref))
+                        inputs.append(history)
+                        binding = manifest["binding"]["transports"][alias]
+                        screen_plan.verify_gateway_evidence(alias, binding, history, plan, decision)
+                        screen_history.claim(seen, history._state.attempts[spec["id"]])
+                        charges.append(history._state.settled)
+                        children[alias] = history.hash
                     unchanged()
-                    owner.append("answer", verified=len(charges))
+                    closure = {"children": children} if carried else {}
+                    owner.append("answer", verified=len(charges), **closure)
                 except BaseException as exc:
                     try:
                         owner.append("failure", error=type(exc).__name__)

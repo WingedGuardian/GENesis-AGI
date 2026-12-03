@@ -37,6 +37,8 @@
 #   provision-grow-disk <disk> <GiB> — EXECUTE a pre-approved VM disk grow +
 #                     absorb (execute-only: NO Telegram gate; caller approves)
 #   provision-grow-memory <MiB>      — EXECUTE a pre-approved VM memory grow
+#   provision-disk-limits <disk> <k=v,...> — EXECUTE a pre-approved IO limit
+#                     change on one VM disk (only the named keys change)
 #   provision-vzdump          — EXECUTE a pre-approved backup START (two-phase:
 #                     launches vzdump, ledgers at start, returns the UPID)
 #   provision-vzdump-status [UPID]   — verify probe for a started backup (no
@@ -1152,7 +1154,8 @@ PYEOF
         # Read-only: print the host body-schema JSON (system identity, storage
         # pool, virtualization stack + this container's limits.*). Consumed by
         # the container's infra_profile host-plane collector. No mutation, no
-        # secrets, no sudo.
+        # secrets. One read-only `sudo -n cat` of the container cgroup's io.max
+        # (cgroup_ops.read_io_max); -n never waits for a password.
         INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
         VENV_PY="$INSTALL_DIR/.venv/bin/python"
         if [ ! -x "$VENV_PY" ]; then
@@ -1232,6 +1235,40 @@ PYEOF
         GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
         GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
             timeout 600 "$VENV_PY" -m genesis.guardian --provision-grow-disk "$DISK" "$GIB"
+        ;;
+    provision-disk-limits\ *)
+        # EXECUTE-ONLY (see provision-grow-disk). Sets the named IO limit keys on
+        # one VM disk (#5161): fresh re-check + rate cap + ledger row + ONE
+        # config PUT bound to the read's digest + re-read. Whole-string bash
+        # regex over the untrusted SSH_ORIGINAL_COMMAND: "<disk> <key=value,...>"
+        # with only the settable keys (no bps/bps_rd/bps_wr). The value pattern
+        # is disk_limits.VALUE_RE verbatim; a test holds the two equal.
+        ARGS="${SSH_ORIGINAL_COMMAND#provision-disk-limits }"
+        LIMIT_KEY='(iops|iops_max|iops_max_length|iops_rd|iops_rd_max|iops_rd_max_length|iops_wr|iops_wr_max|iops_wr_max_length|mbps|mbps_max|mbps_rd|mbps_rd_max|mbps_wr|mbps_wr_max|bps_max_length|bps_rd_max_length|bps_wr_max_length)'
+        LIMIT_VALUE='[0-9]{1,9}(\.[0-9]{1,3})?'
+        PROV_LIMITS_RE="^(scsi|virtio|sata|ide)[0-9]{1,2} ${LIMIT_KEY}=${LIMIT_VALUE}(,${LIMIT_KEY}=${LIMIT_VALUE}){0,17}\$"
+        if [[ ! "$ARGS" =~ $PROV_LIMITS_RE ]]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "invalid args (expected <disk> <key=value,...>)"}' >&2
+            exit 1
+        fi
+        DISK="${ARGS%% *}"
+        LIMITS="${ARGS#* }"
+        INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
+        VENV_PY="$INSTALL_DIR/.venv/bin/python"
+        if [ ! -x "$VENV_PY" ]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian venv not found"}' >&2
+            exit 1
+        fi
+        # Skew guard (see test-alert): an old src tree has no --provision-disk-limits
+        # branch, and the flag would fall through main()'s if-chain into run_check().
+        if ! grep -q -- '--provision-disk-limits' "$INSTALL_DIR/src/genesis/guardian/__main__.py" 2>/dev/null; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian src predates provision-disk-limits; run update to redeploy"}' >&2
+            exit 1
+        fi
+        PYTHONPATH="$INSTALL_DIR/src" \
+        GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
+        GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
+            timeout 600 "$VENV_PY" -m genesis.guardian --provision-disk-limits "$DISK" "$LIMITS"
         ;;
     provision-grow-memory\ *)
         # EXECUTE-ONLY (see provision-grow-disk). Grows configured VM memory;

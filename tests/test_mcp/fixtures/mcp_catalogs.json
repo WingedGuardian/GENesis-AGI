@@ -1957,7 +1957,7 @@
     },
     {
       "name": "pr_verification_close",
-      "description": "Derive a verification result; server calibration policy can force preview.\n\nPreview never changes the obligation. After an uncertain real response,\nre-read evidence/attempt_count before retrying: attempts are not idempotent.",
+      "description": "Derive a verification result; server calibration policy can force preview.\n\nPreview never changes the obligation. After an uncertain real response,\nre-read evidence/attempt_count before retrying: attempts are not idempotent.\nA Claude Code caller passes $CLAUDE_CODE_SESSION_ID, read from a Bash call\n(at least 8 characters of it), as session_id; without it, a record made after\na resume or /clear names no session.",
       "inputSchema": {
         "properties": {
           "evidence_json": {
@@ -1995,6 +1995,17 @@
           "dry_run": {
             "default": false,
             "type": "boolean"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -4863,6 +4874,33 @@
         ],
         "type": "object",
         "x-fastmcp-wrap-result": true
+      }
+    },
+    {
+      "name": "provision_disk_io_limits",
+      "description": "Set IO limits on one of this VM's Proxmox disks — approval-gated.\n\n``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,\nmbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named\nkeys change; the disk's other limits are kept. Sends an APPROVE/DENY request\nshowing the disk's limits before and after; only on APPROVE does the\nguardian set them once and re-read. The outcome is applied, pending (at\nthe next VM restart), failed (nothing changed), unverified (check the disk)\nor refused (nothing sent). One disk per approval; reversible in the GUI.",
+      "inputSchema": {
+        "properties": {
+          "disk": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 1800,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "disk",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
       }
     },
     {

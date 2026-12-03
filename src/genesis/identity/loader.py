@@ -13,12 +13,11 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from genesis.identity.paths import read_identity
+from genesis.identity.paths import SEPARATOR, read_identity, split_blocks
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DIR = Path(__file__).parent
-_STEERING_SEPARATOR = "---"
 # Rewrites tolerated during one rule write before it gives up.
 _APPEND_ATTEMPTS = 3
 # A captured rule longer than this is refused, never cut: the directive filter
@@ -171,7 +170,7 @@ class IdentityLoader:
         if not text:
             return []
         # blocks[0] is the preamble; blocks[1:] are the individual rules.
-        return [b.strip() for b in _split_blocks(text)[1:] if b.strip()]
+        return [b.strip() for b in split_blocks(text)[1:] if b.strip()]
 
     def identity_block(self) -> str:
         """Full identity context: SOUL + USER + STEERING."""
@@ -439,7 +438,7 @@ class IdentityLoader:
         fsynced, under a lock on the identity directory. No temporary file is
         made, and bytes already in the file are never rewritten, so an owner's
         save is never overwritten; a write that fails partway is taken back
-        whole. The dashboard config editor does not take this lock yet. An editor
+        whole. The dashboard config editor takes the same lock. An editor
         that saves by renaming a new file over this one while the append runs
         leaves the rule in the old file; the writer sees that the path no longer
         names the file it wrote and appends again to the new one. An editor
@@ -449,7 +448,7 @@ class IdentityLoader:
         private (gitignored, 0600) and the journal reaches diagnostics.
         """
         safe_rule = "\n".join(
-            "—" if line.strip() == _STEERING_SEPARATOR else line for line in rule.strip().splitlines()
+            "—" if line.strip() == SEPARATOR else line for line in rule.strip().splitlines()
         )
         if not safe_rule:
             return False
@@ -532,22 +531,7 @@ def _in_force_keys(resolved: str) -> set[str]:
     so it can never equal the shipped preamble or a shipped block.
     """
     resolved = re.sub(r"\A_\[The shipped .*?\]_\n\n", "", resolved)
-    return {_rule_key(b) for b in (b.strip() for b in _split_blocks(resolved)) if b}
-
-
-def _split_blocks(text: str) -> list[str]:
-    """*text* cut at every separator line: a line that is "---" once stripped,
-    the rule the resolver's layer join uses too."""
-    blocks: list[str] = []
-    current: list[str] = []
-    for line in text.splitlines():
-        if line.strip() == _STEERING_SEPARATOR:
-            blocks.append("\n".join(current))
-            current = []
-        else:
-            current.append(line)
-    blocks.append("\n".join(current))
-    return blocks
+    return {_rule_key(b) for b in (b.strip() for b in split_blocks(resolved)) if b}
 
 
 def _append_block(path: Path, rule: str) -> bool:

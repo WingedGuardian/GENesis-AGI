@@ -169,7 +169,9 @@ def candidates_from_record(
     other tool (an answer-shaped result from a web fetch, say) and is dropped.
     ``scan_file`` always passes it; None means the caller already checked.
     """
-    if not isinstance(rec, dict) or rec.get("isSidechain") is True:
+    # Only a user record carries a tool's result back; anything else naming
+    # toolUseResult is not an answer.
+    if not isinstance(rec, dict) or rec.get("type") != "user" or rec.get("isSidechain") is True:
         return []
     result = rec.get("toolUseResult")
     if not isinstance(result, dict) or not isinstance(result.get("questions"), list):
@@ -238,16 +240,16 @@ def candidates_from_record(
     return rows
 
 
-_ASK_TOOL_USE = b'"name":"AskUserQuestion"'
+# Bytes prefilters only: whether a line can matter. Every decision is made on
+# the parsed record, so JSON spacing and a line that holds both markers (an
+# assistant message quoting a result, an answer naming the tool) change nothing.
+_ASK_MARK = b"AskUserQuestion"
+_ANSWER_MARKS = (b'"toolUseResult"', b'"questions"')
 
 
-def _ask_ids(line: bytes) -> set[str]:
+def _ask_ids(rec: dict) -> set[str]:
     """Ids of AskUserQuestion tool calls in one assistant record (main session only)."""
-    try:
-        rec = json.loads(line)
-    except ValueError:
-        return set()
-    if not isinstance(rec, dict) or rec.get("isSidechain") is True:
+    if not isinstance(rec, dict) or rec.get("type") != "assistant" or rec.get("isSidechain") is True:
         return set()
     content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
     if not isinstance(content, list):
@@ -283,23 +285,27 @@ def scan_file(
             fh.seek(size - max_bytes - 1)
             fh.readline()
         for line in fh:
-            if _ASK_TOOL_USE in line:
-                # The assistant record that made the call: its id is what a
-                # genuine answer's tool_use_id names (it always comes first).
-                asked.update(_ask_ids(line))
-                continue
-            if b'"toolUseResult"' not in line or b'"questions"' not in line:
+            maybe_call = _ASK_MARK in line
+            maybe_answer = all(mark in line for mark in _ANSWER_MARKS)
+            if not (maybe_call or maybe_answer):
                 continue
             if not line.endswith(b"\n"):
-                stats["unparseable"] += 1  # still being written
+                if maybe_answer:
+                    stats["unparseable"] += 1  # still being written
                 continue
             try:
                 rec = json.loads(line)
             except ValueError:
-                stats["unparseable"] += 1
+                if maybe_answer:
+                    stats["unparseable"] += 1
                 continue
-            stats["records"] += 1
-            rows.extend(candidates_from_record(rec, hint, stats, asked=asked))
+            if maybe_call:
+                # The assistant record that made the call: its id is what a
+                # genuine answer's tool_use_id names (it always comes first).
+                asked.update(_ask_ids(rec))
+            if maybe_answer:
+                stats["records"] += 1
+                rows.extend(candidates_from_record(rec, hint, stats, asked=asked))
     return rows, stats
 
 

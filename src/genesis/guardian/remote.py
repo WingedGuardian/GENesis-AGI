@@ -11,7 +11,7 @@ enforces this restriction, not our code.
 Gateway allowlist: restart-timer, pause, resume, status, reset-state, version,
 update, sync-gateway, redeploy, update-cc, update-node, test-approval, test-alert,
 disk-status, host-profile, cc-tmp-apply, reharden-key, ping, provision-status,
-provision-grow-disk, provision-grow-memory, provision-vzdump,
+provision-grow-disk, provision-grow-memory, provision-disk-limits, provision-vzdump,
 provision-vzdump-status, storage-expand, grow-root,
 set-container-limits, sent-log, set-timezone.
 """
@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 # Client-side validation (defense in depth — the gateway re-validates too).
 _DISK_RE = re.compile(r"(scsi|virtio|sata)[0-9]{1,2}")
+_LIMITS_DISK_RE = re.compile(r"(scsi|virtio|sata|ide)[0-9]{1,2}")
 # One shared strict UPID charset, mirrored byte-for-byte by the gateway's
 # bash regex (parity-tested): ':' '@' '!' are real UPID bytes, but nothing
 # shell-active (whitespace/quotes/;/$) is admitted, and it is always expanded
@@ -49,6 +50,7 @@ _VERSION_TIMEOUT = 30.0      # gateway version verb: auth-status probe + version
 _HOST_PROFILE_TIMEOUT = 50.0  # gateway: timeout 45 (pool lvs + incus probes)
 _GROW_DISK_TIMEOUT = 660.0   # gateway: timeout 600 (PVE resize + storage-expand)
 _GROW_MEM_TIMEOUT = 180.0    # gateway: timeout 120 (config PUT + pending check)
+_DISK_LIMITS_TIMEOUT = 660.0  # gateway: timeout 600 (four reads, one config PUT, re-read)
 _VZDUMP_TIMEOUT = 330.0      # gateway: timeout 300 (start: gate+POST / status:
                              # probe + on-verify prune task) — NEVER the backup
                              # itself; that runs host-side under its own UPID
@@ -377,6 +379,45 @@ class GuardianRemote:
             f"provision-grow-disk {disk} {add_gib}", timeout=_GROW_DISK_TIMEOUT,
         )
         return self._as_json(ok, out, "provision-grow-disk")
+
+    async def request_disk_limits(self, disk: str, limits: str) -> dict:
+        """EXECUTE a pre-approved IO limit change on one VM disk (#5161).
+
+        The guardian prints its result as JSON on stdout whatever its exit
+        code, so a refused, failed or unverified outcome arrives as fields, not
+        as a cut error string. A reply that is not JSON (an SSH timeout or a
+        lost connection) proves nothing about whether the guardian ran, so it
+        reads ``unverified``.
+        """
+        from genesis.guardian.provisioning import disk_limits
+
+        if not _LIMITS_DISK_RE.fullmatch(disk):
+            return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                    "error": f"invalid disk {disk!r}"}
+        try:
+            disk_limits.parse_request(limits)
+        except disk_limits.RequestError as exc:
+            return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                    "error": str(exc)}
+        ok, out = await self._ssh_command(
+            f"provision-disk-limits {disk} {limits}", timeout=_DISK_LIMITS_TIMEOUT,
+        )
+        try:
+            result = json.loads(out)
+        except json.JSONDecodeError:
+            result = None
+        if isinstance(result, dict) and result.get("outcome"):
+            return result
+        if isinstance(result, dict) and result.get("error") == "denied":
+            # The gateway's unknown-verb answer: it predates this verb, nothing ran.
+            return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                    "disk": disk, "requested": limits,
+                    "error": "the host gateway does not know this verb yet (redeploy the guardian)"}
+        return {"ok": False, "action": "set_disk_limits", "outcome": "unverified",
+                "disk": disk, "requested": limits,
+                "error": f"no result from the guardian ({out[:200] or 'empty reply'}); "
+                         "the change may or may not have been made"
+                         + ("" if ok else " (the call did not complete)")}
 
     async def request_grow_memory(self, new_mib: int) -> dict:
         """EXECUTE a pre-approved VM memory grow (requires a later VM reboot)."""

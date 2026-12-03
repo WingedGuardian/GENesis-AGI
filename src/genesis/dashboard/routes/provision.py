@@ -81,3 +81,31 @@ async def provision_vzdump_rpc():
         wall_s=float(data.get("wall_seconds", 7200)),
     )
     return jsonify(result)
+
+
+@blueprint.route("/api/genesis/provision/disk_limits", methods=["POST"])
+@_async_route
+async def provision_disk_limits_rpc():
+    """Set one Proxmox VM disk's IO limits (#5161), approval-gated.
+
+    Body: {disk, limits, timeout_seconds}. Blocks for the APPROVE/DENY reply and
+    the host verb, then returns its outcome. Same access posture as
+    /provision/grow above: intrinsically owner-approval-gated; a LAN caller can
+    at worst prompt the owner.
+    """
+    from genesis.outreach.rpc import disk_limits_via_pipeline
+    from genesis.runtime import GenesisRuntime
+
+    rt = GenesisRuntime.instance()
+    if not rt.is_bootstrapped or rt.outreach_pipeline is None:
+        return jsonify({"ok": False, "error": "outreach pipeline not ready"}), 503
+
+    data = request.get_json(silent=True) or {}
+    result = await disk_limits_via_pipeline(
+        rt.outreach_pipeline,
+        disk=str(data.get("disk", "")),
+        limits=str(data.get("limits", "")),
+        timeout_s=float(data.get("timeout_seconds", 1800)),
+    )
+    return jsonify(result)
+
