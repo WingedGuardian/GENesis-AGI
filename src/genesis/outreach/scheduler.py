@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import html
 import logging
 
 import aiosqlite
@@ -20,12 +22,19 @@ from genesis.outreach.types import (
     DISCORD_CHANNELS as _DISCORD_CHANNELS,
 )
 from genesis.outreach.types import (
+    OWNER_RELAY_ALERT_SUBJECT,
     OutreachCategory,
     OutreachRequest,
     OutreachStatus,
 )
 
 logger = logging.getLogger(__name__)
+
+# The only channels a relay alert goes out on, in fallback order (owner ruling
+# 2026-11-28). Discord is a public community webhook and the agent channel carries
+# peer envelopes, so a preference for either, or for voice, counts as unconfigured
+# and the alert falls back to the first of these that is configured.
+_RELAY_ALERT_CHANNELS = ("telegram", "email")
 
 
 class OutreachScheduler:
@@ -784,14 +793,21 @@ class OutreachScheduler:
                     # anywhere reports the redirect. MEASURED 2026-09-07 with a
                     # real v3.0b18 announcement, caught before it drained.
                     raw_channel = row.get("channel", "telegram")
+                    message = row["message"]
+                    relay_alert = (
+                        cat == OutreachCategory.ALERT
+                        and row.get("email_subject") == OWNER_RELAY_ALERT_SUBJECT
+                    )
+                    if relay_alert:
+                        raw_channel, message = self._relay_alert_route(raw_channel, message, row)
                     is_discord_subchannel = raw_channel in _DISCORD_CHANNELS
                     channel = "discord" if is_discord_subchannel else raw_channel
 
                     req = OutreachRequest(
                         category=cat,
-                        topic=row["message"][:100],
+                        topic=message[:100],
                         email_subject=row.get("email_subject"),
-                        context=row["message"],
+                        context=message,
                         salience_score=0.7,
                         signal_type="pending_queue",
                         channel=channel,
@@ -810,6 +826,10 @@ class OutreachScheduler:
                         # the LLM drafter must never re-word a stored message.
                         verbatim=True,
                     )
+                    if relay_alert:
+                        # A relay alert's queue row is its one retry owner: no
+                        # second copy in the deferred-work queue.
+                        req = dataclasses.replace(req, defer_retry=False)
                     if channel == "agent":
                         from genesis.peers.outbox import PeerEnvelope
 
@@ -880,6 +900,44 @@ class OutreachScheduler:
         except Exception as exc:
             logger.exception("Drain pending outreach job failed")
             await self._record_job_result("drain_pending", error=str(exc), exc=exc)
+
+    def _relay_alert_route(self, channel: str, message: str, row: dict) -> tuple[str, str]:
+        """The channel a relay alert goes out on, with its message re-encoded.
+
+        A relay alert must reach the owner, and only the owner: it goes by
+        Telegram or email. When the channel it was queued for is neither, or has no
+        adapter or recipient here, it goes by the first configured of the two. It was queued escaped for HTML
+        except on email, so a move to or from email re-encodes it.
+        """
+        configured = self._pipeline.channel_configured
+        if channel in _RELAY_ALERT_CHANNELS and configured(channel):
+            return channel, message
+        target = next((c for c in _RELAY_ALERT_CHANNELS if c != channel and configured(c)), None)
+        if target is None:
+            logger.error(
+                "Relay alert %s has no configured owner channel (queued for %s): it "
+                "cannot reach the owner on this install",
+                row.get("id") or f"rowid:{row.get('rowid')}",
+                channel,
+            )
+            # Always Telegram: a Discord webhook or voice would carry the alert
+            # elsewhere, and the agent channel would fail its envelope decode every
+            # drain. Telegram has no adapter here, so the pipeline ends the row as
+            # IGNORED; the error is logged above.
+            if channel == "email":
+                message = html.escape(message, quote=False)
+            return "telegram", message
+        if channel != "email" and target == "email":
+            message = html.unescape(message)
+        elif channel == "email" and target != "email":
+            message = html.escape(message, quote=False)
+        logger.warning(
+            "Relay alert %s rerouted from %s (not an available owner channel) to %s",
+            row.get("id") or f"rowid:{row.get('rowid')}",
+            channel,
+            target,
+        )
+        return target, message
 
     async def _pick_best_insight(self) -> dict | None:
         cursor = await self._db.execute(

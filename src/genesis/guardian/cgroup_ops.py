@@ -16,14 +16,16 @@ All paths use the cgroup v2 layout: /sys/fs/cgroup/lxc.payload.{container}/
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
 import signal
 from pathlib import Path
 
 from genesis.guardian._subprocess import run_subprocess as _run_subprocess
 from genesis.guardian.health_signals import parse_psi_content
-from genesis.util.proc_io import rank_by_io_rate, read_proc_io
+from genesis.util.proc_io import rank_by_io_rate, read_proc_io, read_starttime
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,48 @@ async def read_swap_max(container: str) -> str | None:
     except Exception as exc:
         logger.warning("Failed to read memory.swap.max for %s: %s", container, exc)
         return None
+
+
+async def read_io_max(container: str) -> tuple[str, list[str]]:
+    """Read io.max for the container's cgroup: is any IO limit held by the kernel?
+
+    Returns ``(state, entries)``:
+
+    - ``("entries", lines)``: at least one line carries a real limit;
+    - ``("empty", [])``: read fine and no line limits anything. A line whose
+      every value is ``max`` counts as empty: it is what ``relieve_io_max``
+      leaves behind;
+    - ``("unreadable", [])``: a non-zero exit or an exception (container
+      stopped, cgroup v1, a non-standard layout, no passwordless sudo).
+
+    Not ``read_swap_max``'s ``strip() or None``: that folds an empty file into
+    "unreadable", and empty is the answer here. Read through ``sudo -n`` for
+    the same ownership reason as ``read_swap_max``; ``-n`` never waits for a
+    password, so a missing sudo rule fails at once instead of on the timeout.
+    """
+    io_max_path = _cgroup_path(container) / "io.max"
+    try:
+        rc, stdout, _stderr = await _run_subprocess(
+            "sudo",
+            "-n",
+            "cat",
+            str(io_max_path),
+            timeout=10.0,
+        )
+    except Exception as exc:
+        logger.warning("Failed to read io.max for %s: %s", container, exc)
+        return ("unreadable", [])
+    if rc != 0:
+        return ("unreadable", [])
+    entries = []
+    for line in stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        values = [part.partition("=")[2] for part in fields[1:]]
+        if any(value and value != "max" for value in values):
+            entries.append(line.strip())
+    return ("entries", entries) if entries else ("empty", [])
 
 
 async def activate_swap_max(container: str) -> bool:
@@ -205,6 +249,76 @@ def list_container_pids(container: str) -> list[int]:
         return []
 
 
+#: Read by lock_holders; a module value so a test can point it at a fake tree.
+_PROC = Path("/proc")
+#: Without update.lock's inode (a guest that cannot answer), processes whose
+#: command line names one of these are the hint.
+_DEPLOY_NAMES = ("update.sh", "deploy_code_only", "deploy_candidates", "update.lock")
+
+
+def lock_holders(container: str, inode: str = "") -> list[tuple[int, str]]:
+    """(pid, process name) of the container's processes the host sees holding
+    update.lock: the FLOCK rows of /proc/locks whose inode is ``inode`` and
+    whose pid is a live process in the container's cgroup SUBTREE (its top
+    level lists none); else (no inode, or no live row: a deploy's `flock FD`
+    helper exits and the kernel then hides its row) the processes whose open
+    fds point at update.lock, where the host can read them; else the
+    processes whose command line names a deploy script. Only the name (comm,
+    or "name unknown" where it cannot be read) is returned, never argv, which
+    can carry anything a holder was given. Measured readable by the Guardian's
+    host user (B2). A hint for alert text, never a rule; raises OSError when
+    the host cannot read."""
+    pids: set[int] = set()
+    for procs in _cgroup_path(container).rglob("cgroup.procs"):
+        with contextlib.suppress(OSError):
+            pids.update(int(p) for p in procs.read_text().split() if p.isdigit())
+    if not pids:  # nothing read: the host could not look ("cannot tell", not "none seen")
+        raise OSError(f"no process of {container} could be read from the host")
+    # Inode only, not maj:min too: the measurement (B2) showed the holder's row
+    # and pid from the host, not that the container's stat reports the same
+    # device number (storage drivers and overlays can differ), and a device
+    # mismatch would hide the real holder. Pids outside the subtree are dropped.
+    by_lock: set[int] = set()
+    if inode:
+        rows = [ln.split() for ln in (_PROC / "locks").read_text().splitlines()]
+        by_lock = {
+            int(r[4]) for r in rows
+            if len(r) > 5 and r[1] == "FLOCK" and r[4].isdigit() and r[5].split(":")[-1] == inode
+        } & pids
+        by_lock = {pid for pid in by_lock if (_PROC / str(pid)).exists()}
+    by_fd = set()
+    for pid in () if by_lock else pids:
+        with contextlib.suppress(OSError):
+            fds = (_PROC / str(pid) / "fd").iterdir()
+            if any(_target(fd).endswith("/locks/update.lock") for fd in fds):
+                by_fd.add(pid)
+    by_lock = by_lock or by_fd
+    out = []
+    for pid in sorted(by_lock or pids):
+        # A pid the lock row or an fd confirmed is kept whatever else cannot be
+        # read; argv is read only for the name match.
+        try:
+            name = (_PROC / str(pid) / "comm").read_text().strip() or "name unknown"
+        except OSError:
+            name = "name unknown"
+        if not by_lock:
+            try:
+                argv = (_PROC / str(pid) / "cmdline").read_bytes().decode(errors="replace")
+            except OSError:
+                continue
+            if not any(d in argv for d in _DEPLOY_NAMES):
+                continue
+        out.append((pid, name))
+    return out
+
+
+def _target(fd: Path) -> str:
+    try:
+        return os.readlink(fd)
+    except OSError:
+        return ""
+
+
 # Shared with the container watchdog; one sampler for both callers.
 _read_proc_io = read_proc_io
 
@@ -243,7 +357,7 @@ def find_top_io_pids_rate(
 
     Each entry is a dict with keys:
       pid, comm, read_rate, write_rate, total_rate (bytes/sec),
-      read_bytes_cumulative, write_bytes_cumulative.
+      read_bytes_cumulative, write_bytes_cumulative, starttime.
 
     PIDs that disappear between samples are silently skipped.
     Returns an empty list on any error.
@@ -256,7 +370,7 @@ def find_top_io_pids_rate(
 
 
 async def kill_pid(
-    pid: int, sig: int = signal.SIGKILL, *, container: str = "",
+    pid: int, sig: int = signal.SIGKILL, *, container: str = "", expect_start: int | None = None,
 ) -> bool:
     """Kill a process via sudo kill.
 
@@ -265,6 +379,8 @@ async def kill_pid(
       - pid > 1 (prevents init kill)
       - If container is specified, verifies the PID belongs to that
         container's cgroup before killing (prevents host process kill)
+      - With ``expect_start``, the pid's /proc starttime must still be it,
+        read right before the kill (a reused pid is another process)
     Returns True on success.
     """
     if pid <= 1:
@@ -279,6 +395,10 @@ async def kill_pid(
                 pid, container, len(cgroup_pids),
             )
             return False
+
+    if expect_start is not None and read_starttime(pid) != expect_start:
+        logger.error("Refusing to kill pid %d — it changed identity since it was sampled", pid)
+        return False
 
     try:
         rc, stdout, stderr = await _run_subprocess(

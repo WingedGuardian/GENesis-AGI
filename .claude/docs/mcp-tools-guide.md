@@ -110,7 +110,13 @@ foreground session, when the hook can read the body in full:
 `scripts/hooks/issue_premise_gate.py` blocks a body the premise gate would label
 `premises-missing` and names the missing answers (`.claude/docs/premise-check.md`, "At plan
 and issue time"). Add the section and run the command again. Anything the hook cannot read
-in full passes, and the server label still applies afterwards.
+in full passes, and the server label still applies afterwards. The same hook refuses a body
+with fewer than 200 characters of prose before its first section heading: an issue opens with a
+plain-words summary, and the premise answers support it (`premise-check.md`, "An issue
+opens with a summary"). It also refuses a body without a `## What happens` and an
+`## Expected` section, each with prose under it. `scripts/file_tracker_issue.py` applies the same checks itself,
+since it calls gh from Python where the hook cannot see it: after its privacy scan and
+before any network call, it refuses such a body with exit `2`, nothing posted.
 
 Exit codes: `0` filed (or dry-run clean) · `2` refused — **nothing was posted**, that
 is a hard guarantee · `3` an identical title already exists · `4` **INDETERMINATE** ·
@@ -278,6 +284,14 @@ so unlike the `Ledger:` / `Follow-up:` PR-body conventions, nothing absorbs it f
 web results). Treat external-world content as information *about* the world to weigh, not
 Genesis's own ground truth. The proactive hook surfaces the same distinction inline
 (`[KB·<source>]` vs `[Memory]`).
+
+**Labelled links:** each `graph_neighbors` entry from `memory_recall` and `memory_expand`
+carries a `relation` (`similar`, `linked`, a typed link such as `contradicts`, or
+`via <relation>` two steps away) and usually a `label` of a few words of that memory's
+own text, so you can tell whether a link is worth expanding. A missing `label` means the
+text may not be shown here (a credential entry, external or unknown-origin text, or a
+hidden memory you did not ask for) or could not be read; expand it if you need it. The
+hook's hints look the same: `→ id:abcd1234 (six words of its text)`.
 
 ## Database — Reading Genesis's SQLite Directly
 

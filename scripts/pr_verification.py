@@ -84,10 +84,10 @@ the commit cannot be resolved (gh missing, offline, no merge commit) the close i
 refused and says why — a fault never waves a document through. ``--dry-run`` runs
 the check too.
 
-Declared E2E plans are checked in that same read. A closing result needs an
-``e2e`` mapping from each complete declaration to an existing claim or typed gap;
-missing or stale mappings refuse, including on ``--dry-run``. A reasoned
-``E2E: none`` needs none. Open attempts may still record incomplete evidence.
+A closing result checks its E2E mappings and completeness receipt against one
+fresh PR source snapshot. Each declaration needs an ``e2e`` mapping to an existing
+claim or typed gap. A reasoned ``E2E: none`` needs none. The same checks apply
+to ``--dry-run``. Open attempts may still record incomplete evidence.
 
 WHERE THE DATABASE IS, and the trap that costs a confusing run: ``genesis_db_path()``
 resolves RELATIVE TO THE REPO ROOT, so running this from a linked worktree points
@@ -117,7 +117,7 @@ EXIT CODES. 0 wrote (or dry-ran) with complete tracking; 4 measurement recorded
 measurement write succeeded. 1 the ledger declined (no such open row, a race,
 an absent or quarantined database); 2 the request was malformed (bad evidence, a
 missing or discarded note, a PR mismatch, a --verdict/--park the document does not
-support, a merge commit that cannot be resolved); 3 refused on policy (a failing
+support, unavailable PR sources, missing or invalid closing evidence); 3 refused on policy (a failing
 claim under any other --verdict, --park on a failure, a ``merge_commit`` that is
 not the PR's). Deliberately meaningful, which is why this is a separate script
 rather than a subcommand of ``repo_pulse_worker.py``: that module's documented
@@ -132,6 +132,7 @@ import json
 import sqlite3
 import sys
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import UTC
 from pathlib import Path
 
@@ -149,8 +150,6 @@ from genesis.session_awareness.pr_evidence import (  # noqa: E402
     EvidenceDocument,
     EvidenceError,
     Refusal,
-    check_e2e_coverage,
-    check_event_dates,
     completeness_prompts,
     decide,
     parse_evidence,
@@ -163,6 +162,7 @@ from genesis.session_awareness.pr_recording import (  # noqa: E402
     PrMetadata,
     _DuplicateKey,
     _no_duplicates,
+    assess_recording,
     attempt_note,
     check_merge_commit,
     gh_merge_commit,
@@ -183,6 +183,16 @@ __all__ = [
     "resolve_repo",
     "validate_evidence",
 ]
+
+
+@asynccontextmanager
+async def _ledger_connection(path: Path, *, dry_run: bool):
+    """Read committed WAL data in previews without opening a writer."""
+    from genesis.db.connection import connect_aiosqlite_ro, connect_aiosqlite_rw
+
+    connect = connect_aiosqlite_ro if dry_run else connect_aiosqlite_rw
+    async with connect(path, timeout=10) as db:
+        yield db
 
 
 def validate_evidence(doc: object) -> EvidenceDocument:
@@ -222,6 +232,7 @@ SCHEMA_TEMPLATE = {
         "document derives pass-with-measured-gaps, never pass-mechanical"
     ],
     "e2e": [{"step": "exact E2E declaration text, without the E2E: prefix", "claim": 0}],
+    "completeness": None,
     "gaps": [
         {"kind": "method", "detail": "a limit of HOW this was verified, accepted as it is"},
         {"kind": "owner_only", "detail": "what only the owner can check"},
@@ -313,14 +324,6 @@ async def _write(
         )
         return 1
 
-    # The admission seam every real connection path in this repo uses, NOT the
-    # advisory predicate: admission.py says that one is for callers where
-    # continuing would not open the database, and this one opens it read-write to
-    # mutate a permanent ledger. It raises in TWO places — synchronously at
-    # construction and again inside the post-open re-check — so the try must cover
-    # the context manager, not just the call.
-    from genesis.db.connection import connect_aiosqlite_rw
-
     pr_number = doc.pr
     rechecks = []
     # Set the moment a writer COMMITS. Anything that fails after that (the success
@@ -329,7 +332,7 @@ async def _write(
     committed: str | None = None
     committed_code = 0
     try:
-        async with connect_aiosqlite_rw(resolved, timeout=10) as db:
+        async with _ledger_connection(resolved, dry_run=dry_run) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
 
@@ -360,16 +363,14 @@ async def _write(
                 print(f"pr_verification: {mismatch}", file=sys.stderr)
                 return 3
 
-            from genesis.session_awareness.pr_tracking import assess_tracking
-
-            tracking = await assess_tracking(doc, db=db)
+            tracking, refusal = await assess_recording(
+                doc, decision, db=db, merge_commit=actual.merge_commit, today=_today
+            )
+            if refusal:
+                if dry_run:
+                    print(f"Derived verdict: {decision.verdict} (close refused)")
+                return _refuse(f"{refusal.message}\nNothing was written.", refusal.code)
             closing = decision.closing and tracking.complete
-            coverage = check_e2e_coverage(doc, actual.body) if closing else None
-            if coverage:
-                return _refuse(coverage.message, coverage.code)
-            dated = check_event_dates(doc, closing, _today())
-            if dated:
-                return _refuse(dated.message, dated.code)
             rechecks = rechecks_for(doc) if closing else []
             if rechecks:
                 schema_error = await _close_schema_refusal(db, rechecks)
@@ -579,7 +580,6 @@ async def _recheck(
 
     import aiosqlite
 
-    from genesis.db.connection import connect_aiosqlite_rw
     from genesis.db.crud import pr_verifications as crud
     from genesis.db.integrity import DatabaseIntegrityError
 
@@ -594,7 +594,7 @@ async def _recheck(
     key = f"{repo}#{pr_number}"
     state = None
     try:
-        async with connect_aiosqlite_rw(resolved, timeout=10) as db:
+        async with _ledger_connection(resolved, dry_run=dry_run) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
             if dry_run:
@@ -697,7 +697,10 @@ def main(
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser(
-        "print-schema", help="print a fill-in evidence template and exit (no database access)"
+        "print-schema",
+        help="print a fill-in evidence template and exit (no database access)",
+        description='An unreviewed attempt can use {"completeness": null}. Embed the '
+        "completed receipt described in docs/reference/verification-review.md before closing.",
     )
 
     close = sub.add_parser("close", help="record a validation against an OPEN obligation")

@@ -48,6 +48,21 @@ class GuardianState(StrEnum):
     PAUSED = "paused"
 
 
+_DROP_ATTEMPT_KEYS = frozenset({"branch", "pinned_head", "tip", "at"})
+
+
+def _drop_attempt(raw: object) -> dict | None:
+    """A persisted drop attempt, or None when it is not one (a hand-edited or
+    older state file)."""
+    if (
+        isinstance(raw, dict)
+        and set(raw) == _DROP_ATTEMPT_KEYS
+        and all(isinstance(v, str) for v in raw.values())
+    ):
+        return dict(raw)
+    return None
+
+
 @dataclass
 class StateData:
     """Persistent state between timer invocations."""
@@ -76,6 +91,29 @@ class StateData:
     snapshot_size_history: list[int] = field(default_factory=list)  # Last N snapshot sizes in bytes
     boot_id: str = ""  # kernel boot UUID when this state was last written; "" = unknown
     rebooted_at: str | None = None  # when this process last saw a host reboot (post-reboot grace)
+    # The Guardian's last drop on `live` this episode (#2978): branch,
+    # pinned_head, tip (`live` before it) and at. Read only with
+    # recovery.live_engine on; kept through the auto-reset, a DENY and a failed
+    # send; cleared when the episode ends (a healthy snapshot). While it is set,
+    # an action that ran ends in RECOVERED, whose one transition to
+    # CONFIRMED_DEAD lets the next diagnosis past the down-alert latch.
+    live_drop_attempt: dict | None = None
+    # On `live` with recovery.live_engine on (B2, #4841): this episode waits for
+    # update.lock. Each tick probes the lock instead of staying quiet; the wait
+    # ends with the episode. last_alert_at is written by stamp_alert alone.
+    waiting_on_update_lock: bool = False
+    waiting_since: str | None = None
+    last_alert_at: str | None = None
+    # Whether this wait has sent its frozen APPROVE gate (owner ruling 91998f4f):
+    # the first unreadable read on a running container gates at once, then 2 h.
+    # A field because last_alert_at cannot tell a held re-alert from a gate.
+    frozen_gate_sent: bool = False
+    # A frozen gate that could not be delivered: its retry floor, kept apart
+    # from last_alert_at so a held alert never delays a gate (c4701698319).
+    gate_attempt_at: str | None = None
+    # An owner APPROVE of the frozen gate that its backoff held: kept for the
+    # first tick after the backoff, never asked again (c4701689631).
+    frozen_approved_at: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -103,6 +141,13 @@ class StateData:
             "snapshot_size_history": self.snapshot_size_history[-5:],
             "boot_id": self.boot_id,
             "rebooted_at": self.rebooted_at,
+            "live_drop_attempt": self.live_drop_attempt,
+            "waiting_on_update_lock": self.waiting_on_update_lock,
+            "waiting_since": self.waiting_since,
+            "last_alert_at": self.last_alert_at,
+            "frozen_gate_sent": self.frozen_gate_sent,
+            "gate_attempt_at": self.gate_attempt_at,
+            "frozen_approved_at": self.frozen_approved_at,
         }
 
     @classmethod
@@ -136,7 +181,28 @@ class StateData:
             snapshot_size_history=data.get("snapshot_size_history", []),
             boot_id=str(data.get("boot_id") or ""),
             rebooted_at=data.get("rebooted_at") or None,
+            live_drop_attempt=_drop_attempt(data.get("live_drop_attempt")),
+            waiting_on_update_lock=data.get("waiting_on_update_lock") is True,
+            waiting_since=_text(data.get("waiting_since")),
+            last_alert_at=_text(data.get("last_alert_at")),
+            frozen_gate_sent=data.get("frozen_gate_sent") is True,
+            gate_attempt_at=_text(data.get("gate_attempt_at")),
+            frozen_approved_at=_text(data.get("frozen_approved_at")),
         )
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _usable(raw: str | None, now: datetime) -> datetime | None:
+    """A persisted stamp, or None when it is missing, unparseable, naive or in
+    the future: each would freeze a countdown that reads it."""
+    try:
+        when = datetime.fromisoformat(raw or "")
+    except (ValueError, TypeError):
+        return None
+    return when if when.tzinfo is not None and when <= now else None
 
 
 @dataclass(frozen=True)
@@ -164,6 +230,7 @@ class ConfirmationStateMachine:
     def __init__(self, config: GuardianConfig) -> None:
         self._config = config
         self._state = StateData()
+        self._path: Path | None = None  # what load_state read: persist() writes there
 
     @property
     def state(self) -> StateData:
@@ -175,6 +242,7 @@ class ConfirmationStateMachine:
 
     def load_state(self, path: Path) -> None:
         """Load state from disk. Starts fresh on any error (F3)."""
+        self._path = path
         try:
             if path.exists():
                 data = json.loads(path.read_text())
@@ -186,15 +254,27 @@ class ConfirmationStateMachine:
             logger.warning("State file corrupted, starting fresh: %s", exc)
             self._state = StateData()
 
-    def save_state(self, path: Path) -> None:
-        """Persist state to disk atomically."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def save_state(self, path: Path) -> bool:
+        """Persist state to disk atomically. True once it is on disk."""
         tmp = path.with_suffix(".tmp")
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(self._state.to_dict(), indent=2))
             tmp.replace(path)
         except OSError as exc:
             logger.error("Failed to save state: %s", exc, exc_info=True)
+            return False
+        return True
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def persist(self) -> bool:
+        """Save to the path load_state read, mid-tick (#5007): a tick killed
+        later still leaves this on disk. False when it could not be saved; no
+        path read (tests): nothing written, True."""
+        return self._path is None or self.save_state(self._path)
 
     def recovery_backoff_remaining_s(self, action: str = "") -> float:
         """Seconds remaining before next recovery attempt is allowed.
@@ -222,14 +302,22 @@ class ConfirmationStateMachine:
                 return float("inf")
             backoff_s = 100.0 * (3.0 ** (attempts - 1))
 
-        if not self._state.last_recovery_at:
-            return backoff_s
-        try:
-            last = datetime.fromisoformat(self._state.last_recovery_at)
-            elapsed = (datetime.now(UTC) - last).total_seconds()
-            return max(0.0, backoff_s - elapsed)
-        except (ValueError, TypeError):
-            return backoff_s
+        elapsed = (datetime.now(UTC) - self._recovery_stamp()).total_seconds()
+        return max(0.0, backoff_s - elapsed)
+
+    def _recovery_stamp(self) -> datetime:
+        """last_recovery_at, readable. A missing, unparseable, naive or future
+        stamp would freeze the backoff at its full length on every tick (a held
+        or deferred action that never runs), so it is reset to now and the
+        backoff counts down once from there; the state is saved every cycle."""
+        now = datetime.now(UTC)
+        raw = self._state.last_recovery_at
+        last = _usable(raw, now)
+        if last is not None:
+            return last
+        logger.warning("last_recovery_at %r is unusable; counting the backoff from now", raw)
+        self._state.last_recovery_at = now.isoformat()
+        return now
 
     def record_recovery_attempt(self, action: str = "") -> None:
         """Record that a recovery attempt was made (for backoff tracking).
@@ -261,6 +349,8 @@ class ConfirmationStateMachine:
         })
         # Keep last 20
         self._state.signal_history = self._state.signal_history[-20:]
+        if snapshot.all_alive:  # the episode is over: its drop needs no naming
+            self._state.live_drop_attempt = None
 
         old_state = self._state.current_state
 
@@ -355,9 +445,12 @@ class ConfirmationStateMachine:
             # remains flaky.
             timeout_s = self._config.confirmation.confirmed_dead_timeout_s
             max_resets = self._config.confirmation.max_auto_resets
+            # Not while waiting for update.lock (B2): check.py probes the lock each
+            # tick, and a reset would re-diagnose into the same wait and alert again.
             if (
                 self._state.first_failure_at
                 and self._state.auto_reset_count < max_resets
+                and self._state.waiting_on_update_lock is not True
             ):
                 try:
                     first = datetime.fromisoformat(self._state.first_failure_at)
@@ -386,13 +479,9 @@ class ConfirmationStateMachine:
                 reason="awaiting recovery",
                 action_needed=True,
             )
-        elif old_state == GuardianState.RECOVERING:
-            return Transition(
-                old_state=old_state,
-                new_state=GuardianState.RECOVERING,
-                reason="recovery in progress",
-            )
-        elif old_state == GuardianState.RECOVERED:
+        elif old_state in (GuardianState.RECOVERING, GuardianState.RECOVERED):
+            # Each tick is a fresh process, so RECOVERING on disk is a killed
+            # tick's: an action whose outcome was not seen (#5007).
             return self._from_recovered(snapshot, now)
         else:
             # Unknown state — reset to healthy
@@ -593,6 +682,19 @@ class ConfirmationStateMachine:
                 reason="recovery verified — all probes healthy",
             )
 
+        # After a `live` drop attempt (#2978) the next decision waits out the
+        # backoff here: CONFIRMED_DEAD would auto-reset, or stay latched. At
+        # max_escalations the backoff never ends, so it goes on to the escalation.
+        # RECOVERED has no auto-reset; the hold ends because the backoff always
+        # counts down (an unusable stamp restarts it from now, _recovery_stamp).
+        backoff = self.recovery_backoff_remaining_s()
+        drop = self._config.recovery.live_engine and self._state.live_drop_attempt
+        if drop and 0 < backoff < float("inf"):
+            return Transition(
+                old_state=GuardianState.RECOVERED,
+                new_state=GuardianState.RECOVERED,
+                reason=f"after a drop attempt: {backoff:.0f}s of backoff before the next decision",
+            )
         # Recovery failed — back to CONFIRMED_DEAD for escalation.
         # recovery_attempts already incremented by record_recovery_attempt().
         self._state.current_state = GuardianState.CONFIRMED_DEAD
@@ -701,6 +803,7 @@ class ConfirmationStateMachine:
         self._state.signal_history.clear()
         self._clear_dialogue_state()
         self.clear_cc_unavailable()
+        self.end_wait()
         self._state.boot_id = current_boot_id
         self._state.rebooted_at = datetime.now(UTC).isoformat()
         return True
@@ -717,6 +820,7 @@ class ConfirmationStateMachine:
         self._state.last_recovery_at = None
         self._clear_dialogue_state()
         self.clear_cc_unavailable()
+        self.end_wait()
 
     # ── External state manipulation (called by recovery engine) ────────
 
@@ -812,9 +916,91 @@ class ConfirmationStateMachine:
         self._state.down_alert_sent = True
 
     def clear_down_alert_sent(self) -> None:
-        """Clear the down-alert flag — called by check.py on genuine recovery only."""
+        """Clear the down-alert flag — called by check.py on genuine recovery only.
+        The episode's wait on update.lock ends with it."""
         self._state.down_alert_sent = False
+        self.end_wait()
 
-    def should_escalate(self) -> bool:
-        """Check if we've exceeded max recovery attempts."""
+    # ── the wait on update.lock (B2, #4841) ─────────────────────────────────
+
+    def mark_waiting(self) -> None:
+        """This episode waits for update.lock; a wait already running keeps its start."""
+        if not (self._state.waiting_on_update_lock is True and self._state.waiting_since):
+            self._state.waiting_since = datetime.now(UTC).isoformat()
+        self._state.waiting_on_update_lock = True
+
+    def end_wait(self) -> None:
+        self._state.waiting_on_update_lock = False
+        self._state.waiting_since = None
+        self._state.frozen_gate_sent = False
+        self._state.gate_attempt_at = None
+        self._state.frozen_approved_at = None
+
+    def stamp_alert(self, *, gate: bool = False) -> None:
+        """The one writer of last_alert_at: every wait alert is recorded here,
+        and ``gate``: it was this wait's frozen gate (or its stand-in)."""
+        self._state.last_alert_at = datetime.now(UTC).isoformat()
+        self._state.frozen_gate_sent = self._state.frozen_gate_sent or gate
+
+    def realert_due(self, every_s: float) -> bool:
+        """``every_s`` since the last wait alert, or at once when this wait has
+        sent none (no stamp, or one older than the wait: an unreadable lock's
+        first alert is the next tick's gate). An unusable stamp counts as now
+        and is repaired: the next alert comes ``every_s`` later, never a storm."""
+        now = datetime.now(UTC)
+        if self._state.last_alert_at is None:
+            return True
+        last = _usable(self._state.last_alert_at, now)
+        if last is None:
+            self.stamp_alert()
+            return False
+        start = _usable(self._state.waiting_since, now)
+        return (start is not None and last < start) or (now - last).total_seconds() >= every_s
+
+    def stamp_gate_attempt(self) -> None:
+        """A frozen gate (or its stand-in) that was neither sent nor queued."""
+        self._state.gate_attempt_at = datetime.now(UTC).isoformat()
+
+    def gate_due(self, retry_s: float) -> bool:
+        """The frozen gate of this wait, sent once: due while it is not sent,
+        unless a delivery of it failed within ``retry_s`` (then it retries no
+        faster than that). Other wait alerts never delay it."""
+        if self._state.frozen_gate_sent:
+            return False
+        now = datetime.now(UTC)
+        last = _usable(self._state.gate_attempt_at, now)
+        start = _usable(self._state.waiting_since, now)
+        return (
+            last is None
+            or (start is not None and last < start)
+            or (now - last).total_seconds() >= retry_s
+        )
+
+    def keep_approval(self, since: str | None = None) -> None:
+        """The owner approved the frozen gate and its backoff held the restart:
+        kept until acted on or the wait ends, dated ``since`` (when it was
+        first given) or now."""
+        self._state.frozen_approved_at = since or datetime.now(UTC).isoformat()
+
+    def take_approval(self) -> str | None:
+        """The kept approval's date, removed: whoever acts on it keeps it again."""
+        given, self._state.frozen_approved_at = self._state.frozen_approved_at, None
+        return given
+
+    def kept_approval_s(self) -> float | None:
+        """How long ago the kept approval was given, or None (none, or unusable)."""
+        now = datetime.now(UTC)
+        given = _usable(self._state.frozen_approved_at, now)
+        return None if given is None else (now - given).total_seconds()
+
+    def waited_s(self) -> float | None:
+        start = _usable(self._state.waiting_since, datetime.now(UTC))
+        return None if start is None else (datetime.now(UTC) - start).total_seconds()
+
+    def should_escalate(self, action: str = "") -> bool:
+        """Max recovery attempts exceeded for the proposed action's OWN budget
+        (#5007), the counter execute() reads: IO_TRIAGE's, or the main one."""
+        if action == "IO_TRIAGE":
+            max_io = getattr(self._config.recovery, "max_io_triage_attempts", 5)
+            return self._state.io_triage_attempts >= max_io
         return self._state.recovery_attempts >= self._config.recovery.max_escalations
