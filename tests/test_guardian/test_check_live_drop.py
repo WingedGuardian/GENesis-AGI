@@ -9,6 +9,7 @@ The container is a fake that answers each command by what it contains."""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -1882,20 +1883,27 @@ async def test_a_kept_approval_is_judged_again_after_the_last_health_read(
     monkeypatch, read_takes_it_past, want
 ):
     """Round 1: 1 s left when the last-moment check begins; a health read
-    that outlasts it (the limit lowered inside the read: no real sleep) leaves
-    an expired approval, which never runs. One still valid after it runs."""
+    that outlasts it (the injected clock moves 2 s inside the read) leaves an
+    expired approval, which never runs. One still valid after it runs. The
+    clock is the test's, so a slow worker cannot turn "stands" into
+    "expired" before the read (CodeRabbit 4765735078)."""
     from genesis.guardian import check
 
     monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7200)
+    given = datetime(2026, 1, 1, tzinfo=UTC)
+    now = [given + timedelta(seconds=7199)]
+    read = AsyncMock()
 
     async def verdict(_config):
+        await read()
         if read_takes_it_past:
-            monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7197)
+            now[0] += timedelta(seconds=2)
         return "stands", _snapshot(False)
 
     monkeypatch.setattr(check, "_approval_verdict", verdict)
-    last = check._LastMoment(_armed(), _ago(7199))
+    last = check._LastMoment(_armed(), given.isoformat(), clock=lambda: now[0])
     assert await last() == want and last.verdict == want
+    read.assert_awaited_once()
 
 
 # ── #5182 round 3: a failed probe is read again right before the act ──────────
@@ -1959,3 +1967,54 @@ async def test_the_stand_downs_are_checked_again_after_the_re_read(
     last = check._LastMoment(config)
     assert await last() == want
     check.check_pause_state.assert_awaited_once()
+
+
+# ── #5182 follow-up: the re-read and the pause read come from one moment ─────
+
+
+async def _signal_after(started, health):
+    """A health_api re-read: "back" is back at once; "back_during_pause" only
+    once the pause read has begun (Genesis comes back during it); "down" stays
+    down."""
+    for _ in range(50):
+        if started:
+            break
+        await asyncio.sleep(0)
+    back = health == "back" or (health == "back_during_pause" and bool(started))
+    return SignalResult("health_api", back, 1.0, "back" if back else "down", "t2")
+
+
+@pytest.mark.parametrize("paused,alive,want", [
+    (False, "back_during_pause", "recovered"),  # health returns during the pause read (4765735063)
+    (True, "back", "stood_down"),  # a pause begun during the re-read, probes back (4765735050)
+    (True, "down", "stood_down"),
+    (False, "down", "stands"),  # still down, no stand-down: the action runs
+])
+async def test_the_pause_read_and_the_re_read_are_one_moment(
+    monkeypatch, tmp_path, paused, alive, want
+):  # ``alive``: the re-read's answer, as _signal_after names it
+    """Read one after the other, a recovery during the pause read still ran
+    the action, and a pause begun during a re-read that found Genesis back was
+    never seen (the recovered verdict kept the old, unpaused state). Read
+    together, the stand-downs are judged first, as _approval_verdict does."""
+    from genesis.guardian import check, health_signals
+
+    started = []
+
+    async def pause(_config):
+        started.append(1)
+        await asyncio.sleep(0)
+        return PauseState(paused=paused)
+
+    monkeypatch.setattr(check, "_approval_verdict", AsyncMock(return_value=("stands", _snapshot(False))))
+    monkeypatch.setattr(check, "reread_failed", health_signals.reread_failed)
+    monkeypatch.setattr(check, "check_pause_state", pause)
+    monkeypatch.setattr(
+        health_signals, "probe_health_api", lambda _c: _signal_after(started, alive),
+    )
+    monkeypatch.setattr(check, "_gateway_pause_active", lambda _c: False)
+    config = _armed()
+    config.maintenance_file = str(tmp_path / "maintenance")
+    last = check._LastMoment(config)
+    assert await last() == want
+    assert last.snapshot.pause_state.paused is paused

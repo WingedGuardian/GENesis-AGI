@@ -209,3 +209,75 @@ class TestUpidThreeHopParity:
         encoded = urllib.parse.quote(_UPID, safe="")
         assert "!" not in encoded and "@" not in encoded and ":" not in encoded
         assert urllib.parse.unquote(encoded) == _UPID
+
+
+@_needs_bash
+class TestDiskLimitsValidation:
+    """provision-disk-limits (#5161): the same value pattern as the container (AM-12)."""
+
+    @pytest.fixture(autouse=True)
+    def _src_tree(self, sandbox):
+        main = sandbox["home"] / ".local/share/genesis-guardian/src/genesis/guardian/__main__.py"
+        main.parent.mkdir(parents=True)
+        main.write_text('if "--provision-disk-limits" in sys.argv: ...\n')
+        sandbox["main"] = main
+
+    def test_an_older_src_tree_is_refused_before_the_cli_runs(self, sandbox):
+        # Without the guard the flag falls through to run_check() (CodeRabbit, PR #5296).
+        sandbox["main"].write_text('if "--provision-grow-disk" in sys.argv: ...\n')
+        r = _run(sandbox, "provision-disk-limits scsi1 iops_rd=500")
+        assert r.returncode == 1 and r.stdout == ""
+        result = json.loads(r.stderr)
+        assert result["outcome"] == "refused" and "predates" in result["error"]
+
+    def test_valid_forwards_disk_and_limits(self, sandbox):
+        r = _run(sandbox, "provision-disk-limits scsi1 iops_rd=500,mbps_wr=40.5")
+        assert r.returncode == 0, r.stderr
+        argv = json.loads(r.stdout)["argv"]
+        assert argv[-3:] == ["--provision-disk-limits", "scsi1", "iops_rd=500,mbps_wr=40.5"]
+
+    @pytest.mark.parametrize(
+        "verb",
+        [
+            "provision-disk-limits scsi1 bps_rd=1048576",  # deprecated (AM-8)
+            "provision-disk-limits scsi1 size=10G",
+            "provision-disk-limits sda1 iops=5",
+            "provision-disk-limits scsi1 iops=1e3",
+            "provision-disk-limits scsi1 mbps=1.2345",
+            "provision-disk-limits scsi1 iops=1234567890",
+            "provision-disk-limits scsi1 iops=5, mbps=4",
+            "provision-disk-limits scsi1 iops=5;id",
+            "provision-disk-limits scsi1 iops=5\nid",
+            "provision-disk-limits scsi1",
+        ],
+    )
+    def test_rejected(self, sandbox, verb):
+        r = _run(sandbox, verb)
+        assert r.returncode == 1
+        assert "invalid args" in r.stderr and r.stdout == ""
+
+    def test_value_pattern_and_keys_equal_the_container_side(self):
+        import re
+
+        from genesis.guardian.provisioning import disk_limits
+
+        text = GATEWAY.read_text()
+        value = re.search(r"^\s*LIMIT_VALUE='([^']*)'$", text, re.M).group(1)
+        keys = re.search(r"^\s*LIMIT_KEY='\(([^']*)\)'$", text, re.M).group(1)
+        assert value == disk_limits.VALUE_RE
+        assert set(keys.split("|")) == disk_limits.SETTABLE_KEYS
+
+    @pytest.mark.parametrize(
+        "limits",
+        [
+            "iops=1", "mbps=0.001", "iops_rd=999999999", "mbps_wr=123456789.125",
+            "bps_max_length=60", "iops_rd=1,iops_wr=2,mbps_rd=3,mbps_wr=4",
+        ],
+    )
+    def test_whatever_the_container_accepts_the_gateway_accepts(self, sandbox, limits):
+        from genesis.guardian.provisioning import disk_limits
+
+        disk_limits.parse_request(limits)  # accepted container-side
+        r = _run(sandbox, f"provision-disk-limits virtio0 {limits}")
+        assert r.returncode == 0, r.stderr
+

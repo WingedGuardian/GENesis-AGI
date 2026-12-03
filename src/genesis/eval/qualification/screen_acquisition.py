@@ -19,6 +19,7 @@ from . import (
     screen,
     screen_history,
     screen_plan,
+    screen_probe_lineage,
     study_report,
 )
 from .evidence import (
@@ -371,22 +372,15 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
                             - set(plan["receipt_evidence"]))
         if consent and missing_receipts:
             raise Incomplete("judge screen gateway receipt evidence missing")
+        authorities = {}
         if plan["probe_authority"] is not None:
-            probe_inputs = []
-            for kind in ("plan", "decision"):
-                ref = plan["probe_authority"][kind]
-                frozen = stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
-                inputs.append(frozen)
-                probe_inputs.append(load_json(frozen.raw))
-            ref = probe_inputs[0]["price_evidence"]
-            probe_pricing = stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
-            inputs.append(probe_pricing)
-            screen_plan.verify_probe_authority(*probe_inputs, probe_pricing)
+            authorities = screen_probe_lineage.screen_authorities(
+                stack, plan["probe_authority"], plan["receipt_evidence"], inputs)
         for alias, evidence in plan["receipt_evidence"].items():
             history = stack.enter_context(lineage.History(evidence))
             inputs.append(history)
             binding = plan["manifests"][alias]["binding"]["transports"][alias]
-            screen_plan.verify_gateway_evidence(alias, binding, history, *probe_inputs)
+            screen_plan.verify_gateway_evidence(alias, binding, history, *authorities[alias])
         prices = {}
         for alias, evidence in plan["price_evidence"].items():
             frozen = stack.enter_context(lineage.Frozen(evidence["path"], evidence["sha256"]))

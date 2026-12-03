@@ -1,0 +1,1 @@
+- In a session that builds more than one spec, the PR-open check no longer refuses one spec's pull request because another spec's review found a contradiction. A pull request whose body names its spec now owes that spec's own review verdict, plus anything a review that named its branch left open. A body that names no spec is still held by every contradiction in the session.

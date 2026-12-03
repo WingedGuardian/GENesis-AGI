@@ -4877,6 +4877,33 @@
       }
     },
     {
+      "name": "provision_disk_io_limits",
+      "description": "Set IO limits on one of this VM's Proxmox disks — approval-gated.\n\n``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,\nmbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named\nkeys change; the disk's other limits are kept. Sends an APPROVE/DENY request\nshowing the disk's limits before and after; only on APPROVE does the\nguardian set them once and re-read. The outcome is applied, pending (at\nthe next VM restart), failed (nothing changed), unverified (check the disk)\nor refused (nothing sent). One disk per approval; reversible in the GUI.",
+      "inputSchema": {
+        "properties": {
+          "disk": {
+            "type": "string"
+          },
+          "limits": {
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 1800,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "disk",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "type": "object"
+      }
+    },
+    {
       "name": "provision_grow",
       "description": "Grow this VM's or container's capacity — approval-gated.\n\nThe container-owned approval path (used while Genesis is up): sends an\nAPPROVE/DENY request to your own channel and, only on APPROVE, executes\nhost-side via the guardian gateway (which re-checks the due-diligence gate).\nDisabled or unconfigured installs return a clean error and never mutate.\n\nkind=\"disk\" grows <disk> by <gib> GiB and absorbs it into the thin pool;\nkind=\"memory\" grows configured VM RAM to <mib> MiB (needs a later VM reboot);\nkind=\"root\" grows the CONTAINER root volume to <gib> GB total (incus resizes\n  the thin LV + filesystem online, no restart);\nkind=\"limits\" raises the CONTAINER cgroup caps to <mib> MiB memory and/or\n  <cpu> cores (grow-only, applied live) — the VM↔container coupling.",
       "inputSchema": {

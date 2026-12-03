@@ -142,6 +142,28 @@ async def test_judge_never_inherits_a_peer_route(tmp_path, monkeypatch):
     assert set(json.loads(res["stdout"]).values()) == {None}
 
 
+async def test_judge_never_runs_through_a_cloud_provider(tmp_path, monkeypatch):
+    """A selector with a real value survives strip_route_env (no route set it),
+    but a judge must still talk only to Anthropic's own endpoint."""
+    from genesis.cc.gmodel_routes import PROVIDER_SELECTORS
+
+    for selector in PROVIDER_SELECTORS:
+        monkeypatch.setenv(selector, "1")
+    fake = _fake_claude(
+        tmp_path,
+        """
+        import json, os, sys
+        sys.stdin.read()
+        print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("CLAUDE_CODE_USE_")}))
+        """,
+    )
+    res = await run_headless_json(
+        "prompt", model=MODEL, claude_path=fake, no_mcp_config="/dev/null", timeout_s=30
+    )
+    assert res["status"] == "ok"
+    assert json.loads(res["stdout"]) == {}
+
+
 @pytest.mark.asyncio
 async def test_ok_reports_the_served_model(tmp_path):
     """Run rows record the id CC reports having served, not the alias."""
