@@ -3223,6 +3223,16 @@ verified: 204c69c1f 2026-11-22
   grow-only, spike-proven). Both flow through `provision_grow(kind=disk|memory|
   root|limits)` → owner-approval → the execute verb. The limits verb closes the
   VM↔container coupling (a grown VM's RAM/cores reach the container).
+- Proxmox disk IO limits (#5161): `provision_disk_io_limits(disk, limits)` →
+  `outreach/rpc.disk_limits_via_pipeline` → `guardian/provisioning/container.
+  coordinate_disk_limits` (refuses before asking on anything
+  `guardian/provisioning/disk_limits.py` or the in-force read can settle, then
+  asks with before/after) → the `provision-disk-limits` execute verb →
+  `flow.execute_disk_limits_action` (fresh gate, own weekly cap
+  `max_disk_limit_sets_per_week`, ledger row by id before the PUT) →
+  `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
+  config and `/pending`, outcome applied / pending / failed / unverified /
+  refused, never retried). A grep test locks each hop to its one caller.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body

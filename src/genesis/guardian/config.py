@@ -427,6 +427,10 @@ class ProvisioningConfig:
     # Backups have their own weekly cap — they never consume the grow budget
     # (and a runaway backup loop can fill a datastore just as surely as grows).
     max_backups_per_week: int = 2
+    # Disk IO limit sets (#5161) are their own class too. Reversible, but each
+    # is one PUT on the live VM config; 6 covers two disks plus corrections
+    # (spec A AM-1).
+    max_disk_limit_sets_per_week: int = 6
     # Space check: refuse a vzdump unless the backup storage has at least
     # (sum of VM disk allocation × this multiplier) free. 1.0 = incompressible
     # worst case; zstd normally does far better.
