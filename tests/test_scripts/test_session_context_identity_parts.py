@@ -352,3 +352,32 @@ def test_leaving_out_rules_takes_a_few_measures_whatever_the_rule_count(monkeypa
     # The fewest left out: leaving out one rule fewer was measured, and did not fit.
     dropped = int(re.search(r"_\[(\d+) older", text).group(1))
     assert calls[dropped] is True and calls[dropped - 1] is False
+
+
+@pytest.mark.parametrize(
+    ("shipped", "replace"),
+    [
+        (_SHIPPED_STEERING, False),
+        ("", False),
+        ("  \n", False),  # whitespace-only: compose returns the local layer alone
+        (None, False),
+        (_SHIPPED_STEERING, True),
+        (None, True),  # replace with no shipped file: no note block
+    ],
+)
+def test_the_rules_left_out_do_not_depend_on_the_compose_branch(monkeypatch, tmp_path, shipped, replace):
+    """The candidates are the local layer's blocks after its first, whichever
+    branch composed the text: its preamble is never left out, and every rule is."""
+    from genesis.identity.paths import REPLACE_MARKER
+
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    if shipped is not None:
+        (ident / "STEERING.md").write_text(shipped)
+    body = "A hand-written preamble line\n---\nRule one\n---\nRule two\n---\nRule three\n"
+    (ident / "STEERING.local.md").write_text((REPLACE_MARKER + "\n" if replace else "") + body)
+    monkeypatch.setattr(_ctx, "_IDENTITY_DIR", ident)
+    text = _ctx._steering_within(_ctx._identity_paths(), lambda t: False)
+    assert "_[2 older captured steering rules (of 3)" in text
+    assert "A hand-written preamble line" in text and "Rule three" in text
+    assert "Rule one" not in text and "Rule two" not in text

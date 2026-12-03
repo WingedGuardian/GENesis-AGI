@@ -374,12 +374,16 @@ def _steering_within(ipaths, fits) -> str | None:
 
     For a resolved STEERING that does not fit its part (#5175): the oldest
     captured rules are left out first, behind one notice that names the local
-    file holding them. Kept whatever the size: every block of the shipped file
-    under an append layer, and every block with a structure line
-    (``paths.is_structure``: a heading, a note, a comment), which the steering
-    writer refuses in a rule. So under a replace layer, which carries the
-    shipped sections as its own text, a heading-less shipped block counts as a
-    rule. The one notice stands where the oldest left-out rule was, so rules
+    file holding them. Only the local layer's blocks after its first separator
+    are candidates: its first block is a preamble, never a rule (the steering
+    writer puts every rule after a separator), and ``compose`` always puts those
+    blocks last, so they are counted from the tail whichever branch composed the
+    text. Everything before them stays: the shipped file, a replace layer's
+    note and preamble. Among the candidates, a block with a structure line
+    (``paths.is_structure``: a heading, a note, a comment), which the writer
+    refuses in a rule, stays too. So under a replace layer, which carries the
+    shipped sections as its own text, a heading-less shipped block after a
+    separator counts as a rule. The one notice stands where the oldest left-out rule was, so rules
     left out under a later hand-written heading carry no mark of their own.
     The text is composed from one read of both layers through the resolver,
     cut where the steering writer cuts rules.
@@ -406,9 +410,15 @@ def _steering_within(ipaths, fits) -> str | None:
     if local is None or not full:
         return None
     blocks = split(full.strip())
-    # Under an append layer the shipped file's blocks come first and stay.
-    protected = 0 if ipaths.is_replace(local) or not shipped else len(split(shipped.strip()))
-    rules = [i for i, block in enumerate(blocks) if i >= protected and block.strip() and not is_structure(block)]
+    # The local layer's own blocks after its first, counted from the tail: the
+    # boundary is read from the layer, never re-derived from the shipped text.
+    body = local.lstrip("\ufeff")
+    if ipaths.is_replace(body):
+        body = body.partition("\n")[2]
+    tail = min(len(split(body.strip())) - 1, len(blocks))
+    rules = [
+        i for i in range(len(blocks) - tail, len(blocks)) if blocks[i].strip() and not is_structure(blocks[i])
+    ]
     if len(rules) < 2:
         return None
     where = ipaths.local_path(name, _IDENTITY_DIR)
