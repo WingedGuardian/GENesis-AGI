@@ -346,7 +346,9 @@ _QUEUE_PR_QUERY = """query($owner:String!, $name:String!, $after:String) {
       nodes {
         number title url isDraft mergeable updatedAt createdAt headRefOid baseRefName
         labels(first:100) { totalCount pageInfo { hasNextPage endCursor } nodes { name } }
-        commits(last:1) { nodes { commit { committedDate } } }
+        commits(last:1) {
+          nodes { commit { committedDate checkSuites(first:20) { nodes { createdAt } } } }
+        }
       }
     }
   }
@@ -365,7 +367,10 @@ _QUEUE_COMMENTS_QUERY = """query($owner:String!, $name:String!, $number:Int!, $a
     pullRequest(number:$number) {
       comments(first:100, after:$after) {
         totalCount pageInfo { hasNextPage endCursor }
-        nodes { authorAssociation body createdAt }
+        nodes {
+          authorAssociation body createdAt updatedAt author { login __typename }
+          reactions(content:EYES, first:20) { nodes { user { login } } }
+        }
       }
     }
   }
@@ -513,7 +518,7 @@ async def list_queue_prs(*, repo: str | None = None, runner: Runner | None = Non
 async def list_queue_pr_comments(
     repo: str, number: int, *, runner: Runner | None = None
 ) -> dict:
-    """Read all issue comments for a labeled PR, preserving partial-read errors."""
+    """Read all issue comments for a PR, preserving partial-read errors."""
     run = runner or _default_runner
     comments, total, cursor, seen = [], None, None, set()
     while True:

@@ -1374,3 +1374,209 @@ def test_findings_only_section_requires_blocked_readiness(mergeable):
     assert sweep._finding_only(pr)
 
     assert "#2" not in _section(_render([pr]), "Blocked only by unanswered findings")
+
+
+# Codex review state at each PR's head (#5271).
+HEAD = "b" * 40
+ANCHOR = "2026-11-13T10:00:00Z"
+CODEX_BOT = {"login": "chatgpt-codex-connector", "__typename": "Bot"}
+HUMAN = {"login": "maintainer", "__typename": "User"}
+
+
+def _summary(status, sha=HEAD, updated="2026-11-13T10:30:00Z", state=None):
+    state = state or json.dumps({"code_review": {"commit_sha": sha, "status": status}})
+    return {
+        "author": CODEX_BOT,
+        "createdAt": "2026-11-13T10:01:00Z",
+        "updatedAt": updated,
+        "body": f"<!-- codex-pull-request-review-summary -->\n"
+        f"<!-- codex-review-state:v1 {state} -->\nCodex Review Summary",
+    }
+
+
+def _ask(at, eyes=(), author=HUMAN, body="@codex review"):
+    return {
+        "author": author,
+        "body": body,
+        "createdAt": at,
+        "updatedAt": at,
+        "reactions": {"nodes": [{"user": {"login": login}} for login in eyes]},
+    }
+
+
+def _bounce(at, body="You have reached your Codex usage limits for code reviews."):
+    return {"author": CODEX_BOT, "body": body, "createdAt": at, "updatedAt": at}
+
+
+CODEX_CASES = {
+    "completed-at-head": (
+        [_summary("completed")],
+        "codex completed at head 2026-11-13T10:30:00Z (1h 30m)",
+    ),
+    "running-at-head": (
+        [_summary("running")],
+        "codex running at head, last update 2026-11-13T10:30:00Z (1h 30m)",
+    ),
+    "failed-then-request": (
+        [_summary("failed"), _ask("2026-11-13T11:00:00Z")],
+        "codex requested 2026-11-13T11:00:00Z (1h 0m), no reaction; previous: failed at head",
+    ),
+    "running-then-bounce": (
+        [_summary("running"), _bounce("2026-11-13T11:00:00Z")],
+        "codex bounced: usage limits 2026-11-13T11:00:00Z (1h 0m); previous: running at head",
+    ),
+    "error-bounce": (
+        [
+            _ask("2026-11-13T10:40:00Z"),
+            _bounce("2026-11-13T11:00:00Z", "Codex Review: Something went wrong. Try again."),
+        ],
+        "codex bounced: error 2026-11-13T11:00:00Z (1h 0m); previous: no state",
+    ),
+    "mention-answered-as-a-task": (
+        [_summary("completed"),
+         _ask("2026-11-13T11:00:00Z", body="Status. After the fixes, comment `@codex review`."),
+         _bounce("2026-11-13T11:00:12Z",
+                 "To use Codex here, [create an environment for this repo](https://example.com).")],
+        "codex completed at head 2026-11-13T10:30:00Z (1h 30m); "
+        "last mention read as a task, not a review request"),
+    "null-state-fields-are-unparsed": (
+        [_summary("x", state='{"code_review": {"commit_sha": null, "status": null}}')],
+        "codex state unparsed; codex: no comment request at head"),
+    "bot-receipt-is-not-a-request": (
+        [
+            _summary("completed"),
+            _ask(
+                "2026-11-13T11:00:00Z",
+                author=CODEX_BOT,
+                body='Started a review for "@codex review"',
+            ),
+            _ask("2026-11-13T11:05:00Z", author={"login": "coderabbitai", "__typename": "Bot"}),
+        ],
+        "codex completed at head 2026-11-13T10:30:00Z (1h 30m)",
+    ),
+    "newest-summary-wins": (
+        [_summary("failed"), _summary("completed", updated="2026-11-13T10:45:00Z")],
+        "codex completed at head 2026-11-13T10:45:00Z (1h 15m)",
+    ),
+    "eyes-from-codex": (
+        [_ask("2026-11-13T11:00:00Z", eyes=["chatgpt-codex-connector[bot]"])],
+        "codex requested 2026-11-13T11:00:00Z (1h 0m), eyes; previous: no state",
+    ),
+    "eyes-from-someone-else": (
+        [_ask("2026-11-13T11:00:00Z", eyes=["maintainer"])],
+        "codex requested 2026-11-13T11:00:00Z (1h 0m), no reaction; previous: no state",
+    ),
+    "request-before-head": ([_ask("2026-11-13T09:00:00Z")], "codex: no comment request at head"),
+    "state-for-an-older-sha": (
+        [_summary("completed", sha="c" * 40)],
+        "codex: no comment request at head; last: completed at ccccccc",
+    ),
+    "unknown-status-is-rendered": (
+        [_summary("queued")],
+        "codex state 'queued' at head 2026-11-13T10:30:00Z (1h 30m)",
+    ),
+    "bounce-before-a-later-request": (
+        [_bounce("2026-11-13T10:50:00Z"), _ask("2026-11-13T11:00:00Z")],
+        "codex requested 2026-11-13T11:00:00Z (1h 0m), no reaction; previous: no state",
+    ),
+    "bounce-before-the-head": (
+        [_summary("completed"), _bounce("2026-11-13T09:00:00Z")],
+        "codex completed at head 2026-11-13T10:30:00Z (1h 30m)",
+    ),
+    "unparsed-state-line": (
+        [_summary("x", state="{not json}")],
+        "codex state unparsed; codex: no comment request at head",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CODEX_CASES))
+def test_codex_state_reads_the_newest_event_at_the_head(case):
+    comments, text = CODEX_CASES[case]
+    assert sweep._codex_state(comments, HEAD, ANCHOR, NOW)["text"] == text
+
+
+def test_the_head_anchor_is_the_first_check_suite_else_the_commit_time():
+    raw = _pr(1)
+    raw["commits"]["nodes"][0]["commit"]["checkSuites"] = {
+        "nodes": [
+            {"createdAt": "2026-11-09T00:05:00Z"},
+            {"createdAt": "2026-11-09T00:00:18Z"},
+        ]
+    }
+    assert sweep._api_pr(raw, None)["head_anchor_at"] == "2026-11-09T00:00:18Z"
+    assert sweep._api_pr(_pr(1), None)["head_anchor_at"] == "2026-11-09T00:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_codex_read_never_changes_readiness(tmp_path, monkeypatch):
+    """An unlabelled MERGEABLE PR whose comment read fails stays ready: the Codex
+    field is advisory and never writes errors, warnings or readiness."""
+    _canonical(monkeypatch)
+    _install_fake_gate(tmp_path, monkeypatch)
+    runner, _ = _runner([_pr(1)], comment_error={1})
+    root = tmp_path / "state"
+
+    assert await sweep._sweep(root, runner=runner, now=NOW) == 0
+    (pr,) = _load(root)["prs"]
+    assert pr["state"] == "ready" and pr["readiness_status"] == "ready"
+    assert pr["error"] is None and pr["warnings"] == []
+    assert pr["codex"]["text"].startswith("codex state unreadable: ")
+    assert "codex state unreadable" in _section(
+        (root / "worklist.md").read_text(), "Ready for the maintainer's yes"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_codex_clause_reaches_the_worklist_and_drafts_are_not_read(tmp_path, monkeypatch):
+    _canonical(monkeypatch)
+    _install_fake_gate(tmp_path, monkeypatch)
+    head = format(1, "040x")
+    state = json.dumps({"code_review": {"commit_sha": head, "status": "completed"}})
+    comments = {
+        1: [
+            {
+                "author": CODEX_BOT,
+                "createdAt": "2026-11-13T10:00:00Z",
+                "updatedAt": "2026-11-13T11:00:00Z",
+                "body": f"<!-- codex-review-state:v1 {state} -->",
+            }
+        ]
+    }
+    runner, calls = _runner([_pr(1), _pr(2, draft=True)], comments=comments)
+    root = tmp_path / "state"
+
+    assert await sweep._sweep(root, runner=runner, now=NOW) == 0
+    by_number = {pr["number"]: pr for pr in _load(root)["prs"]}
+    assert by_number[1]["codex"]["state_status"] == "completed"
+    assert "codex" not in by_number[2]
+    clause = sweep._escape("codex completed at head 2026-11-13T11:00:00Z (1h 0m)")
+    assert clause in (root / "worklist.md").read_text()
+    read = [arg for argv in calls if argv[1] == "api" for arg in argv if arg.startswith("number=")]
+    assert read == ["number=1"]
+
+
+def test_an_unknown_head_time_says_so_rather_than_no_request():
+    text = sweep._codex_state([_ask("2026-11-13T11:00:00Z")], HEAD, None, NOW)["text"]
+    assert text == "codex: head time unknown, requests not read"
+
+
+@pytest.mark.asyncio
+async def test_a_comment_read_raising_an_empty_message_is_a_per_pr_error(tmp_path, monkeypatch):
+    """str(TimeoutError()) is empty; an empty error once read as success and the
+    missing comments crashed the whole sweep instead of one row."""
+    _canonical(monkeypatch)
+    _install_fake_gate(tmp_path, monkeypatch)
+    runner, _ = _runner([_pr(1, labels=("parked",)), _pr(2)])
+
+    async def raising(argv):
+        if argv[1] == "api" and any("comments(first:100" in arg for arg in argv):
+            raise TimeoutError()
+        return await runner(argv)
+
+    root = tmp_path / "state"
+    assert await sweep._sweep(root, runner=raising, now=NOW) == 0
+    by_number = {pr["number"]: pr for pr in _load(root)["prs"]}
+    assert "comment read failed: TimeoutError" in by_number[1]["error"]
+    assert by_number[2]["codex"]["text"] == "codex state unreadable: TimeoutError"
+    assert by_number[2]["state"] == "ready"
