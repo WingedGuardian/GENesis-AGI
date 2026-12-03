@@ -1269,3 +1269,13 @@ class TestLabelIsColon:
     def test_token_arm_cuts_is_colon(self, sep):
         out = s.scrub(f"the api_key {sep} abcdefghij0123456789")
         assert "abcdefghij0123456789" not in out
+
+    def test_token_is_colon_does_not_cross_newline(self):
+        # The `is:` form must stay on one line, or the next label's name is
+        # captured as the value and the real secret is left in place.
+        out = s.scrub("api_key is:\nsecret_access_key: abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    def test_password_is_colon_does_not_cross_newline(self):
+        out = s.scrub("password is:\npassword: hunter2here")
+        assert "hunter2here" not in out
