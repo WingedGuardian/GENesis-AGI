@@ -579,7 +579,7 @@ async def test_the_keep_alive_touches_only_the_page_that_asked(rig, monkeypatch)
     async def keep_alive(pages):
         moved.extend(pages)
 
-    monkeypatch.setattr(browser.payment_context, "_keep_alive", keep_alive)
+    monkeypatch.setattr(browser.payment_context, "keep_alive", keep_alive)
     monkeypatch.setattr(browser.payment_context, "KEEPALIVE_S", 0.0)
     vault.outcome = "pending"
     monkeypatch.setattr(browser, "_RELAY_HOLD_S", 0.05)

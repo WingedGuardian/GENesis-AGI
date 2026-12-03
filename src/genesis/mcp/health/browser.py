@@ -4302,7 +4302,7 @@ async def _relay_hold(nonce: str, ctx, page=None) -> str:
                     timeout=_FILL_PROGRESS_SEND_S,
                 )
         if loop.time() >= next_alive and page is not None and _active_page is page:
-            await payment_context._keep_alive([page])
+            await payment_context.keep_alive([page])
             next_alive = loop.time() + payment_context.KEEPALIVE_S
         await asyncio.sleep(payment_context.POLL_S)
 
@@ -5760,12 +5760,7 @@ async def browser_click(selector: str, ctx: Context | None = None) -> dict:
     and check before clicking again. A timeout also resets the page: do not
     click again until the effect is confirmed where it persists.
 
-    In a session relaying the owner's request, a control that reads as a
-    purchase asks the owner's one-tap Telegram approval and the call waits for
-    it (up to 10 minutes per call). "approval_pending": call the same action
-    again to keep waiting. "relay_purchase_denied": the owner declined; never
-    retry. "relay_purchase_changed": re-read the page, then act again.
-    "relay_purchase_done": it already ran; re-read the page.
+    Relayed session: a purchase waits for the owner's Telegram tap (10 min a call).
     """
     return await _relay_driven(lambda: _timed_click(selector), ctx)
 
