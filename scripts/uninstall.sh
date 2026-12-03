@@ -61,7 +61,8 @@ GENESIS_PERSISTENT_TIMERS="genesis-cc-settings-align.timer genesis-cc-align.time
 genesis-disk-hygiene.timer genesis-watchdog.timer genesis-graph-project.timer \
 genesis-code-intel.timer genesis-backup.timer genesis-cc-tmp-align.timer \
 genesis-star-milestone.timer genesis-browser-stack.timer genesis-inbox-sync.timer \
-genesis-pr-queue-sweep.timer genesis-transcript-analytics.timer"
+genesis-pr-queue-sweep.timer genesis-transcript-analytics.timer \
+genesis-tz-align.timer"
 # The ROOT timers scripts/lib/network_resilience.sh installs under
 # /etc/systemd/system, with their scripts and /run files. Both removal paths
 # (direct and via incus) run this one command, so they cannot drift apart. The
@@ -609,6 +610,7 @@ if [ "$MODE" != "guardian-only" ] && [ "$HAS_GENESIS" = true ]; then
                     genesis-star-milestone.timer genesis-star-milestone.service \
                     genesis-browser-stack.timer genesis-browser-stack.service \
                     genesis-inbox-sync.timer genesis-inbox-sync.service \
+                    genesis-tz-align.timer genesis-tz-align.service \
                     genesis-serena-claude-code.service genesis-serena-codex.service \
                     genesis-mcp-health.service genesis-mcp-memory.service \
                     genesis-mcp-outreach.service genesis-mcp-recon.service \
