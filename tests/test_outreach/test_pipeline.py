@@ -1702,3 +1702,112 @@ async def test_a_relay_alert_the_scan_blocks_even_without_its_summary_goes_as_a_
     assert body == (
         "[abcd1234] A relayed session may have acted; details withheld by the content scan."
     )
+
+
+
+# --- #5287: relay reports and skill proposals post to the Activity topic ---
+
+
+def _topic_pipe(config, db, mock_drafter, mock_formatter):
+    """A Telegram pipeline whose topic manager maps categories as production does."""
+    from genesis.channels.telegram.topics import TopicManager
+
+    telegram = AsyncMock()
+    telegram.send_message.return_value = "tg-1"
+    tm = MagicMock()
+    real = TopicManager.__new__(TopicManager)
+    tm.resolve_outreach_category.side_effect = real.resolve_outreach_category
+    tm.get_or_create_persistent = AsyncMock(return_value=7)
+    pipeline = OutreachPipeline(
+        governance=GovernanceGate(config, db),
+        drafter=mock_drafter,
+        formatter=mock_formatter,
+        channels={"telegram": telegram},
+        db=db,
+        config=config,
+        recipients={"telegram": "12345"},
+    )
+    pipeline.set_forum_chat_id(-100123)
+    pipeline.set_topic_manager(tm)
+    return pipeline, tm
+
+
+def _relay_alert():
+    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+
+    return OutreachRequest(
+        category=OutreachCategory.ALERT, topic="t", email_subject=OWNER_RELAY_ALERT_SUBJECT,
+        context="[abcd1234] Acted on your behalf via alpha: used outreach_send; ended done.",
+        salience_score=1.0, channel="telegram", verbatim=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_relay_alert_posts_to_the_activity_topic(config, db, mock_drafter, mock_formatter):
+    pipeline, tm = _topic_pipe(config, db, mock_drafter, mock_formatter)
+
+    result = await pipeline.submit(_relay_alert())
+
+    assert result.status == OutreachStatus.DELIVERED
+    tm.get_or_create_persistent.assert_awaited_once_with("activity")
+
+
+@pytest.mark.asyncio
+async def test_a_skill_proposal_posts_to_the_activity_topic(config, db, mock_drafter, mock_formatter):
+    pipeline, tm = _topic_pipe(config, db, mock_drafter, mock_formatter)
+
+    result = await pipeline.submit(OutreachRequest(
+        category=OutreachCategory.ALERT, topic="Skill improvement: demo",
+        context="Skill 'demo' has a minor improvement proposal: tighter steps",
+        salience_score=0.6, signal_type="skill_proposal", channel="telegram", verbatim=True,
+    ))
+
+    assert result.status == OutreachStatus.DELIVERED
+    tm.get_or_create_persistent.assert_awaited_once_with("activity")
+
+
+@pytest.mark.asyncio
+async def test_any_other_alert_still_posts_to_alerts(config, db, mock_drafter, mock_formatter):
+    pipeline, tm = _topic_pipe(config, db, mock_drafter, mock_formatter)
+
+    result = await pipeline.submit(OutreachRequest(
+        category=OutreachCategory.ALERT, topic="Disk filling",
+        context="Disk at 91%", salience_score=1.0, signal_type="health_alert",
+        channel="telegram", verbatim=True,
+    ))
+
+    assert result.status == OutreachStatus.DELIVERED
+    tm.get_or_create_persistent.assert_awaited_once_with("alert")
+
+
+@pytest.mark.asyncio
+async def test_a_relay_alert_keeps_its_category_and_governance(config, db, mock_drafter, mock_formatter):
+    """Only the topic moves: category and the governance verdict are as before."""
+    request = _relay_alert()
+    expected = await GovernanceGate(config, db).check(request)
+    pipeline, _tm = _topic_pipe(config, db, mock_drafter, mock_formatter)
+
+    result = await pipeline.submit(request)
+
+    assert result.governance_result == expected
+    # What was actually delivered is still an ALERT (changing the category is the
+    # named wrong fix: it would drop the relay report's delivery guarantees).
+    rows = await (await db.execute("SELECT category FROM outreach_history")).fetchall()
+    assert [r[0] for r in rows] == ["alert"]
+
+
+@pytest.mark.asyncio
+async def test_a_drained_relay_alert_posts_to_activity(config, db, mock_drafter, mock_formatter):
+    """The queue drain's shape: signal pending_queue, no retry, the reserved subject."""
+    from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
+
+    pipeline, tm = _topic_pipe(config, db, mock_drafter, mock_formatter)
+    text = "[abcd1234] Acted on your behalf via alpha: used outreach_send; ended done."
+    result = await pipeline.submit_raw(text, OutreachRequest(
+        category=OutreachCategory.ALERT, topic=text[:100], email_subject=OWNER_RELAY_ALERT_SUBJECT,
+        context=text, salience_score=0.7, signal_type="pending_queue", channel="telegram",
+        defer_retry=False,
+    ))
+
+    assert result.status == OutreachStatus.DELIVERED
+    tm.get_or_create_persistent.assert_awaited_once_with("activity")
