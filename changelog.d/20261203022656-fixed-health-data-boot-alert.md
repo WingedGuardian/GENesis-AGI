@@ -1,0 +1,1 @@
+- A server restart no longer raises a false "HealthDataService not initialized" CRITICAL while bootstrap is still starting up: the alert waits until bootstrap has reached its health-data step (or 15 minutes have passed), and still fires at once if that step failed.

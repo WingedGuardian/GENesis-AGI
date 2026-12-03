@@ -502,6 +502,38 @@ def _apply_ongoing_duration(
             logger.debug("ongoing-duration decoration failed", exc_info=True)
 
 
+# How long a bootstrap that has not yet reached its health_data step may keep the
+# health-data alert back. MEASURED (#3854, three restarts): the step ran 132 to
+# 221 s after the service started, so 900 s is about four times the slowest boot.
+_HEALTH_DATA_BOOT_GRACE_S = 900
+
+
+def _health_data_step_pending() -> bool:
+    """True while this process's bootstrap started under the grace and has not yet
+    recorded a health_data result.
+
+    The awareness loop starts before bootstrap's health_data step, so an
+    uninitialized service in that window is a startup state, not a fault. Once
+    the step has recorded a result, whatever it is, or the grace has passed, or
+    there is no runtime here at all, the alert stands. Anything unreadable fails
+    toward alerting.
+    """
+    try:
+        from genesis.runtime import GenesisRuntime
+
+        # peek(), never instance(): reading health must not construct a runtime.
+        runtime = GenesisRuntime.peek()
+        started = getattr(runtime, "_bootstrap_started_at", None)
+        if runtime is None or started is None:
+            return False
+        if "health_data" in getattr(runtime, "_bootstrap_manifest", {}):
+            return False
+        return (datetime.now(UTC) - started).total_seconds() < _HEALTH_DATA_BOOT_GRACE_S
+    except Exception:
+        logger.debug("health_data boot-grace check failed; alerting", exc_info=True)
+        return False
+
+
 async def _compute_alerts(
     *, agent_api_observation: dict | None = None, queue_unknown_ids: set[str] | None = None,
 ) -> tuple[list[dict], set[str]]:
@@ -644,13 +676,18 @@ async def _compute_alerts(
         logger.debug("arbitration alert check failed", exc_info=True)
 
     if _service is None:
-        alerts.append(
-            {
-                "id": "service:health_data_uninitialized",
-                "severity": "CRITICAL",
-                "message": "HealthDataService not initialized",
-            }
-        )
+        if not _health_data_step_pending():
+            alerts.append(
+                {
+                    "id": "service:health_data_uninitialized",
+                    "severity": "CRITICAL",
+                    "message": "HealthDataService not initialized",
+                }
+            )
+        elif queue_unknown_ids is not None:
+            # Held during boot: not known to be clear, so a row left open by the
+            # previous process stays open rather than being resolved and reopened.
+            queue_unknown_ids.add("service:health_data_uninitialized")
         if queue_unknown_ids is not None:
             # Never computed on this path: unknown, not cleared.
             queue_unknown_ids.update({"infra:codex_mcp_held", "infra:process_memory_high"})
