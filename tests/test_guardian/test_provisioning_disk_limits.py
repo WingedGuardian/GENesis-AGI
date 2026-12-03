@@ -270,9 +270,11 @@ async def test_pending_outcome():
     ],
 )
 async def test_outcome_classes(kwargs, outcome):
-    res, _ = await _set(FakeLimitsPVE(**kwargs))
+    fake = FakeLimitsPVE(**kwargs)
+    res, _ = await _set(fake)
     assert res.outcome == outcome, res
     assert res.attempted
+    assert [c[0] for c in fake.calls].count("PUT") == 1  # no retry, whatever the outcome
     # A pending change after an HTTP error keeps the error: Proxmox tried and failed.
     keeps_error = outcome not in ("applied", "pending") or kwargs.get("put_status", 200) != 200
     assert bool(res.error) == keeps_error
@@ -282,6 +284,7 @@ async def test_transport_error_on_the_put_is_unverified_even_when_the_reread_sho
     fake = FakeLimitsPVE(apply="none", put_status=-1, put_error="timed out")
     res, _ = await _set(fake)
     assert res.outcome == "unverified"
+    assert [c[0] for c in fake.calls].count("PUT") == 1
 
 
 @pytest.mark.parametrize(
