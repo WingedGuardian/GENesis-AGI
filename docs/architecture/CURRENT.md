@@ -5148,8 +5148,21 @@ verified: 9a95483a8e7f 2026-10-09
   a `choice` / `score` / `noul` question and what it `consumes`. Only a
   `threshold` consumer needs calibration, and it must also declare a
   `dead_band` and `tie_rule`, so `DecisionSpec.gate()` abstains near the cut
-  instead of taking a branch a retry could reverse. DECLARED ONLY: no runtime
-  caller reads the registry yet.
+  instead of taking a branch a retry could reverse. The client
+  (`decisions/client.py`, `decide_many`) asks one or more registered questions
+  about one state in a single request through a `DecisionBackend` protocol and
+  returns `Decision` values (confidence = the chosen option's probability).
+  Its one backend is TypeSafe's hosted model (Jev, `typesafe-sdk`, pinned to
+  `jev-1.13.0`, key `API_KEY_TYPESAFE`; use it as `async with`). A hosted
+  backend runs in Typed mode, so the client refuses a `threshold` site there;
+  no key means Legacy mode and no call. Provider trouble returns a
+  `DecisionFailure` (`unavailable`, `auth`, `malformed`, `internal`), never an
+  exception; answers that do not fit the spec are listed as malformed, never
+  guessed. `record_usage` writes one `cost_events` row per request (tokens,
+  price unknown) and never raises. The three `ruling_*` sites (memory spec PR 3a) are declared for the
+  ruling judge. NO RUNTIME CALLER yet: the judge lands in the next PR. (This
+  bullet was written with the change on branch feat/decision-client-typesafe,
+  2026-12-02; the entry stamp above is older and covers the rest.)
 
 ## 12. Platform & data
 
