@@ -1779,8 +1779,12 @@ class ConversationLoop:
         path. Returns the formatted reply on success, or None to fall through to
         contingency. Never raises (failover must not break the turn)."""
         try:
-            from genesis.cc import fallback_state
+            from genesis.cc import fallback_recovery, fallback_state
             home = roster.active_model()
+            # Read why home refused NOW: a relative reset ("resets in 45m") is
+            # resolved against the current time, and the peer turn below can take
+            # minutes (#5286). Never raises.
+            refused = fallback_recovery.refusal_detail(refusal)
             # A resume turn carries no system prompt (identity lives in the home CC
             # session being resumed). The peer runs a FRESH session, so re-assemble
             # the identity/context — otherwise the peer answers with no Genesis
@@ -2049,9 +2053,6 @@ class ConversationLoop:
                 # Success on this peer. Record the account-wide flag + this session's
                 # sticky peer session (only with a real session id, else continuity
                 # can't resume). Home identity in cc_sessions stays on Claude.
-                from genesis.cc import fallback_recovery
-
-                refused = fallback_recovery.refusal_detail(refusal)  # never raises
                 transitioned = fallback_state.enter(home, peer_name, refused["cause"])
                 await _remember_peer_session(output)
                 # Keep the session fresh. Cost + triage are intentionally NOT recorded

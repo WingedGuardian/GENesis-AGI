@@ -1767,7 +1767,7 @@ async def test_failover_records_the_cause_and_shows_the_reset_in_the_user_timezo
 
     bus = SimpleNamespace(emit=AsyncMock())
     monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus)))
-    monkeypatch.setattr("genesis.env.user_timezone", lambda: "America/New_York")
+    monkeypatch.setattr("genesis.env.user_timezone", lambda: "Asia/Tokyo")
     invoker.run = AsyncMock(side_effect=[
         CCRateLimitError("limit", raw_text="You've hit your limit · resets in 2h 30m"),
         _output(text="GLM reply", session_id="glm-1"),
@@ -1779,11 +1779,50 @@ async def test_failover_records_the_cause_and_shows_the_reset_in_the_user_timezo
     assert entered.kwargs["cause"] == "rate_limit"
     assert entered.kwargs["home"] == "claude" and entered.kwargs["peer"] == "glm-5.2"
     reset = datetime.fromisoformat(entered.kwargs["reset_at"])
-    shown = reset.astimezone(ZoneInfo("America/New_York")).strftime("%-I:%M %p %Z")
+    shown = reset.astimezone(ZoneInfo("Asia/Tokyo")).strftime("%-I:%M %p %Z")
     context = loop._fire_fallback_alert.call_args.kwargs["context"]
     assert "claude is rate-limited" in context
     assert shown in context
     assert fallback_state.read().reason == "rate_limit"
+
+
+@pytest.mark.asyncio
+async def test_the_reset_is_measured_from_the_refusal_not_the_end_of_the_peer_turn(
+    loop, invoker, monkeypatch,
+):
+    """#5286 review: a slow peer turn must not push a relative reset later."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from genesis.cc import fallback_recovery
+    from genesis.runtime import GenesisRuntime
+
+    refused_at = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    clock = [refused_at]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0] if tz is None else clock[0].astimezone(tz)
+
+    monkeypatch.setattr(fallback_recovery, "datetime", _Clock)
+    bus = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus)))
+    calls = []
+
+    async def _run(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise CCRateLimitError("limit", raw_text="You've hit your limit · resets in 45m")
+        clock[0] = refused_at + timedelta(minutes=30)  # the peer turn takes 30 minutes
+        return _output(text="GLM reply", session_id="glm-1")
+
+    invoker.run = AsyncMock(side_effect=_run)
+
+    await loop.handle_message("hi", user_id="u1", channel=ChannelType.TERMINAL)
+
+    (entered,) = [c for c in bus.emit.await_args_list if c.args[2] == "cc.fallback_entered"]
+    assert datetime.fromisoformat(entered.kwargs["reset_at"]) == refused_at + timedelta(minutes=45)
 
 
 @pytest.mark.asyncio
