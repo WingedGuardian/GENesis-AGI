@@ -315,7 +315,7 @@ def _apply(
     URL, never do. ``replace_until`` (monotonic): the last moment a first write that
     replaces another line still lands inside the lookup's creation window. Once this
     hook's line is in, the lookup names it, and a re-apply only restores the body.
-    ``recorded``: called once, only past ``replace_until`` with no line in the body,
+    ``recorded``: called once, only past ``replace_until`` and before the body read,
     for the id the lookup names from the edit history (None when it names none).
 
     Returns "kept" (written, there at the end), "already" (there before any write),
@@ -328,18 +328,20 @@ def _apply(
         for attempt in range(3):
             if wrote and deadline - time.monotonic() > _RECHECK_S + 5:
                 time.sleep(_RECHECK_S)
+            # Past the cutoff the lookup decides on the recorded history, not this body:
+            # a copied line a rewrite already removed still names the copied session.
+            # That request comes BEFORE the read, so none sits between read and write.
+            past = not wrote and time.monotonic() > replace_until
+            history = recorded() if past and recorded else None
             body = _read(url, deadline).get("body") or ""
             have = lookup.stamped(body)
             if have == prefix:
                 return "kept" if wrote else "already"
             if have and not may_replace:
                 return f"taken: {have}"
-            if not wrote and time.monotonic() > replace_until:
-                # The lookup decides on the recorded history, not this body: a copied
-                # line a rewrite already removed still names the copied session.
-                named = have or (recorded() if recorded else None)
-                if named and named != prefix:
-                    return f"late: {named}"
+            named = (have or history) if past else None
+            if named and named != prefix:
+                return f"late: {named}"
             if attempt == 2:
                 break
             _write(url, with_line(body, prefix, conf["insert_before"], lookup), deadline)
@@ -632,8 +634,12 @@ def _process(payload: dict, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     deadline = time.monotonic() + _DEADLINE_S
     notes: list[str] = []
+    if len(creates) > _MAX_PRS and not any(c for _, _, c in creates.values()):
+        # Reading only some of them would pick "the one candidate" from a cut set.
+        notes.append(_several(list(creates), prefix))
+        creates = {}
     if len(creates) > 1 and not any(c for _, _, c in creates.values()):
-        scan = dict(list(creates.items())[:_MAX_PRS])
+        scan = creates
         maybe, unread = _candidates(scan, payload, now, deadline, lookup)
         # An unreadable URL in one of this checkout's repositories may be this call's
         # own PR; one elsewhere cannot be, so it never blocks the real create.

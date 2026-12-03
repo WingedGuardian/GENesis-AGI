@@ -935,6 +935,32 @@ def test_an_unreadable_url_of_this_checkouts_repo_stamps_none(monkeypatch, capsy
     assert mine in note and other in note and "stamped none" in note
 
 
+def test_a_bot_edit_during_the_late_history_read_survives_the_stamp(monkeypatch, capsys):
+    # c4779012140: past the cutoff the history is read to see what the lookup names;
+    # that request must come before the body read the write is built from.
+    gh = _GitHub(history_bot=lambda body: body + "\n\nBOT TEXT\n")
+    created = (NOW - timedelta(seconds=175)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, "fresh body", created=created)
+    note = _run(monkeypatch, capsys, CREATE, gh, git_op=_created(), duration_ms=180_000)
+    body = gh.prs[URL]["body"]
+    assert "BOT TEXT" in body and hook._lookup().stamped(body) == ME
+    assert f"Stamped PR #900 with `{_line()}`" in note
+
+
+def test_more_urls_than_the_scan_bound_stamp_none(monkeypatch, capsys):
+    # c4779012147: with five URLs and no gitOperation, reading only the first four
+    # leaves one fresh candidate (another session's) while this call's PR is fifth.
+    gh = _GitHub()
+    urls = [URL.replace("900", str(n)) for n in (901, 902, 903, 904, 905)]
+    gh.add(urls[0], "theirs, fresh, not stamped yet")
+    for u in urls[1:4]:
+        gh.add(u, "older", created=LAST_WEEK)
+    gh.add(urls[4], "mine")
+    note = _run(monkeypatch, capsys, CREATE, gh, stdout="\n".join(urls) + "\n")
+    assert gh.writes == []
+    assert note.count("stamped none") == 1 and all(u in note for u in urls)
+
+
 def test_a_failed_history_read_on_the_late_path_asks_for_a_correction_line(monkeypatch, capsys):
     # Past the cutoff with no line in the body, the hook reads the history to see
     # what the lookup names; if that read fails, only a correction line is sure to count.
