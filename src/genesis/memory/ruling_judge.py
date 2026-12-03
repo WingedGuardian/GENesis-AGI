@@ -119,7 +119,8 @@ class _Egress:
         #: False means nothing may be sent this run: no known values, or no scrubber.
         self.ready = bool(pairs) and scrub.available()
         names = "|".join(sorted({placeholder for _, placeholder in pairs}))
-        self.stamp = _digest(f"{scrub.version()}|{names}")
+        # A change to any file of the egress chain re-checks withheld rows.
+        self.stamp = _digest(f"{scrub.version()}|{names}|{_egress_sources(values)}")
 
     def clean(self, text: str) -> str | None:
         """``text`` scrubbed for sending, or None when it must not leave.
@@ -129,6 +130,7 @@ class _Egress:
         """
         from genesis.security.output_scanner import (
             LOCATION_FINDINGS,
+            canonical_text,
             redact_locations,
             scan_diagnostic_controls,
             scan_leaving,
@@ -146,12 +148,16 @@ class _Egress:
             # Redaction can erase the prefix that marks a control-split secret.
             if scan_diagnostic_controls(text) - LOCATION_FINDINGS:
                 return None
+            # Known values first on the text as captured, then everything on its
+            # canonical form: no invisible or look-alike character is left to split
+            # a location, so no redaction can stop part way through one.
+            text = canonical_text(self._values.redact(text, partial=True))
             scrubbed, failed = self._scrub.scrub_text(self._values.redact(text, partial=True))
             if failed or scrubbed is None:
                 return None
             scrubbed = redact_locations(scrubbed)
-            # Any credential finding, or any location the redaction missed (in the
-            # control-normalised views too), withholds the text.
+            # Any credential finding, a location shape the table knows that is
+            # still present, or an anchor it should have consumed withholds the text.
             if scan_outbound_normalised(scrubbed) or scan_leaving(scrubbed):
                 return None
             return scrubbed
@@ -162,6 +168,25 @@ class _Egress:
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _egress_sources(values: Any) -> str:
+    """A content hash of every source file the egress scrub runs, besides the
+    transcript scrubber (whose own version is stamped): this module, the outbound
+    scanner and the shapes it imports, the marker stripper, the known-values loader."""
+    from genesis.security import card_shapes, credential_shapes, output_scanner, sanitizer
+
+    files = [Path(m.__file__) for m in (card_shapes, credential_shapes, output_scanner, sanitizer)]
+    files.append(Path(__file__))
+    if getattr(values, "__file__", None):
+        files.append(Path(values.__file__))
+    digest = hashlib.sha256()
+    for path in files:
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            digest.update(b"unreadable:" + str(path).encode())
+    return digest.hexdigest()[:16]
 
 
 def _strings(value: Any) -> list[str]:

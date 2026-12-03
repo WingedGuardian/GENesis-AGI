@@ -526,13 +526,16 @@ async def test_text_is_sent_exactly_as_the_scrub_returned_it(db, egress, monkeyp
         assert "10.0.0.5" not in sent and "tail1234" not in sent
 
 
-async def test_a_location_split_by_an_invisible_character_is_withheld(db, egress, monkeypatch):
+async def test_a_location_split_by_an_invisible_character_is_redacted_whole(
+    db, egress, monkeypatch
+):
     calls = _haiku(monkeypatch)
-    await _candidate(db, "c1", free="ping box.tail1234\u200b.ts.net or 100\u200b.64.1.2")
+    zw = chr(0x200B)
+    await _candidate(db, "c1", free=f"ping box.tail1234{zw}.ts.net or 100{zw}.64.1.2")
     client = FakeClient()
     await _judge(db, egress, client)
-    assert (await _verdicts(db))["c1"]["status"] == "skipped_secret"
-    assert client.sent == [] and calls == []
+    for sent in (client.sent[0], calls[0]):
+        assert "tail1234" not in sent and "100.64" not in sent and zw not in sent
 
 
 async def test_haiku_stops_at_its_first_failed_call(db, egress, monkeypatch):
@@ -619,3 +622,35 @@ async def test_an_unencodable_model_sentence_is_refused_not_stored(db, egress, m
     counts = await _judge(db, egress, FakeClient())
     v = (await _verdicts(db))["c1"]
     assert v["restatement"] is None and v["attempts"] == 1 and counts["incomplete"] == 1
+
+
+# --- review round 2 (Codex, CodeRabbit, premise check) ----------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "gone"),
+    [
+        ("alice" + chr(0x200B) + ".smith@example.com", "alice"),
+        ("box" + chr(0x200B) + ".tail1234.ts.net", "box"),
+        ("ali" + chr(0xAD) + "ce@example.com", "ce@"),
+        ("box" + chr(0xFF0E) + "tail1234" + chr(0xFF0E) + "ts" + chr(0xFF0E) + "net", "tail1234"),
+        ("/Users/Alice Smith/proj", "Smith"),
+        ("/home/alice-o'brien/x", "brien"),
+        ("C:\\Users\\alice\\x", "alice"),
+    ],
+)
+def test_no_part_of_a_location_leaves(egress, text, gone):
+    out = egress.clean(f"see {text} here")
+    assert out is not None and gone not in out and "[location:" in out
+
+
+def test_the_stamp_covers_every_file_of_the_egress_chain(monkeypatch):
+    before = rj._Egress(values=_values()).stamp
+    real = rj.Path.read_bytes
+
+    def changed(path):
+        data = real(path)
+        return data + b"#changed" if path.name == "output_scanner.py" else data
+
+    monkeypatch.setattr(rj.Path, "read_bytes", changed)
+    assert rj._Egress(values=_values()).stamp != before

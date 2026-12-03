@@ -377,21 +377,46 @@ def redact_credentials(content: str) -> tuple[str, list[str]]:
 # .home.arpa, .lan) are replaced too, as are email addresses. Names and IPv6 are
 # matched case-insensitively. The detectors above keep their own (narrower)
 # shapes, which other callers rely on.
+# A user directory is taken whole, up to the next separator or the end of the
+# line, so a name with spaces or quotes leaves nothing behind (a bare path in prose
+# loses the rest of its line). Email and host patterns are left-anchored, which
+# keeps them linear on long dotted runs.
 _LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("email", re.compile(r"(?i)\b[\w.+-]+@(?:[\w-]+(?:\.[\w-]+)+|localhost)\b")),
-    ("home_path", re.compile(r"(?:/home/|/Users/)[^/\s'\"`]+|/root\b|~/\.genesis\b")),
-    ("home_path", re.compile(r"(?i)[a-z]:\\Users\\[^\\'\"\r\n]+")),
+    (
+        "email",
+        re.compile(
+            r"(?i)(?<![\w.'+-])[\w.'+-]+@"
+            r"(?:(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\[[^\]\s]{1,64}\])"
+        ),
+    ),
+    ("home_path", re.compile(r"(?:/home/|/Users/)[^/\r\n]*|/root\b|~/\.genesis\b")),
+    ("home_path", re.compile(r"(?<![\w~])~[A-Za-z_][\w.-]{0,31}(?=/)")),
+    ("home_path", re.compile(r"(?i)[a-z]:\\+Users\\+[^\\\r\n]+")),
     (
         "private_host",
-        re.compile(r"(?i)\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|internal|home\.arpa|lan)\b"),
+        re.compile(
+            r"(?i)(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|internal|home\.arpa|lan)\b"
+        ),
     ),
     ("private_ip", re.compile(r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
     ("private_ip", re.compile(r"\b169\.254\.\d{1,3}\.\d{1,3}\b")),
     ("private_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f:]*[0-9a-f]\b")),
-    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f:]*[0-9a-f]\b")),
+    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f]{0,4}:[0-9a-f:]*(?![\w:])")),
+    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f]{0,4}:[0-9a-f:]*(?![\w:])")),
     ("private_ip", re.compile(r"(?<![\w:])::1(?![\w:])")),
 )
+# Independent of the table above: anchors that should never survive its redaction.
+# A table edit that stops consuming one of them withholds instead of leaking.
+_LEAVING_TELLS = re.compile(
+    r"/home/|/Users/|(?i:[a-z]:\\+users\\+)|(?i:\bf[cd][0-9a-f]{2}:|\bfe[89ab][0-9a-f]:)"
+)
+
+
+def canonical_text(content: str) -> str:
+    """``content`` with Unicode control and format characters removed (LF and TAB
+    kept) and NFKC applied, so no invisible or look-alike character can split a
+    shape the detectors and the location table look for."""
+    return unicodedata.normalize("NFKC", _invisible_replaced(content, ""))
 
 
 def redact_locations(content: str) -> str:
@@ -407,10 +432,15 @@ def redact_locations(content: str) -> str:
 
 def scan_leaving(content: str) -> set[str]:
     """The ``_LEAVING_LOCATIONS`` kinds still present in ``content``, in the same
-    two control-normalised views ``scan_outbound_normalised`` uses: the backstop
-    for ``redact_locations``, so a shape it missed withholds rather than leaks."""
+    two control-normalised views ``scan_outbound_normalised`` uses, plus
+    ``location_tell`` when an anchor the table should always consume survives.
+    The table half only finds a shape the table knows; a shape it lacks entirely
+    (a quoted email local part, a dotless user@host) is not seen by either."""
     views = {content, _invisible_replaced(content, ""), _invisible_replaced(content, " ")}
-    return {name for name, pattern in _LEAVING_LOCATIONS for v in views if pattern.search(v)}
+    found = {name for name, pattern in _LEAVING_LOCATIONS for v in views if pattern.search(v)}
+    if any(_LEAVING_TELLS.search(v) for v in views):
+        found.add("location_tell")
+    return found
 
 
 def _cut_assignments(content: str) -> tuple[str, list[str]]:

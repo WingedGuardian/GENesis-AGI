@@ -695,9 +695,12 @@ sessions started after the deploy, once the server has created
 stamp under `~/.genesis/session_awareness/`; the worker runs
 `genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
 dispatched sessions. Each run scrubs every candidate through one fail-closed
-egress function (known secret values, the shared credential scrubber, location
-and email placeholders backed by a final scan of the same table, and a credential
-scan; nothing is sent when the known values or the scrubber fail to load, a row
+egress function (known secret values, then the text in canonical form with
+invisible characters removed and look-alikes folded, the shared credential
+scrubber, whole-component location and email placeholders backed by a final scan
+of the same table plus anchors it must always consume, and a credential scan; a
+location shape the table lacks entirely is not caught; a change to any egress
+source file re-checks withheld rows; nothing is sent when the known values or the scrubber fail to load, a row
 with any other finding is stored `skipped_secret`, and text that cannot be encoded
 is never sent), asks
 the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the

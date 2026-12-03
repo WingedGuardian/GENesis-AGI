@@ -822,3 +822,56 @@ def test_scan_leaving_sees_through_invisible_characters():
     assert scan_leaving("box.tail1234\u200b.ts.net")
     assert scan_leaving("100\u200b.64.1.2")
     assert not scan_leaving("PR #5303, version 1.13.0, public 1.2.3.4, fd:12::1")
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("/Users/Alice Smith/proj", "/proj"),
+        ("C:\\Users\\Alice O'Brien\\d", "\\d"),
+        ("C:\\\\Users\\\\alice\\\\d", "\\\\d"),
+        ("alice'o@example.com", ""),
+        ("alice@[10.0.0.5]", ""),
+        ("~alice/notes", "/notes"),
+        ("fd73::/64", "/64"),
+        ("fe80::/64", "/64"),
+    ],
+)
+def test_a_location_is_consumed_whole(text, kept):
+    from genesis.security.output_scanner import redact_locations, scan_leaving
+
+    out = redact_locations(text)
+    assert out.count("[location:") == 1 and not scan_leaving(out)
+    assert out.replace(out[out.index("[") : out.index("]") + 1], "") == kept
+
+
+def test_public_and_versioned_text_is_not_a_location():
+    from genesis.security.output_scanner import redact_locations
+
+    text = "feed:beef::1, fd:12::1, v1.13.0, 1.2.3.4"
+    assert redact_locations(text) == text
+
+
+def test_an_anchor_the_table_should_consume_withholds():
+    from genesis.security import output_scanner
+
+    assert "location_tell" in output_scanner.scan_leaving("left /home/ behind")
+    assert "location_tell" not in output_scanner.scan_leaving("[location:home_path]/x")
+
+
+def test_canonical_text_removes_controls_and_folds_lookalikes():
+    from genesis.security.output_scanner import canonical_text
+
+    raw = "a" + chr(0x200B) + "b" + chr(0xFF0E) + "c\r\nd\te"
+    assert canonical_text(raw) == "ab.c\nd\te"
+
+
+def test_location_patterns_stay_linear_on_long_runs():
+    import time
+
+    from genesis.security.output_scanner import redact_locations
+
+    start = time.perf_counter()
+    redact_locations("a." * 100_000 + "x")
+    redact_locations("a'" * 100_000)
+    assert time.perf_counter() - start < 5
