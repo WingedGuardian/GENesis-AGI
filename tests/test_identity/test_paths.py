@@ -14,9 +14,12 @@ from genesis.identity.loader import IdentityLoader
 from genesis.identity.paths import (
     POLICY,
     REPLACE_MARKER,
+    compose,
     effective_sources,
     read_identity,
+    read_layers,
     sources,
+    split_blocks,
 )
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -342,3 +345,48 @@ def test_crlf_and_cr_layers_read_as_lf(ident):
     text = read_identity("STEERING.md", ident)
     assert "\r" not in text
     assert text == "# Steering\n\nShipped rule.\n\n---\n\nlocal rule\n"
+
+
+# ── P3b: the layers read_identity composes, and the shared block splitter ──
+
+_LAYER_STATES = {
+    "shipped only": ("# S\n\nShipped.\n", None),
+    "local only": (None, "---\n\nmine\n"),
+    "local only, replace": (None, REPLACE_MARKER + "\nmine\n"),
+    "append": ("# S\n\nShipped.\n", "---\n\nrule one\n\n---\n\nrule two\n"),
+    "replace": ("# S\n\nShipped.\n", REPLACE_MARKER + "\n# S\n\nmine\n"),
+    "blank local": ("# S\n\nShipped.\n", "\n\n"),
+    "bom and crlf": ("# S\r\n\r\nShipped.\r\n", "﻿---\r\n\r\nrule\r\n"),
+}
+
+
+@pytest.mark.parametrize("state", sorted(_LAYER_STATES))
+def test_read_layers_compose_to_exactly_what_read_identity_returns(ident, state):
+    shipped, local = _LAYER_STATES[state]
+    if shipped is not None:
+        (ident / "STEERING.md").write_bytes(shipped.encode("utf-8"))
+    if local is not None:
+        (ident / "STEERING.local.md").write_bytes(local.encode("utf-8"))
+    pair = read_layers("STEERING.md", ident)
+    assert compose("STEERING.md", *pair) == read_identity("STEERING.md", ident)
+    assert (pair[0] is None) == (shipped is None)
+    assert (pair[1] is None) == (local is None)
+    assert all("\r" not in t for t in pair if t is not None)
+
+
+def test_read_layers_never_opens_the_shipped_file_under_a_replace_layer(ident):
+    (ident / "STEERING.md").mkdir()  # reading it would raise IsADirectoryError
+    (ident / "STEERING.local.md").write_text(REPLACE_MARKER + "\nmy rules\n", encoding="utf-8")
+    assert read_layers("STEERING.md", ident) == ("", REPLACE_MARKER + "\nmy rules\n")
+
+
+def test_read_layers_with_nothing_present_and_for_a_name_with_no_layer(ident):
+    assert read_layers("CONVERSATION.md", ident) == (None, None)
+    with pytest.raises(ValueError):
+        read_layers("SOUL.md", ident)
+
+
+def test_split_blocks_cuts_only_at_whole_separator_lines():
+    text = "pre\n---\nrule one\n  ---  \nrule two\n--- not a separator\n"
+    assert split_blocks(text) == ["pre", "rule one", "rule two\n--- not a separator"]
+    assert split_blocks("") == [""]
