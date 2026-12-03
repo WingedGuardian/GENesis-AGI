@@ -77,7 +77,7 @@ verified: 6a96fe673 2026-11-28
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
-verification covers weekly dream centrality. The 2026-11-07
+verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
@@ -360,9 +360,25 @@ The scheduled weekly report distinguishes complete, partial and aborted runs.
 Only a complete run advances job health's last success. A failed phase or
 preflight records a bounded problem summary. A discovery exception continues
 through the scheduler's typed failure and reflex path, even after a semantic
-partial result. Job-health counters count the current disposition. Failed
-worklist inserts are counted as a partial result. Worklist replacement still
-follows the existing weekly scan policy.
+partial result. A clustering or cross-wing failure makes the scan
+incomplete. That includes a missing vector for a point a search uses as its
+query; the cross-wing scan fetches vectors only for the wings it queries
+with, not for the last wing, which is only searched. After an incomplete
+scan, the previous worklist is kept only while it still has pending slices.
+Otherwise the fresh value-ranked list is published, and the run and its
+weekly report stay partial. A shield failure always keeps the previous
+worklist, because a fresh list would be unshielded. If the pending-slice
+count itself fails, the previous worklist is kept and the failure is
+recorded. The count is read before the replacement transaction; the daily
+drain is scheduled hours after the weekly scan. A published list replaces prior unclaimed slices in one SQLite
+transaction, including when it has zero eligible slices. The commit publishes
+the entire batch even if the caller is cancelled while SQLite is processing
+it. Pre-commit write failures roll back the replacement and are reported as a
+publication error. A writer close failure after the commit is reported
+separately, with the batch counted as enqueued. Either marks the run partial.
+The daily drain claims still-pending slices before rehydrating them.
+Already-claimed slices can finish or retry. Failures in the later
+maintenance phases affect weekly job health independently of publication.
 
 **Importance shield (Phase 2c)** — `memory/dream_shield.py` +
 `memory/dream_shield_config.py` (config: `config/dream_shield.yaml` + local
