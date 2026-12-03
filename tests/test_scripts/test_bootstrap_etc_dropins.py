@@ -540,3 +540,21 @@ def test_the_size_falls_back_to_var_log(tmp_path):
     journald, _ = _paths(env)
     assert journald.read_text() == _stamped(_journald_with(640))
     assert "could not read" not in result.stdout
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_a_fifo_journald_drop_in_is_kept_without_blocking(tmp_path, via_symlink):
+    """The migration probe must not open a FIFO: `cat` on one waits for a writer forever."""
+    import os
+
+    env = _stage(tmp_path)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    fifo = tmp_path / "pipe" if via_symlink else journald
+    os.mkfifo(fifo)
+    if via_symlink:
+        journald.symlink_to(fifo)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not a regular file" in result.stdout
+    assert "systemctl restart systemd-journald" not in _calls(env)

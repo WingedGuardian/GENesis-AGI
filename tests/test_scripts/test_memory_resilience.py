@@ -786,3 +786,16 @@ def test_uninstall_removes_the_user_manager_drop_ins():
     # The same root the writer uses (MEMRES_USER_UNIT_DIR follows XDG_CONFIG_HOME).
     assert 'f="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$d/genesis-oomd.conf"' in loop.split("done", 1)[0]
     assert "safe_remove" in loop.split("done", 1)[0]
+
+
+def test_a_fifo_drop_in_is_kept_without_blocking(tmp_path):
+    """The migration probe must not open a FIFO: `cat` on one waits for a writer forever."""
+    import os
+
+    env = _stage(tmp_path)
+    path = Path(_dropins(env)["user_slice"])
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not a regular file" in result.stdout

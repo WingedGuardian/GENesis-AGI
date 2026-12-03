@@ -94,20 +94,9 @@ _memres_install_dropin() {
     # genesis_etc_put treats as a migration, so the write below replaces it
     # instead of keeping it as "edited". The first content change to these
     # files is what makes this necessary (managed_etc.sh header).
-    local path="$1" content="$2" old
+    local path="$1" content="$2"
     shift 2
-    local snap=""
-    if [ "$#" -gt 0 ] && snap="$(mktemp)"; then
-        # shellcheck disable=SC2024  # sudo reads the root file; the temp file it writes to is ours
-        sudo cat "$path" > "$snap" 2>/dev/null || : > "$snap"
-        for old in "$@"; do
-            if [ -s "$snap" ] && _genesis_etc_equal "$snap" "$old"; then
-                genesis_etc_put "$path" "$old" "" dropin
-                break
-            fi
-        done
-        rm -f -- "$snap"
-    fi
+    genesis_etc_migrate "$path" "$@"
     genesis_etc_put "$path" "$content" "" dropin
     case "$GENESIS_ETC_RESULT" in
         written|taken) _MEMRES_CHANGED=1 ;;

@@ -1432,19 +1432,9 @@ else
     echo "  Note: could not read the journal filesystem size; using the 200MB floor"
 fi
 JOURNALD_CONTENT=$'[Journal]\nSystemMaxUse='"${JOURNAL_CAP_MB}M"
-# A drop-in still holding the earlier, unstamped Genesis content is Genesis's own,
-# not a hand edit: stamp it as that content first (a migration), so the put below
-# replaces it. Same two steps as _memres_install_dropin (lib/memory_resilience.sh).
-_journald_old=$'[Journal]\nSystemMaxUse=200M'
-_journald_snap="$(mktemp)" || _journald_snap=""
-if [ -n "$_journald_snap" ]; then
-    # shellcheck disable=SC2024  # sudo reads the root file; the temp file it writes to is ours
-    sudo cat "$JOURNALD_DROP_IN" > "$_journald_snap" 2>/dev/null || : > "$_journald_snap"
-    if [ -s "$_journald_snap" ] && _genesis_etc_equal "$_journald_snap" "$_journald_old"; then
-        genesis_etc_put "$JOURNALD_DROP_IN" "$_journald_old" "" dropin
-    fi
-    rm -f -- "$_journald_snap"
-fi
+# A drop-in still holding the earlier, unstamped 200M content is Genesis's own,
+# not a hand edit (genesis_etc_migrate, lib/managed_etc.sh).
+genesis_etc_migrate "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M'
 genesis_etc_put "$JOURNALD_DROP_IN" "$JOURNALD_CONTENT" "" dropin
 case "$GENESIS_ETC_RESULT" in
     written|taken)

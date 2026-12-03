@@ -187,6 +187,31 @@ genesis_etc_put() {
     return 0
 }
 
+# genesis_etc_migrate <path> <old content>...
+# Run before a put whose content changed. A drop-in still holding one of the
+# EARLIER unstamped Genesis contents is Genesis's own, not a hand edit: stamp it
+# as that content first (genesis_etc_put treats that as a migration), so the put
+# that follows replaces it instead of keeping it as edited. Only a regular file
+# is read, tested in the same sudo call that reads it: a FIFO, or a symlink to
+# one, would block `cat` forever, and the put keeps those unwritten anyway.
+genesis_etc_migrate() {
+    local path="$1" old snap
+    shift
+    [ "$#" -gt 0 ] || return 0
+    snap="$(mktemp)" || return 0
+    # shellcheck disable=SC2016,SC2024  # $1 is the inner sh's; the temp file is ours
+    sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then exec cat -- "$1"; fi' _ "$path" \
+        > "$snap" 2>/dev/null || : > "$snap"
+    for old in "$@"; do
+        if [ -s "$snap" ] && _genesis_etc_equal "$snap" "$old"; then
+            genesis_etc_put "$path" "$old" "" dropin
+            break
+        fi
+    done
+    rm -f -- "$snap"
+    return 0
+}
+
 _genesis_etc_put_impl() {
     local path="$1" content="$2" mode="$3" class="$4" stamped state legacy=0
     content="$(printf '%s' "$content")"
