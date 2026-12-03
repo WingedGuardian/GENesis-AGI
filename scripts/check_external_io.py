@@ -15,7 +15,8 @@ WHAT IT DOES NOT SEE (a reference tripwire, not taint analysis):
   * A pre-built URL variable: ``channels/discord_adapter.py`` receives its
     webhook from ``runtime/init/outreach.py``; the guard covers its
     ``DISCORD_WEBHOOK_URL`` origin.
-  * SDK clients with implicit hosts (for example, TinyFish and Firecrawl).
+  * SDK clients with implicit hosts (for example, TinyFish, Firecrawl and
+    the TypeSafe decision backend in ``decisions/client.py``).
 OUT OF SCOPE:
   * Browser-based publishing (for example, Medium via Playwright).
   * Owner-private channels (email or Telegram to the owner).
