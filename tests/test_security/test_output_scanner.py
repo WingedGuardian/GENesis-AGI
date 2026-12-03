@@ -794,3 +794,14 @@ def test_redacts_nested_label_after_is_separator(text):
     redacted, found = redact_credentials(text)
     assert "hunter2hunter2" not in redacted
     assert found
+
+
+@pytest.mark.parametrize("sep", ["is\n:", "is\r\n=", "is\n\t:"])
+def test_is_separator_does_not_span_newline(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} documentation"
+    assert "credential_assignment" not in scan_outbound(text).detected
+    redacted, found = redact_credentials(text)
+    assert redacted == text
+    assert not found
