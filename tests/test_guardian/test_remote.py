@@ -576,3 +576,52 @@ class TestCancellationKillsTheSshChild:
             time.sleep(0.05)
         os.kill(pid, 9)
         pytest.fail("the helper outlived a cancelled call whose ssh had already exited")
+
+
+class TestDiskLimits:
+    """request_disk_limits (#5161): result fields survive a non-zero exit."""
+
+    @pytest.mark.asyncio
+    async def test_valid_sends_exact_command(self, remote):
+        out = json.dumps({"ok": True, "action": "set_disk_limits", "outcome": "applied"})
+        with patch.object(remote, "_ssh_command", AsyncMock(return_value=(True, out))) as m:
+            res = await remote.request_disk_limits("scsi1", "iops_rd=500,mbps_wr=40")
+        assert res["outcome"] == "applied"
+        assert m.call_args.args[0] == "provision-disk-limits scsi1 iops_rd=500,mbps_wr=40"
+        assert m.call_args.kwargs["timeout"] == 660.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["failed", "unverified", "refused"])
+    async def test_a_non_zero_exit_keeps_the_fields(self, remote, outcome):
+        out = json.dumps({"ok": False, "action": "set_disk_limits", "outcome": outcome,
+                          "before": {"iops": "5"}, "error": "x" * 400})
+        with patch.object(remote, "_ssh_command", AsyncMock(return_value=(False, out))):
+            res = await remote.request_disk_limits("scsi1", "iops_rd=500")
+        assert res["outcome"] == outcome and res["before"] == {"iops": "5"}
+        assert len(res["error"]) == 400
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply", [(False, "timeout"), (False, ""), (True, "not json")])
+    async def test_no_json_reply_reads_unverified(self, remote, reply):
+        with patch.object(remote, "_ssh_command", AsyncMock(return_value=reply)):
+            res = await remote.request_disk_limits("scsi1", "iops_rd=500")
+        assert res["ok"] is False and res["outcome"] == "unverified"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("disk", "limits"),
+        [("sda1", "iops=5"), ("scsi1", "bps_rd=5"), ("scsi1", "iops=5; id"), ("scsi1", "")],
+    )
+    async def test_invalid_input_never_dials(self, remote, disk, limits):
+        with patch.object(remote, "_ssh_command", AsyncMock()) as m:
+            res = await remote.request_disk_limits(disk, limits)
+        assert res["outcome"] == "refused"
+        m.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_gateway_that_predates_the_verb_reads_refused(self, remote):
+        with patch.object(remote, "_ssh_command",
+                          AsyncMock(return_value=(False, '{"ok": false, "error": "denied"}'))):
+            res = await remote.request_disk_limits("scsi1", "iops_rd=500")
+        assert res["outcome"] == "refused" and "does not know this verb" in res["error"]
+

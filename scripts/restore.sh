@@ -6,7 +6,8 @@
 #
 # Usage:
 #   scripts/restore.sh [--from <backup-repo-url>] [--dry-run] [--force] [--database-only]
-#                     [--refresh-snapshot] [--transcript-preference PATH=legacy|legacy-plain|legacy-encrypted|v2] (repeatable)
+#                     [--snapshot YYYYMMDDTHHMMSSZ] [--refresh-snapshot]
+#                     [--transcript-preference PATH=legacy|legacy-plain|legacy-encrypted|v2] (repeatable)
 #
 # Environment variables (match backup.sh):
 #   GENESIS_BACKUP_REPO        — Git URL (used when a fresh clone is needed)
@@ -68,6 +69,7 @@ BACKUP_REPO_OVERRIDE=""
 DRY_RUN=false
 FORCE=false
 REFRESH_SNAPSHOT=false
+REQUESTED_SNAPSHOT=""
 _RESTORE_MANAGED=false
 _PV_GAP=""  # set from the selected snapshot's COMPLETE marker (payment_vault <status>)
 DATABASE_ONLY=false
@@ -78,6 +80,12 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=true; shift ;;
         --force) FORCE=true; shift ;;
         --refresh-snapshot) REFRESH_SNAPSHOT=true; shift ;;
+        --snapshot)
+            if [ $# -lt 2 ] || ! python3 "$_SCRIPT_DIR/lib/restore_selection.py" validate-stamp "${2:-}" >/dev/null 2>&1; then
+                echo "Invalid snapshot stamp; expected a UTC date in YYYYMMDDTHHMMSSZ form" >&2
+                exit 2
+            fi
+            REQUESTED_SNAPSHOT="$2"; shift 2 ;;
         --transcript-preference)
             [ $# -ge 2 ] || { echo "Missing transcript preference" >&2; exit 2; }
             _TRANSCRIPT_PREFERENCES+=("--preference=$2"); shift 2 ;;
@@ -152,6 +160,7 @@ source "$_SCRIPT_DIR/lib/deploy_marker.sh"
 _SQL_TMP=""
 _QDRANT_TMP=""
 _DB_STAGE=""
+_SELECTED_MARKER_TMP=""
 _rm_stage() {  # remove a §4c staging tree, which may hold read-only dirs; never fatal
     [ -n "${1:-}" ] && [ -e "$1" ] || return 0
     chmod -R u+rwx -- "$1" 2>/dev/null || true
@@ -159,7 +168,7 @@ _rm_stage() {  # remove a §4c staging tree, which may hold read-only dirs; neve
     [ ! -e "$1" ]
 }
 _cleanup_plaintext() {
-    rm -f "${_SQL_TMP:-}" "${_QDRANT_TMP:-}" "${_XT_TAR:-}" "${_XT_ERR:-}" 2>/dev/null || true
+    rm -f "${_SQL_TMP:-}" "${_QDRANT_TMP:-}" "${_XT_TAR:-}" "${_XT_ERR:-}" "$_SELECTED_MARKER_TMP" 2>/dev/null || true
     _rm_stage "${_XT_STAGE:-}" || true  # §4c plaintext staging
     if [ -n "${_DB_STAGE:-}" ]; then
         rm -f "$_DB_STAGE" "$_DB_STAGE-journal" "$_DB_STAGE-wal" "$_DB_STAGE-shm" 2>/dev/null || true
@@ -457,13 +466,15 @@ confirm() {
 
 # ── Obtain backup repo ───────────────────────────────────────────────
 _EXPLICIT_LOCAL_SOURCE=false
-if [ -n "$BACKUP_REPO_OVERRIDE" ]; then
-    if [ -d "$BACKUP_REPO_OVERRIDE/.git" ] || [ -d "$BACKUP_REPO_OVERRIDE" ]; then
-        # Treat as local path
-        BACKUP_DIR="$BACKUP_REPO_OVERRIDE"
-        _EXPLICIT_LOCAL_SOURCE=true
-        log "Using backup source: $BACKUP_DIR"
-    elif [ "$(_backend_resolve)" != none ] && ! $DATABASE_ONLY; then
+if [ -n "$BACKUP_REPO_OVERRIDE" ] && { [ -d "$BACKUP_REPO_OVERRIDE/.git" ] || [ -d "$BACKUP_REPO_OVERRIDE" ]; }; then
+    BACKUP_DIR="$BACKUP_REPO_OVERRIDE"
+    _EXPLICIT_LOCAL_SOURCE=true
+    log "Using backup source: $BACKUP_DIR"
+elif [ -n "$REQUESTED_SNAPSHOT" ]; then
+    [ -z "$BACKUP_REPO_OVERRIDE" ] || die "with --snapshot, --from must name an existing local directory"
+    [ "$(_backend_resolve)" != none ] || die "--snapshot requires a configured off-site backend"
+elif [ -n "$BACKUP_REPO_OVERRIDE" ]; then
+    if [ "$(_backend_resolve)" != none ] && ! $DATABASE_ONLY; then
         log "Off-site recovery does not require a Tier-1 clone"
     else
         log "Cloning backup repo from $BACKUP_REPO_OVERRIDE..."
@@ -484,7 +495,8 @@ elif [ ! -d "$BACKUP_DIR/.git" ] && [ ! -d "$BACKUP_DIR" ]; then
     fi
 fi
 
-if [ -d "$BACKUP_DIR/.git" ] && { [ "$(_backend_resolve)" = none ] || $DATABASE_ONLY; }; then
+if { [ -z "$REQUESTED_SNAPSHOT" ] || $_EXPLICIT_LOCAL_SOURCE; } \
+    && [ -d "$BACKUP_DIR/.git" ] && { [ "$(_backend_resolve)" = none ] || $DATABASE_ONLY; }; then
     (cd "$BACKUP_DIR" && git pull --rebase --quiet 2>/dev/null) || log "git pull failed, continuing with local backup state"
 fi
 
@@ -497,7 +509,7 @@ _AUDIT_SRC="$BACKUP_DIR/audit/merge_overrides"
 _pull_from_offsite() {
     backend_init
     trap 'backend_cleanup' RETURN
-    local be identity workspace_root pinned snap host_dir off_host latest hosts names rc marker component destination fname listing stage
+    local be identity workspace_root pinned snap host_dir off_host latest hosts dates names rc marker component destination fname listing stage
     be="$(backend_name)"
     [ "$be" = none ] && return 0
     # Hook audit records are self-contained Tier-1 payloads, not snapshot state.
@@ -515,7 +527,10 @@ _pull_from_offsite() {
     _EXTRA_FROM_SNAPSHOT=true
     _TRANSCRIPTS_PULLED=""
     _EXTRA_PULLED=""
-    if $DRY_RUN; then log "off-site: (dry-run) would resume or select a snapshot via $be"; return 0; fi
+    if $DRY_RUN && [ -z "$REQUESTED_SNAPSHOT" ]; then
+        log "off-site: (dry-run) would resume or select a snapshot via $be"
+        return 0
+    fi
     workspace_root="$HOME/backups/.genesis-restore"
     python3 - "$workspace_root" "$BACKUP_DIR" "$GENESIS_DIR" "${_BACKEND_LOCAL_ROOT:-}" <<'PYBOUNDARY' || die "restore workspace overlaps a backup or recovery target"
 import pathlib
@@ -529,7 +544,10 @@ for raw in sys.argv[2:]:
         raise SystemExit(1)
 PYBOUNDARY
     identity="$be:${_BACKEND_LOCAL_ROOT:-${_BACKEND_NAS:-}}"
-    pinned=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" pinned "$workspace_root") || die "damaged restore selection; no local fallback permitted"
+    local -a pin_identity=()
+    if [ -n "$REQUESTED_SNAPSHOT" ] && ! $REFRESH_SNAPSHOT; then pin_identity+=("$identity"); fi
+    pinned=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" pinned "$workspace_root" "${pin_identity[@]}") \
+        || die "cannot read pinned restore selection; no local fallback permitted"
     _latest_complete() {
         local hd="$1" entries st children
         entries=$(backend_list_dirs_strict "$hd") || return 1
@@ -542,6 +560,12 @@ PYBOUNDARY
     }
     marker=""
     if [ -n "$pinned" ] && ! $REFRESH_SNAPSHOT; then
+        if [ -n "$REQUESTED_SNAPSHOT" ] && {
+            [ "${pinned##*/}" != "$REQUESTED_SNAPSHOT" ] ||
+            { [ -n "${GENESIS_BACKUP_NAS_HOST:-}" ] && [ "${pinned%/*}" != "Genesis/$GENESIS_BACKUP_NAS_HOST" ]; }
+        }; then
+            die "requested snapshot differs from the pinned selection; use --refresh-snapshot to change it"
+        fi
         snap="$pinned"
         log "off-site: resuming pinned snapshot ${snap##*/} (backend: $be)"
     else
@@ -549,27 +573,51 @@ PYBOUNDARY
         off_host="${GENESIS_BACKUP_NAS_HOST:-$(hostname)}"
         hosts=$(backend_list_dirs_strict Genesis) || die "off-site: cannot list source hosts"
         host_dir="Genesis/$off_host"
-        latest=""
-        if grep -Fxq "$off_host" <<<"$hosts"; then
-            rc=0
-            latest=$(_latest_complete "$host_dir") || rc=$?
-            [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die "off-site: cannot inspect source snapshots"
-        elif [ "$(grep -c . <<<"$hosts")" = 1 ]; then
+        if ! grep -Fxq -- "$off_host" <<<"$hosts"; then
+            if [ -n "$REQUESTED_SNAPSHOT" ] && [ -n "${GENESIS_BACKUP_NAS_HOST:-}" ]; then
+                die "off-site: no source snapshots under the configured host"
+            fi
+            [ "$(grep -c . <<<"$hosts")" = 1 ] || die "off-site: no COMPLETE dated snapshot; no restorable payloads found"
             host_dir="Genesis/$hosts"
             log "off-site: no snapshots under host '$off_host' — using the only host: $hosts"
+        fi
+        if [ -n "$REQUESTED_SNAPSHOT" ]; then
+            [[ "$host_dir" =~ ^Genesis/[A-Za-z0-9._-]+$ && "$host_dir" != Genesis/. && "$host_dir" != Genesis/.. ]] \
+                || die "off-site: invalid host for requested snapshot"
+            latest="$REQUESTED_SNAPSHOT"
+            dates=$(backend_list_dirs_strict "$host_dir") || die "off-site: cannot list requested source dates"
+            grep -Fxq "$latest" <<<"$dates" || die "off-site: requested snapshot $latest was not found under $host_dir"
+            listing=$(backend_list_strict "$host_dir/$latest") || die "off-site: cannot inspect requested snapshot $latest"
+            grep -Fxq COMPLETE <<<"$listing" || die "off-site: requested snapshot $latest has no COMPLETE marker"
+        else
             rc=0
             latest=$(_latest_complete "$host_dir") || rc=$?
             [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || die "off-site: cannot inspect source snapshots"
+            [ -n "$latest" ] || die "off-site: no COMPLETE dated snapshot; no restorable payloads found"
         fi
-        if [ -z "$latest" ]; then die "off-site: no COMPLETE dated snapshot; no restorable payloads found"; fi
         snap="$host_dir/$latest"
         # Validate the selected marker before publishing selection, including refresh.
-        marker=$(mktemp -p "$GENESIS_BIG_TMP" selected-complete.XXXXXX)
-        if ! backend_get "$snap/COMPLETE" "$marker"; then rm -f "$marker"; die "off-site: cannot validate selected COMPLETE marker"; fi
-        log "off-site: pulling latest snapshot $latest (backend: $be)"
+        _SELECTED_MARKER_TMP=$(mktemp -p "$GENESIS_BIG_TMP" selected-complete.XXXXXX)
+        marker="$_SELECTED_MARKER_TMP"
+        backend_get "$snap/COMPLETE" "$marker" || die "off-site: cannot validate selected COMPLETE marker for $latest"
+        if [ -n "$REQUESTED_SNAPSHOT" ]; then
+            $DRY_RUN || log "off-site: pulling requested snapshot $latest (backend: $be)"
+        else
+            log "off-site: pulling latest snapshot $latest (backend: $be)"
+        fi
+    fi
+    if $DRY_RUN; then
+        if [ -n "$marker" ]; then
+            python3 "$_SCRIPT_DIR/lib/restore_selection.py" validate-marker "$marker" \
+                || die "off-site: invalid COMPLETE marker for $latest"
+        fi
+        log "off-site: (dry-run) would restore requested snapshot ${snap##*/} from ${snap%/*} (backend: $be)"
+        _SUCCESS=true
+        exit 0
     fi
     _RESTORE_WORKSPACE=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" open "$workspace_root" "$identity" "$snap" "$REFRESH_SNAPSHOT" "$marker") || die "cannot open private restore selection"
     [ -z "$marker" ] || rm -f "$marker"
+    _SELECTED_MARKER_TMP=""
     BACKUP_DIR="$_RESTORE_WORKSPACE/view"
     host_dir="${snap%/*}"
 
@@ -642,48 +690,68 @@ PYBOUNDARY
     _selected_pull_component creds creds '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component creds/ssh creds/ssh '^[A-Za-z0-9._-]+\.gpg$'
 
-    # Persist classification only after successful inventory/format evidence.
-    # Retry paths can then authenticate a selected cached pool manifest without
-    # requiring a fresh directory listing before the helper gets to run.
-    local transcript_mode mode_rc=0 pool_expected=false root_children classification_known=true
-    transcript_mode=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE") || mode_rc=$?
-    if grep -Fxq 'transcript-pool 1' "$marker"; then pool_expected=true; fi
-    if [ "$mode_rc" -ne 0 ] && [ "$mode_rc" -ne 3 ]; then die "damaged transcript classification"; fi
-    if [ "$transcript_mode" = legacy ] && $pool_expected; then
-        warn "off-site: transcript classification contradicts selected COMPLETE marker"
-        return
-    fi
-    if [ "$mode_rc" -eq 3 ]; then
-        if root_children=$(backend_list_strict "$snap"); then
-            if grep -Fxq TRANSCRIPT_POOL <<<"$root_children"; then pool_expected=true; fi
-        elif ! $pool_expected; then
-            classification_known=false
-            warn "off-site: cannot inspect selected snapshot root inventory"
+    _selected_pull_transcripts() {
+        local transcript_mode mode_rc=0 pool_expected=false root_children classification_known=true
+        local pool_generation listing rc=0
+        # A version declared by COMPLETE takes precedence over directory contents.
+        if ! pool_generation=$(python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-marker "$marker"); then
+            warn "off-site: invalid transcript pool declaration in selected COMPLETE marker"
+            return
         fi
-        if $classification_known; then
-        rc=0
-        listing=$(_selected_list "$snap/transcripts") || rc=$?
-        if $pool_expected; then
-            transcript_mode=pooled
-            [ "$rc" -ne 3 ] || warn "off-site: required pooled transcript inventory missing"
-        elif [ "$rc" -eq 0 ]; then
-            if grep -Fxq POOLED <<<"$listing" || grep -Fxq manifest-v1.json.gpg <<<"$listing"; then
-                transcript_mode=pooled
-            else transcript_mode=legacy; fi
-        elif [ "$rc" -eq 3 ]; then transcript_mode=legacy
-        else warn "off-site: failed to list transcripts in selected snapshot"; fi
-        if [ -n "$transcript_mode" ]; then
-            python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE" "$transcript_mode" >/dev/null || die "cannot pin transcript classification"
+        # Persist classification only after successful inventory/format evidence.
+        # Retries can authenticate the cached manifest without a fresh listing.
+        transcript_mode=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE") || mode_rc=$?
+        if grep -Fxq 'transcript-pool 1' "$marker"; then pool_expected=true; fi
+        if [ "$mode_rc" -ne 0 ] && [ "$mode_rc" -ne 3 ]; then die "damaged transcript classification"; fi
+        if [ "$transcript_mode" = legacy ] && $pool_expected; then
+            warn "off-site: transcript classification contradicts selected COMPLETE marker"
+            return
         fi
+        if [ "$mode_rc" -eq 3 ]; then
+            if root_children=$(backend_list_strict "$snap"); then
+                if grep -Fxq TRANSCRIPT_POOL <<<"$root_children"; then pool_expected=true; fi
+            elif ! $pool_expected; then
+                classification_known=false
+                warn "off-site: cannot inspect selected snapshot root inventory"
+            fi
+            if $classification_known; then
+                listing=$(_selected_list "$snap/transcripts") || rc=$?
+                if [ -z "$pool_generation" ] && grep -Fxq manifest-v2.json.gpg <<<"$listing"; then
+                    warn "off-site: verified transcript manifest has no matching COMPLETE declaration"
+                    return
+                fi
+                if $pool_expected; then
+                    transcript_mode=pooled
+                    [ "$rc" -ne 3 ] || warn "off-site: required pooled transcript inventory missing"
+                elif [ "$rc" -eq 0 ]; then
+                    if grep -Fxq POOLED <<<"$listing" || grep -Fxq manifest-v1.json.gpg <<<"$listing"; then
+                        transcript_mode=pooled
+                    else
+                        transcript_mode=legacy
+                    fi
+                elif [ "$rc" -eq 3 ]; then
+                    transcript_mode=legacy
+                else
+                    warn "off-site: failed to list transcripts in selected snapshot"
+                fi
+                if [ -n "$transcript_mode" ]; then
+                    python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE" "$transcript_mode" >/dev/null || die "cannot pin transcript classification"
+                fi
+            fi
         fi
-    fi
-    if [ "$transcript_mode" = pooled ]; then
-        mkdir -p "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts"
-        if ! _TRANSCRIPTS_PULLED=$(transcript_pool_pull "$host_dir" "$snap" "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts"); then warn "off-site: transcript pooled inventory/object recovery incomplete"; fi
-    elif [ "$transcript_mode" = legacy ]; then
-        _selected_pull_component transcripts transcripts '^[A-Za-z0-9._-]+\.gpg$'
-        if [ -d "$BACKUP_DIR/transcripts" ]; then _TRANSCRIPTS_PULLED=$(find "$BACKUP_DIR/transcripts" -maxdepth 1 -type f -name '*.gpg' -printf '%f\n'); fi
-    fi
+        if [ "$transcript_mode" = pooled ]; then
+            mkdir -p "$BACKUP_DIR/transcripts"
+            if ! _TRANSCRIPTS_PULLED=$(transcript_pool_pull "$host_dir" "$snap" "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts" "$pool_generation"); then
+                warn "off-site: transcript pooled inventory/object recovery incomplete"
+            fi
+        elif [ "$transcript_mode" = legacy ]; then
+            _selected_pull_component transcripts transcripts '^[A-Za-z0-9._-]+\.gpg$'
+            if [ -d "$BACKUP_DIR/transcripts" ]; then
+                _TRANSCRIPTS_PULLED=$(find "$BACKUP_DIR/transcripts" -maxdepth 1 -type f -name '*.gpg' -printf '%f\n')
+            fi
+        fi
+    }
+    _selected_pull_transcripts
     if [ "$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" format "$_RESTORE_WORKSPACE")" = 'genesis-snapshot 1' ]; then
         names=$(awk '$1 == "extra" {print $2}' "$marker")
         local -a extra_names=()
@@ -715,6 +783,9 @@ PYBOUNDARY
 
 if $_EXPLICIT_LOCAL_SOURCE; then
     log "Using explicit local source without off-site replacement"
+    if [ -n "$REQUESTED_SNAPSHOT" ]; then
+        log "--snapshot applies only to off-site recovery; local source remains selected"
+    fi
     if $REFRESH_SNAPSHOT; then
         log "--refresh-snapshot applies only to off-site recovery; local source remains selected"
     fi

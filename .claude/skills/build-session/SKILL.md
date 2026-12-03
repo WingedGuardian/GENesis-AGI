@@ -353,6 +353,12 @@ to an item quotes the first one's `New:` as its `Old:` and names that `AM-n`;
 the newest is the one judged. When one item has needed two amendments in one
 build, any further departure on it is an `intent-change`.
 
+When an amendment's reason is a claim about how an external system behaves, the
+question that asks for it, and the revision entry's premise line, name every
+stage of that system's code path you read
+(genesis-development, "What an external system DOES with a value"). The owner
+rules on the amendment as written, so an unchecked stage becomes their ruling.
+
 **The PR body** of a build from a spec carries `Spec: <spec file name>`,
 `Amended: <AM and PC ids, with the plan's slug when a PC is named> | none`,
 `Departures:` (the builder's detail changes, the last reviewer's `Differs:`
@@ -997,7 +1003,8 @@ these are the GATES that make it enforceable:
   incrementally guess-and-patch toward it. Incremental spec discovery is how a
   review loop runs 7 rounds. (Origin: PR #1281 — the onboarding floor's key
   list was wrong three times until it was derived from the router's own
-  `load_config` + call-site chains.)
+  `load_config` + call-site chains.) For a claim about how an EXTERNAL system
+  behaves, see genesis-development, "What an external system DOES with a value".
 - **Spec required-sets: enforce the WHOLE set at once, and lock it with ONE
   test.** The spec-facing corollary of the rule above. When a change must make
   code satisfy a canonical spec's *required-set* — a prompt's required JSON
@@ -2124,8 +2131,24 @@ run's verdict names that spec, or a newer run whose prompt names it prints any v
 `Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
 `CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
 be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
-`--body` with no `$` or backtick). `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+`--body` with no `$` or backtick). A plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, with nothing after the create, counts as writing nothing, so
+`git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming
+spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
+verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
+specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be
+read), also owes everything left by reviews whose prompt names this branch or worktree,
+and only a newer such review clears it. A contradiction from a review whose prompt does not name this
+branch (or names a branch with no `/` or `-`) is set aside when the body names another
+spec with a verdict, so in a session that builds several specs, name the branch or
+worktree in every reviewer prompt (the worktree path when the branch or the worktree's
+bare name has neither, and a branch with `/` or `-` from the main checkout). A malformed
+verdict from a review whose prompt names specs holds only creates owing those specs. A body whose `Spec:` lines name several specs owes
+each: a further `.md` word is owed when it is a reviewed name, or a spec-folder file that
+is not a report of a spec already named (so a plan path on the line is not owed). A body
+naming no spec still owes every tied review. A review whose message
 mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
 run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
 ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the
@@ -2162,7 +2185,8 @@ A blocked call, `secrets.env` and ask keys:
   those names before creating the PR and fails the whole create on one it
   cannot resolve, after the push; add them with `gh pr edit` once the PR
   exists). Its values must be LITERAL: no `$`, backtick, backslash, `*`, `?`,
-  `[`, `{` or `~` anywhere in the create, quoted or not. The create must be one
+  `[`, `{`, `~`, newline or carriage return anywhere in the create, quoted or
+  not (a body that needs one goes in `--body-file`). The create must be one
   gh accepts with no terminal (MEASURED, gh 2.101): a non-empty title AND a
   body (`--body`, or `--body-file` naming a regular file in the push's
   directory that the hook can actually open and read as UTF-8, never `-`; not

@@ -26,7 +26,8 @@ THE SPEC CHECK has its own axioms.
   BACKGROUND: a normal dispatch never loads the hook; a dispatch in a worktree can run
     the reviewer, and the override is refused there.
   WHAT IT READS: the last non-empty line of each finished, tied ``genesis-architect``
-    run (``Spec check: <CLEAN|CONTRADICTS|NOT GIVEN> <spec>.md``), that run's
+    run (``Spec check: <CLEAN|CONTRADICTS|NOT GIVEN> <spec>.md``; a bare ``<spec>`` counts
+    when ``<spec>.md`` exists in the spec folder, AM-35), that run's
     ``Contradicts:`` lines, and the create's ``Spec:`` line through ``pr_body_reader``.
     A spec-named run with no verdict, a ``Spec:`` line with no verdict, or an unreadable
     body when a spec-named run exists is refused, and no sigil clears it: a reviewer run
@@ -34,8 +35,26 @@ THE SPEC CHECK has its own axioms.
     CONTRADICTS is replaced only by a run whose prompt names this branch or worktree. A run
     whose message mentions ``Spec check:`` but does not end on a valid verdict is "could not
     verify" until a newer run prints one (AM-28, AM-32; an unreadable record stays no evidence
-    either way). A create that cannot be judged ("could not verify") is tied to a review only
-    through its body's ``Spec:`` line (AM-30);
+    either way). WHICH SPEC A CREATE OWES (#5229): a body naming spec X owes every
+    reviewed name in X's family (X and ``<X stem>.*.md``; a name with a verdict or left
+    unverified): its could-not-verify and its CONTRADICTS (AM-3), read over every tied
+    run. Every create, whatever its body, also owes everything left by the runs whose
+    prompt names this branch or worktree, read by the rule above and checked first
+    (AM-2). Inside that set only a newer run naming this branch or worktree clears a
+    hold, and the refusal says so. A body naming no spec owes every tied run, as above.
+    A malformed verdict from a run whose prompt names specs holds only through those
+    names; one naming no spec holds every create. Residual: a
+    hold from a run the ``here`` test does not count as naming this branch (it names
+    neither, a branch with no ``/`` or ``-``, a worktree's bare name with no ``-``, or,
+    for the main checkout, only its path) is set aside when the body names another spec
+    with a verdict; for a branch whose name the test skips, name the worktree path (in
+    the main checkout, which has none, name a branch the test counts). A body whose
+    ``Spec:`` lines name several specs owes each (AM-1): a further ``.md`` word counts when
+    it is a reviewed name, or a file in the spec folder that is not a report of a spec
+    already named. Residual: a spec the ``Spec:`` parser does not read (a bare name with no such
+    file, a numbered or table form, a mention outside a ``Spec:`` line) is not owed. A
+    create that cannot be judged ("could not verify") is tied to a review only
+    through its body's first ``Spec:`` spec (AM-30);
     when its body cannot be read either, any spec-named run refuses it (AM-33). When the
     records cannot be read in time, it needs ``# departure-approved`` together with
     ``# pr-review-waived`` (AM-25), since no review was verified either.
@@ -541,6 +560,20 @@ def _spec_name(word: str) -> str | None:
     return name if name.endswith(".md") and name != ".md" else None
 
 
+def _named_spec(word: str) -> str | None:
+    """The spec a verdict or a `Spec:` line names: a `.md` basename, or a bare name whose
+    `<name>.md` exists in the install's spec folder (AM-26, AM-35), so a `Spec: <slug> T-<n>`
+    slice line (piv-slice-epic) is not read as a spec. Reviewers drop the `.md` about half
+    the time (2 of 4 measured runs)."""
+    word = word.strip("`'\"").rstrip(".,;:!?)`'\"")
+    if word.endswith(".md"):
+        return _spec_name(word)
+    name = _spec_name(word + ".md")
+    home = os.environ.get("GENESIS_HOME") or "~/.genesis"
+    folder = os.path.join(os.path.expanduser(home), "output", "specs")
+    return name if name and os.path.isfile(os.path.join(folder, name)) else None
+
+
 def _verdict(text: str) -> tuple[str, str | None] | None:
     """``(CLEAN|CONTRADICTS|NOT GIVEN, spec name)`` from the last non-empty line, or None."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -552,8 +585,8 @@ def _verdict(text: str) -> tuple[str, str | None] | None:
         return None
     grade = match.group(1).upper()
     if grade == "NOT GIVEN":
-        return grade, _spec_name(match.group(2)) if match.group(2) else None
-    name = _spec_name(match.group(2) or "")
+        return grade, _named_spec(match.group(2)) if match.group(2) else None
+    name = _named_spec(match.group(2) or "")
     return (grade, name) if name else None
 
 
@@ -602,6 +635,7 @@ def spec_check_state(
     *,
     tied_only: bool = True,
     newest_wins: bool = False,
+    here_only: bool = False,
 ) -> SpecState:
     """The `Spec check:` verdicts of this session's finished, tied `genesis-architect` runs.
 
@@ -654,6 +688,8 @@ def spec_check_state(
                 (head and _branch_is_distinctive(head) and _branch_named(words, head, remotes))
                 or (checkout and worktree and _worktree_named(words, checkout, worktree))
             )
+            if here_only and not here:
+                continue  # #5229: only reviews whose prompt names this branch or worktree
             runs.append((transcript.stat().st_mtime, prompt, _message_text(message), here))
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # one unreadable record is not evidence either way (AM-32)
@@ -667,8 +703,10 @@ def spec_check_state(
         named = named or bool(specs)
         if verdict is None:
             unreadable |= specs
-            if "spec check:" in text.lower():
-                malformed = True  # AM-28: a verdict line that does not parse
+            # AM-28: a verdict line that does not parse. One whose prompt names its
+            # specs is already scoped to them through `unreadable` (#5229).
+            if "spec check:" in text.lower() and not specs:
+                malformed = True
             continue
         malformed = False  # AM-28: a newer valid verdict
         grade, name = verdict
@@ -687,19 +725,43 @@ def spec_check_state(
     return SpecState(verdicts, frozenset(unreadable), named, malformed)
 
 
-def _body_spec(body: str) -> str | None:
-    """The spec a PR body's first spec-naming `Spec:` line names, normalized as a verdict's is."""
+def _body_specs(body: str, known=()) -> list[str]:
+    """Every spec a PR body's `Spec:` lines name, in order (#5229, AM-1, AM-3).
+
+    The first as `_body_spec` reads it, plus each further `.md` word on a `Spec:` line
+    that is a reviewed name (in ``known``: a verdict, or a name left unverified) or a
+    file in the spec folder, and is not a report of a spec already named: a report or
+    plan path written on the line is not owed here, and a reviewed report-shaped name
+    is owed through its spec's family instead."""
+    first = _body_spec(body)
+    if first is None:
+        return []
     home = os.environ.get("GENESIS_HOME") or "~/.genesis"
     folder = os.path.join(os.path.expanduser(home), "output", "specs")
+    names, seen = [first], {first}
     for match in _BODY_SPEC.finditer(body):
-        word = match.group(1).strip("`'\"").rstrip(".,;:!?)`'\"")
-        if word.endswith(".md"):
-            name = _spec_name(word)
-        else:
-            # AM-26: a bare name counts only when that spec exists, so a `Spec: <slug> T-<n>`
-            # slice line (piv-slice-epic) is not read as a spec.
-            name = _spec_name(word + ".md")
-            name = name if name and os.path.isfile(os.path.join(folder, name)) else None
+        line_end = body.find("\n", match.start(1))
+        rest = body[match.start(1) : None if line_end < 0 else line_end]
+        for word in re.split(r"[\s,]+", rest):
+            word = word.strip("`'\"(").rstrip(".,;:!?)`'\"")
+            name = _spec_name(word) if word.endswith(".md") else None
+            if (
+                name
+                and name not in seen
+                and (name in known or os.path.isfile(os.path.join(folder, name)))
+                # A report-shaped name is still owed when reviewed: it is in the named
+                # spec's family, which `_spec_verdict` owes (AM-3).
+                and not any(_of_spec(name, n) for n in names)
+            ):
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def _body_spec(body: str) -> str | None:
+    """The spec a PR body's first spec-naming `Spec:` line names, normalized as a verdict's is."""
+    for match in _BODY_SPEC.finditer(body):
+        name = _named_spec(match.group(1))
         if name:
             return name
     return None
@@ -1094,9 +1156,40 @@ def _spec_fallback(transcript: str, body: str | None = None) -> SpecVerdict | No
     return None
 
 
-def _spec_verdict(state: SpecState, body: str | None) -> SpecVerdict | None:
-    if state.unreadable:
-        names = ", ".join(sorted(state.unreadable))
+#: Appended to a hold that comes from a review whose prompt named this branch (#5229):
+#: inside that set only a newer such review clears it.
+_HERE_ONLY_CLEARS = (
+    " It comes from a review whose prompt named this branch or worktree, so only a newer "
+    "review whose prompt names this branch or worktree clears it."
+)
+
+
+def _of_spec(name: str, spec: str) -> bool:
+    """``name`` is ``spec`` itself or one of its reports (``<stem>.analysis.md``)."""
+    stem = spec[: -len(".md")]
+    return name == spec or (name.startswith(stem + ".") and name.endswith(".md"))
+
+
+def _spec_verdict(
+    state: SpecState, body: str | None, here: SpecState | None = None
+) -> SpecVerdict | None:
+    # AM-3: a reviewed name is one with a verdict or one a newer run left unverified.
+    reviewed = set(state.verdicts) | state.unreadable
+    named = _body_specs(body, reviewed) if body is not None else []
+    held = None
+    if here is not None:
+        # A review whose prompt named this branch was about this branch: everything it
+        # left (any spec's contradiction, an unverified name, a malformed line) still
+        # holds, by the rule a body naming no spec gets, whatever this body names
+        # (AM-2). Checked first, so its remedy is the one the session sees (#5229).
+        held = _spec_verdict(here, "")
+        if held is not None and held.refusal is not None:
+            return SpecVerdict(held.refusal + _HERE_ONLY_CLEARS, [])
+    unread = state.unreadable
+    if named:  # #5229: a create owes the specs its body names, not every spec
+        unread = frozenset(n for n in unread if any(_of_spec(n, x) for x in named))
+    if unread:
+        names = ", ".join(sorted(unread))
         return SpecVerdict(
             "BLOCKED: could not verify the spec check: re-run `genesis-architect` with the "
             f"spec named ({names}). Its last line must be the `Spec check:` verdict.",
@@ -1113,14 +1206,25 @@ def _spec_verdict(state: SpecState, body: str | None) -> SpecVerdict | None:
         if state.spec_named:
             return SpecVerdict(_UNREADABLE_BODY, [])
         return None
-    named = _body_spec(body)
-    if named is not None and state.verdicts.get(named, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
-        return SpecVerdict(_no_verdict_refusal(named), [])
+    if named:
+        lines, contradicted = [], False
+        for x in named:
+            if state.verdicts.get(x, ("",))[0] not in ("CLEAN", "CONTRADICTS"):
+                return SpecVerdict(_no_verdict_refusal(x), [])
+        for name, (grade, found) in state.verdicts.items():
+            # AM-3: every reviewed name in a named spec's family is owed, as D3 owes
+            # its could-not-verify names.
+            if grade == "CONTRADICTS" and any(_of_spec(name, x) for x in named):
+                contradicted = True
+                lines += [ln for ln in found if ln not in lines]
+        lines += [ln for ln in (held.contradicts if held else []) if ln not in lines]
+        return SpecVerdict(None, lines) if contradicted or held else None
     lines = [
         ln for grade, found in state.verdicts.values() if grade == "CONTRADICTS" for ln in found
     ]
+    lines += [ln for ln in (held.contradicts if held else []) if ln not in lines]
     contradicted = any(grade == "CONTRADICTS" for grade, _found in state.verdicts.values())
-    return SpecVerdict(None, lines) if contradicted else None
+    return SpecVerdict(None, lines) if contradicted or held else None
 
 
 def _departure_refusal(head: str, lines: list[str]) -> str:
@@ -1201,7 +1305,10 @@ def _judge(
         # Read whether or not a review was found: a waived create still owes its spec.
         state = spec_check_state(str(transcript or ""), head, tied_dir, worktree, remotes, base)
         _time_left()
-        spec = _spec_verdict(state, _create_body(cmd, segs, seg, cwd))
+        here = spec_check_state(
+            str(transcript or ""), head, tied_dir, worktree, remotes, base, here_only=True
+        )
+        spec = _spec_verdict(state, _create_body(cmd, segs, seg, cwd), here)
     except _BudgetSpent as exc:
         return True, head, f"{exc}.\n{exc.remedy}", SpecVerdict(None, [], True)  # AM-25
     except _Unverifiable as exc:

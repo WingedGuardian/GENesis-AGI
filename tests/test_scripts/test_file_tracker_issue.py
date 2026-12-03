@@ -280,6 +280,12 @@ The guard in `scripts/x.py` compares against the wrong base, so a migration merg
 after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means
 comparing against the merge base, so only a real deletion is reported.
 
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
+
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
 2. Intended: it passes. Stated: docs/x.md:40
@@ -2005,3 +2011,14 @@ def test_a_body_without_premise_answers_or_a_summary_is_refused(tmp_path):
     form_only = _GOOD_BODY.split("## Premise checks", 1)[1].join(["## Premise checks", ""])
     only = fti.premise_refusal(form_only)
     assert "plain-words summary" in only and "## Premise checks` section" not in only
+
+
+def test_a_body_without_its_narrative_sections_is_refused():
+    """The sections rule (owner, 2026-12-01) applies here as in the filing hook."""
+    bare = _GOOD_BODY.split("## What happens", 1)[0] + "## Premise checks" + (
+        _GOOD_BODY.split("## Premise checks", 1)[1]
+    )
+    reason = fti.premise_refusal(bare)
+    assert "`## What happens` and `## Expected`" in reason
+    assert "plain-words summary" not in reason
+    assert fti.premise_refusal(_GOOD_BODY) == ""

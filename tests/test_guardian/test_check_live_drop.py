@@ -9,6 +9,7 @@ The container is a fake that answers each command by what it contains."""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -1034,7 +1035,7 @@ class _Deferring:
     def __init__(self):
         self.calls = 0
 
-    async def execute(self, diagnosis):
+    async def execute(self, diagnosis, *, still_stands=None):
         from genesis.guardian.recovery import RecoveryResult
 
         self.calls += 1
@@ -1787,3 +1788,233 @@ async def test_the_re_alert_says_when_the_kept_restart_runs(zone):
     when = [datetime.now(UTC) + timedelta(seconds=s) for s in (85, 91)]
     shown = [t.astimezone(ZoneInfo(zone)).strftime("%I:%M %p %Z").lstrip("0") for t in when]
     assert any(f"at about {t} (" in body for t in shown), (shown, body)
+
+
+# ── #5058 / #5099 item 2: the approval re-read right before the action ───────
+
+
+async def _approve_then(config, sm, during_snapshot, signals=None):
+    """Both gates approve a restart; ``during_snapshot`` runs while execute()
+    checks room for its pre-recovery snapshot, after every earlier check."""
+
+    def snapshot_check(*_a):
+        during_snapshot()
+        return False
+
+    snaps = MagicMock(safe_to_snapshot=AsyncMock(side_effect=snapshot_check))
+    engine = RecoveryEngine(config, sm, snaps, _disp())
+    ran = AsyncMock(return_value=(True, "ran"))
+    with patch.object(engine, "_execute_action", ran):
+        _, texts, _ = await _run_gates(
+            config, Container(_view(), on_live=False), sm=sm, engine=engine, signals=signals,
+            diagnosis=_diagnosis(RecoveryAction.RESTART_SERVICES),
+            initial=_diagnosis(RecoveryAction.RESTART_SERVICES),
+        )
+    return ran, texts
+
+
+def _spent(sm):
+    sm.state.recovery_attempts, sm.state.last_recovery_at = 2, _ago(3600)
+    return sm
+
+
+async def test_genesis_back_during_the_snapshot_runs_nothing_and_ends_the_episode():
+    """SF-1: health back after Gate 2's own check: nothing runs, and the
+    episode ends as process() ends it (HEALTHY, its budget reset), never with
+    the attempt this approval counted brought back."""
+    config = GuardianConfig()
+    sm = _spent(_dead_sm(config))
+    alive = {"now": False}
+    signals = AsyncMock(side_effect=lambda _c: _snapshot(alive=alive["now"]))
+    ran, texts = await _approve_then(config, sm, lambda: alive.update(now=True), signals)
+    ran.assert_not_awaited()
+    assert any("did not run" in t and "recovered on its own" in t for t in texts), texts
+    assert sm.current_state == GuardianState.HEALTHY and sm.state.recovery_attempts == 0
+    assert sm.state.down_alert_sent is False
+
+
+async def test_a_stand_down_during_the_snapshot_leaves_the_state_a_deny_leaves(tmp_path):
+    """SF-1: maintenance begun after Gate 2's own check: nothing runs, and the
+    state is what DENY leaves (CONFIRMED_DEAD, the counters as before the
+    APPROVE, the latch clear) so the next check decides."""
+    config = GuardianConfig()
+    config.maintenance_file = str(tmp_path / "maintenance")
+    sm = _spent(_dead_sm(config))
+    before = (sm.state.recovery_attempts, sm.state.last_recovery_at)
+
+    ran, texts = await _approve_then(
+        config, sm, lambda: (tmp_path / "maintenance").write_text("1")
+    )
+    ran.assert_not_awaited()
+    assert any("stood down" in t for t in texts), texts
+    assert sm.current_state == GuardianState.CONFIRMED_DEAD
+    assert (sm.state.recovery_attempts, sm.state.last_recovery_at) == before
+    assert sm.state.down_alert_sent is False
+
+
+async def test_a_kept_approval_that_crosses_2_h_before_it_runs_runs_nothing(monkeypatch):
+    """#5099 item 2: kept 1 h 58 m when its tick began, past the limit by the
+    time the restart would start: nothing runs, the expiry is said, and the
+    Guardian asks again."""
+    from genesis.guardian import check
+
+    config = _armed()
+    sm = _waiting_sm(config, 2.5)
+    sm.state.frozen_gate_sent = True
+    sm.keep_approval(_ago(7100))
+    real_take = sm.take_approval
+
+    def take():  # the clock passes the limit while the approval is acted on
+        monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7000)
+        return real_take()
+
+    monkeypatch.setattr(sm, "take_approval", take)
+    box = LockContainer(lock=(1,))
+    channel = _frozen_channel()
+    await _tick(config, sm, box, channel=channel)
+    assert not box.sent("incus restart")
+    assert any("expired before it could run" in t for t in _texts(channel)), _texts(channel)
+    assert sm.state.frozen_approved_at is None and sm.state.recovery_attempts == 0
+    assert sm.state.waiting_on_update_lock is True
+
+
+@pytest.mark.parametrize("read_takes_it_past,want", [(True, "expired"), (False, "stands")])
+async def test_a_kept_approval_is_judged_again_after_the_last_health_read(
+    monkeypatch, read_takes_it_past, want
+):
+    """Round 1: 1 s left when the last-moment check begins; a health read
+    that outlasts it (the injected clock moves 2 s inside the read) leaves an
+    expired approval, which never runs. One still valid after it runs. The
+    clock is the test's, so a slow worker cannot turn "stands" into
+    "expired" before the read (CodeRabbit 4765735078)."""
+    from genesis.guardian import check
+
+    monkeypatch.setattr(check, "_KEPT_APPROVAL_MAX_S", 7200)
+    given = datetime(2026, 1, 1, tzinfo=UTC)
+    now = [given + timedelta(seconds=7199)]
+    read = AsyncMock()
+
+    async def verdict(_config):
+        await read()
+        if read_takes_it_past:
+            now[0] += timedelta(seconds=2)
+        return "stands", _snapshot(False)
+
+    monkeypatch.setattr(check, "_approval_verdict", verdict)
+    last = check._LastMoment(_armed(), given.isoformat(), clock=lambda: now[0])
+    assert await last() == want and last.verdict == want
+    read.assert_awaited_once()
+
+
+# ── #5182 round 3: a failed probe is read again right before the act ──────────
+
+
+@pytest.mark.parametrize(
+    "reread,want",
+    [
+        (SignalResult("health_api", True, 1.0, "healthy", "t2"), "recovered"),
+        (SignalResult("health_api", False, 1.0, "still down", "t2"), "stands"),
+        (RuntimeError("the probe broke"), "stands"),
+        (None, "stands"),  # a failed name with no probe to read it again
+    ],
+)
+async def test_the_last_moment_reads_the_failed_probes_again(monkeypatch, reread, want):
+    """The collection's failure may be older than its slowest sibling and the
+    pause check (CodeRabbit 4732079801): the failed probes are read again
+    before the verdict stands. All back is "recovered", and the kept snapshot
+    holds the fresh reads (sm.process sees them); a probe still down, a re-read
+    that raises, or a name with no probe keeps "stands"."""
+    from genesis.guardian import check, health_signals
+
+    name = "health_api" if reread is not None else "mystery"
+    snap = _snapshot(False)
+    if reread is None:
+        snap.signals = {name: SignalResult(name, False, 1.0, "down", "t")}
+    monkeypatch.setattr(check, "_approval_verdict", AsyncMock(return_value=("stands", snap)))
+    monkeypatch.setattr(check, "reread_failed", health_signals.reread_failed)
+    probe = AsyncMock(side_effect=reread) if isinstance(reread, Exception) else AsyncMock(
+        return_value=reread
+    )
+    monkeypatch.setattr(health_signals, "probe_health_api", probe)
+    last = check._LastMoment(_armed())
+    assert await last() == want and last.verdict == want
+    assert probe.await_count == (reread is not None)
+    fresh = last.snapshot.signals[name]
+    assert fresh.alive is (want == "recovered")
+    assert fresh.collected_at == ("t2" if isinstance(reread, SignalResult) else "t")
+
+
+@pytest.mark.parametrize("stand_down,want", [
+    ("pause", "stood_down"), ("maintenance", "stood_down"), ("gateway", "stood_down"), (None, "stands"),
+])
+async def test_the_stand_downs_are_checked_again_after_the_re_read(
+    monkeypatch, tmp_path, stand_down, want
+):
+    """The re-read takes time (round-3 review): a pause, maintenance or gateway
+    pause begun meanwhile stands the action down, as it would have before it."""
+    from genesis.guardian import check
+    from genesis.guardian.health_signals import PauseState
+
+    snap = _snapshot(False)
+    monkeypatch.setattr(check, "_approval_verdict", AsyncMock(return_value=("stands", snap)))
+    monkeypatch.setattr(check, "check_pause_state", AsyncMock(
+        return_value=PauseState(paused=stand_down == "pause")))
+    monkeypatch.setattr(check, "_gateway_pause_active", lambda _c: stand_down == "gateway")
+    config = _armed()
+    config.maintenance_file = str(tmp_path / "maintenance")
+    if stand_down == "maintenance":
+        (tmp_path / "maintenance").write_text("")
+    last = check._LastMoment(config)
+    assert await last() == want
+    check.check_pause_state.assert_awaited_once()
+
+
+# ── #5182 follow-up: the re-read and the pause read come from one moment ─────
+
+
+async def _signal_after(started, health):
+    """A health_api re-read: "back" is back at once; "back_during_pause" only
+    once the pause read has begun (Genesis comes back during it); "down" stays
+    down."""
+    for _ in range(50):
+        if started:
+            break
+        await asyncio.sleep(0)
+    back = health == "back" or (health == "back_during_pause" and bool(started))
+    return SignalResult("health_api", back, 1.0, "back" if back else "down", "t2")
+
+
+@pytest.mark.parametrize("paused,alive,want", [
+    (False, "back_during_pause", "recovered"),  # health returns during the pause read (4765735063)
+    (True, "back", "stood_down"),  # a pause begun during the re-read, probes back (4765735050)
+    (True, "down", "stood_down"),
+    (False, "down", "stands"),  # still down, no stand-down: the action runs
+])
+async def test_the_pause_read_and_the_re_read_are_one_moment(
+    monkeypatch, tmp_path, paused, alive, want
+):  # ``alive``: the re-read's answer, as _signal_after names it
+    """Read one after the other, a recovery during the pause read still ran
+    the action, and a pause begun during a re-read that found Genesis back was
+    never seen (the recovered verdict kept the old, unpaused state). Read
+    together, the stand-downs are judged first, as _approval_verdict does."""
+    from genesis.guardian import check, health_signals
+
+    started = []
+
+    async def pause(_config):
+        started.append(1)
+        await asyncio.sleep(0)
+        return PauseState(paused=paused)
+
+    monkeypatch.setattr(check, "_approval_verdict", AsyncMock(return_value=("stands", _snapshot(False))))
+    monkeypatch.setattr(check, "reread_failed", health_signals.reread_failed)
+    monkeypatch.setattr(check, "check_pause_state", pause)
+    monkeypatch.setattr(
+        health_signals, "probe_health_api", lambda _c: _signal_after(started, alive),
+    )
+    monkeypatch.setattr(check, "_gateway_pause_active", lambda _c: False)
+    config = _armed()
+    config.maintenance_file = str(tmp_path / "maintenance")
+    last = check._LastMoment(config)
+    assert await last() == want
+    assert last.snapshot.pause_state.paused is paused
