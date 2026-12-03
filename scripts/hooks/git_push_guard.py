@@ -493,10 +493,37 @@ _LAUNCHER_GATED_PHRASE = re.compile(
     r"\s+pr\s+(?:merge|create)(?![\w-])"
 )
 # The gated verbs a program named by find's `{}` may be handed: git's push or
-# merge, or gh's `pr merge` / `pr create`.
-_FOUND_PROGRAM_GATED = re.compile(
-    r"(?<![\w-])(?:push|merge)(?![\w-])|(?<![\w-])pr\s+(?:merge|create)(?![\w-])"
-)
+# merge, or gh's `pr` with merge or create anywhere after it (flags such as
+# `-R owner/repo` can sit between them: review finding). Read by word, so linear.
+_FOUND_PROGRAM_GIT_VERBS = re.compile(r"(?<![\w-])(?:push|merge)(?![\w-])")
+
+
+def _found_program_gated(words: list[str]) -> bool:
+    """Whether the words handed to a found program (`-exec {} …`) carry a gated
+    git or gh operation, whatever program the `{}` turns out to be.
+
+    The `{}` is read as git and then as gh, through the same parse and
+    classifiers a typed command meets, so every way the gate reads git or gh
+    (aliases, `-c`, `-R owner/repo`, help requests) covers it too: a word scan of
+    its own kept missing spellings the gate already reads (round-2 premise
+    check). The word scan stays beside it, as the owner's ruling words it."""
+    for program in ("git", "gh"):
+        found, _blind = analyze_checked(shlex.join([program, *words]))
+        for seg in found:
+            if is_help_only(seg.argv):
+                continue
+            if seg.exe == "git" and git_subcommand(seg.argv) in ("push", "merge"):
+                return True
+            if gh_pr_subcommand(seg.argv) in ("create", "merge"):
+                return True
+            if seg.dropped and any(mentions(t, _PAYLOAD_NAMES_GIT) for t in seg.dropped):
+                return True
+    if _FOUND_PROGRAM_GIT_VERBS.search(" ".join(words)):
+        return True
+    lowered = [w.lower() for w in words]
+    if "pr" not in lowered:
+        return False
+    return any(w in ("merge", "create") for w in lowered[lowered.index("pr") + 1:])
 # A dropped payload's text naming a program the gate checks. Deliberately broad:
 # the parse could not read the payload, so what it runs is unknown, and this is the
 # rule a typed unreadable command gets (refuse when it names git or gh).
@@ -17640,7 +17667,7 @@ def _run_merge_and_push_gates() -> int:
         # is the false refusal, judged rare.
         found_program = next(
             (s for s in segs if s.carried_by and "{}" in s.exe
-             and _FOUND_PROGRAM_GATED.search(" ".join(s.argv[1:]))),
+             and _found_program_gated(s.argv[1:])),
             None,
         )
         if found_program is not None:

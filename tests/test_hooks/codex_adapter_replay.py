@@ -149,7 +149,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for #2997: the six allowances now pass `_modelled_launcher` (each is a
 # plain push, so it returns False) and the carried and found-program refusals, which
 # fire only on launcher segments; the allowances themselves are unchanged.
-PUBLISHING_GUARD_DIGEST = "27e1a54b02167a986ce21c2bc9b15d3faf81a0a5ac568ed2f4262b2d64fb9813"
+PUBLISHING_GUARD_DIGEST = "01789a38b8df138b8c383bc3dd49c89091b6f1b0ce58e486f41e2942df0f4482"
 
 
 def direct_publishing_allowance(request, guard):

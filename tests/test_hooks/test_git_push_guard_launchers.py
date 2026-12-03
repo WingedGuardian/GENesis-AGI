@@ -228,6 +228,13 @@ ROUND1 = {
     # find's `{}` is whatever file it matched, so no git word is there to read.
     "found-program": r"find /usr/bin -maxdepth 1 -name 'g[i]t' -exec {} push origin HEAD \;",
     "found-program-gh": r"find /usr/bin -maxdepth 1 -name 'g[h]' -exec {} pr merge 1 \;",
+    # A flag between `pr` and the verb (round-2 review finding).
+    "found-program-gh-flag": r"find /usr/bin -name gh -exec {} pr -R o/r create --title x --body y \;",
+    "found-program-gh-flag-merge": r"find /usr/bin -name gh -exec {} pr --repo=o/r merge 1 \;",
+    # Read as git, the found program carries an alias that git runs as a push
+    # (round-2 premise check: a word scan of its own missed it).
+    "found-program-alias": r"""find /usr/bin -name git -exec {} -c 'alias.p="pu\sh"' p origin HEAD \;""",
+    "found-program-C": r"find /usr/bin -name git -exec {} -C . push origin HEAD \;",
 }
 ROUND1_UNREAD = {
     # The first word resets what "$@" holds, so the quoted data is not what runs.
