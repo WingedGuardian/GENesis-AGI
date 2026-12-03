@@ -15,8 +15,7 @@ WHAT IT DOES NOT SEE (a reference tripwire, not taint analysis):
   * A pre-built URL variable: ``channels/discord_adapter.py`` receives its
     webhook from ``runtime/init/outreach.py``; the guard covers its
     ``DISCORD_WEBHOOK_URL`` origin.
-  * SDK clients with implicit hosts (for example, TinyFish, Firecrawl and
-    the TypeSafe decision backend in ``decisions/client.py``).
+  * SDK clients with implicit hosts (for example, TinyFish and Firecrawl).
 OUT OF SCOPE:
   * Browser-based publishing (for example, Medium via Playwright).
   * Owner-private channels (email or Telegram to the owner).
@@ -89,6 +88,7 @@ PROVIDER_HOSTS: tuple[str, ...] = (
     "api.deepseek.com",
     "api.perplexity.ai",
     "api.voyageai.com",
+    "api.typesafe.ai",
     # Active Claude Code roster routes (config/cc_roster.yaml).
     "api.kimi.ai",
     "api.moonshot.ai",
@@ -102,18 +102,20 @@ CALL_SITE_ONLY_HOSTS: dict[str, str] = {
     "dashscope.aliyuncs.com": "memory/embeddings.py call site",
     "api.perplexity.ai": "research/perplexity.py call site",
     "api.voyageai.com": "memory/reranker.py call site",
+    "api.typesafe.ai": "decisions/client.py call site",
     "api.minimax.com": "alternate MiniMax spelling covered by the rule YAML",
 }
 
 BASELINE: dict[tuple[str, str], tuple[int, str]] = {
     ("scripts/behavioral_linter.py", "provider"): (1, "linter inventory/docs"),
     ("scripts/check_external_io.py", "egress"): (2, "guard egress patterns"),
-    ("scripts/check_external_io.py", "provider"): (25, "guard provider inventory"),
+    ("scripts/check_external_io.py", "provider"): (27, "guard provider inventory"),
     ("scripts/genesis_mcp_server.py", "egress"): (2, "env-var names, not egress"),
     ("scripts/install.sh", "provider"): (4, "installer probe, key validation, help text"),
     ("src/genesis/cc/gmodel_routes.py", "provider"): (1, "docstring: OpenRouter docs citation"),
     ("src/genesis/cc/invoker.py", "provider"): (1, "comment: api.anthropic.com outage note"),
     ("src/genesis/channels/stt.py", "provider"): (1, "Groq STT call site"),
+    ("src/genesis/decisions/client.py", "provider"): (1, "TypeSafe decision backend endpoint"),
     ("src/genesis/deliberation/backends/fusion.py", "provider"): (1, "OpenRouter fusion call site"),
     ("src/genesis/eval/longmemeval/client.py", "provider"): (1, "OpenRouter eval client"),
     ("src/genesis/eval/qualification/native.py", "provider"): (
@@ -142,6 +144,7 @@ BASELINE: dict[tuple[str, str], tuple[int, str]] = {
     ("tests/test_cc/test_gmodel_settings.py", "provider"): (1, "roster route fixture"),
     ("tests/test_cc/test_roster.py", "provider"): (1, "roster routing fixture"),
     ("tests/test_channels/test_discord_adapter.py", "egress"): (12, "adapter fixture literals"),
+    ("tests/test_decisions/test_client.py", "provider"): (1, "pinned-endpoint assertion"),
     ("tests/test_deliberation/test_deliberate.py", "provider"): (1, "deliberation fixtures"),
     ("tests/test_eval/test_qualification_native_expenses.py", "provider"): (
         1,
