@@ -32,6 +32,9 @@
 #   GENESIS_BACKUP_EXTRA_EXCLUDES — ':'-separated names excluded at any depth from
 #                                those archives, on top of the built-in rebuildable
 #                                caches (.venv, node_modules, __pycache__, …).
+#   GENESIS_BACKUP_UPDATE_LOCK_WAIT_S — how long an update-triggered run waits
+#                                for a running scheduled backup before failing
+#                                lock_busy (default 3600; a plain positive integer).
 set -euo pipefail
 umask 077
 
@@ -72,7 +75,8 @@ fi
 # ── Mutual exclusion (SF5): backup↔restore share one whole-run lock ──
 # Non-blocking: a 6h timer run SKIPS (exit 0) when a restore — or another
 # backup — holds the lock; it must never queue behind a multi-minute DR
-# restore. The skip deliberately does NOT touch backup_status.json: writing
+# restore. An update-triggered run instead waits, bounded, for a running
+# BACKUP (never a restore) and then runs its own (#5288). The skip deliberately does NOT touch backup_status.json: writing
 # success:false would page a false CRITICAL (health `backup:last_failed`)
 # during a legitimate restore, so the prior run's status stays put and the
 # existing `backup:overdue` staleness alert (>9h) detects a wedged holder
@@ -102,8 +106,36 @@ _STATUS_FILE="$_GENESIS_HOME/backup_status.json"
 _RUN_ID="${GENESIS_BACKUP_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 _TRIGGER="${GENESIS_BACKUP_TRIGGER:-timer}"
 dr_lock_open
-if ! flock -n "$DR_LOCK_FD"; then
+_lock_acquired=0
+_waited=""
+if flock -n "$DR_LOCK_FD"; then
+    _lock_acquired=1
+elif [ "$_TRIGGER" = "update" ] && [ "$(dr_lock_holder_role)" = "backup" ]; then
+    # A scheduled backup is running (#5288). The update still needs a verified
+    # backup of its own, so wait for that one to finish, then run normally, rather
+    # than failing the update. Steps of at most 30 s, re-reading the holder at each:
+    # anything but a running backup (a restore taking over) ends the wait at once.
+    # Still above the EXIT trap, so nothing is written while waiting and a wait that
+    # succeeds raises no backup:last_failed.
+    _wait_bound="$(dr_lock_update_wait_s)"
+    _wait_start=$SECONDS
+    echo "[genesis-backup] $(date -Iseconds) lock held by $(cat "$DR_LOCK_FILE" 2>/dev/null || true) — waiting up to ${_wait_bound}s for it to finish"
+    while :; do
+        _wait_left=$(( _wait_bound - (SECONDS - _wait_start) ))
+        [ "$_wait_left" -gt 0 ] || break
+        _wait_step=$(( _wait_left < 30 ? _wait_left : 30 ))
+        if flock -w "$_wait_step" "$DR_LOCK_FD"; then
+            _lock_acquired=1
+            echo "[genesis-backup] $(date -Iseconds) lock acquired after $(( SECONDS - _wait_start ))s"
+            break
+        fi
+        [ "$(dr_lock_holder_role)" = "backup" ] || break
+    done
+    _waited=" after waiting $(( SECONDS - _wait_start ))s"
+fi
+if [ "$_lock_acquired" -ne 1 ]; then
     _holder="$(cat "$DR_LOCK_FILE" 2>/dev/null || true)"
+    _holder="${_holder}${_waited:-}"
     if [ "$_TRIGGER" = "update" ]; then
         mkdir -p "$(dirname "$_STATUS_FILE")"
         _safe_holder=$(printf '%s' "${_holder:-unknown}" | sed 's/\\/\\\\/g; s/"/\\"/g; s/[[:cntrl:]]/ /g')
