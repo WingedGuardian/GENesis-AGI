@@ -293,3 +293,51 @@ async def test_usage_is_recorded_to_cost_events_and_a_failed_write_never_raises(
             raise RuntimeError("db down")
 
     await dc.record_usage(Broken(), batch, call_site="ruling_judge")  # logged, not raised
+
+
+async def test_an_sdk_asset_or_non_json_value_anywhere_in_state_is_refused_before_sending():
+    from pathlib import Path
+
+    from typesafe_sdk import Image
+
+    fake = FakeClient()
+    for state in (
+        {"doc": {"inner": [Image(Path("/nonexistent/x.png"))]}},
+        {"n": float("nan")},
+        {"obj": object()},
+    ):
+        with pytest.raises(ValueError, match="JSON"):
+            await dc.decide_many(state, [dc.Ask("kind", KIND)], backend=_backend(fake))
+    assert fake.sent == []
+    ok = FakeClient({"kind": _choice("standing", {"standing": 1.0, "approval": 0.0})})
+    await dc.decide_many({"q": ["a", {"b": 1}]}, [dc.Ask("kind", KIND)], backend=_backend(ok))
+    assert ok.sent[0][0] == {"q": ["a", {"b": 1}]}
+
+
+async def test_the_whole_request_is_bounded_including_retries(monkeypatch):
+    import asyncio
+
+    class Stalls(FakeClient):
+        async def system_one(self, *, state, questions):
+            await asyncio.sleep(5)
+
+    monkeypatch.setattr(dc, "REQUEST_DEADLINE_S", 0.05)
+    result = await dc.decide_many("s", [dc.Ask("kind", KIND)], backend=_backend(Stalls()))
+    assert isinstance(result, dc.DecisionFailure) and result.kind == "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("choice", "probs", "ok"),
+    [
+        ("standing", {"standing": 0.2, "approval": 0.8}, False),  # not the most probable
+        ("standing", {"standing": 0.5, "approval": 0.5}, True),  # a tie is allowed
+        ("standing", {"standing": 1.0}, False),  # a criterion is missing
+        ("standing", {"standing": 0.8, "approval": 0.8}, False),  # sums to 1.6
+        ("standing", {"standing": 0.81, "approval": 0.2}, True),  # 1.01: two rounded values
+        ("standing", {"standing": 0.82, "approval": 0.2}, False),  # 1.02: beyond rounding
+    ],
+)
+async def test_a_choice_answer_must_match_the_sdk_schema(choice, probs, ok):
+    fake = FakeClient({"kind": _choice(choice, probs)})
+    batch = await dc.decide_many("s", [dc.Ask("kind", KIND)], backend=_backend(fake))
+    assert ("kind" in batch.decisions) is ok and (batch.malformed == ()) is ok

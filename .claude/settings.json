@@ -594,6 +594,15 @@
                         "timeout": 30
                     }
                 ]
+            },
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/resume_mark_strip.py",
+                        "timeout": 30
+                    }
+                ]
             }
         ],
         "PreCompact": [

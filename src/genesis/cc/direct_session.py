@@ -337,6 +337,7 @@ _NO_OUTREACH_QUEUE_CONTROL = [
 _NO_PROVISIONING = [
     "mcp__genesis-outreach__provision_grow",
     "mcp__genesis-outreach__provision_vzdump",
+    "mcp__genesis-outreach__provision_disk_io_limits",
 ]
 
 # Cold-marketing tools. marketing_send resolves its recipient in-code from the

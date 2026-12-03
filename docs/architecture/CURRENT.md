@@ -3078,18 +3078,19 @@ verified: 204c69c1f 2026-11-22
   runs (after the snapshot): health back, a stand-down, or a kept
   frozen-gate approval past 2 h (#5099, its age read again after the health
   read) runs nothing. A verdict that stands first reads its failed probes
-  again (`health_signals.reread_failed`, by a name-to-probe registry): a fast
-  failure is as old as the slowest probe and the pause check after it, so
-  every failed probe now alive makes it "recovered", and the kept snapshot
-  carries the fresh reads to the state machine; a re-read that raises, or a
-  name with no probe, keeps its failure. When nothing runs, the state goes back as before the checkpoint, and then
+  again (`health_signals.reread_failed`, by a name-to-probe registry), at the
+  same time as the pause state: a fast failure is as old as the slowest probe
+  and the pause check after it. The stand-downs are judged first, then every
+  failed probe now alive makes it "recovered", and the kept snapshot carries
+  the fresh reads to the state machine; a re-read that raises, or a name with
+  no probe, keeps its failure. When nothing runs, the state goes back as before the checkpoint, and then
   the usual effects apply; a verdict read that raises puts the state back
   too, then raises. RESTART_CONTAINER and SNAPSHOT_ROLLBACK are judged once,
   inside their hold, right before `incus restart` or the first restore (so
   before any delete), not in execute(): the hold's branch reads, handshake and
   the rollback's snapshot listing all come first. Each hold's bound gains the
-  verdict's worst case (82 s at the default probe timeouts, the re-read and the stand-down re-check included), and a hold that
-  ended during the verdict, with the container not stopped, runs nothing and
+  verdict's worst case (82 s at the default probe timeouts, the re-read and the pause re-check counted one after the other, a conservative bound since they run together), and a hold that
+  ended during the verdict (or before it, when no verdict is supplied), with the container not stopped, runs nothing and
   waits as a held lock does. So for these two a held lock now wins over a
   recovered Genesis: the episode waits on the lock rather than standing down,
   and the next wait tick reads health again. The other actions keep their
@@ -3242,6 +3243,16 @@ verified: 204c69c1f 2026-11-22
   grow-only, spike-proven). Both flow through `provision_grow(kind=disk|memory|
   root|limits)` → owner-approval → the execute verb. The limits verb closes the
   VM↔container coupling (a grown VM's RAM/cores reach the container).
+- Proxmox disk IO limits (#5161): `provision_disk_io_limits(disk, limits)` →
+  `outreach/rpc.disk_limits_via_pipeline` → `guardian/provisioning/container.
+  coordinate_disk_limits` (refuses before asking on anything
+  `guardian/provisioning/disk_limits.py` or the in-force read can settle, then
+  asks with before/after) → the `provision-disk-limits` execute verb →
+  `flow.execute_disk_limits_action` (fresh gate, own weekly cap
+  `max_disk_limit_sets_per_week`, ledger row by id before the PUT) →
+  `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
+  config and `/pending`, outcome applied / pending / failed / unverified /
+  refused, never retried). A grep test locks each hop to its one caller.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
@@ -4664,8 +4675,12 @@ verified: 242ea4a32 2026-11-30
   selection or activation. See `docs/reference/qualification-continuation.md`.
   The paired judge screen freezes the original Flash archive and a 30-case
   sample. A separate four-call probe plan can establish exact gateway identity
-  with its own source, price and spending decision. Screen requests run serially
-  under a separate decision. Interrupted reports retain verified prefixes,
+  with its own source, price and spending decision. An exact three-probe
+  continuation can carry one settled and acknowledged proof from a stopped
+  plan. It binds the original evidence and verifies the new owner and child
+  journals before screen admission. Receipt waiting is bounded and reads
+  generation metadata. Screen requests run serially under a separate decision.
+  Interrupted reports retain verified prefixes,
   unresolved liabilities and detached receipt evidence. See
   `docs/reference/qualification-runner.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference

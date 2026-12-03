@@ -27,6 +27,8 @@ is decided here.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 import os
@@ -62,6 +64,12 @@ BASE_URL = "https://api.typesafe.ai"
 #: run) instead of holding a worker for the 82 s maximum seen.
 TIMEOUT_S = 20.0
 MAX_RETRIES = 2
+#: The whole request, retries included: one full attempt plus a quick retry. A
+#: request still running then returns "unavailable" and its item waits.
+REQUEST_DEADLINE_S = 30.0
+#: Answers arrive rounded to this step (measured: 2 decimals), so a total may
+#: miss 1 by half a step per option; more than that is malformed.
+PROBABILITY_STEP = 0.01
 
 FailureKind = Literal["unavailable", "auth", "malformed", "internal"]
 
@@ -132,12 +140,15 @@ def to_decision(ask: Ask, answer: Any, model_version: str | None) -> Decision | 
     if spec.type == QuestionType.CHOICE and kind == "choice":
         raw = getattr(answer, "probabilities", None) or {}
         dist = {k: _probability(v) for k, v in raw.items()}
-        # Keys within the options and the choice among the keys: together they
-        # also keep the choice within the options.
+        # The SDK schema: one probability per criterion, summing to about 1, and
+        # the choice is the most probable (ties allowed). Its model checks only
+        # the types, so the client holds an answer to the rest.
         if (
-            not set(dist) <= set(spec.options)
+            set(dist) != set(spec.options)
             or any(v is None for v in dist.values())
+            or abs(sum(dist.values()) - 1.0) > PROBABILITY_STEP / 2 * len(dist) + 1e-9
             or answer.choice not in dist
+            or dist[answer.choice] < max(dist.values())
         ):
             return None
         value, confidence = answer.choice, dist[answer.choice]
@@ -327,9 +338,14 @@ async def decide_many(
             f"duplicate answer keys: {sorted(k for k in set(keys) if keys.count(k) > 1)}"
         )
     if not isinstance(state, (str, Mapping)):
-        # Text or JSON only: an SDK asset (an image path) would make the SDK read
-        # and upload a local file.
         raise ValueError(f"state must be text or a mapping, not {type(state).__name__}")
+    if not isinstance(state, str):
+        # JSON values only, at every depth: the SDK serialises an asset found
+        # anywhere in the body, and reads a path-backed one from disk.
+        try:
+            state = json.loads(json.dumps(dict(state), allow_nan=False))
+        except (TypeError, ValueError):
+            raise ValueError("state must hold only JSON values (no SDK assets)") from None
     mode = resolve_mode(backend)
     for ask in asks:
         if ask.spec.type not in (QuestionType.CHOICE, QuestionType.NOUL):
@@ -338,7 +354,9 @@ async def decide_many(
             raise ValueError(f"{ask.spec.name} thresholds; it cannot be asked in {mode.value} mode")
     texts = {ask.key: wording(ask) for ask in asks}
     try:
-        return await backend.ask(state, asks, texts)
+        # The SDK's timeout bounds each attempt; this bounds the request, retries included.
+        async with asyncio.timeout(REQUEST_DEADLINE_S):
+            return await backend.ask(state, asks, texts)
     except Exception as exc:  # noqa: BLE001 - provider trouble is a value, never an exception
         kind, status, request_id = _failure_kind(exc)
         logger.warning(

@@ -170,3 +170,38 @@ async def vzdump_via_pipeline(
     return await coordinate_vzdump(
         remote, _ask, notify=_notify, vzdump_wall_s=float(wall_s),
     )
+
+
+async def disk_limits_via_pipeline(
+    pipeline: OutreachPipeline,
+    *,
+    disk: str,
+    limits: str,
+    timeout_s: float,
+) -> dict:
+    """Approval-gated Proxmox disk IO limits (#5161): ask the owner with the
+    disk's before and after limits, and on APPROVE run the host verb, which
+    re-checks and sets them once. Never mutates without an APPROVE reply.
+
+    ``signal_type`` is ``provision_approval``: governance gives it no dedup
+    window, so a retried request is asked again rather than suppressed.
+    """
+    from genesis.guardian.provisioning.container import coordinate_disk_limits
+    from genesis.observability.health import _load_guardian_remote_from_config
+
+    remote = _load_guardian_remote_from_config()
+    if remote is None:
+        return {"ok": False, "error": "guardian remote not configured (no guardian_remote.yaml)"}
+
+    async def _ask(text: str) -> str | None:
+        req = OutreachRequest(
+            category=OutreachCategory("blocker"), topic=text[:100], context=text,
+            salience_score=1.0, signal_type="provision_approval", channel="telegram",
+        )
+        _result, reply = await pipeline.submit_raw_and_wait(
+            text, req, timeout_s=float(timeout_s),
+        )
+        return reply
+
+    return await coordinate_disk_limits(remote, _ask, disk=disk, limits=limits)
+

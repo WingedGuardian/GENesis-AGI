@@ -1,0 +1,1 @@
+- The Guardian's last check before an approved container restart or snapshot rollback now reads the failed probes again and the pause state together and judges the stand-downs first, so Genesis recovering or pausing during either read stops the action. The update.lock hold is also checked when no approval check is supplied.
