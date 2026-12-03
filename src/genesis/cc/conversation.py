@@ -791,7 +791,7 @@ class ConversationLoop:
                 # the degraded contingency path. None → fall through to contingency.
                 roster_reply = await self._try_roster_failover(
                     invocation, session=session, channel=channel,
-                    model=model, effort=effort, prompt_text=prompt_text,
+                    model=model, effort=effort, prompt_text=prompt_text, refusal=e,
                 )
                 if isinstance(roster_reply, _Unreplayable):
                     # The peer truncated AFTER doing work. Tool-less contingency
@@ -1259,7 +1259,7 @@ class ConversationLoop:
                     roster_reply = await self._try_roster_failover(
                         invocation, session=session, channel=channel,
                         model=model, effort=effort, prompt_text=prompt_text,
-                        on_event=_failover_tracked, streamed=streamed,
+                        on_event=_failover_tracked, streamed=streamed, refusal=e,
                     )
                     if isinstance(roster_reply, _Unreplayable):
                         # The peer truncated AFTER doing work. Tool-less contingency
@@ -1760,6 +1760,7 @@ class ConversationLoop:
         prompt_text: str,
         on_event: Callable[[StreamEvent], Awaitable[None]] | None = None,
         streamed: dict | None = None,
+        refusal: BaseException | None = None,
     ) -> str | _Unreplayable | None:
         """STICKY conversation failover.
 
@@ -2048,7 +2049,10 @@ class ConversationLoop:
                 # Success on this peer. Record the account-wide flag + this session's
                 # sticky peer session (only with a real session id, else continuity
                 # can't resume). Home identity in cc_sessions stays on Claude.
-                transitioned = fallback_state.enter(home, peer_name, "rate_limit")
+                from genesis.cc import fallback_recovery
+
+                refused = fallback_recovery.refusal_detail(refusal)  # never raises
+                transitioned = fallback_state.enter(home, peer_name, refused["cause"])
                 await _remember_peer_session(output)
                 # Keep the session fresh. Cost + triage are intentionally NOT recorded
                 # for failover turns: CC's cost_usd is bogus for routed models, and
@@ -2059,10 +2063,13 @@ class ConversationLoop:
                 except Exception:
                     logger.debug("activity update on failover failed", exc_info=True)
                 if transitioned:
+                    await fallback_recovery.note_fallback_entered(home, peer_name, refused)
                     await self._fire_fallback_alert(
                         topic="cc_fallback_switch",
                         context=(
-                            f"<b>CC failover</b>\n\n{home} is rate-limited — replies "
+                            f"<b>CC failover</b>\n\n{home} "
+                            f"{fallback_recovery.cause_phrase(refused['cause'])}"
+                            f"{fallback_recovery.reset_suffix(refused['reset_at'])} — replies "
                             f"are now running on <b>{peer_name}</b> with full tools. "
                             f"Genesis returns to {home} automatically on recovery."
                         ),
