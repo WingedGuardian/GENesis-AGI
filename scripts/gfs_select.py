@@ -7,8 +7,8 @@ and prints the subset to DELETE (one per line). Keeps the newest snapshot per da
 overall is ALWAYS kept — restore.sh selects the latest COMPLETE snapshot, so it must never be
 pruned. An unparseable line is never emitted for deletion (fail-safe keep).
 
-Stdlib only; pure selection (no filesystem, no network). backup.sh feeds it the COMPLETE
-stamps and deletes exactly what it prints.
+Pure selection using the standard library. The scheduled backup retains dates
+during transcript migration and currently does not invoke this selector.
 """
 
 from __future__ import annotations
