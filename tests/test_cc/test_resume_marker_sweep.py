@@ -93,10 +93,10 @@ def _config(monkeypatch):
     monkeypatch.setattr(sweep, "claude_pid_dead", lambda pid, row: True)
 
 
-async def sweep_run(db, router, folder, settings, mode="live"):
+async def sweep_run(db, router, folder, settings, mode="live", now=NOW):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(judges, "_call", router)
-        return await sweep.run_sweep(db, mode=mode, folder=folder, now=NOW, settings_path=settings)
+        return await sweep.run_sweep(db, mode=mode, folder=folder, now=now, settings_path=settings)
 
 
 # ── candidacy ────────────────────────────────────────────────────────────────
@@ -179,6 +179,7 @@ async def test_only_sessions_to_judge_get_a_full_read_and_the_rest_wait(
     write(folder, SID + "16", entries())
     write(folder, SID + "17", entries())
     monkeypatch.setattr(config, "load_config", lambda: {**config.DEFAULTS, "max_judged_per_run": 1})
+    monkeypatch.setattr(sweep, "scan_key", lambda name, now: name)  # this test needs name order
     summary = await sweep_run(db, Router(judge="NOT_DONE"), folder, settings)
     assert summary["skipped"]["agent_named"] == 1 and summary["deferred"] == 1
     assert (await resume_marks.get(db, SID + "15"))["veto"] == "named"
@@ -404,3 +405,53 @@ async def test_write_mark_refuses_a_session_with_an_open_ledger_row(db, folder):
     before = path.read_bytes()
     assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "ledger_open"
     assert path.read_bytes() == before
+
+
+class _FailsOn(Router):
+    """A transport whose calls fail for one session's transcript and answer for the rest."""
+
+    def __init__(self, marker):
+        super().__init__(judge="NOT_DONE")
+        self.marker = marker
+
+    async def __call__(self, site, model, prompt, parser):
+        if self.marker in prompt:
+            self.calls.append(site)
+            return None, None, "call failed: always"
+        return await super().__call__(site, model, prompt, parser)
+
+
+async def test_a_session_that_always_fails_cannot_starve_the_rest(
+    db, folder, settings, monkeypatch
+):
+    bad, good = SID + "80", SID + "81"
+    rows = entries()
+    rows[1] = {**rows[1], "message": {"role": "user", "content": "ALWAYS-FAILS"}}
+    write(folder, bad, rows)
+    write(folder, good, entries())
+    monkeypatch.setattr(config, "load_config", lambda: {**config.DEFAULTS, "max_judged_per_run": 1})
+    # Find a day on which the bad session sorts first, and a later one on which it does not.
+    days = [NOW + timedelta(days=n) for n in range(30)]
+    first_bad = next(
+        d for d in days if sweep.scan_key(bad + ".jsonl", d) < sweep.scan_key(good + ".jsonl", d)
+    )
+    later_good = next(
+        d
+        for d in days
+        if d > first_bad and sweep.scan_key(good + ".jsonl", d) < sweep.scan_key(bad + ".jsonl", d)
+    )
+    summary = await sweep_run(
+        db, _FailsOn("ALWAYS-FAILS"), folder, settings, mode="dry", now=first_bad
+    )
+    assert (
+        summary["failed"] == 1
+        and summary["deferred"] == 1
+        and await resume_marks.get(db, good) is None
+    )
+    summary = await sweep_run(
+        db, _FailsOn("ALWAYS-FAILS"), folder, settings, mode="dry", now=later_good
+    )
+    assert (await resume_marks.get(db, good))[
+        "verdict"
+    ] == "NOT_DONE"  # reached despite the failure
+    assert await resume_marks.get(db, bad) is None  # FAILED stays unstored and retryable

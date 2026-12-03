@@ -77,7 +77,9 @@ touching the transcript. Just before writing, the open-ledger veto is applied
 again. At most two sessions
 are judged at once and 25 per run (`max_judged_per_run`); the rest wait for
 the next run, so the first mornings on an install with a long history work
-through the backlog a little at a time. Each judged stage's verdict (never its
+through the backlog a little at a time. Transcripts are taken in a different
+order each day, so a session whose judging keeps failing cannot hold the same
+slots every morning. Each judged stage's verdict (never its
 reason) is recorded for the neural monitor.
 
 **Writing.** Just before writing, the sweep checks liveness again and that

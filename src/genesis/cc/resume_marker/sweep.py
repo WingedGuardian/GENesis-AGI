@@ -78,6 +78,17 @@ def prompt_hash() -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def scan_key(name: str, now: datetime) -> str:
+    """The order transcripts are triaged in, a fresh permutation each UTC day.
+
+    The per-run cap fills during triage and a failed judgement is never stored,
+    so a fixed order would hand the same capped slots to the same failing
+    sessions every morning and starve the rest. Judged sessions are cached and
+    leave the pool, so the backlog still clears at the cap's rate.
+    """
+    return hashlib.sha256(f"{now.astimezone(UTC).date()}:{name}".encode()).hexdigest()
+
+
 def context_hash(ctx: dict) -> str:
     """Hash of the charter and ledger the judges read (from :func:`session_context`).
 
@@ -378,7 +389,7 @@ async def run_sweep(
     to_write: list[tuple[str, Path, dict]] = []
     to_strip: list[tuple[str, Path]] = []
 
-    for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+    for entry in sorted(os.scandir(folder), key=lambda e: scan_key(e.name, now)):
         if not entry.name.endswith(".jsonl"):
             continue
         sid, path = entry.name[: -len(".jsonl")], Path(entry.path)
