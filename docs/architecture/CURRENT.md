@@ -1056,6 +1056,15 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   branch as its own change with its own review, together with the effects
   tracking it needs and the provider-refusal classification redesign (a closed
   allowlist rather than per-case exclusions).
+- **A fallback records WHY home was unavailable, durably** (#5286). The refusing
+  exception maps to a cause word (`rate_limit`, `overloaded`, `quota`, `credit`,
+  `unknown`; `cc/fallback_recovery.refusal_cause`), which `fallback_state` stores
+  as its `reason`. Entering a fallback emits `cc.fallback_entered` (home, peer,
+  cause, limit kind, reset time) and recovery emits `cc.fallback_recovered` (home,
+  peer, cause, duration), both persisted to `events`; the switch notices name the
+  cause and the reset in the user's timezone. On the managed path the exception is
+  gone by the time the fallback is reported, so the home attempt in the receipt's
+  `provider_attempts` carries the cause; an older receipt reads `unknown`.
 - **`StreamEvent.from_raw` is lossless on the live stream surface** — CC's
   `stream-json` emits ONE content block per `assistant` line, so the
   first-recognized-block parse drops nothing. MEASURED 2026-09-04 against CC

@@ -296,6 +296,27 @@ async def test_streaming_failover_when_nothing_streamed(loop, invoker):
 
 
 @pytest.mark.asyncio
+async def test_streaming_failover_records_the_refusal_cause(loop, invoker):
+    """#5286: the streaming call site passes the refusing exception too."""
+    calls = {"n": 0}
+
+    async def _stream(inv, on_event=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise CCQuotaExhaustedError("usage limit")  # home, nothing streamed
+        if on_event:
+            await on_event(StreamEvent(event_type="text", text="GLM streamed"))
+        return _output(text="GLM streamed", session_id="glm-2")
+
+    invoker.run_streaming = AsyncMock(side_effect=_stream)
+    await loop.handle_message_streaming(
+        "hi", user_id="u1", channel=ChannelType.TERMINAL, on_event=AsyncMock(),
+    )
+    assert fallback_state.read().reason == "quota"
+    assert "claude is out of quota" in loop._fire_fallback_alert.call_args.kwargs["context"]
+
+
+@pytest.mark.asyncio
 async def test_recovery_clears_state_and_alerts(loop, invoker, monkeypatch):
     # Pre-existing fallback → a successful HOME turn clears it + fires recovery ALERT.
     # Recovery now routes through the shared helper (foreground/background/probe all
@@ -1731,3 +1752,86 @@ async def test_a_resume_the_loop_drops_announces_a_session_opened(
     inv = invoker.run_streaming.await_args.args[0]
     assert (inv.resume_session_id is None) is drop_resume
     assert ("session_opened" in seen) is drop_resume
+
+
+@pytest.mark.asyncio
+async def test_failover_records_the_cause_and_shows_the_reset_in_the_user_timezone(
+    loop, invoker, monkeypatch,
+):
+    """#5286: the switch notice and the durable event carry the real cause and reset."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from genesis.runtime import GenesisRuntime
+
+    bus = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus)))
+    monkeypatch.setattr("genesis.env.user_timezone", lambda: "Asia/Tokyo")
+    invoker.run = AsyncMock(side_effect=[
+        CCRateLimitError("limit", raw_text="You've hit your limit · resets in 2h 30m"),
+        _output(text="GLM reply", session_id="glm-1"),
+    ])
+
+    await loop.handle_message("hi", user_id="u1", channel=ChannelType.TERMINAL)
+
+    (entered,) = [c for c in bus.emit.await_args_list if c.args[2] == "cc.fallback_entered"]
+    assert entered.kwargs["cause"] == "rate_limit"
+    assert entered.kwargs["home"] == "claude" and entered.kwargs["peer"] == "glm-5.2"
+    reset = datetime.fromisoformat(entered.kwargs["reset_at"])
+    shown = reset.astimezone(ZoneInfo("Asia/Tokyo")).strftime("%-I:%M %p %Z")
+    context = loop._fire_fallback_alert.call_args.kwargs["context"]
+    assert "claude is rate-limited" in context
+    assert shown in context
+    assert fallback_state.read().reason == "rate_limit"
+
+
+@pytest.mark.asyncio
+async def test_the_reset_is_measured_from_the_refusal_not_the_end_of_the_peer_turn(
+    loop, invoker, monkeypatch,
+):
+    """#5286 review: a slow peer turn must not push a relative reset later."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from genesis.cc import fallback_recovery
+    from genesis.runtime import GenesisRuntime
+
+    refused_at = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+    clock = [refused_at]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0] if tz is None else clock[0].astimezone(tz)
+
+    monkeypatch.setattr(fallback_recovery, "datetime", _Clock)
+    bus = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus)))
+    calls = []
+
+    async def _run(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise CCRateLimitError("limit", raw_text="You've hit your limit · resets in 45m")
+        clock[0] = refused_at + timedelta(minutes=30)  # the peer turn takes 30 minutes
+        return _output(text="GLM reply", session_id="glm-1")
+
+    invoker.run = AsyncMock(side_effect=_run)
+
+    await loop.handle_message("hi", user_id="u1", channel=ChannelType.TERMINAL)
+
+    (entered,) = [c for c in bus.emit.await_args_list if c.args[2] == "cc.fallback_entered"]
+    assert datetime.fromisoformat(entered.kwargs["reset_at"]) == refused_at + timedelta(minutes=45)
+
+
+@pytest.mark.asyncio
+async def test_failover_after_a_quota_refusal_names_quota(loop, invoker):
+    invoker.run = AsyncMock(side_effect=[
+        CCQuotaExhaustedError("usage limit"), _output(text="GLM reply", session_id="glm-1"),
+    ])
+
+    await loop.handle_message("hi", user_id="u1", channel=ChannelType.TERMINAL)
+
+    assert fallback_state.read().reason == "quota"
+    assert "claude is out of quota" in loop._fire_fallback_alert.call_args.kwargs["context"]
