@@ -370,6 +370,33 @@ def redact_credentials(content: str) -> tuple[str, list[str]]:
     return content, found
 
 
+# Wider than the location detectors above, for text leaving this machine: a user
+# directory keeps no part of its user name, and private addresses beyond RFC 1918
+# (loopback, carrier-grade NAT as used by Tailscale, IPv6 unique-local, *.ts.net
+# names) are replaced too, as is an email address. The detectors keep their own
+# (narrower) shapes, which other callers rely on.
+_LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("email", re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")),
+    ("home_path", re.compile(r"(?:/home/|/Users/)[^/\s'\"`]+|/root\b|~/\.genesis\b")),
+    ("home_path", re.compile(r"(?i)\b[A-Z]:\\Users\\[^\\\s'\"]+")),
+    ("private_host", re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.ts\.net\b")),
+    ("private_ip", re.compile(r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
+    ("private_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    ("private_ip", re.compile(r"(?i)\bfd[0-9a-f]{2}:[0-9a-f:]*[0-9a-f]\b")),
+)
+
+
+def redact_locations(content: str) -> str:
+    """Replace private locations and email addresses with ``[location:<kind>]``,
+    for text headed off this machine: every ``LOCATION_FINDINGS`` shape plus the
+    wider ``_LEAVING_LOCATIONS`` set."""
+    for name, pattern in _LEAVING_LOCATIONS:
+        content = pattern.sub(f"[location:{name}]", content)
+    for name in sorted(LOCATION_FINDINGS):
+        content = _DETECTORS[name].sub(f"[location:{name}]", content)
+    return content
+
+
 def _cut_assignments(content: str) -> tuple[str, list[str]]:
     """Cut each flagged assignment from its match to the end of its last line."""
     spans: list[tuple[int, int, str]] = []

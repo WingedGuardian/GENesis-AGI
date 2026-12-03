@@ -760,3 +760,29 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
         scan_outbound(clean + _NVAPI)
     with pytest.raises(AssertionError, match="per-shape redactor ran"):
         output_scanner.redact_credentials(clean + _NVAPI)
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("/home/alice.smith/proj", "/proj"),
+        ("/home/alice-b/x", "/x"),
+        ("C:\\Users\\Alice\\d", "\\d"),
+        ("100.101.102.103", ""),
+        ("127.0.0.1:8080", ":8080"),
+        ("box.tail1234.ts.net", ""),
+        ("mail a.b@example.com now", "mail  now"),
+    ],
+)
+def test_redact_locations_leaves_no_user_name_or_private_address(text, kept):
+    from genesis.security.output_scanner import redact_locations
+
+    out = redact_locations(text)
+    assert "[location:" in out and out.replace(out[out.index("[") : out.index("]") + 1], "") == kept
+
+
+def test_redact_locations_keeps_ordinary_numbers():
+    from genesis.security.output_scanner import redact_locations
+
+    text = "PR #5303, version 1.13.0, public 1.2.3.4"
+    assert redact_locations(text) == text
