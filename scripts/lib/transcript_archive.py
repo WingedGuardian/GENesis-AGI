@@ -399,11 +399,16 @@ def backup(root, destination, scratch, password, project=None):
             raise ValueError("project must be one directory name")
         if root.is_symlink() or not root.is_dir():
             raise ValueError("source root is missing or a symlink")
-        discovery_root = root / project if project is not None else root
-        if project is not None and not discovery_root.exists() and not discovery_root.is_symlink():
-            discovered = ()  # no transcripts yet in the selected project
+        if project is None:
+            discovered = sources(root)
         else:
-            discovered = sources(discovery_root, recursive=project is None)
+            discovery_root = root / project
+            try:
+                discovery_root.lstat()
+            except FileNotFoundError:
+                discovered = ()  # no transcripts yet in the selected project
+            else:
+                discovered = sources(discovery_root, recursive=False)
         for source in discovered:
             relative = source.relative_to(root).as_posix()
             if project is not None and (

@@ -80,6 +80,11 @@ incomplete. Other selected components continue through their normal recovery.
 
 This reader delivery keeps capture on the existing format. New-format capture
 and persistent analytics settings recovery arrive in dependent changes.
+The standalone transcript capture helper accepts an absent directory for an
+explicitly selected project as an empty input. Other project inspection errors,
+symlinks, and non-directory entries report an incomplete capture. The required
+source root must exist as a directory.
+
 Reserved analytics dataset archives are reported unavailable until their
 settings-aware decoder is installed. For recovery runtime requirements and
 credential handling, see

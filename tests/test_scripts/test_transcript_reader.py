@@ -1,5 +1,6 @@
 """Portable source archives preserve provenance and refuse unsafe payloads."""
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -526,6 +527,26 @@ def capture_set(tmp_path, monkeypatch):
     monkeypatch.setenv("GNUPGHOME", str(gpg))
     (root / "a.jsonl").write_text("{}\n")
     return root, destination, scratch
+
+@pytest.mark.parametrize("error", [errno.ENOTDIR, errno.ELOOP])
+def test_capture_reports_optional_project_inspection_error(capture_set, monkeypatch, capsys, error):
+    root, destination, scratch = capture_set
+    project = root / "selected"
+    project.mkdir()
+
+    def fail_project_stat(inspect):
+        def wrapped(path, *args, **kwargs):
+            if path in (project, str(project)):
+                raise OSError(error, "project inspection failed")
+            return inspect(path, *args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(os, "stat", fail_project_stat(os.stat))
+    monkeypatch.setattr(os, "lstat", fail_project_stat(os.lstat))
+    assert archive.backup(root, destination, scratch, b"testpass", project=project.name)
+    assert "project inspection failed" in capsys.readouterr().err
+
 
 @pytest.mark.parametrize("failure", ["wrong-key", "literal"])
 def test_archive_crypto_preserves_native_errors_and_rejects_exit_zero(capture_set, monkeypatch, failure):

@@ -5820,7 +5820,9 @@ logger or unrelated exceptions with copied text and no provenance.
   transcript bytes targeting the same path collapse across legacy and v2 formats.
   A matching v2 capture supplies its source timestamp. Distinct decoded copies
   require an explicit encoding choice.
-  Reader support precedes new-format capture;
+  The standalone transcript capture helper reports an incomplete capture if
+  inspection of a selected project fails. A missing optional project is an
+  empty input. Reader support precedes new-format capture;
   persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),
   `process_lock` (the reason bare `python -m genesis serve` blocks systemd),
