@@ -5143,7 +5143,8 @@ verified: 9a95483a8e7f 2026-10-09
   no key means Legacy mode and no call. Provider trouble returns a
   `DecisionFailure` (`unavailable`, `auth`, `malformed`, `internal`), never an
   exception; answers that do not fit the spec are listed as malformed, never
-  guessed. The three `ruling_*` sites (memory spec PR 3a) are declared for the
+  guessed. `record_usage` writes one `cost_events` row per request (tokens,
+  price unknown) and never raises. The three `ruling_*` sites (memory spec PR 3a) are declared for the
   ruling judge. NO RUNTIME CALLER yet: the judge lands in the next PR. (This
   bullet was written with the change on branch feat/decision-client-typesafe,
   2026-12-02; the entry stamp above is older and covers the rest.)
