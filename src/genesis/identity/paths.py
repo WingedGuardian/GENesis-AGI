@@ -37,7 +37,9 @@ POLICY = {
 }
 
 REPLACE_MARKER = "<!-- genesis: replace -->"
-_LAYER_SEPARATOR = "\n\n---\n\n"
+#: A line that is this once stripped separates two blocks (two steering rules).
+SEPARATOR = "---"
+_LAYER_SEPARATOR = f"\n\n{SEPARATOR}\n\n"
 
 
 def sources(name: str, identity_dir: Path) -> list[Path]:
@@ -141,12 +143,43 @@ def read_identity(name: str, identity_dir: Path) -> str | None:
         return None
     if POLICY.get(name) != LAYER or found[-1].name == name:
         return _read_text(found[0])
+    return compose(name, *read_layers(name, identity_dir))
+
+
+def read_layers(name: str, identity_dir: Path) -> tuple[str | None, str | None]:
+    """The (shipped, local) texts of a LAYER *name*, read as ``read_identity``
+    reads them, so ``compose(name, *read_layers(...))`` is its resolved text.
+
+    None means that file is absent. Under a replace layer the shipped file is
+    never opened (it may be unreadable, and its text is not in force) and reads
+    as "" when present. Read errors propagate, as in ``read_identity``.
+    """
+    if POLICY.get(name) != LAYER:
+        raise ValueError(f"{name} has no local layer")
+    found = sources(name, identity_dir)
+    shipped = bool(found) and found[0].name == name
+    if not found or found[-1].name == name:
+        return (_read_text(found[0]) if shipped else None), None
     local = _read_text(found[-1])
-    # Under a replace layer the shipped file is never opened: it may be
-    # unreadable, and its text is not in force.
-    replace = is_replace(local)
-    default = None if len(found) == 1 else ("" if replace else _read_text(found[0]))
-    return compose(name, default, local)
+    if not shipped:
+        return None, local
+    return ("" if is_replace(local) else _read_text(found[0])), local
+
+
+def split_blocks(text: str) -> list[str]:
+    """*text* cut at every separator line: a line that is SEPARATOR once stripped,
+    the rule the resolver's layer join uses too. The first block is whatever
+    precedes the first separator (a preamble, or a hand-written file's text)."""
+    blocks: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.strip() == SEPARATOR:
+            blocks.append("\n".join(current))
+            current = []
+        else:
+            current.append(line)
+    blocks.append("\n".join(current))
+    return blocks
 
 
 def _replace_note(name: str) -> str:
@@ -176,7 +209,7 @@ def compose(name: str, default: str | None, local: str | None) -> str | None:
     # a nested list item) keeps that indentation.
     body = re.sub(r"\A(?:[ \t]*\n)+", "", local).rstrip()
     # A local file that already opens with the separator needs no second one.
-    sep = "\n\n" if body.partition("\n")[0].strip() == "---" else _LAYER_SEPARATOR
+    sep = "\n\n" if body.partition("\n")[0].strip() == SEPARATOR else _LAYER_SEPARATOR
     return default.rstrip() + sep + body + "\n"
 
 
