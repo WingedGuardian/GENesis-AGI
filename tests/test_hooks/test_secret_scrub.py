@@ -1279,3 +1279,17 @@ class TestLabelIsColon:
     def test_password_is_colon_does_not_cross_newline(self):
         out = s.scrub("password is:\npassword: hunter2here")
         assert "hunter2here" not in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :", "is: "])
+    def test_token_is_colon_then_next_label_same_line(self, sep):
+        out = s.scrub(f"api_key {sep} secret_access_key: abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :"])
+    def test_password_is_colon_then_next_label_same_line(self, sep):
+        out = s.scrub(f"password {sep} password: hunter2here")
+        assert "hunter2here" not in out
+
+    def test_token_is_colon_then_equals_label_same_line(self):
+        out = s.scrub("api_key is: password=hunter2here")
+        assert "hunter2here" not in out

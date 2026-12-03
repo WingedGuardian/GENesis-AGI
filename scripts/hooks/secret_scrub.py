@@ -270,10 +270,17 @@ _TOKEN_LABEL = (  # noqa: S105 - credential label regex, not a value
     r"secret[_\s-]?access[_\s-]?key|secret[_\s-]?key|auth[_\s-]?token|"
     r"refresh[_\s-]?token|api[_\s-]?secret|private[_\s-]?key)"
 )
+# After ``is:`` the value must not be another credential label that has its own
+# assignment (``api_key is: secret_access_key: <value>``): consuming that label
+# as the value would hide the real secret from the later match.
+_NOT_NEXT_LABEL = (
+    r"(?!(?:" + _TOKEN_LABEL + r"|(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin))"
+    r"\s*(?:is[ \t]*:|[:=]))"
+)
 _CREDENTIAL_TOKEN_PATTERN = re.compile(
     # (?<![A-Za-z]) (not \b) so an underscore-joined prefix still matches, e.g.
     # the ``aws_secret_access_key`` form used in ~/.aws/credentials.
-    _TOKEN_LABEL + r"\s*(?:is[ \t]*:[ \t]*|is\s+|[:=]\s*)(?P<token>[A-Za-z0-9_\-\./+]{16,})",
+    _TOKEN_LABEL + r"\s*(?:is[ \t]*:[ \t]*" + _NOT_NEXT_LABEL + r"|is\s+|[:=]\s*)(?P<token>[A-Za-z0-9_\-\./+]{16,})",
     re.IGNORECASE,
 )
 
@@ -322,7 +329,7 @@ _BEARER_VALUE_PATTERN = re.compile(
 # e.g. the ``DB_PASSWORD`` form has no word boundary between ``_`` and ``P``.
 _PASSWORD_LABEL = r"(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin)"  # noqa: S105
 _SINGLE_CREDENTIAL_PATTERN = re.compile(
-    _PASSWORD_LABEL + r"\s*(?:is[ \t]*:[ \t]*|is\s+|[:=]\s*)"
+    _PASSWORD_LABEL + r"\s*(?:is[ \t]*:[ \t]*" + _NOT_NEXT_LABEL + r"|is\s+|[:=]\s*)"
     r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]{4,})",
     re.IGNORECASE,
 )
