@@ -1409,12 +1409,48 @@ _bootstrap_etc_failed() {
 # --- Journal size cap ---
 echo "--- Capping systemd journal size ---"
 JOURNALD_DROP_IN="/etc/systemd/journald.conf.d/genesis-size-cap.conf"
-genesis_etc_put "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' "" dropin
+# The cap is 2% of the filesystem that holds the journal, rounded down to a
+# multiple of 64 MiB, then held between 200 and 1024 MiB. MEASURED (#5284): a busy
+# install writes about 130 MB of journal a day, so 200 MB held only ~35 hours.
+# 2% reaches ~72 hours from a ~22 GiB filesystem up; smaller disks keep the 200
+# floor (owner ruling), and 1024 bounds the largest. The 64 step keeps small size
+# drift from rewriting the drop-in on every run.
+_journal_size=""
+for _journal_path in /var/log/journal /var/log; do
+    _journal_size=$(df --output=size -B1 "$_journal_path" 2>/dev/null | tail -n 1) || _journal_size=""
+    _journal_size=${_journal_size//[[:space:]]/}
+    [[ "$_journal_size" =~ ^[0-9]+$ ]] && break
+    _journal_size=""
+done
+if [ -n "$_journal_size" ]; then
+    # shellcheck disable=SC2017  # deliberate order: whole MiB, then 2%, then floor to the 64 step
+    JOURNAL_CAP_MB=$(( 10#$_journal_size / 1048576 * 2 / 100 / 64 * 64 ))  # 10#: never octal
+    if [ "$JOURNAL_CAP_MB" -lt 200 ]; then JOURNAL_CAP_MB=200; fi
+    if [ "$JOURNAL_CAP_MB" -gt 1024 ]; then JOURNAL_CAP_MB=1024; fi
+else
+    JOURNAL_CAP_MB=200
+    echo "  Note: could not read the journal filesystem size; using the 200MB floor"
+fi
+JOURNALD_CONTENT=$'[Journal]\nSystemMaxUse='"${JOURNAL_CAP_MB}M"
+# A drop-in still holding the earlier, unstamped Genesis content is Genesis's own,
+# not a hand edit: stamp it as that content first (a migration), so the put below
+# replaces it. Same two steps as _memres_install_dropin (lib/memory_resilience.sh).
+_journald_old=$'[Journal]\nSystemMaxUse=200M'
+_journald_snap="$(mktemp)" || _journald_snap=""
+if [ -n "$_journald_snap" ]; then
+    # shellcheck disable=SC2024  # sudo reads the root file; the temp file it writes to is ours
+    sudo cat "$JOURNALD_DROP_IN" > "$_journald_snap" 2>/dev/null || : > "$_journald_snap"
+    if [ -s "$_journald_snap" ] && _genesis_etc_equal "$_journald_snap" "$_journald_old"; then
+        genesis_etc_put "$JOURNALD_DROP_IN" "$_journald_old" "" dropin
+    fi
+    rm -f -- "$_journald_snap"
+fi
+genesis_etc_put "$JOURNALD_DROP_IN" "$JOURNALD_CONTENT" "" dropin
 case "$GENESIS_ETC_RESULT" in
     written|taken)
         sudo systemctl restart systemd-journald 2>/dev/null || true
-        echo "  Journal capped at 200MB (~7 days rolling)" ;;
-    unchanged|migrated) echo "  Journal cap already set (200MB)" ;;
+        echo "  Journal capped at ${JOURNAL_CAP_MB}MB" ;;
+    unchanged|migrated) echo "  Journal cap already set (${JOURNAL_CAP_MB}MB)" ;;
     failed|uninspected) _bootstrap_etc_failed "$JOURNALD_DROP_IN" ;;
     *) ;;  # kept: genesis_etc_put said why
 esac

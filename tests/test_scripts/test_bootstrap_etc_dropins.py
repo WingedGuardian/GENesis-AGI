@@ -61,6 +61,16 @@ esac
 exit 0
 """
 
+# df: the journal cap is derived from the filesystem size, so every test pins it.
+# DF_BYTES is the size df reports (default 5 GiB, which gives the 200M floor);
+# DF_FAIL=1 makes df fail as on a missing path.
+_DF_STUB = """#!/bin/bash
+if [ -n "${DF_FAIL:-}" ]; then echo "df: no such file" >&2; exit 1; fi
+if [ -n "${DF_FAIL_JOURNAL_ONLY:-}" ] && [ "${*: -1}" = /var/log/journal ]; then exit 1; fi
+printf '%9s\\n' 1B-blocks
+printf '%12s\\n' "${DF_BYTES:-5368709120}"
+"""
+
 _SYSTEMCTL_STUB = """#!/bin/bash
 echo "systemctl $*" >> "$CALL_LOG"
 exit 0
@@ -82,7 +92,9 @@ def _block(etc: Path) -> str:
 def _stage(tmp_path: Path) -> dict:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("sudo", _SUDO_STUB), ("sshd", _SSHD_STUB), ("systemctl", _SYSTEMCTL_STUB)):
+    for name, body in (
+        ("sudo", _SUDO_STUB), ("sshd", _SSHD_STUB), ("systemctl", _SYSTEMCTL_STUB), ("df", _DF_STUB),
+    ):
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
     return {
@@ -429,3 +441,102 @@ def test_snapshot_creation_failure_keeps_existing_bytes_without_writing(tmp_path
     assert sshd.read_bytes() == SSHD.encode()
     assert "could not snapshot" in result.stdout
     assert "sshd -t" not in _calls(env) and "restart" not in _calls(env)
+
+
+# --- #5284: the journal cap is 2% of the journal's filesystem, 200M..1024M ---
+
+_GIB = 1024**3
+
+
+def _journald_with(cap: int) -> str:
+    return f"[Journal]\nSystemMaxUse={cap}M\n"
+
+
+@pytest.mark.parametrize(
+    ("gib", "cap"), [(32, 640), (5, 200), (349, 1024)],
+)
+def test_the_cap_follows_the_filesystem_size(tmp_path, gib, cap):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(gib * _GIB)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    journald, _ = _paths(env)
+    assert journald.read_text() == _stamped(_journald_with(cap))
+    assert f"Journal capped at {cap}MB" in result.stdout
+    assert "days" not in result.stdout
+
+
+def test_an_unreadable_size_writes_the_floor_and_says_so(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_FAIL"] = "1"
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    journald, _ = _paths(env)
+    assert journald.read_text() == _stamped(_journald_with(200))
+    assert "could not read the journal filesystem size" in result.stdout
+
+
+def test_an_unstamped_old_drop_in_is_replaced_with_the_new_cap(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    journald.write_text(JOURNALD)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert journald.read_text() == _stamped(_journald_with(640))
+    assert "systemctl restart systemd-journald" in _calls(env)
+
+
+def test_a_hand_edited_journald_drop_in_is_kept_and_named(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    edited = "[Journal]\nSystemMaxUse=3G\n"
+    journald.write_text(edited)
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    assert journald.read_text() == edited
+    assert "was edited by hand" in result.stdout
+    assert "systemctl restart systemd-journald" not in _calls(env)
+
+
+def test_a_second_run_at_the_same_size_touches_nothing(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    _run(env)
+    journald, _ = _paths(env)
+    written = journald.stat().st_mtime_ns
+    Path(env["CALL_LOG"]).write_text("")
+    Path(env["GENESIS_DEPLOY_SUMMARY"]).write_text("")
+    result = _run(env)
+    assert result.returncode == 0
+    assert "Journal cap already set (640MB)" in result.stdout
+    assert "restart" not in _calls(env)
+    assert journald.stat().st_mtime_ns == written  # not re-stamped either
+    assert Path(env["GENESIS_DEPLOY_SUMMARY"]).read_text() == ""
+
+
+def test_a_stamped_200m_drop_in_takes_the_new_cap(tmp_path):
+    """The path every current install takes on its next update."""
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    journald, _ = _paths(env)
+    journald.parent.mkdir(parents=True)
+    journald.write_text(_stamped(JOURNALD))
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert journald.read_text() == _stamped(_journald_with(640))
+    assert "systemctl restart systemd-journald" in _calls(env)
+
+
+def test_the_size_falls_back_to_var_log(tmp_path):
+    env = _stage(tmp_path)
+    env["DF_BYTES"] = str(32 * _GIB)
+    env["DF_FAIL_JOURNAL_ONLY"] = "1"
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    journald, _ = _paths(env)
+    assert journald.read_text() == _stamped(_journald_with(640))
+    assert "could not read" not in result.stdout

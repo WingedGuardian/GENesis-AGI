@@ -25,9 +25,10 @@
 # A supervised update session (GENESIS_UPDATE_TIER=1) never takes one.
 #
 # Not here, on purpose: refusing a whole update over an edited file, as update.sh
-# does for an edited user unit. Each of these files has had one Genesis content
-# version so far, so keeping an edit loses nothing yet. The refusal belongs with
-# the first change to one of these contents; issue #3282 has what it must do.
+# does for an edited user unit. The contents do change now (the journald cap is
+# derived from the disk size, #5284), and an edited file is still kept and named
+# rather than refused, so an install with a hand edit keeps its own value and
+# misses the new one. The refusal is still owed; issue #3282 has what it must do.
 #
 # Callers run it after their own `sudo -n true` gate (or, in bootstrap.sh, with
 # the bare sudo the step always used), so it uses plain `sudo` like they do.
