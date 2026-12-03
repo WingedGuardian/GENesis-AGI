@@ -297,6 +297,7 @@ async def run(
     # and frozen into each slice for the drain's live re-check. If the shield
     # fails, the prior worklist remains available with its original thresholds.
     shield_thresholds: dict[str, Any] | None = None
+    shield_failed = False
     try:
         from genesis.memory import dream_shield
 
@@ -322,7 +323,7 @@ async def run(
             **shield_stats,
         }
     except Exception as exc:
-        incomplete_worklist = True
+        incomplete_worklist = shield_failed = True
         report["errors"].append({"phase": "shield", "error": str(exc)})
         report["shield"] = {"enabled": False, "error": str(exc)}
         logger.warning(
@@ -335,13 +336,36 @@ async def run(
     # run_synthesis_drain (bounded daily slices). This enqueue runs in ALL modes:
     # clustering + worklist maintenance IS the weekly job; the merge decision is
     # gated on the drain side. A complete candidate list is authoritative,
-    # even if it is empty. Later diagnostic phases do not change the list.
-    if incomplete_worklist:
+    # even if it is empty. After an incomplete scan, the prior list is kept
+    # only while it still has pending slices, or when the shield failed (an
+    # unshielded list is unsafe). Otherwise the fresh ranked list is published
+    # and flagged partial, so the drain is not left idle until the next week.
+    # A failed count keeps the prior list. The count runs before the replace
+    # transaction; the daily drain is scheduled hours after the weekly scan.
+    keep_prior = shield_failed
+    if incomplete_worklist and not keep_prior:
+        from genesis.resilience.deferred_work import DeferredWorkQueue
+
+        try:
+            keep_prior = await DeferredWorkQueue(db).count_pending(WORKLIST_WORK_TYPE) > 0
+        except Exception as exc:
+            keep_prior = True
+            report["errors"].append({"phase": "worklist_pending_count", "error": error_summary(exc)})
+            logger.warning(
+                "Dream cycle %s: pending worklist count failed", run_id[:8], exc_info=True,
+            )
+    if incomplete_worklist and keep_prior:
         report["worklist_preserved"] = True
         logger.warning(
             "Dream cycle %s: incomplete candidate scan — keeping prior worklist", run_id[:8],
         )
     else:
+        if incomplete_worklist:
+            report["worklist_partial"] = True
+            logger.warning(
+                "Dream cycle %s: incomplete candidate scan — no pending prior slices, "
+                "publishing the partial worklist", run_id[:8],
+            )
         try:
             worklist = await _persist_worklist(
                 db, all_clusters, weekly_run_id=run_id, cap=WORKLIST_CAP,
@@ -349,6 +373,11 @@ async def run(
             )
             report["worklist_enqueued"] = worklist["enqueued"]
             report["oversize_flagged"] = worklist["oversize_flagged"]
+            if "writer_close_error" in worklist:
+                # The batch committed and is visible; only the writer's close failed.
+                report["errors"].append(
+                    {"phase": "worklist_writer_close", "error": worklist["writer_close_error"]},
+                )
         except Exception as exc:
             report["worklist_enqueued"] = None
             report["errors"].append({"phase": "worklist_persist", "error": str(exc)})
@@ -441,10 +470,11 @@ async def _persist_worklist(
     weekly_run_id: str,
     cap: int = WORKLIST_CAP,
     shield_thresholds: dict[str, Any] | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Persist the top-value clusters as the daily-drain worklist.
 
-    Returns enqueued, oversize-flagged, and superseded counts on success.
+    Returns enqueued, oversize-flagged, and superseded counts on success, plus
+    ``writer_close_error`` when the writer failed to close after its commit.
 
     ``shield_thresholds`` (when set) is frozen into each slice payload as a
     ``shield`` block, so the daily drain re-checks live members against the same
@@ -485,7 +515,7 @@ async def _persist_worklist(
             payload_dict["shield"] = shield_thresholds
         payloads.append(json.dumps(payload_dict))
 
-    superseded = await DeferredWorkQueue(db).replace_worklist(
+    superseded, close_error = await DeferredWorkQueue(db).replace_worklist(
         WORKLIST_WORK_TYPE, priority=MEMORY_OPS, payloads=payloads,
         reason="dream_cycle weekly synthesis worklist",
     )
@@ -496,11 +526,18 @@ async def _persist_worklist(
         "%d oversize flagged",
         weekly_run_id[:8], superseded, enqueued, len(oversize),
     )
-    return {
+    result: dict[str, Any] = {
         "enqueued": enqueued,
         "oversize_flagged": len(oversize),
         "superseded": superseded,
     }
+    if close_error is not None:
+        logger.warning(
+            "Dream cycle %s: worklist committed, but its writer failed to close",
+            weekly_run_id[:8], exc_info=close_error,
+        )
+        result["writer_close_error"] = error_summary(close_error)
+    return result
 
 
 def _rehydrate_cluster(
@@ -851,8 +888,8 @@ async def _cross_wing_scan(
         )
         wing_top[wing] = sorted_pts[:top_n_per_wing]
 
-    # Get vectors for top points
-    all_top_ids = [p["id"] for pts in wing_top.values() for p in pts]
+    # Get vectors for the points used as queries; the last wing is only searched.
+    all_top_ids = [p["id"] for wing in wings[:-1] for p in wing_top[wing]]
     errors: Counter[str] = Counter()
     vectors = await asyncio.to_thread(
         _batch_get_vectors, qdrant, all_top_ids, failures=errors,

@@ -57,11 +57,13 @@ async def replace_worklist(
     entries: Sequence[tuple[str, str, str]],
     reason: str,
     staleness_policy: str,
-) -> int:
+) -> tuple[int, Exception | None]:
     """Replace non-processing rows in one transaction on an owned writer.
 
     Each entry is an ID, a prepared JSON payload, and its queue timestamp.
-    An empty replacement still supersedes the old unclaimed batch.
+    An empty replacement still supersedes the old unclaimed batch. Returns the
+    superseded count and, separately, a close error raised after the commit:
+    the batch is then visible, so it is not reported as a failed write.
     """
     from genesis.db.connection import get_db
     from genesis.db.request_database import _settle
@@ -80,7 +82,8 @@ async def replace_worklist(
     # Close queues behind all submitted statements, including a COMMIT whose
     # waiter was cancelled. It rolls back any transaction still open.
     writer = await get_db(path, existing_only=True, reconnect=False)
-    write_error = None
+    write_error: BaseException | None = None
+    close_error: Exception | None = None
     try:
         async with writer.execute("BEGIN IMMEDIATE"):
             pass
@@ -91,17 +94,18 @@ async def replace_worklist(
                 if inserted.rowcount != len(rows):
                     raise RuntimeError("SQLite did not insert every worklist row")
         await writer.commit()
-        return superseded
     except BaseException as exc:
         write_error = exc
         raise
     finally:
         try:
             await _settle(asyncio.create_task(writer.close()))
-        except Exception as close_error:
+        except Exception as exc:
             if write_error is None:
-                raise
-            write_error.add_note(f"Worklist writer close failed: {close_error!r}")
+                close_error = exc
+            else:
+                write_error.add_note(f"Worklist writer close failed: {exc!r}")
+    return superseded, close_error
 
 
 async def delete_by_work_type(

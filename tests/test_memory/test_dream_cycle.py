@@ -365,6 +365,32 @@ class TestWorklist:
         assert await pending() == prior
 
     @pytest.mark.asyncio
+    async def test_failed_write_then_failed_close_raises_the_write_with_a_note(self, db, monkeypatch):
+        from genesis.db.connection import SerializedConnection
+
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        prior = await db.execute_fetchall("SELECT id FROM deferred_work_queue")
+        await db.execute(
+            """CREATE TRIGGER reject_worklist_slice BEFORE INSERT ON deferred_work_queue
+               BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END""",
+        )
+        await db.commit()
+        close = SerializedConnection.close
+
+        async def close_then_raise(connection):
+            await close(connection)
+            if connection is not db:
+                raise RuntimeError("fixture close failure")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(SerializedConnection, "close", close_then_raise)
+            with pytest.raises(sqlite3.IntegrityError) as raised:
+                await _persist_worklist(db, _clusters_of_sizes(3), weekly_run_id="replacement")
+
+        assert any("fixture close failure" in note for note in raised.value.__notes__)
+        assert await db.execute_fetchall("SELECT id FROM deferred_work_queue") == prior
+
+    @pytest.mark.asyncio
     async def test_cancellation_before_commit_keeps_the_visible_batch(self, db, monkeypatch):
         from genesis.db.connection import SerializedConnection
 
@@ -428,12 +454,13 @@ class TestWorklist:
         )
         try:
             await asyncio.wait_for(committing.wait(), timeout=5)
-            replacement.cancel()
         finally:
+            # Unconditional, so a timeout cannot leave the task to outlive the fixture.
+            replacement.cancel()
             resume.set()
+            (outcome,) = await asyncio.gather(replacement, return_exceptions=True)
 
-        with pytest.raises(asyncio.CancelledError):
-            await replacement
+        assert isinstance(outcome, asyncio.CancelledError)
         rows = await db.execute_fetchall(
             "SELECT json_extract(payload_json, '$.weekly_run_id') FROM deferred_work_queue",
         )
@@ -1945,3 +1972,22 @@ class TestDreamWritesYieldToExplicitSupersede:
         assert await _meta_row(db, cluster[0]["id"]) == {
             "deprecated": 0, "superseded_by": None, "dream_cycle_run_id": None,
         }
+
+
+class TestCrossWingScan:
+    @pytest.mark.asyncio
+    async def test_fetches_vectors_only_for_query_wings(self, db):
+        """The last wing is only searched, so its points never need a vector."""
+        from genesis.memory.dream_cycle import _cross_wing_scan
+
+        buckets = {
+            (wing, "store"): [{"id": f"{wing}-{i}", "payload": {"confidence": 0.9}} for i in range(2)]
+            for wing in ("alpha", "beta", "gamma")
+        }
+        with patch(_BATCH_VEC, return_value={}) as mock_vec, patch(_SEARCH, return_value=[]):
+            findings, errors = await _cross_wing_scan(
+                qdrant=MagicMock(), db=db, buckets=buckets, run_id="run",
+            )
+
+        assert mock_vec.call_args.args[1] == ["alpha-0", "alpha-1", "beta-0", "beta-1"]
+        assert (findings, errors) == ([], {})

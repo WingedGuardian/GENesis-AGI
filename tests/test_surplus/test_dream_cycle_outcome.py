@@ -110,6 +110,7 @@ async def test_only_a_partial_week_skips_the_consecutive_failure_retry(monkeypat
         ("shield", "failed"),
         ("worklist_persist", "failed"),
         ("writer_close", "failed"),
+        ("write_and_close", "failed"),
         ("entity_resolution", "failed"),
     ],
 )
@@ -143,11 +144,11 @@ async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypat
         monkeypatch.setattr(
             "genesis.memory.dream_shield.compute_shield_state", AsyncMock(side_effect=RuntimeError),
         )
-    elif phase in {"worklist_persist", "writer_close"}:
+    elif phase in {"worklist_persist", "writer_close", "write_and_close"}:
         # Keep the tiny cluster, which ties at the activation percentile.
         monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
         monkeypatch.setattr(dream_cycle, "_cluster_bucket", AsyncMock(return_value=[prior_cluster]))
-    if phase == "worklist_persist":
+    if phase in {"worklist_persist", "write_and_close"}:
         await db.execute(
             """CREATE TRIGGER fail_fixture_enqueue BEFORE INSERT ON deferred_work_queue
                BEGIN SELECT RAISE(ABORT, 'fixture enqueue failure'); END""",
@@ -167,7 +168,7 @@ async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypat
             raise RuntimeError("fixture close failure")
 
     with monkeypatch.context() as patcher:
-        if phase == "writer_close":
+        if phase in {"writer_close", "write_and_close"}:
             patcher.setattr(SerializedConnection, "close", close_then_raise)
         await run_dream_cycle()
 
@@ -179,7 +180,9 @@ async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypat
         assert new_queue == ([] if phase == "entity_resolution" else prior_queue)
     health = runtime.job_health["dream_cycle"]
     assert health["last_success"] == first_success
-    reported_phase = "worklist_persist" if phase == "writer_close" else phase
+    reported_phase = {
+        "writer_close": "worklist_writer_close", "write_and_close": "worklist_persist",
+    }.get(phase, phase)
     assert health["last_error"] == f"partial: {reported_phase} ({detail})"
     assert health["consecutive_failures"] == 1
     rows = await db.execute_fetchall(
@@ -189,8 +192,80 @@ async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypat
     assert "weekly clustering, complete" in rows[0][0]
     assert "weekly clustering, partial" in rows[1][0]
     assert ("prior worklist kept" in rows[1][0]) is (phase in {"clustering", "cross_wing", "shield"})
-    if reported_phase == "worklist_persist":
-        assert "worklist publication error" in rows[1][0]
+    assert ("worklist publication error" in rows[1][0]) is (reported_phase == "worklist_persist")
+    if phase == "writer_close":
+        assert "1 enqueued for daily drain" in rows[1][0]
+
+
+@pytest.mark.parametrize(
+    "prior", ["drained", "omitted_vectors", "pending", "shield_failure", "count_failure"],
+)
+async def test_an_incomplete_week_publishes_unless_prior_work_is_pending(file_db, monkeypatch, prior):
+    """A partial scan replaces a drained worklist, never pending work or an unshielded list."""
+    db = file_db
+    points = [
+        SimpleNamespace(id=point_id, payload={"wing": "memory", "room": "store"})
+        for point_id in ("a", "b")
+    ]
+    qdrant = MagicMock()
+    qdrant.scroll.return_value = (points, None)
+    qdrant.retrieve.return_value = [
+        SimpleNamespace(id=point.id, vector=[1.0, 0.0]) for point in points
+    ]
+    runtime = _scheduled_runtime(db, qdrant, monkeypatch)
+    cluster = [
+        {"id": p.id, "wing": "memory", "room": "store", "payload": p.payload} for p in points
+    ]
+    monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
+    await dream_cycle._persist_worklist(db, [cluster], weekly_run_id="previous")
+    if prior != "pending":
+        await db.execute("UPDATE deferred_work_queue SET status = 'completed'")
+        await db.commit()
+    if prior == "omitted_vectors":
+        # A successful lookup that returns no vector for any searched point.
+        qdrant.retrieve.return_value = []
+    else:
+        monkeypatch.setattr(dream_cycle, "_cluster_bucket", AsyncMock(return_value=[cluster]))
+        monkeypatch.setattr(
+            dream_cycle, "_cross_wing_scan",
+            AsyncMock(return_value=([], {"search/TimeoutError": 1})),
+        )
+    if prior == "shield_failure":
+        monkeypatch.setattr(
+            "genesis.memory.dream_shield.compute_shield_state", AsyncMock(side_effect=RuntimeError),
+        )
+    if prior == "count_failure":
+        monkeypatch.setattr(DeferredWorkQueue, "count_pending", AsyncMock(side_effect=RuntimeError))
+
+    await run_dream_cycle()
+
+    rows = await db.execute_fetchall(
+        "SELECT json_extract(payload_json, '$.weekly_run_id') FROM deferred_work_queue "
+        "WHERE status = 'pending'",
+    )
+    pending_runs = [row[0] for row in rows]
+    published = prior in {"drained", "omitted_vectors"}
+    if prior == "drained":
+        assert len(pending_runs) == 1
+        assert pending_runs[0] != "previous"
+    else:
+        # The omitted-vector scan publishes its empty fresh list.
+        assert pending_runs == (["previous"] if prior == "pending" else [])
+    health = runtime.job_health["dream_cycle"]
+    assert health.get("last_success") is None
+    assert health["last_error"].startswith("partial: ")
+    if prior == "omitted_vectors":
+        assert "clustering (2 item error(s))" in health["last_error"]
+    else:
+        assert "cross_wing (1 item error(s))" in health["last_error"]
+    if prior == "count_failure":
+        assert "worklist_pending_count (failed)" in health["last_error"]
+    report = await db.execute_fetchall(
+        "SELECT content FROM observations WHERE type = 'dream_cycle_report'",
+    )
+    assert "weekly clustering, partial" in report[0][0]
+    assert ("partial worklist published" in report[0][0]) is published
+    assert ("prior worklist kept" in report[0][0]) is not published
 
 
 def _scheduled_runtime(db, qdrant, monkeypatch):
@@ -214,22 +289,27 @@ def _scheduled_runtime(db, qdrant, monkeypatch):
     return runtime
 
 
-@pytest.mark.parametrize("failure", ["timeout", "omitted_points", "no_vector"])
-async def test_weekly_failure_leaves_work_for_the_scheduled_daily_drain(file_db, monkeypatch, failure):
+def _memory_qdrant():
     qdrant = QdrantClient(location=":memory:", force_disable_check_same_thread=True)
-    try:
-        collection = dream_cycle.COLLECTION
-        qdrant.create_collection(
-            collection, vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+    qdrant.create_collection(
+        dream_cycle.COLLECTION,
+        vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE),
+    )
+    qdrant.upsert(dream_cycle.COLLECTION, points=[
+        models.PointStruct(
+            id=f"00000000-0000-4000-8000-{point_id:012d}",
+            vector=[1.0, 0.0],
+            payload={"wing": "memory", "room": "store", "content": f"fixture {point_id}"},
         )
-        qdrant.upsert(collection, points=[
-            models.PointStruct(
-                id=f"00000000-0000-4000-8000-{point_id:012d}",
-                vector=[1.0, 0.0],
-                payload={"wing": "memory", "room": "store", "content": f"fixture {point_id}"},
-            )
-            for point_id in (1, 2)
-        ])
+        for point_id in (1, 2)
+    ])
+    return qdrant
+
+
+@pytest.mark.parametrize("failure", ["timeout", "omitted_points"])
+async def test_weekly_failure_leaves_work_for_the_scheduled_daily_drain(file_db, monkeypatch, failure):
+    qdrant = _memory_qdrant()
+    try:
         monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
         monkeypatch.delenv("GENESIS_DREAM_CYCLE_LIVE", raising=False)
         runtime = _scheduled_runtime(file_db, qdrant, monkeypatch)
@@ -240,20 +320,10 @@ async def test_weekly_failure_leaves_work_for_the_scheduled_daily_drain(file_db,
         assert before is not None
         first_success = runtime.job_health["dream_cycle"]["last_success"]
         assert first_success
-        if failure == "no_vector":
-            vectorless = "00000000-0000-4000-8000-000000000003"
-            qdrant.upsert(collection, points=[
-                models.PointStruct(
-                    id=vectorless, vector={}, payload={"wing": "memory", "room": "store"},
-                ),
-            ])
+        with monkeypatch.context() as patcher:
+            timeout = TimeoutError if failure == "timeout" else None
+            patcher.setattr(qdrant, "retrieve", MagicMock(side_effect=timeout, return_value=[]))
             await run_dream_cycle()
-            qdrant.delete(collection, points_selector=[vectorless])
-        else:
-            with monkeypatch.context() as patcher:
-                timeout = TimeoutError if failure == "timeout" else None
-                patcher.setattr(qdrant, "retrieve", MagicMock(side_effect=timeout, return_value=[]))
-                await run_dream_cycle()
         after = await queue.next_pending(work_type=dream_cycle.WORKLIST_WORK_TYPE)
         assert after["id"] == before["id"]
         health = runtime.job_health["dream_cycle"]

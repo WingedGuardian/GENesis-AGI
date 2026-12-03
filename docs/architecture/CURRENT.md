@@ -360,15 +360,24 @@ The scheduled weekly report distinguishes complete, partial and aborted runs.
 Only a complete run advances job health's last success. A failed phase or
 preflight records a bounded problem summary. A discovery exception continues
 through the scheduler's typed failure and reflex path, even after a semantic
-partial result. A discovery, clustering, cross-wing, or shield failure keeps
-the previous worklist available for the daily drain. That includes a missing
-vector in a candidate lookup. A complete candidate scan
-replaces prior unclaimed slices in one SQLite transaction, including when it
-finds zero eligible slices. The commit publishes the entire batch even if the
-caller is cancelled while SQLite is processing it. Pre-commit write failures
-roll back the replacement. Publication errors mark the run partial. The daily
-drain claims still-pending slices before rehydrating them. Already-claimed
-slices can finish or retry. Failures in the later
+partial result. A clustering or cross-wing failure makes the scan
+incomplete. That includes a missing vector for a point a search uses as its
+query; the cross-wing scan fetches vectors only for the wings it queries
+with, not for the last wing, which is only searched. After an incomplete
+scan, the previous worklist is kept only while it still has pending slices.
+Otherwise the fresh value-ranked list is published, and the run and its
+weekly report stay partial. A shield failure always keeps the previous
+worklist, because a fresh list would be unshielded. If the pending-slice
+count itself fails, the previous worklist is kept and the failure is
+recorded. The count is read before the replacement transaction; the daily
+drain is scheduled hours after the weekly scan. A published list replaces prior unclaimed slices in one SQLite
+transaction, including when it has zero eligible slices. The commit publishes
+the entire batch even if the caller is cancelled while SQLite is processing
+it. Pre-commit write failures roll back the replacement and are reported as a
+publication error. A writer close failure after the commit is reported
+separately, with the batch counted as enqueued. Either marks the run partial.
+The daily drain claims still-pending slices before rehydrating them.
+Already-claimed slices can finish or retry. Failures in the later
 maintenance phases affect weekly job health independently of publication.
 
 **Importance shield (Phase 2c)** — `memory/dream_shield.py` +

@@ -117,6 +117,8 @@ async def run_dream_cycle() -> None:
             "worklist publication error, " if enqueued is None
             else f"{enqueued} enqueued for daily drain, "
         )
+        if enqueued is not None and report.get("worklist_partial"):
+            worklist += "partial worklist published, "
 
         # Write observation with the report
         try:

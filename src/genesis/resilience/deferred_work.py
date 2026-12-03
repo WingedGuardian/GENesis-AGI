@@ -275,8 +275,11 @@ class DeferredWorkQueue:
         priority: int,
         payloads: Sequence[str],
         reason: str,
-    ) -> int:
-        """Replace a complete worklist while preserving its claims and order."""
+    ) -> tuple[int, Exception | None]:
+        """Replace a worklist while preserving its claims and order.
+
+        Returns the superseded count and any writer close error after commit.
+        """
         now = self._clock()
         entries = [
             (str(uuid.uuid4()), payload, (now + timedelta(microseconds=rank)).isoformat())
