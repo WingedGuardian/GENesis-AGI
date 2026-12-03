@@ -68,6 +68,16 @@ recorded source timestamp, never the downloaded ciphertext timestamp. The restor
 missing or rejected requested payloads as incomplete. An unfinished run retains
 its private selected workspace for retry.
 
+For verified-generation snapshots, the dated `COMPLETE` marker declares both
+`transcript-pool-format 2` and `transcript-pool-generation <id>` alongside
+`transcript-pool 1`. The authenticated `transcripts/manifest-v2.json.gpg`
+must match that generation, the selected date, and its original host namespace.
+Objects come from `Genesis/<host>/transcript-verified/<id>/objects`.
+The same bindings apply when the backup tree is copied to a different backend.
+The selected workspace stores its verified-format cache by generation.
+An unsupported declaration or mismatched manifest reports transcript recovery
+incomplete. Other selected components continue through their normal recovery.
+
 This reader delivery keeps capture on the existing format. New-format capture
 and persistent analytics settings recovery arrive in dependent changes.
 Reserved analytics dataset archives are reported unavailable until their

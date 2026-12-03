@@ -5174,16 +5174,20 @@ entry: platform-data
 modules: [db, runtime, resilience, observability, security, codebase,
           restore, util, infra_profile, onboarding, hostmetrics, trash, payments,
           env.py, secrets_location.py, _config_overlay.py, caller_context.py, caller_credentials.py]
-verified: 5a3de4eee 2026-11-08
+verified: 0c211772b 2026-11-29
 ```
 
-Scoped verification: the caller identity boundary only. Shared mode refuses
+November 29 verification covers the verified-format transcript recovery in
+`restore/` below.
+
+The November 8 verification at `5a3de4eee` covers the caller identity boundary.
+Shared mode refuses
 process-environment identity through both accessors, including after environment
 drift; validated requests use `caller_context()`. Legacy reads remain raw and
 per-call. This does not requalify the remaining platform/data subsystems or
 activate shared MCP.
 
-A 2026-11-07 verification at the same commit covers the request-ownership
+A 2026-11-07 verification at `5a3de4eee` covers the request-ownership
 prerequisite below; the other platform descriptions retain their individually
 cited verification dates.
 
@@ -5801,10 +5805,13 @@ logger or unrelated exceptions with copied text and no provenance.
   beyond those reset targets; required peer tables must be ordinary tables.
   Guardian snapshot rollback instead warns at its existing action-approval gate
   that approval explicitly reauthorizes saved peers.
-  encrypted `scripts/backup.sh` timer). Recovery pins a selected off-site snapshot across retries,
-  authenticates legacy and v2 transcript archives, and verifies pooled
-  objects before restoring. Pooled SMB downloads retain the backend credential
-  lease until the off-site pull returns; library definitions load before that lease.
+  Recovery pins a selected off-site snapshot across retries, authenticates
+  legacy and v2 transcript archives, and verifies pooled objects before
+  restoring. Verified-format manifests must agree with the selected date,
+  source host and COMPLETE generation. Remote object lookups and the
+  verified cache use that generation's namespace. Pooled SMB downloads retain the
+  backend credential lease until the off-site pull returns; library definitions
+  load before that lease.
   Explicit local directories take precedence over
   off-site configuration; independently identified Tier-1 audit records restore
   additively with separate provenance. Cache entry points validate selected identity
