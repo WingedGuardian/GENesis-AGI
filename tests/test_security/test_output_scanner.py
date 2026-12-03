@@ -760,3 +760,9 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
         scan_outbound(clean + _NVAPI)
     with pytest.raises(AssertionError, match="per-shape redactor ran"):
         output_scanner.redact_credentials(clean + _NVAPI)
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_detects_credential_assignment_is_colon(sep):
+    result = scan_outbound(f"the password {sep} hunter2here")
+    assert "credential_assignment" in result.detected

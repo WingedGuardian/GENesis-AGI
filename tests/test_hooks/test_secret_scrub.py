@@ -1248,3 +1248,24 @@ class TestQuotedKeyCredentials:
     def test_joined_label_lookalikes_are_kept(self, key):
         text = '{"' + key + '": "v1"}'
         assert s.scrub(text) == text
+
+
+class TestLabelIsColon:
+    """``label is: value`` / ``label is : value`` must be cut like ``label is value``."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "the password is: hunter2here",
+            "the password is : hunter2here",
+        ],
+    )
+    def test_password_arm_cuts_is_colon(self, text):
+        out = s.scrub(text)
+        assert "hunter2here" not in out
+        assert R in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :"])
+    def test_token_arm_cuts_is_colon(self, sep):
+        out = s.scrub(f"the api_key {sep} abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
