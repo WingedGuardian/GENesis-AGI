@@ -493,3 +493,14 @@ def test_emails_and_wider_private_locations_never_leave(egress):
     )
     for leaked in ("a.b@example.com", "alice.smith", "bob", "tail1234", "100.101", "fd00:abcd"):
         assert leaked not in out
+
+
+async def test_an_unreadable_haiku_reply_uses_no_attempt(db, egress, monkeypatch):
+    async def garbled(prompt, **kw):
+        return {"status": "ok", "stdout": "not json at all", "served_model": "h-x"}
+
+    monkeypatch.setattr("genesis.session_awareness.headless.run_headless_json", garbled)
+    await _candidate(db, "c1")
+    await _judge(db, egress, FakeClient())
+    v = (await _verdicts(db))["c1"]
+    assert (v["stage_jev"], v["stage_haiku"], v["attempts"]) == ("done", "not_run", 0)

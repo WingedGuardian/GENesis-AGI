@@ -10,10 +10,10 @@ resolution) is 3a-3: ``stage_anchor`` stays ``not_run`` until then.
 
 Every send and every model output passes one fail-closed scrub
 (``_Egress.clean``): this install's known secret values, the shared credential
-scrubber (withheld if it cannot load), the credential redactor, location
-placeholders, then a final scan. Text that still looks like a credential is
-never sent; its row is stored as ``skipped_secret`` and re-checked when the
-scrubber or the set of known values changes.
+scrubber (withheld if it cannot load), location and email placeholders, then a
+final scan. Text with any other finding is never sent; its row is stored as
+``skipped_secret`` and re-checked when the scrubber or the set of known secrets
+(by name, never by value) changes.
 
 Runs from ``scripts/ruling_judge_worker.py``, which the Stop hook spawns
 (owner ruling 2026-12-02): one machine-wide lock, up to ``BATCH`` items a run,
@@ -345,6 +345,9 @@ async def _ask_haiku(items: list[dict], egress: _Egress) -> None:
             logger.warning("ruling_judge: Haiku call %s", reply.get("status"))
             continue  # outage: these items wait, no attempt used
         found = parse_sentences(reply["stdout"], set(ids))
+        if not found:  # no readable reply at all: a model-level fault, like an outage
+            logger.warning("ruling_judge: Haiku reply unreadable; items wait")
+            continue
         for rid, item in ids.items():
             v, sentence = item["v"], found.get(rid)
             clean = egress.clean(sentence) if sentence else sentence
