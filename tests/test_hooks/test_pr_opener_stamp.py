@@ -3,7 +3,12 @@
 No network and no gh: the module's one process launcher, ``_run``, is replaced by a
 fake GitHub that stores PR bodies, records every edit into an edit history (newest
 first, as GitHub lists it) and can play a bot that edits a new PR's body. The clock
-is fake too, so the settle wait costs no real time. Repos and ids are synthetic.
+is fake too, so the settle wait costs no real time, and every edit is recorded at the
+fake clock's wall time (``NOW`` plus the time the hook has spent), so the lookup's
+creation window sees when each write landed. Repos and ids are synthetic.
+
+Whenever the hook says "Stamped PR #N with X", ``_run`` checks that
+``pr_opener``'s lookup, run on the fake's body and history, names X too.
 """
 
 from __future__ import annotations
@@ -49,15 +54,21 @@ class _Clock:
 
 class _GitHub:
     """Fake gh. ``bot`` maps a read count to a body edit a bot makes before that read;
-    ``clobber`` makes a bot write back the body it read before our first write."""
+    ``clobber`` makes a bot write back the body it read before our first write;
+    ``history_bot`` is a body edit a bot makes while the edit history is being read."""
 
-    def __init__(self, prs=None, bot=None, clobber=False, fail=None):
+    clock = None  # the fake clock, set per test by the autouse fixture
+    live: list = []  # every fake made in the current test
+
+    def __init__(self, prs=None, bot=None, clobber=False, fail=None, history_bot=None):
         self.prs = prs or {}
         self.reads = 0
         self.writes: list[tuple[str, str]] = []
         self.calls: list[list[str]] = []
         self.bot, self.clobber, self.fail = bot or {}, clobber, fail
+        self.history_bot = history_bot
         self._stale = None
+        self.live.append(self)
 
     def add(self, url, body, author="acme", created=JUST_NOW, history=()):
         self.prs[url] = {"body": body, "author": author, "created": created, "edits": list(history)}
@@ -68,7 +79,9 @@ class _GitHub:
             pr["edits"].append(
                 {"editedAt": pr["created"], "diff": pr["body"], "editor": {"login": pr["author"]}}
             )
-        pr["edits"].insert(0, {"editedAt": "later", "diff": body, "editor": {"login": who}})
+        at = NOW + timedelta(seconds=self.clock.t - _Clock().t)
+        when = at.isoformat().replace("+00:00", "Z")
+        pr["edits"].insert(0, {"editedAt": when, "diff": body, "editor": {"login": who}})
         pr["body"] = body
 
     def __call__(self, argv, timeout):
@@ -79,6 +92,8 @@ class _GitHub:
             return subprocess.CompletedProcess(argv, 1, "", self.fail)
         if argv[1:3] == ["pr", "view"]:
             url = argv[3]
+            if url not in self.prs:  # gh's answer for a PR it cannot read
+                return subprocess.CompletedProcess(argv, 1, "", "not found")
             self.reads += 1
             if self.reads in self.bot:
                 self._edit(url, self.bot[self.reads](self.prs[url]["body"]), "a-bot")
@@ -103,6 +118,8 @@ class _GitHub:
         if argv[1:3] == ["api", "graphql"]:
             num = int(next(a for a in argv if a.startswith("number=")).split("=", 1)[1])
             url = next(u for u in self.prs if u.endswith(f"/pull/{num}"))
+            if self.history_bot:
+                self._edit(url, self.history_bot(self.prs[url]["body"]), "a-bot")
             nodes = self.prs[url]["edits"]
             data = {
                 "data": {
@@ -120,6 +137,8 @@ class _GitHub:
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
     clock = _Clock()
+    monkeypatch.setattr(_GitHub, "clock", clock)
+    monkeypatch.setattr(_GitHub, "live", [])
     monkeypatch.setattr(hook.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(hook.time, "sleep", clock.sleep)
     for k in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
@@ -158,6 +177,7 @@ def _run(
     git_op=None,
     error=None,
     extra=None,
+    duration_ms=4000,
 ):
     monkeypatch.setattr(hook, "_run", gh)
     payload = {
@@ -165,7 +185,7 @@ def _run(
         "tool_name": "Bash",
         "session_id": "ffffffff-x",
         "tool_input": {"command": command},
-        "duration_ms": 4000,
+        "duration_ms": duration_ms,
     }
     if event == "PostToolUse":
         payload["tool_response"] = {
@@ -185,7 +205,20 @@ def _run(
     wrapped = json.loads(out)
     assert "permissionDecision" not in json.dumps(wrapped)
     assert wrapped["hookSpecificOutput"]["hookEventName"] == event
-    return wrapped["hookSpecificOutput"]["additionalContext"]
+    note = wrapped["hookSpecificOutput"]["additionalContext"]
+    _the_lookup_agrees(note)
+    return note
+
+
+def _the_lookup_agrees(note):
+    """A "Stamped" claim is true only if the lookup names the same session."""
+    for num, prefix in re.findall(r"Stamped PR #(\d+) with `Opened-by-session: (\w+)`", note):
+        lookup = hook._lookup()
+        for fake in _GitHub.live:
+            for url, pr in fake.prs.items():
+                if url.endswith(f"/pull/{num}"):
+                    got = lookup.opener(pr["body"], pr["edits"], [], pr["created"])[0]
+                    assert got == prefix, (url, got, prefix)
 
 
 def _created(url=URL):
@@ -405,11 +438,12 @@ def test_a_spent_budget_is_reported_not_overrun(monkeypatch, capsys, _isolated):
     real = gh.__call__
 
     def slow(argv, timeout):
-        _isolated.t += 30  # every call eats 30 s of the 45 s budget
+        _isolated.t += 20  # every call eats 20 s of the 45 s budget
         return real(argv, timeout)
 
     note = _run(monkeypatch, capsys, CREATE, slow, git_op=_created())
-    # The read and the write fit; the re-read does not. The write landed, so the
+    # The two reads (the second right before the write) and the write fit; the
+    # re-read does not. The write landed, so the
     # note says so rather than "could not stamp" (an agent would hand-edit a stale body).
     assert len(gh.writes) == 1
     assert note.startswith("[pr-opener-stamp] Stamped PR #900")
@@ -442,9 +476,6 @@ def test_the_lookup_reads_the_corrected_id_after_a_copied_body_is_fixed(monkeypa
     gh.add(URL, f"copied\n\n{_line('99999999')}\n", created=created)
     _run(monkeypatch, capsys, CREATE, gh, git_op=_created())
     lookup = hook._lookup()
-    for e in gh.prs[URL]["edits"]:  # the fake's "later" stamps: inside the window
-        if e["editedAt"] == "later":
-            e["editedAt"] = (NOW + timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
     assert lookup.opener(gh.prs[URL]["body"], gh.prs[URL]["edits"], [], created)[0] == ME
     gh._edit(URL, "rewritten without the line", "acme")
     gh.prs[URL]["edits"][0]["editedAt"] = (
@@ -758,3 +789,164 @@ def test_a_repair_keeps_a_correction_line_and_restores_the_record(monkeypatch, c
     body = gh.prs[URL]["body"]
     assert CORRECTION in body
     assert hook._lookup().stamped(body) == "11111111"
+
+
+# -- round 1: every write uses the body read right before it -------------------------
+
+
+def test_a_bot_edit_during_the_history_read_survives_the_repair(monkeypatch, capsys):
+    # c4647786870: the repair wrote back the body read BEFORE the history call.
+    gh = _GitHub(history_bot=lambda body: body + "\n\nBOT TEXT\n")
+    _stamped_pr(gh)
+    gh._edit(URL, "rewritten from a local file", "acme")
+    note = _run(monkeypatch, capsys, "gh pr edit 900 --body-file b.md", gh, git_op=_edited())
+    body = gh.prs[URL]["body"]
+    assert "BOT TEXT" in body and hook._lookup().stamped(body) == "11111111"
+    assert "restored" in note
+
+
+def test_a_line_that_arrives_during_the_settle_wait_is_never_replaced(
+    monkeypatch, capsys, tmp_path
+):
+    # c4647786858: found only by URL, and another session stamps it while the hook
+    # waits for a bot. The decision is made on the body read after the wait.
+    _overlay(tmp_path, 'settle_markers: ["<!-- never -->"]\nsettle_wait_s: 10\n')
+    gh = _GitHub(bot={2: lambda body: body + f"\n\n{_line('77777777')}\n"})
+    gh.add(URL, "theirs, not stamped yet")
+    note = _run(monkeypatch, capsys, CREATE, gh, stdout=f"{URL}\n")
+    assert gh.writes == [] and note is None
+    assert hook._lookup().stamped(gh.prs[URL]["body"]) == "77777777"
+
+
+def test_a_repair_never_replaces_a_line_written_after_it(monkeypatch, capsys):
+    # Same class: between the repair's write and its re-read, another writer puts a
+    # different id in. A repair only fills a missing line; it leaves that one.
+    gh = _GitHub(bot={3: lambda body: body.replace(_line("11111111"), _line("66666666"))})
+    _stamped_pr(gh)
+    gh._edit(URL, "rewritten from a local file", "acme")
+    note = _run(monkeypatch, capsys, "gh pr edit 900 --body-file b.md", gh, git_op=_edited())
+    assert len(gh.writes) == 1
+    assert hook._lookup().stamped(gh.prs[URL]["body"]) == "66666666"
+    assert "left in place" in note
+
+
+# -- round 1: a copied line replaced too late for the lookup to count it ------------
+
+
+def test_a_copied_line_past_the_creation_window_is_not_replaced(monkeypatch, capsys):
+    # c4647709305 / c4673032527: `gh pr create --body-file reused.md && <3 min more>`.
+    # A replacement this late is outside the lookup's window, so "Stamped" would be
+    # a claim the lookup never reads. Nothing is written; the note names the fix.
+    gh = _GitHub()
+    created = (NOW - timedelta(seconds=175)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, f"copied\n\n{_line('99999999')}\n", created=created)
+    note = _run(monkeypatch, capsys, CREATE, gh, git_op=_created(), duration_ms=180_000)
+    assert gh.writes == [] and "Stamped" not in note
+    assert f"`Opened-by-session-correction: {ME}`" in note and "99999999" in note
+
+
+def test_a_copied_line_removed_before_the_hook_still_blocks_a_late_stamp(monkeypatch, capsys):
+    # The lookup decides on the body AS CREATED: a copied line a rewrite removed
+    # before the hook ran still names the copied session, so a late append would
+    # be a "Stamped" claim the lookup never reads.
+    gh = _GitHub()
+    created = (NOW - timedelta(seconds=175)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, f"copied\n\n{_line('99999999')}\n", created=created)
+    gh._edit(URL, "fresh body, no line", "acme")
+    note = _run(monkeypatch, capsys, CREATE, gh, git_op=_created(), duration_ms=180_000)
+    assert gh.writes == [] and "Stamped" not in note
+    assert f"`Opened-by-session-correction: {ME}`" in note and "99999999" in note
+
+
+@pytest.mark.parametrize(("age", "stamped"), [(104, True), (106, False)])
+def test_a_copied_line_is_replaced_only_until_the_margin_before_the_window(
+    monkeypatch, capsys, age, stamped
+):
+    # The cutoff is CREATION_WINDOW (120 s) less the 15 s margin: 105 s after the create.
+    gh = _GitHub()
+    created = (NOW - timedelta(seconds=age)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, f"copied\n\n{_line('99999999')}\n", created=created)
+    note = _run(monkeypatch, capsys, CREATE, gh, git_op=_created(), duration_ms=180_000)
+    assert (f"Stamped PR #900 with `{_line()}`" in note) is stamped
+    assert bool(gh.writes) is stamped
+
+
+def test_a_failed_write_over_a_copied_line_asks_for_a_correction_line(monkeypatch, capsys):
+    # By hand, replacing a copied line lands after the window and is not read; a
+    # correction line is.
+    gh = _GitHub()
+    gh.add(URL, f"copied\n\n{_line('99999999')}\n")
+
+    def no_edit(argv, timeout):
+        if argv[1:3] == ["pr", "edit"]:
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        return gh(argv, timeout)
+
+    note = _run(monkeypatch, capsys, CREATE, no_edit, git_op=_created())
+    assert "Could not stamp PR #900" in note
+    assert f"`Opened-by-session-correction: {ME}`" in note
+
+
+def test_a_line_appended_late_still_counts(monkeypatch, capsys):
+    # Only a REPLACEMENT is bound by the window: with no line in the body as
+    # created, the lookup reads the first stamp at any delay.
+    gh = _GitHub()
+    created = (NOW - timedelta(seconds=175)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, "fresh body", created=created)
+    note = _run(monkeypatch, capsys, CREATE, gh, git_op=_created(), duration_ms=180_000)
+    assert f"Stamped PR #900 with `{_line()}`" in note
+
+
+# -- round 1: the URL fallback with more than one candidate --------------------------
+
+
+def test_two_fresh_owned_urls_without_git_operation_stamp_neither(monkeypatch, capsys):
+    # c4647786880: every session on an install is the same account, so ownership
+    # cannot tell this call's PR from another session's.
+    gh = _GitHub()
+    other = URL.replace("900", "901")
+    gh.add(URL, "mine")
+    gh.add(other, "theirs, not stamped yet")
+    note = _run(monkeypatch, capsys, f"{CREATE} && gh pr list", gh, stdout=f"{URL}\n{other}\n")
+    assert gh.writes == []
+    assert URL in note and other in note and "stamped none" in note
+
+
+def test_an_unreadable_url_of_another_repo_does_not_block_the_one_real_create(monkeypatch, capsys):
+    # Not one of this checkout's repositories, so it cannot be this call's PR: the
+    # one fresh, owned PR is stamped, and the unreadable one is named.
+    gh = _GitHub()
+    unreadable = "https://github.com/stranger/project/pull/7"
+    gh.add(URL, "mine")
+    note = _run(monkeypatch, capsys, CREATE, gh, stdout=f"{URL}\n{unreadable}\n")
+    assert hook._lookup().stamped(gh.prs[URL]["body"]) == ME
+    assert f"Could not stamp PR #7 at {unreadable}" in note
+
+
+def test_an_unreadable_url_of_this_checkouts_repo_stamps_none(monkeypatch, capsys):
+    # The unreadable one may be this call's own PR, so the one readable fresh PR may
+    # be another session's: neither is stamped, and the note names both.
+    gh = _GitHub()
+    mine = URL.replace("900", "902")  # gh cannot read it
+    other = URL.replace("900", "901")
+    gh.add(other, "theirs, not stamped yet")
+    note = _run(monkeypatch, capsys, CREATE, gh, stdout=f"{mine}\n{other}\n")
+    assert gh.writes == []
+    assert mine in note and other in note and "stamped none" in note
+
+
+def test_a_failed_history_read_on_the_late_path_asks_for_a_correction_line(monkeypatch, capsys):
+    # Past the cutoff with no line in the body, the hook reads the history to see
+    # what the lookup names; if that read fails, only a correction line is sure to count.
+    gh = _GitHub()
+    created = (NOW - timedelta(seconds=175)).isoformat().replace("+00:00", "Z")
+    gh.add(URL, "fresh body", created=created)
+
+    def no_history(argv, timeout):
+        if argv[1:3] == ["api", "graphql"]:
+            return subprocess.CompletedProcess(argv, 1, "", "boom")
+        return gh(argv, timeout)
+
+    note = _run(monkeypatch, capsys, CREATE, no_history, git_op=_created(), duration_ms=180_000)
+    assert gh.writes == [] and "Could not stamp PR #900" in note
+    assert f"`Opened-by-session-correction: {ME}`" in note

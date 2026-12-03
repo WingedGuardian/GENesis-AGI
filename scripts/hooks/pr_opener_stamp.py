@@ -30,8 +30,11 @@ WHAT TRIGGERS IT
   ``/pull/new/<branch>`` hint has no digits and never matches. Such a URL counts
   only if GitHub says the PR was CREATED during this call (its ``duration_ms``
   plus slack), so a PR an earlier step merely printed is never touched (the rule
-  ``issue_dup_advisory`` uses for issues). PostToolUseFailure is read too: a
-  compound command can fail after its create succeeded.
+  ``issue_dup_advisory`` uses for issues). If more than one such URL is fresh and
+  owned (an unreadable one in this checkout's repositories counts, as it may be
+  this call's), none is stamped and the note names them all: every session on an install
+  is the same account, so ownership cannot tell them apart. PostToolUseFailure is
+  read too: a compound command can fail after its create succeeded.
 - A create started with ``run_in_background`` has not finished when this runs;
   it gets a note saying to add the line by hand, and no stamp.
 
@@ -43,7 +46,13 @@ WHAT IT WILL AND WILL NOT WRITE
 - One line, inserted before the first of the configured ``insert_before``
   markers that starts a line (bot sections a later bot rewrites), else
   appended. A line naming ANOTHER session is replaced with this one at create
-  time (a reused body file).
+  time (a reused body file), only for a create Claude Code recorded, and only
+  while the write still lands inside the lookup's ``CREATION_WINDOW``: later, the
+  lookup would not count it, so nothing is written and the note asks for an
+  ``Opened-by-session-correction`` line by hand. That holds too when the copied
+  line was removed before the hook ran: past the cutoff, the edit history is read
+  once to find what the lookup names. A repair never replaces a line.
+- Every write is built from a read made right before it, never an earlier one.
 - Bots edit a new PR's body within seconds. A read-modify-write in that window
   loses either the line or the bot's text. So when ``settle_markers`` are
   configured, the hook waits (polling every 2 s, at most ``settle_wait_s``)
@@ -71,6 +80,12 @@ WHAT IT CANNOT SEE
   for edits is ``gitOperation`` only).
 - PRs opened outside a Claude Code Bash call: the executor's draft PRs, the
   contribution opener, Devin.
+- An edit that lands between the hook's last read and its write is overwritten:
+  ``gh pr edit --body-file`` replaces the whole body and GitHub has no conditional
+  body update. The re-read checks only this line, never another writer's text.
+- The creation-window cutoff is judged on this host's clock against GitHub's
+  ``createdAt``: a host clock behind GitHub's, or a write slower than the 15 s
+  margin, can still land a replacement past the window the lookup reads.
 """
 
 from __future__ import annotations
@@ -115,6 +130,9 @@ _PAST_SLACK = timedelta(seconds=30)
 _FUTURE_SLACK = timedelta(minutes=2)
 _DEFAULT_DURATION = timedelta(minutes=10)
 _MAX_DURATION = timedelta(days=1)
+#: A copied line is replaced only while the write can still land inside the lookup's
+#: CREATION_WINDOW; this leaves the write itself time to land.
+_LATE_MARGIN = timedelta(seconds=15)
 _DEFAULTS = {"settle_markers": [], "settle_wait_s": 20, "insert_before": []}
 _CONFIG_NAME = "pr_opener_stamp"
 _SELF_ROOT = Path(__file__).resolve().parents[2]
@@ -279,22 +297,56 @@ def _settle(url: str, pr: dict, conf: dict, deadline: float) -> dict:
     return pr
 
 
-def _apply(url: str, prefix: str, conf: dict, deadline: float, lookup, pr: dict) -> str:
-    """Write the line, then re-read once a few seconds later and re-apply it once
-    if a late writer dropped it. Returns "kept" (there at the end), "removed" (a
-    later write dropped it twice) or "unchecked: <why>" (written, but the re-read
-    could not run). Only the first write failing raises."""
-    _write(url, with_line(pr.get("body") or "", prefix, conf["insert_before"], lookup), deadline)
+def _apply(
+    url: str,
+    prefix: str,
+    conf: dict,
+    deadline: float,
+    lookup,
+    may_replace: bool,
+    replace_until: float = float("inf"),
+    recorded=None,
+) -> str:
+    """Read the body and write the line into THAT body, never one read earlier; then
+    re-read a few seconds later and re-apply it once if a late writer dropped it.
+
+    ``may_replace``: whether another session's line may be replaced. Only a create
+    Claude Code's own record confirms may; a repair, and a create found only by its
+    URL, never do. ``replace_until`` (monotonic): the last moment a first write that
+    replaces another line still lands inside the lookup's creation window. Once this
+    hook's line is in, the lookup names it, and a re-apply only restores the body.
+    ``recorded``: called once, only past ``replace_until`` with no line in the body,
+    for the id the lookup names from the edit history (None when it names none).
+
+    Returns "kept" (written, there at the end), "already" (there before any write),
+    "taken: <id>" (another line, left in place), "late: <id>" (a copied line too late
+    to replace), "removed" (a later write dropped it twice) or "unchecked: <why>"
+    (written, but a re-read could not run). Only a failure before the write raises.
+    """
+    wrote = False
     try:
-        for attempt in range(2):
-            if deadline - time.monotonic() > _RECHECK_S + 5:
+        for attempt in range(3):
+            if wrote and deadline - time.monotonic() > _RECHECK_S + 5:
                 time.sleep(_RECHECK_S)
-            now = _read(url, deadline).get("body") or ""
-            if lookup.stamped(now) == prefix:
-                return "kept"
-            if attempt == 0:
-                _write(url, with_line(now, prefix, conf["insert_before"], lookup), deadline)
+            body = _read(url, deadline).get("body") or ""
+            have = lookup.stamped(body)
+            if have == prefix:
+                return "kept" if wrote else "already"
+            if have and not may_replace:
+                return f"taken: {have}"
+            if not wrote and time.monotonic() > replace_until:
+                # The lookup decides on the recorded history, not this body: a copied
+                # line a rewrite already removed still names the copied session.
+                named = have or (recorded() if recorded else None)
+                if named and named != prefix:
+                    return f"late: {named}"
+            if attempt == 2:
+                break
+            _write(url, with_line(body, prefix, conf["insert_before"], lookup), deadline)
+            wrote = True
     except _Unstamped as why:
+        if not wrote:
+            raise
         return f"unchecked: {why}"
     return "removed"
 
@@ -321,22 +373,24 @@ def _call_window(payload: dict) -> timedelta:
     return duration + _PAST_SLACK
 
 
-def _created_now(pr: dict, payload: dict, now: datetime) -> bool:
+def _created(pr: dict) -> datetime | None:
     try:
         created = datetime.fromisoformat(str(pr.get("createdAt")).replace("Z", "+00:00"))
     except ValueError:
-        return False
-    return (
-        created.tzinfo is not None and now - _call_window(payload) <= created <= now + _FUTURE_SLACK
-    )
+        return None
+    return created if created.tzinfo is not None else None
 
 
-def _manual(url: str | None, prefix: str | None, why: str) -> str:
-    line = (
-        f"`Opened-by-session: {prefix}`"
-        if prefix
-        else "an `Opened-by-session: <your session's 8 hex>` line"
-    )
+def _created_now(pr: dict, payload: dict, now: datetime) -> bool:
+    created = _created(pr)
+    return created is not None and now - _call_window(payload) <= created <= now + _FUTURE_SLACK
+
+
+def _manual(url: str | None, prefix: str | None, why: str, correction: bool = False) -> str:
+    """``correction``: the body was opened with another session's line, which the
+    lookup keeps naming whatever replaces it later; only a correction line overrides it."""
+    kind = "Opened-by-session-correction" if correction else "Opened-by-session"
+    line = f"`{kind}: {prefix}`" if prefix else f"an `{kind}: <your session's 8 hex>` line"
     m = _PR_URL.match(url or "")
     target = f"PR #{m['num']} at {url}" if m else (url or "the new PR")
     return (
@@ -372,8 +426,9 @@ def _stamp(
     if not _own(repo, pr, _local(lookup)):
         return None
     current = lookup.stamped(pr.get("body") or "")
+    already = f"[pr-opener-stamp] PR #{num} already carries `Opened-by-session: {prefix}`."
     if current == prefix:
-        return f"[pr-opener-stamp] PR #{num} already carries `Opened-by-session: {prefix}`."
+        return already
     if not fresh:
         # Claude Code's record says "created", GitHub says earlier: never overwrite
         # whatever an older PR already carries.
@@ -382,8 +437,39 @@ def _stamp(
         # Found only as a URL in the output: another session may have opened it
         # in the same window and stamped it already. Never re-attribute that.
         return None
-    pr = _settle(url, pr, conf, deadline)
-    result = _apply(url, prefix, conf, deadline, lookup, pr)
+    # The lookup counts a stamp that replaces a copied line only inside its creation
+    # window; `deadline` was set when `now` was read, so this is that moment, monotonic.
+    cutoff = _created(pr) + lookup.CREATION_WINDOW - _LATE_MARGIN
+    replace_until = deadline - _DEADLINE_S + (cutoff - now).total_seconds()
+
+    def recorded() -> str | None:
+        nodes = _history(repo, num, deadline, lookup)
+        found, source = lookup.opener("", nodes, [], pr.get("createdAt"))
+        return found if source == "history" else None
+
+    try:
+        _settle(url, pr, conf, deadline)
+        result = _apply(url, prefix, conf, deadline, lookup, confirmed, replace_until, recorded)
+    except _Unstamped as why:
+        if current or time.monotonic() > replace_until:
+            # A copied line (or, past the cutoff, possibly one a rewrite removed):
+            # replaced by hand it lands after the window and is not read; a
+            # correction line is read either way.
+            return _manual(url, prefix, str(why), correction=True)
+        raise
+    if result == "already":
+        return already
+    if result.startswith("taken: "):
+        return None  # another session's line arrived meanwhile (an unconfirmed URL only)
+    if result.startswith("late: "):
+        copied = result[len("late: ") :]
+        return (
+            f"[pr-opener-stamp] PR #{num} was opened with `Opened-by-session: {copied}` (a "
+            "copied body), and this call ended too long after the create for a replacement "
+            f"to count, so nothing was written: `{_lookup_cmd(url)}` names {copied}. Add "
+            f"`Opened-by-session-correction: {prefix}` to its body by hand "
+            f"(`gh pr edit {url} --body-file <file>`)."
+        )
     return _outcome(
         url,
         prefix,
@@ -394,10 +480,8 @@ def _stamp(
     )
 
 
-def _heal(url: str, repo: str, num: int, conf: dict, deadline: float, lookup) -> str | None:
-    pr = _read(url, deadline)
-    if not _own(repo, pr, _local(lookup)) or lookup.stamped(pr.get("body") or ""):
-        return None
+def _history(repo: str, num: int, deadline: float, lookup) -> list:
+    """The PR's oldest body versions, as the lookup reads them."""
     owner, name = repo.split("/", 1)
     out = _gh(
         [
@@ -416,13 +500,28 @@ def _heal(url: str, repo: str, num: int, conf: dict, deadline: float, lookup) ->
         "reading the PR's edit history",
     )
     try:
-        nodes = json.loads(out)["data"]["repository"]["pullRequest"]["userContentEdits"]["nodes"]
+        return json.loads(out)["data"]["repository"]["pullRequest"]["userContentEdits"]["nodes"]
     except (ValueError, KeyError, TypeError):
         raise _Unstamped("GitHub's edit history could not be read") from None
+
+
+def _heal(url: str, repo: str, num: int, conf: dict, deadline: float, lookup) -> str | None:
+    pr = _read(url, deadline)
+    if not _own(repo, pr, _local(lookup)) or lookup.stamped(pr.get("body") or ""):
+        return None
+    nodes = _history(repo, num, deadline, lookup)
     original, source = lookup.opener(pr.get("body") or "", nodes, [], pr.get("createdAt"))
     if source != "history" or not original:
         return None  # never stamped: opened before this hook, or outside a session
-    result = _apply(url, original, conf, deadline, lookup, pr)
+    result = _apply(url, original, conf, deadline, lookup, False)
+    if result == "already":
+        return None  # someone else put it back meanwhile
+    if result.startswith("taken: "):
+        return (
+            f"[pr-opener-stamp] PR #{num} now carries `Opened-by-session: "
+            f"{result[len('taken: ') :]}`, written after this hook read it; it was left in "
+            f"place. `{_lookup_cmd(url)}` names the opener from the edit history."
+        )
     return _outcome(
         url,
         original,
@@ -455,6 +554,32 @@ def _git_pr(payload: dict, event: str) -> tuple[str, str, int, str] | None:
     if not m or pr.get("action") not in ("created", "edited"):
         return None
     return pr["action"], m["repo"], int(m["num"]), m["url"]
+
+
+def _candidates(
+    creates: dict, payload: dict, now: datetime, deadline: float, lookup
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """URL-fallback creates that may be this call's (created during it and owned),
+    and apart from them the URLs that could not be checked, with why."""
+    found, unread = [], []
+    for url, (repo, _num, _confirmed) in creates.items():
+        try:
+            pr = _read(url, deadline)
+            if _created_now(pr, payload, now) and _own(repo, pr, _local(lookup)):
+                found.append(url)
+        except _Unstamped as why:
+            unread.append((url, str(why)))
+    return found, unread
+
+
+def _several(urls: list[str], prefix: str | None) -> str:
+    line = f"`Opened-by-session: {prefix}`" if prefix else "an `Opened-by-session` line"
+    return (
+        f"[pr-opener-stamp] This command printed {len(urls)} PR URLs that may have been "
+        f"created during it ({', '.join(urls)}). Claude Code did not record which one it "
+        f"opened, so the hook stamped none. Add {line} by hand to the one this session "
+        f"opened (`gh pr edit <url> --body-file <file>`); `{_lookup_cmd(None)}` reads it."
+    )
 
 
 def _process(payload: dict, now: datetime | None = None) -> None:
@@ -507,6 +632,26 @@ def _process(payload: dict, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     deadline = time.monotonic() + _DEADLINE_S
     notes: list[str] = []
+    if len(creates) > 1 and not any(c for _, _, c in creates.values()):
+        scan = dict(list(creates.items())[:_MAX_PRS])
+        maybe, unread = _candidates(scan, payload, now, deadline, lookup)
+        # An unreadable URL in one of this checkout's repositories may be this call's
+        # own PR; one elsewhere cannot be, so it never blocks the real create.
+        try:
+            local = _local(lookup)
+        except _Unstamped:
+            local = None
+        mine = [u for u, _ in unread if local is None or scan[u][0].casefold() in local]
+        notes += [
+            _manual(u, prefix, f"{why}; if this command opened it")
+            for u, why in unread
+            if u not in mine or not maybe
+        ]
+        if len(maybe) + (len(mine) if maybe else 0) > 1:
+            # Every session on an install is the same account: ownership cannot tell
+            # this call's PR from another session's printed in the same window.
+            notes.append(_several(maybe + mine, prefix))
+        creates = {u: creates[u] for u in maybe} if len(maybe) == 1 and not mine else {}
     for url, (repo, num, confirmed) in list(creates.items())[:_MAX_PRS]:
         try:
             if prefix is None:

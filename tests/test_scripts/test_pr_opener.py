@@ -621,6 +621,23 @@ def test_a_correction_is_authoritative_even_when_the_record_is_unproven(monkeypa
     assert "not proven: the history read was cut" in capsys.readouterr().out
 
 
+def test_a_correction_read_only_from_a_cut_history_is_not_authoritative(monkeypatch, db, capsys):
+    # c4647709094 / c4647786889 / c4673032521: `last:` reads the OLDEST versions, so
+    # a newer correction may sit in the unread ones. One found only in that history
+    # is reported, never as proven.
+    _quiet(monkeypatch, db)
+    body = "x\n\nOpened-by-session: 0d0d0d0d\n"
+    edits = [_edit("t2", body), _edit("t1", body + "Opened-by-session-correction: 2bc87284\n")]
+    _fake_gh(monkeypatch, _view(body, []), _edits([*edits, _edit("t0", body)], total=102))
+    r = po.report(4642, "o/r")
+    assert (r["opener"], r["source"], r["authoritative"]) == ("2bc87284", "corrected", False)
+    assert po.main(["4642", "--repo", "o/r"]) == 0
+    assert "a newer correction may sit in the unread versions" in capsys.readouterr().out
+    # The whole history read: the same correction is proven.
+    _fake_gh(monkeypatch, _view(body, []), _edits([*edits, _edit("t0", body)]))
+    assert po.report(4642, "o/r")["authoritative"] is True
+
+
 def test_an_unread_database_never_prints_no_session_row(monkeypatch, tmp_path, capsys):
     # S2: a missing database is "not read", never "no cc_sessions row".
     monkeypatch.setenv("GENESIS_DB_PATH", str(tmp_path / "absent.db"))

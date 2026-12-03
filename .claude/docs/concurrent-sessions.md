@@ -157,7 +157,9 @@ Attribution is possible but uneven. In rough order of strength:
   the body: it overrides the history (source `corrected`, the recorded stamp still
   shown). It stands until a newer correction line replaces it, even after a rewrite
   drops it, because the lookup reads it from the edit history too. A correction
-  the PR was opened with (copied from another body) never counts. Past the PR's
+  the PR was opened with (copied from another body) never counts. One found only in
+  a history read cut at the oldest 100 versions is reported as not proven
+  (`correction_unproven`), since a newer one may be unread. Past the PR's
   first two minutes, editing or deleting the
   `Opened-by-session` line itself changes nothing, by design.
   The line is written by code, not by the session: `scripts/hooks/pr_opener_stamp.py`

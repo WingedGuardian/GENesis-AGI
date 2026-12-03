@@ -11,9 +11,10 @@ names a session:
    so a later rewrite that drops the line does not undo it (a newer correction
    does). A correction the body GitHub first recorded already carried never counts
    (a body copied from another PR copies its correction too), nor does one in a
-   body that was never edited. It overrides the record below, which is still
-   reported (``recorded_opener``), because the record by design cannot be changed
-   by editing the line it came from;
+   body that was never edited. One read only from a cut history (past the oldest
+   ``EDITS_PAGE`` versions) is not authoritative: a newer one may be unread. It
+   overrides the record below, which is still reported (``recorded_opener``),
+   because the record by design cannot be changed by editing the line it came from;
 1. the body's ``Opened-by-session: <8hex>`` line as GitHub's edit history first
    recorded it: the newest stamped version written within ``CREATION_WINDOW`` of
    the PR's creation (where the stamp hook corrects a copied line), else the
@@ -364,6 +365,11 @@ def report(number: int, repo: str) -> dict:
     )
     # The oldest node is the body as created (`last:` reads the oldest versions).
     fixed = corrected(pr.get("body") or "", history["nodes"])
+    # Found in history, not the current body, with the history cut: a newer
+    # correction may sit in the versions `last:` did not read.
+    fix_unproven = bool(
+        fixed and truncated and corrected(pr.get("body") or "", history["nodes"][-1:]) is None
+    )
     if fixed:
         prefix, source = fixed, "corrected"
     committers: list[str] = []
@@ -405,9 +411,11 @@ def report(number: int, repo: str) -> dict:
         "source": source,
         # Only a stamped line names the opener; a trailer names who wrote the
         # first commit, usually but not always the same session.
-        "authoritative": source == "corrected" or (source in ("body", "history") and not unproven),
+        "authoritative": (source == "corrected" and not fix_unproven)
+        or (source in ("body", "history") and not unproven),
         "recorded_opener": recorded,
         "recorded_unproven": unproven,
+        "correction_unproven": fix_unproven,
         "body_line_now": stamped(pr.get("body") or ""),
         "opener_sessions": opener_rows,
         "commit_sessions": commit_rows,
@@ -470,6 +478,11 @@ def main(argv: list[str] | None = None) -> int:
             was = r["recorded_opener"] or "no session"
             proof = ", not proven: the history read was cut" if r["recorded_unproven"] else ""
             print(f"  (corrected by hand; the recorded stamp named {was}{proof})")
+        if r["correction_unproven"]:
+            print(
+                "  not proven: the correction came from the edit history, which was cut;"
+                " a newer correction may sit in the unread versions"
+            )
         if not r["authoritative"] and r["source"] == "body":
             print("  not proven: the edit history was cut, and an unread version may differ")
         if r["source"] == "history":
