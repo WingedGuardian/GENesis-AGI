@@ -844,6 +844,25 @@ async def test_the_probe_registry_names_every_probe_collect_all_signals_runs(mon
     assert all(callable(getattr(health_signals, fn, None)) for fn in health_signals._PROBES.values())
 
 
+async def test_each_real_probe_stamps_the_name_the_registry_reads_it_by(monkeypatch):
+    """The real probes, their I/O failing (no mock of their results): each
+    SignalResult's name is its registry key, so a probe renamed without the
+    registry would fail here, not keep its failure on every re-read
+    (CodeRabbit 4765735090)."""
+    from unittest.mock import AsyncMock
+
+    from genesis.guardian import health_signals
+
+    monkeypatch.setattr(health_signals, "_run_subprocess", AsyncMock(return_value=(1, "", "no")))
+    monkeypatch.setattr(health_signals, "_http_get_async", AsyncMock(return_value=(500, "")))
+    config = GuardianConfig()
+    config.container_ip = "192.0.2.1"  # RFC 5737: no address detection
+    config.container_name = "no-such-container-for-this-test"
+    for key, fn in health_signals._PROBES.items():
+        result = await getattr(health_signals, fn)(config)
+        assert result.name == key, (fn, result.name)
+
+
 async def test_reread_failed_reads_only_the_failed_probes_again(monkeypatch):
     from genesis.guardian.health_signals import reread_failed
 
