@@ -1520,7 +1520,22 @@ def test_the_head_anchor_is_the_first_check_suite_else_the_commit_time():
             {"createdAt": "2026-11-09T00:00:18Z"},
         ]
     }
-    assert sweep._api_pr(raw, None)["head_anchor_at"] == "2026-11-09T00:00:18Z"
+    # The first suite, less the grace a suite lags the push by.
+    assert sweep._api_pr(raw, None)["head_anchor_at"] == "2026-11-08T23:58:18Z"
+
+
+def test_a_request_posted_before_the_first_check_suite_still_counts():
+    """Push 10:00:00, request 10:00:05, first suite 10:00:18: the request is for
+    this head (review finding: suite time as a hard bound dropped it)."""
+    raw = _pr(1, head=HEAD)
+    raw["commits"]["nodes"][0]["commit"]["checkSuites"] = {
+        "nodes": [{"createdAt": "2026-11-13T10:00:18Z"}]
+    }
+    anchor = sweep._api_pr(raw, None)["head_anchor_at"]
+    text = sweep._codex_state([_ask("2026-11-13T10:00:05Z")], HEAD, anchor, NOW)["text"]
+    assert text.startswith("codex requested 2026-11-13T10:00:05Z"), text
+    old = sweep._codex_state([_ask("2026-11-13T09:50:00Z")], HEAD, anchor, NOW)["text"]
+    assert old == "codex: no comment request at head"
     assert sweep._api_pr(_pr(1), None)["head_anchor_at"] == "2026-11-09T00:00:00Z"
 
 

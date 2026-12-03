@@ -36,6 +36,10 @@ REPORT_BUDGET = 15
 REPORT_MAX_AGE = timedelta(hours=24)
 UNTOUCHED_AGE = timedelta(days=3)
 UNKNOWN_REREAD_DELAY = 5
+# How far before a head's first check suite a Codex request still counts for that
+# head: several times the measured suite lag (18 s), short of a previous head's
+# review cycle, so a request for the head before it is not counted.
+HEAD_ANCHOR_GRACE = timedelta(minutes=2)
 SUBPROCESS_TIMEOUT = 7200
 MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 STATES = {
@@ -315,14 +319,16 @@ def _api_pr(raw: dict, old: dict | None) -> dict:
         errors.append("newest commit date is missing or malformed")
         last_commit = None
     # When the head arrived, for "a Codex request after the head": the first check
-    # suite GitHub created for it (READ: 18 s after the commit time on one PR), else
-    # the commit time, which also counts a request made between commit and push.
+    # suite GitHub created for it, less HEAD_ANCHOR_GRACE, since a suite is created
+    # after the push (READ: 18 s after the commit on one PR) and a request posted
+    # right after the push must still count (review finding). Else the commit time,
+    # which also counts a request made between commit and push.
     suites = commit.get("checkSuites") if isinstance(commit, dict) else None
     suite_times = [
         stamp for node in (suites.get("nodes") if isinstance(suites, dict) else None) or []
         if isinstance(node, dict) and (stamp := _parse_time(node.get("createdAt"))) is not None
     ]
-    head_anchor = _stamp(min(suite_times)) if suite_times else last_commit
+    head_anchor = _stamp(min(suite_times) - HEAD_ANCHOR_GRACE) if suite_times else last_commit
     gate = old.get("gate") if isinstance(old, dict) else None
     if isinstance(gate, dict):
         gate = {**gate, "unreadable": _gate_unreadable(gate)}
