@@ -163,6 +163,7 @@
           fileContent: null,
           fileMode: "text",
           fileWritable: false,
+          fileVersion: null,
           fileDirty: false,
           saving: false,
           sidebarCollapsed: false,
@@ -986,6 +987,7 @@
               this.fileBrowser.path = data.path;
               this.fileBrowser.parent = data.parent;
               this.fileBrowser.entries = data.entries;
+              this._fileSelSeq = (this._fileSelSeq || 0) + 1;
               this.fileBrowser.selectedFile = null;
               this.fileBrowser.fileContent = null;
             }
@@ -993,14 +995,24 @@
           this.fileBrowser.loading = false;
         },
         async openFile(filePath) {
+          // A later open supersedes this one's response. A successful open starts a
+          // new selection generation, so a save sent before it never lands in it,
+          // even for the same path; a failed open leaves the selection (and its
+          // pending save) alone.
+          const seq = this._fileOpenSeq = (this._fileOpenSeq || 0) + 1;
           try {
             const resp = await fetchApi(`/api/genesis/files/read?path=${encodeURIComponent(filePath)}`);
+            if (seq !== this._fileOpenSeq) return;
             if (resp && resp.ok) {
               const data = await resp.json();
+              if (seq !== this._fileOpenSeq) return;
+              this._fileSelSeq = (this._fileSelSeq || 0) + 1;
               this.fileBrowser.selectedFile = data.path;
               this.fileBrowser.fileContent = data.content;
               this.fileBrowser.fileMode = data.mode;
               this.fileBrowser.fileWritable = data.writable;
+              // CONVERSATION/STEERING arrive layered, with a version a save sends back.
+              this.fileBrowser.fileVersion = data.version || null;
               this.fileBrowser.fileDirty = false;
             }
           } catch (e) { console.warn("File read failed:", e); }
@@ -1008,16 +1020,39 @@
         async saveFile() {
           if (!this.fileBrowser.selectedFile) return;
           this.fileBrowser.saving = true;
+          const sent = this.fileBrowser.fileContent;
+          // A response for a file that is no longer open (or was reopened since)
+          // must not touch the one that is.
+          const savedPath = this.fileBrowser.selectedFile;
+          const seq = this._fileSelSeq;
           try {
             const resp = await fetchApi("/api/genesis/files/write", {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ path: this.fileBrowser.selectedFile, content: this.fileBrowser.fileContent }),
+              body: JSON.stringify({
+                path: savedPath,
+                content: sent,
+                version: this.fileBrowser.fileVersion,
+              }),
             });
-            if (resp && resp.ok) { this.fileBrowser.fileDirty = false; }
+            if (resp && resp.ok) {
+              const saved = await resp.json().catch(() => ({}));
+              if (seq !== this._fileSelSeq) {
+                if (saved.warning) alert(saved.warning);
+                return;
+              }
+              if (saved.version) this.fileBrowser.fileVersion = saved.version;
+              // A layered file comes back as it now resolves (a `---` may be added),
+              // unless the user kept typing while the save was in flight.
+              if (this.fileBrowser.fileContent === sent) {
+                this.fileBrowser.fileDirty = false;
+                if (typeof saved.content === "string") this.fileBrowser.fileContent = saved.content;
+              }
+              if (saved.warning) alert(saved.warning);
+            }
             else { const d = await resp.json(); alert(d.error || "Save failed"); }
           } catch (e) { alert("Save failed: " + e.message); }
-          this.fileBrowser.saving = false;
+          finally { this.fileBrowser.saving = false; }
         },
         // Recursively walk dropped directory entries (File and Directory
         // Entries API) into a flat list of { file, relpath }. Folders dropped
