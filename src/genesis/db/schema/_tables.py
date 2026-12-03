@@ -567,7 +567,10 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             -- rows older than the column = not judged, never paged.
             outcome          TEXT,
             outcome_reason   TEXT,
-            outcome_paged_at TEXT
+            outcome_paged_at TEXT,
+            -- tool_use_id of the last tool entry the lesson builder has judged
+            -- (#4807); NULL = not judged yet, judge from the start.
+            lesson_built_through TEXT
         )
     """,
     "inbox_items": """
@@ -1014,7 +1017,8 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             id         TEXT PRIMARY KEY,
             value      TEXT NOT NULL,
             detail     TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            meta       TEXT
         )
     """,
     # Append-only log of the MCP tool calls a labelled client makes (owner-mode
@@ -1495,6 +1499,39 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             rolled_back_at  TEXT
         )
     """,
+    # Owner answers to structured questions (AskUserQuestion), captured from
+    # the transcript by scripts/structured_answers.py. RAW captures, never
+    # rulings: no reader of rulings selects from here. A later judge decides
+    # which become rulings in ego_directives. One row per answered question;
+    # tool_use_id is the id a resumed or forked transcript copy keeps.
+    "ruling_candidates": """
+        CREATE TABLE IF NOT EXISTS ruling_candidates (
+            id             TEXT PRIMARY KEY,
+            tool_use_id    TEXT NOT NULL,
+            question_index INTEGER NOT NULL,
+            session_id     TEXT,
+            entry_uuid     TEXT,
+            asked_at       TEXT,
+            header         TEXT,
+            question       TEXT NOT NULL,
+            options_json   TEXT NOT NULL DEFAULT '[]',
+            multi_select   INTEGER NOT NULL DEFAULT 0,
+            answer         TEXT NOT NULL,
+            chosen_json    TEXT NOT NULL DEFAULT '[]',
+            free_text      TEXT,
+            notes_json     TEXT,
+            anchors_json   TEXT NOT NULL DEFAULT '[]',
+            cwd            TEXT,
+            git_branch     TEXT,
+            cc_version     TEXT,
+            entrypoint     TEXT,
+            redaction      TEXT NOT NULL
+                CHECK (redaction IN ('full', 'patterns_only')),
+            source         TEXT NOT NULL CHECK (source IN ('hook', 'backfill')),
+            captured_at    TEXT NOT NULL,
+            UNIQUE (tool_use_id, question_index)
+        )
+    """,
     "tool_call_outcomes": """
         CREATE TABLE IF NOT EXISTS tool_call_outcomes (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1509,7 +1546,17 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             -- Dedup key for the Stop-hook outcome scanner (#1597). Every row the
             -- scanner writes carries a value; the pre-#1597 rows carry NULL
             -- (SQLite allows multiple NULLs in a UNIQUE index).
-            tool_use_id      TEXT
+            tool_use_id      TEXT,
+            -- Class of a failed call as the transcript writer classified it
+            -- (transcript_analytics.classify, #4722); NULL on success rows, the
+            -- Stop-hook sensor's rows and rows written before the column.
+            error_class      TEXT,
+            -- When the transcript writer inserted the row (#4722). ``timestamp``
+            -- is the call's time; a resumed session backfills old calls, so the
+            -- earliest surviving recorded_at is a conservative lower bound on
+            -- full coverage. No DEFAULT on purpose: writer only; NULL on sensor
+            -- rows (a default would pull the bound back to the sensor's history).
+            recorded_at      TEXT
         )
     """,
     "direct_session_queue": """
@@ -2554,6 +2601,35 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         event       TEXT NOT NULL,
         detail      TEXT,
         created_at  TEXT NOT NULL
+    )
+    """,
+    # /resume done-marker verdicts, one row per judged session. New-Store
+    # justification + retention in migration 20261202192656_resume_marks;
+    # DDL byte-identical to it.
+    "resume_marks": """
+    CREATE TABLE IF NOT EXISTS resume_marks (
+        session_id              TEXT PRIMARY KEY,
+        verdict                 TEXT NOT NULL
+                                  CHECK (verdict IN (
+                                    'MARK','VETO','NOT_DONE','ABSTAIN','REFUTED')),
+        reason                  TEXT,
+        veto                    TEXT,
+        judge_a                 TEXT,
+        judge_a_confidence      TEXT,
+        judge_a_reason          TEXT,
+        judge_a_model           TEXT,
+        judge_b                 TEXT,
+        judge_b_confidence      TEXT,
+        judge_b_reason          TEXT,
+        judge_b_model           TEXT,
+        audit                   TEXT,
+        audit_reason            TEXT,
+        audit_model             TEXT,
+        size_at_judge           INTEGER NOT NULL,
+        last_entry_ts_at_judge  TEXT,
+        judged_at               TEXT NOT NULL,
+        marked_at               TEXT,
+        stripped_seen_at        TEXT
     )
     """,
 }

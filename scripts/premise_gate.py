@@ -24,6 +24,14 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    grandfathered, and bug reports filed through the bug-report form are exempt
    (owner ruling). For both, the label is never ADDED, though a label an issue
    already carries is still removed once its answers are complete.
+   The same event also brings ``summary-missing`` in line: an issue opens with a
+   plain-words summary of what is wrong or wanted, at least ``SUMMARY_MIN_CHARS``
+   of prose before its first section heading (What happens, Expected, Premise
+   checks or Verification; owner 2026-11-20, boundary 2026-12-02). It is added only to an
+   issue created from ``SUMMARY_EPOCH``, never to a bug-form report, and removed
+   once a summary is there. ``sections-missing`` works the same way for the
+   narrative sections (``REQUIRED_SECTIONS``: ``## What happens`` and
+   ``## Expected``, owner 2026-12-01), from ``SECTIONS_EPOCH``.
 2. **Guard.** When ``devin-ready`` is applied to an issue without ALL its
    premise answers (all nine, now that ``FORM_EPOCH`` is set), it is removed and
    a comment names the missing ones. Devin builds a change, so it always needs
@@ -81,6 +89,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
+import plan_doc as _plan_doc  # noqa: E402
 import plan_premise_gate as _plan_gate  # noqa: E402
 from plan_doc import premise_answers, strip_quoted  # noqa: E402
 from plan_premise_gate import _QUESTIONS, _empty, _problem  # noqa: E402
@@ -89,12 +98,40 @@ MISSING_LABEL = "premises-missing"
 #: Answer 2 says ``Stated: nowhere``: nothing states the behaviour the issue asks
 #: for, so it is a proposal, not a fix (``plan_premise_gate.is_proposal``).
 PROPOSAL_LABEL = "proposal"
+#: The body has no summary ahead of its first section heading (``summary_chars``).
+SUMMARY_LABEL = "summary-missing"
+#: An issue opens with a plain-words summary of what is wrong or wanted (owner,
+#: 2026-11-20: "every issue gives a summary of the actual problem first"). The
+#: premise form is supporting material, not the issue: a body that is only the
+#: form leaves out whatever the form has no slot for. 200 is a judgement: of one
+#: week's 272 issues with a premise section, 24 had less before their first heading.
+SUMMARY_MIN_CHARS = 200
+#: Issues created before this are never newly labelled ``summary-missing``.
+SUMMARY_EPOCH = "2026-11-28T00:00:00Z"
+#: The body lacks a narrative section (``missing_sections``).
+SECTIONS_LABEL = "sections-missing"
+#: The narrative sections every issue body carries beside its summary and form
+#: (owner, 2026-12-01: the shape premise-check.md documents is enforced, not
+#: recommended). Each is a heading whose text starts with the name, with prose
+#: under it before the next heading; any heading depth, so the issue form's
+#: rendered ``### What happens`` counts.
+REQUIRED_SECTIONS = ("What happens", "Expected")
+#: Issues created before this are never newly labelled ``sections-missing``.
+SECTIONS_EPOCH = "2026-12-02T00:00:00Z"
 #: The labels this gate adds, created before each add (``apply``).
 _LABEL_DEFS = {
     MISSING_LABEL: ("D93F0B", "Premise answers missing; see .claude/docs/premise-check.md"),
     PROPOSAL_LABEL: (
         "C5DEF5",
         "Nothing states the intended behaviour (Stated: nowhere); see .claude/docs/premise-check.md",
+    ),
+    SUMMARY_LABEL: (
+        "D93F0B",
+        "No summary before the premise section; see .claude/docs/premise-check.md",
+    ),
+    SECTIONS_LABEL: (
+        "D93F0B",
+        "No What happens or Expected section; see .claude/docs/premise-check.md",
     ),
 }
 DEVIN_LABEL = "devin-ready"
@@ -291,6 +328,170 @@ def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:
         plan.remove.append(PROPOSAL_LABEL)
 
 
+#: Each required section's title rule: the name at the start of the heading,
+#: as whole words (so "Expectedly" is not "Expected").
+_SECTION_TITLE = {
+    name: re.compile(r"\s+".join(map(re.escape, name.split())) + r"\b", re.IGNORECASE)
+    for name in REQUIRED_SECTIONS
+}
+
+
+def _heading_kind(tokens, i: int) -> tuple[int, str, str | None] | None:
+    """``(depth, kind, name)`` for a top-level heading at ``tokens[i]``, else None.
+    ``kind`` is ``form`` (the premise or verification section), ``required`` (a
+    ``REQUIRED_SECTIONS`` title, ``name`` set) or ``other``. One classifier for
+    the summary count and the section scan, so they agree where a section ends."""
+    tok = tokens[i]
+    if tok.type != "heading_open" or tok.level != 0:
+        return None
+    depth = int(tok.tag[1:]) if tok.tag[1:].isdigit() else 1
+    title = _plan_doc._visible_text(tokens[i + 1]).strip() if i + 1 < len(tokens) else ""
+    if _plan_doc._PREMISE_TITLE.match(title) or VERIFICATION_TITLE.match(title):
+        return depth, "form", None
+    name = next((n for n in REQUIRED_SECTIONS if _SECTION_TITLE[n].match(title)), None)
+    return depth, ("required" if name else "other"), name
+
+
+def summary_chars(body: str) -> int | None:
+    """Characters of rendered prose before ``body``'s first section heading: a
+    form section (``## Premise checks`` or ``## Verification``) or a required
+    narrative section (``## What happens``, ``## Expected``; owner 2026-12-02,
+    the summary must stand alone), or the whole body when it has none; None
+    without a parser. Headings are not counted, so a ``## Summary`` heading over
+    the paragraph is fine; paragraphs, list items and quotes count as they render."""
+    parsed = _plan_doc._blocks(body or "")
+    if parsed is None:
+        return None
+    _, _, tokens = parsed
+    count = 0
+    for i, tok in enumerate(tokens):
+        if tok.type == "heading_open":
+            kind = _heading_kind(tokens, i)
+            if kind and kind[1] in ("form", "required"):
+                return count
+        elif tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
+            count += len(_plan_doc._rendered_text(tok).strip())
+    return count
+
+
+def summary_short(issue: dict) -> bool:
+    """Whether ``issue`` lacks its summary: fewer than ``SUMMARY_MIN_CHARS`` of
+    prose before its first section heading. A bug-form report is exempt (its Description field is
+    the summary), and an unreadable body is never called short."""
+    body = issue.get("body") or ""
+    if is_bug_form(body):
+        return False
+    chars = summary_chars(body)
+    return chars is not None and chars < SUMMARY_MIN_CHARS
+
+
+def _sync_summary_label(plan: Plan, issue: dict, labels: set[str]) -> None:
+    """Bring ``summary-missing`` in line with the body: added only to an issue
+    created from ``SUMMARY_EPOCH``, removed from any issue once it has one."""
+    short = summary_short(issue)
+    new = (issue.get("created_at") or "") >= SUMMARY_EPOCH
+    if short and new and SUMMARY_LABEL not in labels:
+        plan.add.append(SUMMARY_LABEL)
+    elif not short and SUMMARY_LABEL in labels:
+        plan.remove.append(SUMMARY_LABEL)
+
+
+#: What GitHub writes into an issue-form field left empty; never prose.
+_NO_RESPONSE = "No response"
+
+
+def _section_scan(body: str) -> tuple[set[str], set[str]] | None:
+    """``(present, filled)``: the ``REQUIRED_SECTIONS`` whose heading appears, and
+    those with prose under it; None without a parser. Sections nest: every open
+    required section sits on a stack, a heading pops each open section at the same
+    or a deeper depth, and prose fills every section still open, so a
+    ``### Expected output`` inside ``## What happens`` leaves What happens open.
+    The premise or verification heading closes them all, so the form's answers
+    never count as narrative. Prose is rendered inline text: a code block, an
+    image or an HTML comment alone is not, and neither is GitHub's empty-field
+    placeholder."""
+    parsed = _plan_doc._blocks(body or "")
+    if parsed is None:
+        return None
+    _, _, tokens = parsed
+    present: set[str] = set()
+    filled: set[str] = set()
+    stack: list[tuple[str, int]] = []
+    for i, tok in enumerate(tokens):
+        kind = _heading_kind(tokens, i)
+        if kind:
+            depth, what, name = kind
+            while stack and stack[-1][1] >= depth:
+                stack.pop()
+            if what == "form":
+                stack.clear()
+            elif what == "required" and name:
+                stack.append((name, depth))
+                present.add(name)
+        elif stack and tok.type == "inline" and not (i and tokens[i - 1].type == "heading_open"):
+            text = _plan_doc._rendered_text(tok).strip()
+            if text and text != _NO_RESPONSE:
+                filled.update(n for n, _ in stack)
+    return present, filled
+
+
+def missing_sections(body: str) -> list[str] | None:
+    """The ``REQUIRED_SECTIONS`` that ``body`` lacks (absent, or present with no
+    prose under it), in order, or None without a parser. A bug-form report lacks
+    none (its fields are its shape)."""
+    if is_bug_form(body or ""):
+        return []
+    scan = _section_scan(body)
+    if scan is None:
+        return None
+    return [name for name in REQUIRED_SECTIONS if name not in scan[1]]
+
+
+def sections_short(issue: dict) -> list[str]:
+    """The required sections ``issue`` lacks ([] when complete, a bug-form report,
+    or unreadable: an unparseable body is never called short)."""
+    return missing_sections(issue.get("body") or "") or []
+
+
+def _sync_sections_label(plan: Plan, issue: dict, labels: set[str]) -> None:
+    """Bring ``sections-missing`` in line with the body: added only to an issue
+    created from ``SECTIONS_EPOCH``, removed from any issue once it has them."""
+    short = bool(sections_short(issue))
+    new = (issue.get("created_at") or "") >= SECTIONS_EPOCH
+    if short and new and SECTIONS_LABEL not in labels:
+        plan.add.append(SECTIONS_LABEL)
+    elif not short and SECTIONS_LABEL in labels:
+        plan.remove.append(SECTIONS_LABEL)
+
+
+def sections_message(missing: Sequence[str], body: str = "") -> str:
+    """The fix for a body without its narrative sections, for whoever files it.
+    A section whose heading is there but holds no prose is named as such, so the
+    message never contradicts the heading the author can see."""
+    scan = _section_scan(body) if body else None
+    present = scan[0] if scan else set()
+    absent = [n for n in missing if n not in present]
+    empty = [n for n in missing if n in present]
+    lines = []
+    if absent:
+        names = " and ".join(f"`## {n}`" for n in absent)
+        lines.append(f"The body has no {names} section.")
+    if empty:
+        names = " and ".join(f"`## {n}`" for n in empty)
+        lines.append(
+            f"The {names} {'headings are' if len(empty) > 1 else 'heading is'} there but "
+            "has no sentence under it (a code block, "
+            "image or comment alone does not count; say in words what it shows)."
+        )
+    return (
+        " ".join(lines) + " Every issue carries, in this order: `## Summary`, "
+        "`## What happens` (the behaviour, with the command, output and commit), "
+        "`## Expected` (what should happen instead, and where that is stated), then "
+        '`## Premise checks` (.claude/docs/premise-check.md, "An issue opens with a '
+        'summary").\n'
+    )
+
+
 def paid_build_refusal(body: str) -> tuple[tuple[str, ...], list[int], dict[int, str], bool]:
     """``(questions, missing, why, proposal)``: why a paid build (``devin-ready``)
     is refused on ``body``, if it is. The guard and ``check`` both read this, so
@@ -408,6 +609,8 @@ def decide(event: dict) -> Plan:
             plan.comment = _comment(build_missing, questions, why, note, proposal=proposal)
         _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
         _sync_proposal_label(plan, issue, labels)
+        _sync_summary_label(plan, issue, labels)
+        _sync_sections_label(plan, issue, labels)
         return plan
 
     relabelled_bug = action in ("labeled", "unlabeled") and changed == BUG_LABEL
@@ -415,6 +618,8 @@ def decide(event: dict) -> Plan:
         return plan
     _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
     _sync_proposal_label(plan, issue, labels)
+    _sync_summary_label(plan, issue, labels)
+    _sync_sections_label(plan, issue, labels)
     return plan
 
 

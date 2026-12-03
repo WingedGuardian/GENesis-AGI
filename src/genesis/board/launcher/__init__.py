@@ -479,6 +479,31 @@ async def _launched(tick: _Tick, card: dict, attempt_row: dict | None, **detail)
     )
 
 
+async def _record_launched(
+    tick: _Tick, card: dict, attempt_row: dict | None, **detail
+) -> int | None:
+    """Record the move's builder from its attempt row and, only when this call
+    wrote that row, tell the owner: one path whether the launch was seen at once
+    or settled on a later pass (by the launcher or the watch), so a resume that
+    was skipped is reported either way. None when it was already recorded."""
+    info = (attempt_row or {}).get("detail") or {}
+    resumed, note = bool(info.get("resume")), info.get("fresh_because")
+    row = await _launched(tick, card, attempt_row, resumed=resumed, fresh_because=note, **detail)
+    if row is None:
+        return None
+    number, slot = card["number"], info.get("slot")
+    moved = card.get("moved")
+    late = " (seen late)" if moved is not None and moved < tick.now - _LATE_AFTER else ""
+    how = "resumed its earlier conversation" if resumed else "started"
+    says = f" It starts fresh: {note}." if note else ""
+    await tick.notify(
+        f"Build #{number} {how} in cc-{slot}{late}.{says} It answers through Remote "
+        f"Control as 'build #{number}', or attach to cc-{slot}.",
+        f"launched:{card['key']}",
+    )
+    return row
+
+
 async def _settle(tick: _Tick, card: dict, history: list[dict], sessions: dict) -> str | None:
     """Close out what an earlier attempt left. Returns ``"done"`` when the move
     now has its builder, ``"wait"`` while an attempt is still starting, else None."""
@@ -486,7 +511,7 @@ async def _settle(tick: _Tick, card: dict, history: list[dict], sessions: dict) 
     attempts = _of_key(history, key, "builder_launching")
     if key in sessions.values():
         # Up, with no builder_launched: a restart or a slow unit lost track of it.
-        await _launched(tick, card, attempts[0] if attempts else None, settled=True)
+        await _record_launched(tick, card, attempts[0] if attempts else None, settled=True)
         return "done"
     if not attempts:
         return None
@@ -682,13 +707,19 @@ def _transcript(root: Path, session_id: str) -> Path:
     return Path.home() / ".claude" / "projects" / slug / f"{session_id}.jsonl"
 
 
+#: :func:`_resume_target`'s answer when whether the conversation is still
+#: running cannot be read: the move waits (held) rather than start fresh.
+RESUME_UNREAD = "whether its earlier conversation is still running could not be read"
+
+
 def _resume_target(
     history: list[dict], key: str, root: Path, worktree: Path
 ) -> tuple[str | None, str | None]:
     """``(session id, None)`` to resume the issue's last builder, or ``(None,
-    why it starts fresh)``. Resumable: the newest earlier builder of the issue
-    ended paused or exited (not closed after its PR), its conversation file is
-    still there, and so is its worktree."""
+    why it starts fresh)``, or ``(None, RESUME_UNREAD)`` when whether its
+    conversation still runs cannot be read (the move then waits). Resumable:
+    the newest earlier builder of the issue ended paused or exited (not closed
+    after its PR), its conversation file is still there, and so is its worktree."""
     launched = [
         e
         for e in history
@@ -719,7 +750,10 @@ def _resume_target(
         return None, "its earlier conversation could not be found"
     from genesis.board.builder_watch import session_alive
 
-    if session_alive(session_id):
+    alive = session_alive(session_id)
+    if alive is None:
+        return None, RESUME_UNREAD
+    if alive:
         return None, "its earlier conversation is still running in another process"
     # Resumes of this conversation that struck, under any move. A retry within
     # one move starts fresh after its first; across moves the conversation gets
@@ -823,6 +857,11 @@ async def _launch(tick: _Tick, card: dict, facts: dict, sessions: dict, history)
     )
     slot = _free_slot(sessions, tick.settings["first_slot"])
     session_id, resume_note = _resume_target(history, key, root, worktree)
+    if resume_note is RESUME_UNREAD:
+        # A torn registry read must not cost the conversation: held, retried
+        # next pass, and the owner told once.
+        await _hold(tick, card, "resume:unread", RESUME_UNREAD)
+        return False
     resuming = session_id is not None
     session_id = session_id or str(uuid.uuid4())
     unit = f"{UNIT_PREFIX}{number}-{uuid.uuid4().hex[:8]}"
@@ -866,6 +905,7 @@ async def _launch(tick: _Tick, card: dict, facts: dict, sessions: dict, history)
         slot=slot,
         session_id=session_id,
         resume=resuming,
+        fresh_because=resume_note,
         unit=unit,
         worktree=str(worktree),
         approval_id=request_id,
@@ -927,23 +967,14 @@ async def _launch(tick: _Tick, card: dict, facts: dict, sessions: dict, history)
         logger.warning("builder launcher: tmux read after launch failed", exc_info=True)
         now_sessions = None
     if now_sessions is not None and key in now_sessions.values():
-        await _launched(
-            tick,
-            card,
-            {"detail": {"slot": slot, "session_id": session_id}},
-            rc=rc,
-            resumed=resuming,
-            fresh_because=resume_note,
-        )
+        attempt_detail = {
+            "slot": slot,
+            "session_id": session_id,
+            "resume": resuming,
+            "fresh_because": resume_note,
+        }
+        await _record_launched(tick, card, {"detail": attempt_detail}, rc=rc)
         tick.out["launched"] += 1
-        late = " (seen late)" if card["moved"] < tick.now - _LATE_AFTER else ""
-        how = "resumed its earlier conversation" if resuming else "started"
-        note = f" It starts fresh: {resume_note}." if resume_note else ""
-        await tick.notify(
-            f"Build #{number} {how} in cc-{slot}{late}.{note} It answers through Remote "
-            f"Control as 'build #{number}', or attach to cc-{slot}.",
-            f"launched:{key}",
-        )
         return True
     if now_sessions is None:
         # Unknown whether it came up: it holds a place until the next pass

@@ -28,6 +28,9 @@ from .test_launcher import (  # noqa: F401  (fixtures are used by name)
     world,
 )
 
+#: The real reader, before the ``stops`` fixture replaces it.
+_CONVERSATIONS_OF = builder_watch.conversations_of
+
 
 @pytest.fixture
 def stops(world, monkeypatch, tmp_path):
@@ -64,8 +67,12 @@ def stops(world, monkeypatch, tmp_path):
     monkeypatch.setattr(builder_watch, "pane_pids", pane_pids)
     monkeypatch.setattr(builder_watch, "claude_pids_under", lambda panes: [p + 1 for p in panes])
     monkeypatch.setattr(
-        builder_watch, "conversations_of", lambda pid: state["convo"].get(pid, set())
+        builder_watch, "conversations_of", lambda pid, held=None: state["convo"].get(pid, set())
     )
+    monkeypatch.setattr(builder_watch, "registry_holders", lambda: {})
+    monkeypatch.setattr(builder_watch, "registry_holds", lambda sid: False)
+    monkeypatch.setattr(builder_watch, "start_of", lambda pid: "1")
+    monkeypatch.setattr(builder_watch, "_PENDING_PAUSES", {})
     monkeypatch.setattr(builder_watch, "send_term", lambda pid: state["signalled"].append(pid))
     monkeypatch.setattr(builder_watch, "alive", lambda pid: False)
     monkeypatch.setattr(builder_watch, "STOP_WAIT_S", 1)
@@ -559,7 +566,10 @@ async def test_a_failed_resume_starts_fresh_next_time(db, world, stops, tmp_path
     assert "--resume" in world.launches[0] and "--resume" not in world.launches[1]
 
 
-def test_session_alive_matches_a_claude_holding_the_conversation(tmp_path):
+def test_session_alive_matches_a_claude_holding_the_conversation(tmp_path, monkeypatch):
+    """Claudes with no registry entry yet are read from their command line."""
+    monkeypatch.setattr(builder_watch, "registry_holders", lambda: {})
+    monkeypatch.setattr(builder_watch, "registry_holds", lambda sid: False)
     proc = tmp_path / "proc"
     for pid, comm, cmd in (
         (42, "claude", b"claude\0-r\0sess-x\0"),
@@ -988,7 +998,7 @@ def test_claude_pids_under_lists_the_nearest_claude_first(tmp_path):
     mk(103, 102, "claude", b"claude\0--resume\0s-child\0")
     mk(102, 100, "claude", b"claude\0-r\0s-builder\0")
     assert builder_watch.claude_pids_under([100], proc) == [102, 103]
-    assert builder_watch.conversations_of(102, proc) == {"s-builder"}
+    assert builder_watch.conversations_of(102, {}, proc) == {"s-builder"}
 
 
 def _exec_replies(monkeypatch, replies):
@@ -1074,3 +1084,337 @@ async def test_a_lone_session_that_ended_before_its_stop_is_an_exit_not_a_pause(
     del world.sessions["cc-9"]
     await _run(db, [_moved(card, "Ready")], now=_later(1))
     assert len(await _events(db, "builder_exited")) == 1
+
+
+# ── review round 2 ──────────────────────────────────────────────────────────
+
+
+def _proc(tmp_path):
+    proc = tmp_path / "proc"
+
+    def mk(pid, ppid, comm, cmd, *, stat=True):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        if stat:
+            (d / "stat").write_text(f"{pid} ({comm}) S {ppid} 0 0\n")
+        (d / "comm").write_text(comm + "\n")
+        (d / "cmdline").write_bytes(cmd)
+
+    return proc, mk
+
+
+def test_an_ancestry_walk_that_cannot_finish_is_unknown_not_empty(tmp_path):
+    """c4623505674 / c4673106423: an unreadable parent in the chain could hide
+    the pane's own claude, so nothing under the pane can be named."""
+    proc, mk = _proc(tmp_path)
+    mk(100, 1, "bash", b"bash\0")
+    mk(101, 100, "bash", b"bash\0", stat=False)  # present, stat unreadable
+    mk(102, 101, "claude", b"claude\0")
+    assert builder_watch.claude_pids_under([100], proc) is None
+    # A claude that walks to init without meeting the pane is a real non-match.
+    proc2, mk2 = _proc(tmp_path / "b")
+    mk2(100, 1, "bash", b"bash\0")
+    mk2(200, 1, "claude", b"claude\0")
+    assert builder_watch.claude_pids_under([100], proc2) == []
+    assert builder_watch.claude_pids_under([], proc2) is None
+
+
+async def test_an_unknown_ancestry_refuses_the_pause(db, world, stops, monkeypatch):
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    monkeypatch.setattr(builder_watch, "claude_pids_under", lambda panes: None)
+    await _run(db, [_moved(card, "Ready")])
+    assert stops["signalled"] == [] and stops["killed"] == []
+    assert await _events(db, "builder_paused") == []
+
+
+async def test_a_sibling_that_vanished_with_its_claude_alive_writes_no_pause(
+    db, world, stops, monkeypatch
+):
+    """c4623505682: cc-10 loses tmux while cc-9 is stopped, but its claude
+    lives on. It was named before any stop, so it is stopped too, and while it
+    outlives that no pause is written."""
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    key = await _running(db, world, card, slot=9)
+    world.sessions["cc-10"] = key
+
+    def term(pid):
+        stops["signalled"].append(pid)
+        world.sessions.pop("cc-10", None)
+
+    monkeypatch.setattr(builder_watch, "send_term", term)
+    monkeypatch.setattr(builder_watch, "alive", lambda pid: pid == 5011)
+    monkeypatch.setattr(builder_watch, "send_kill", lambda pid: stops["killed"].append(-pid))
+    monkeypatch.setattr(builder_watch, "KILL_WAIT_S", 1)
+    await _run(db, [_moved(card, "Ready")])
+    assert 5011 in stops["signalled"] and -5011 in stops["killed"]
+    assert await _events(db, "builder_paused") == []
+
+
+async def test_a_reused_pid_is_never_sigkilled(db, world, stops, monkeypatch):
+    """The pid stays in use after SIGTERM, but by another process (new start
+    ticks): the builder's claude is gone, and nothing else is killed."""
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    starts = {5010: "1"}
+
+    def term(pid):
+        stops["signalled"].append(pid)
+        starts[pid] = "2"  # it exited and the pid was taken at once
+
+    kills = []
+    monkeypatch.setattr(builder_watch, "send_term", term)
+    monkeypatch.setattr(builder_watch, "start_of", lambda pid: starts.get(pid))
+    monkeypatch.setattr(builder_watch, "alive", lambda pid: True)
+    monkeypatch.setattr(builder_watch, "send_kill", kills.append)
+    await _run(db, [_moved(card, "Ready")])
+    assert kills == [] and len(await _events(db, "builder_paused")) == 1
+
+
+def _registry(tmp_path, monkeypatch, entries):
+    """A fake Claude Code session registry the watch reads, over a fake /proc."""
+    import json
+
+    from genesis.session_awareness import peer_address as pa
+
+    proc, mk = _proc(tmp_path)
+    (proc / "self" / "ns").mkdir(parents=True)
+    os.symlink("pid:[1]", proc / "self" / "ns" / "pid")
+    machine = tmp_path / "machine-id"
+    machine.write_text("m\n")
+    reg = tmp_path / "sessions"
+    reg.mkdir()
+    for pid, sid, argv in entries:
+        mk(pid, 1, "claude", argv)
+        fields = ["S"] + ["0"] * 18 + ["777"] + ["0"] * 5
+        (proc / str(pid) / "stat").write_text(f"{pid} (claude) " + " ".join(fields) + "\n")
+        obj = {"pid": pid, "sessionId": sid, "procStart": "777", "pidDomain": "linux:m:pid:[1]"}
+        (reg / f"{pid}.json").write_text(json.dumps(obj))
+    monkeypatch.setattr(
+        builder_watch,
+        "registry_holders",
+        lambda: pa.holders(directory=reg, proc_root=proc, machine_id_path=machine),
+    )
+    monkeypatch.setattr(
+        builder_watch,
+        "registry_holds",
+        lambda sid: pa.holders_of(sid, directory=reg, proc_root=proc, machine_id_path=machine),
+    )
+    return proc
+
+
+def test_a_continued_or_cleared_conversation_is_read_from_the_registry(tmp_path, monkeypatch):
+    """c4623505685: ``claude -c`` names no id on its command line, and after
+    ``/clear`` the command line still names the conversation it left."""
+    proc = _registry(
+        tmp_path,
+        monkeypatch,
+        [
+            (42, "sess-continued", b"claude\0-c\0"),
+            (43, "sess-new", b"claude\0--session-id\0sess-old\0"),
+        ],
+    )
+    assert builder_watch.session_alive("sess-continued", proc) is True
+    assert builder_watch.session_alive("sess-new", proc) is True
+    assert builder_watch.session_alive("sess-old", proc) is False
+
+
+def test_an_unreadable_registry_reads_as_unknown(monkeypatch, tmp_path):
+    """Neither alive nor gone: the callers wait on it."""
+    monkeypatch.setattr(builder_watch, "registry_holders", lambda: None)
+    monkeypatch.setattr(builder_watch, "registry_holds", lambda sid: None)
+    assert builder_watch.session_alive("sess-x", tmp_path) is None
+
+
+async def test_a_pause_records_the_conversation_the_registry_names(
+    db, world, stops, tmp_path, monkeypatch
+):
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card, sid="s-reserved")
+    monkeypatch.setattr(builder_watch, "conversations_of", _CONVERSATIONS_OF)
+    monkeypatch.setattr(
+        builder_watch, "registry_holders", lambda: {5010: frozenset({"s-after-clear"})}
+    )
+    await _run(db, [_moved(card, "Ready")])
+    (paused,) = await _events(db, "builder_paused")
+    assert paused["detail"]["session_id"] == "s-after-clear"
+
+
+async def test_an_orphan_whose_stop_raises_does_not_stop_the_pass(db, world, stops, monkeypatch):
+    """c4623505694: a late session whose stop fails every pass must not starve
+    the pause of another builder."""
+    await _arm(db)
+    first = _card(moved=NOW - timedelta(hours=3))
+    key = await _running(db, world, first)
+    pulled = _moved(first, "Ready")
+    await _run(db, [pulled])
+    world.sessions["cc-11"] = key  # a late session of the paused move
+    other = _card("I2", number=8, moved=NOW - timedelta(hours=3))
+    await _running(db, world, other, slot=12)
+    real = builder_watch._stop
+
+    async def stop(idents, k, *a, **kw):
+        if k == key:
+            raise RuntimeError("tmux list-sessions failed")
+        return await real(idents, k, *a, **kw)
+
+    monkeypatch.setattr(builder_watch, "_stop", stop)
+    _, out = await _run(db, [pulled, _moved(other, "Ready")], now=_later(1))
+    paused = {e["detail"]["key"] for e in await _events(db, "builder_paused")}
+    assert _key(other) in paused
+    assert out["watch"]["row_errors"] == 1 and "error" in out["watch"]
+
+
+async def test_a_pause_whose_row_failed_is_written_next_pass_not_read_as_an_exit(
+    db, world, stops, monkeypatch
+):
+    """c4623505703: the stop took, the row write did not (the write lock was
+    lost). The next pass finds the session gone and must still pause."""
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    real = builder_watch._row
+    calls = {"n": 0}
+
+    async def busy(tick, event, *a, **kw):
+        if event == "builder_paused" and not calls["n"]:
+            calls["n"] += 1
+            raise board_crud.WriteBusy("database is locked")
+        return await real(tick, event, *a, **kw)
+
+    monkeypatch.setattr(builder_watch, "_row", busy)
+    pulled = _moved(card, "Ready")
+    await _run(db, [pulled])
+    assert "cc-9" not in world.sessions and await _events(db, "builder_paused") == []
+    rt, _ = await _run(db, [pulled], now=_later(1))
+    assert len(await _events(db, "builder_paused")) == 1
+    assert await _events(db, "builder_exited") == []
+    assert any("is paused" in text for text, _ in rt._outreach_pipeline.sent)
+
+
+async def test_a_skipped_resume_settled_by_the_watch_still_says_why(
+    db, world, stops, tmp_path, monkeypatch
+):
+    """c4623505706: the resume could not happen and the read right after the
+    launch failed; the watch records the launch next pass, with the reason, and
+    tells the owner."""
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card, sid="sess-old")
+    await _run(db, [_moved(card, "Ready")])
+    monkeypatch.setattr(launcher, "_transcript", lambda root, sid: tmp_path / "missing.jsonl")
+    reads = {"failed": False}
+
+    async def flaky():
+        if world.launches and not reads["failed"]:  # the read right after the launch
+            reads["failed"] = True
+            raise RuntimeError("tmux hiccup")
+        return dict(world.sessions)
+
+    monkeypatch.setattr(launcher, "tmux_sessions", flaky)
+    back = _card(card["id"], moved=NOW + timedelta(minutes=2))
+    await _run(db, [back], now=_later(1))
+    assert reads["failed"] and len(world.launches) == 1
+    rt, _ = await _run(db, [back], now=_later(2))
+    row = (await _events(db, "builder_launched"))[-1]
+    assert row["detail"]["key"] == _key(back)
+    assert "could not be found" in (row["detail"].get("fresh_because") or "")
+    assert any("It starts fresh" in text for text, _ in rt._outreach_pipeline.sent)
+
+
+# ── adversarial review of round 2 ───────────────────────────────────────────
+
+
+def test_another_sessions_bad_registry_entry_leaves_this_answer_intact(tmp_path, monkeypatch):
+    """One live claude whose entry cannot be parsed hides only its own
+    conversation: every other one is still answered."""
+    import json
+
+    proc = _registry(tmp_path, monkeypatch, [(42, "sess-held", b"claude\0")])
+    fields = ["S"] + ["0"] * 18 + ["777"] + ["0"] * 5
+    (proc / "43").mkdir()
+    (proc / "43" / "stat").write_text("43 (claude) " + " ".join(fields) + "\n")
+    (proc / "43" / "comm").write_text("claude\n")
+    (proc / "43" / "cmdline").write_bytes(b"claude\0")
+    bad = {"pid": 43, "sessionId": "sess-bad", "procStart": 777, "pidDomain": "linux:m:pid:[1]"}
+    (tmp_path / "sessions" / "43.json").write_text(json.dumps(bad))
+    assert builder_watch.session_alive("sess-held", proc) is True
+    assert builder_watch.session_alive("sess-gone", proc) is False
+    assert builder_watch.session_alive("sess-bad", proc) is None
+
+
+async def test_an_unknown_liveness_is_counted_and_never_an_exit(db, world, stops, monkeypatch):
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    del world.sessions["cc-9"]
+    monkeypatch.setattr(builder_watch, "session_alive", lambda sid: None)
+    _, out = await _run(db, [card])
+    assert out["watch"]["unverified"] == 1 and await _events(db, "builder_exited") == []
+    monkeypatch.setattr(builder_watch, "session_alive", lambda sid: False)
+    await _run(db, [card], now=_later(1))
+    assert len(await _events(db, "builder_exited")) == 1
+
+
+async def test_a_resume_whose_liveness_is_unknown_waits_instead_of_starting_fresh(
+    db, world, stops, tmp_path, monkeypatch
+):
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card, sid="sess-old")
+    await _run(db, [_moved(card, "Ready")])
+    convo = tmp_path / "convo.jsonl"
+    convo.write_text("{}\n")
+    monkeypatch.setattr(launcher, "_transcript", lambda root, sid: convo)
+    (world.root / ".claude" / "worktrees" / "build-7").mkdir(parents=True)
+    back = _card(card["id"], moved=NOW + timedelta(minutes=2))
+    monkeypatch.setattr(builder_watch, "session_alive", lambda sid: None)
+    rt, _ = await _run(db, [back], now=_later(1))
+    assert world.launches == []
+    [held] = await _events(db, "launch_queued")
+    assert held["detail"]["hold"] == "resume:unread"
+    assert any("could not be read" in text for text, _ in rt._outreach_pipeline.sent)
+    monkeypatch.setattr(builder_watch, "session_alive", lambda sid: False)
+    await _run(db, [back], now=_later(2))
+    [argv] = world.launches
+    assert "--resume" in argv and argv[argv.index("--session-id") + 1] == "sess-old"
+
+
+def test_a_signal_refused_for_another_uids_process_does_not_raise(monkeypatch):
+    def refuse(pid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "kill", refuse)
+    assert builder_watch.send_term(4242) is False
+    assert builder_watch.send_kill(4242) is False
+
+
+async def test_a_refused_signal_is_counted_and_the_stop_goes_on(db, world, stops, monkeypatch):
+    """The builder's claude stops; a child run as another uid refuses SIGTERM
+    and then exits. The stop completes and the refusal is counted."""
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    monkeypatch.setattr(builder_watch, "claude_pids_under", lambda panes: [5010, 5099])
+
+    def term(pid):
+        stops["signalled"].append(pid)
+        return pid != 5099
+
+    monkeypatch.setattr(builder_watch, "send_term", term)
+    _, out = await _run(db, [_moved(card, "Ready")])
+    assert stops["signalled"] == [5010, 5099] and out["watch"]["signal_refused"] == 1
+    assert len(await _events(db, "builder_paused")) == 1
+
+
+async def test_a_refused_stop_is_counted(db, world, stops, monkeypatch):
+    await _arm(db)
+    card = _card(moved=NOW - timedelta(hours=3))
+    await _running(db, world, card)
+    monkeypatch.setattr(builder_watch, "claude_pids_under", lambda panes: None)
+    _, out = await _run(db, [_moved(card, "Ready")])
+    assert out["watch"]["stop_refused"] == 1

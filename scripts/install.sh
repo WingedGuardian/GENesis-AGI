@@ -900,6 +900,9 @@ fi
 echo "  [6/$TOTAL_STEPS] Installing Genesis package..."
 
 _genesis_installed=0  # the browser stack step (step 11) needs Genesis importable
+# Shared package guards and timer readiness checks (also used by bootstrap).
+# shellcheck source=lib/venv_setup.sh
+. "$SCRIPT_DIR/lib/venv_setup.sh"
 if [ -d "$VENV_PATH" ]; then
     # The graph engine's hash-pinned wheel, BEFORE the editable install:
     # pyproject.toml declares the same falkordblite pin, and installed first it is
@@ -913,10 +916,6 @@ if [ -d "$VENV_PATH" ]; then
         # Not piped: a pipeline would run it in a subshell and drop its exports.
         falkordb_provision "$VENV_PATH"
     fi
-    # Worktree guard + editable install + import verification — shared with
-    # bootstrap.sh so the guard can't drift between the two entry points.
-    # shellcheck source=lib/venv_setup.sh
-    . "$SCRIPT_DIR/lib/venv_setup.sh"
     _ei_rc=0
     if [ "${FALKORDB_PIP_REFUSED:-}" = "1" ]; then
         # The hash-pinned wheel was refused: the editable install would fetch the
@@ -929,6 +928,8 @@ if [ -d "$VENV_PATH" ]; then
         0)
             echo "    + Genesis installed in editable mode"
             _genesis_installed=1
+            install_transcript_analytics_extra "$REPO_DIR" "$VENV_PATH" \
+                || setup_warn "optional transcript analytics packages could not be installed"
             # The browser packages, after the core and never fatal (see
             # install_browser_extra); their engine and Chromium download in step 11.
             if install_browser_extra "$REPO_DIR" "$VENV_PATH" | sed 's/^/    /'; then
@@ -1482,6 +1483,10 @@ if [ -d "$SYSTEMD_TEMPLATE_DIR" ]; then
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step
         esac
+        if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
+            transcript_analytics_apply_timer "$VENV_PATH" "$REPO_DIR"
+            continue
+        fi
         # A re-run must not turn back on a timer the operator switched off
         # (~/.genesis/config/disabled_timers; lib/managed_units.sh).
         if genesis_timer_opted_out "$timer_name"; then
@@ -1731,6 +1736,7 @@ if [ -f /run/host/container-manager ] || grep -q "lxc" /proc/1/environ 2>/dev/nu
     echo "      incus config set <container> limits.cpu 8"
     echo "      incus config device set <container> root limits.read 190MB"
     echo "      incus config device set <container> root limits.write 90MB"
+    echo "      (the disk limits apply only on physical-device storage, not on device-mapper/LVM, loop-file or md storage)"
 fi
 echo ""
 
@@ -1998,7 +2004,16 @@ fi
 # ══════════════════════════════════════════════════════════════
 echo "  Configuring timezone..."
 
+# shellcheck source=lib/timezone.sh
+. "$SCRIPT_DIR/lib/timezone.sh"
+
 GENESIS_TIMEZONE="${GENESIS_TIMEZONE:-}"
+# genesis.yaml is the authoritative setting (the dashboard writes it). On a re-run
+# after first boot it wins over the deprecated secrets.env value, so the clock is
+# set to the zone Genesis actually uses rather than a stale one.
+if [ -z "$GENESIS_TIMEZONE" ]; then
+    GENESIS_TIMEZONE="$(genesis_config_timezone "$HOME/.genesis/config/genesis.yaml")"
+fi
 if [ -z "$GENESIS_TIMEZONE" ] && [ -f "$SECRETS_FILE" ]; then
     GENESIS_TIMEZONE=$(grep -oP '^USER_TIMEZONE=\K.*' "$SECRETS_FILE" 2>/dev/null || true)
     [ -z "$GENESIS_TIMEZONE" ] && GENESIS_TIMEZONE=$(grep -oP '^GENESIS_TIMEZONE=\K.*' "$SECRETS_FILE" 2>/dev/null || true)
@@ -2015,9 +2030,9 @@ if [ -z "$GENESIS_TIMEZONE" ]; then
     fi
 fi
 if command -v timedatectl &>/dev/null; then
-    sudo timedatectl set-timezone "$GENESIS_TIMEZONE" 2>/dev/null && \
-        echo "    + System timezone set to $GENESIS_TIMEZONE" || \
-        echo "    WARNING: Could not set timezone. Set manually: sudo timedatectl set-timezone $GENESIS_TIMEZONE"
+    apply_system_timezone "$GENESIS_TIMEZONE" "System" sudo || true
+else
+    echo "    WARNING: timedatectl not found; the system timezone was not set to $GENESIS_TIMEZONE."
 fi
 if [ -f "$SECRETS_FILE" ]; then
     # Always update — template ships with USER_TIMEZONE=UTC

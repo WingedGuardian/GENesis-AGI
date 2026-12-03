@@ -138,14 +138,61 @@ jobs:
           done
           systemctl --user show-environment >/dev/null
 
+      # The browser stack step's engine fetch lists releases through
+      # api.github.com, anonymously (60 calls an hour per runner address). Shared
+      # runner addresses run out of that, and the fetch then installs nothing:
+      # 10 of 10 strict failures sampled for #4723 were that 403. A cached engine
+      # is found ready by the provisioner, which then makes no API call. Any older
+      # engine is restored by prefix; a pin bump fetches the new one and saves it
+      # under a new key. Only a save made on main is readable by other PRs (a PR's
+      # own save stays in its scope and serves its reruns), and this workflow runs
+      # on main only by its weekly schedule or a manual dispatch: seed it with a
+      # dispatch on main after changing these steps.
+      - name: Restore the Camoufox engine
+        id: engine-restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/camoufox
+          key: camoufox-engine-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: camoufox-engine-${{ matrix.os }}-
+
       - name: Run installer (non-interactive, strict)
         env:
           GENESIS_INSTALL_STRICT: "1"
-          # No GITHUB_TOKEN here, though the browser stack step's engine fetch lists
-          # releases through api.github.com (anonymous: 60 calls an hour per
-          # address): this job runs the pull request's own code, which must not
-          # read the token (see persist-credentials above).
+          # No GITHUB_TOKEN here: this job runs the pull request's own code, which
+          # must not read the token (see persist-credentials above). The engine
+          # cache above is what keeps the anonymous lookup off the hot path.
         run: ./scripts/install.sh --non-interactive
+
+      # Saves only an engine the installed package's own resolver calls READY, so a
+      # half-written fetch (a cancelled job) is never cached; other version
+      # directories are dropped first, so the cache holds one engine. Keyed on that
+      # engine's directory: an unchanged engine is not saved again, a new one is.
+      # Runs on a failed install too (not a cancelled one), so a good fetch is kept
+      # even when a later step fails.
+      - name: Name the Camoufox engine cache
+        id: engine-key
+        if: ${{ !cancelled() }}
+        run: |
+          py="$GITHUB_WORKSPACE/.venv/bin/python"
+          [ -x "$py" ] || exit 0
+          dir="$("$py" -c 'from genesis.browser import engine
+          s = engine.resolve_camoufox_engine()
+          print(s.path.parent if s.ready and s.path else "")')" || exit 0
+          b="$HOME/.cache/camoufox/browsers"
+          case "$dir" in "$b"/*/*) ;; *) exit 0 ;; esac
+          find "$b" -mindepth 2 -maxdepth 2 -type d ! -path "$dir" -exec rm -r {} +
+          sum="$(printf '%s' "${dir#"$b"/}" | sha256sum | cut -c1-16)"
+          echo "key=camoufox-engine-${{ matrix.os }}-$sum" >> "$GITHUB_OUTPUT"
+
+      - name: Save the Camoufox engine
+        if: >-
+          !cancelled() && steps.engine-key.outputs.key != '' &&
+          steps.engine-key.outputs.key != steps.engine-restore.outputs.cache-matched-key
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/camoufox
+          key: ${{ steps.engine-key.outputs.key }}
 
       - name: Verify install outcome
         run: |
@@ -245,15 +292,26 @@ jobs:
           # above cannot catch that — a unit can be fully substituted and still
           # refuse to start.
           #
-          # The skip rule MIRRORS the installer's own (genesis-backup.timer is
-          # a deliberate setup step it passes over by name) rather than being a
-          # restated list, so a newly added timer template is covered here
-          # automatically — which is the gap that once left genesis-cc-align
-          # rendered-but-dead.
+          # Backup has a separate setup step. Analytics is tested in its
+          # default-off state. The loop checks all other timer templates so a
+          # new auto-started timer cannot stay rendered but inactive.
           for _t in ~/.config/systemd/user/genesis-*.timer; do
             [ -f "$_t" ] || continue
             _n=$(basename "$_t")
             [ "$_n" = "genesis-backup.timer" ] && continue
+            if [ "$_n" = "genesis-transcript-analytics.timer" ]; then
+              # The fresh-install job uses the shipped opt-out configuration.
+              if ! _load=$(systemctl --user show "$_n" -p LoadState --value) ||
+                 ! _enablement=$(systemctl --user show "$_n" -p UnitFileState --value) ||
+                 ! _active=$(systemctl --user show "$_n" -p ActiveState --value) ||
+                 [ "$_load" != loaded ] || [ "$_enablement" != disabled ] ||
+                 [ "$_active" != inactive ]; then
+                echo "::error::$_n must be loaded, disabled and inactive by default"
+                systemctl --user show "$_n" -p LoadState -p UnitFileState -p ActiveState || true
+                exit 1
+              fi
+              continue
+            fi
             # BOTH questions. is-enabled catches "never armed"; is-active
             # catches an `enable --now` whose START leg failed — the triggered
             # .service missing or unloadable — which install.sh swallows with
@@ -350,3 +408,75 @@ jobs:
           . scripts/lib/cc_version.sh
           claude --version | grep -q "$CC_VERSION"
           .venv/bin/python -c "import genesis, sys; print(genesis.__file__)"
+
+      - name: Verify opt-in transcript analytics
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/transcript-analytics.XXXXXX")
+          overlay="$HOME/.genesis/config/transcript_analytics.local.yaml"
+          timer=genesis-transcript-analytics.timer
+          service=genesis-transcript-analytics.service
+          GENESIS_ROOT="$PWD"
+          . scripts/lib/venv_setup.sh
+          . scripts/lib/managed_units.sh
+
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              systemctl --user status "$timer" "$service" --no-pager || true
+              journalctl --user -u "$service" --no-pager -n 50 || true
+            fi
+            systemctl --user disable "$timer" || status=1
+            systemctl --user stop "$timer" "$service" || status=1
+            rm -f -- "$overlay" || status=1
+            exit "$status"
+          }
+          mkdir -p -- "${overlay%/*}"
+          .venv/bin/python -c 'import sys; open(sys.argv[1], "x").close()' "$overlay"
+          trap cleanup EXIT
+
+          # Seed data before starting the timer so an immediate tick can ingest it.
+          .venv/bin/python - "$scratch" "$overlay" <<'PY'
+          import json
+          import sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          scratch, overlay = map(Path, sys.argv[1:])
+          projects = scratch / "projects"
+          project = projects / "synthetic-project"
+          project.mkdir(parents=True)
+          session = "30040000-0000-4000-8000-000000000001"
+          record = {
+              "type": "assistant",
+              "uuid": session,
+              "sessionId": session,
+              "timestamp": datetime.now(UTC).isoformat(),
+              "message": {
+                  "id": "msg_hosted_fixture",
+                  "role": "assistant",
+                  "model": "fixture",
+                  "content": [{"type": "tool_use", "id": "toolu_hosted_fixture",
+                               "name": "Read", "input": {"file_path": "/synthetic/README.md"}}],
+              },
+          }
+          (project / f"{session}.jsonl").write_text(json.dumps(record) + "\n")
+          overlay.write_text(json.dumps({"enabled": True, "projects_dir": str(projects),
+                                         "data_dir": str(scratch / "store")}))
+          PY
+
+          install_transcript_analytics_extra "$PWD" "$PWD/.venv"
+          transcript_analytics_apply_timer "$PWD/.venv" "$PWD"
+          test "$(systemctl --user show "$timer" -p UnitFileState --value)" = enabled
+          systemctl --user is-active --quiet "$timer"
+          # A calendar tick could contend with the explicit tick and readers.
+          systemctl --user stop "$timer"
+          timeout 120s systemctl --user start "$service"
+          test "$(systemctl --user show "$service" -p Result --value)" = success
+
+          # systemd also calls a deferred tick successful. Require the fixture row.
+          rows=$(.venv/bin/python -m genesis transcripts sql \
+            "SELECT count(*) AS matched FROM tool_calls WHERE tool_use_id = 'toolu_hosted_fixture'" --csv)
+          test "$(printf '%s' "$rows" | tr -d '\r')" = $'matched\n1'
+          .venv/bin/python -m genesis transcripts verify

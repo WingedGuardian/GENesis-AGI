@@ -1,14 +1,19 @@
 # Snapshot-bound transcript restore
 
-`python -m genesis restore` selects a complete off-site snapshot and pins that
-selection across retries. Changing the backend requires an explicit new
-selection. `--refresh-snapshot` selects the latest complete snapshot instead of
-resuming the pinned selection. An explicit local backup directory remains
-supported and takes precedence over configured off-site backends for full,
-database-only and dry-run recovery. An empty explicit directory fails rather
-than selecting a remote snapshot. In local mode, `--refresh-snapshot` reports
-that it applies only to off-site recovery. Failed inventory or transfer does not authorize unrelated cached
-files or silently switch to another recovery point.
+`python -m genesis restore` selects the latest complete off-site snapshot and
+pins that selection across retries. To recover an older date, run
+`python -m genesis restore --snapshot 20260615T180000Z` with that snapshot's
+UTC stamp. If `GENESIS_BACKUP_NAS_HOST` is set, the request uses that host.
+A missing or incomplete requested date fails. Use `--refresh-snapshot` with
+`--snapshot` to change an existing pin, or use `--refresh-snapshot` alone to
+select the latest complete date. Changing the backend also requires refresh.
+An explicit-date dry run previews the selection without pinning it or
+downloading its payloads.
+
+An existing `--from` directory takes precedence over off-site flags for full,
+database-only and dry-run recovery. An empty directory fails. When combined
+with `--snapshot`, `--from` requires an existing local directory. Failed
+inventory or transfer leaves recovery incomplete and preserves the selected date.
 
 Hook merge-override audit records are a separate, self-contained Tier-1 source.
 Off-site recovery uses them only from the recognized backup repository, logs
@@ -40,13 +45,18 @@ files replace their destinations. Pool manifests are authenticated on each
 invocation; ciphertext objects are checked against the selected manifest's
 digest and size before reuse. Missing or corrupt objects are fetched atomically.
 
-Where legacy and v2 archives conflict for a transcript, choose explicitly with
+Archives targeting the same path collapse automatically when all decoded
+transcript bytes match. When a matching v2 capture is eligible, restore uses
+its authenticated source timestamp to decide whether to replace an existing
+file. A flat archive and a v2 archive can still restore independently when
+they target different paths.
+
+Where legacy and v2 captures for the same path contain different bytes, choose explicitly with
 the repeatable
 `--transcript-preference RELATIVE_PATH=legacy|legacy-plain|legacy-encrypted|v2`
-option in either entry point. When both supported legacy encodings exist for
-one destination, byte-identical decoded copies collapse without a freshness
-claim. Differing copies require `legacy-plain` or `legacy-encrypted`; the
-existing `legacy` family choice alone does not choose between different bytes.
+option in either entry point. Differing legacy encodings require
+`legacy-plain` or `legacy-encrypted`; the existing `legacy` family choice
+alone does not choose between different bytes.
 All supplied candidates are still validated, so an invalid unchosen copy keeps
 the restore incomplete. Explicit encoding choice does not imply `--force`.
 For a project name beginning with `-`, pass the Python CLI option with its

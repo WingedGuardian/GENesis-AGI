@@ -29,7 +29,6 @@ Never raises: a failure is returned in the summary block.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import re
@@ -116,21 +115,35 @@ async def pane_pids(ident: str) -> list[int] | None:
 def claude_pids_under(panes: list[int], proc_root: Path = Path("/proc")) -> list[int] | None:
     """Every claude process descending from one of *panes*, nearest the pane
     first (the builder's own claude before anything it started); None when
-    /proc could not be read."""
-    from genesis.cc.slot_liveness import _ppid_of, claude_pids
+    that cannot be known: /proc could not be read, no pane was named, or any
+    claude's ancestry walk could not finish (it might be one of these). Each
+    walk is ``slot_liveness``'s, so the two never disagree on what is unknown."""
+    from genesis.cc.slot_liveness import ALIVE, UNKNOWN, _ppid_of, _walk_verdict, claude_pids
 
     pids = claude_pids(proc_root)
-    if pids is None:
+    if pids is None or not panes:
         return None
+    targets = set(panes)
     found = []
     for pid, _headless in pids:
-        cur, hops = pid, 0
-        while cur and cur > 1 and hops < 64:
-            if cur in panes:
-                found.append((hops, pid))
-                break
-            cur, hops = _ppid_of(proc_root, cur), hops + 1
+        verdict = ALIVE if pid in targets else _walk_verdict(proc_root, pid, targets)
+        if verdict == UNKNOWN:
+            return None
+        if verdict == ALIVE:
+            cur, hops = pid, 0
+            while cur not in targets and cur is not None and hops < 64:
+                cur, hops = _ppid_of(proc_root, cur), hops + 1
+            found.append((hops, pid))
     return [pid for _, pid in sorted(found)]
+
+
+def start_of(pid: int, proc_root: Path = Path("/proc")) -> str | None:
+    """The process's start time in clock ticks (stat field 22), or None when it
+    is gone or unreadable. A pid plus its start names one process even after
+    the pid is reused."""
+    from genesis.session_awareness.peer_address import _proc_start
+
+    return _proc_start(proc_root, pid)[0]
 
 
 async def clients_attached(ident: str) -> bool | None:
@@ -154,18 +167,29 @@ async def kill_session(ident: str) -> None:
     )
 
 
-def send_term(pid: int) -> None:
-    if pid <= 1:  # never signal init, or every process (kill(-1) semantics)
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
+def send_term(pid: int) -> bool:
+    """SIGTERM *pid*; False when the kernel refused it (another uid's process)."""
+    return _send(pid, signal.SIGTERM)
 
 
-def send_kill(pid: int) -> None:
+def send_kill(pid: int) -> bool:
+    """SIGKILL *pid*; False when the kernel refused it (another uid's process)."""
+    return _send(pid, signal.SIGKILL)
+
+
+def _send(pid: int, sig: int) -> bool:
     if pid <= 1:  # never signal init, or every process (kill(-1) semantics)
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
+        return True
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # A claude under the pane run as another uid (a sandboxed child). The
+        # stop goes on for the rest; whether it took is read from liveness.
+        logger.warning("builder watch: signal %s to pid %s refused", sig, pid)
+        return False
+    return True
 
 
 def alive(pid: int) -> bool:
@@ -204,49 +228,114 @@ def exit_status(slot: int, since: datetime | None) -> str | None:
 # ─── the pass ───────────────────────────────────────────────────────────────
 
 
-async def _stop_one(ident: str, key: str, *, detached_only: bool) -> tuple[bool, str | None]:
+_ABSENT = "absent"
+
+
+def _live(pid: int, start: str) -> bool:
+    """*pid* still runs as the process that had *start* (a reused pid does not)."""
+    return alive(pid) and start_of(pid) == start
+
+
+async def _claudes(ident: str) -> list[tuple[int, str]] | None:
+    """``(pid, start ticks)`` of every claude in the session, nearest the pane
+    first; None when that cannot be known (a failed pane read, an ancestry walk
+    that could not finish, a claude whose start cannot be read)."""
+    panes = await pane_pids(ident)
+    pids = claude_pids_under(panes) if panes is not None else None
+    if pids is None:
+        return None
+    found = []
+    for pid in pids:
+        start = start_of(pid)
+        if start is None:
+            if alive(pid):
+                return None  # running, but not nameable past a pid reuse
+            continue  # ended since the walk
+        found.append((pid, start))
+    return found
+
+
+async def _signal(pids: list[tuple[int, str]], ident: str, out: dict) -> bool:
+    """SIGTERM each claude, SIGKILL a survivor; True once none runs. Every
+    signal goes to the process named by pid and start ticks, never a reuse.
+    A refused signal is counted in *out* and the loop goes on."""
+    for pid, start in pids:
+        if start_of(pid) == start and send_term(pid) is False:
+            out["signal_refused"] = out.get("signal_refused", 0) + 1
+    for _ in range(STOP_WAIT_S):
+        if not any(_live(*p) for p in pids):
+            break
+        await asyncio.sleep(1)
+    survivors = [p for p in pids if _live(*p)]
+    for pid, start in survivors:
+        if start_of(pid) == start and send_kill(pid) is False:
+            out["signal_refused"] = out.get("signal_refused", 0) + 1
+    for _ in range(KILL_WAIT_S):
+        if not any(_live(*p) for p in survivors):
+            break
+        await asyncio.sleep(1)
+    if any(_live(*p) for p in survivors):
+        logger.error(
+            "builder watch: claude %s outlived SIGKILL in %s", [p for p, _ in survivors], ident
+        )
+        return False
+    return True
+
+
+def _refused(out: dict, ident: str, why: str, conversation: str | None = None):
+    """A stop that did not happen this pass: logged and counted, never silent."""
+    logger.info("builder watch: stop of %s refused: %s", ident, why)
+    out["stop_refused"] = out.get("stop_refused", 0) + 1
+    return False, conversation
+
+
+async def _stop_one(
+    ident: str, key: str, before, held: dict | None, out: dict, *, detached_only: bool
+) -> tuple[bool, str | None]:
     """Stop the session *ident* (never another that took its slot name): SIGTERM
     its claude, SIGKILL a survivor, then close the session. Returns ``(gone,
     conversation)``: *gone* is True once that session no longer exists, and
     *conversation* is the session id its claude was running (None if unread).
 
-    The session must still carry *key* when the stop starts and again before it
-    is closed; with *detached_only*, it must also have no client attached. A
-    claude that outlives SIGKILL leaves the session open, so the next pass
-    retries the whole stop rather than losing sight of a live builder."""
+    *before* is what :func:`_stop` read for the session before any session was
+    stopped: its claudes, ``_ABSENT`` when it was already gone, or None when
+    they could not be named. The session must still carry *key* when its stop
+    starts and again before it is closed; with *detached_only*, it must also
+    have no client attached. A claude that outlives SIGKILL leaves the session
+    open, so the next pass retries the whole stop rather than losing sight of a
+    live builder."""
     if ident not in (await session_ids()).values():
-        # Gone before any stop: it ended by itself. Alone, that is an exit for
-        # the next pass to read (with its check that no claude outlived it).
-        return _GONE_BEFORE, None
+        if before is _ABSENT:
+            # Gone before any stop: it ended by itself. Alone, that is an exit
+            # for the next pass to read (with its check that no claude outlived it).
+            return _GONE_BEFORE, None
+        if before is None:
+            return _refused(out, ident, "it vanished, and what ran in it was never named")
+        # It vanished while another session was being stopped. Its claudes were
+        # named first, so one that outlived the session is stopped, not lost.
+        conversation = _conversation(before, held)
+        survivors = [p for p in before if _live(*p)]
+        if not survivors:
+            return _GONE_BEFORE, conversation
+        if await _signal(survivors, ident, out):
+            return True, conversation
+        return _refused(out, ident, "a claude outlived SIGKILL", conversation)
     if await key_of(ident) != key:
-        return False, None  # it cannot be confirmed as this builder: left alone
+        return _refused(out, ident, "it does not carry the builder's key")
     if detached_only and await clients_attached(ident) is not False:
-        return False, None  # someone is in the pane, or the read failed
-    panes = await pane_pids(ident)
-    pids = claude_pids_under(panes) if panes is not None else None
-    if pids is None:
-        return False, None  # what runs in it is unknown: never killed blind
+        return _refused(out, ident, "a client is attached, or that could not be read")
+    pids = await _claudes(ident)
+    if pids is None or not isinstance(before, list):
+        return _refused(out, ident, "what runs in it could not be named")  # never blind
+    named = {p for p, _ in pids}
+    pids += [p for p in before if p[0] not in named and _live(*p)]
     # The builder's own claude is the one nearest the pane.
-    conversation = next((min(c) for p in pids if (c := conversations_of(p))), None)
-    for pid in pids:
-        send_term(pid)
-    for _ in range(STOP_WAIT_S):
-        if not any(alive(p) for p in pids):
-            break
-        await asyncio.sleep(1)
-    survivors = [p for p in pids if alive(p)]
-    for pid in survivors:
-        send_kill(pid)
-    for _ in range(KILL_WAIT_S):
-        if not any(alive(p) for p in survivors):
-            break
-        await asyncio.sleep(1)
-    if any(alive(p) for p in survivors):
-        logger.error("builder watch: claude %s outlived SIGKILL in %s", survivors, ident)
-        return False, conversation
+    conversation = _conversation(pids, held)
+    if not await _signal(pids, ident, out):
+        return _refused(out, ident, "a claude outlived SIGKILL", conversation)
     if ident in (await session_ids()).values():
         if await key_of(ident) != key:
-            return False, conversation
+            return _refused(out, ident, "its key changed during the stop", conversation)
         await kill_session(ident)
     return ident not in (await session_ids()).values(), conversation
 
@@ -254,15 +343,42 @@ async def _stop_one(ident: str, key: str, *, detached_only: bool) -> tuple[bool,
 _GONE_BEFORE = "gone-before"
 
 
-async def _stop(idents: list[str], key: str, *, detached_only: bool = False):
+async def _stop(idents: list[str], key: str, out: dict, *, detached_only: bool = False):
     """Stop every session carrying one builder's key; attachment is checked per
     session, just before its own stop. ``(all gone, {ident: conversation})``.
-    A session that ended by itself meanwhile counts as gone once another was
-    actually stopped; when none was, the pass ends with no stop."""
-    results = {i: await _stop_one(i, key, detached_only=detached_only) for i in idents}
+
+    Every session's claudes are named before any is stopped, so a session that
+    vanishes while another is being stopped is gone only once its claudes are
+    too. A session that ended by itself meanwhile counts as gone once another
+    was actually stopped; when none was, the pass ends with no stop."""
+    held = registry_holders()
+    present = (await session_ids()).values()
+    before = {}
+    for i in idents:
+        if i not in present:
+            before[i] = _ABSENT
+        elif await key_of(i) != key:
+            before[i] = None
+        else:
+            before[i] = await _claudes(i)
+    results = {
+        i: await _stop_one(i, key, before[i], held, out, detached_only=detached_only)
+        for i in idents
+    }
     oks = [ok for ok, _ in results.values()]
     gone = bool(oks) and all(ok for ok in oks) and any(ok is True for ok in oks)
     return gone, {i: c for i, (_, c) in results.items() if c}
+
+
+def registry_holders() -> dict[int, frozenset[str]] | None:
+    """Claude Code's session registry: the conversation each live claude holds."""
+    from genesis.session_awareness.peer_address import holders
+
+    return holders()
+
+
+def _conversation(pids: list[tuple[int, str]], held: dict | None) -> str | None:
+    return next((min(c) for p, _ in pids if (c := conversations_of(p, held))), None)
 
 
 _SESSION_FLAGS = (b"--session-id", b"-r", b"--resume")
@@ -278,26 +394,50 @@ def _conversations(argv: list[bytes]) -> set[str]:
     return {v.decode(errors="replace") for v in found}
 
 
-def conversations_of(pid: int, proc_root: Path = Path("/proc")) -> set[str]:
+def conversations_of(pid: int, held: dict | None, proc_root: Path = Path("/proc")) -> set[str]:
+    """The conversation the claude *pid* is running. Claude Code's session
+    registry is the source: it follows ``--continue``, ``/clear`` and a resume,
+    which the command line does not. Only a claude with no registry entry yet
+    (just started) is read from its command line."""
+    if held is not None and pid in held:
+        return set(held[pid])
     try:
         return _conversations((proc_root / str(pid) / "cmdline").read_bytes().split(b"\0"))
     except OSError:
         return set()
 
 
-def session_alive(session_id: str | None, proc_root: Path = Path("/proc")) -> bool:
-    """Whether a claude process is running conversation *session_id* (its own
-    ``--session-id``/``-r`` argument, whatever its tmux session did). Another
-    program naming the id, such as a ``tail`` of its transcript, does not count;
-    an unreadable /proc reads as alive (fail closed)."""
+def registry_holds(session_id: str) -> bool | None:
+    """Claude Code's session registry: whether a live claude holds *session_id*
+    (None when an entry that could answer it was unreadable)."""
+    from genesis.session_awareness.peer_address import holders_of
+
+    return holders_of(session_id)
+
+
+def session_alive(session_id: str | None, proc_root: Path = Path("/proc")) -> bool | None:
+    """Whether a claude process is running conversation *session_id*, by the
+    session registry (a ``claude -c`` holds the conversation it continued; a
+    claude that ran ``/clear`` no longer holds its first one), or by its own
+    ``--session-id``/``-r`` argument when it has no registry entry yet. Another
+    program naming the id, such as a ``tail`` of its transcript, does not count.
+    None when it cannot be told: the registry entry that could hold it, or
+    /proc, was unreadable. Callers wait on None; they never read it as an exit,
+    nor as a reason to give up the conversation."""
     from genesis.cc.slot_liveness import claude_pids
 
     if not session_id:
         return False
+    registered = registry_holds(session_id)
+    if registered:
+        return True
     pids = claude_pids(proc_root)
     if pids is None:
+        return None
+    held = registry_holders()
+    if any(session_id in conversations_of(pid, held, proc_root) for pid, _ in pids):
         return True
-    return any(session_id in conversations_of(pid, proc_root) for pid, _ in pids)
+    return None if registered is None else False
 
 
 def _card_of(items: list[dict], tracker: str, number: int) -> dict | None:
@@ -418,7 +558,6 @@ async def _settle_orphans(tick, items: list[dict], active: list[dict], out: dict
 
     A failed tmux read skips this pass."""
     from genesis.board import launcher
-    from genesis.db.crud import board as board_crud
 
     try:
         sessions = await launcher.tmux_sessions()
@@ -428,28 +567,41 @@ async def _settle_orphans(tick, items: list[dict], active: list[dict], out: dict
         return
     watched = {(r.get("detail") or {}).get("key") for r in active}
     for key in sorted({k for k in sessions.values() if k} - watched):
-        attempts = await board_crud.attempts_of(tick.db, repo=tick.tracker, key=key)
-        if not attempts:
-            continue
-        a = attempts[0]
-        history = await launcher._history(tick.db, tick.tracker, a["issue_number"]) or []
-        if not launcher._of_key(history, key, "builder_launched"):
-            card = {"key": key, "number": a["issue_number"], "item": a.get("project_item_id")}
-            if (
-                await launcher._launched(tick, card, a, settled=True, settled_by="watch")
-                is not None
-            ):
-                out["settled"] += 1
-                continue
-        names = sorted(n for n, k in sessions.items() if k == key and n in ids)
-        gone, _ = await _stop([ids[n] for n in names], key, detached_only=True)
-        if gone:
-            out["strays"] += 1
-            await tick.notify(
-                f"Build #{a['issue_number']}: a late session of a move that already ended "
-                f"({', '.join(names)}) was stopped.",
-                f"stray:{key}",
-            )
+        try:
+            await _orphan(tick, key, sessions, ids, out)
+        except Exception:
+            # One orphan that cannot be settled or stopped must not stop the
+            # pass: the live builders and the held moves are still watched.
+            logger.error("builder watch: unrecorded builder %s failed", key, exc_info=True)
+            out["row_errors"] = out.get("row_errors", 0) + 1
+
+
+async def _orphan(tick, key: str, sessions: dict, ids: dict, out: dict) -> None:
+    from genesis.board import launcher
+    from genesis.db.crud import board as board_crud
+
+    attempts = await board_crud.attempts_of(tick.db, repo=tick.tracker, key=key)
+    if not attempts:
+        return
+    a = attempts[0]
+    history = await launcher._history(tick.db, tick.tracker, a["issue_number"]) or []
+    if not launcher._of_key(history, key, "builder_launched"):
+        card = {"key": key, "number": a["issue_number"], "item": a.get("project_item_id")}
+        if (
+            await launcher._record_launched(tick, card, a, settled=True, settled_by="watch")
+            is not None
+        ):
+            out["settled"] += 1
+            return
+    names = sorted(n for n, k in sessions.items() if k == key and n in ids)
+    gone, _ = await _stop([ids[n] for n in names], key, out, detached_only=True)
+    if gone:
+        out["strays"] += 1
+        await tick.notify(
+            f"Build #{a['issue_number']}: a late session of a move that already ended "
+            f"({', '.join(names)}) was stopped.",
+            f"stray:{key}",
+        )
 
 
 async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> None:
@@ -459,6 +611,10 @@ async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> 
     key, number = detail.get("key"), row["issue_number"]
     if not key:
         return  # a key-less row would match the owner's own (key-less) sessions
+    pending = _PENDING_PAUSES.get((tick.tracker, key))
+    if pending is not None:
+        await _write_pause(tick, pending, out)  # stopped already: only its row is due
+        return
     # Every session carrying this builder's key now, by identity: normally the
     # recorded slot, but a slow first attempt can come up in another. A stop
     # addresses that identity, never a slot name another session may take.
@@ -483,7 +639,17 @@ async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> 
             return  # whether it finished needs a good board read
         session_id, slot = await _ran(tick, key, number, slot, detail.get("session_id"))
         base["slot"] = slot
-        if session_alive(session_id):
+        alive = session_alive(session_id)
+        if alive is None:
+            # Whether its claude outlived the session cannot be read: neither an
+            # exit nor a live builder yet. Counted and logged each pass, so a
+            # registry that stays unreadable is seen rather than held silently.
+            out["unverified"] = out.get("unverified", 0) + 1
+            logger.warning(
+                "builder watch: #%s conversation %s liveness unknown", number, session_id
+            )
+            return
+        if alive:
             return  # its claude outlived the session: not an exit, not resumable yet
         if card is None:
             live = await _live_state(tick, number)
@@ -530,7 +696,7 @@ async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> 
         if pr_opened is not None and not finished and tick.now - pr_opened < CLOSE_AFTER:
             return
         # Each session is checked for a client just before its own stop.
-        gone, conversations = await _stop(idents, key, detached_only=True)
+        gone, conversations = await _stop(idents, key, out, detached_only=True)
         conversation = _of_slot(carrying, slot, conversations)
         if gone:
             out["closed"] += 1
@@ -546,7 +712,7 @@ async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> 
     column = (card.get("status") or {}).get("name")
     if column not in PAUSE_COLUMNS:
         return
-    gone, conversations = await _stop(idents, key)
+    gone, conversations = await _stop(idents, key, out)
     if not gone:
         return
     conversation = _of_slot(carrying, slot, conversations)
@@ -554,15 +720,32 @@ async def _one(tick, row: dict, sessions: dict, ids: dict, items, out: dict) -> 
     base["session_id"] = (
         conversation or (await _ran(tick, key, number, slot, detail.get("session_id")))[0]
     )
-    out["paused"] += 1
+    base["column"] = column
+    # The stop is done; until its row is written the pause is kept here, so a
+    # failed write is retried next pass rather than read then as an exit.
+    _PENDING_PAUSES[(tick.tracker, key)] = base
+    await _write_pause(tick, base, out)
+
+
+#: Pauses whose stop was confirmed but whose row could not be written yet, by
+#: (repo, key). In memory: a restart in between reads the gone session as an
+#: exit, which still resumes on the next Build move.
+_PENDING_PAUSES: dict[tuple[str, str], dict] = {}
+
+
+async def _write_pause(tick, base: dict, out: dict) -> None:
+    column = base["column"]
+    detail = {k: v for k, v in base.items() if k != "column"}
     new = await _row(
-        tick, "builder_paused", "p", base, column=column, reason=f"its card moved to {column}"
+        tick, "builder_paused", "p", detail, column=column, reason=f"its card moved to {column}"
     )
+    _PENDING_PAUSES.pop((tick.tracker, base["key"]), None)
+    out["paused"] += 1
     if new is not None:
         await tick.notify(
-            f"Build #{number} (cc-{slot}) is paused: its card moved to {column}. Move "
-            "it back to Build to resume the same conversation.",
-            f"paused:{key}",
+            f"Build #{base['issue']} (cc-{base['slot']}) is paused: its card moved to "
+            f"{column}. Move it back to Build to resume the same conversation.",
+            f"paused:{base['key']}",
         )
 
 
