@@ -145,7 +145,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "ee524e1b5b9e46e4ff8383223a40a59f4a450c353abd9a2a6e8aa0f9dad3a10e"
+PUBLISHING_GUARD_DIGEST = "737a8ed8720036936f7f5d6a56073617ccb843d5362bee4137388ce5f8c4c34e"
 
 
 def direct_publishing_allowance(request, guard):
