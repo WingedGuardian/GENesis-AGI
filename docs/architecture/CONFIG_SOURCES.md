@@ -282,7 +282,10 @@ names, so an overlay of a read-only file is editable (#2446).
   appended after a `---` (a local file whose first line is `<!-- genesis: replace -->`
   replaces the tracked text, and the result opens with a line saying so). The
   steering writer (`IdentityLoader.add_steering_rule`) appends captured rules to
-  `STEERING.local.md`, never to the tracked file. The dashboard file editor
+  `STEERING.local.md`, never to the tracked file. It also runs when the owner
+  approves a `steering_rule` ego proposal (`learning/steering_candidates.py`, an
+  owner correction sent to Telegram; lever `config/steering_candidates.yaml`,
+  settings domain `steering_candidates`). The dashboard file editor
   may edit these, and may create one only where a `.example` exists. For
   CONVERSATION.md and STEERING.md it shows the resolved text and saves an edit
   into `<stem>.local.md` (an append layer when the edit only adds after the

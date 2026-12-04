@@ -625,6 +625,34 @@ async def list_proposals(
     return [dict(r) for r in await cursor.fetchall()]
 
 
+async def list_proposals_by_action_type(
+    db: aiosqlite.Connection,
+    action_type: str,
+    *,
+    statuses: tuple[str, ...] | None = None,
+    since: str | None = None,
+) -> list[dict]:
+    """Every proposal of *action_type*, newest first, with no limit.
+
+    ``statuses`` keeps only those statuses; ``since`` (ISO) keeps rows created
+    at or after it. For low-volume action types whose writer checks its own
+    history (dedup, a daily cap).
+    """
+    clauses = ["action_type = ?"]
+    params: list[str] = [action_type]
+    if statuses:
+        clauses.append(f"status IN ({','.join('?' * len(statuses))})")
+        params.extend(statuses)
+    if since:
+        clauses.append("created_at >= ?")
+        params.append(since)
+    cursor = await db.execute(
+        f"SELECT * FROM ego_proposals WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
+        tuple(params),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
+
+
 async def resolve_proposal(
     db: aiosqlite.Connection,
     id: str,

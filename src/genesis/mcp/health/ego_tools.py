@@ -726,7 +726,14 @@ async def ego_proposal_resolve(
 
         # Determine which board positions to resolve.
         if proposal_numbers.strip().lower() == "all":
-            indices = list(range(1, len(board) + 1))
+            from genesis.ego.types import BULK_EXCLUDED_ACTION_TYPES
+
+            # "all" never sweeps a proposal the owner must approve on its own.
+            indices = [
+                n
+                for n, p in enumerate(board, 1)
+                if p.get("action_type") not in BULK_EXCLUDED_ACTION_TYPES
+            ]
         else:
             try:
                 indices = [

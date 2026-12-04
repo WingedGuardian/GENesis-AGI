@@ -79,6 +79,12 @@ class ProposalUrgency(StrEnum):
 INFORMATIONAL_ACTION_TYPES: tuple[str, ...] = ("j9_regression", "gauntlet_regression")
 
 
+# Proposals a bulk "approve all" never resolves: each binds every later
+# session (a steering rule is a hard constraint), so the owner approves it on
+# its own, after reading it. Every bulk path filters on this one tuple.
+BULK_EXCLUDED_ACTION_TYPES: tuple[str, ...] = ("steering_rule",)
+
+
 def is_informational(action_type: str | None) -> bool:
     """True if *action_type* is an acknowledge-only eval notification."""
     return action_type in INFORMATIONAL_ACTION_TYPES

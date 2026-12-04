@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from genesis.db.crud import ego as ego_crud
-from genesis.ego.types import partition_informational
+from genesis.ego.types import BULK_EXCLUDED_ACTION_TYPES, partition_informational
 from genesis.ego.verification import parse_expected_outputs
 from genesis.util.approval_words import (
     APPROVE_PHRASES as _SHARED_BARE_APPROVE,
@@ -103,6 +103,8 @@ _URGENCY_TAGS = {"critical": "[CRITICAL] ", "high": "[HIGH] "}
 
 _EGO_LABELS = {
     "user_ego_cycle": "User Ego",
+    # Owner corrections proposed as steering rules (learning/steering_candidates.py).
+    "steering_candidates": "Steering",
     "genesis_ego_cycle": "Genesis Ego",
     # Informational eval sources — named so they never render as a bare "Ego".
     "j9_eval": "Eval",
@@ -894,6 +896,9 @@ class ProposalWorkflow:
         # grouping below, but that is incidental; this makes the exclusion
         # explicit so the no-approval invariant can't regress.)
         pending, _informational = partition_informational(pending)
+        # A steering rule binds every later session: it is approved one at a
+        # time, read, never swept up by "approve all pending".
+        pending = [p for p in pending if p.get("action_type") not in BULK_EXCLUDED_ACTION_TYPES]
         if not pending:
             return {}
 

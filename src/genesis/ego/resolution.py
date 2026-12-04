@@ -170,6 +170,13 @@ async def handle_proposal_resolution(
     except Exception:
         logger.warning("gauntlet regression hook failed for %s", proposal_id, exc_info=True)
 
+    try:
+        from genesis.learning.steering_candidates import handle_steering_rule_resolution
+
+        await handle_steering_rule_resolution(db, proposal, status)
+    except Exception:
+        logger.warning("steering rule hook failed for %s", proposal_id, exc_info=True)
+
 
 async def _capture_decision(
     db,

@@ -126,6 +126,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per grading pass by ws2_ledger_config
     ),
+    "steering_candidates": SettingsDomain(
+        name="steering_candidates",
+        description=(
+            "Owner corrections sent as steering-rule proposals (approve or "
+            "reject on Telegram) — `mode` off/propose_only (a rule is written "
+            "only after approval) and `max_per_day` (0-20, default 2; extra "
+            "ones are dropped and logged). An invalid mode degrades to off. "
+            "Read live by genesis.learning.steering_candidates_config."
+        ),
+        config_filename="steering_candidates.yaml",
+        readonly=False,
+        needs_restart=False,  # read live on every proposal
+    ),
     "lesson_builder": SettingsDomain(
         name="lesson_builder",
         description=(
@@ -1611,6 +1624,24 @@ def _validate_ws2_ledger(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_steering_candidates(changes: dict) -> list[str]:
+    """Validate steering_candidates lever changes (see
+    genesis.learning.steering_candidates_config)."""
+    from genesis.learning.steering_candidates_config import MAX_PER_DAY_LIMIT, MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif key == "max_per_day":
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_PER_DAY_LIMIT:
+                errors.append(f"'max_per_day' must be an integer from 0 to {MAX_PER_DAY_LIMIT}; got {value!r}")
+        else:
+            errors.append(f"Unknown key '{key}'. Valid: mode, max_per_day")
+    return errors
+
+
 def _validate_lesson_builder(changes: dict) -> list[str]:
     """Validate lesson_builder lever changes (see
     genesis.learning.procedural.lesson_builder_config)."""
@@ -2386,6 +2417,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "memory_recall": _validate_memory_recall,
     "session_ledger_shadow": _validate_session_ledger_shadow,
     "ws2_ledger": _validate_ws2_ledger,
+    "steering_candidates": _validate_steering_candidates,
     "lesson_builder": _validate_lesson_builder,
     "repo_pulse": _validate_repo_pulse,
     "zero_drop": _validate_zero_drop,

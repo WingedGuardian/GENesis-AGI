@@ -4927,6 +4927,7 @@
           return ({
             genesis_ego_cycle: "Genesis",
             user_ego_cycle: "User",
+            steering_candidates: "Steering",
             j9_eval: "Eval",
             gauntlet: "Gauntlet",
           })[src] || "Ego";

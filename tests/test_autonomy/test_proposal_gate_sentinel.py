@@ -25,6 +25,7 @@ _HIGH_RISK_ACTION_TYPES = [
     "purchase", "payment",                 # FINANCIAL
     "code_change", "refactor",             # SELF_MODIFY
     "cognitive_variant_promotion",         # SELF_MODIFY
+    "steering_rule",                       # SELF_MODIFY
     "autonomous_build",                    # AUTONOMOUS_BUILD
 ]
 _BENIGN_ACTION_TYPES = [

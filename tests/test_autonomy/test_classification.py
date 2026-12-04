@@ -223,6 +223,11 @@ class TestClassifyDomain:
             is ActionDomain.SELF_MODIFY
         )
 
+    def test_steering_rule_is_self_modify(self) -> None:
+        """An approved steering rule changes every later session's hard
+        constraints: SELF_MODIFY, never the EXTERNAL_READ default."""
+        assert classify_domain("steering_rule") is ActionDomain.SELF_MODIFY
+
     def test_existing_code_change_self_modify(self) -> None:
         assert classify_domain("code_change") is ActionDomain.SELF_MODIFY
 

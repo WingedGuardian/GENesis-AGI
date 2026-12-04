@@ -1,0 +1,12 @@
+# Steering candidates: owner corrections that reach the owner as steering-rule
+# proposals (approve or reject on Telegram) instead of being dropped.
+#
+# mode:        off | propose_only   (default propose_only)
+#              off: nothing is proposed. propose_only: a rule is written only
+#              after the owner approves its proposal.
+# max_per_day: at most this many new steering-rule proposals in any 24 hours;
+#              more are dropped and logged, never queued.
+#
+# Override per install in ~/.genesis/config/steering_candidates.local.yaml.
+mode: propose_only
+max_per_day: 2

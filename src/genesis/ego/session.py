@@ -78,6 +78,9 @@ _NEVER_DISPATCH_ACTION_TYPES = (
     "goal_status_change",
     "cell_promotion",
     "cognitive_variant_promotion",
+    # An approved steering rule is written by its resolution handler, never by
+    # a dispatched session (learning/steering_candidates.py).
+    "steering_rule",
     # The informational eval types (j9_regression, gauntlet_regression) are
     # acknowledge-only — their handlers mark them 'executed' on approval with no
     # side-effect. Sourced from the single INFORMATIONAL_ACTION_TYPES constant so

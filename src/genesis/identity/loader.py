@@ -416,6 +416,26 @@ class IdentityLoader:
                 return label
         return None
 
+    def steering_rule_verdict(self, rule: str) -> str:
+        """What :meth:`add_steering_rule` would do with *rule* now, without writing.
+
+        ``"ok"`` (it would be written), ``"in_force"`` (already in force),
+        ``"empty"``, or ``"refused: <reason>"``. Read without the lock: a check
+        before proposing a rule, and the reason a write did not happen after one.
+        A STEERING.local.md that is a symlink or not a regular file raises, as
+        the writer does.
+        """
+        safe_rule = _safe_rule(rule)
+        if not safe_rule:
+            return "empty"
+        reason = _refusal(safe_rule)
+        if reason:
+            return f"refused: {reason}"
+        _read_regular_file(self._dir / "STEERING.local.md")
+        if _rule_key(safe_rule) in _in_force_keys(read_identity("STEERING.md", self._dir) or ""):
+            return "in_force"
+        return "ok"
+
     def add_steering_rule(self, rule: str) -> bool:
         """Append a steering rule to STEERING.local.md, the per-install layer.
 
@@ -444,20 +464,11 @@ class IdentityLoader:
         written. Logs name a rule by a short key, never its text: the text is
         private (gitignored, 0600) and the journal reaches diagnostics.
         """
-        safe_rule = "\n".join(
-            "—" if line.strip() == SEPARATOR else line for line in rule.strip().splitlines()
-        )
+        safe_rule = _safe_rule(rule)
         if not safe_rule:
             return False
-        structure = [
-            n for n, line in enumerate(safe_rule.splitlines(), 1) if STRUCTURE_LINE.search(line)
-        ]
-        if len(safe_rule) > _MAX_RULE_CHARS or structure:
-            reason = (
-                f"over {_MAX_RULE_CHARS} chars"
-                if len(safe_rule) > _MAX_RULE_CHARS
-                else f"a heading, comment or note on line {structure[0]}"
-            )
+        reason = _refusal(safe_rule)
+        if reason:
             logger.warning(
                 "Steering rule refused (%s; %d chars, key %s)", reason, len(safe_rule), _rule_tag(safe_rule)
             )
@@ -502,6 +513,23 @@ class IdentityLoader:
         text = text.strip()
         self._cache[filename] = text
         return text
+
+
+def _safe_rule(rule: str) -> str:
+    """*rule* stripped, with a line that is the separator replaced by an em-dash."""
+    return "\n".join(
+        "—" if line.strip() == SEPARATOR else line for line in rule.strip().splitlines()
+    )
+
+
+def _refusal(safe_rule: str) -> str | None:
+    """Why the writer refuses *safe_rule*, or None."""
+    if len(safe_rule) > _MAX_RULE_CHARS:
+        return f"over {_MAX_RULE_CHARS} chars"
+    for n, line in enumerate(safe_rule.splitlines(), 1):
+        if STRUCTURE_LINE.search(line):
+            return f"a heading, comment or note on line {n}"
+    return None
 
 
 def _rule_key(rule: str) -> str:

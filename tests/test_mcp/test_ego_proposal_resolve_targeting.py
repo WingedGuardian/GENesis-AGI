@@ -457,3 +457,34 @@ class TestRevisionGuard:
 
         assert res == "already rejected"
         assert await _status(db_path, "r1") == "rejected"
+
+
+class TestAllSkipsSteeringRules:
+    async def test_all_never_resolves_a_steering_rule(self, db):
+        """A steering rule binds every later session: "all" leaves it pending,
+        and only its id (or its own number) resolves it. No user-ego row is
+        pending here, so the board falls back to every pending proposal."""
+        conn, db_path = db
+        await _mk(
+            conn,
+            id="r1",
+            content="plain",
+            batch="b",
+            created_at="2026-07-15T00:00:00+00:00",
+            ego_source="genesis_ego_cycle",
+        )
+        await _mk(
+            conn,
+            id="s1",
+            content="Add a steering rule: Never x.",
+            batch="b2",
+            created_at="2026-07-15T01:00:00+00:00",
+            action_type="steering_rule",
+            ego_source="steering_candidates",
+        )
+
+        with _patch_path(db_path):
+            await RESOLVE(action="approve", proposal_numbers="all")
+
+        assert await _status(db_path, "r1") == "approved"
+        assert await _status(db_path, "s1") == "pending"

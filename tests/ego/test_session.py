@@ -632,6 +632,7 @@ def test_never_dispatch_action_types_single_source_of_truth():
     from genesis.ego.session import _NEVER_DISPATCH_ACTION_TYPES
 
     assert "cognitive_variant_promotion" in _NEVER_DISPATCH_ACTION_TYPES
+    assert "steering_rule" in _NEVER_DISPATCH_ACTION_TYPES
     for legacy in ("autonomy_earnback", "goal_status_change", "cell_promotion"):
         assert legacy in _NEVER_DISPATCH_ACTION_TYPES
 
