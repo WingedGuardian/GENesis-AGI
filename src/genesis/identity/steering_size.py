@@ -130,14 +130,9 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
         # The predecessor is the newest open row: the same row carry_surfacing
         # copies from, so the step compared and the history carried agree even
         # when a failed supersede left two rows open.
-        cursor = await db.execute(
-            "SELECT content_hash, priority FROM observations WHERE source = ? AND type = ? "
-            "AND resolved = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (SOURCE, _TYPE),
-        )
-        newest = await cursor.fetchone()
+        newest = await observations.newest_open(db, source=SOURCE, type=_TYPE)
         target = _key(alert.step)
-        moved = newest is not None and newest[0] != target
+        moved = newest is not None and newest["content_hash"] != target
         if moved:
             # A step change always writes a fresh row. An open row for this step
             # can only be one an earlier tick failed to supersede, and its
@@ -153,7 +148,7 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
             )
         # Down only when the newest row's step is known and higher. A step this
         # module cannot read (an older key, a changed step grid) counts as news.
-        before = _step_of(newest[0]) if moved else None
+        before = _step_of(newest["content_hash"]) if moved else None
         shrank = before is not None and before > alert.step
         new_id = str(uuid.uuid4())
         created = await observations.create(
@@ -176,7 +171,7 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
                 source=SOURCE,
                 type=_TYPE,
                 to_id=new_id,
-                carry_surfaced_at=alert.priority != "critical" or newest[1] == "critical",
+                carry_surfaced_at=alert.priority != "critical" or newest["priority"] == "critical",
             )
         await observations.supersede_except_hash(
             db,
