@@ -13,7 +13,6 @@ grows the shipped file, and an install already past a step when this ships.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -64,15 +63,10 @@ def step_for(n: int) -> int | None:
     return STEERING_ROOM + (n - STEERING_ROOM) // STEP * STEP
 
 
-def _steps_through(n: int) -> list[int]:
-    """Every step at or below *n*, lowest first."""
-    return [*range(FIRST_STEP, STEERING_ROOM, STEP), *range(STEERING_ROOM, n + 1, STEP)]
-
-
 def assess(text: str | None, local: Path) -> Alert | None:
     """The alert the resolved STEERING *text* calls for, or None. Pure: no I/O.
 
-    The message fits the 200 characters both delivery surfaces keep, path first.
+    Both delivery surfaces keep the first 200 characters, so the path leads.
     """
     n = size(text)
     step = step_for(n)
@@ -83,14 +77,24 @@ def assess(text: str | None, local: Path) -> Alert | None:
         step,
         # At the room, sessions are already missing rules: the fast path.
         "critical" if over else "high",
-        f"Steering is {n * 100 // STEERING_ROOM}% of its session room; trim {local}. "
+        f"Trim {local}: steering is {n * 100 // STEERING_ROOM}% of its session room. "
         + ("Sessions now miss some rules" if over else "Past 100%, sessions miss some rules")
         + " (the file keeps them all).",
     )
 
 
-def _hash(step: int) -> str:
-    return hashlib.sha256(f"steering_size:{step}".encode()).hexdigest()
+_KEY = "steering_size:"
+
+
+def _key(step: int) -> str:
+    """The row's dedup key, which also records its step as a readable number."""
+    return f"{_KEY}{step}"
+
+
+def _step_of(key: str | None) -> int | None:
+    """The step *key* records, or None for a key this module cannot read."""
+    digits = (key or "").removeprefix(_KEY)
+    return int(digits) if (key or "").startswith(_KEY) and digits.isdigit() else None
 
 
 async def check_steering_size(db, identity_dir: Path | None = None) -> None:
@@ -132,8 +136,25 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
             (SOURCE, _TYPE),
         )
         newest = await cursor.fetchone()
-        steps = {_hash(s): s for s in _steps_through(max(size(text), STEERING_ROOM) + 100 * STEP)}
-        before = steps.get(newest[0]) if newest else None
+        target = _key(alert.step)
+        moved = newest is not None and newest[0] != target
+        if moved:
+            # A step change always writes a fresh row. An open row for this step
+            # can only be one an earlier tick failed to supersede, and its
+            # surfacing belongs to that tick: reusing it would keep a crossing up
+            # to critical from paging.
+            await observations.resolve_by_source_and_type(
+                db,
+                source=SOURCE,
+                type=_TYPE,
+                resolved_at=now.isoformat(),
+                resolution_notes="superseded: steering is at a different size step",
+                content_hashes=[target],
+            )
+        # Down only when the newest row's step is known and higher. A step this
+        # module cannot read (an older key, a changed step grid) counts as news.
+        before = _step_of(newest[0]) if moved else None
+        shrank = before is not None and before > alert.step
         new_id = str(uuid.uuid4())
         created = await observations.create(
             db,
@@ -144,10 +165,10 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
             priority=alert.priority,
             created_at=now.isoformat(),
             expires_at=(now + _OPEN_UNTIL_RESOLVED).isoformat(),
-            content_hash=_hash(alert.step),
+            content_hash=target,
             skip_if_duplicate=True,
         )
-        if created and before is not None and alert.step < before:
+        if created and shrank:
             # A shrink to a lower step is not news: the owner already saw more.
             # A critical row still pages unless the row it replaces was critical.
             await observations.carry_surfacing(
@@ -161,7 +182,7 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
             db,
             source=SOURCE,
             type=_TYPE,
-            keep_content_hash=_hash(alert.step),
+            keep_content_hash=target,
             resolved_at=now.isoformat(),
             resolution_notes="superseded: steering is at a different size step",
         )
