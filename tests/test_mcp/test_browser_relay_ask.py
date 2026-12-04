@@ -466,6 +466,66 @@ async def test_real_browser_deny_approve_and_a_second_click(monkeypatch):
             await chromium.close()
 
 
+_SHADOW_SHOP = (
+    "<title>Example Shop</title><shop-form></shop-form><script>window.subs=0;"
+    "customElements.define('shop-form', class extends HTMLElement { connectedCallback() {"
+    "const root = this.attachShadow({mode: 'open'});"
+    'root.innerHTML = "<form><input id=q><button type=submit>Place order</button></form>";'
+    "root.querySelector('form').onsubmit = e => { e.preventDefault(); window.subs++; };"
+    "} });</script>"
+)
+
+
+async def test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits(monkeypatch):
+    """A checkout field in an open shadow root: after the grant, the fill types
+    its value, still finds the field focused, and presses the one Enter."""
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        pytest.skip("playwright is not installed")
+    vault = FakeVault()
+    for name in ("request_action", "action_status", "consume_action", "cancel_action"):
+        monkeypatch.setattr(browser.release_client, name, getattr(vault, name))
+    monkeypatch.setattr(browser, "_is_remote_active", lambda: False)
+    monkeypatch.setattr(browser, "_is_camoufox_active", lambda: True)  # typed key by key
+    monkeypatch.setattr(browser, "_detach_dead_remote", lambda: None)
+    monkeypatch.setattr(browser, "_touch", lambda *a: None)
+    monkeypatch.setattr(browser, "_human_delay", AsyncMock())
+    monkeypatch.setattr(browser.payment_context, "POLL_S", 0.01)
+    monkeypatch.setattr(browser.card_fill, "relay_purchase_approval_enabled", lambda: True)
+    async with async_playwright() as p:
+        try:
+            chromium = await p.chromium.launch(headless=True)
+        except Exception as e:  # noqa: BLE001 - no browser binary here
+            pytest.skip(f"no Playwright Chromium ({type(e).__name__})")
+        try:
+            page = await chromium.new_page()
+            await page.route(
+                f"https://{HOST}/**",
+                lambda r: r.fulfill(body=_SHADOW_SHOP, content_type="text/html"),
+            )
+            await page.goto(f"https://{HOST}/checkout")
+            monkeypatch.setattr(browser, "_active_page", page)
+            with request_caller(RELAYED):
+                result = await browser.browser_fill("#q", "2\n")
+            assert "error" not in result, result
+            assert await page.evaluate("window.subs") == 1
+            assert [r["action"] for r in vault.requests] == ["fill_enter"]
+            assert len(vault.consumes) == 1
+            # The check itself: the field and its host are on the focus chain,
+            # and a field outside it is not.
+            await page.evaluate("document.body.insertAdjacentHTML('beforeend', '<input id=o>')")
+            await page.focus("#q")
+            still = browser._STILL_FOCUSED_JS
+            assert await page.locator("#q").evaluate(still) is True
+            assert await page.locator("shop-form").evaluate(still) is True
+            assert await page.locator("#o").evaluate(still) is False
+            await page.focus("#o")
+            assert await page.locator("#q").evaluate(still) is False
+        finally:
+            await chromium.close()
+
+
 # -- final review: one tap, one action, in every tool ---------------------------------
 
 

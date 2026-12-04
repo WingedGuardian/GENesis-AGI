@@ -5022,6 +5022,16 @@ async def _impl_browser_fill(selector: str, value: str) -> dict:
         return await _fill(page, selector, value)
 
 
+# Whether the field still holds focus: it is on the focus chain, read through
+# open shadow roots as _FOCUSED_LABEL_JS reads it (document.activeElement is
+# only the outermost shadow host).
+_STILL_FOCUSED_JS = """e => {
+  let a = document.activeElement;
+  while (a && a !== e && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+  return e === a;
+}"""
+
+
 async def _approved_fill_enter(page, selector: str, value: str) -> dict:
     """A fill's one submitting line break, under the owner's grant: type the
     value without it, then read the form and consume the grant, then press the
@@ -5036,7 +5046,7 @@ async def _approved_fill_enter(page, selector: str, value: str) -> dict:
         return typed
     try:
         still = await asyncio.wait_for(
-            page.locator(selector).first.evaluate("e => e === document.activeElement"), 3.0
+            page.locator(selector).first.evaluate(_STILL_FOCUSED_JS), 3.0
         )
     except Exception:
         still = False
