@@ -1566,24 +1566,29 @@ async def _resolution_label(gate, request_id: str) -> str:
 
 
 async def _handle_payment_tap(ctx: HandlerContext, query, user) -> None:
-    """``payapprove:<nonce>``: one answer per tap, "Approved" only for a grant."""
+    """``payapprove:<nonce>`` / ``paydeny:<nonce>``: one answer per tap.
+
+    "Approved" only for a grant, "Declined" only for a valid Deny, else "Refused".
+    """
     registry = ctx.payment_approvals
-    granted = False
+    outcome = "refused"
     if registry is None:
         answer = "Payment approval is unavailable here"
     else:
+        prefix, _, nonce = query.data.partition(":")
         try:
-            granted = await registry.handle_tap(
-                query.data.split(":", 1)[1], user.id if user else None, query.message
+            outcome = await registry.handle_tap(
+                nonce, user.id if user else None, query.message, deny=prefix == "paydeny"
             )
         except Exception:
             log.error("payment approval tap failed", exc_info=True)
-        answer = "Approved" if granted else "Refused"
+        answer = {"granted": "Approved", "denied": "Declined"}.get(outcome, "Refused")
+    settled = outcome in ("granted", "denied")
     try:
-        await query.answer(answer, show_alert=not granted)
+        await query.answer(answer, show_alert=not settled)
     except Exception:
         log.debug("Failed to answer payment approval tap", exc_info=True)
-    if granted:
+    if settled:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -1611,9 +1616,10 @@ async def handle_callback_query(
     query = update.callback_query
     if not query:
         return
-    # Card-release approval: decided by the registry alone, before the generic
-    # allowlist and before the approve/reject fall-through to ReplyWaiter.
-    if (query.data or "").startswith("payapprove:"):
+    # Card-release and relayed-action approval: decided by the registry alone,
+    # before the generic allowlist and before the approve/reject fall-through
+    # to ReplyWaiter.
+    if (query.data or "").startswith(("payapprove:", "paydeny:")):
         await _handle_payment_tap(ctx, query, update.effective_user)
         return
 

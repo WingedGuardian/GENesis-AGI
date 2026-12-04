@@ -7,6 +7,7 @@ Split from test_context_injection_budget.py, whose helpers it reuses.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -219,3 +220,190 @@ def test_a_fifo_identity_file_gets_a_named_alert_without_hanging(monkeypatch, ca
     named = bad_utf8 or fifo
     assert f"`{named}` could not be read" in out, out[-600:]
     assert f"Read {ident / named} directly" in out
+
+
+def test_the_steering_size_alert_room_is_the_hooks(monkeypatch, capsys, tmp_path):
+    """steering_size.STEERING_ROOM is the room the steering part really leaves
+    STEERING's text: the longest resolved text it emits whole. The recovery
+    header and audit line carry the identity path, about 1.5 units of room per
+    path character, so the tolerance grows with this run's path."""
+    from genesis.identity import steering_size
+    from genesis.identity.paths import read_identity
+
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text("# Steering\n")
+
+    def whole(n):
+        (ident / "STEERING.local.md").write_text("---\n\n" + "r" * n + "\n")
+        return "truncated at" not in _direct_part(monkeypatch, capsys, ident, "steering")
+
+    lo, hi = 0, 12_000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if whole(mid) else (lo, mid - 1)
+    whole(lo)
+    room = steering_size.size(read_identity("STEERING.md", ident))
+    slack = 100 + 2 * max(0, len(str(ident)) - 80)
+    assert abs(steering_size.STEERING_ROOM - room) <= slack, (room, len(str(ident)))
+
+
+# ── #5175: over its room, steering leaves out the OLDEST captured rules ──
+
+_SHIPPED_STEERING = (
+    "# Steering Rules\n\nShipped preamble.\n\n---\n\n## Capability Honesty\n\nNever bluff.\n"
+    "\n---\n\n## Ambiguous Signals\n\nLook it up.\n"
+    # A shipped block with no heading: kept under an append layer all the same.
+    "\n---\n\nA plain shipped rule.\n"
+)
+
+
+def _rule(i: int) -> str:
+    return f"Rule {i:03d}: " + "keep this owner correction whole " * 4
+
+
+def _rules_layer(n: int) -> str:
+    return "".join(f"---\n\n{_rule(i)}\n\n" for i in range(n))
+
+
+def _assert_newest_kept(out: str, n: int, ident: Path, total: int | None = None) -> None:
+    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
+    assert "CUT" not in out and "truncated at" not in out
+    assert _rule(n - 1).strip() in out  # the newest, whole
+    assert _rule(0).strip() not in out  # the oldest left out first
+    assert f"(of {total or n}) not shown for size; read {ident / 'STEERING.local.md'} for them.]_" in out
+    # Left out from the oldest end only: every kept rule is a newest suffix.
+    kept = [i for i in range(n) if _rule(i).strip() in out]
+    assert kept == list(range(n - len(kept), n))
+    assert f"_[{(total or n) - len(kept)} older captured steering rules" in out
+
+
+@pytest.mark.parametrize("part", ["steering", "identity-core"])
+def test_an_append_layer_over_its_room_keeps_shipped_and_newest_rules(monkeypatch, capsys, tmp_path, part):
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "SOUL.md").write_text("S" * 6_000)
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(_rules_layer(80))
+    out = _direct_part(monkeypatch, capsys, ident, part)
+    _assert_newest_kept(out, 80, ident)
+    for line in ("# Steering Rules", "## Capability Honesty", "Never bluff.", "## Ambiguous Signals", "A plain shipped rule."):
+        assert line in out
+    # The notice stands where the left-out rules were: after the shipped text.
+    assert out.index("A plain shipped rule.") < out.index("not shown for size") < out.index(_rule(79).strip())
+
+
+def test_a_replace_layer_over_its_room_keeps_its_sections_and_newest_rules(monkeypatch, capsys, tmp_path):
+    """The dashboard writes a replace layer as the marker plus the whole text,
+    shipped sections included; those are the OLDEST blocks and must not go."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(
+        "<!-- genesis: replace -->\n" + _SHIPPED_STEERING.replace("Never bluff.", "Never bluff, edited.")
+        + "\n" + _rules_layer(70)
+    )
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    # A replace layer never opens the shipped file, so only a heading or a note
+    # marks structure there: the copied heading-less block counts as a rule (71),
+    # and as the oldest it is the first left out.
+    _assert_newest_kept(out, 70, ident, total=71)
+    assert "A plain shipped rule." not in out
+    assert "_[The shipped STEERING.md is replaced by STEERING.local.md.]_" in out
+    for line in ("# Steering Rules", "## Capability Honesty", "Never bluff, edited.", "## Ambiguous Signals"):
+        assert line in out
+
+
+def test_steering_that_fits_is_emitted_as_the_resolver_reads_it(monkeypatch, capsys, tmp_path):
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(_rules_layer(5))
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    resolved = _ctx._identity_paths().read_identity("STEERING.md", ident).strip()
+    assert resolved in out and "not shown for size" not in out
+
+
+def test_a_single_oversized_rule_still_truncates(monkeypatch, capsys, tmp_path):
+    """The newest rule is never left out: one rule too big for the room is cut
+    with the usual notice, as before."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(_rules_layer(3) + "---\n\n" + "Z" * 12_000 + "\n")
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
+    assert "_[3 older captured steering rules (of 4)" in out
+    assert "Z" * 1_000 in out and "truncated at" in out
+    assert "## Ambiguous Signals" in out
+
+
+@pytest.mark.parametrize("missing", [("read_layers", "split_blocks", "is_structure"), ("is_structure",)])
+def test_an_older_resolver_falls_back_to_the_end_cut(monkeypatch, capsys, tmp_path, missing):
+    """The hook loads main's paths.py by a fixed path: one without read_layers,
+    or without is_structure, must cost nothing but the new behaviour."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(_rules_layer(80))
+    real = _ctx._identity_paths()
+    old = type(real)("old_paths")
+    old.__dict__.update({k: v for k, v in vars(real).items() if k not in missing})
+    monkeypatch.setattr(_ctx, "_identity_paths", lambda: old)
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
+    assert "truncated at" in out and _rule(0).strip() in out
+
+
+def test_leaving_out_rules_takes_a_few_measures_whatever_the_rule_count(monkeypatch, tmp_path):
+    """Bisection, not one join and measure per rule: a quadratic loop over
+    thousands of rules ran past the steering hook's 30 s timeout, which loses
+    the whole part."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text(_SHIPPED_STEERING)
+    (ident / "STEERING.local.md").write_text(_rules_layer(3_000))
+    monkeypatch.setattr(_ctx, "_IDENTITY_DIR", ident)
+    calls = {}
+
+    def fits(text):
+        dropped = int(re.search(r"_\[(\d+) older", text).group(1))
+        calls[dropped] = _ctx.utf16_len(text) <= 9_000
+        return calls[dropped]
+
+    text = _ctx._steering_within(_ctx._identity_paths(), fits)
+    assert len(calls) <= 14  # 1 + ceil(log2(3_000))
+    assert _ctx.utf16_len(text) <= 9_000 and _rule(2_999).strip() in text
+    assert "older captured steering rules (of 3000)" in text
+    # The fewest left out: leaving out one rule fewer was measured, and did not fit.
+    dropped = int(re.search(r"_\[(\d+) older", text).group(1))
+    assert calls[dropped] is True and calls[dropped - 1] is False
+
+
+@pytest.mark.parametrize(
+    ("shipped", "replace"),
+    [
+        (_SHIPPED_STEERING, False),
+        ("", False),
+        ("  \n", False),  # whitespace-only: compose returns the local layer alone
+        (None, False),
+        (_SHIPPED_STEERING, True),
+        (None, True),  # replace with no shipped file: no note block
+    ],
+)
+def test_the_rules_left_out_do_not_depend_on_the_compose_branch(monkeypatch, tmp_path, shipped, replace):
+    """The candidates are the local layer's blocks after its first, whichever
+    branch composed the text: its preamble is never left out, and every rule is."""
+    from genesis.identity.paths import REPLACE_MARKER
+
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    if shipped is not None:
+        (ident / "STEERING.md").write_text(shipped)
+    body = "A hand-written preamble line\n---\nRule one\n---\nRule two\n---\nRule three\n"
+    (ident / "STEERING.local.md").write_text((REPLACE_MARKER + "\n" if replace else "") + body)
+    monkeypatch.setattr(_ctx, "_IDENTITY_DIR", ident)
+    text = _ctx._steering_within(_ctx._identity_paths(), lambda t: False)
+    assert "_[2 older captured steering rules (of 3)" in text
+    assert "A hand-written preamble line" in text and "Rule three" in text
+    assert "Rule one" not in text and "Rule two" not in text

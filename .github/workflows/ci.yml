@@ -995,9 +995,18 @@ jobs:
         # job installs no browser; #4635). Measured locally with pytest -rs under
         # the same skip: 121 skipped for the file. 608 + 121 = 729, to be re-measured
         # on this PR's own run.
+        # Native validator writers (#4973): two more opt-in CASES, the
+        # "inconclusive" and "failed" verdicts in test_validator_writers_native.py,
+        # each run for the cli and app clients and skipped without the native
+        # Codex stack: 2 x 2 = 4 more skips (its earlier PR run measured 612 on a
+        # 608 ceiling). 729 + 4 = 733.
+        # Relayed purchase tap (#5269): one real-browser case,
+        # test_browser_relay_ask.py::test_real_browser_deny_approve_and_a_second_click,
+        # skips with "playwright is not installed" (this job does not install it).
+        # Its PR run measured 734 on the 733 ceiling, every test passing. 733 + 1 = 734.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 729
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 734
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

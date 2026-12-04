@@ -2135,7 +2135,20 @@ be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, o
 `git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
 as the first step, with nothing after the create, counts as writing nothing, so
 `git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming
+spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
+verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
+specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be
+read), also owes everything left by reviews whose prompt names this branch or worktree,
+and only a newer such review clears it. A contradiction from a review whose prompt does not name this
+branch (or names a branch with no `/` or `-`) is set aside when the body names another
+spec with a verdict, so in a session that builds several specs, name the branch or
+worktree in every reviewer prompt (the worktree path when the branch or the worktree's
+bare name has neither, and a branch with `/` or `-` from the main checkout). A malformed
+verdict from a review whose prompt names specs holds only creates owing those specs. A body whose `Spec:` lines name several specs owes
+each: a further `.md` word is owed when it is a reviewed name, or a spec-folder file that
+is not a report of a spec already named (so a plan path on the line is not owed). A body
+naming no spec still owes every tied review. A review whose message
 mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
 run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
 ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the

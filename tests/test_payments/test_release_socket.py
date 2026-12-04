@@ -79,7 +79,10 @@ class FakeRegistry:
     def attach_audit(self, _audit) -> None:
         pass
 
-    async def request(self, fields, *, audit_detail=None, timeout_s=None) -> str:
+    def ready(self) -> bool:
+        return True
+
+    async def request(self, fields, *, audit_detail=None, timeout_s=None, kind=ap.CARD) -> str:
         self.fields.append(dict(fields))
         fut = asyncio.get_running_loop().create_future()
         self.futures.append(fut)
@@ -217,4 +220,47 @@ async def test_the_same_child_with_a_python_variable_is_refused(rig):
     row = (await _rows(db))[-1]
     assert row["detail"]["peer"]["check"] == "python env"
     assert row["detail"]["peer"]["python_env"] == ["PYTHONDONTWRITEBYTECODE"]
+    assert reg.futures == []
+
+
+ACTION_REQUEST = {
+    "op": "action_request",
+    "host": "shop.example.com",
+    "page_title": "Checkout",
+    "control_label": "Buy now",
+    "action": "click",
+}
+
+
+async def test_the_health_server_peer_may_ask_for_an_action_approval(rig):
+    """The same caller check as a release: the stand-in health server passes it."""
+    svc, reg, db, script, env, _request = rig
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(script),
+        "--server",
+        "health",
+        env={**env, "REQUEST": json.dumps(ACTION_REQUEST)},
+        stdout=asyncio.subprocess.PIPE,
+    )
+    async with asyncio.timeout(20):
+        while not reg.futures:
+            await asyncio.sleep(0.01)
+    reg.futures[0].set_result(ap.DENIED)  # the child's release ops then just read refused
+    out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    assert json.loads(out)["request"] == "ok"
+    assert reg.fields[0]["Control"] == "Buy now (as the page shows it)"
+    assert "Genesis-launched session" in reg.fields[0]["Requester"]
+
+
+async def test_pytest_itself_is_refused_an_action_approval(rig):
+    svc, reg, db, _script, _env, _request = rig
+    reader, writer = await asyncio.open_unix_connection(str(svc._socket_path))
+    writer.write((json.dumps(ACTION_REQUEST) + "\n").encode())
+    await writer.drain()
+    reply = json.loads(await reader.readline())
+    writer.close()
+    assert reply == {"ok": False, "error": "peer not allowed"}
+    row = (await _rows(db))[-1]
+    assert (row["event"], row["detail"]["peer"]["check"]) == ("action_refused", "argv mismatch")
     assert reg.futures == []

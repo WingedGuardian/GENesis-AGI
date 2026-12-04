@@ -129,8 +129,10 @@ def _verdict_s(config: GuardianConfig) -> float:
     then check_pause_state (5 s plus the grace over HTTP, then a 5 s exec); then
     the suspicious checks, the slowest the memory read's two execs or the API
     depth read, which run only when every probe is alive; otherwise the failed
-    probes read again (reread_failed, the same slowest probe) and the pause
-    check again. 82 s at the ProbeConfig defaults."""
+    probes read again (reread_failed, the same slowest probe) together with the
+    pause check. Counted as if those two ran one after the other: deliberately
+    conservative (about 70 s at the defaults as they run, 82 s counted), since
+    max_s only bounds a holder whose host side died."""
     p = config.probes
     http = p.http_timeout_s + 2
     probes = max(2 * http + 5, 2 * p.probe_timeout_s + 0.5)
@@ -489,15 +491,14 @@ class RecoveryEngine:
         """The approval judged inside ``hold``, right before incus acts: None
         when it stands and the hold still holds, or the detail to return
         (nothing ran). A verdict that raises leaves as _VerdictRaised."""
-        if self._still_stands is None:
-            return None
-        try:
-            verdict = await self._still_stands()
-        except BaseException as exc:
-            raise _VerdictRaised(exc) from None
-        if verdict != "stands":
-            return _StoodDown(verdict)
-        if await self._unheld(hold):  # the verdict took long enough to outlive the hold
+        if self._still_stands is not None:
+            try:
+                verdict = await self._still_stands()
+            except BaseException as exc:
+                raise _VerdictRaised(exc) from None
+            if verdict != "stands":
+                return _StoodDown(verdict)
+        if await self._unheld(hold):  # the verdict, or the time before it, outlived the hold
             return _held(f"{what}: the update.lock hold ended before it ran", True)
         return None
 
