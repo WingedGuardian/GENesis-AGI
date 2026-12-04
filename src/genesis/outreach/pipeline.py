@@ -506,9 +506,9 @@ class OutreachPipeline:
             return _suppressed_awaited_result(), None
         self._inflight_awaited.add(key)
         try:
-            # Pre-register waiter if button key provided
-            if waiter_key:
-                self._reply_waiter.register(waiter_key)
+            # Pre-register waiter if button key provided. The future is held,
+            # not looked up again: a tap during the send resolves and pops it.
+            pre_registered = self._reply_waiter.register(waiter_key) if waiter_key else None
             if button_only:
                 # Before the send: the prompt is visible before submit_raw
                 # returns, and a typed word in that gap must still get "tap
@@ -543,7 +543,7 @@ class OutreachPipeline:
 
             try:
                 reply = await self._reply_waiter.wait_for_reply(
-                    actual_key, timeout_s=timeout_s,
+                    actual_key, timeout_s=timeout_s, future=pre_registered,
                 )
             finally:
                 # Clean up both keys to prevent stale entries (resolve only

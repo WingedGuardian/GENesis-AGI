@@ -210,9 +210,17 @@ class ReplyWaiter:
 
     async def wait_for_reply(
         self, delivery_id: str, *, timeout_s: float = DEFAULT_REPLY_TIMEOUT_S,
+        future: asyncio.Future[str] | None = None,
     ) -> str | None:
-        """Wait for a reply to a specific delivery. Returns None on timeout."""
-        future = self._waiters.get(delivery_id)
+        """Wait for a reply to a specific delivery. Returns None on timeout.
+
+        Pass the *future* ``register`` returned when the key was registered
+        before a send: a reply that resolved it during the send has already
+        popped the key, and looking the key up again would wait on a fresh
+        future that nothing resolves.
+        """
+        if future is None:
+            future = self._waiters.get(delivery_id)
         if future is None:
             future = self.register(delivery_id)
         try:

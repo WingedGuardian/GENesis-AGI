@@ -1138,6 +1138,27 @@ async def test_button_only_is_pending_while_the_prompt_is_being_sent(config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("button_only", [True, False])
+async def test_a_tap_made_while_the_prompt_is_being_sent_is_kept(config, button_only):
+    """A tap that lands before submit_raw returns (its post-send writes) must
+    not be lost to a fresh future, on the button-only and the plain button
+    (Sentinel) paths alike."""
+    pipeline = _button_only_pipeline()
+
+    async def send(*_a, **_k):
+        assert pipeline._reply_waiter.resolve("uuid-1", "approve")
+        return _delivered_result()
+
+    pipeline.submit_raw = send
+    if not button_only:
+        pipeline._attach_waiter_context = MagicMock()
+    _result, reply = await pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=0.5, waiter_key="uuid-1", button_only=button_only,
+    )
+    assert reply == "approve"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["raise", "cancel", "undelivered"])
 async def test_button_only_record_cleared_when_the_send_fails(config, outcome):
     from genesis.outreach.types import OutreachResult
