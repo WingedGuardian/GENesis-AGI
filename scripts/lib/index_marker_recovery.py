@@ -12,7 +12,26 @@ SCHEMA_VERSION = 5
 READY_KEY = "automatic_protocol_ready"
 CUTOVER_KEY = "strict_cutover_completion"
 CUTOVER_RECORD = {"version": 1, "schema_version": SCHEMA_VERSION, "protocol": 3}
-QUEUE_TABLES = {"pending", "inflight", "failed", "repo_state", "legacy_imports"}
+QUEUE_FIELDS = {
+    "pending": {
+        "hash", "provider", "repo_path", "mode", "requested_at", "attempts",
+        "legacy_unqualified", "legacy_shared_attempts",
+    },
+    "inflight": {
+        "hash", "repo_path", "tools", "provider", "protocol", "mode", "requested_at",
+        "attempts", "claim_id", "execution_seq", "legacy_unqualified", "legacy_shared_attempts",
+        "outcome_action", "outcome_recorded_at",
+    },
+    "failed": {
+        "hash", "provider", "legacy_diagnostic", "repo_path", "tools", "mode", "requested_at",
+        "attempts", "reason", "raw_payload", "failed_at", "legacy_unqualified", "legacy_shared_attempts",
+    },
+    "repo_state": {"hash", "last_full", "full_backoff", "repo_path"},
+    "legacy_imports": {
+        "source_name_bytes", "content_sha256", "source_mtime_ns", "imported_at",
+        "disposition", "reason", "raw_payload",
+    },
+}
 PROVIDER_FIELDS = {
     "hash", "repo_path", "provider", "hazard_revision", "accepted_sequence",
     "accepted_terminal_sha256", "accepted_control_sha256", "accepted_source_identity",
@@ -34,6 +53,10 @@ CREATE INDEX executions_unbound ON executions(hash,execution_seq) WHERE completi
 CREATE UNIQUE INDEX executions_observation ON executions(hash,provider,nonce_origin)
  WHERE entry_kind='legacy-observation';
 """
+
+
+class CutoverRetirementError(OSError):
+    """The strict-cutover transaction committed before artifact retirement failed."""
 
 
 def compatible_schema(db, default, native):
@@ -148,8 +171,13 @@ def decision_gate(db, api, *, native=False, admission=None, cutover=False):
                 if admission is not None:
                     refuse_unrepresented(db, residual, admission, residual_context=annotations)
                 yield db, finalize
-            api['_legacy'].retire(api['marker_dir'](), imported, api['_fsync_dir'])
-            api['_legacy'].retire(api['marker_dir'](), list(dict.fromkeys(native_imported)), api['_fsync_dir'])
+            try:
+                api['_legacy'].retire(api['marker_dir'](), imported, api['_fsync_dir'])
+                api['_legacy'].retire(api['marker_dir'](), list(dict.fromkeys(native_imported)), api['_fsync_dir'])
+            except OSError as error:
+                if cutover:
+                    raise CutoverRetirementError(str(error)) from error
+                raise
     finally:
         active = False
 
@@ -164,8 +192,10 @@ def cutover_status(db, native):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if version == SCHEMA_VERSION:
         validate_schema(db, native)
-        if QUEUE_TABLES - tables:
-            raise RuntimeError("incomplete queue schema")
+        for table, required in QUEUE_FIELDS.items():
+            columns = {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+            if table not in tables or not required <= columns:
+                raise RuntimeError(f"incomplete queue schema: {table}")
     rows = (
         db.execute("SELECT key,value FROM queue_meta WHERE key IN (?,?,?)",
                    (READY_KEY, CUTOVER_KEY, "schema_version")).fetchall()

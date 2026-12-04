@@ -65,6 +65,13 @@ def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
     if args.cmd == "strict-cutover":
         try:
             result = api['strict_cutover']()
+        except api['_recovery'].CutoverRetirementError as error:
+            print(
+                f"index_marker: strict cutover committed; artifact retirement failed: {error}; "
+                "rerun strict-cutover under the freeze to retry remaining cleanup",
+                file=sys.stderr,
+            )
+            return 2
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
             print(f"index_marker: strict cutover refused: {error}", file=sys.stderr)
             return 2

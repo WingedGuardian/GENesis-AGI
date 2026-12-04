@@ -40,7 +40,7 @@ def assert_replay_preserves_evidence(db, before):
 
 
 def test_failed_commit_restores_original_schema_and_retains_unimported_evidence(
-    queue, tmp_path, monkeypatch
+    queue, tmp_path, monkeypatch, capsys
 ):
     queue._prepare()
     path, raw = artifact(queue, tmp_path)
@@ -64,8 +64,9 @@ def test_failed_commit_restores_original_schema_and_retains_unimported_evidence(
             "_configured_connection",
             lambda *a, **kw: FailingCommit(original(*a, **kw)),
         )
-        with pytest.raises(OSError, match="commit failure"):
-            queue.strict_cutover()
+        assert queue.main(["strict-cutover"]) == 2
+    refused = capsys.readouterr()
+    assert not refused.out and "strict cutover refused: cutover commit failure" in refused.err
     with closing(queue._connect()) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert _snapshot(db) == before
@@ -76,7 +77,7 @@ def test_failed_commit_restores_original_schema_and_retains_unimported_evidence(
 
 
 def test_postcommit_retirement_failure_keeps_completion_and_replays_without_reset(
-    queue, tmp_path, monkeypatch
+    queue, tmp_path, monkeypatch, capsys
 ):
     queue._prepare()
     path, raw = artifact(queue, tmp_path)
@@ -86,8 +87,12 @@ def test_postcommit_retirement_failure_keeps_completion_and_replays_without_rese
 
     with monkeypatch.context() as patch:
         patch.setattr(queue._legacy, "retire", fail)
-        with pytest.raises(OSError, match="retirement failure"):
-            queue.strict_cutover()
+        assert queue.main(["strict-cutover"]) == 2
+    incomplete = capsys.readouterr()
+    assert not incomplete.out
+    assert "strict cutover committed; artifact retirement failed" in incomplete.err
+    assert "cutover retirement failure" in incomplete.err
+    assert "rerun strict-cutover under the freeze" in incomplete.err
     (retained,) = path.parent.glob(path.name + ".migrating-*")
     assert not path.exists() and retained.read_bytes() == raw
     with closing(queue._connect()) as db:

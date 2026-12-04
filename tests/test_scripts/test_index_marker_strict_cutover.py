@@ -186,6 +186,32 @@ def test_ready_refuses_duplicate_metadata_rows(queue, key):
         queue.strict_cutover()
 
 
+@pytest.mark.parametrize(
+    "table,column",
+    [
+        ("pending", "mode"),
+        ("pending", "legacy_unqualified"),
+        ("inflight", "claim_id"),
+        ("failed", "raw_payload"),
+        ("repo_state", "full_backoff"),
+        ("repo_state", "repo_path"),
+        ("legacy_imports", "source_mtime_ns"),
+    ],
+)
+def test_ready_refuses_a_damaged_queue_layout_with_valid_completion(queue, table, column):
+    queue.strict_cutover()
+    with closing(queue._connect()) as db, queue._transaction(db):
+        db.execute(f"ALTER TABLE {table} RENAME COLUMN {column} TO damaged_column")
+    before = queue.database_path().read_bytes()
+    ready = _cli("automatic-ready")
+    assert ready.returncode == 2 and not ready.stdout
+    assert f"incomplete queue schema: {table}".encode() in ready.stderr
+    cutover = _cli("strict-cutover")
+    assert cutover.returncode == 2 and not cutover.stdout
+    assert f"incomplete queue schema: {table}".encode() in cutover.stderr
+    assert queue.database_path().read_bytes() == before
+
+
 @pytest.mark.parametrize("typed,expected", [(True, 75), (False, 2)])
 def test_readiness_does_not_price_a_generic_timeout_as_contention(queue, monkeypatch, typed, expected):
     def fail(*args, **kwargs):

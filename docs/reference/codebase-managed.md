@@ -679,15 +679,17 @@ readiness flag. It never takes the indexing locks held by the freeze. The
 operator verifies and maintains those locks. A prior schema-5 conversion can
 publish readiness without rerunning the initial legacy projection.
 
-The command reports `converted` or `already_converted` on success. On refusal
-or an interrupted reply, keep the timer stopped and the freeze held. Inspect
-the read-only readiness and import status before retrying the same operation.
-A committed conversion stays committed if artifact retirement or reply delivery
-fails. Replay uses retained identities. Preserve the backup and do not overwrite
-a queue that accepted newer writes.
+The command reports `converted` or `already_converted` on success. If artifact
+retirement fails after commit, it reports the committed conversion and exits 2.
+Rerun under the freeze to retry remaining cleanup. On refusal or an interrupted
+reply, keep the timer stopped and the freeze held. Inspect the read-only readiness
+and import status before retrying. Replay uses retained identities. Preserve the
+backup and do not overwrite a queue that accepted newer writes.
 
-`automatic-ready` exits 0 for validated completion, 10 for an incomplete
-protocol, 75 for queue contention, and 2 for an observation error. Older
+`automatic-ready` checks the required queue columns on the same read-only
+snapshot as the completion record. It exits 0 for validated completion,
+10 for an incomplete protocol, 75 for queue contention, and 2 for an
+observation error. Older
 captured readers refuse the positive flag. A ready result permits the
 compatible captured runner to proceed to its existing queue gates. Provider
 enablement, retry authority, resource preflight, native qualification and
