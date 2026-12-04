@@ -661,10 +661,10 @@ _CALL_SITE_META: dict[str, dict] = {
         "cc_model": "Haiku",
         "model_tier": "cc",
     },
-    # /resume done-marker classifier (cc/resume_marker/judges.py). Manual
-    # cost_policy (empty chain by design, repo_pulse twin: headless CC, never an
-    # API provider). wired=False until the morning sweep that calls it lands
-    # (and records its runs); remove it then.
+    # /resume done-marker classifier (cc/resume_marker/judges.py), called by
+    # the morning sweep (cc/resume_marker/sweep.py) when its mode is not off;
+    # the sweep records each stage's run. Manual cost_policy (empty chain by
+    # design, repo_pulse twin: headless CC, never an API provider).
     "resume_done_judge_a": {
         "description": "/resume done-marker judge A: decides whether an idle interactive session is finished (DONE / NOT_DONE / ABSTAIN with a confidence) from its last 6 turns, mission and ledger. Headless CC (`sonnet` alias), no API fallback: session excerpts go only to Anthropic, and a failure means no mark this run.",
         "category": "assessment",
@@ -673,7 +673,6 @@ _CALL_SITE_META: dict[str, dict] = {
         "dispatch": "cli",
         "cc_model": "Sonnet",
         "model_tier": "cc",
-        "wired": False,
         "see_also": ["resume_done_judge_b", "resume_done_auditor"],
     },
     "resume_done_judge_b": {
@@ -684,7 +683,6 @@ _CALL_SITE_META: dict[str, dict] = {
         "dispatch": "cli",
         "cc_model": "Sonnet",
         "model_tier": "cc",
-        "wired": False,
         "see_also": ["resume_done_judge_a", "resume_done_auditor"],
     },
     "resume_done_auditor": {
@@ -695,7 +693,6 @@ _CALL_SITE_META: dict[str, dict] = {
         "dispatch": "cli",
         "cc_model": "Opus",
         "model_tier": "cc",
-        "wired": False,
         "see_also": ["resume_done_judge_a", "resume_done_judge_b"],
     },
     "model_fusion": {

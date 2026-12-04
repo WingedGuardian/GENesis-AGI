@@ -6,7 +6,8 @@ table's CHECK), so that session is judged again next run. Re-judging a session
 overwrites its verdict columns and keeps ``marked_at`` / ``stripped_seen_at``,
 which record what was done to the transcript, not what was decided about it.
 Retention: :func:`delete_missing`, run by the sweep against the transcripts on disk.
-Schema authority: migration 20261202192656_resume_marks.
+Schema authority: migrations 20261202192656_resume_marks and
+20261202200205_resume_marks_judge_keys.
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ _VERDICT_COLUMNS = (
     "size_at_judge",
     "last_entry_ts_at_judge",
     "judged_at",
+    "prompt_hash",
+    "context_hash",
 )
 
 
@@ -67,6 +70,8 @@ async def upsert_verdict(
     audit_reason: str | None = None,
     audit_model: str | None = None,
     judged_at: str | None = None,
+    prompt_hash: str | None = None,
+    context_hash: str | None = None,
 ) -> None:
     """Insert or overwrite a session's verdict. Raises ValueError for FAILED or an unknown verdict."""
     if verdict not in STORED_VERDICTS:
@@ -89,6 +94,8 @@ async def upsert_verdict(
         "size_at_judge": size_at_judge,
         "last_entry_ts_at_judge": last_entry_ts_at_judge,
         "judged_at": judged_at or _now(),
+        "prompt_hash": prompt_hash,
+        "context_hash": context_hash,
     }
     cols = ", ".join(_VERDICT_COLUMNS)
     marks = ", ".join("?" for _ in _VERDICT_COLUMNS)
@@ -118,6 +125,19 @@ async def mark(db: aiosqlite.Connection, session_id: str, *, marked_at: str | No
         "UPDATE resume_marks SET marked_at = ?, stripped_seen_at = NULL "
         "WHERE session_id = ? AND verdict = 'MARK'",
         (marked_at or _now(), session_id),
+    )
+    await db.commit()
+    return (cursor.rowcount or 0) > 0
+
+
+async def record_stripped(
+    db: aiosqlite.Connection, session_id: str, *, seen_at: str | None = None
+) -> bool:
+    """Record that a marked session's ✓ is gone. Only the first sighting after a mark counts."""
+    cursor = await db.execute(
+        "UPDATE resume_marks SET stripped_seen_at = ? "
+        "WHERE session_id = ? AND marked_at IS NOT NULL AND stripped_seen_at IS NULL",
+        (seen_at or _now(), session_id),
     )
     await db.commit()
     return (cursor.rowcount or 0) > 0
