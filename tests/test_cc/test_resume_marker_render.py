@@ -73,6 +73,25 @@ def test_no_cutoff_keeps_every_entry(transcript_path):
     assert "past the cutoff" in transcript["messages"][-1]["text"]
 
 
+@pytest.mark.parametrize("status", ["open", "in_progress", "open(at snapshot)"])
+def test_a_live_ledger_row_reaches_judges_and_auditor_whole(transcript_path, status):
+    # The judges weigh live rows, and the deciding clause can be the row's
+    # ending; a closed row keeps the 200-character cut.
+    live = "Hand the merge to the closing session. " * 10 + "THEN THIS SESSION VERIFIES THE DEPLOY."
+    closed = "x" * 300
+    ctx = _context() | {
+        "ledger": [{"text": live, "status": status}, {"text": closed, "status": "done"}]
+    }
+    transcript = render.read_transcript(transcript_path, cutoff=_CUTOFF)
+    blocks = [
+        render.session_block(transcript=transcript, **ctx),
+        render.audit_block(transcript_path, cutoff=_CUTOFF, **ctx),
+    ]
+    for block in blocks:
+        assert f"[{status}] {live}\n" in block
+        assert f"[done] {'x' * 200} [...]\n" in block
+
+
 def _text(text):
     return {"kind": "text", "text": text}
 
