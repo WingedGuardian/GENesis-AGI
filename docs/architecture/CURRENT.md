@@ -6824,7 +6824,7 @@ verified: 81bbdb0a9 2026-11-08
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.166.0 reference binary.
+  Interactive native qualification records a Codex0.173.0 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
