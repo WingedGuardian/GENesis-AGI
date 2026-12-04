@@ -743,6 +743,11 @@ class OutreachPipeline:
                 topic_cat = self._topic_manager.resolve_outreach_category(
                     request.category.value,
                 )
+                # Relay reports and skill proposals stay ALERTs (governance, urgency,
+                # dedup and, for relay reports, the content-scan fallback key on that)
+                # but post to the Activity topic, not Alerts (#5287).
+                if _is_relay_alert(request) or request.signal_type == "skill_proposal":
+                    topic_cat = "activity"
                 thread_id = await self._topic_manager.get_or_create_persistent(topic_cat)
 
             # Primary delivery — supergroup if available, fallback to DM
