@@ -166,6 +166,10 @@ class _Egress:
             scrubbed, failed = self._scrub.scrub_text(self._values.redact(text, partial=True))
             if failed or scrubbed is None:
                 return None
+            # The scrubber can re-encode what it rewrote (JSON with escaped
+            # non-ASCII): anything that is no longer canonical is withheld.
+            if canonical_text(scrubbed) != scrubbed:
+                return None
             scrubbed = redact_locations(scrubbed)
             # Any credential finding, a location shape the table knows that is
             # still present, or an anchor it should have consumed withholds the text.

@@ -707,3 +707,17 @@ def test_an_encoding_that_could_hide_a_secret_or_location_is_withheld(egress, te
 )
 def test_decoding_redacts_or_keeps_but_never_rebuilds(egress, text, expected):
     assert egress.clean(text) == expected
+
+
+# --- owner-approved final fix (Codex and CodeRabbit at 855b87947) -----------------
+
+
+def test_text_the_scrubber_re_encodes_is_withheld(egress):
+    bs = chr(92)
+    text = '{"pass' + bs + 'u0077ord":"private-value", "email":"alice@caf' + chr(0xE9)
+    assert egress.clean(text + '.example.com"}') is None
+
+
+def test_a_quoted_email_local_part_never_leaves(egress):
+    out = egress.clean('mail "Alice Smith"@example.com now')
+    assert out == "mail [location:email] now"

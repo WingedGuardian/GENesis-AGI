@@ -901,3 +901,14 @@ def test_canonical_text_keeps_ordinary_percent_ampersand_and_lone_surrogate_spel
 
     for text in ("50% off & more", "odd " + chr(92) + "ud800 spelling"):
         assert canonical_text(text) == text
+
+
+def test_a_long_run_of_private_ipv6_prefixes_stays_linear():
+    import time
+
+    from genesis.security.output_scanner import redact_locations
+
+    start = time.perf_counter()
+    redact_locations("fd00:" * 40_000 + "z")
+    redact_locations("fe80:" * 40_000 + "z")
+    assert time.perf_counter() - start < 5

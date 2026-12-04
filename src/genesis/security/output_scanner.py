@@ -386,7 +386,7 @@ _LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "email",
         re.compile(
-            r"(?i)(?<![\w.'+-])[\w.'+-]+@"
+            r"(?i)(?:(?<![\w.'+-])[\w.'+-]+|\"[^\"\r\n]{1,64}\")@"
             r"(?:(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\[[^\]\s]{1,64}\])"
         ),
     ),
@@ -402,8 +402,9 @@ _LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_ip", re.compile(r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
     ("private_ip", re.compile(r"\b169\.254\.\d{1,3}\.\d{1,3}\b")),
     ("private_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
-    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f]{0,4}:[0-9a-f:]*(?![\w:])")),
-    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f]{0,4}:[0-9a-f:]*(?![\w:])")),
+    # Bounded to an address's length, so a long run of prefixes stays linear.
+    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f]{0,4}:[0-9a-f:]{0,32}(?![\w:])")),
+    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f]{0,4}:[0-9a-f:]{0,32}(?![\w:])")),
     ("private_ip", re.compile(r"(?<![\w:])::1(?![\w:])")),
 )
 # Independent of the table above: anchors that should never survive its redaction.
@@ -469,7 +470,7 @@ def scan_leaving(content: str) -> set[str]:
     two control-normalised views ``scan_outbound_normalised`` uses, plus
     ``location_tell`` when an anchor the table should always consume survives.
     The table half only finds a shape the table knows; a shape it lacks entirely
-    (a quoted email local part, a dotless user@host) is not seen by either."""
+    (a dotless user@host such as ``user@buildbox``) is not seen by either."""
     views = {content, _invisible_replaced(content, ""), _invisible_replaced(content, " ")}
     found = {name for name, pattern in _LEAVING_LOCATIONS for v in views if pattern.search(v)}
     if any(_LEAVING_TELLS.search(v) for v in views):
