@@ -406,6 +406,7 @@ pytest_plugins = [
     "tests._live_closure",
     "tests._live_outbound",
     "tests._live_writes",
+    "tests._litellm_isolation",
     "tests._rerun_ledger",
     "tests._session_config",
 ]
@@ -1038,6 +1039,22 @@ async def db():
     wrapped = SerializedConnection(conn)
     yield wrapped
     await wrapped.close()
+
+
+@pytest.fixture
+async def file_db(tmp_path):
+    """Seed an isolated SQLite file for tests that open a second connection."""
+    from genesis.db.connection import get_db
+    from genesis.db.schema import create_all_tables, seed_data
+
+    conn = await get_db(tmp_path / "genesis.db")
+    try:
+        await create_all_tables(conn)
+        await seed_data(conn)
+        await conn.commit()
+        yield conn
+    finally:
+        await conn.close()
 
 
 @pytest.fixture(autouse=True)

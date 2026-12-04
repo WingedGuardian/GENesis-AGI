@@ -5,10 +5,12 @@ text*; this package answers *what is the typed answer, and how sure are we*.
 Both are cognitive infrastructure that memory, triage, ego and autonomy call
 into.
 
-Today this package is the **registry only** — the enumerable catalogue of
-Genesis's bounded-choice decisions, and the validation that keeps those
-declarations honest. Coverage is not yet complete: an enumeration is a
-floor, not the full set. Backends and calibration land on top of it.
+This package holds the **registry** (the enumerable catalogue of Genesis's
+bounded-choice decisions, and the validation that keeps those declarations
+honest; coverage is a floor, not the full set) and a backend-neutral
+**client** (``genesis.decisions.client``) whose one backend today is a
+hosted decision model. A hosted model runs in Typed mode, so its scores are
+advisory; calibration, which thresholding sites need, lands on top of it.
 """
 
 from genesis.decisions.registry import (

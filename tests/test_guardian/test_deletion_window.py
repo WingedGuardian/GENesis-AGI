@@ -150,6 +150,8 @@ def test_env_override_wins(tmp_path, monkeypatch) -> None:
 
 def test_timezone_resolution(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("USER_TIMEZONE", raising=False)
+    # No host clock zone either, so the user/fallback order is what is tested.
+    monkeypatch.setattr("genesis.guardian.deletion_window._system_zone_name", lambda: None)
     assert resolve_window(_cfg(tmp_path, tz="Asia/Tokyo")).tz_name == "Asia/Tokyo"
     with patch("genesis.env.user_timezone", return_value="Europe/Berlin"):
         assert resolve_window(_cfg(tmp_path, tz="")).tz_name == "Europe/Berlin"
@@ -173,6 +175,174 @@ def test_timezone_resolution(tmp_path, monkeypatch) -> None:
         patch("genesis.env._local_config", return_value={"timezone": "Amrica/Chicago"}),
     ):
         assert resolve_window(_cfg(tmp_path, tz="")).tz_source == "fallback"
+
+
+def _localtime(tmp_path, monkeypatch, target: str | None):
+    link = tmp_path / "localtime"
+    if target is not None:
+        link.symlink_to(target)
+    monkeypatch.setattr("genesis.guardian.deletion_window._LOCALTIME", str(link))
+
+
+def test_host_clock_zone_comes_before_utc(tmp_path, monkeypatch) -> None:
+    # A host Guardian with no genesis.yaml: user_timezone() is only its UTC
+    # default, and the zone set-timezone gave the host clock wins (#3794).
+    _localtime(tmp_path, monkeypatch, "../usr/share/zoneinfo/Europe/Paris")
+    with (
+        patch("genesis.env.user_timezone", return_value="UTC"),
+        patch("genesis.env._local_config", return_value={}),
+    ):
+        w = resolve_window(_cfg(tmp_path, tz=""))
+    assert (w.tz_name, w.tz_source) == ("Europe/Paris", "system")
+    assert w.tz == ZoneInfo("Europe/Paris")
+
+
+def test_configured_sources_outrank_the_host_clock(tmp_path, monkeypatch) -> None:
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Europe/Paris")
+    assert resolve_window(_cfg(tmp_path, tz="Asia/Tokyo")).tz_source == "config"
+    with (
+        patch("genesis.env.user_timezone", return_value="Europe/Berlin"),
+        patch("genesis.env._local_config", return_value={"timezone": "Europe/Berlin"}),
+    ):
+        assert resolve_window(_cfg(tmp_path, tz="")).tz_name == "Europe/Berlin"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        None,
+        "/somewhere/else",
+        "/usr/share/zoneinfo/Mars/Base",
+        "/usr/share/zoneinfo/Etc/UTC",
+        "/usr/share/zoneinfo/UTC",
+    ],
+)
+def test_unusable_host_clock_zone_is_not_a_source(tmp_path, monkeypatch, target) -> None:
+    # Missing link, a link outside a zoneinfo tree, an unloadable zone name, and
+    # UTC: an image default, so the no-user-timezone fallback stays visible.
+    _localtime(tmp_path, monkeypatch, target)
+    with (
+        patch("genesis.env.user_timezone", return_value="UTC"),
+        patch("genesis.env._local_config", return_value={}),
+    ):
+        w = resolve_window(_cfg(tmp_path, tz=""))
+    assert (w.tz_name, w.tz_source) == ("UTC", "fallback")
+
+
+@pytest.mark.parametrize("utc", ["UTC", "Etc/UTC", "Zulu"])
+def test_a_utc_genesis_yaml_is_not_a_choice_over_the_host_clock(tmp_path, monkeypatch, utc) -> None:
+    # The shipped genesis.yaml placeholder is "UTC" (scripts/lib/timezone.sh
+    # reads it as never chosen); it must not hide the aligned host clock.
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Europe/Paris")
+    with (
+        patch("genesis.env.user_timezone", return_value=utc),
+        patch("genesis.env._local_config", return_value={"timezone": utc}),
+    ):
+        w = resolve_window(_cfg(tmp_path, tz=""))
+    assert (w.tz_name, w.tz_source) == ("Europe/Paris", "system")
+
+
+def test_a_passed_over_environment_zone_is_not_a_user_choice(tmp_path, monkeypatch) -> None:
+    # genesis.yaml's UTC placeholder outranks USER_TIMEZONE in user_timezone(),
+    # so UTC is the zone selected; the environment value it passed over must
+    # not make that UTC a user choice, and the host clock comes next.
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Europe/Paris")
+    monkeypatch.setenv("USER_TIMEZONE", "Europe/Berlin")
+    with patch("genesis.env._local_config", return_value={"timezone": "UTC"}):
+        w = resolve_window(_cfg(tmp_path, tz=""))
+    assert (w.tz_name, w.tz_source) == ("Europe/Paris", "system")
+
+
+def test_failed_user_lookup_still_reads_the_host_clock(tmp_path, monkeypatch) -> None:
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Europe/Paris")
+    with patch("genesis.env.user_timezone", side_effect=RuntimeError("no config")):
+        w = resolve_window(_cfg(tmp_path, tz=""))
+    assert (w.tz_name, w.tz_source) == ("Europe/Paris", "system")
+
+
+# --- a host clock moved mid-pass ----------------------------------------------------
+
+# 05:20 in Paris (UTC+2 in June): inside 05:00-07:00 there; 10:20 in Bangkok.
+_MID_PASS_NOW = datetime(2026, 6, 1, 3, 20, tzinfo=UTC)
+
+
+def _boundary_guard(tmp_path, monkeypatch, snaps):
+    """A routine-delete guard built the way a maintenance pass builds it, on a
+    host whose clock reads Europe/Paris, with the boundary clock pinned."""
+    from genesis.guardian.check import _routine_delete_guard
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _MID_PASS_NOW.astimezone(tz) if tz else _MID_PASS_NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr("genesis.guardian.check.datetime", Clock)
+    monkeypatch.setattr("genesis.env.user_timezone", lambda: "UTC")
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Europe/Paris")
+    cfg = _cfg(tmp_path, tz="")
+    cfg.state_path.mkdir(parents=True, exist_ok=True)
+    window = resolve_window(cfg)
+    assert (window.tz_name, window.tz_source) == ("Europe/Paris", "system")
+    assert window.contains(_MID_PASS_NOW)
+    return cfg, _routine_delete_guard(cfg, snaps, window)
+
+
+def _move_host_clock(tmp_path, zone: str) -> None:
+    link = tmp_path / "localtime"
+    link.unlink()
+    link.symlink_to(f"/usr/share/zoneinfo/{zone}")
+
+
+def _snaps_ok() -> MagicMock:
+    snaps = MagicMock()
+    snaps.last_delete_error = None
+    snaps.last_delete_stuck = None
+    return snaps
+
+
+def test_a_routine_delete_is_allowed_while_the_zone_holds(tmp_path, monkeypatch) -> None:
+    # Control for the two below: the same guard, no clock move, allows.
+    _, allowed = _boundary_guard(tmp_path, monkeypatch, _snaps_ok())
+    assert allowed() is True
+
+
+def test_a_zone_moved_before_a_delete_boundary_is_honoured(tmp_path, monkeypatch) -> None:
+    # set-timezone moved the host clock after the pass resolved its window:
+    # 03:20 UTC is 10:20 in Bangkok, outside the window there, so the guard
+    # must refuse, and before reserving the shared cooldown.
+    cfg, allowed = _boundary_guard(tmp_path, monkeypatch, _snaps_ok())
+    _move_host_clock(tmp_path, "Asia/Bangkok")
+    assert allowed() is False
+    from genesis.guardian.pool_relief import settled
+
+    assert settled(cfg, _MID_PASS_NOW)  # no cooldown reserved for a refused delete
+    assert allowed(pressure=True) is True  # pressure never waits for the window
+
+
+def test_a_zone_moved_while_the_cooldown_is_stamped_is_honoured(tmp_path, monkeypatch) -> None:
+    # The post-stamp check re-resolves too: a move during the stamp IO refuses.
+    from genesis.guardian import pool_relief
+
+    real = pool_relief.record_action
+
+    def stamp_then_move(config, now=None):
+        ok = real(config, now)
+        _move_host_clock(tmp_path, "Asia/Bangkok")
+        return ok
+
+    monkeypatch.setattr(pool_relief, "record_action", stamp_then_move)
+    _, allowed = _boundary_guard(tmp_path, monkeypatch, _snaps_ok())
+    assert allowed() is False
+
+
+def test_a_failed_re_resolve_withholds_the_delete(tmp_path, monkeypatch) -> None:
+    # Re-resolving never raises out of the guard; a failure means no delete.
+    _, allowed = _boundary_guard(tmp_path, monkeypatch, _snaps_ok())
+    monkeypatch.setattr(
+        "genesis.guardian.deletion_window.resolve_window",
+        MagicMock(side_effect=RuntimeError("boom")),
+    )
+    assert allowed() is False
 
 
 # --- SnapshotManager ----------------------------------------------------------------
@@ -477,6 +647,71 @@ async def test_early_relief_inside_the_window_acts(tmp_path) -> None:
     snaps = _Snaps({LIFELINE: YOUNG, PRE: AGED})
     out, _ = await _pass(cfg, snaps, _lvm(80.0))
     assert out == f"deleted:{PRE}"
+
+
+def _early_on_host_clock(tmp_path, monkeypatch, *, move_to: str | None = None):
+    """Early pressure that waits in UTC (reserve ~34h out, window 17h away) on a
+    host whose clock reads Etc/GMT+7 (05:00 at RELIEF_T0: inside the window).
+    ``move_to`` moves the host clock at the pre-delete re-measure, mid-pass."""
+    monkeypatch.setattr("genesis.env.user_timezone", lambda: "UTC")
+    _localtime(tmp_path, monkeypatch, "/usr/share/zoneinfo/Etc/GMT+7")
+    cfg = _cfg(tmp_path, tz="")
+    _seed(cfg, data_at=_ramp_to(0.80, per_h=0.005))
+    status = _lvm(80.0)
+    calls = []
+
+    def measure(*_a, **_k):
+        calls.append(1)
+        if move_to is not None and len(calls) >= 2:
+            _move_host_clock(tmp_path, move_to)
+        return status
+
+    return cfg, status, measure, calls
+
+
+@pytest.mark.asyncio
+async def test_early_relief_on_the_host_clock_acts_inside_its_window(tmp_path, monkeypatch) -> None:
+    # Control for the two below: no clock move, so the delete goes ahead.
+    cfg, status, measure, calls = _early_on_host_clock(tmp_path, monkeypatch)
+    snaps = _Snaps({LIFELINE: YOUNG, PRE: AGED})
+    out, _ = await _pass(cfg, snaps, status, measures=measure)
+    assert out == f"deleted:{PRE}" and len(calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_early_relief_honours_a_zone_moved_mid_pass(tmp_path, monkeypatch) -> None:
+    # set-timezone moves the host clock to UTC+0 (12:00, working hours; the
+    # window is 17h away and the reserve ~34h) between the pass's decision and
+    # its pre-delete recheck: early relief must wait, not delete.
+    cfg, status, measure, calls = _early_on_host_clock(
+        tmp_path, monkeypatch, move_to="Europe/London"
+    )
+    snaps = _Snaps({LIFELINE: YOUNG, PRE: AGED})
+    out, _ = await _pass(cfg, snaps, status, measures=measure)
+    assert len(calls) >= 2
+    assert out == "eased" and snaps.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_early_relief_waits_when_the_window_cannot_be_re_resolved(
+    tmp_path, monkeypatch
+) -> None:
+    from genesis.guardian import pool_relief
+
+    cfg, status, measure, _ = _early_on_host_clock(tmp_path, monkeypatch)
+    real = pool_relief.resolve_window
+    seen = []
+
+    def resolve(config):
+        seen.append(1)
+        if len(seen) > 1:
+            raise RuntimeError("boom")
+        return real(config)
+
+    monkeypatch.setattr(pool_relief, "resolve_window", resolve)
+    snaps = _Snaps({LIFELINE: YOUNG, PRE: AGED})
+    out, _ = await _pass(cfg, snaps, status, measures=measure)
+    assert out == "eased" and snaps.deleted == []
 
 
 @pytest.mark.asyncio

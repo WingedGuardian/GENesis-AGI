@@ -14,6 +14,7 @@ Usage:
     python -m genesis.guardian --provision-status              # host capacity (read-only)
     python -m genesis.guardian --provision-grow-disk <disk> <GiB>  # EXECUTE (pre-approved)
     python -m genesis.guardian --provision-grow-memory <MiB>       # EXECUTE (pre-approved)
+    python -m genesis.guardian --provision-disk-limits <disk> <k=v,...>  # EXECUTE (pre-approved) set one disk's IO limits
     python -m genesis.guardian --provision-vzdump                   # EXECUTE (pre-approved) START a backup, returns UPID
     python -m genesis.guardian --provision-vzdump-status [UPID]     # verify probe (read-only + ledger flip); no arg = latest in-flight
     python -m genesis.guardian --storage-expand               # absorb a grown disk
@@ -80,6 +81,9 @@ def main() -> None:
 
     if "--provision-grow-memory" in sys.argv:
         sys.exit(asyncio.run(_provision_grow_memory(sys.argv)))
+
+    if "--provision-disk-limits" in sys.argv:
+        sys.exit(asyncio.run(_provision_disk_limits(sys.argv)))
 
     if "--provision-vzdump-status" in sys.argv:
         sys.exit(asyncio.run(_provision_vzdump_status(sys.argv)))
@@ -479,6 +483,42 @@ async def _provision_grow_disk(argv: list[str]) -> int:
                                absorb_after=True, origin="container (approved)")
     result = await execute_provisioning_action(
         config, request, adapter, _build_dispatcher(config),
+        ProvisioningLedger(config.state_dir),
+    )
+    return _emit(result)
+
+
+async def _provision_disk_limits(argv: list[str]) -> int:
+    """EXECUTE (pre-approved) one disk's IO limit change (#5161, spec A A2)."""
+    import re
+
+    from genesis.guardian.check import _build_dispatcher, _build_provisioning_adapter
+    from genesis.guardian.config import load_config
+    from genesis.guardian.provisioning import disk_limits
+    from genesis.guardian.provisioning.flow import execute_disk_limits_action
+    from genesis.guardian.provisioning.ledger import ProvisioningLedger
+
+    args = _args_after(argv, "--provision-disk-limits", 2)
+    if not args:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": "usage: --provision-disk-limits <disk> <key=value,...>"})
+    disk, request_text = args
+    if not re.fullmatch(r"(scsi|virtio|sata|ide)[0-9]{1,2}", disk):
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": f"invalid disk {disk!r}"})
+    try:
+        disk_limits.parse_request(request_text)
+    except disk_limits.RequestError as exc:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": str(exc)})
+
+    config = load_config()
+    adapter = _build_provisioning_adapter(config)
+    if adapter is None:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": "provisioning disabled or unconfigured"})
+    result = await execute_disk_limits_action(
+        config, disk, request_text, adapter, _build_dispatcher(config),
         ProvisioningLedger(config.state_dir),
     )
     return _emit(result)

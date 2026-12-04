@@ -23,6 +23,9 @@
 #   sent-log --since <epoch> — read-only JSON lines of the alerts the guardian
 #                     delivered to Telegram since <epoch>, for the container to
 #                     record in its message history
+#   set-timezone <IANA> — set the host clock's zone, then the container's, to
+#                     the install's zone (JSON result; host jobs then follow
+#                     local time, as on a fresh install)
 #   host-profile    — read-only host body-schema JSON (meminfo/nproc/kernel,
 #                     storage pool, incus version + container limits.*) for the
 #                     container's infra_profile host plane
@@ -34,6 +37,8 @@
 #   provision-grow-disk <disk> <GiB> — EXECUTE a pre-approved VM disk grow +
 #                     absorb (execute-only: NO Telegram gate; caller approves)
 #   provision-grow-memory <MiB>      — EXECUTE a pre-approved VM memory grow
+#   provision-disk-limits <disk> <k=v,...> — EXECUTE a pre-approved IO limit
+#                     change on one VM disk (only the named keys change)
 #   provision-vzdump          — EXECUTE a pre-approved backup START (two-phase:
 #                     launches vzdump, ledgers at start, returns the UPID)
 #   provision-vzdump-status [UPID]   — verify probe for a started backup (no
@@ -1067,11 +1072,90 @@ PYEOF
         printf '{"ok": true, "action": "cc-tmp-apply", "result": "%s", "claude_procs": %s, "applied": %s}\n' \
             "$_cctmp_res" "$_cctmp_procs_json" "$_cctmp_applied"
         ;;
+    set-timezone\ *)
+        # Set the host clock's zone, then the container's through incus, with the
+        # calls the installers make (scripts/lib/timezone.sh, host-setup.sh). The
+        # arg reaches sudo, so it is shape-checked whole, then must be a zone
+        # timedatectl itself lists. stdout: one JSON line whose "ok" means the
+        # host leg succeeded; a failed container leg is reported there with exit
+        # 0. Refusals and host failures go to stderr with exit 1.
+        _TZ="${SSH_ORIGINAL_COMMAND#set-timezone }"
+        # LISTED, not ranged: a range follows the locale's collation, and SSH
+        # forwards the caller's LC_* by default.
+        _TZ_C='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-'  # pragma: allowlist secret (a character list)
+        if [ "${#_TZ}" -gt 64 ] || ! [[ "$_TZ" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz][${_TZ_C}]*(/[${_TZ_C}]+){0,2}$ ]]; then
+            echo '{"ok": false, "action": "set-timezone", "error": "invalid zone (want an IANA name such as Europe/Paris)"}' >&2
+            exit 1
+        fi
+        # Captured, then matched without a pipeline: under pipefail an early
+        # `grep -q` exit would SIGPIPE the lister and fail a listed zone.
+        _tz_known="$(timedatectl list-timezones 2>/dev/null)" || _tz_known=""
+        if [ -z "$_tz_known" ]; then
+            echo '{"ok": false, "action": "set-timezone", "error": "could not list the zones this host knows"}' >&2
+            exit 1
+        fi
+        if [[ $'\n'"$_tz_known"$'\n' != *$'\n'"$_TZ"$'\n'* ]]; then
+            printf '{"ok": false, "action": "set-timezone", "error": "zone not known to this host: %s"}\n' "$_TZ" >&2
+            exit 1
+        fi
+        if ! sudo -n true 2>/dev/null; then
+            echo '{"ok": false, "action": "set-timezone", "error": "passwordless sudo unavailable"}' >&2
+            exit 1
+        fi
+        _TZ_FROM="$(timedatectl show -p Timezone --value 2>/dev/null)" || _TZ_FROM=""
+        if [ -z "$_TZ_FROM" ]; then
+            echo '{"ok": false, "action": "set-timezone", "error": "could not read the current host zone"}' >&2
+            exit 1
+        fi
+        if [ "$_TZ_FROM" != "$_TZ" ]; then
+            if ! sudo -n timedatectl set-timezone -- "$_TZ" >/dev/null 2>&1 \
+                || [ "$(timedatectl show -p Timezone --value 2>/dev/null)" != "$_TZ" ]; then
+                printf '{"ok": false, "action": "set-timezone", "error": "host timedatectl set-timezone failed", "zone": "%s", "from": "%s"}\n' \
+                    "$_TZ" "$_TZ_FROM" >&2
+                exit 1
+            fi
+        fi
+        # Container: guardian.yaml container_name, else "genesis" (as
+        # scripts/lib/cc_tmp_volume.sh resolves it), read back after any set.
+        # Each incus call gets </dev/null so the caller's SSH channel cannot hold it.
+        _TZ_CT=""
+        _tz_yaml="${HOME}/.local/share/genesis-guardian/config/guardian.yaml"
+        if [ -f "$_tz_yaml" ]; then
+            # A trailing "# comment" is YAML, not part of the name: drop it first.
+            _TZ_CT="$(awk -F':' '/^container_name:/ {sub(/^[^:]*:/,""); sub(/[ \t]+#.*$/,""); gsub(/[" '"'"']/,""); print; exit}' "$_tz_yaml" 2>/dev/null)" || _TZ_CT=""
+        fi
+        _TZ_CT="${_TZ_CT:-genesis}"
+        _tz_ct_zone() {
+            local link
+            incus exec "$_TZ_CT" -- timedatectl show -p Timezone --value </dev/null 2>/dev/null && return 0
+            link="$(incus exec "$_TZ_CT" -- readlink /etc/localtime </dev/null 2>/dev/null)" || return 1
+            [[ "$link" == *zoneinfo/* ]] && printf '%s\n' "${link#*zoneinfo/}"
+        }
+        if ! command -v incus >/dev/null 2>&1; then
+            _TZ_CT_RES="no-incus"
+        elif ! [[ "$_TZ_CT" =~ ^[abcdefghijklmnopqrstuvwxyz0123456789][abcdefghijklmnopqrstuvwxyz0123456789-]{0,62}$ ]]; then
+            _TZ_CT_RES="failed"
+        elif [ "$(_tz_ct_zone)" = "$_TZ" ]; then
+            _TZ_CT_RES="unchanged"
+        else
+            # The ln fallback counts only when the zone file exists (host-setup.sh).
+            # shellcheck disable=SC2016  # $1 expands in the container's sh, on purpose
+            incus exec "$_TZ_CT" -- timedatectl set-timezone -- "$_TZ" </dev/null >/dev/null 2>&1 \
+                || incus exec "$_TZ_CT" -- sh -c \
+                    'test -f "/usr/share/zoneinfo/$1" && ln -sf "/usr/share/zoneinfo/$1" /etc/localtime' \
+                    sh "$_TZ" </dev/null >/dev/null 2>&1 \
+                || true
+            if [ "$(_tz_ct_zone)" = "$_TZ" ]; then _TZ_CT_RES="set"; else _TZ_CT_RES="failed"; fi
+        fi
+        printf '{"ok": true, "action": "set-timezone", "zone": "%s", "from": "%s", "changed": %s, "container": "%s"}\n' \
+            "$_TZ" "$_TZ_FROM" "$([ "$_TZ_FROM" != "$_TZ" ] && echo true || echo false)" "$_TZ_CT_RES"
+        ;;
     host-profile)
         # Read-only: print the host body-schema JSON (system identity, storage
         # pool, virtualization stack + this container's limits.*). Consumed by
         # the container's infra_profile host-plane collector. No mutation, no
-        # secrets, no sudo.
+        # secrets. One read-only `sudo -n cat` of the container cgroup's io.max
+        # (cgroup_ops.read_io_max); -n never waits for a password.
         INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
         VENV_PY="$INSTALL_DIR/.venv/bin/python"
         if [ ! -x "$VENV_PY" ]; then
@@ -1151,6 +1235,40 @@ PYEOF
         GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
         GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
             timeout 600 "$VENV_PY" -m genesis.guardian --provision-grow-disk "$DISK" "$GIB"
+        ;;
+    provision-disk-limits\ *)
+        # EXECUTE-ONLY (see provision-grow-disk). Sets the named IO limit keys on
+        # one VM disk (#5161): fresh re-check + rate cap + ledger row + ONE
+        # config PUT bound to the read's digest + re-read. Whole-string bash
+        # regex over the untrusted SSH_ORIGINAL_COMMAND: "<disk> <key=value,...>"
+        # with only the settable keys (no bps/bps_rd/bps_wr). The value pattern
+        # is disk_limits.VALUE_RE verbatim; a test holds the two equal.
+        ARGS="${SSH_ORIGINAL_COMMAND#provision-disk-limits }"
+        LIMIT_KEY='(iops|iops_max|iops_max_length|iops_rd|iops_rd_max|iops_rd_max_length|iops_wr|iops_wr_max|iops_wr_max_length|mbps|mbps_max|mbps_rd|mbps_rd_max|mbps_wr|mbps_wr_max|bps_max_length|bps_rd_max_length|bps_wr_max_length)'
+        LIMIT_VALUE='[0-9]{1,9}(\.[0-9]{1,3})?'
+        PROV_LIMITS_RE="^(scsi|virtio|sata|ide)[0-9]{1,2} ${LIMIT_KEY}=${LIMIT_VALUE}(,${LIMIT_KEY}=${LIMIT_VALUE}){0,17}\$"
+        if [[ ! "$ARGS" =~ $PROV_LIMITS_RE ]]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "invalid args (expected <disk> <key=value,...>)"}' >&2
+            exit 1
+        fi
+        DISK="${ARGS%% *}"
+        LIMITS="${ARGS#* }"
+        INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
+        VENV_PY="$INSTALL_DIR/.venv/bin/python"
+        if [ ! -x "$VENV_PY" ]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian venv not found"}' >&2
+            exit 1
+        fi
+        # Skew guard (see test-alert): an old src tree has no --provision-disk-limits
+        # branch, and the flag would fall through main()'s if-chain into run_check().
+        if ! grep -q -- '--provision-disk-limits' "$INSTALL_DIR/src/genesis/guardian/__main__.py" 2>/dev/null; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian src predates provision-disk-limits; run update to redeploy"}' >&2
+            exit 1
+        fi
+        PYTHONPATH="$INSTALL_DIR/src" \
+        GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
+        GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
+            timeout 600 "$VENV_PY" -m genesis.guardian --provision-disk-limits "$DISK" "$LIMITS"
         ;;
     provision-grow-memory\ *)
         # EXECUTE-ONLY (see provision-grow-disk). Grows configured VM memory;

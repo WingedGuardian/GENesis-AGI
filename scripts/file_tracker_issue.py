@@ -123,6 +123,46 @@ Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 _HOME_RE_CACHE: dict[str, re.Pattern[str]] = {}
 
 
+def premise_refusal(body: str) -> str:
+    """Why ``body`` may not be filed as a new issue, or "": the premise answers the
+    server gate would label ``premises-missing``, the summary it would label
+    ``summary-missing`` and the narrative sections it would label
+    ``sections-missing`` (``premise_gate.owed_message``, ``summary_short``,
+    ``sections_short``).
+
+    The pre-filing hook (``hooks/issue_premise_gate.py``) checks a ``gh issue
+    create`` command; this script calls gh from Python, which no hook sees, so it
+    applies the same rule itself. The issue is new, so it is judged as created now.
+    An unreadable rule (no parser, an import error) passes: the server label
+    still applies after filing.
+    """
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import premise_gate  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - the server label is the backstop
+        return ""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    issue = {"body": body, "labels": [], "created_at": now}
+    reasons = []
+    owed = premise_gate.owed_message(issue)
+    if owed:
+        reasons.append(owed)
+    if premise_gate.summary_short(issue):
+        chars = premise_gate.summary_chars(body)
+        reasons.append(
+            f"The body has {chars} characters of prose before its first section heading; an "
+            f"issue opens with a plain-words summary of at least "
+            f"{premise_gate.SUMMARY_MIN_CHARS} (.claude/docs/premise-check.md, \"An "
+            "issue opens with a summary\")."
+        )
+    missing = premise_gate.sections_short(issue)
+    if missing:
+        reasons.append(premise_gate.sections_message(missing, body).rstrip("\n"))
+    return "\n".join(reasons)
+
+
 def _redact_home(text: str) -> str:
     """Replace this install's home directory with ``~``.
 
@@ -442,26 +482,6 @@ def _summary_end(body: str, parser) -> int | None:
     ):
         return tokens[0].map[1]
     return None
-
-
-def _check_premises(body: str, labels: list[str]) -> None:
-    # Keep the issue-open Action and the terminal publisher on one parser.
-    scripts = str(Path(__file__).resolve().parent)
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    import premise_gate
-    from plan_doc import reuse_parses
-
-    with reuse_parses():
-        message = premise_gate.owed_message(
-            {
-                "body": body,
-                "labels": [{"name": label} for label in labels],
-                "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            }
-        )
-    if message:
-        raise Refused(message)
 
 
 def _lock_path(slug: str) -> Path:
@@ -1135,7 +1155,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         # resolve_tracker would spend API calls to learn where not to post.
         for warning in privacy_scan(title, body):
             _warn(f"privacy scan: {warning}")
-        _check_premises(body, labels)
+        # After the privacy scan, so a leak is still the refusal reported first.
+        refusal = premise_refusal(body)
+        if refusal:
+            raise Refused("the body is not ready to file:\n" + refusal)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.

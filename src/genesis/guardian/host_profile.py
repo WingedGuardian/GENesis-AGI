@@ -139,6 +139,82 @@ def _parse_incus_limits(config_yaml: str) -> dict:
         return {}
 
 
+# The cc-tmp volume's Incus device name. The installer's CCTMPVOL_DEVICE_NAME
+# can rename it, but the guardian never sees that variable, so the default is
+# the only name it knows (scripts/lib/cc_tmp_volume.sh).
+_CC_TMP_DEVICE = "cc-tmp"
+_DISK_LIMIT_KEYS = ("limits.read", "limits.write", "limits.max")
+
+
+def _parse_disk_limits(config_yaml: str) -> dict | None:
+    """Root-device and cc-tmp disk limits from `incus config show --expanded`.
+
+    The root device is the disk device whose ``path`` is ``/``, whatever its
+    name (``--expanded`` folds in one inherited from a profile). "Configured"
+    means at least one of the root device's three keys is non-empty; the
+    cc-tmp volume's limits alone do not count. None when the YAML is unusable.
+    """
+    import yaml
+
+    try:
+        data = yaml.safe_load(config_yaml)
+    except Exception:
+        logger.warning("host_profile: incus --expanded parse failed", exc_info=True)
+        return None
+    devices = (data or {}).get("devices") if isinstance(data, dict) else None
+    if not isinstance(devices, dict):
+        devices = {}
+
+    def _limits(device: object) -> dict:
+        if not isinstance(device, dict):
+            return {}
+        return {
+            key: str(device[key]) for key in _DISK_LIMIT_KEYS if device.get(key) not in (None, "")
+        }
+
+    root = next(
+        (
+            dev
+            for dev in devices.values()
+            if isinstance(dev, dict) and dev.get("type") == "disk" and dev.get("path") == "/"
+        ),
+        None,
+    )
+    root_limits = _limits(root)
+    return {
+        "root_limits": root_limits,
+        "cc_tmp_limits": _limits(devices.get(_CC_TMP_DEVICE)),
+        "configured": bool(root_limits),
+    }
+
+
+async def _container_disk_limits(config) -> dict:
+    """Container disk IO limits: what Incus has configured, and what the host
+    kernel holds for the container's cgroup (``io.max``).
+
+    Both probes run concurrently, each under ``_PROBE_TIMEOUT``, so the gather's
+    worst case does not grow. No incus or no container name is ``unavailable``
+    (a non-Incus install), not a failure.
+    """
+    from genesis.guardian import cgroup_ops
+
+    container_name = getattr(config, "container_name", None)
+    if not container_name:
+        return {"unavailable": "no container name configured"}
+    if not shutil.which("incus"):
+        return {"unavailable": "incus is not on this host"}
+    config_yaml, (io_max, io_max_entries) = await asyncio.gather(
+        _run("incus", "config", "show", "--expanded", container_name),
+        cgroup_ops.read_io_max(container_name),
+    )
+    if not config_yaml:
+        return {"error": "incus config show --expanded failed"}
+    parsed = _parse_disk_limits(config_yaml)
+    if parsed is None:
+        return {"error": "incus config show --expanded returned unparseable YAML"}
+    return {**parsed, "io_max": io_max, "io_max_entries": io_max_entries}
+
+
 async def _host_virt(config) -> dict:
     """Virtualization stack: incus version, our container's cage, nesting."""
     container_name = getattr(config, "container_name", None)
@@ -277,7 +353,7 @@ async def gather_host_profile(config) -> dict:
     async def _system() -> dict:
         return _host_system()
 
-    host_system, host_storage_pool, host_virt, host_time = await asyncio.gather(
+    host_system, host_storage_pool, host_virt, host_time, disk_limits = await asyncio.gather(
         _guarded("host_system", _system()),
         _guarded(
             "host_storage_pool",
@@ -285,14 +361,18 @@ async def gather_host_profile(config) -> dict:
         ),
         _guarded("host_virt", _host_virt(config)),
         _guarded("host_time", _host_time()),
+        _guarded("container_disk_limits", _container_disk_limits(config)),
     )
     sections = {
         "host_system": host_system,
         "host_storage_pool": host_storage_pool,
         "host_virt": host_virt,
         "host_time": host_time,
+        "container_disk_limits": disk_limits,
     }
-    all_failed = all(set(s) == {"error"} for s in sections.values())
+    # A section that cannot apply here (``{"unavailable": ...}``, e.g. no incus)
+    # counts as failed, or it alone would keep a dead gather reading ok.
+    all_failed = all(set(s) in ({"error"}, {"unavailable"}) for s in sections.values())
     result: dict = {"ok": not all_failed, "action": "host-profile", **sections}
     if all_failed:
         result["error"] = "all host sections failed"

@@ -122,10 +122,21 @@ async def agent_send(
     peer execution. Pass a
     stable message_id on retries. An omitted context_id starts an owned context;
     a supplied one must belong to this enrollment or match that message_id's
-    server-issued retry context.
+    server-issued retry context. message_id and context_id, when given, must be
+    canonical lowercase UUID strings (str(uuid4())).
+
+    A refusal is {"code": "outbound_refused", "status": "refused", "reason": R},
+    R naming the rule that failed: invalid_peer_id, unknown_peer, not_permitted,
+    not_configured, empty_message, invalid_message_id, invalid_context_id,
+    unknown_context, message_id_conflict (same id, different text or context:
+    use a new id), too_large (the JSON-encoded message exceeds 256 KiB; escaped
+    non-ASCII text counts several bytes per character), disclosure_blocked (the disclosure scan refused
+    the text or could not finish scanning it), malformed, or refused. The reason
+    never quotes the text. Unavailability is {"code": "not_ready", "status":
+    "refused"}, with no reason.
     """
     from genesis.peers.conversation import ConversationRefusal
-    from genesis.peers.outbox import Outbox, registry_for_db
+    from genesis.peers.outbox import REFUSAL_REASONS, Outbox, registry_for_db
 
     if _db is None:
         return json.dumps({"code": "not_ready", "status": "refused"})
@@ -140,8 +151,13 @@ async def agent_send(
         pending_id, state = await Outbox(await registry_for_db(_db)).enqueue(envelope)
         return json.dumps({"status": state, **receipt,
                            **({"pending_id": pending_id} if pending_id else {})})
-    except (ConversationRefusal, ValueError):
-        return json.dumps({"code": "outbound_refused", "status": "refused"})
+    except ConversationRefusal as exc:
+        if exc.code == "not_ready":
+            return json.dumps({"code": "not_ready", "status": "refused"})
+        reason = exc.reason if exc.reason in REFUSAL_REASONS else "refused"
+        return json.dumps({"code": "outbound_refused", "status": "refused", "reason": reason})
+    except ValueError:
+        return json.dumps({"code": "outbound_refused", "status": "refused", "reason": "refused"})
     except Exception:
         logger.warning("Peer send unavailable")
         return json.dumps({"code": "not_ready", "status": "refused"})
@@ -233,9 +249,10 @@ async def outreach_send(
             logger.warning("Thread %s not found for recipient lookup", thread_id)
     from genesis.outreach.types import OWNER_RELAY_ALERT_SUBJECT
 
-    if channel == "email" and clean_header(subject or "") == OWNER_RELAY_ALERT_SUBJECT:
+    if clean_header(subject or "") == OWNER_RELAY_ALERT_SUBJECT:
         # Reserved for the owner-relay alert, the one email the autonomy gate lets
-        # through: no session may send one that looks like it.
+        # through: no session may send one that looks like it, on any channel,
+        # since an empty channel resolves to the install's preference later.
         return json.dumps({
             "status": "refused",
             "code": "reserved_subject",
@@ -1038,6 +1055,37 @@ async def provision_vzdump(
 
     return await vzdump_via_pipeline(
         _pipeline, timeout_s=float(timeout_seconds), wall_s=float(wall_seconds),
+    )
+
+
+@mcp.tool()
+async def provision_disk_io_limits(
+    disk: str,
+    limits: str,
+    timeout_seconds: int = 1800,
+) -> dict:
+    """Set IO limits on one of this VM's Proxmox disks — approval-gated.
+
+    ``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,
+    mbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named
+    keys change; the disk's other limits are kept. Sends an APPROVE/DENY request
+    showing the disk's limits before and after; only on APPROVE does the
+    guardian set them once and re-read. The outcome is applied, pending (at
+    the next VM restart), failed (nothing changed), unverified (check the disk)
+    or refused (nothing sent). One disk per approval; reversible in the GUI.
+    """
+    if not _pipeline:
+        # Standalone MCP subprocess → bridge to genesis-server (owner-approval
+        # is enforced there). Grace covers pickup + the host verb (timeout 600).
+        return await _server_rpc(
+            "/api/genesis/provision/disk_limits",
+            {"disk": disk, "limits": limits, "timeout_seconds": timeout_seconds},
+            read_timeout_s=float(timeout_seconds) + 720.0,
+        )
+    from genesis.outreach.rpc import disk_limits_via_pipeline
+
+    return await disk_limits_via_pipeline(
+        _pipeline, disk=disk, limits=limits, timeout_s=float(timeout_seconds),
     )
 
 

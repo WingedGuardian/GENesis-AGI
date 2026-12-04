@@ -273,11 +273,33 @@ def test_repo_is_pinned_on_every_gh_invocation():
 # --- end to end through main() ----------------------------------------------
 
 
+#: A complete new-issue body: a summary, then the nine-item Problem block. The
+#: script refuses a body without them (``premise_refusal``), like the filing hook.
+_GOOD_BODY = """## Summary
+The guard in `scripts/x.py` compares against the wrong base, so a migration merged
+after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means
+comparing against the merge base, so only a real deletion is reported.
+
+## What happens
+The guard reports a migration merged after checkout as deleted, on main at abc123.
+
+## Expected
+Only a real deletion is reported, as docs/x.md:40 states.
+
+## Premise checks
+1. Observed: the guard fails on main at abc123; not a stale tree.
+2. Intended: it passes. Stated: docs/x.md:40
+3. Cost: every PR, counted from CI runs.
+4. Searched: issues and main; nothing.
+5. Acceptance: a merged migration passes. Wrong fix: pinning the base to HEAD.
+"""
+
+
 def _drafts(tmp_path: Path, title: str = "A real title") -> tuple[str, str]:
     t = tmp_path / "title.txt"
     b = tmp_path / "body.md"
     t.write_text(title, encoding="utf-8")
-    b.write_text("body text\n\n" + _ISSUE_PREMISES, encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     return str(t), str(b)
 
 
@@ -387,7 +409,7 @@ def test_main_refuses_an_empty_title(tmp_path, capsys):
     t = tmp_path / "title.txt"
     t.write_text("   \n", encoding="utf-8")
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         [
             "--title-file",
@@ -811,7 +833,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
     t = tmp_path / "title.txt"
     t.write_bytes(b"\xff\xfe not utf-8")
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
          "--difficulty", "help wanted"],
@@ -823,7 +845,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
 
 def test_missing_title_file_is_exit_2(tmp_path, capsys):
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(tmp_path / "nope.txt"), "--body-file", str(b),
          "--area", "area:memory", "--difficulty", "help wanted"],
@@ -836,7 +858,7 @@ def test_missing_title_file_is_exit_2(tmp_path, capsys):
 def test_over_long_and_multiline_titles_refuse_before_any_network_call(tmp_path):
     """A title GitHub will reject would otherwise loop forever on 'safe to retry'."""
     b = tmp_path / "body.md"
-    b.write_text("body", encoding="utf-8")
+    b.write_text(_GOOD_BODY, encoding="utf-8")
 
     def run(argv):
         raise AssertionError("must refuse before touching the network")
@@ -878,7 +900,7 @@ def test_confirmed_post_does_not_exit_120_when_stdout_is_full(tmp_path):
     title = tmp_path / "title.txt"
     title.write_text("A real title", encoding="utf-8")
     body = tmp_path / "body.md"
-    body.write_text("body\n\n" + _ISSUE_PREMISES, encoding="utf-8")
+    body.write_text(_GOOD_BODY, encoding="utf-8")
     home = tmp_path / "home"
     home.mkdir()
 
@@ -1213,10 +1235,12 @@ def _scan_runner(calls: list):
     )
 
 
-def _file(tmp_path, title: str, body: str, *, premises=True) -> tuple[str, str]:
+def _file(tmp_path, title: str, body: str) -> tuple[str, str]:
+    """The test's own text first, then a complete issue (summary and premise
+    answers), so the premise refusal never decides a test about something else."""
     t, b = tmp_path / "title.txt", tmp_path / "body.md"
     t.write_text(title, encoding="utf-8")
-    b.write_text(body + ("\n\n" + _ISSUE_PREMISES if premises else ""), encoding="utf-8")
+    b.write_text(f"{body}\n\n{_GOOD_BODY}", encoding="utf-8")
     return str(t), str(b)
 
 
@@ -1237,51 +1261,57 @@ def _main(t, b, run, *extra):
     )
 
 
-_ISSUE_PREMISES = """## Premise checks
-
-1. Observed: The fixture failed.
-2. Intended: The fixture passes. Stated: the test.
-3. Cost: One result is missing.
-4. Searched: No matching issue.
-5. Acceptance: The result is present. Wrong fix: Skip the check.
-"""
+def _draft(tmp_path, body: str) -> tuple[str, str]:
+    """Title and body files holding exactly ``body``, with nothing appended."""
+    t, b = tmp_path / "title.txt", tmp_path / "body.md"
+    t.write_text("A real title", encoding="utf-8")
+    b.write_bytes(body.encode("utf-8"))
+    return str(t), str(b)
 
 
+_VALIDATOR = ("--validation-pr", "123", "--validation-client", "codex")
+_SOURCE = "Found by Codex during post-merge validation of #123."
+
+
+def _creating_runner(created: dict):
+    """A scan runner that also records the posted body bytes and labels."""
+    inner = _scan_runner([])
+
+    def run(argv):
+        if argv[1:3] == ["issue", "create"]:
+            created["body"] = Path(argv[argv.index("--body-file") + 1]).read_bytes().decode("utf-8")
+            created["labels"] = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--label"]
+        return inner(argv)
+
+    return run
+
+
+@pytest.mark.parametrize("validator", [(), _VALIDATOR])
 @pytest.mark.parametrize("mode", [(), ("--dry-run",)])
-def test_missing_premise_answer_refuses_before_tracker_access(tmp_path, capsys, mode):
+def test_missing_premise_answer_refuses_before_tracker_access(tmp_path, capsys, mode, validator):
     calls = []
-    body = "One result is missing.\n\n" + _ISSUE_PREMISES.replace("Stated:", "Stated in")
-    t, b = _file(tmp_path, "A real title", body, premises=False)
-    assert _main(t, b, _scan_runner(calls), *mode) == 2
+    t, b = _draft(tmp_path, _GOOD_BODY.replace("Stated:", "Stated in"))
+    assert _main(t, b, _scan_runner(calls), *mode, *validator) == 2
     assert calls == []
     assert "has no `Stated:` answer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
 def test_validator_filing_marks_source_in_published_bytes_and_labels(tmp_path, newline):
-    draft = "## Summary\n\nOne result is missing.\n\n" + _ISSUE_PREMISES + "\n```text\nNotes"
-    t, b = _file(tmp_path, "A real title", draft.replace("\n", newline), premises=False)
-    inner = _scan_runner([])
-    created = {}
-
-    def run(argv):
-        if argv[1:3] == ["issue", "create"]:
-            created["body"] = Path(argv[argv.index("--body-file") + 1]).read_text()
-            created["labels"] = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--label"]
-        return inner(argv)
-
-    assert _main(t, b, run, "--validation-pr", "123", "--validation-client", "codex") == 0
-    assert created["body"].splitlines()[:3] == ["## Summary", "", "One result is missing."]
-    assert created["body"].index("Found by Codex during post-merge validation of #123.") < created["body"].index(
-        "## Premise checks"
-    )
+    t, b = _draft(tmp_path, _GOOD_BODY.replace("\n", newline))
+    created: dict = {}
+    assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
+    posted = created["body"]
+    assert posted.splitlines()[0] == "## Summary"
+    assert posted.index("only a real deletion is reported.") < posted.index(_SOURCE) < posted.index("## What happens")
     assert created["labels"] == ["area:other", "help wanted", "source:validation"]
 
 
 def test_validator_filing_requires_summary_above_premises(tmp_path, capsys):
-    t, b = _file(tmp_path, "A real title", _ISSUE_PREMISES, premises=False)
+    body = _GOOD_BODY[_GOOD_BODY.index("## What happens") :]
+    t, b = _draft(tmp_path, body)
     calls = []
-    assert _main(t, b, _scan_runner(calls), "--validation-pr", "123", "--validation-client", "codex") == 2
+    assert _main(t, b, _scan_runner(calls), *_VALIDATOR) == 2
     assert calls == []
     assert "summary" in capsys.readouterr().err
 
@@ -2024,3 +2054,27 @@ def test_a_title_finding_is_named_as_the_title(tmp_path, capsys):
     err = capsys.readouterr().err
     assert rc == 2
     assert "in the title" in err, err
+
+
+
+def test_a_body_without_premise_answers_or_a_summary_is_refused(tmp_path):
+    """The script calls gh from Python, which no hook sees, so it applies the
+    filing hook's two checks itself, after the privacy scan and before any network
+    call: nothing is posted, exit 2."""
+    reason = fti.premise_refusal("Just a short note about the thing.")
+    assert "## Premise checks" in reason and "plain-words summary" in reason
+    assert fti.premise_refusal(_GOOD_BODY) == ""
+    form_only = _GOOD_BODY.split("## Premise checks", 1)[1].join(["## Premise checks", ""])
+    only = fti.premise_refusal(form_only)
+    assert "plain-words summary" in only and "## Premise checks` section" not in only
+
+
+def test_a_body_without_its_narrative_sections_is_refused():
+    """The sections rule (owner, 2026-12-01) applies here as in the filing hook."""
+    bare = _GOOD_BODY.split("## What happens", 1)[0] + "## Premise checks" + (
+        _GOOD_BODY.split("## Premise checks", 1)[1]
+    )
+    reason = fti.premise_refusal(bare)
+    assert "`## What happens` and `## Expected`" in reason
+    assert "plain-words summary" not in reason
+    assert fti.premise_refusal(_GOOD_BODY) == ""

@@ -583,7 +583,27 @@ def _redirect_operator_len(command: str, i: int) -> int | None:
     return None
 
 
-_TARGET_STOP = (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")")
+# The word scanner lives in shell_words.py, shared with the secret scrubber, and is
+# loaded by path beside this file: a bare import would take whatever module of that
+# name comes first on sys.path, which in a process with two checkouts can be the
+# other one. A failure here propagates to each guard's degraded import wrapper.
+def _load_shell_words():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "_shell_parse_words", Path(__file__).with_name("shell_words.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_shell_words = _load_shell_words()
+_TARGET_STOP = _shell_words._TARGET_STOP
+_command_sub_end = _shell_words._command_sub_end
+_redirect_target_end = _shell_words._redirect_target_end
+_word_left_open = _shell_words._word_left_open
 
 
 class _ParsedSegment(NamedTuple):
@@ -601,102 +621,6 @@ class _ParsedSegment(NamedTuple):
     raw: str
     argv_src: str
     redirects: tuple[str, ...]
-
-
-def _command_sub_end(command: str, i: int, n: int) -> int:
-    """Index just past the matching ``)`` of a ``$(…)`` command substitution that
-    opens at ``command[i:i+2] == "$("``.
-
-    QUOTE-, ESCAPE-, and NESTING-aware: a ``)`` inside a single/double-quoted span,
-    or backslash-escaped, is DATA — it does NOT close the substitution; a nested
-    ``$(…)``/``(…)`` bumps the paren depth; a ``` `…` ``` backtick span is skipped
-    whole. This bounds the sub at its TRUE close so a following control operator
-    (``&& rm``) can never be swallowed into a redirect target (the Codex-P1
-    regression a paren-only balancer caused). Fail-open: an UNTERMINATED sub returns
-    ``n`` (consume to EOL) — it never raises (the module's no-crash contract).
-
-    Shared by ``_redirect_target_end`` (target boundary) and ``_substitutions``
-    (body extraction) so the two agree on where a ``$()`` ends — one scanner, not
-    two divergent paren-counters.
-    """
-    depth, j = 1, i + 2
-    q: str | None = None  # in-body quote state
-    while j < n:
-        ch = command[j]
-        if q is not None:
-            if q == '"' and ch == "\\" and j + 1 < n:  # \ escapes only inside "…"
-                j += 2
-                continue
-            if ch == q:
-                q = None
-            j += 1
-            continue
-        if ch == "\\" and j + 1 < n:  # unquoted backslash escapes the next char
-            j += 2
-            continue
-        if ch in ("'", '"'):  # a quoted span begins — its inner ) is data
-            q = ch
-            j += 1
-            continue
-        if ch == "`":  # nested backtick span — skip to its close (or EOL)
-            close = command.find("`", j + 1)
-            j = close + 1 if close != -1 else n
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    return n  # unterminated — fail-open to EOL, never raise
-
-
-def _redirect_target_end(command: str, j0: int, n: int) -> int:
-    """Index just past ONE complete redirect-target word starting at ``command[j0]``.
-
-    Bash word grammar for a redirect target: a run ended only by an UNQUOTED,
-    UNESCAPED metacharacter (whitespace or one of ``; | & < > ( )``). A backslash
-    escapes the next char; single/double quotes open a span that suppresses
-    metacharacters (``\\`` active only inside double quotes); a ``$(…)`` command
-    substitution (bounded QUOTE/ESCAPE/NESTING-aware via ``_command_sub_end`` — a
-    ``)`` inside a quoted operand does NOT close it) and a ``` `…` ``` backtick
-    substitution are PART of the word (their inner ``(``/``)`` and spaces do NOT end
-    it). This is BOUNDARY detection only — expansion SEMANTICS stay with the
-    canonical ``_substitutions`` parser. It generalises the earlier quote-aware
-    scanner (which stopped at a bare ``(``) so an UNQUOTED ``2>$(rm x)`` is measured
-    as one word and excised from argv whole, not just its leading ``$``.
-    """
-    j = j0
-    wq: str | None = None  # in-word quote state
-    while j < n:
-        ch = command[j]
-        if wq is not None:
-            if wq == '"' and ch == "\\" and j + 1 < n:
-                j += 2
-                continue
-            if ch == wq:
-                wq = None
-            j += 1
-            continue
-        if ch == "\\" and j + 1 < n:  # unquoted backslash escapes the next char
-            j += 2
-            continue
-        if ch in ("'", '"'):  # a quote span begins (or concatenates)
-            wq = ch
-            j += 1
-            continue
-        if ch == "$" and j + 1 < n and command[j + 1] == "(":  # $(…) command sub
-            j = _command_sub_end(command, j, n)  # quote/escape/nesting-aware close
-            continue
-        if ch == "`":  # `…` backtick sub — to the matching backtick (or EOL)
-            close = command.find("`", j + 1)
-            j = close + 1 if close != -1 else n
-            continue
-        if ch in _TARGET_STOP:  # unquoted metacharacter ends the word
-            break
-        j += 1
-    return j
 
 
 _PLAIN_DATA_HEREDOC_LINE = re.compile(
@@ -1470,6 +1394,9 @@ _KNOWN_SIGILS = (
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
     # conversation. Refused in a dispatched session; logged.
     "pr-review-waived",
+    # pr_open_review_gate: open a PR whose spec-named review graded a contradiction
+    # material, on the owner's yes to a question prompt. Refused when dispatched; logged.
+    "departure-approved",
     # Both were passed to has_trailing_override from the day they shipped but never
     # listed here, so the "kept in sync" claim above was false. The consequence is
     # silent and asymmetric: the sigil queried FOR ITSELF still matches, so nothing
@@ -2819,36 +2746,6 @@ class _HeredocLines:
             self.paren_max[tabs] = table
         level = (hi - lo).bit_length() - 1
         return max(table[level][lo], table[level][hi - (1 << level)])
-
-
-def _word_left_open(word: str) -> bool:
-    """Whether the word scanner (:func:`_redirect_target_end`) ran to the end of the
-    text INSIDE a quote or a ``$(`` it opened in ``word``: what it swallowed is not one
-    word to bash. Read with the scanner's own rules, so the answer is about the span
-    it actually consumed."""
-    n = len(word)
-    i = 0
-    while i < n:
-        c = word[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c in "'\"":
-            close = i + 1
-            while close < n and word[close] != c:
-                close += 2 if c == '"' and word[close] == "\\" else 1
-            if close >= n:
-                return True
-            i = close + 1
-            continue
-        if word.startswith("$(", i):
-            end = _command_sub_end(word, i, n)
-            if end >= n and not word.endswith(")"):
-                return True
-            i = end
-            continue
-        i += 1
-    return False
 
 
 def _heredoc_hidden_suffixes(
@@ -5287,6 +5184,10 @@ def _analyze_bounded(
     )
 
 
+#: The console entry points pytest ships. Both spellings run the same suite.
+_PYTEST_NAMES = frozenset({"pytest", "py.test"})
+
+
 def is_pytest_invocation(seg: Segment) -> bool:
     """Whether a parsed Segment IS a pytest run (not a mere textual mention).
 
@@ -5295,7 +5196,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
     quote-aware, a ``|pytest`` inside a quoted argument — e.g. ``grep 'a|pytest' f``
     — is NOT a pytest segment here, unlike a raw-regex scan of the command string.
     """
-    if seg.exe == "pytest":
+    if _basename(seg.exe) in _PYTEST_NAMES:
         return True
     if seg.exe.startswith("python"):
         argv = seg.argv
@@ -5303,7 +5204,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
         while i < len(argv):
             tok = argv[i]
             if tok == "-m":  # `python -m pytest …`
-                return i + 1 < len(argv) and argv[i + 1] == "pytest"
+                return i + 1 < len(argv) and argv[i + 1] in _PYTEST_NAMES
             if tok in ("-c", "-W", "-X"):  # flags that consume the next token
                 i += 2
                 continue
@@ -5313,7 +5214,7 @@ def is_pytest_invocation(seg: Segment) -> bool:
             # First non-flag = the program python runs. Only a pytest console-script
             # entrypoint (a /path/.../pytest) is a pytest run; `python script.py …`
             # is NOT, even if `-m pytest` appears later as the SCRIPT's own args.
-            return "/" in tok and _basename(tok) == "pytest"
+            return "/" in tok and _basename(tok) in _PYTEST_NAMES
     return False
 
 
