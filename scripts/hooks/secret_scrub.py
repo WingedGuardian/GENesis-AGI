@@ -33,6 +33,7 @@ Two layers callers combine:
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 
 _REDACTED = "[REDACTED]"
 
@@ -270,24 +271,10 @@ _TOKEN_LABEL = (  # noqa: S105 - credential label regex, not a value
     r"secret[_\s-]?access[_\s-]?key|secret[_\s-]?key|auth[_\s-]?token|"
     r"refresh[_\s-]?token|api[_\s-]?secret|private[_\s-]?key)"
 )
-_PASSWORD_LABEL = r"(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin)"  # noqa: S105
-# A value may start with further credential labels and their separators ("pin:
-# password: x", "secret key is: secret_access_key = x", "pin is: password is x"),
-# alone or inside an underscore/hyphen-joined name. They are taken INTO the value,
-# so the real value after them is redacted with it; when what follows them is too
-# short to be a value, the match falls back to the plain value, as before. At most
-# three are taken, which keeps a long run of labels linear.
-_NESTED_LABELS = (
-    r"(?:(?:[A-Za-z0-9]+[_-])*(?:" + _TOKEN_LABEL + r"|" + _PASSWORD_LABEL + r")"
-    r"(?:[_-][A-Za-z0-9]+)*\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)){0,3}"
-)
 _CREDENTIAL_TOKEN_PATTERN = re.compile(
     # (?<![A-Za-z]) (not \b) so an underscore-joined prefix still matches, e.g.
     # the ``aws_secret_access_key`` form used in ~/.aws/credentials.
-    _TOKEN_LABEL
-    + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)(?P<token>"
-    + _NESTED_LABELS
-    + r"[A-Za-z0-9_\-\./+]{16,})",
+    _TOKEN_LABEL + r"\s*(?:is\s+|[:=]\s*)(?P<token>[A-Za-z0-9_\-\./+]{16,})",
     re.IGNORECASE,
 )
 
@@ -334,13 +321,48 @@ _BEARER_VALUE_PATTERN = re.compile(
 # an unquoted value stops at whitespace/separator. The left anchor is
 # ``(?<![A-Za-z])`` (not ``\b``) so an underscore-joined label still matches —
 # e.g. the ``DB_PASSWORD`` form has no word boundary between ``_`` and ``P``.
+_PASSWORD_LABEL = r"(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin)"  # noqa: S105
 _SINGLE_CREDENTIAL_PATTERN = re.compile(
-    _PASSWORD_LABEL
-    + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)(?P<value>"
-    + _NESTED_LABELS
-    + r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]{4,}))",
+    _PASSWORD_LABEL + r"\s*(?:is\s+|[:=]\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]{4,})",
     re.IGNORECASE,
 )
+
+# "label is: value" (issue #5322): the token and password labels followed by "is:"
+# or "is=", which the two rules above do not take. These rules only ADD spans (see
+# ``scrub``): they are searched on the text before any rule ran, from every label,
+# overlapping ones included, so a label sitting where another label's value is
+# expected ("pin is: password: x") cannot hide the value after it. Each regex stops
+# at the value's minimum length and the value's end comes from one scan of its run,
+# shared by every label inside that run, so a long run of labels stays linear.
+_LABEL_SEPARATOR = r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)"
+_TOKEN_FLOOR_PATTERN = re.compile(
+    _TOKEN_LABEL + _LABEL_SEPARATOR + r"(?P<value>[A-Za-z0-9_\-\./+]{16})", re.IGNORECASE
+)
+_PASSWORD_FLOOR_PATTERN = re.compile(
+    _PASSWORD_LABEL + _LABEL_SEPARATOR + r"(?P<value>(?P<quoted>\"[^\"]*\"|'[^']*')|[^\s,;]{4})",
+    re.IGNORECASE,
+)
+_LABEL_VALUE_RULES = (
+    (_TOKEN_FLOOR_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+]*")),
+    (_PASSWORD_FLOOR_PATTERN, re.compile(r"[^\s,;]*")),
+)
+
+
+def _label_value_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for pattern, run in _LABEL_VALUE_RULES:
+        pos, run_start, run_end = 0, -1, -1
+        while (m := pattern.search(text, pos)) is not None:
+            pos = m.start() + 1
+            start, end = m.span("value")
+            if "quoted" in pattern.groupindex and m.group("quoted") is not None:
+                spans.append((start, end))
+                continue
+            if not run_start <= start < run_end:
+                run_start, run_end = start, run.match(text, start).end()
+            spans.append((start, run_end))
+    return spans
 
 # A credential label as a QUOTED KEY: a JSON member, a Python dict repr, or a
 # key escaped inside a serialized string, at any realistic nesting depth
@@ -430,8 +452,8 @@ def _structured_value_end(text: str, end: int, balance: int) -> int:
     return end
 
 
-def _redact_quoted_key_values(text: str) -> str:
-    out: list[str] = []
+def _quoted_key_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     pos = 0
     for m in _QUOTED_KEY_CREDENTIAL_PATTERN.finditer(text):
         start, end = m.span("value")
@@ -440,6 +462,15 @@ def _redact_quoted_key_values(text: str) -> str:
         balance = _bracket_balance(m.group("value"))
         if balance > 0:
             end = _structured_value_end(text, end, balance)
+        spans.append((start, end))
+        pos = end
+    return spans
+
+
+def _redact_quoted_key_values(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    for start, end in _quoted_key_spans(text):
         out.append(text[pos:start])
         out.append(_REDACTED)
         pos = end
@@ -581,26 +612,76 @@ _TEMPLATE_SUFFIX_RE = re.compile(r"\.(?:example|sample|template|dist)$", re.IGNO
 _CMD_TOKEN_SPLIT = re.compile(r"[\s;|&()<>'\"=]+")
 
 
-def _redact_value_group(pattern: re.Pattern, text: str, group: str) -> str:
-    """Replace only the captured ``group`` (the secret value) within each match,
-    by SPAN — never a substring search, which could redact a label that happens
-    to equal the value (``password: password``)."""
+def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted spans with overlapping ones joined; spans that only touch stay apart,
+    as two substitutions in a row leave them."""
+    out: list[list[int]] = []
+    for start, end in sorted(s for s in spans if s[1] > s[0]):
+        if out and start < out[-1][1]:
+            out[-1][1] = max(out[-1][1], end)
+        else:
+            out.append([start, end])
+    return [(s, e) for s, e in out]
 
-    def _repl(m: re.Match) -> str:
-        start, end = m.span(group)
-        base = m.start()
-        return m.group(0)[: start - base] + _REDACTED + m.group(0)[end - base :]
 
-    return pattern.sub(_repl, text)
+def _replaced(text: str, spans: list[tuple[int, int]]) -> tuple[str, list[int]]:
+    """``text`` with each span replaced by the placeholder, and where each
+    placeholder starts in the result."""
+    out: list[str] = []
+    starts: list[int] = []
+    pos = length = 0
+    for start, end in spans:
+        out.append(text[pos:start])
+        length += start - pos
+        starts.append(length)
+        out.append(_REDACTED)
+        length += len(_REDACTED)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out), starts
 
 
-def _redact_env(text: str) -> str:
-    def _repl(m: re.Match) -> str:
-        if _SECRET_KEY_HINT.search(m.group("key")):
-            return f"{m.group('key')}{m.group('sep')}{_REDACTED}"
-        return m.group(0)
+class _Redactions:
+    """The rules' substitutions, kept as spans of the text they all started from.
 
-    return _ENV_ASSIGNMENT_PATTERN.sub(_repl, text)
+    ``text`` is what the next rule reads: the original with every span so far
+    replaced, exactly what a chain of substitutions would leave. A span a rule finds
+    on ``text`` is mapped back to the original (a span inside a placeholder takes the
+    whole of what that placeholder replaced), so the rules' spans can be joined with
+    spans found on the original by another search."""
+
+    def __init__(self, original: str) -> None:
+        self.original = original
+        self.text = original
+        self.spans: list[tuple[int, int]] = []
+        self._starts: list[int] = []
+
+    def _to_original(self, pos: int, end: bool) -> int:
+        point = pos - 1 if end else pos
+        i = bisect_right(self._starts, point) - 1
+        if i < 0:
+            return pos
+        placeholder_end = self._starts[i] + len(_REDACTED)
+        start, stop = self.spans[i]
+        if point < placeholder_end:
+            return stop if end else start
+        return pos + (stop - placeholder_end)
+
+    def replace(self, spans) -> None:
+        mapped = [
+            (self._to_original(s, False), self._to_original(e, True)) for s, e in spans if e > s
+        ]
+        if mapped:
+            self.spans = _merged(self.spans + mapped)
+            self.text, self._starts = _replaced(self.original, self.spans)
+
+
+def _secret_env_spans(text: str) -> list[tuple[int, int]]:
+    return [
+        m.span("val")
+        for m in _ENV_ASSIGNMENT_PATTERN.finditer(text)
+        if _SECRET_KEY_HINT.search(m.group("key"))
+    ]
 
 
 def scrub(text: str) -> str:
@@ -612,16 +693,22 @@ def scrub(text: str) -> str:
         return text
     try:
         text = _redact_pem_blocks(text)
-        text = _KNOWN_KEY_PREFIX_PATTERN.sub(_REDACTED, text)
-        text = _STRUCTURED_CREDENTIAL_PATTERN.sub(_REDACTED, text)
-        text = _redact_value_group(_HEADER_PATTERN, text, "value")
-        text = _redact_value_group(_BEARER_VALUE_PATTERN, text, "token")
-        text = _redact_quoted_key_values(text)
-        text = _redact_value_group(_CREDENTIAL_TOKEN_PATTERN, text, "token")
-        text = _redact_value_group(_SINGLE_CREDENTIAL_PATTERN, text, "value")
-        text = _redact_value_group(_URL_CREDENTIAL_PATTERN, text, "pw")
-        text = _redact_env(text)
-        return text
+        # The rules run in order on what the earlier ones left, as they always
+        # have: an earlier placeholder can let a later rule redact MORE (a label
+        # glued after a key, a quote a header ate). Their spans are recorded, and
+        # the "label is: value" spans, found on the text before any rule ran, are
+        # joined to them once. So nothing a rule redacts is ever lost.
+        done = _Redactions(text)
+        done.replace(m.span() for m in _KNOWN_KEY_PREFIX_PATTERN.finditer(done.text))
+        done.replace(m.span() for m in _STRUCTURED_CREDENTIAL_PATTERN.finditer(done.text))
+        done.replace(m.span("value") for m in _HEADER_PATTERN.finditer(done.text))
+        done.replace(m.span("token") for m in _BEARER_VALUE_PATTERN.finditer(done.text))
+        done.replace(_quoted_key_spans(done.text))
+        done.replace(m.span("token") for m in _CREDENTIAL_TOKEN_PATTERN.finditer(done.text))
+        done.replace(m.span("value") for m in _SINGLE_CREDENTIAL_PATTERN.finditer(done.text))
+        done.replace(m.span("pw") for m in _URL_CREDENTIAL_PATTERN.finditer(done.text))
+        done.replace(_secret_env_spans(done.text))
+        return _replaced(text, _merged(done.spans + _label_value_spans(text)))[0]
     except Exception:  # noqa: BLE001 - never leak raw text on a scrub failure
         return "[scrub-error: content withheld]"
 

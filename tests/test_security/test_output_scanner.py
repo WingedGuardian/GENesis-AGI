@@ -779,3 +779,26 @@ def test_redact_credentials_cuts_label_is_colon(text):
 
     out, found = redact_credentials(text)
     assert "hunter2here" not in out and "credential_assignment" in found
+
+
+
+def test_an_assignment_inside_another_ones_value_is_cut_to_its_own_line_end():
+    from genesis.security.output_scanner import redact_credentials
+
+    out, found = redact_credentials("token is: password:\nhunter2here\nnext")
+    assert "hunter2here" not in out and out.endswith("\nnext") and found
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5ptoken is: hunter22hunter",
+        "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5psecret: hunter22hunter",
+        "123456789:" + "A" * 35 + "secret is: hunter22hunter",
+    ],
+)
+def test_a_label_glued_to_a_key_never_leaves_part_of_the_key(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(text)
+    assert "A1b2" not in out and "AAAAAAAAAA" not in out and "hunter22hunter" not in out

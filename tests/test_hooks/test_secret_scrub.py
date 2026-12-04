@@ -1301,3 +1301,53 @@ def test_a_long_run_of_labels_stays_linear():
     s.scrub("pin is: " * 25_000)
     s.scrub("api key is: " * 25_000)
     assert time.perf_counter() - start < 5
+
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password: pin: pin: pin: pin: hunter2here",
+        "password: password: password: password: password: hunter2here",
+        "api key: password: hunter2here!rest",
+        "api key: password: hunter2@here",
+    ],
+)
+def test_every_link_of_a_label_chain_is_redacted(text):
+    out = s.scrub(text)
+    assert "hunter2" not in out and "rest" not in out and "here" not in out
+
+
+def test_a_long_joined_name_stays_linear():
+    start = time.perf_counter()
+    s.scrub("password: " + "pin_" * 25_000 + "x")
+    assert time.perf_counter() - start < 5
+
+
+
+# Redaction the ordered rules make because an earlier rule ran first (a placeholder
+# a later label can follow, a quote a header ate, a bracket count a header changed).
+# The "label is: value" spans are joined to the rules' own spans, never replace them.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AKIAABCDEFGHIJKLMNOPpassword=hunter2hereZZ",
+        "ASIAABCDEFGHIJKLMNOPpin=hunter2hereZZ",
+        '{"password": ["authorization: abc"],\n  "note": "hunter2hereZZ"\n}',
+        "'pwd': [Bearer x]y\nhunter2hereZZ\n]",
+        'pwd="ab authorization: x"y\nhunter2hereZZ\n"',
+        'API_KEY="ab cookie: x"y\nhunter2hereZZ\n"',
+        "pwd: password is\nabcdefgh/DB_PASSWORD=x;hunter2hereZZ",
+    ],
+)
+def test_what_the_ordered_rules_redact_is_never_lost(text):
+    assert "hunter2hereZZ" not in s.scrub(text)
+
+
+@pytest.mark.parametrize(
+    "unit", ["pin:", "pass=abcd&", "pin: ", "pin:'", "pin is: ", "api key is: ", "PASSWORD=abcdefg "]
+)
+def test_a_long_run_of_labels_is_linear_for_every_rule(unit):
+    start = time.perf_counter()
+    s.scrub(unit * (200_000 // len(unit)))
+    assert time.perf_counter() - start < 5
