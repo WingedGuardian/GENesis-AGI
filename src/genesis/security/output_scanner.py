@@ -36,6 +36,7 @@ Stated residuals. Content that passes is not proven clean:
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 import unicodedata
@@ -412,11 +413,44 @@ _LEAVING_TELLS = re.compile(
 )
 
 
+# Escaped spellings a reader decodes on sight: JSON/Python backslash escapes and
+# percent-encoded ASCII. HTML character references go through ``html.unescape``.
+_BACKSLASH_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(/))")
+_PERCENT_ASCII = re.compile(r"%([0-7][0-9a-fA-F])")
+
+
+def _unescape_once(content: str) -> str:
+    def backslash(m: re.Match[str]) -> str:
+        if m.group(3):
+            return "/"
+        code = int(m.group(1) or m.group(2), 16)
+        # A lone surrogate cannot be encoded: leave its spelling as written.
+        return m.group(0) if 0xD800 <= code <= 0xDFFF else chr(code)
+
+    content = _BACKSLASH_ESCAPE.sub(backslash, content)
+    content = _PERCENT_ASCII.sub(lambda m: chr(int(m.group(1), 16)), content)
+    return html.unescape(content)
+
+
+def decoded_text(content: str) -> str:
+    """``content`` with escaped spellings decoded (JSON ``\\uXXXX``, ``\\xXX`` and
+    ``\\/``, HTML character references, percent-encoded ASCII), up to three layers
+    deep. Invisible characters are kept, so a caller can still see what they split."""
+    for _ in range(3):
+        decoded = _unescape_once(content)
+        if decoded == content:
+            break
+        content = decoded
+    return content
+
+
 def canonical_text(content: str) -> str:
-    """``content`` with Unicode control and format characters removed (LF and TAB
-    kept) and NFKC applied, so no invisible or look-alike character can split a
-    shape the detectors and the location table look for."""
-    return unicodedata.normalize("NFKC", _invisible_replaced(content, ""))
+    """``content`` as a reader would see it: ``decoded_text``, then Unicode
+    control and format characters removed (LF and TAB kept) and NFKC applied. A
+    caller that needs a fixed point checks ``canonical_text(x) == x`` on the
+    result: deeper encodings, or escapes split by an invisible or fullwidth
+    character, change again on a second pass."""
+    return unicodedata.normalize("NFKC", _invisible_replaced(decoded_text(content), ""))
 
 
 def redact_locations(content: str) -> str:

@@ -654,3 +654,56 @@ def test_the_stamp_covers_every_file_of_the_egress_chain(monkeypatch):
 
     monkeypatch.setattr(rj.Path, "read_bytes", changed)
     assert rj._Egress(values=_values()).stamp != before
+
+
+# --- confirmation round (Codex at b59112984, owner-approved fix) ------------------
+
+
+def test_json_escaped_locations_never_leave(egress):
+    bs = chr(92)
+    out = egress.clean('{"path":"' + bs + "/home" + bs + "/alice" + bs + '/work"}')
+    assert out is not None and "alice" not in out
+    out = egress.clean('{"email":"alice' + bs + 'u0040example.com"}')
+    assert out is not None and "alice" not in out
+
+
+def test_a_copy_hidden_by_invisible_characters_is_still_a_copy():
+    sh = chr(0xAD)
+    free = f"we always wa{sh}it for green CI befo{sh}re we ship any release to the users"
+    copy = "we always wait for green CI before we ship any release to the users"
+    assert rj.copies_free_text(copy, free)
+    assert not rj.copies_free_text("Release work waits for a green CI run.", free)
+
+
+def _bs(text):
+    return text.replace("BS", chr(92))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "word&#x200b;TOKEN",
+        "word&shy;TOKEN",
+        "word%00TOKEN",
+        "wordBSu200bTOKEN",
+        "mail aliceBSu" + chr(0x200B) + "0040example.com now",
+        "mail alice" + chr(0xFF05) + chr(0xFF14) + chr(0xFF10) + "example.com now",
+        "mail alice%25252540example.com now",
+    ],
+)
+def test_an_encoding_that_could_hide_a_secret_or_location_is_withheld(egress, text):
+    token = "hf_" + "A" * 34
+    assert egress.clean(_bs(text).replace("TOKEN", token)) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a &lt;external-content source=x&gt; b", "a  b"),
+        ("config api_key%3Dabcdefgh12345678 done", "config api_key=[REDACTED] done"),
+        ("an ordinary answer: keep it scoped", "an ordinary answer: keep it scoped"),
+        ("a 50% rise & a 100%% cap", "a 50% rise & a 100%% cap"),
+    ],
+)
+def test_decoding_redacts_or_keeps_but_never_rebuilds(egress, text, expected):
+    assert egress.clean(text) == expected

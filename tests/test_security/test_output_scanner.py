@@ -875,3 +875,29 @@ def test_location_patterns_stay_linear_on_long_runs():
     redact_locations("a." * 100_000 + "x")
     redact_locations("a'" * 100_000)
     assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BS/home" + "BS/alice" + "BS/work",
+        "aliceBSu0040example.com",
+        "alice&#64;example.com",
+        "alice&#x40;example.com",
+        "alice%40example.com",
+        "alice%2540example.com",
+        "box%2Etail1234%2Ets%2Enet",
+    ],
+)
+def test_an_escaped_location_is_decoded_before_redaction(text):
+    from genesis.security.output_scanner import canonical_text, redact_locations
+
+    out = redact_locations(canonical_text(text.replace("BS", chr(92))))
+    assert "alice" not in out and "tail1234" not in out and "[location:" in out
+
+
+def test_canonical_text_keeps_ordinary_percent_ampersand_and_lone_surrogate_spellings():
+    from genesis.security.output_scanner import canonical_text
+
+    for text in ("50% off & more", "odd " + chr(92) + "ud800 spelling"):
+        assert canonical_text(text) == text

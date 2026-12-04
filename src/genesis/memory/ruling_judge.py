@@ -131,6 +131,7 @@ class _Egress:
         from genesis.security.output_scanner import (
             LOCATION_FINDINGS,
             canonical_text,
+            decoded_text,
             redact_locations,
             scan_diagnostic_controls,
             scan_leaving,
@@ -142,16 +143,26 @@ class _Egress:
             # Text that cannot be encoded can never be sent, and would break the
             # request body for every other item in it: refuse it here.
             text.encode("utf-8")
-            # Markers are removed first, so nothing rewrites the text after the scrub:
-            # what is sent is exactly what this returns.
+            # Nothing rewrites the text after the scrub: what is sent is exactly
+            # what this returns.
             text = strip_boundary_markers(text)
             # Redaction can erase the prefix that marks a control-split secret.
             if scan_diagnostic_controls(text) - LOCATION_FINDINGS:
                 return None
             # Known values first on the text as captured, then everything on its
-            # canonical form: no invisible or look-alike character is left to split
-            # a location, so no redaction can stop part way through one.
-            text = canonical_text(self._values.redact(text, partial=True))
+            # canonical form: no escape, invisible or look-alike character is left
+            # to split a location, so no redaction can stop part way through one.
+            text = self._values.redact(text, partial=True)
+            # An escaped invisible character becomes a real one only once decoded,
+            # and deleting it would glue a secret to the word before it.
+            if scan_diagnostic_controls(decoded_text(text)) - LOCATION_FINDINGS:
+                return None
+            text = canonical_text(text)
+            # A deeper or split encoding changes again on a second pass: withhold.
+            if canonical_text(text) != text:
+                return None
+            # Decoding can rebuild a marker ("&lt;...&gt;"): strip again.
+            text = strip_boundary_markers(text)
             scrubbed, failed = self._scrub.scrub_text(self._values.redact(text, partial=True))
             if failed or scrubbed is None:
                 return None
@@ -226,10 +237,15 @@ def judge_version(specs: dict) -> str:
 
 
 def copies_free_text(sentence: str, free_text: str | None) -> bool:
-    """AM-5: True when ``sentence`` shares a ``COPY_RUN_WORDS``-word run with the free text."""
+    """AM-5: True when ``sentence`` shares a ``COPY_RUN_WORDS``-word run with the free text.
+
+    Both sides are compared in canonical form, the form the model was sent, so an
+    invisible or encoded character in the owner's text cannot hide a copy."""
+    from genesis.security.output_scanner import canonical_text
+
     if not free_text:
         return False
-    words = lambda s: re.findall(r"\w+", s.lower())  # noqa: E731
+    words = lambda s: re.findall(r"\w+", canonical_text(s).lower())  # noqa: E731
     src, out = words(free_text), words(sentence)
     n = COPY_RUN_WORDS
     runs = {tuple(src[i : i + n]) for i in range(len(src) - n + 1)}
