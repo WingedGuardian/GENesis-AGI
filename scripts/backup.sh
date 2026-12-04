@@ -23,8 +23,8 @@
 #   GENESIS_BACKUP_NAS_HOST    — Tier-2 off-site host dir label under Genesis/
 #                                (default: $(hostname)). SET THIS to a distinct
 #                                value when two machines share a hostname and back
-#                                up to the same NAS, or their GFS prunes delete
-#                                each other's snapshots. Read symmetrically by
+#                                up to the same NAS, so each has its own
+#                                snapshot history. Read symmetrically by
 #                                restore.sh to locate the source snapshot dir.
 #   GENESIS_BACKUP_EXTRA_DIRS  — ':'-separated directories under $HOME (`~/` ok) to
 #                                keep as encrypted, off-site-only tar archives
@@ -155,8 +155,7 @@ _DB_INTEGRITY_STATUS="indeterminate"
 _SQLITE_BACKUP_VERIFIED=false
 # SF3 freshness tracking: only payloads regenerated THIS run may enter the
 # off-site dated snapshot — a leftover .gpg from a prior run must never be
-# re-badged under a fresh COMPLETE stamp (it silently misrepresents recency,
-# and GFS retention then ages out the snapshots holding genuinely-fresh data).
+# re-badged under a fresh COMPLETE stamp (it silently misrepresents recency).
 _SQL_FRESH=false        # SQL dump regenerated (encrypted) this run
 _SQL_RESTORABLE=false   # AND round-trip-verified → eligible for off-site COMPLETE
 _SQL_ESCROW_DRIFT=false # env-decryptable but escrow stale → off-site DR degraded
@@ -167,10 +166,24 @@ _SQL_ARTIFACT_TMP="" # encrypted candidate — promoted only after round-trip ve
 _VERIFY_DB=""         # imported verification DB and sidecars — trap-cleaned
 # Tier-1 replication: true once the local repo is in sync with the GitHub remote.
 _TIER1_PUSHED=false
-# Off-site snapshot bookkeeping. _T2_SNAPSHOT_COUNT / _T2_PRUNED stay UNSET until
-# the GFS prune runs (only on a fully-uploaded off-site snapshot), so the status
-# line emits a JSON `null` (not 0) when off-site was skipped/partial — an honest
-# "unknown", and never an empty expansion (which would be invalid JSON).
+# Off-site snapshot bookkeeping runs after core publication, even when extras
+# are partial. Unset _T2_SNAPSHOT_COUNT / _T2_PRUNED are written as JSON null.
+
+# Reporting alone must not spend the backup's runtime budget as dates accumulate.
+# Each backend call has its own short limit, and the scan never starts another
+# date past its deadline. An incomplete scan has no authoritative total.
+_count_complete_snapshots() {
+    local _BACKEND_CTL_TIMEOUT=3 deadline=$((SECONDS + 15))
+    local dates stamp entries count=0
+    dates=$(backend_list_dirs_strict "$1") || return 1
+    while IFS= read -r stamp; do
+        [[ "$stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || continue
+        (( SECONDS < deadline )) || return 1
+        entries=$(backend_list_strict "$1/$stamp") || return 1
+        if grep -Fxq COMPLETE <<<"$entries"; then count=$((count + 1)); fi
+    done <<<"$dates"
+    printf '%s\n' "$count"
+}
 
 _write_status() {
     local _ended_at
@@ -1948,13 +1961,12 @@ elif ! backend_available; then
 else
     # Off-site host dir. Defaults to $(hostname), but an explicit
     # GENESIS_BACKUP_NAS_HOST override is REQUIRED when two machines share a
-    # hostname AND a Tier-2 target: the GFS prune below deletes stale COMPLETE
-    # snapshots under _T2_HOST_DIR, so two same-hostname machines writing to one
-    # NAS would prune each other's history. Symmetric with restore.sh, which
+    # hostname AND a Tier-2 target, so their snapshot histories stay separate.
+    # Symmetric with restore.sh, which
     # already reads GENESIS_BACKUP_NAS_HOST to locate the source snapshot dir.
     _T2_HOST_DIR="Genesis/${GENESIS_BACKUP_NAS_HOST:-$(hostname)}"
     # Per-run DATED snapshot dir — a consistent point-in-time copy that restore.sh
-    # selects the latest COMPLETE of (and GFS retention prunes).
+    # selects the latest COMPLETE of.
     _T2_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
     _T2_DIR="${_T2_HOST_DIR}/${_T2_STAMP}"
 
@@ -1968,8 +1980,7 @@ else
 
     # Upload Qdrant snapshots — FRESH ones only (SF3). A .gpg left on disk by
     # a prior run (this run's snapshot failed) must not be stamped into a new
-    # dated snapshot: it would misrepresent recency, and GFS retention would
-    # age out the snapshots holding the genuinely-fresh copy. The stale local
+    # dated snapshot: it would misrepresent recency. The stale local
     # file is kept (last-good copy); the failure already pages via
     # _QDRANT_FAILED above.
     for f in data/qdrant/*.gpg; do
@@ -2169,8 +2180,7 @@ else
             rel="${f#creds/}"
             # The clone keeps the last good vault archive when this run's vault step
             # did not succeed. The snapshot carries it under another name, so it is
-            # never presented as this run's vault, and never lost to GFS pruning of
-            # the earlier snapshot that holds it; COMPLETE records the gap.
+            # never presented as this run's vault. COMPLETE records the gap.
             if [ "$rel" = "$PAYMENT_VAULT_ARCHIVE" ] && [ "$_PV_STATUS" != ok ]; then
                 rel="$PAYMENT_VAULT_LAST_GOOD"
             fi
@@ -2220,7 +2230,7 @@ else
         # full set the operator asked for (an extra dir was not archived this run, or
         # its archive did not upload), so it is not reported as confirmed.
         _T2_STATUS="partial"
-        _T2_EXTRAS_ONLY_PARTIAL=true  # core is complete: retention still runs (below)
+        _T2_EXTRAS_ONLY_PARTIAL=true  # core is complete: report snapshot inventory
         log "WARNING: Tier 2 snapshot ${_T2_STAMP} is COMPLETE but extra dirs are incomplete (${_EXTRA_SKIPPED} not archived, ${_EXTRA_PARTIAL} partial, ${_EXTRA_UPLOAD_FAILED} not uploaded)"
     elif [ "$_T2_OK" = true ]; then
         _T2_STATUS="ok"
@@ -2230,50 +2240,15 @@ else
         log "WARNING: Tier 2 backup partially failed"
     fi
 
-    # --- Tier 2 GFS retention prune (off-site dated snapshots only) --------------
-    # Keep daily 7 / weekly 4 / monthly 6 of the COMPLETE off-site snapshots. gfs_select
-    # ALWAYS keeps the newest (restore.sh selects the latest COMPLETE); we also skip the
-    # current run's stamp explicitly. Best-effort — a prune failure never fails the backup.
-    # Transcripts are preserved elsewhere (local git keep-forever + the latest snapshot
-    # re-uploads the full set every run), so deleting an aged snapshot's transcripts/ copy
-    # loses nothing. Only the off-site dated tree is touched; the local ~/backups git repo
-    # is never pruned here. Runs only after a fully-uploaded (ok) snapshot this run, or
-    # one whose core is COMPLETE and only opt-in extra dirs are missing: otherwise a
-    # listed directory that stays missing would stop retention for good.
-    if { [ "${_T2_STATUS:-}" = "ok" ] || [ "${_T2_EXTRAS_ONLY_PARTIAL:-false}" = true ]; } && backend_available; then
-        # DR-safety: the host segment flows into a DESTRUCTIVE backend_delete (smb deltree /
-        # local rm -rf), so refuse to prune unless it is the plain filename charset — then a
-        # pathological hostname can never break out of the snapshot path. (The stamps below
-        # are already grep-restricted to the timestamp charset.)
-        if ! printf '%s' "$_T2_HOST_DIR" | grep -qE '^Genesis/[A-Za-z0-9._-]+$'; then
-            log "WARNING: GFS prune skipped — unsafe off-site host path '$_T2_HOST_DIR'"
-        else
-            _gfs_complete="$(
-                for _st in $(backend_list_dirs "$_T2_HOST_DIR" 2>/dev/null \
-                                | grep -oE '[0-9]{8}T[0-9]{6}Z' | sort -u || true); do
-                    backend_exists "$_T2_HOST_DIR/$_st/COMPLETE" && printf '%s\n' "$_st"
-                done
-                true
-            )"
-            _gfs_delete="$(printf '%s\n' "$_gfs_complete" \
-                | python3 "$_SCRIPT_DIR/gfs_select.py" --daily 7 --weekly 4 --monthly 6)" || _gfs_delete=""
-            # Count COMPLETE snapshots present this run (grep -c . not `wc -l`,
-            # which counts 1 for an empty var). _T2_PRUNED tracks successful
-            # deletes; retained = total - pruned, surfaced in backup_status.json.
-            _T2_PRUNED=0
-            _T2_COMPLETE_TOTAL=$(printf '%s\n' "$_gfs_complete" | grep -c . || true)
-            for _st in $_gfs_delete; do
-                if [ "$_st" = "$_T2_STAMP" ]; then
-                    continue   # never the current run's snapshot
-                fi
-                if backend_delete "$_T2_HOST_DIR/$_st"; then
-                    _T2_PRUNED=$(( _T2_PRUNED + 1 ))
-                    log "GFS prune: removed off-site snapshot $_st"
-                else
-                    log "WARNING: GFS prune failed for off-site snapshot $_st"
-                fi
-            done
-            _T2_SNAPSHOT_COUNT=$(( _T2_COMPLETE_TOTAL - _T2_PRUNED ))
+    # Flat and v1 dates can hold transcripts that no newer snapshot covers.
+    # Keep them until the migration can establish coverage. Report inventory
+    # after a successful core publication, including when extras are partial.
+    if [ "${_T2_STATUS:-}" = "ok" ] || [ "${_T2_EXTRAS_ONLY_PARTIAL:-false}" = true ]; then
+        _T2_PRUNED=0
+        if [[ "$_T2_HOST_DIR" =~ ^Genesis/[A-Za-z0-9._-]+$ && "$_T2_HOST_DIR" != Genesis/. && "$_T2_HOST_DIR" != Genesis/.. ]] \
+            && ! _T2_SNAPSHOT_COUNT=$(_count_complete_snapshots "$_T2_HOST_DIR" 2>/dev/null); then
+            unset _T2_SNAPSHOT_COUNT
+            log "Off-site snapshot count unavailable; continuing backup"
         fi
     fi
 fi

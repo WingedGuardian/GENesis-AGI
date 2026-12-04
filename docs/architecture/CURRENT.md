@@ -77,7 +77,7 @@ verified: 6a96fe673 2026-11-28
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
-verification covers weekly dream centrality. The 2026-11-07
+verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
@@ -360,9 +360,25 @@ The scheduled weekly report distinguishes complete, partial and aborted runs.
 Only a complete run advances job health's last success. A failed phase or
 preflight records a bounded problem summary. A discovery exception continues
 through the scheduler's typed failure and reflex path, even after a semantic
-partial result. Job-health counters count the current disposition. Failed
-worklist inserts are counted as a partial result. Worklist replacement still
-follows the existing weekly scan policy.
+partial result. A clustering or cross-wing failure makes the scan
+incomplete. That includes a missing vector for a point a search uses as its
+query; the cross-wing scan fetches vectors only for the wings it queries
+with, not for the last wing, which is only searched. After an incomplete
+scan, the previous worklist is kept only while it still has pending slices.
+Otherwise the fresh value-ranked list is published, and the run and its
+weekly report stay partial. A shield failure always keeps the previous
+worklist, because a fresh list would be unshielded. If the pending-slice
+count itself fails, the previous worklist is kept and the failure is
+recorded. The count is read before the replacement transaction; the daily
+drain is scheduled hours after the weekly scan. A published list replaces prior unclaimed slices in one SQLite
+transaction, including when it has zero eligible slices. The commit publishes
+the entire batch even if the caller is cancelled while SQLite is processing
+it. Pre-commit write failures roll back the replacement and are reported as a
+publication error. A writer close failure after the commit is reported
+separately, with the batch counted as enqueued. Either marks the run partial.
+The daily drain claims still-pending slices before rehydrating them.
+Already-claimed slices can finish or retry. Failures in the later
+maintenance phases affect weekly job health independently of publication.
 
 **Importance shield (Phase 2c)** — `memory/dream_shield.py` +
 `memory/dream_shield_config.py` (config: `config/dream_shield.yaml` + local
@@ -2792,7 +2808,7 @@ radius) and the container-side Sentinel (CC-driven diagnosis/repair).
 
 ```yaml subsystem-map
 entry: guardian-sentinel
-modules: [guardian, sentinel]
+modules: [guardian, sentinel, tz_align_config.py]
 verified: 204c69c1f 2026-11-22
 ```
 
@@ -2836,7 +2852,22 @@ verified: 204c69c1f 2026-11-22
   reports which (`config|user|system|fallback`). Guardian log stamps carry
   their UTC offset. The gateway `set-timezone <zone>` verb sets the host
   clock's zone, then the container's, with the installers' calls; host jobs
-  then follow local time, as on a fresh install.
+  then follow local time, as on a fresh install. `scripts/tz_align.sh` calls it
+  with genesis.yaml's zone, from `genesis-tz-align.timer` (12:20 local daily)
+  and from the dashboard's Timezone control (which starts the service and
+  writes `timezone_chosen: true`, so a chosen UTC is told apart from the shipped
+  placeholder); without a guardian it sets the container clock through
+  `sudo -n timedatectl`. Settings lever `tz_align` (off/live, default live; an
+  invalid mode reads as off; read by `tz_align_config.py`) + `GENESIS_TZ_ALIGN_DISABLED`. A move runs each
+  daily or weekly host job whose new local time falls between its last run and
+  the move once, at the move (systemd recomputes calendar timers from their last
+  trigger); midday keeps that burst out of the deletion window when the
+  container already reads the install's zone. A zone changed again while a run
+  is applying is re-read and applied (up to 3 passes); a host that does not
+  answer within 120 s fails the unit. The dashboard starts it only for a real change (a new or
+  newly chosen zone), and a host move to a different zone waits 60 min after the
+  last one (`~/.genesis/state/tz_align_last_move`), since each move can re-run
+  daily host jobs.
   The healthy snapshot is still created on its cadence. Reserve relief and
   delete-first never wait; early relief waits only while the pool stays above
   its reserve until the window opens. `any` restores immediate scheduling.
@@ -7042,6 +7073,21 @@ follow-on work. The shipped mode is `off`.
     running `genesis-builder-*` unit (`systemctl list-units`). A session with
     no pinned issue holds its place; an issue whose card left the board is read
     live. The host reads live in `board/launcher/probes.py`.
+  - **Watch** (`board/builder_watch.py`, ticket E3b), every pass, armed or not,
+    before any launch: a builder whose tmux session is gone is `builder_exited`
+    (status from `~/.genesis/logs/cc_exit_<slot>.log`, one owner line, never
+    relaunched), or `builder_closed` when its issue has an open closing PR. With
+    a good board read, a builder whose card is back in Ready or Proposed (no
+    open closing PR) is stopped with SIGTERM to its claude and its session
+    closed (`builder_paused`), and one an hour past its PR's creation with no
+    client attached is closed (`builder_closed`). A stop writes its row only
+    once the session is confirmed gone. A held move whose card left Build is
+    `launch_withdrawn`.
+  - **Resume:** a Build move for an issue whose newest earlier builder was
+    paused or exited (not closed) relaunches it with `--resume` and the same
+    session id, when its conversation file
+    (`~/.claude/projects/<checkout path>/<id>.jsonl`) and its worktree both
+    exist; otherwise it starts fresh and the owner's line says why.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
   pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
   including that tick's `writes` block (None on a summary from before #4400).

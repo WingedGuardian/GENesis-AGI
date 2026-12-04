@@ -294,6 +294,13 @@ def test_adopt_is_not_a_command(dc, dc_ready, capsys):
         ({"scripts/systemd/genesis-cc-align.timer.template": "x\n"}, "reaches the host"),
         ({"scripts/cc_tmp_align_host.sh": "x\n"}, "reaches the host"),
         ({"scripts/systemd/genesis-cc-tmp-align.service.template": "x\n"}, "reaches the host"),
+        ({"scripts/tz_align.sh": "x\n"}, "reaches the host"),
+        ({"scripts/systemd/genesis-tz-align.timer.template": "x\n"}, "reaches the host"),
+        # tz_align.sh imports this reader, and it reads this base config, from
+        # the checkout, so either one changes what the timer applies to the host.
+        ({"scripts/lib/timezone.sh": "x\n"}, "reaches the host"),  # tz_align.sh sources it
+        ({"src/genesis/tz_align_config.py": "x\n"}, "reaches the host"),
+        ({"config/tz_align.yaml": "x\n"}, "reaches the host"),
         ({"scripts/hooks/pre-push": "#!/bin/sh\n"}, "hook"),
         ({".claude/hooks/genesis-hook": "#!/bin/sh\n"}, "hook"),
         ({"scripts/update.sh": "x\n"}, "keeps the wipers"),

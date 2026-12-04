@@ -16,6 +16,7 @@ from genesis.identity.paths import (
     REPLACE_MARKER,
     compose,
     effective_sources,
+    is_structure,
     read_identity,
     read_layers,
     sources,
@@ -390,3 +391,39 @@ def test_split_blocks_cuts_only_at_whole_separator_lines():
     text = "pre\n---\nrule one\n  ---  \nrule two\n--- not a separator\n"
     assert split_blocks(text) == ["pre", "rule one", "rule two\n--- not a separator"]
     assert split_blocks("") == [""]
+
+
+@pytest.mark.parametrize(
+    ("text", "structure"),
+    [
+        ("## Heading\nbody", True),
+        ("  # indented heading", True),
+        ("rule\n_[a note]_", True),
+        ("rule with <!-- a comment -->", True),
+        ("Never bluff; check #5175 first.", False),
+        ("a rule\nover two lines", False),
+        ("", False),
+    ],
+)
+def test_is_structure_matches_any_structure_line(text, structure):
+    assert is_structure(text) is structure
+
+
+def test_every_shipped_steering_block_is_structure():
+    """A replace layer carries the shipped sections as its own text, and the
+    session-start hook may leave out a heading-less block there as if it were a
+    captured rule (#5175). Every shipped block keeps a heading, so none is."""
+    shipped = (_ROOT / "src/genesis/identity/STEERING.md").read_text()
+    blocks = [b for b in split_blocks(shipped.strip()) if b.strip()]
+    assert blocks and all(is_structure(b) for b in blocks)
+
+
+def test_the_steering_writer_refuses_what_is_structure(tmp_path):
+    """The writer and the hook share one predicate: a rule the writer accepts is
+    never structure, so the hook may always leave it out."""
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    loader = IdentityLoader(ident)
+    assert loader.add_steering_rule("Check the issue before fixing it.")
+    assert not loader.add_steering_rule("rule\n## Heading")
+    assert not loader.add_steering_rule("rule <!-- x -->")

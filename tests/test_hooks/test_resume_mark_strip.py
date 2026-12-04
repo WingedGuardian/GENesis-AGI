@@ -242,3 +242,47 @@ def test_a_user_entry_with_unusual_spacing_still_counts(tmp_path):
     path.write_text(json.dumps(title("✓ T")) + "\n"
                     + '{"type" : "user", "message": {"content": "carry on"}, "promptSource": "typed"}\n')
     assert hook.strip(path, SID) is True
+def test_the_exit_hook_looks_only_within_the_tail_window(tmp_path):
+    # A resumed session re-writes its title every turn, so a live mark sits near
+    # the end; at exit, a title further back than the window is not read, which
+    # bounds the read on unmarked files.
+    far = tmp_path / "far.jsonl"
+    write(far, [title("✓ Old"), prompt(), reply("x" * 8192)], compact=True)
+    assert hook.strip(far, SID, window=4096) is False
+    near = tmp_path / "near.jsonl"
+    write(near, [reply("x" * 8192), title("✓ New"), prompt()], compact=True)
+    assert hook.strip(near, SID, window=4096) is True
+    assert last_title(near) == "New"
+
+
+def test_without_a_window_the_whole_file_is_searched(tmp_path):
+    # The morning sweep's backstop has no exit budget: it calls strip() without
+    # a window, so a mark beyond the hook's window is still taken off.
+    far = tmp_path / "far.jsonl"
+    write(far, [title("✓ Old"), prompt(), reply("x" * 8192)], compact=True)
+    assert hook.strip(far, SID) is True
+    assert last_title(far) == "Old"
+
+
+def test_the_hook_passes_its_window(tmp_path, monkeypatch):
+    import io
+
+    seen = []
+    monkeypatch.setattr(hook, "strip", lambda path, sid, window=None: seen.append(window))
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    path = tmp_path / f"{SID}.jsonl"
+    write(path, [title("✓ T"), prompt()])
+    payload = json.dumps({"session_id": SID, "transcript_path": str(path)})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    hook.main()
+    assert seen == [hook._TITLE_WINDOW]
+
+
+def test_a_title_line_starting_just_before_the_window_still_counts(tmp_path):
+    # The window bounds where the search may FIND the title token; the line it
+    # sits on is read whole even when it starts before the floor.
+    path = tmp_path / f"{SID}.jsonl"
+    write(path, [reply("x" * 8192), title("✓ Edge"), prompt()], compact=True)
+    data = path.read_bytes()
+    token = data.rfind(b'"custom-title"')
+    assert hook.strip(path, SID, window=len(data) - token) is True
