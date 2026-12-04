@@ -9,6 +9,7 @@ telemetry is cheap, but redacting normal env vars / paths would gut the notes).
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1279,8 +1280,24 @@ def test_prose_with_is_colon_is_kept(text):
         "pin: password: hunter2here",
         "pass is: pwd= hunter2here",
         "password is= hunter2here",
+        "pin is: password is hunter2here",
+        "the secret key is: secret_access_key = hunter2hereAAAAAAAAAA",
+        "api key is: secret-access-key: hunter2hereAAAAAAAAAA",
     ],
 )
 def test_a_label_is_never_taken_as_the_value_of_another(text):
     out = s.scrub(text)
     assert "hunter2here" not in out and "[REDACTED]" in out
+
+
+@pytest.mark.parametrize("text", ["password: pin=123", "password: password:abc"])
+def test_a_nested_label_with_a_short_value_stays_redacted(text):
+    # Taking the nested label into the value never redacts less than before.
+    assert s.scrub(text).endswith("[REDACTED]")
+
+
+def test_a_long_run_of_labels_stays_linear():
+    start = time.perf_counter()
+    s.scrub("pin is: " * 25_000)
+    s.scrub("api key is: " * 25_000)
+    assert time.perf_counter() - start < 5

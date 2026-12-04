@@ -270,10 +270,24 @@ _TOKEN_LABEL = (  # noqa: S105 - credential label regex, not a value
     r"secret[_\s-]?access[_\s-]?key|secret[_\s-]?key|auth[_\s-]?token|"
     r"refresh[_\s-]?token|api[_\s-]?secret|private[_\s-]?key)"
 )
+_PASSWORD_LABEL = r"(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin)"  # noqa: S105
+# A value may start with further credential labels and their separators ("pin:
+# password: x", "secret key is: secret_access_key = x", "pin is: password is x"),
+# alone or inside an underscore/hyphen-joined name. They are taken INTO the value,
+# so the real value after them is redacted with it; when what follows them is too
+# short to be a value, the match falls back to the plain value, as before. At most
+# three are taken, which keeps a long run of labels linear.
+_NESTED_LABELS = (
+    r"(?:(?:[A-Za-z0-9]+[_-])*(?:" + _TOKEN_LABEL + r"|" + _PASSWORD_LABEL + r")"
+    r"(?:[_-][A-Za-z0-9]+)*\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)){0,3}"
+)
 _CREDENTIAL_TOKEN_PATTERN = re.compile(
     # (?<![A-Za-z]) (not \b) so an underscore-joined prefix still matches, e.g.
     # the ``aws_secret_access_key`` form used in ~/.aws/credentials.
-    _TOKEN_LABEL + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)(?P<token>[A-Za-z0-9_\-\./+]{16,})",
+    _TOKEN_LABEL
+    + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)(?P<token>"
+    + _NESTED_LABELS
+    + r"[A-Za-z0-9_\-\./+]{16,})",
     re.IGNORECASE,
 )
 
@@ -320,13 +334,11 @@ _BEARER_VALUE_PATTERN = re.compile(
 # an unquoted value stops at whitespace/separator. The left anchor is
 # ``(?<![A-Za-z])`` (not ``\b``) so an underscore-joined label still matches —
 # e.g. the ``DB_PASSWORD`` form has no word boundary between ``_`` and ``P``.
-_PASSWORD_LABEL = r"(?<![A-Za-z])(?:password|pass(?:word)?|pwd|passphrase|passcode|pin)"  # noqa: S105
-# The value never starts with another label and its separator ("pin: password:
-# x"): taking that label as the value would leave the real value after it.
 _SINGLE_CREDENTIAL_PATTERN = re.compile(
-    _PASSWORD_LABEL + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)"
-    r"(?!" + _PASSWORD_LABEL + r"\s*(?:is\b\s*)?[:=])"
-    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;]{4,})",
+    _PASSWORD_LABEL
+    + r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)(?P<value>"
+    + _NESTED_LABELS
+    + r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]{4,}))",
     re.IGNORECASE,
 )
 
