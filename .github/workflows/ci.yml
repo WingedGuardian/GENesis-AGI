@@ -422,7 +422,7 @@ jobs:
 
   atomic-write-check:
     # An atomic write that orphans its temp on the exception path leaks a file
-    # into a directory nothing sweeps. MEASURED 2026-12-01: 93 sites, 31 dirty --
+    # into a directory nothing sweeps. MEASURED 2026-12-03: 94 sites, 31 dirty --
     # and a 0-byte temp had sat in ~/.genesis for 3.5 months, a root no reaper
     # covers. ALLOWLIST polarity against a shrinking debt ledger, so instance 32
     # cannot arrive silently FROM A NEW FUNCTION while the existing 31 are fixed
@@ -1004,13 +1004,16 @@ jobs:
         # test_browser_relay_ask.py::test_real_browser_deny_approve_and_a_second_click,
         # skips with "playwright is not installed" (this job does not install it).
         # Its PR run measured 734 on the 733 ceiling, every test passing. 733 + 1 = 734.
+        # Its shadow-root follow-up adds one more real-browser case,
+        # test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits,
+        # skipped the same way. 734 + 1 = 735.
         # Launcher payload grammar oracle (#2997): its busybox and toybox rows in
         # test_launcher_payload_grammar_oracle.py run the real program and skip
         # where it is not installed. Its PR run measured 734 on main's 733, every
-        # test passing (one skip, so one of the two is absent here). 734 + 1 = 735.
+        # test passing (one skip, so one of the two is absent here). 735 + 1 = 736.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 735
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 736
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

@@ -2293,6 +2293,16 @@ the shared banner is not an assertion about all concurrent sessions.
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
   This wiring preserves negative readiness and does not activate indexing.
+  Scoped code-intelligence contribution verification against main70fa89bf5
+  (2026-11-15; observer implementation belongs to this contribution): the runner's
+  source-only queue-health observer retains a boot-local consecutive-busy clock,
+  queues a warning after two observed hours, and retries pending notices through
+  the existing best-effort guardian transport. Captured helper bytes, exact
+  per-descriptor kernel lock records on layered filesystems and a bounded own
+  notification worker preserve the original tick status. The timing record is
+  observation-only; provider state, quarantine and launch/readiness authority are
+  unchanged. This check does not requalify the other channel/interface subsystems
+  or native production capacity.
   Initial owner admission observes the complete known managed-scope namespace
   before reservation, rechecking terminal identities and recursive population.
   This point-in-time census is not global physical exclusion. Standalone manual
@@ -6829,7 +6839,7 @@ verified: 81bbdb0a9 2026-11-08
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.166.0 reference binary.
+  Interactive native qualification records a Codex0.173.0 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
