@@ -1067,6 +1067,59 @@ async def test_submit_raw_and_wait_with_key_still_resolves(config):
     assert reply == "go"
 
 
+def _button_only_pipeline():
+    from genesis.outreach.reply_waiter import ReplyWaiter
+
+    pipeline = OutreachPipeline.__new__(OutreachPipeline)
+    pipeline._reply_waiter = ReplyWaiter()
+    pipeline._inflight_awaited = set()
+    pipeline.submit_raw = AsyncMock(return_value=_delivered_result())
+    return pipeline
+
+
+@pytest.mark.asyncio
+async def test_button_only_wait_ignores_typed_and_quoted_replies(config):
+    """Host-change approvals: no text in the topic, and no quote-reply to the
+    message (its delivery id), may resolve a button-only waiter."""
+    pipeline = _button_only_pipeline()
+    task = asyncio.ensure_future(pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=0.3, waiter_key="uuid-1", button_only=True,
+    ))
+    for _ in range(200):
+        if pipeline._reply_waiter.pending_count:
+            break
+        await asyncio.sleep(0.005)
+    assert pipeline._reply_waiter.resolve_scoped_pending(
+        "approve", thread_key="-100123:42") == []
+    assert pipeline._reply_waiter.resolve("555", "approve") is False
+    _result, reply = await task
+    assert reply is None
+    assert pipeline._reply_waiter.pending_count == 0
+    assert pipeline._reply_waiter._button_only == {}  # record cleared on timeout
+
+
+@pytest.mark.asyncio
+async def test_button_only_wait_resolves_from_the_button_key(config):
+    pipeline = _button_only_pipeline()
+    task = asyncio.ensure_future(pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=5.0, waiter_key="uuid-1", button_only=True,
+    ))
+    for _ in range(200):
+        if pipeline._reply_waiter.resolve("uuid-1", "approve"):
+            break
+        await asyncio.sleep(0.005)
+    _result, reply = await task
+    assert reply == "approve"
+    assert pipeline._reply_waiter._button_only == {}  # record cleared on tap
+
+
+@pytest.mark.asyncio
+async def test_button_only_without_a_key_is_refused(config):
+    pipeline = _button_only_pipeline()
+    with pytest.raises(ValueError, match="waiter_key"):
+        await pipeline.submit_raw_and_wait("txt", MagicMock(), button_only=True)
+
+
 # ── WS-2 P1b: ledger prediction hook at the _deliver chokepoint ──────────────
 
 

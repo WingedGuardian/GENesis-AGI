@@ -34,6 +34,10 @@ class ReplyWaiter:
         self._waiters: dict[str, asyncio.Future[str]] = {}
         # delivery_id -> "chat_id:thread_id" of the delivered prompt.
         self._contexts: dict[str, str] = {}
+        # Telegram message id of a button-only prompt -> its waiter key. No
+        # text resolves these waiters; the handlers read this map to answer
+        # typed words with "tap the button" instead of acting on them.
+        self._button_only: dict[str, str] = {}
 
     def register(self, delivery_id: str) -> asyncio.Future[str]:
         """Register a waiter for a delivery_id. Returns the Future."""
@@ -83,6 +87,28 @@ class ReplyWaiter:
             context = self._contexts.get(canonical_id)
             if context is not None:
                 self._contexts[alias_id] = context
+
+    def mark_button_only(self, key: str, message_id: str) -> None:
+        """Record that *message_id* is a prompt only a button tap answers."""
+        self._button_only[message_id] = key
+
+    def clear_button_only(self, key: str) -> None:
+        """Forget every prompt message recorded for waiter *key*."""
+        for message_id in [m for m, k in self._button_only.items() if k == key]:
+            del self._button_only[message_id]
+
+    def _pending(self, key: str) -> bool:
+        future = self._waiters.get(key)
+        return future is not None and not future.done()
+
+    def button_only_pending(self) -> bool:
+        """Is any button-only prompt still waiting for its tap?"""
+        return any(self._pending(k) for k in self._button_only.values())
+
+    def is_button_only_message(self, message_id: str) -> bool:
+        """Is *message_id* a button-only prompt that is still waiting?"""
+        key = self._button_only.get(message_id)
+        return key is not None and self._pending(key)
 
     def remove(self, *keys: str) -> None:
         """Remove one or more keys from the registry without resolving."""

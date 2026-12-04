@@ -17,9 +17,12 @@ invite. Both return plain dicts; callers serialize (``json.dumps`` / ``jsonify``
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from genesis.outreach.types import OutreachCategory, OutreachRequest
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from genesis.outreach.pipeline import OutreachPipeline
@@ -65,6 +68,63 @@ async def send_and_wait_via_pipeline(
     }
 
 
+def _approval_buttons() -> tuple[str | None, object | None]:
+    """Approve/Reject inline buttons for a host-change approval, and their key.
+
+    A tap resolves the reply waiter with ``"approve"`` or ``"reject"``
+    (``channels/telegram/_handler_messages.py``), which the coordinators'
+    ``_approved`` check accepts. Returns ``(None, None)`` where
+    python-telegram-bot is absent.
+    """
+    import uuid
+
+    try:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    except ImportError:
+        return None, None
+    key = str(uuid.uuid4())
+    return key, InlineKeyboardMarkup([[
+        InlineKeyboardButton("Approve", callback_data=f"approve:{key}"),
+        InlineKeyboardButton("Reject", callback_data=f"reject:{key}"),
+    ]])
+
+
+async def _ask_owner(pipeline: OutreachPipeline, text: str, timeout_s: float) -> str | None:
+    """Ask the owner to approve a host change and wait for the answer.
+
+    Raw (no LLM drafter): the proposal carries exact operational state. It goes
+    to the "approval" category, which the Telegram adapter routes to the
+    Approvals topic, with Approve/Reject buttons. Only a tap answers it
+    (``button_only``). While it waits, a typed decision word or a quote-reply
+    to it in that topic gets a "tap the button" reply and resolves nothing,
+    neither this ask nor a pending autonomous-CLI request
+    (``channels/telegram/_handler_messages.py``). Without buttons nothing can
+    approve, so the ask is not sent and reads as no answer.
+    """
+    waiter_key, keyboard = _approval_buttons()
+    if waiter_key is None:
+        logger.warning("host-change approval not sent: Telegram buttons unavailable")
+        return None
+    req = OutreachRequest(
+        category=OutreachCategory.APPROVAL, topic=text[:100], context=text,
+        salience_score=1.0, signal_type="provision_approval", channel="telegram",
+    )
+    _result, reply = await pipeline.submit_raw_and_wait(
+        text, req, timeout_s=float(timeout_s),
+        reply_markup=keyboard, waiter_key=waiter_key, button_only=True,
+    )
+    return reply
+
+
+async def _notify_owner(pipeline: OutreachPipeline, text: str) -> None:
+    """Fire-and-forget outcome of an approved host change, in the same topic."""
+    req = OutreachRequest(
+        category=OutreachCategory.APPROVAL, topic=text[:100], context=text,
+        salience_score=1.0, signal_type="provision_outcome", channel="telegram",
+    )
+    await pipeline.submit_raw(text, req)
+
+
 async def grow_via_pipeline(
     pipeline: OutreachPipeline,
     *,
@@ -95,27 +155,10 @@ async def grow_via_pipeline(
         return {"ok": False, "error": "guardian remote not configured (no guardian_remote.yaml)"}
 
     async def _ask(text: str) -> str | None:
-        # submit_RAW_and_wait: deliver the proposal VERBATIM (skip the LLM
-        # drafter). The proposal ends in an exact "reply APPROVE / DENY"
-        # instruction the coordinator matches literally — a drafter could
-        # paraphrase that away and break the match.
-        req = OutreachRequest(
-            category=OutreachCategory("blocker"), topic=text[:100], context=text,
-            salience_score=1.0, signal_type="provision_approval", channel="telegram",
-        )
-        _result, reply = await pipeline.submit_raw_and_wait(
-            text, req, timeout_s=float(timeout_s),
-        )
-        return reply
+        return await _ask_owner(pipeline, text, timeout_s)
 
     async def _notify(text: str) -> None:
-        # Fire-and-forget outcome message (chain results, wall-bound). Raw for
-        # the same reason as _ask: these carry exact operational state.
-        req = OutreachRequest(
-            category=OutreachCategory("blocker"), topic=text[:100], context=text,
-            salience_score=1.0, signal_type="provision_outcome", channel="telegram",
-        )
-        await pipeline.submit_raw(text, req)
+        await _notify_owner(pipeline, text)
 
     if kind == "disk":
         return await coordinate_grow_disk(
@@ -151,21 +194,10 @@ async def vzdump_via_pipeline(
         return {"ok": False, "error": "guardian remote not configured (no guardian_remote.yaml)"}
 
     async def _ask(text: str) -> str | None:
-        req = OutreachRequest(
-            category=OutreachCategory("blocker"), topic=text[:100], context=text,
-            salience_score=1.0, signal_type="provision_approval", channel="telegram",
-        )
-        _result, reply = await pipeline.submit_raw_and_wait(
-            text, req, timeout_s=float(timeout_s),
-        )
-        return reply
+        return await _ask_owner(pipeline, text, timeout_s)
 
     async def _notify(text: str) -> None:
-        req = OutreachRequest(
-            category=OutreachCategory("blocker"), topic=text[:100], context=text,
-            salience_score=1.0, signal_type="provision_outcome", channel="telegram",
-        )
-        await pipeline.submit_raw(text, req)
+        await _notify_owner(pipeline, text)
 
     return await coordinate_vzdump(
         remote, _ask, notify=_notify, vzdump_wall_s=float(wall_s),
@@ -194,14 +226,7 @@ async def disk_limits_via_pipeline(
         return {"ok": False, "error": "guardian remote not configured (no guardian_remote.yaml)"}
 
     async def _ask(text: str) -> str | None:
-        req = OutreachRequest(
-            category=OutreachCategory("blocker"), topic=text[:100], context=text,
-            salience_score=1.0, signal_type="provision_approval", channel="telegram",
-        )
-        _result, reply = await pipeline.submit_raw_and_wait(
-            text, req, timeout_s=float(timeout_s),
-        )
-        return reply
+        return await _ask_owner(pipeline, text, timeout_s)
 
     return await coordinate_disk_limits(remote, _ask, disk=disk, limits=limits)
 
