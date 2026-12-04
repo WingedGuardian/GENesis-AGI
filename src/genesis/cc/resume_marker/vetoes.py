@@ -1,22 +1,22 @@
 """Hard vetoes for the /resume done-marker. They can only block a mark, never make one.
 
-Ported unchanged from the measurement harness that the go-live numbers came from
-(M1c fix: Veto B looks only at what the session itself waits on, not at a list of
-work handed to someone else). Keep this file behaviourally identical to that
-harness; the golden test in ``tests/test_cc/test_resume_marker_render.py`` pins it.
+Ported from the measurement harness that the go-live numbers came from (M1c fix:
+Veto B looks only at what the session itself waits on, not at a list of work
+handed to someone else); the golden test in
+``tests/test_cc/test_resume_marker_render.py`` pins it.
 
-- Veto A: any ledger row still open or in progress.
 - Veto B: the last assistant entry is a tool call or an error, or its final
   message says the session itself is waiting on CI, a reviewer or a peer.
+
+Open ledger rows are not a veto (owner ruling, 2026-12-03): a row can track work
+handed to another session or queue, which leaves the session itself nothing to
+do. The judges weigh each row: only work the session itself still owes, including
+a step it is waiting to take, keeps it unmarked.
 """
 
 from __future__ import annotations
 
 import re
-
-# Ledger statuses that block a mark. "open(at snapshot)" is the backtest's label
-# for a row resolved only after the snapshot it judges, so it still counted as open.
-OPEN_STATUSES = ("open", "in_progress", "open(at snapshot)")
 
 WAIT_RE = re.compile(
     r"(waiting (on|for)|wait(ing)? until|awaiting|once (ci|the review|codex|checks)|"
@@ -55,16 +55,12 @@ def self_wait_match(text: str) -> str | None:
     return None
 
 
-def veto(ledger: list[dict], last_asst: dict | None) -> tuple[str | None, str | None]:
-    """Return ``(veto, reason)``: ``("A"|"B", why)`` when a veto fires, else ``(None, None)``.
+def veto(last_asst: dict | None) -> tuple[str | None, str | None]:
+    """Return ``(veto, reason)``: ``("B", why)`` when the veto fires, else ``(None, None)``.
 
-    ``ledger`` is the session's ledger rows, each with a ``status``; ``last_asst``
-    is :func:`render.read_transcript`'s ``last_asst`` (kind ``text``/``tool_use``/
-    ``error``), or None when the session has no assistant entry.
+    ``last_asst`` is :func:`render.read_transcript`'s ``last_asst`` (kind
+    ``text``/``tool_use``/``error``), or None when the session has no assistant entry.
     """
-    open_rows = [r for r in ledger if r["status"] in OPEN_STATUSES]
-    if open_rows:
-        return "A", f"{len(open_rows)} open/in_progress ledger row(s) at snapshot"
     la = last_asst
     if la is None:
         return None, None

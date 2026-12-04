@@ -53,7 +53,7 @@ def test_audit_block_matches_the_harness_byte_for_byte(transcript_path):
 
 def test_veto_matches_the_harness(transcript_path):
     transcript = render.read_transcript(transcript_path, cutoff=_CUTOFF)
-    got = vetoes.veto(_GOLDEN["ledger"], transcript["last_asst"])
+    got = vetoes.veto(transcript["last_asst"])
     assert list(got) == _GOLDEN["veto"]
 
 
@@ -82,14 +82,15 @@ def _text(text):
     ("ledger", "last_asst", "expected"),
     [
         (
+            # Open ledger rows are not a veto: the judges weigh them (owner, 2026-12-03).
             [{"text": "r", "status": "open"}],
             None,
-            ("A", "1 open/in_progress ledger row(s) at snapshot"),
+            (None, None),
         ),
         (
             [{"text": "r", "status": "in_progress"}, {"text": "s", "status": "open(at snapshot)"}],
             _text("done"),
-            ("A", "2 open/in_progress ledger row(s) at snapshot"),
+            (None, None),
         ),
         ([{"text": "r", "status": "done"}], None, (None, None)),
         (
@@ -142,4 +143,4 @@ def _text(text):
     ],
 )
 def test_veto_shapes(ledger, last_asst, expected):
-    assert vetoes.veto(ledger, last_asst) == expected
+    assert vetoes.veto(last_asst) == expected  # the ledger plays no part

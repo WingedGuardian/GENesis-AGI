@@ -54,32 +54,38 @@ async def test_snapshot_semantics_through_a_read_only_connection(tmp_path):
     assert [r["status"] for r in now["ledger"]] == ["done", "done", "open"]
 
 
-class _NoCall:
-    calls = 0
+class _Recorder:
+    """Stands in for the judge transport; records each prompt and answers NOT_DONE."""
 
-    async def __call__(self, *_):
-        self.calls += 1
-        raise AssertionError("a vetoed session must not reach a judge")
+    def __init__(self):
+        self.prompts = []
+
+    async def __call__(self, site, model, prompt, parser):
+        self.prompts.append(prompt)
+        return parser(json.dumps({"verdict": "NOT_DONE", "confidence": "high", "reason": "r"})), "m", ""
 
 
-async def test_run_vetoes_a_row_open_at_the_snapshot_and_cuts_the_transcript(tmp_path):
+async def test_run_judges_at_the_snapshot_and_cuts_the_transcript(tmp_path):
     path = tmp_path / "g.db"
     await _seed(path)
     folder = tmp_path / "projects"
     folder.mkdir()
     rows = [
         {"type": "user", "timestamp": BEFORE, "message": {"content": "ship it"}},
-        {"type": "assistant", "timestamp": AFTER, "message": {"content": "late"}},
+        {"type": "assistant", "timestamp": BEFORE, "message": {"content": "on it"}},
+        {"type": "assistant", "timestamp": AFTER, "message": {"content": "LATE-ENTRY"}},
     ]
     (folder / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    stub = _NoCall()
+    stub = _Recorder()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(judges, "_call", stub)
         async with aiosqlite.connect(f"file:{path}?mode=ro", uri=True) as ro:
             out = await backtest.run(ro, ["s", "gone"], folder=folder, cutoff=CUT)
     assert out["gone"] is None
-    assert out["s"].verdict == "VETO" and out["s"].veto == "A"
-    assert stub.calls == 0
+    # An open row is weighed by the judges, not vetoed: they see it as it stood at the cut.
+    assert out["s"].verdict == "NOT_DONE" and out["s"].veto is None and stub.prompts
+    assert "[open(at snapshot)] resolved after the cut" in stub.prompts[0]
+    assert "LATE-ENTRY" not in stub.prompts[0]  # entries after the cut are dropped
 
 
 def test_label_sets_and_the_owner_override():
