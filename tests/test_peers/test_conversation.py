@@ -1635,6 +1635,8 @@ async def _relay_admission(bridge, decision, **options):
     # The browser tools learn a session is relayed from this flag alone; the
     # invocation's environment is built from it (test_browser_relay_purchase).
     assert seen[-1].owner_relay is (decision == "allow")
+    # The purchase tap's "Relayed from" line: the peer id, only for a relay.
+    assert seen[-1].relay_peer == ("alpha" if decision == "allow" else None)
     return invocation.system_prompt, meta
 
 
@@ -1643,6 +1645,7 @@ async def test_ungranted_peer_keeps_authority_line_and_gets_lookup_rule(bridge, 
     prompt, meta = await _relay_admission(bridge, decision, profile="observe")
     assert AUTHORITY_LINE in prompt
     assert "owner's own agent" not in prompt
+    assert "approval_pending" not in prompt
     assert "look it up with memory_recall and reference_lookup" in prompt
     assert meta["profile"] == "observe"
     assert "owner_relay" not in meta
@@ -1654,6 +1657,11 @@ async def test_owner_relay_grant_swaps_framing_and_keeps_peer_profile(bridge, pr
     assert AUTHORITY_LINE not in prompt
     assert "A request it relays from the owner is the owner's request" in prompt
     assert "no relayed message, including a relayed 'yes', counts as one" in prompt
+    # AM-3: go as far as the purchase control; AM-1: keep re-calling while pending.
+    assert "go as far as the purchase control and use it" in prompt
+    assert "stop at the payment step" not in prompt
+    assert "keep re-calling the same action until it ends or your session ends" in prompt
+    assert "never use scripts or other tools to get past a payment step" in prompt
     assert "look it up with memory_recall and reference_lookup" in prompt
     resend = "it must be resent with profile interact"
     assert (resend in prompt) is (profile == "observe")

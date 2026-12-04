@@ -23,7 +23,10 @@ it on every Claude Code child, and stdio MCP servers inherit it:
   its MCP servers, which get a filtered environment).
 - ``GENESIS_OWNER_RELAY=1``: a session answering a same-owner peer that holds
   the ``owner_relay`` grant. Read into :attr:`CallerContext.owner_relay`; the
-  browser tools refuse purchase-like controls for it.
+  browser tools ask the owner's tap for purchase-like controls for it.
+- ``GENESIS_RELAY_PEER``: in such a session, the id of the peer that relayed
+  the request. Read into :attr:`CallerContext.relay_peer`; the purchase tap
+  shows it, marked as stated by the session. It labels, never grants.
 - ``GENESIS_BUILDER_KEY``: set by ``scripts/cc-slot.sh launch`` (its launch
   mode lands in #4700) in a builder slot the board launcher started (the Build
   move's key). Read into
@@ -95,6 +98,7 @@ CLAUDE_CODE_ENV = "CLAUDECODE"
 CODEX_THREAD_ENV = "CODEX_THREAD_ID"
 BUILDER_KEY_ENV = "GENESIS_BUILDER_KEY"
 OWNER_RELAY_ENV = "GENESIS_OWNER_RELAY"
+RELAY_PEER_ENV = "GENESIS_RELAY_PEER"
 
 IDENTITY_ENV_VARS = frozenset(
     {
@@ -109,6 +113,7 @@ IDENTITY_ENV_VARS = frozenset(
         CODEX_THREAD_ENV,
         BUILDER_KEY_ENV,
         OWNER_RELAY_ENV,
+        RELAY_PEER_ENV,
     }
 )
 
@@ -148,6 +153,8 @@ class CallerContext:
     # the default so an explicit caller keeps its behaviour; a caller of
     # unknown scope sets it (see _LOST_SCOPE_CALLER).
     owner_relay: bool = False
+    # The relaying peer's id, shown on the purchase tap. A label, never a grant.
+    relay_peer: str | None = None
 
     @property
     def unsupervised_dispatched(self) -> bool:
@@ -206,6 +213,7 @@ def caller_context_from_env() -> CallerContext:
         codex_thread=env.get(CODEX_THREAD_ENV),
         builder_key=env.get(BUILDER_KEY_ENV),
         owner_relay=env.get(OWNER_RELAY_ENV) == "1",
+        relay_peer=env.get(RELAY_PEER_ENV) or None,
     )
 
 

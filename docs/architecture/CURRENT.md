@@ -5339,6 +5339,15 @@ logger or unrelated exceptions with copied text and no provenance.
   verified genesis-health peer; `release_client.py` is that peer's side, used
   by `browser_fill_card`, and `card_fill.py` holds the tool's rules (the
   switch, launch prefs, argument checks, fixed result texts).
+  `action.py` serves the relayed-action approval ops (request, status,
+  consume, cancel) to the same verified peer, with no key or card: a relayed
+  session's purchase-like click, key press or line break asks the owner
+  through the same registry (kind `ACTION`: Approve and `paydeny:` Deny), one
+  pending request per requesting process, and a grant consumed once within
+  120 s for the exact host, action and label shown; `action_*` rows only.
+  The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
+  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
+  turns it off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite

@@ -360,6 +360,7 @@ class ConversationService:
                     notify=False,
                     contained_peer=shared,
                     owner_relay=relay,
+                    relay_peer=peer["peer_id"] if relay else None,
                 )
                 meta = prepared_metadata(req)
                 meta.update(

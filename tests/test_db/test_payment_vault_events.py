@@ -69,3 +69,26 @@ async def test_unknown_event_is_refused(db):
     with pytest.raises(ValueError, match="unknown payment vault event"):
         await audit.record_event(db, "card_released")
     assert await audit.list_recent(db) == []
+
+
+_ACTION_EVENTS = (
+    "action_requested",
+    "action_granted",
+    "action_denied",
+    "action_refused",
+    "action_expired",
+    "action_cancelled",
+    "action_consumed",
+)
+
+
+async def test_action_approval_events_are_recorded_and_are_not_key_events(db):
+    """A relayed-action approval (payments/action.py) writes only action_* rows,
+    and none of them can read as the key's last event (vault_service.status)."""
+    await audit.record_event(db, "key_loaded")
+    for event in _ACTION_EVENTS:
+        await audit.record_event(db, event, {"host": "shop.example"})
+    rows = await audit.list_recent(db, 1, events=audit.KEY_EVENTS)
+    assert [r["event"] for r in rows] == ["key_loaded"]
+    assert set(_ACTION_EVENTS) <= audit.EVENTS
+    assert not set(_ACTION_EVENTS) & audit.KEY_EVENTS
