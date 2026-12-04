@@ -917,7 +917,7 @@ class ProposalWorkflow:
             )
             # Create decisions for ALL positions — resolve_proposal's
             # WHERE status='pending' clause skips already-resolved ones.
-            decisions = {i + 1: (status, reason) for i in range(len(full_batch))}
+            decisions = batch_wide_decisions(full_batch, status, reason)
             results = await self.resolve_proposals(batch_id, decisions)
             all_results.update(results)
 
@@ -1019,6 +1019,29 @@ _NUMBERED_PATTERN = re.compile(
     r"(?:\s*[:\-]\s*(.+))?",
     re.IGNORECASE,
 )
+
+
+def batch_wide_decisions(
+    proposals: list[dict],
+    status: str,
+    reason: str | None,
+    *,
+    replied_to_digest: bool = False,
+) -> dict[int, tuple[str, str | None]]:
+    """Expand an "all in this batch" reply into 1-based decisions.
+
+    A proposal in BULK_EXCLUDED_ACTION_TYPES is left out of an approve or a
+    reject: the owner decides each one on its own. The one exception is a reply
+    to a digest that shows only that proposal, which answers the text the owner
+    just read. A cancel (revoke) is never filtered.
+    """
+    if status == "cancelled" or (replied_to_digest and len(proposals) == 1):
+        return {i + 1: (status, reason) for i in range(len(proposals))}
+    return {
+        i + 1: (status, reason)
+        for i, p in enumerate(proposals)
+        if p.get("action_type") not in BULK_EXCLUDED_ACTION_TYPES
+    }
 
 
 def parse_proposal_decisions(text: str) -> dict[int, tuple[str, str | None]]:

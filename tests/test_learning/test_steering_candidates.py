@@ -243,3 +243,70 @@ def test_every_bulk_path_reads_one_exclusion():
     from genesis.ego.types import BULK_EXCLUDED_ACTION_TYPES
 
     assert sc.ACTION_TYPE in BULK_EXCLUDED_ACTION_TYPES
+
+
+async def test_concurrent_proposes_respect_the_cap(db, loader, lever):
+    import asyncio
+
+    lever["max_per_day"] = 1
+    wf = _Workflow(db)
+    results = await asyncio.gather(
+        _propose(db, wf, loader, rule="Never a.", words="never a"),
+        _propose(db, wf, loader, rule="Never b.", words="never b"),
+    )
+    assert sum(1 for r in results if r) == 1
+
+
+def _p(action_type):
+    return {"action_type": action_type}
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected"])
+def test_batch_wide_decisions_skip_steering_rules(status):
+    from genesis.ego.proposals import batch_wide_decisions
+
+    batch = [_p("investigate"), _p("steering_rule"), _p("outreach")]
+    assert batch_wide_decisions(batch, status, None) == {1: (status, None), 3: (status, None)}
+    # Replying "all" to a mixed digest still leaves the rule out.
+    assert 2 not in batch_wide_decisions(batch, status, None, replied_to_digest=True)
+
+
+def test_reply_to_a_one_rule_digest_answers_that_rule():
+    from genesis.ego.proposals import batch_wide_decisions
+
+    only = [_p("steering_rule")]
+    assert batch_wide_decisions(only, "approved", None, replied_to_digest=True) == {
+        1: ("approved", None)
+    }
+    assert batch_wide_decisions(only, "approved", None) == {}
+    assert batch_wide_decisions(only, "cancelled", None) == {1: ("cancelled", None)}
+
+
+def test_telegram_batch_expansions_use_the_shared_helper():
+    """Both "all in batch" paths in the Telegram handler expand through
+    batch_wide_decisions, never an inline every-proposal comprehension."""
+    from pathlib import Path
+
+    import genesis.channels.telegram._handler_messages as handler
+
+    src = Path(handler.__file__).read_text()
+    assert src.count("batch_wide_decisions(") == 2
+    assert "for i in range(len(" not in src
+
+
+async def test_approve_all_pending_skips_a_rule_in_a_mixed_batch(db):
+    wf = _Workflow(db)
+    _, ids, _ = await wf.create_batch(
+        [
+            {"action_type": "investigate", "content": "look into x", "confidence": 0.5},
+            {
+                "action_type": "steering_rule",
+                "content": "Add a steering rule: Never y.",
+                "confidence": 0.5,
+            },
+        ],
+        ego_source="user_ego_cycle",
+    )
+    await wf.resolve_all_pending_proposals(status="approved")
+    statuses = [(await ego_crud.get_proposal(db, pid))["status"] for pid in ids]
+    assert statuses == ["approved", "pending"]

@@ -43,6 +43,7 @@ _SOURCES = {"claude_code": "a Claude Code session", "genesis_chat": "a Genesis c
 #: being proposed again. Tabled, failed, withdrawn and expired do not: an
 #: unanswered proposal may come back the next time the owner says it.
 _BLOCKING = ("pending", "approved", "executed", "rejected")
+_LOCK = asyncio.Lock()
 
 
 def _norm(text: str) -> str:
@@ -144,43 +145,47 @@ async def _propose(db, *, rule, original_words, source, session_id, workflow, lo
         logger.info("steering proposal dropped: %s", verdict)
         return None
 
-    history = await ego_crud.list_proposals_by_action_type(db, ACTION_TYPE)
-    seen = set()
-    for p in history:
-        if p.get("status") in _BLOCKING:
-            spec = _spec(p)
-            seen.update(_norm(spec.get(k) or "") for k in ("rule", "original_words"))
-    seen.discard("")
-    if _norm(rule) in seen or _norm(words) in seen:
-        logger.info("steering proposal dropped: already proposed (source %s)", source)
-        return None
-    since = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    cap = max_per_day()
-    if sum(1 for p in history if (p.get("created_at") or "") >= since) >= cap:
-        logger.info("steering proposal dropped: %d already proposed in 24 hours", cap)
-        return None
+    # The history read and the insert under one lock: two proposes in this
+    # process cannot both pass the dedup and the daily cap. propose() runs only
+    # in the server process, so no other process inserts these rows.
+    async with _LOCK:
+        history = await ego_crud.list_proposals_by_action_type(db, ACTION_TYPE)
+        seen = set()
+        for p in history:
+            if p.get("status") in _BLOCKING:
+                spec = _spec(p)
+                seen.update(_norm(spec.get(k) or "") for k in ("rule", "original_words"))
+        seen.discard("")
+        if _norm(rule) in seen or _norm(words) in seen:
+            logger.info("steering proposal dropped: already proposed (source %s)", source)
+            return None
+        since = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        cap = max_per_day()
+        if sum(1 for p in history if (p.get("created_at") or "") >= since) >= cap:
+            logger.info("steering proposal dropped: %d already proposed in 24 hours", cap)
+            return None
 
-    workflow = workflow or _workflow()
-    if workflow is None:
-        logger.info("steering proposal dropped: no proposal workflow in this process")
-        return None
-    proposal = {
-        "action_type": ACTION_TYPE,
-        "action_category": "steering",
-        "content": f"{_PREFIX}{rule}",
-        "rationale": f'From your words in {_SOURCES[source]}: "{words}"',
-        "confidence": 0.8,
-        "urgency": "low",
-        "expected_outputs": {
-            "rule": rule,
-            "original_words": words,
-            "source": source,
-            "session_id": session_id,
-        },
-    }
-    batch_id, ids, _ = await workflow.create_batch([proposal], ego_source=_EGO_SOURCE)
-    if not ids:
-        return None
+        workflow = workflow or _workflow()
+        if workflow is None:
+            logger.info("steering proposal dropped: no proposal workflow in this process")
+            return None
+        proposal = {
+            "action_type": ACTION_TYPE,
+            "action_category": "steering",
+            "content": f"{_PREFIX}{rule}",
+            "rationale": f'From your words in {_SOURCES[source]}: "{words}"',
+            "confidence": 0.8,
+            "urgency": "low",
+            "expected_outputs": {
+                "rule": rule,
+                "original_words": words,
+                "source": source,
+                "session_id": session_id,
+            },
+        }
+        batch_id, ids, _ = await workflow.create_batch([proposal], ego_source=_EGO_SOURCE)
+        if not ids:
+            return None
     if await workflow.send_digest(batch_id, ego_source=_EGO_SOURCE) is None:
         # The row stays pending and reaches the owner's next digest or board.
         logger.warning("steering rule proposed (%s) but its digest was not delivered", ids[0])

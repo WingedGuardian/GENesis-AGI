@@ -988,7 +988,7 @@ async def _try_proposal_resolution(ctx: HandlerContext, msg, reply_to_id: str) -
         return False
     try:
         from genesis.db.crud import ego as ego_crud
-        from genesis.ego.proposals import parse_proposal_decisions
+        from genesis.ego.proposals import batch_wide_decisions, parse_proposal_decisions
 
         batch_id = await ego_crud.get_batch_for_delivery(ctx.db, reply_to_id)
         if batch_id is None:
@@ -1044,7 +1044,9 @@ async def _try_proposal_resolution(ctx: HandlerContext, msg, reply_to_id: str) -
             status, reason = decisions[0]
             # Get all proposals in this batch and resolve them all
             proposals = await ego_crud.list_proposals_by_batch(ctx.db, batch_id)
-            all_decisions = {i + 1: (status, reason) for i in range(len(proposals))}
+            all_decisions = batch_wide_decisions(
+                proposals, status, reason, replied_to_digest=True
+            )
             # reply_to_id IS the delivery id of the digest being replied to —
             # it pins the revision snapshot of that exact digest.
             results = await ctx.proposal_workflow.resolve_proposals(
@@ -1118,9 +1120,10 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
         return False
 
     # Parse the text — if unparseable, fall through to correction store
-    from genesis.ego.proposals import parse_proposal_decisions
+    from genesis.ego.proposals import batch_wide_decisions, parse_proposal_decisions
 
     decisions = parse_proposal_decisions(msg.text)
+    skipped_rule = False
     if not decisions:
         return False
 
@@ -1241,7 +1244,11 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
                     ctx.db,
                     batch_id,
                 )
-                all_decisions = {i + 1: (status, reason) for i in range(len(full_batch))}
+                all_decisions = batch_wide_decisions(full_batch, status, reason)
+                skipped_rule = any(
+                    p.get("status") == "pending" and (i + 1) not in all_decisions
+                    for i, p in enumerate(full_batch)
+                )
                 results = await ctx.proposal_workflow.resolve_proposals(
                     batch_id,
                     all_decisions,
@@ -1260,6 +1267,9 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
         if rejected:
             parts.append(f"{rejected} rejected")
         summary = ", ".join(parts) or "no changes"
+        if skipped_rule:
+            # A batch-wide reply never resolves a steering rule; say why.
+            summary += " (steering rules are approved one at a time: reply to the proposal itself)"
         try:
             await msg.reply_text(f"\u2705 Resolved: {summary}")
         except Exception:
