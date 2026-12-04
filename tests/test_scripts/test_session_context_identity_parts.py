@@ -222,6 +222,32 @@ def test_a_fifo_identity_file_gets_a_named_alert_without_hanging(monkeypatch, ca
     assert f"Read {ident / named} directly" in out
 
 
+def test_the_steering_size_alert_room_is_the_hooks(monkeypatch, capsys, tmp_path):
+    """steering_size.STEERING_ROOM is the room the steering part really leaves
+    STEERING's text: the longest resolved text it emits whole. The recovery
+    header and audit line carry the identity path, about 1.5 units of room per
+    path character, so the tolerance grows with this run's path."""
+    from genesis.identity import steering_size
+    from genesis.identity.paths import read_identity
+
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text("# Steering\n")
+
+    def whole(n):
+        (ident / "STEERING.local.md").write_text("---\n\n" + "r" * n + "\n")
+        return "truncated at" not in _direct_part(monkeypatch, capsys, ident, "steering")
+
+    lo, hi = 0, 12_000
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if whole(mid) else (lo, mid - 1)
+    whole(lo)
+    room = steering_size.size(read_identity("STEERING.md", ident))
+    slack = 100 + 2 * max(0, len(str(ident)) - 80)
+    assert abs(steering_size.STEERING_ROOM - room) <= slack, (room, len(str(ident)))
+
+
 # ── #5175: over its room, steering leaves out the OLDEST captured rules ──
 
 _SHIPPED_STEERING = (
