@@ -34,10 +34,14 @@ class ReplyWaiter:
         self._waiters: dict[str, asyncio.Future[str]] = {}
         # delivery_id -> "chat_id:thread_id" of the delivered prompt.
         self._contexts: dict[str, str] = {}
-        # Telegram message id of a button-only prompt -> its waiter key. No
-        # text resolves these waiters; the handlers read this map to answer
-        # typed words with "tap the button" instead of acting on them.
-        self._button_only: dict[str, str] = {}
+        # Waiter keys only a button tap answers, recorded before the prompt is
+        # sent so no typed word can slip past while it is being delivered. No
+        # text resolves these waiters; the handlers read them to answer typed
+        # words with "tap the button" instead of acting on them.
+        self._button_only_keys: set[str] = set()
+        # "chat_id:message_id" of a delivered button-only prompt -> its key.
+        # Telegram message ids are per chat, so the chat is part of the key.
+        self._button_only_msgs: dict[str, str] = {}
 
     def register(self, delivery_id: str) -> asyncio.Future[str]:
         """Register a waiter for a delivery_id. Returns the Future."""
@@ -88,26 +92,32 @@ class ReplyWaiter:
             if context is not None:
                 self._contexts[alias_id] = context
 
-    def mark_button_only(self, key: str, message_id: str) -> None:
-        """Record that *message_id* is a prompt only a button tap answers."""
-        self._button_only[message_id] = key
+    def mark_button_only(self, key: str) -> None:
+        """Record that waiter *key* is answered only by a button tap."""
+        self._button_only_keys.add(key)
+
+    def attach_button_only_message(self, key: str, chat_id: object, message_id: str) -> None:
+        """Record the delivered prompt (*chat_id*, *message_id*) of button-only *key*."""
+        if key in self._button_only_keys:
+            self._button_only_msgs[f"{chat_id}:{message_id}"] = key
 
     def clear_button_only(self, key: str) -> None:
-        """Forget every prompt message recorded for waiter *key*."""
-        for message_id in [m for m, k in self._button_only.items() if k == key]:
-            del self._button_only[message_id]
+        """Forget button-only waiter *key* and every prompt recorded for it."""
+        self._button_only_keys.discard(key)
+        for m in [m for m, k in self._button_only_msgs.items() if k == key]:
+            del self._button_only_msgs[m]
 
     def _pending(self, key: str) -> bool:
         future = self._waiters.get(key)
         return future is not None and not future.done()
 
     def button_only_pending(self) -> bool:
-        """Is any button-only prompt still waiting for its tap?"""
-        return any(self._pending(k) for k in self._button_only.values())
+        """Is any button-only prompt being sent or waiting for its tap?"""
+        return any(self._pending(k) for k in self._button_only_keys)
 
-    def is_button_only_message(self, message_id: str) -> bool:
-        """Is *message_id* a button-only prompt that is still waiting?"""
-        key = self._button_only.get(message_id)
+    def is_button_only_message(self, chat_id: object, message_id: str) -> bool:
+        """Is *message_id* in *chat_id* a button-only prompt still waiting?"""
+        key = self._button_only_msgs.get(f"{chat_id}:{message_id}")
         return key is not None and self._pending(key)
 
     def remove(self, *keys: str) -> None:

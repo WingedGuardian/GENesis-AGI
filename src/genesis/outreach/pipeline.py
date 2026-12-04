@@ -509,6 +509,11 @@ class OutreachPipeline:
             # Pre-register waiter if button key provided
             if waiter_key:
                 self._reply_waiter.register(waiter_key)
+            if button_only:
+                # Before the send: the prompt is visible before submit_raw
+                # returns, and a typed word in that gap must still get "tap
+                # the button" rather than resolve another pending request.
+                self._reply_waiter.mark_button_only(waiter_key)
 
             result = await self.submit_raw(text, request, reply_markup=reply_markup)
             if result.status != OutreachStatus.DELIVERED or not result.delivery_id:
@@ -520,9 +525,11 @@ class OutreachPipeline:
             actual_key = waiter_key or result.delivery_id
             if button_only:
                 # Button taps resolve waiter_key directly; no text path. The
-                # message id is recorded so the handlers can answer a typed
-                # word or quote-reply with "tap the button".
-                self._reply_waiter.mark_button_only(waiter_key, result.delivery_id)
+                # message is recorded so the handlers can answer a quote-reply
+                # to it with "tap the button".
+                self._reply_waiter.attach_button_only_message(
+                    waiter_key, result.chat_id, result.delivery_id,
+                )
             elif waiter_key and result.delivery_id != waiter_key:
                 self._reply_waiter.add_alias(result.delivery_id, waiter_key)
             elif not waiter_key:
@@ -543,12 +550,15 @@ class OutreachPipeline:
                 # pops one key; the counterpart would leak)
                 if button_only:
                     self._reply_waiter.remove(waiter_key)
-                    self._reply_waiter.clear_button_only(waiter_key)
                 elif waiter_key and result.delivery_id != waiter_key:
                     self._reply_waiter.remove(result.delivery_id, waiter_key)
 
             return result, reply
         finally:
+            if button_only:
+                # Every exit, including a send that raised or was not delivered.
+                self._reply_waiter.cancel(waiter_key)
+                self._reply_waiter.clear_button_only(waiter_key)
             self._inflight_awaited.discard(key)
 
     @staticmethod

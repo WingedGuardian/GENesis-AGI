@@ -334,7 +334,8 @@ async def test_bare_word_never_resolves_a_cli_request_while_a_button_only_ask_wa
 
     waiter = ReplyWaiter()
     waiter.register("uuid-1")
-    waiter.mark_button_only("uuid-1", "555")
+    waiter.mark_button_only("uuid-1")
+    waiter.attach_button_only_message("uuid-1", -100123, "555")
     ctx = MagicMock()
     ctx.reply_waiter = waiter
     ctx.autonomous_cli_gate = MagicMock()
@@ -361,7 +362,8 @@ async def test_bare_word_resolves_cli_request_once_no_button_only_ask_waits():
 
     waiter = ReplyWaiter()
     waiter.register("uuid-1")
-    waiter.mark_button_only("uuid-1", "555")
+    waiter.mark_button_only("uuid-1")
+    waiter.attach_button_only_message("uuid-1", -100123, "555")
     waiter.resolve("uuid-1", "approve")  # tapped: no longer waiting
     ctx = MagicMock()
     ctx.reply_waiter = waiter
@@ -385,14 +387,21 @@ def test_reply_waiter_tracks_button_only_prompts():
     async def run():
         waiter = ReplyWaiter()
         waiter.register("uuid-1")
-        waiter.mark_button_only("uuid-1", "555")
-        assert waiter.is_button_only_message("555")
-        assert not waiter.is_button_only_message("556")
+        waiter.mark_button_only("uuid-1")
+        # Pending from before the send, before any message id is known.
+        assert waiter.button_only_pending()
+        waiter.attach_button_only_message("uuid-1", -100123, "555")
+        assert waiter.is_button_only_message(-100123, "555")
+        assert waiter.is_button_only_message("-100123", "555")
+        assert not waiter.is_button_only_message(-100123, "556")
+        # Message ids are per chat: the same id elsewhere is another message.
+        assert not waiter.is_button_only_message(777, "555")
         waiter.remove("uuid-1")
         assert not waiter.button_only_pending()
-        assert not waiter.is_button_only_message("555")
+        assert not waiter.is_button_only_message(-100123, "555")
         waiter.clear_button_only("uuid-1")
-        assert waiter._button_only == {}
+        assert waiter._button_only_keys == set()
+        assert waiter._button_only_msgs == {}
 
     asyncio.run(run())
 
@@ -403,13 +412,22 @@ async def test_quote_reply_to_a_button_only_prompt_is_nudged_not_resolved():
 
     waiter = ReplyWaiter()
     future = waiter.register("uuid-1")
-    waiter.mark_button_only("uuid-1", "555")
+    waiter.mark_button_only("uuid-1")
+    waiter.attach_button_only_message("uuid-1", -100123, "555")
     ctx = MagicMock()
     ctx.reply_waiter = waiter
     msg = AsyncMock()
+    msg.chat.id = -100123
 
     assert await _try_button_only_reply_nudge(ctx, msg, "555") is True
     assert "button" in msg.reply_text.await_args.args[0]
     assert not future.done()
     # A reply to any other message is left to the normal resolvers.
-    assert await _try_button_only_reply_nudge(ctx, AsyncMock(), "556") is False
+    other = AsyncMock()
+    other.chat.id = -100123
+    assert await _try_button_only_reply_nudge(ctx, other, "556") is False
+    # So is a reply to the same message id in another chat (a DM).
+    dm = AsyncMock()
+    dm.chat.id = 777
+    assert await _try_button_only_reply_nudge(ctx, dm, "555") is False
+    dm.reply_text.assert_not_awaited()

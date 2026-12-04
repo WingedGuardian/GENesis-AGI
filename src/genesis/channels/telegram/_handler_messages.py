@@ -851,7 +851,7 @@ async def _try_button_only_reply_nudge(ctx: HandlerContext, msg, reply_to_id: st
     answer it. Say so, and consume it rather than pass it to a conversation.
     """
     waiter = ctx.reply_waiter
-    if waiter is None or not waiter.is_button_only_message(reply_to_id):
+    if waiter is None or not waiter.is_button_only_message(msg.chat.id, reply_to_id):
         return False
     try:
         await msg.reply_text("That request is answered only by its Approve or Reject button.")
