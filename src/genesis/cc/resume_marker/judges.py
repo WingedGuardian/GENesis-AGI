@@ -232,7 +232,7 @@ async def classify(
 ) -> Decision:
     """Run the whole pipeline on one session. Never raises for a model failure."""
     transcript = render.read_transcript(transcript_path, cutoff=cutoff)
-    v, why = vetoes.veto(ledger, transcript["last_asst"])
+    v, why = vetoes.veto(transcript["last_asst"])
     if v:
         return decide(v, why, None, None, None)
     block = render.session_block(
