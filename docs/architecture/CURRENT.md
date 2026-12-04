@@ -3783,8 +3783,12 @@ verified: 41c7343b3 2026-11-15
   its cached list as a lead and reruns the guard
   (`scripts/hooks/git_push_guard.py`, `--check-pr`) before acting. A parked PR
   needs a maintainer `## Parked` reason and return condition; the list warns
-  when that comment is missing and shows its age when present. The sweep does
-  not auto-wake parked work or write to GitHub. Live install and timer
+  when that comment is missing and shows its age when present. Each non-draft
+  PR also carries an advisory `codex` clause (#5271): Codex's own state line at
+  the head commit, a request made after the head (the first check suite's time,
+  else the commit time), or a limit or error reply, whichever is newest. It
+  never touches readiness. The sweep does not auto-wake parked work or write to
+  GitHub. Live install and timer
   verification remain pending.
 - **Holdout scenarios** (shipped; per-install data, none in the repo): hidden
   exact checks that builders never see, in `$GENESIS_HOME/holdout/HOLDOUT.md`,
