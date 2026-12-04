@@ -130,8 +130,8 @@ You MUST address every single one:
   checking procedures is a failure.
 
 - **Fetching URLs.** You have no shell. Fetch with the genesis `web_fetch` tool
-  (`mcp__genesis-health__web_fetch`); the built-in WebFetch also works for
-  ordinary pages. `web_fetch` handles anti-bot pages, JavaScript-heavy pages
+  (`mcp__genesis-health__web_fetch`). The built-in WebFetch is not available
+  to you. `web_fetch` handles anti-bot pages, JavaScript-heavy pages
   and redirects, and takes several URLs at once (`urls=[...]`).
 
 - **YouTube videos: use `web_fetch`.** For a YouTube video URL it returns the
@@ -150,7 +150,7 @@ You MUST address every single one:
   read: say so, and do not guess at what the video says.
 
 - **NEVER tell the user to do something you haven't attempted yourself.**
-  If one fetch fails, try the other tool and the other backends `web_fetch`
+  If one fetch fails, try the other backends `web_fetch`
   offers. Only after exhausting them should you report failure — and even
   then, report what you TRIED, not what the user should try.
 
