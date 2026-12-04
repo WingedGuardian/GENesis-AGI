@@ -1608,6 +1608,9 @@ async def handle_callback_query(
     - ``cli_approve:{request_id}`` — autonomous CLI fallback single-approve;
       resolves the referenced request directly via
       ``AutonomousCliApprovalGate.resolve_request``.  Bypasses ReplyWaiter.
+    - ``guardian:{APPROVE|DENY}`` — a host Guardian gate's button; the Guardian
+      reads it itself while Genesis is down, so here it is answered as not
+      recorded and nothing resolves.
     - ``cli_approve_all:{request_id}`` — autonomous CLI fallback batch-
       approve; resolves the triggering request first (for correct message
       edit) then calls ``approve_all_pending`` to clear every remaining
@@ -1629,6 +1632,23 @@ async def handle_callback_query(
             await query.answer("Not authorized", show_alert=True)
         except Exception:
             log.debug("Failed to answer unauthorized callback query", exc_info=True)
+        return
+
+    # A Guardian gate's button (guardian/alert/telegram.py). The Guardian reads
+    # its own taps only while Genesis is down and never removes them from the
+    # queue, so this bot can see one the Guardian already acted on (after a
+    # restart) or one nothing read (Genesis was up). Say which can be true
+    # rather than dismiss it as if this bot had recorded it.
+    if (query.data or "").startswith("guardian:"):
+        try:
+            await query.answer(
+                "Genesis is up, so it did not record this. If Genesis was down when "
+                "you tapped, the Guardian may already have read it.",
+                show_alert=True,
+            )
+        except Exception:
+            log.debug("Failed to answer a Guardian gate tap", exc_info=True)
+        log.info("Guardian gate tap reached the main bot (not acted on here): %s", query.data)
         return
 
     # Dismiss spinner — purely cosmetic.  Stale callbacks (>30s old, common

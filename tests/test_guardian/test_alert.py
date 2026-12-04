@@ -388,7 +388,7 @@ class TestTelegramKeywordGate:
         updates = {
             "ok": True,
             "result": [
-                {"message": {"text": "approve", "reply_to_message": {"message_id": 100}}},
+                {"message": {"text": "approve", "chat": {"id": 12345}, "reply_to_message": {"message_id": 100}}},
             ],
         }
         with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
@@ -403,7 +403,7 @@ class TestTelegramKeywordGate:
         updates = {
             "ok": True,
             "result": [
-                {"message": {"text": "APPROVE", "reply_to_message": {"message_id": 999}}},
+                {"message": {"text": "APPROVE", "chat": {"id": 12345}, "reply_to_message": {"message_id": 999}}},
             ],
         }
         with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
@@ -415,7 +415,7 @@ class TestTelegramKeywordGate:
         channel: TelegramAlertChannel,
     ) -> None:
         """A bare keyword that is NOT a reply (e.g. someone chatting) is ignored."""
-        updates = {"ok": True, "result": [{"message": {"text": "APPROVE"}}]}
+        updates = {"ok": True, "result": [{"message": {"text": "APPROVE", "chat": {"id": 12345}}}]}
         with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
             kw = channel._poll_for_keyword_sync(100, frozenset({"APPROVE", "DENY"}))
         assert kw is None
@@ -428,7 +428,7 @@ class TestTelegramKeywordGate:
         updates = {
             "ok": True,
             "result": [
-                {"message": {"text": "maybe later", "reply_to_message": {"message_id": 100}}},
+                {"message": {"text": "maybe later", "chat": {"id": 12345}, "reply_to_message": {"message_id": 100}}},
             ],
         }
         with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
@@ -462,3 +462,123 @@ class TestTelegramKeywordGate:
         # bot's callback_query (inline-button) delivery (#666 regression). An
         # empty list = Telegram's default set, which includes callback_query.
         assert captured["body"]["allowed_updates"] == []
+
+
+def _tap(message_id: int, data: str, chat: dict | None = None, query_id: str = "q1") -> dict:
+    return {"update_id": 9, "callback_query": {
+        "id": query_id, "data": data,
+        "message": {"message_id": message_id, "chat": chat or {"id": 12345}},
+    }}
+
+
+class TestTelegramGateButtons:
+    """Approve/Deny buttons on a gate: a tap on the gate's own button, in the
+    configured chat, answers it; the typed reply stays a backup route."""
+
+    @pytest.fixture
+    def channel(self) -> TelegramAlertChannel:
+        return TelegramAlertChannel(bot_token="test-token", chat_id="12345", thread_id="67890")
+
+    def _poll(self, channel, updates, keywords=frozenset({"APPROVE", "DENY"})):
+        calls: list[tuple[str, dict]] = []
+
+        def _fake(req, timeout=None):
+            method = req.full_url.rsplit("/", 1)[-1]
+            calls.append((method, json.loads(req.data.decode("utf-8"))))
+            if method == "getUpdates":
+                return _urlopen_returning({"ok": True, "result": updates})
+            return _urlopen_returning({"ok": True, "result": True})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            kw = channel._poll_for_keyword_sync(100, keywords)
+        return kw, calls
+
+    @pytest.mark.parametrize("word", ["APPROVE", "DENY"])
+    def test_a_tap_on_the_gate_button_answers_it(self, channel, word) -> None:
+        kw, calls = self._poll(channel, [_tap(100, f"guardian:{word}")])
+        assert kw == word
+        assert ("answerCallbackQuery", {"callback_query_id": "q1", "text": "Received"}) in calls
+        # The tap rides the same poll: no offset, filter left at the default set.
+        body = dict(calls)["getUpdates"]
+        assert "offset" not in body and body["allowed_updates"] == []
+
+    @pytest.mark.parametrize("update", [
+        _tap(101, "guardian:APPROVE"),                       # another message's button
+        _tap(100, "guardian:APPROVE", chat={"id": 999}),     # same id, another chat
+        _tap(100, "approve:some-key"),                        # a main-bot button
+        _tap(100, "guardian:MAYBE"),                          # not a gate keyword
+        {"update_id": 9, "callback_query": {"id": "q1", "data": "guardian:APPROVE"}},
+    ])
+    def test_other_taps_are_ignored(self, channel, update) -> None:
+        kw, calls = self._poll(channel, [update])
+        assert kw is None
+        assert [m for m, _ in calls] == ["getUpdates"]
+
+    def test_a_typed_reply_still_answers_the_gate(self, channel) -> None:
+        reply = {"update_id": 8, "message": {
+            "text": "deny", "chat": {"id": 12345}, "reply_to_message": {"message_id": 100}}}
+        kw, _ = self._poll(channel, [reply])
+        assert kw == "DENY"
+
+    def test_a_typed_reply_from_another_chat_is_ignored(self, channel) -> None:
+        """Message ids are per chat: a reply to the same id elsewhere is not a
+        reply to the gate."""
+        reply = {"update_id": 8, "message": {
+            "text": "approve", "chat": {"id": 999}, "reply_to_message": {"message_id": 100}}}
+        kw, _ = self._poll(channel, [reply])
+        assert kw is None
+
+    def test_a_negative_supergroup_id_matches(self) -> None:
+        channel = TelegramAlertChannel(bot_token="t", chat_id="-1001234567890")
+        kw, _ = self._poll(channel, [_tap(100, "guardian:APPROVE", chat={"id": -1001234567890})])
+        assert kw == "APPROVE"
+
+    def test_a_failed_tap_answer_never_loses_the_keyword(self, channel) -> None:
+        """A stale tap's answerCallbackQuery often fails; with no offset the
+        same update returns every poll, so losing the keyword would leave the
+        gate unanswerable."""
+
+        def _fake(req, timeout=None):
+            if req.full_url.endswith("/getUpdates"):
+                return _urlopen_returning({"ok": True, "result": [_tap(100, "guardian:APPROVE")]})
+            raise urllib.error.HTTPError(req.full_url, 400, "query is too old", {}, None)
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            assert channel._poll_for_keyword_sync(100, frozenset({"APPROVE"})) == "APPROVE"
+
+    def test_an_at_name_chat_matches_by_username(self) -> None:
+        channel = TelegramAlertChannel(bot_token="t", chat_id="@OpsChat")
+        kw, _ = self._poll(channel, [_tap(100, "guardian:APPROVE", chat={"id": -5, "username": "opschat"})])
+        assert kw == "APPROVE"
+        kw, _ = self._poll(channel, [_tap(100, "guardian:APPROVE", chat={"id": -5, "username": "other"})])
+        assert kw is None
+
+    async def test_send_gate_carries_the_buttons_through_the_plain_text_retry(self, channel) -> None:
+        bodies: list[dict] = []
+
+        def _fake(req, timeout=None):
+            bodies.append(json.loads(req.data.decode("utf-8")))
+            if len(bodies) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    __import__("io").BytesIO(b"can't parse entities"),
+                )
+            return _urlopen_returning({"ok": True, "result": {"message_id": 77}})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            assert await channel.send_gate("<b>Gate</b>") == 77
+        buttons = [b["callback_data"] for b in bodies[0]["reply_markup"]["inline_keyboard"][0]]
+        assert buttons == ["guardian:APPROVE", "guardian:DENY"]
+        assert bodies[1]["reply_markup"] == bodies[0]["reply_markup"]
+        assert bodies[1]["parse_mode"] == ""
+
+    async def test_close_gate_drops_the_buttons_and_never_raises(self, channel) -> None:
+        seen: list[str] = []
+
+        def _fake(req, timeout=None):
+            seen.append(req.full_url.rsplit("/", 1)[-1])
+            raise OSError("network down")
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            await channel.close_gate(100)
+        assert seen == ["editMessageReplyMarkup"]

@@ -704,7 +704,7 @@ async def send_wait_alert(
     sm, dispatcher, title: str, body: str, *, gate=None, plain="", frozen=False
 ):
     """The ONE writer of a wait alert: send it, then stamp and save. With
-    ``plain`` it is an APPROVE prompt to the Telegram channel ``gate``
+    ``plain`` it is an approval prompt, with buttons, to the Telegram channel ``gate``
     (returning its message id); with no channel, or a failed send, ``plain``
     (asking nothing) goes through send_or_queue instead. ``frozen``: it stands
     for this wait's frozen gate. A gate or stand-in sent or durably queued is
@@ -714,7 +714,7 @@ async def send_wait_alert(
     stamped only once delivered."""
     frozen = frozen or bool(plain)
     if plain and gate is not None:
-        sent = await gate.send_text(f"<b>{escape(title)}</b>\n{escape(body)}")
+        sent = await gate.send_gate(f"<b>{escape(title)}</b>\n{escape(body)}")
         if sent is not None:
             sm.stamp_alert(gate=True)
             sm.persist()
