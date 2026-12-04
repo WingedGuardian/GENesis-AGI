@@ -1,1 +1,1 @@
-Check issue premises before publishing and mark post-merge validator filings with their source PR and client.
+- Mark post-merge validator issue filings with the PR they verify, the validator client and the `source:validation` label.

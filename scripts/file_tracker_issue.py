@@ -463,25 +463,51 @@ def validate_labels(area: str, difficulty: str) -> list[str]:
     return [area, difficulty]
 
 
-def _summary_end(body: str, parser) -> int | None:
-    """End line of the opening prose, optionally under a Summary heading."""
-    tokens = [
-        token
-        for token in parser.parse(body)
-        if not (token.type == "html_block" and token.content.lstrip().startswith("<!--"))
-    ]
-    if tokens and tokens[0].type == "heading_open" and tokens[1].content.casefold() == "summary":
-        tokens = tokens[3:]
-    if (
-        len(tokens) >= 2
-        and tokens[0].type == "paragraph_open"
-        and any(
-            child.type in {"text", "code_inline"} and child.content.strip()
-            for child in tokens[1].children or []
+def _with_attribution(draft: str, source: str) -> str:
+    """``draft`` with ``source`` inserted as its own paragraph after the summary.
+
+    The summary ends where ``premise_gate.summary_chars`` stops counting: the
+    first top-level heading ``premise_gate._heading_kind`` calls a form or
+    required section. Using that classifier, not a pattern of our own, keeps the
+    publisher and the shared gate agreeing on where the summary ends (formatted
+    headings, list or quote summaries, several paragraphs). Whether the draft
+    HAS a summary is ``premise_refusal``'s call, made on the draft before this
+    runs. With no such heading the attribution goes at the end. The separators
+    use the draft's own newline, so a CRLF or CR draft stays uniform.
+
+    Refuses when the parser is unavailable: the insertion point needs it, so
+    only a validator filing (the one caller) depends on it.
+    """
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import premise_gate  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 - reported as a refusal below
+        raise Refused(
+            f"cannot place the validator attribution ({type(exc).__name__}); run with the repository venv"
+        ) from exc
+    parsed = premise_gate._plan_doc._blocks(draft)
+    if parsed is None:
+        raise Refused(
+            "cannot place the validator attribution without markdown-it; run with the repository venv"
         )
-    ):
-        return tokens[0].map[1]
-    return None
+    _, offset, tokens = parsed
+    newline = next((nl for nl in ("\r\n", "\r", "\n") if nl in draft), "\n")
+    # Same line split as plan_doc._blocks, with each line keeping its ending.
+    lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", draft)
+    at = len(lines)
+    for i, tok in enumerate(tokens):
+        kind = premise_gate._heading_kind(tokens, i)
+        if kind and kind[1] in ("form", "required") and tok.map:
+            at = offset + tok.map[0]
+            break
+    seam = f"{newline}{newline}{source}{newline}{newline}"
+    prepared = "".join(lines[:at]) + seam + "".join(lines[at:])
+    # The posted body is the scanned draft plus one fixed sentence, nothing else.
+    if prepared.replace(seam, "", 1) != draft:
+        raise Refused("internal error: the validator attribution changed the draft")
+    return prepared
 
 
 def _lock_path(slug: str) -> Path:
@@ -573,7 +599,7 @@ def _reconcile_uncertain_create(slug: str, title: str, cause: str, run: Runner) 
     )
 
 
-def privacy_scan(title: str, body: str) -> list[str]:
+def privacy_scan(title: str, body: str, *, attribution: str = "") -> list[str]:
     """Scan the issue text for things that must never reach a public tracker.
 
     Returns the WARN-level messages (for display) and raises :class:`Refused`
@@ -638,7 +664,10 @@ def privacy_scan(title: str, body: str) -> list[str]:
     # rather than answering it.
     blocking: list[tuple[str, object]] = []
     surfaced: list[tuple[str, object]] = []
-    for where, text in (("title", title), ("body", body)):
+    fields = [("title", title), ("body", body)]
+    if attribution:
+        fields.append(("attribution", attribution))
+    for where, text in fields:
         result = scan_prose(text)
         blocking += [(where, f) for f in result.blocking()]
         surfaced += [(where, f) for f in result.findings]
@@ -1133,32 +1162,30 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         if "\n" in title or "\r" in title:
             raise Refused("title contains a newline — GitHub's handling of that is unverified")
 
-        try:
-            from markdown_it import MarkdownIt
-        except ImportError:
-            raise Refused("issue premise parser unavailable; run with the repository venv") from None
         labels = validate_labels(args.area, args.difficulty)
+        source = ""
         if args.validation_pr is not None:
-            summary_end = _summary_end(body, MarkdownIt())
-            if summary_end is None:
-                raise Refused("start a validator issue with a plain-language summary before the premise checks")
             client = VALIDATION_CLIENTS[args.validation_client]
             source = f"Found by {client} during post-merge validation of #{args.validation_pr}."
-            lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", body)
-            # A trailing fence or HTML block could swallow a footer.
-            body = "".join(lines[:summary_end]) + f"\n\n{source}\n\n" + "".join(lines[summary_end:])
-            body_bytes = body.encode("utf-8")
-            labels.append(VALIDATION_LABEL)
 
         # BEFORE the lock and before any network call. A refusal here must cost
         # nothing and leave no trace on the tracker; running it after
         # resolve_tracker would spend API calls to learn where not to post.
-        for warning in privacy_scan(title, body):
+        # The draft and the attribution are scanned as separate fields, so a
+        # finding's line number is native to the text the author wrote.
+        for warning in privacy_scan(title, body, attribution=source):
             _warn(f"privacy scan: {warning}")
         # After the privacy scan, so a leak is still the refusal reported first.
+        # The DRAFT is judged, before the attribution is inserted: it sits ahead
+        # of the first section heading, so judging the prepared body would count
+        # it toward the summary floor (#5275: the summary must stand alone).
         refusal = premise_refusal(body)
         if refusal:
             raise Refused("the body is not ready to file:\n" + refusal)
+        if source:
+            body = _with_attribution(body, source)
+            body_bytes = body.encode("utf-8")
+            labels.append(VALIDATION_LABEL)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.

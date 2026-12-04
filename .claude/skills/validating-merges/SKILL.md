@@ -230,10 +230,11 @@ Public issues and issue/PR timeline comments go through
 `scripts/file_tracker_issue.py`; comments use --comment-on <number> with a
 --body-file. Use body files and the canonical shell restrictions, never raw gh
 or API writes. For a new issue, lead with a plain-language summary of the
-finding or remaining acceptance and its impact, then complete the numbered
-premise section. Pass `--validation-pr <number> --validation-client codex` (or
-`claude-code` when measured there). The filer adds the public PR attribution
-and `source:validation` label. Use `needs-genesis-instance` when acceptance
+finding or remaining acceptance and its impact, then the `## What happens` and
+`## Expected` sections, then the numbered premise section. Every validator
+client passes `--validation-pr <number> --validation-client <client>` (`codex`
+or `claude-code`, whichever measured the finding). The filer adds the public PR
+attribution and `source:validation` label. Use `needs-genesis-instance` when acceptance
 requires a running install. Read back the exact public body, issue URL, area,
 difficulty and source labels alongside the tracking receipt.
 Public-by-default applies to security-related and install-local
@@ -434,7 +435,8 @@ loop's end.
      `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
-   `scripts/file_tracker_issue.py` (its own exit 4 means indeterminate: reconcile
+   `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
+   --validation-client claude-code` (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and
    run `.venv/bin/python scripts/validator_checkpoint.py checkpoint --repo <repo> --pr <N> --db-path <the record: line's path>`;
