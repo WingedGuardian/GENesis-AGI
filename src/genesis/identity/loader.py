@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from genesis.identity.paths import SEPARATOR, read_identity, split_blocks
+from genesis.identity.paths import SEPARATOR, STRUCTURE_LINE, read_identity, split_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,6 @@ _APPEND_ATTEMPTS = 3
 # counts words, and one "word" can be any length (a path, or text joined by a
 # non-space blank).
 _MAX_RULE_CHARS = 600
-# A rule line that could pass for file structure: a heading, an HTML comment
-# (the replace marker is one), or a `_[` note like the resolver's own.
-_STRUCTURE_LINE = re.compile(r"^\s*(#|_\[)|<!--")
 
 # USER.md auto-synthesis — line cap keeps context injection under ~1500 tokens.
 _MAX_USER_MD_LINES = 50
@@ -431,7 +428,7 @@ class IdentityLoader:
         an em-dash, so a body is never split; its other lines are kept as they are.
 
         Refused with a warning, returning False: a rule over _MAX_RULE_CHARS,
-        or one with a line matching _STRUCTURE_LINE. A STEERING.local.md that
+        or one with a line matching paths.STRUCTURE_LINE. A STEERING.local.md that
         is a symlink or not a regular file raises.
 
         The rule is appended in place (O_APPEND, the file made 0600) and
@@ -453,7 +450,7 @@ class IdentityLoader:
         if not safe_rule:
             return False
         structure = [
-            n for n, line in enumerate(safe_rule.splitlines(), 1) if _STRUCTURE_LINE.search(line)
+            n for n, line in enumerate(safe_rule.splitlines(), 1) if STRUCTURE_LINE.search(line)
         ]
         if len(safe_rule) > _MAX_RULE_CHARS or structure:
             reason = (

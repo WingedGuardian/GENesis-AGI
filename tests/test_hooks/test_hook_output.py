@@ -170,6 +170,64 @@ def test_fits_respects_the_reserve(sink):
     assert not out.fits("z" * 150)
 
 
+
+@pytest.mark.parametrize("divider", ["", "\n\n---\n\n"])
+def test_fits_with_a_divider_agrees_with_emit_or_degrade(sink, divider):
+    """A caller choosing text for emit_or_degrade sizes it with the same cost."""
+    for size in range(150, 200):
+        out = _writer(sink, budget=200)
+        text = "w" * size
+        expected = out.fits(text, divider=divider)
+        assert (out.emit_or_degrade(text, block="b", divider=divider) == "full") == expected
+
+
+
+def test_fits_charges_the_divider_it_is_given(sink):
+    out = _writer(sink, budget=200)
+    text = "w" * 199  # 200 with its newline: exactly the room
+    assert out.fits(text, divider="")
+    assert not out.fits(text)  # a standard divider when none is named
+    assert not out.fits(text, divider="\n\n---\n\n")
+    assert out.fits("w" * 191, divider="\n\n---\n\n")
+
+
+def test_shorter_is_asked_only_when_the_text_does_not_fit(sink):
+    asked = []
+
+    def shorter(fits):
+        asked.append(fits)
+        return "short"
+
+    out = _writer(sink, budget=200)
+    assert out.emit_or_degrade("w" * 50, block="b", shorter=shorter) == "full"
+    assert asked == []
+    out = _writer(sink, budget=200)
+    assert out.emit_or_degrade("w" * 500, block="b", shorter=shorter) == "shortened"
+    assert asked and asked[0]("w" * 50) and not asked[0]("w" * 500)
+    assert "short" in sink.getvalue() and "w" * 60 not in sink.getvalue()
+
+
+def test_a_shorter_text_that_still_does_not_fit_degrades_as_usual(sink):
+    out = _writer(sink, budget=200)
+    result = out.emit_or_degrade("w" * 500, block="b", notice=" [cut at {kept}]", shorter=lambda fits: "s" * 400)
+    assert result == "truncated"
+    assert "s" * 50 in sink.getvalue() and "w" * 10 not in sink.getvalue()
+    out = _writer(sink, budget=200)
+    assert out.emit_or_degrade("w" * 500, block="b", notice=" [x]", shorter=lambda fits: None) == "truncated"
+
+
+def test_a_shorter_that_raises_degrades_the_text_as_without_it(sink, capsys):
+    def broken(fits):
+        raise TypeError("a mismatched resolver")
+
+    out = _writer(sink, budget=200)
+    assert out.emit_or_degrade("w" * 500, block="b", notice=" [cut at {kept}]", shorter=broken) == "truncated"
+    assert "w" * 50 in sink.getvalue()
+    assert "a mismatched resolver" in capsys.readouterr().err
+    out = _writer(sink, budget=200)
+    assert out.emit_or_degrade("w" * 500, block="b", notice=" [x]", shorter=lambda fits: 123) == "truncated"
+
+
 # ── JSON: the envelope is never sacrificed ─────────────────────────────
 
 
