@@ -1004,9 +1004,13 @@ jobs:
         # test_browser_relay_ask.py::test_real_browser_deny_approve_and_a_second_click,
         # skips with "playwright is not installed" (this job does not install it).
         # Its PR run measured 734 on the 733 ceiling, every test passing. 733 + 1 = 734.
+        # Launcher payload grammar oracle (#2997): its busybox and toybox rows in
+        # test_launcher_payload_grammar_oracle.py run the real program and skip
+        # where it is not installed. Its PR run measured 734 on main's 733, every
+        # test passing (one skip, so one of the two is absent here). 734 + 1 = 735.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 734
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 735
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on
