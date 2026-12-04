@@ -235,6 +235,10 @@ ROUND1 = {
     # (round-2 premise check: a word scan of its own missed it).
     "found-program-alias": r"""find /usr/bin -name git -exec {} -c 'alias.p="pu\sh"' p origin HEAD \;""",
     "found-program-C": r"find /usr/bin -name git -exec {} -C . push origin HEAD \;",
+    # The shell builds the verb; read as git it is unresolved, as typed (round 3).
+    "found-program-built-verb": 'find /usr/bin -name git -exec {} "$ACTION" feature \\;',
+    "found-program-built-verb-subst": "find /usr/bin -name git -exec {} $(echo pu)sh origin \\;",
+    "found-program-built-gh-verb": "find /usr/bin -name gh -exec {} pr $(echo me)rge 1 \\;",
 }
 ROUND1_UNREAD = {
     # The first word resets what "$@" holds, so the quoted data is not what runs.

@@ -508,8 +508,17 @@ def _found_program_gated(words: list[str]) -> bool:
     its own kept missing spellings the gate already reads (round-2 premise
     check). The word scan stays beside it, as the owner's ruling words it."""
     for program in ("git", "gh"):
-        found, _blind = analyze_checked(shlex.join([program, *words]))
+        found, blind = analyze_checked(shlex.join([program, *words]))
+        # Unreadable as git or gh: what runs is unknown, so it is refused, as an
+        # unreadable typed command naming git is (round-3 premise check: an
+        # unquoted `$(echo pu)sh` split by the parse came back blind, unsegmented).
+        if blind is not None and not found:
+            return True
         for seg in found:
+            # A verb the shell builds (`{} "$ACTION" feature`) is unresolved, and
+            # typed `git "$ACTION" feature` is refused for it (round-3 finding).
+            if seg.verb_unresolved and seg.exe in _GATED_EXES:
+                return True
             if is_help_only(seg.argv):
                 continue
             if seg.exe == "git" and git_subcommand(seg.argv) in ("push", "merge"):
