@@ -489,3 +489,17 @@ async def test_no_title_in_the_quick_read_does_not_count_as_a_strip(db, folder, 
     await resume_marks.mark(db, sid)
     await sweep_run(db, Router(), folder, settings, mode="dry")
     assert (await resume_marks.get(db, sid))["stripped_seen_at"] is None
+async def test_write_mark_refuses_when_another_run_stored_a_newer_verdict(db, folder):
+    # A manual run can overlap the morning job: if it stored NOT_DONE after this
+    # run judged MARK, the write must not happen.
+    sid = SID + "74"
+    path = write(folder, sid, entries())
+    facts = sweep.read_facts(path)
+    judged = {"size_at_judge": facts.size, "last_entry_ts_at_judge": facts.last_entry_ts}
+    await resume_marks.upsert_verdict(
+        db, session_id=sid, verdict="NOT_DONE", prompt_hash=sweep.prompt_hash(),
+        context_hash=sweep.context_hash(await sweep.session_context(db, sid)), **judged,
+    )  # fmt: skip
+    before = path.read_bytes()
+    assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "not_mark"
+    assert path.read_bytes() == before

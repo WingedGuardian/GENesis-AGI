@@ -292,9 +292,6 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
     """Append the ✓ title if nothing changed since judging. Returns what happened."""
     if await is_live(db, session_id, now=now):
         return "live"
-    row = await resume_marks.get(db, session_id)
-    if row and row.get("context_hash") != context_hash(await session_context(db, session_id)):
-        return "context_changed"  # the charter or ledger moved since judging; the next run re-judges it
     facts = await asyncio.to_thread(read_facts, path)
     if facts.marked:
         return "already_marked"
@@ -305,6 +302,13 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
         return "changed"
     if not facts.title:
         return "no_title"
+    # Bind the write to the stored verdict: another run (a manual one can overlap
+    # the morning job) may have stored a newer, non-MARK verdict since this one judged.
+    row = await resume_marks.get(db, session_id)
+    if row is None or row["verdict"] != judges.MARK:
+        return "not_mark"
+    if row.get("context_hash") != context_hash(await session_context(db, session_id)):
+        return "context_changed"  # the charter or ledger moved since judging; the next run re-judges it
     append_line(path, strip_hook().title_line(MARK + facts.title, session_id))
     await resume_marks.mark(db, session_id)
     return "marked"
