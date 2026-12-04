@@ -507,40 +507,26 @@ def test_import_status_lists_current_schema_and_refuses_newer(tmp_path):
     assert _inventory(tmp_path) == newer_before
 
 
-def test_ready_status_without_a_ready_protocol_stops_the_tick(tmp_path):
-    # This protocol has no ready state; a helper reporting 0 is an anomaly and
-    # must never open the gate to reconcile, claim or launch.
+@pytest.mark.parametrize(("status", "expected", "diagnostic"), [
+    (0, 76, "entering captured runner before typed queue dispatch"),
+    (75, 0, "queue busy at readiness"),
+], ids=["ready-requires-capture", "contention-defers"])
+def test_raw_readiness_outcomes_leave_claims_untouched(tmp_path, status, expected, diagnostic):
     _seed_marker(tmp_path)
     copy = tmp_path / "copy/scripts"
     shutil.copytree(_RUNNER.parent / "lib", copy / "lib")
     shutil.copy2(_RUNNER, copy / "code_intel_runner.sh")
     calls = tmp_path / "helper.calls"
     (copy / "lib/index_marker.py").write_text(
-        f"import sys\nopen({str(calls)!r}, 'a').write(sys.argv[1] + '\\n')\nsys.exit(0)\n"
+        f"import sys\nopen({str(calls)!r}, 'a').write(sys.argv[1] + '\\n')\nsys.exit({status})\n"
     )
     before = _inventory(tmp_path)
     result = _run_runner(tmp_path, runner=copy / "code_intel_runner.sh")
-    assert result.returncode == 76 and not (tmp_path / "entry.log").exists(), result.stderr
-    assert "has no ready state" in _runner_log(tmp_path)
-    assert calls.read_text().split() == ["automatic-ready"]  # no reconcile, list or claim
-    assert _inventory(tmp_path) == before
-
-
-def test_busy_readiness_defers_the_tick_without_failing_the_unit(tmp_path):
-    _seed_marker(tmp_path)
-    copy = tmp_path / "copy/scripts"
-    shutil.copytree(_RUNNER.parent / "lib", copy / "lib")
-    shutil.copy2(_RUNNER, copy / "code_intel_runner.sh")
-    calls = tmp_path / "helper.calls"
-    (copy / "lib/index_marker.py").write_text(
-        f"import sys\nopen({str(calls)!r}, 'a').write(sys.argv[1] + '\\n')\nsys.exit(75)\n"
-    )
-    before = _inventory(tmp_path)
-    result = _run_runner(tmp_path, runner=copy / "code_intel_runner.sh")
-    assert result.returncode == 0 and not (tmp_path / "entry.log").exists(), result.stderr
-    assert "queue busy at readiness" in _runner_log(tmp_path)
+    assert result.returncode == expected, result.stderr
+    assert not (tmp_path / "entry.log").exists(), result.stderr
     assert calls.read_text().split() == ["automatic-ready"]
     assert _inventory(tmp_path) == before
+    assert diagnostic in _runner_log(tmp_path)
 
 
 def test_unopenable_runner_log_is_a_failure_not_a_pause(tmp_path):

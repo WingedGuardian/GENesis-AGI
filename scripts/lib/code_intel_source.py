@@ -578,9 +578,11 @@ def main(argv=None, *, _observation_child=False):
             parser.error('initial owner requires context, run mode and managed config')
         try:
             _runner_lock_fds()
+        except RunnerLockBusy:
+            return 75
         except (OSError, ValueError) as error:
             print('code-intel: initial owner refused: ' + type(error).__name__, file=sys.stderr)
-            return 75
+            return 76
         modules = captured.assemble()
         return modules['owner_admission'].main(captured, modules, *args.arguments)
     if args.action == 'reporter':
@@ -602,12 +604,15 @@ def main(argv=None, *, _observation_child=False):
             ).returncode
     modules = captured.assemble()
     if args.action == "queue":
+        queue = modules["queue"]
         try:
             supervisor = modules['supervisor'].Supervisor(captured, modules, _runner_lock_fds)
-            return modules["queue"].main(args.arguments, supervisor=supervisor)
+            return queue.main(args.arguments, supervisor=supervisor)
         except Exception as error:
-            if isinstance(error, RunnerLockBusy) and args.arguments == ["reconcile-orphans"]:
-                return modules["queue"].BUSY_STATUS
+            if queue._queue_busy(error) or (
+                isinstance(error, RunnerLockBusy) and args.arguments == ["reconcile-orphans"]
+            ):
+                return queue.BUSY_STATUS
             import traceback
 
             traceback.print_exc()
