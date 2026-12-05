@@ -144,6 +144,8 @@ try:
                 and set(live_to) <= set("0123456789abcdef")):
             raise ValueError("live_move.to is not a commit id")
     fields.append(live_to)
+    # A hand move's own row (the live engine's, with no update.sh run).
+    fields.append("1" if state.get("writer") == "deploy_candidates" else "0")
     if any(ord(char) < 0x20 for value in fields for char in value):
         raise ValueError("control character in state field")
     print("\x1f".join(fields))
@@ -154,7 +156,7 @@ PY
         _crash_recovery_refuse "update state is unreadable"
     fi
     IFS=$'\x1f' read -r STATE_PHASE STATE_PID ROLLBACK_TAG ORIGINAL_BRANCH OWN_HEAD DEPLOY_HEAD ORIGINAL_BRANCH_PRESENT \
-        STATE_SERVER_STOPPED LIVE_TO <<< "$_state_fields"
+        STATE_SERVER_STOPPED LIVE_TO STATE_HAND_MOVE <<< "$_state_fields"
 
     # Is an update still running? update.sh holds update.lock for its whole run
     # (and an engine it ran keeps it through the inherited fd, even after
@@ -195,7 +197,11 @@ PY
         # --post-merge. It is not a crash, so it is neither recovered nor recorded.
         echo "  An update stopped on merge conflicts (nothing was merged); its state is kept for the resolver."
     else
-        echo "  Update CRASHED in phase '$STATE_PHASE' (pid $STATE_PID; nothing holds update.lock)."
+        if [ "${STATE_HAND_MOVE:-0}" = 1 ]; then
+            echo "  A hand move of the live engine stopped (pid $STATE_PID; nothing holds update.lock); no update ran."
+        else
+            echo "  Update CRASHED in phase '$STATE_PHASE' (pid $STATE_PID; nothing holds update.lock)."
+        fi
         if [ -z "$ROLLBACK_TAG" ] || ! git -C "$GENESIS_ROOT" check-ref-format "refs/tags/$ROLLBACK_TAG" >/dev/null 2>&1; then
             _crash_recovery_refuse "no valid rollback tag is recorded"
         fi
@@ -304,6 +310,11 @@ PY
                     printf '%s\n' "$_guard_msg" | sed 's/^/  /'
                     _crash_recovery_refuse "the update ran on live and its checkout cannot be finished as it is" guard
                 fi
+                if [ "${STATE_HAND_MOVE:-0}" = 1 ] && [ "$_guard_rc" -eq 10 ]; then
+                    # A hand move's own row at its target: the move finished and
+                    # nothing bootstraps it (--post-merge is not its remedy).
+                    _crash_recovery_refuse "a hand move of the live engine finished here (no update ran); scripts/deploy_candidates repair-move clears its record" guard
+                fi
                 if genesis_checkout_unmoved "$GENESIS_ROOT" "$OWN_HEAD" "$ORIGINAL_BRANCH" \
                     || { [ -n "$LIVE_TO" ] && genesis_checkout_unmoved "$GENESIS_ROOT" "$LIVE_TO" "$ORIGINAL_BRANCH"; }; then
                     _crash_recovery_refuse "the update ran on live and the checkout is at its rebuilt tip; finish it with scripts/update.sh --post-merge (bootstrap never rolls live back)"
@@ -344,6 +355,10 @@ try:
     db_path = os.environ["GENESIS_RECOVERY_DB"]
     with open(sys.argv[1], encoding="utf-8") as f:
         state = json.load(f)
+    if isinstance(state, dict) and state.get("writer") == "deploy_candidates":
+        # A hand move's own row (the live engine's, no update.sh run): no
+        # update crashed, so there is no update_history row to record.
+        sys.exit(0)
     assert_not_quarantined(db_path)
     # One row per crashed update: the id is derived from what identifies that
     # run in its state, so a bootstrap killed after this commit but before the

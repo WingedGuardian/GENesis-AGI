@@ -159,6 +159,10 @@ def test_the_restart_is_queued_after_the_confirmation_under_the_lock_with_no_loc
     finally:
         os.close(fd)
     assert not (w.home / ".genesis" / "update_in_progress.pid").exists()
+    # The drop's own recovery row (a hand move) is cleared before its
+    # confirmation, which would otherwise refuse on it; no tag is left.
+    assert not (w.home / ".genesis" / "update_state.json").exists()
+    assert not w.git(w.root, "tag", "-l", "live-move-*").stdout.strip()
 
 
 def test_the_restart_is_queued_in_a_later_second_than_the_move(dc, dc_ready, stub):
