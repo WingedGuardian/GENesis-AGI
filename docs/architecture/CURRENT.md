@@ -4705,7 +4705,10 @@ verified: 242ea4a32 2026-11-30
   plan. It binds the original evidence and verifies the new owner and child
   journals before screen admission. Receipt waiting is bounded and reads
   generation metadata. Screen requests run serially under a separate decision.
-  Interrupted reports retain verified prefixes,
+  The per-contract follow-up uses a disjoint holdout, checks that the
+  paired baseline can be improved, and carries the original closed screen's
+  liabilities forward. Each contract has its own stopping decision and replay
+  verifies the eligible dispatch sequence. Interrupted reports retain verified prefixes,
   unresolved liabilities and detached receipt evidence. See
   `docs/reference/qualification-runner.md`.
   An explicit manifest-bound Pro incumbent sample retains complete reference
