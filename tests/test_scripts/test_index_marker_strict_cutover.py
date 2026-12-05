@@ -191,6 +191,9 @@ def test_ready_refuses_duplicate_metadata_rows(queue, key):
     [
         ("pending", "mode"),
         ("pending", "legacy_unqualified"),
+        ("executions", "attempts"),
+        ("executions", "nonce_origin"),
+        ("executions", "execution_seq"),
         ("inflight", "claim_id"),
         ("failed", "raw_payload"),
         ("repo_state", "full_backoff"),

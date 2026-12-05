@@ -17,6 +17,14 @@ QUEUE_FIELDS = {
         "hash", "provider", "repo_path", "mode", "requested_at", "attempts",
         "legacy_unqualified", "legacy_shared_attempts",
     },
+    # validate_schema checks the additional fields introduced by native execution.
+    "executions": {
+        "execution_seq", "hash", "repo_path", "provider", "protocol", "entry_kind",
+        "claim_id", "original_tools", "mode", "requested_at", "attempts", "legacy_unqualified",
+        "legacy_shared_attempts", "nonce_origin", "scalar_action", "recorded_at", "applied_state",
+        "disposition", "charged_attempts", "legacy_reason", "legacy_raw", "legacy_failure_snapshot",
+        "conflict_reason", "conflict_raw",
+    },
     "inflight": {
         "hash", "repo_path", "tools", "provider", "protocol", "mode", "requested_at",
         "attempts", "claim_id", "execution_seq", "legacy_unqualified", "legacy_shared_attempts",
