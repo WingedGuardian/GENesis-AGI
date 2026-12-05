@@ -431,3 +431,21 @@ async def test_quote_reply_to_a_button_only_prompt_is_nudged_not_resolved():
     dm.chat.id = 777
     assert await _try_button_only_reply_nudge(ctx, dm, "555") is False
     dm.reply_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_guardian_gate_tap_reaching_the_main_bot_is_answered_not_dismissed():
+    """A host Guardian button tap the main bot reads (Genesis is up) is not
+    dismissed as if it worked, and resolves nothing."""
+    waiter = ReplyWaiter()
+    waiter.register("APPROVE")
+    ctx = _make_ctx(reply_waiter=waiter, allowed_users={12345})
+    update = _make_update(user_id=12345, callback_data="guardian:APPROVE")
+
+    from genesis.channels.telegram._handler_messages import handle_callback_query
+    await handle_callback_query(ctx, update, MagicMock())
+
+    answer = update.callback_query.answer.await_args
+    assert "did not record" in answer.args[0] and answer.kwargs["show_alert"] is True
+    update.callback_query.edit_message_text.assert_not_awaited()
+    assert waiter.pending_count == 1
