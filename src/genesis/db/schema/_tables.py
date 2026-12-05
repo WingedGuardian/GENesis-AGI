@@ -2632,6 +2632,48 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         stripped_seen_at        TEXT
     )
     """,
+    # Rules learned from the owner's corrections, their evidence and history.
+    # New-Store justification + retention in migration 20261205035335_learned_rules;
+    # DDL byte-identical to it.
+    "learned_rules": """
+    CREATE TABLE IF NOT EXISTS learned_rules (
+        id              TEXT PRIMARY KEY,
+        scope           TEXT NOT NULL CHECK (scope IN ('global','dev')),
+        rule            TEXT NOT NULL,
+        status          TEXT NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active','retired')),
+        retired_reason  TEXT,
+        retired_by      TEXT,
+        version         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    )
+    """,
+    "learned_rule_evidence": """
+    CREATE TABLE IF NOT EXISTS learned_rule_evidence (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL REFERENCES learned_rules(id),
+        source      TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        locator     TEXT NOT NULL,
+        words       TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        UNIQUE (source, session_id, locator)
+    )
+    """,
+    "learned_rules_history": """
+    CREATE TABLE IF NOT EXISTS learned_rules_history (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL,
+        op          TEXT NOT NULL,
+        before      TEXT,
+        after       TEXT,
+        cause       TEXT NOT NULL,
+        run_id      TEXT,
+        created_at  TEXT NOT NULL
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
@@ -3026,6 +3068,12 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_board_events_created ON board_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payment_vault_events_created "
     "ON payment_vault_events(created_at)",
+    # Learned rules: identical to migration 20261205035335.
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rule_evidence_rule "
+    "ON learned_rule_evidence(rule_id, kind, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_history_rule "
+    "ON learned_rules_history(rule_id, id)",
 ]
 
 # ─── Seed Data ────────────────────────────────────────────────────────────────

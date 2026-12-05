@@ -187,7 +187,7 @@ the domain's `needs_restart` flag is the stated contract.
 - **Backup:** `scripts/backup.sh` §6g encrypts every file in `~/.genesis/config/`
   (except `genesis.yaml`, which §8 covers) and `scripts/restore.sh` §4e puts them
   back; the repo-sibling `config/*.local.yaml` overlays are §6 / restore §6.
-- **Registry:** 48 domains in `_DOMAIN_REGISTRY`. `readonly` domains refuse writes;
+- **Registry:** 55 domains in `_DOMAIN_REGISTRY`. `readonly` domains refuse writes;
   `recon_*` route to the `recon_config` tool; disabling
   `autonomous_cli_policy.manual_approval_required` needs `confirm_disable_approval_gate`.
 - **Takes effect:** per the domain's `needs_restart` flag. Restart-required today:
@@ -292,6 +292,11 @@ names, so an overlay of a read-only file is editable (#2446).
   two files in the server's own identity directory, refuses a direct write,
   create or rename of a `.local.md` there, and saves any other tracked file of a
   main checkout with a warning that the deploy will refuse the dirty tree.
+- **Learned rules** — `config/learned_rules.yaml` + overlay (`mode` off/shadow/live,
+  `max_new_per_day`), read live by `genesis.learning.learned_rules_config`; an invalid
+  mode or an unreadable file reads as off. The rules, the owner words they rest on and
+  their history live in `genesis.db` (`learned_rules`, `learned_rule_evidence`,
+  `learned_rules_history`; `genesis.db.crud.learned_rules`).
 - **Claude Code** — `.claude/settings.json` (tracked, hook wiring, ships to every clone);
   `.claude/settings.local.json` (gitignored); `~/.claude/settings.json` (user level;
   `scripts/setup_claude_config.py --global` applies `config/cc-global-settings.yaml`, and

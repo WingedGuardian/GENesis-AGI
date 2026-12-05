@@ -126,6 +126,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per grading pass by ws2_ledger_config
     ),
+    "learned_rules": SettingsDomain(
+        name="learned_rules",
+        description=(
+            "Rules learned from the owner's corrections — `mode` off/shadow/live "
+            "and `max_new_per_day` (0-50, default 10). Shadow (default) stores "
+            "rules but no session sees them; live lets them reach sessions; off "
+            "learns nothing. An invalid mode "
+            "degrades to off. Read live by genesis.learning.learned_rules_config."
+        ),
+        config_filename="learned_rules.yaml",
+        readonly=False,
+        needs_restart=False,  # read live per use
+    ),
     "lesson_builder": SettingsDomain(
         name="lesson_builder",
         description=(
@@ -1626,6 +1639,23 @@ def _validate_lesson_builder(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_learned_rules(changes: dict) -> list[str]:
+    """Validate learned_rules lever changes (see genesis.learning.learned_rules_config)."""
+    from genesis.learning.learned_rules_config import MODES, valid_max_new_per_day
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif key == "max_new_per_day":
+            if not valid_max_new_per_day(value):
+                errors.append(f"'max_new_per_day' must be an integer from 0 to 50; got {value!r}")
+        else:
+            errors.append(f"Unknown key '{key}'. Valid: mode, max_new_per_day")
+    return errors
+
+
 def _validate_skill_replay_subconfig(value, replay_modes) -> list[str]:
     """Validate the ``replay`` sub-config of the skill-evolution gate."""
     if not isinstance(value, dict):
@@ -2386,6 +2416,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "memory_recall": _validate_memory_recall,
     "session_ledger_shadow": _validate_session_ledger_shadow,
     "ws2_ledger": _validate_ws2_ledger,
+    "learned_rules": _validate_learned_rules,
     "lesson_builder": _validate_lesson_builder,
     "repo_pulse": _validate_repo_pulse,
     "zero_drop": _validate_zero_drop,
