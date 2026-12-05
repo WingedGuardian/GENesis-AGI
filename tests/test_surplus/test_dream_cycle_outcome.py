@@ -107,11 +107,13 @@ async def test_only_a_partial_week_skips_the_consecutive_failure_retry(monkeypat
     [
         ("clustering", "1 item error(s)"),
         ("cross_wing", "1 item error(s)"),
-        ("shield", "failed"),
-        ("worklist_persist", "failed"),
-        ("writer_close", "failed"),
-        ("write_and_close", "failed"),
-        ("entity_resolution", "failed"),
+        # A failed phase names its error (#5285), the exception type even when
+        # its message is empty.
+        ("shield", "failed: RuntimeError: "),
+        ("worklist_persist", "failed: IntegrityError: fixture enqueue failure"),
+        ("writer_close", "failed: RuntimeError: fixture close failure"),
+        ("write_and_close", "failed: IntegrityError: fixture enqueue failure"),
+        ("entity_resolution", "failed: TimeoutError: "),
     ],
 )
 async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypatch, phase, detail):
@@ -259,7 +261,7 @@ async def test_an_incomplete_week_publishes_unless_prior_work_is_pending(file_db
     else:
         assert "cross_wing (1 item error(s))" in health["last_error"]
     if prior == "count_failure":
-        assert "worklist_pending_count (failed)" in health["last_error"]
+        assert "worklist_pending_count (failed: RuntimeError: )" in health["last_error"]
     report = await db.execute_fetchall(
         "SELECT content FROM observations WHERE type = 'dream_cycle_report'",
     )
