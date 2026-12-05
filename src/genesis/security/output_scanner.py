@@ -386,7 +386,10 @@ _LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "email",
         re.compile(
-            r"(?i)(?:(?<![\w.'+-])[\w.'+-]+|\"[^\"\r\n]{1,64}\")@"
+            # A quoted local part with backslash escapes, else the plain quoted
+            # form: the second catches a backslash right before the closing
+            # quote (JSON-escaped text), which the first consumes as an escape.
+            r"(?i)(?:(?<![\w.'+-])[\w.'+-]+|\"(?:[^\"\\\r\n]|\\[^\r\n]){1,64}\"|\"[^\"\r\n]{1,64}\")@"
             r"(?:(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\[[^\]\s]{1,64}\])"
         ),
     ),
