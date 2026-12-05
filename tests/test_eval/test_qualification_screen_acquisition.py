@@ -33,6 +33,120 @@ def test_full_screen_requires_paired_class_gains():
     assert screen_acquisition.grade_prefix(cases, baseline, baseline)["outcome"] == "eliminated"
 
 
+def wave_cohort():
+    cases = cohort()
+    strata = [cases[i:i + 5] for i in range(0, len(cases), 5)]
+    return tuple(case for wave in zip(*strata, strict=True) for case in wave)
+
+
+@pytest.mark.parametrize("first_grade, j9_attempts, j9_outcome", [(True, 3, "eliminated"), (None, 1, "invalid_grade")])
+def test_contract_stops_leave_the_other_contracts_running(first_grade, j9_attempts, j9_outcome):
+    from genesis.eval.qualification import screen_progress
+
+    cases = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in cases]
+    progress = screen_progress.ArmProgress(cases, baseline, independent=True)
+    acquired = []
+    for i, case in enumerate(cases):
+        if progress.pending(i):
+            acquired.append(case)
+            answer = first_grade if case.contract == screen.CONTRACTS[0] and not case.label else case.label
+            progress.record(i, answer)
+    results = progress.result()["contracts"]
+    assert len(acquired) == 20 + j9_attempts
+    assert results[screen.CONTRACTS[0]]["outcome"] == j9_outcome
+    assert all(results[name]["outcome"] == "survives" for name in screen.CONTRACTS[1:])
+    if first_grade is not None:
+        assert acquired[:6] == list(cases[:6])
+        assert [c.label for c in acquired if c.contract == screen.CONTRACTS[0]] == [False, True, False]
+
+
+def test_contract_screen_rejects_a_ceiling_baseline_before_paid_admission():
+    from genesis.eval.qualification import screen_progress
+
+    cases = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in cases]
+    screen_progress.require_improvement_headroom(cases, baseline)
+    for i, c in enumerate(cases):
+        if (c.contract, c.label) == (screen.CONTRACTS[1], False):
+            baseline[i] = c.label
+    with pytest.raises(Incomplete, match="no room to improve"):
+        screen_progress.require_improvement_headroom(cases, baseline)
+
+
+@pytest.mark.asyncio
+async def test_contract_screen_dispatches_and_replays_the_same_subsequence(tmp_path, monkeypatch, probe_packet):
+    import json
+    import socket
+    from dataclasses import replace
+
+    import httpx
+
+    from genesis.eval.qualification import corpus, pinned, run, screen_plan, screen_progress
+    from genesis.eval.qualification.evidence import digest
+    from tests.test_eval.qualification_transport_fixtures import Gateway
+
+    tmp_path.chmod(0o700)
+    (tmp_path / ".genesis").mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(pinned.KEY_ENV, "synthetic-only-key")
+    for method in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, method, lambda *_: pytest.fail("network forbidden"))
+    alias = "qwen/qwen3.8-flash"
+    probe = probe_packet[0]["probes"][alias]["manifest"]
+    pin = probe["binding"]["transports"][alias]
+    settings = pin["params"]
+    schedule = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in schedule]
+    prepared = {name: {} for name in screen.CONTRACTS}
+    cases, attempts, desired = {}, [], {}
+    for i, case in enumerate(schedule):
+        text = f"Synthetic case {i}"
+        messages = [{"role": "user", "content": text}]
+        prepared[case.contract][case.case_id] = {"messages": messages}
+        cases[case.contract, case.case_id] = {"messages": messages}
+        desired[text] = case.label or case.contract == screen.CONTRACTS[0]
+        attempts.append({
+            **probe["attempts"][0], "id": str(i), "case_id": case.case_id, "contract": case.contract,
+            "version": corpus.versions()[case.contract], "prompt_hash": digest(messages),
+            "request_hash": digest(pinned.request_body(alias, settings, case.contract, messages)),
+        })
+    root = tmp_path / "run"
+    plan = {"root": str(root), "combined_allowance": "5", "protocol": screen_plan.CONTRACT_PROTOCOL, "version": 2}
+    manifest = {**probe, "budget": "1", "attempts": attempts,
+                "binding": {"transports": {alias: pin}, "admission": {"plan": prepared}}}
+    base = pinned.routing()
+    config = replace(base, providers={alias: replace(base.providers["openrouter-mimo"], name=alias,
+                                                     model_id=alias, params=None)})
+    gateway = Gateway()
+
+    def respond(request):
+        if request.method == "POST":
+            message = json.loads(request.content)["messages"][0]["content"]
+            gateway.answer = json.dumps({"decision": desired[message]})
+        response = gateway(request)
+        if request.method == "POST":
+            response.headers["x-generation-id"] = response.json()["id"]
+        return response
+
+    async def grade(_contract, case, router, _sandbox):
+        result = await router.route_call("judge", case["messages"])
+        return {"prediction": json.loads(result.content)["decision"], "error": None}
+
+    monkeypatch.setattr(run, "_case", grade)
+    output = await screen_acquisition._acquire(
+        plan, schedule, {alias: manifest}, config, {alias: settings}, cases, baseline, set(),
+        Decimal(0), [pin["credential_fingerprint"]], (), transport=httpx.MockTransport(respond),
+    )
+    sent = [json.loads(request.content)["messages"][0]["content"] for request in gateway.requests]
+    assert sent == [f"Synthetic case {i}" for i in range(30)
+                    if schedule[i].contract != screen.CONTRACTS[0] or i in (0, 1, 6)]
+    assert len(sent) == gateway.receipt_reads == 23
+    assert output["closure"] == "verified" and output["status"] == "pass"
+    scores = output["models"][alias]["contracts"]
+    assert [scores[contract]["outcome"] for contract in screen.CONTRACTS] == ["eliminated", "survives", "survives"]
+
+
 def test_exact_combined_budget():
     screen_acquisition.fund(Decimal("5"), Decimal("0.10"), Decimal("3.9"), Decimal("0.99"), Decimal("0.01"))
     with pytest.raises(Incomplete, match="allowance"):
@@ -222,7 +336,7 @@ def test_exact_plan_consent_and_cli_require_spending_decision():
     with pytest.raises(SystemExit):
         parser().parse_args(args)
     assert parser().parse_args([*args, "--spending-approval", "approved.json"]).spending_approval.name == "approved.json"
-    plan = {"combined_allowance": "5"}
+    plan = {"combined_allowance": "5", "protocol": screen_plan.PROTOCOL}
     approval = {"version": 1, "protocol": screen_plan.PROTOCOL, "plan_hash": digest(plan),
                 "author": "owner", "max_new_attempts": 150, "decision_evidence": "synthetic approval"}
     screen_plan.verify_consent(plan, approval)

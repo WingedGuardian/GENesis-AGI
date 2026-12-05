@@ -476,6 +476,97 @@ _CARRIER_GATED_MENTION = re.compile(
     + _MERGE_MUTATION_WORDS
 )
 
+# A gated OPERATION written out in a launcher's text: the program next to its verb
+# (`git … push|merge`, a `git-push|merge` binary, `gh … pr merge|create`), never a
+# bare word. Bare words would refuse `find . -exec grep -l push {} \;`; MEASURED,
+# this phrase occurs in 1 of 261,204 recorded commands inside a `find -exec`.
+# The scan must stay linear, or a long launcher outlives the hook's 10 s kill and
+# the command runs unchecked (fail open). MEASURED in review: a separate option
+# value that could start with `-` backtracked exponentially (`git -a -a … x`, 17 s
+# at 36 words), and an unbounded option run re-walked the text from every `git`
+# word (`git -git git -git …`, 26 s at 40 KB). So a value never starts with `-`
+# (each word is an option or a value, one way), and the run is capped at
+# _PHRASE_OPTION_LIMIT options. A misread launcher spelling more options than that
+# before its verb is not caught here; a payload the parser reads still is.
+_PHRASE_OPTION_LIMIT = 16
+_PHRASE_OPTION = r"(?:\s+-{1,2}[A-Za-z][\w.-]*(?:=[^\s;|&]+|\s+[^\s;|&-][^\s;|&]*)?)"
+_LAUNCHER_GATED_PHRASE = re.compile(
+    rf"(?<![\w.-])git{_PHRASE_OPTION}{{0,{_PHRASE_OPTION_LIMIT}}}"
+    r"\s+(?:push|merge)(?![\w-])"
+    r"|(?<![\w.-])git-(?:push|merge)(?![\w-])"
+    rf"|(?<![\w.-])gh{_PHRASE_OPTION}{{0,{_PHRASE_OPTION_LIMIT}}}"
+    r"\s+pr\s+(?:merge|create)(?![\w-])"
+)
+# The gated verbs a program named by find's `{}` may be handed: git's push or
+# merge, or gh's `pr` with merge or create anywhere after it (flags such as
+# `-R owner/repo` can sit between them: review finding). Read by word, so linear.
+_FOUND_PROGRAM_GIT_VERBS = re.compile(r"(?<![\w-])(?:push|merge)(?![\w-])")
+
+
+def _found_program_gated(words: list[str]) -> bool:
+    """Whether the words handed to a found program (`-exec {} …`) carry a gated
+    git or gh operation, whatever program the `{}` turns out to be.
+
+    The `{}` is read as git and then as gh, through the same parse and
+    classifiers a typed command meets, so every way the gate reads git or gh
+    (aliases, `-c`, `-R owner/repo`, help requests) covers it too: a word scan of
+    its own kept missing spellings the gate already reads (round-2 premise
+    check). The word scan stays beside it, as the owner's ruling words it."""
+    for program in ("git", "gh"):
+        found, blind = analyze_checked(shlex.join([program, *words]))
+        # Unreadable as git or gh: what runs is unknown, so it is refused, as an
+        # unreadable typed command naming git is (round-3 premise check: an
+        # unquoted `$(echo pu)sh` split by the parse came back blind, unsegmented).
+        if blind is not None and not found:
+            return True
+        for seg in found:
+            # A verb the shell builds (`{} "$ACTION" feature`) is unresolved, and
+            # typed `git "$ACTION" feature` is refused for it (round-3 finding).
+            if seg.verb_unresolved and seg.exe in _GATED_EXES:
+                return True
+            if is_help_only(seg.argv):
+                continue
+            if seg.exe == "git" and git_subcommand(seg.argv) in ("push", "merge"):
+                return True
+            if gh_pr_subcommand(seg.argv) in ("create", "merge"):
+                return True
+            if seg.dropped and any(mentions(t, _PAYLOAD_NAMES_GIT) for t in seg.dropped):
+                return True
+    if _FOUND_PROGRAM_GIT_VERBS.search(" ".join(words)):
+        return True
+    lowered = [w.lower() for w in words]
+    if "pr" not in lowered:
+        return False
+    return any(w in ("merge", "create") for w in lowered[lowered.index("pr") + 1:])
+# A dropped payload's text naming a program the gate checks. Deliberately broad:
+# the parse could not read the payload, so what it runs is unknown, and this is the
+# rule a typed unreadable command gets (refuse when it names git or gh).
+_PAYLOAD_NAMES_GIT = re.compile(r"(?<![\w.-])(?:git|gh)(?![\w.-])|(?<![\w.-])git-[a-z]")
+
+
+def _modelled_launcher(seg) -> bool:
+    """A segment of a launcher whose payload the parser reads (`_launcher_payloads`).
+
+    The push guard refuses such a segment when its text names a gated operation
+    and no carried gated segment came out of it. Usually the payload was misread
+    or dropped (too many, over budget, unreadable), and a dropped payload must not
+    be a way past the gate (#2997). The rule cannot tell that from a payload read
+    fine that only carries the phrase as data (`find -exec grep 'git push'`), so
+    that is refused too: MEASURED 1 of 261,204 recorded commands, and the message
+    names the way out."""
+    exe, argv = seg.exe, seg.argv
+    if exe == "find":
+        return any(t in ("-exec", "-execdir", "-ok", "-okdir") for t in argv)
+    if exe in ("busybox", "toybox", "flock") or re.fullmatch(r"git-[a-z][a-z0-9-]*", exe):
+        return True
+    if exe == "git":
+        k = git_subcommand_index(argv)
+        head = argv[1:k] if k is not None else argv[1:]
+        return (k is not None and argv[k] in ("submodule", "rebase", "bisect")) or any(
+            "alias." in t.lower() for t in head
+        )
+    return False
+
 # `gh pr create` is the FOURTH gated operation (it can push or fork the branch —
 # see _pr_create_would_publish), and it was missing from the mention set above.
 # MEASURED: an ANSI-C-hidden `gh pr create` on an unpushed branch was ALLOWED
@@ -17717,6 +17808,72 @@ def _run_merge_and_push_gates() -> int:
             s for s in segs if gh_pr_subcommand(s.argv) == "merge" and not is_help_only(s.argv)
         ]
 
+        # ── A push, merge or PR create run by a launcher → DENY (#2997) ───
+        # The parser reads a launcher's payload (`find -exec`, `flock`, a git
+        # alias, `git rebase --exec`, a `git-push` binary, ...) as a segment of
+        # its own, marked `carried_by`. Refused rather than evaluated: the payload
+        # may run in another directory (`-execdir`, `submodule foreach`), so the
+        # gate's repository and branch reads would describe the wrong checkout.
+        # Same in the foreground and a dispatched session (#2768's precedent: refuse
+        # the spelling, name the command that runs the gate).
+        carried = [
+            s for s in (*push_segs, *merge_git_segs, *create_segs, *merge_pr_segs)
+            if s.carried_by and not is_help_only(s.argv)
+        ]
+        if carried:
+            print(
+                f"BLOCKED: this command runs `{shlex.join(carried[0].argv)}` inside "
+                f"`{carried[0].carried_by}`, where the push and merge gates cannot check "
+                "it. Run it as its own command so the gate can check it.",
+                file=sys.stderr,
+            )
+            return 2
+        # A carried program that is find's `{}` is whatever file find matched
+        # (`find /usr/bin -name 'g[i]t' -exec {} push …`), so no git or gh word is
+        # there to read. Refused when its words carry a gated verb (owner ruling
+        # 2026-12-03); a script run this way with the word `push` in its arguments
+        # is the false refusal, judged rare.
+        found_program = next(
+            (s for s in segs if s.carried_by and "{}" in s.exe
+             and _found_program_gated(s.argv[1:])),
+            None,
+        )
+        if found_program is not None:
+            print(
+                f"BLOCKED: this command runs `{shlex.join(found_program.argv)}` inside "
+                f"`{found_program.carried_by}`, where `{{}}` is whatever file it found, so "
+                "the push and merge gates cannot tell which program runs. Run the git or "
+                "gh command on its own so the gate can check it.",
+                file=sys.stderr,
+            )
+            return 2
+        # The fail-closed half: a launcher the parser models whose text names a
+        # gated operation, with no carried gated segment above, had its payload
+        # misread or dropped (over the limit, over budget, unreadable). Refused,
+        # so a payload the parser could not open is never a way past the gate.
+        # Two routes: a payload the parse DROPPED (its text is kept on the launcher
+        # segment) that names git or gh at all, exactly as a typed command the parse
+        # cannot read is refused when it names one; and a payload it MISREAD, caught
+        # by the gated operation phrase in the launcher's own text. A carried help
+        # form gets no exemption: refusing the spelling costs nothing real.
+        # Read through `mentions` (the text the shell assembles), as the phrase is, so
+        # `g""it` in a dropped payload is still git.
+        unread = next(
+            (s for s in segs
+             if (s.dropped and any(mentions(t, _PAYLOAD_NAMES_GIT) for t in s.dropped))
+             or (_modelled_launcher(s) and mentions(s.raw, _LAUNCHER_GATED_PHRASE))),
+            None,
+        )
+        if unread is not None:
+            print(
+                f"BLOCKED: this `{unread.exe}` command names git or gh in a part the push "
+                "and merge gates could not read as a command, so they cannot check it. "
+                "Run the git or gh command on its own so the gate can check it; if the "
+                "text is only searched for or printed, read the pattern from a file.",
+                file=sys.stderr,
+            )
+            return 2
+
         # ── A PR merge spelled through the GitHub API → DENY (#2768) ──────
         # Owner ruling 2026-10-05: refuse the SPELLING and name the gated
         # command, so the merge runs every check below. Decided here, before
@@ -17944,8 +18101,10 @@ def _run_merge_and_push_gates() -> int:
         # review request costs no network call. Reach: every segment the parse
         # resolves, nested ones included; a command whose segments the parse
         # withholds, or whose program is an expansion, and that names git or gh
-        # is refused below. NOT reached: a write run through a launcher the parse
-        # does not open (`eval`, `find -exec`, `watch`, a pipe into `bash`,
+        # is refused below. A launcher the parse opens (`find -exec`, `busybox`,
+        # `flock`, git's string runners: `_launcher_payloads`) yields its payload
+        # as a segment, so a write it carries is reached too. NOT reached: a write
+        # run through a launcher the parse does not open (`eval`, `watch`, a pipe into `bash`,
         # process substitution, `env -S`, a shell function's body), a program
         # git itself starts from config or the environment (a hook,
         # `-c core.sshCommand`, `GIT_SSH_COMMAND`, `GIT_SEQUENCE_EDITOR`, a

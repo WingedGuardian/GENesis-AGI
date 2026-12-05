@@ -1007,9 +1007,13 @@ jobs:
         # Its shadow-root follow-up adds one more real-browser case,
         # test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits,
         # skipped the same way. 734 + 1 = 735.
+        # Launcher payload grammar oracle (#2997): its busybox and toybox rows in
+        # test_launcher_payload_grammar_oracle.py run the real program and skip
+        # where it is not installed. Its PR run measured 734 on main's 733, every
+        # test passing (one skip, so one of the two is absent here). 735 + 1 = 736.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 735
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 736
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on
