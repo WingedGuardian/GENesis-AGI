@@ -2159,7 +2159,7 @@ records cannot be read in time, it needs `# departure-approved` together with
 session (it runs outside any repo, so repo hooks never load), the server-side openers
 (`autonomy/executor/pr_open.py`, `contribution/pr_opener.py`), spellings the parser cannot
 resolve to `gh` (a program in a variable, an alias, a shell function, a script, a command piped
-to `bash`, process substitution, `find -exec`, `gh api`, `hub`) and a script earlier in the
+to `bash`, process substitution, `gh api`, `hub`) and a script earlier in the
 command that changes the branch. A review counts for the branch, not a commit, so later commits do not void
 it. What the reviewer concluded is not read, and neither is what it was asked, so one asked a
 design question counts. A clone that declares no public repo is out of scope, and an unreadable
