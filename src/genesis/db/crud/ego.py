@@ -978,6 +978,30 @@ async def revert_failed_dispatch(
     return cursor.rowcount > 0
 
 
+async def finish_claimed_proposal(
+    db: aiosqlite.Connection,
+    id: str,
+    *,
+    status: str,
+    user_response: str,
+) -> bool:
+    """Record the outcome of a proposal this caller claimed with
+    :func:`claim_proposal_for_dispatch` (``executed``, ``dispatching``).
+
+    ``status`` is ``executed`` or ``failed``. Only a row still holding that
+    claim is updated, so another writer's outcome is never overwritten.
+    """
+    if status not in ("executed", "failed"):
+        raise ValueError(f"finish_claimed_proposal: bad status {status!r}")
+    cursor = await db.execute(
+        "UPDATE ego_proposals SET status = ?, user_response = ?, resolved_at = ? "
+        "WHERE id = ? AND status = 'executed' AND user_response = 'dispatching'",
+        (status, user_response, datetime.now(UTC).isoformat(), id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
 async def update_proposal_outcome(
     db: aiosqlite.Connection,
     proposal_id: str,

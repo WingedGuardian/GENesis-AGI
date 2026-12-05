@@ -310,3 +310,65 @@ async def test_approve_all_pending_skips_a_rule_in_a_mixed_batch(db):
     await wf.resolve_all_pending_proposals(status="approved")
     statuses = [(await ego_crud.get_proposal(db, pid))["status"] for pid in ids]
     assert statuses == ["approved", "pending"]
+
+
+# --- round 2: cancel race, case, separate sets ---------------------------
+
+
+async def test_a_cancel_before_the_write_writes_nothing(
+    db, loader, lever, identity_dir, monkeypatch
+):
+    monkeypatch.setattr(sc, "_loader", lambda: loader)
+    proposal = await _approved(db, loader, lever)
+    assert await ego_crud.revoke_proposal(db, proposal["id"])
+    assert await sc.handle_steering_rule_resolution(db, proposal, "approved")
+    assert not (identity_dir / "STEERING.local.md").exists()
+    assert (await ego_crud.get_proposal(db, proposal["id"]))["status"] == "rejected"
+
+
+async def test_a_cancel_during_the_write_cannot_revoke(
+    db, loader, lever, identity_dir, monkeypatch
+):
+    """The claim lands before the write, so a cancel arriving mid-write finds no
+    approved row: the file and the stored status agree."""
+    proposal = await _approved(db, loader, lever)
+    revoked = []
+
+    class _Racing:
+        def add_steering_rule(self, rule):
+            import asyncio as _a
+
+            revoked.append(
+                _a.run_coroutine_threadsafe(
+                    ego_crud.revoke_proposal(db, proposal["id"]), loop
+                ).result()
+            )
+            return loader.add_steering_rule(rule)
+
+        def steering_rule_verdict(self, rule):
+            return loader.steering_rule_verdict(rule)
+
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(sc, "_loader", lambda: _Racing())
+    assert await sc.handle_steering_rule_resolution(db, proposal, "approved")
+    assert revoked == [False]
+    assert "Never send a reminder" in (identity_dir / "STEERING.local.md").read_text()
+    assert (await ego_crud.get_proposal(db, proposal["id"]))["status"] == "executed"
+
+
+async def test_rules_differing_only_in_case_are_distinct(db, loader, lever):
+    wf = _Workflow(db)
+    assert await _propose(db, wf, loader, rule="Never pass -S to grep.", words="no -S")
+    assert await _propose(db, wf, loader, rule="Never pass -s to grep.", words="no -s")
+
+
+async def test_a_rule_matching_older_owner_words_is_still_proposed(db, loader, lever):
+    wf = _Workflow(db)
+    assert await _propose(
+        db, wf, loader, rule="Never send unsolicited emails.", words="Never send emails."
+    )
+    assert await _propose(
+        db, wf, loader, rule="Never send emails.", words="stop emailing people at all"
+    )

@@ -47,7 +47,11 @@ _LOCK = asyncio.Lock()
 
 
 def _norm(text: str) -> str:
-    return " ".join(text.casefold().split())
+    """The writer's own rule key (NFC, whitespace collapsed, case kept): two
+    rules that differ only in case can name different files or flags."""
+    from genesis.identity.loader import _rule_key
+
+    return _rule_key(text)
 
 
 def _loader():
@@ -150,13 +154,14 @@ async def _propose(db, *, rule, original_words, source, session_id, workflow, lo
     # in the server process, so no other process inserts these rows.
     async with _LOCK:
         history = await ego_crud.list_proposals_by_action_type(db, ACTION_TYPE)
-        seen = set()
+        seen_rules: set[str] = set()
+        seen_words: set[str] = set()
         for p in history:
             if p.get("status") in _BLOCKING:
                 spec = _spec(p)
-                seen.update(_norm(spec.get(k) or "") for k in ("rule", "original_words"))
-        seen.discard("")
-        if _norm(rule) in seen or _norm(words) in seen:
+                seen_rules.add(_norm(spec.get("rule") or ""))
+                seen_words.add(_norm(spec.get("original_words") or ""))
+        if _norm(rule) in seen_rules or _norm(words) in seen_words:
             logger.info("steering proposal dropped: already proposed (source %s)", source)
             return None
         since = (datetime.now(UTC) - timedelta(days=1)).isoformat()
@@ -187,8 +192,15 @@ async def _propose(db, *, rule, original_words, source, session_id, workflow, lo
         if not ids:
             return None
     if await workflow.send_digest(batch_id, ego_source=_EGO_SOURCE) is None:
-        # The row stays pending and reaches the owner's next digest or board.
-        logger.warning("steering rule proposed (%s) but its digest was not delivered", ids[0])
+        # No later digest re-sends it. The row stays pending on the dashboard
+        # proposals list, which resolves it through the same handler, until
+        # auto-tabling retires it (at most 14 days); a tabled row may be
+        # proposed again.
+        logger.warning(
+            "steering rule proposed (%s) but its Telegram digest was not delivered; "
+            "it is on the dashboard proposals list",
+            ids[0],
+        )
     else:
         logger.info("steering rule proposed (%s, source %s)", ids[0], source)
     return ids[0]
@@ -207,10 +219,16 @@ async def handle_steering_rule_resolution(db, proposal: dict, status: object) ->
         return False
     from genesis.db.crud import ego as ego_crud
 
+    # Claim the row (approved -> executed) before anything is written. A cancel
+    # only revokes an approved row, so once claimed it cannot land mid-write;
+    # if the cancel came first, the claim fails and nothing is written.
+    if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
+        logger.info("steering rule %s not written: no longer approved", proposal.get("id"))
+        return True
     rule = _spec(proposal).get("rule") or ""
     if proposal.get("content") != f"{_PREFIX}{rule}":
         # The owner approved the text shown; write only if it is this rule.
-        await ego_crud.execute_proposal(
+        await ego_crud.finish_claimed_proposal(
             db,
             proposal["id"],
             status="failed",
@@ -231,5 +249,7 @@ async def handle_steering_rule_resolution(db, proposal: dict, status: object) ->
     except Exception as exc:
         logger.warning("steering rule write failed for %s", proposal.get("id"), exc_info=True)
         outcome, note = "failed", f"not written: {type(exc).__name__}"
-    await ego_crud.execute_proposal(db, proposal["id"], status=outcome, user_response=note)
+    # A crash between the claim and this line leaves the row executed and
+    # "dispatching"; the window is the length of one append.
+    await ego_crud.finish_claimed_proposal(db, proposal["id"], status=outcome, user_response=note)
     return True
