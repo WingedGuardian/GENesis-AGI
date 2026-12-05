@@ -20,6 +20,7 @@ from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPip
 from genesis.knowledge.manifest import ManifestManager
 from genesis.knowledge.processors.base import ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
+from genesis.knowledge.tree_index import TreeIndexInputUnavailable
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
 logger = logging.getLogger(__name__)
@@ -178,19 +179,11 @@ class KnowledgeOrchestrator:
 
         # 3b. Kick off tree indexing in parallel (if applicable)
         tree_task: asyncio.Task | None = None
-        source_resolved = None
-        if not source.startswith(("http://", "https://")):
-            candidate = Path(read_source).resolve()
-            # Path traversal guard: only allow files under $HOME
-            home = Path.home().resolve()
-            if candidate.is_relative_to(home):
-                source_resolved = candidate
         should_tree_index = (
             self._tree_index is not None
+            and not source.startswith(("http://", "https://"))
             and content.source_type == "pdf"
             and content.metadata.get("page_count", 0) >= self._tree_index_threshold
-            and source_resolved is not None
-            and source_resolved.exists()
         )
         if should_tree_index:
             # Bare create_task BY DESIGN (reflex A4 sweep, 2026-07-21): this
@@ -245,10 +238,8 @@ class KnowledgeOrchestrator:
                 content_hash=content_hash,
             )
             # Still collect tree result if started
-            tree_doc_id = await self._collect_tree_result(tree_task, source)
             flags = ["no_units_extracted"]
-            if tree_task is not None and tree_doc_id is None:
-                flags.append("tree_index_failed")
+            tree_doc_id = await self._collect_tree_result(tree_task, source, flags)
             return IngestResult(
                 source=source,
                 source_type=content.source_type,
@@ -324,9 +315,7 @@ class KnowledgeOrchestrator:
             quality_flags.append("thin_extraction")
 
         # 9. Collect tree indexing result (if started)
-        tree_doc_id = await self._collect_tree_result(tree_task, source)
-        if tree_task is not None and tree_doc_id is None:
-            quality_flags.append("tree_index_failed")
+        tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)
 
         return IngestResult(
             source=source,
@@ -386,6 +375,7 @@ class KnowledgeOrchestrator:
         self,
         tree_task: asyncio.Task | None,
         source: str,
+        flags: list[str],
     ) -> str | None:
         """Await a tree indexing task and update manifest on success.
 
@@ -397,14 +387,19 @@ class KnowledgeOrchestrator:
             doc_id = await tree_task
             if doc_id:
                 self._manifest.add_tree_index(source, doc_id=doc_id)
-            return doc_id
+        except TreeIndexInputUnavailable:
+            return None
         except Exception as exc:
             logger.warning(
                 "Tree indexing failed for %s (non-blocking): %s",
                 source,
                 exc,
             )
-            return None
+        else:
+            if doc_id is not None:
+                return doc_id
+        flags.append("tree_index_failed")
+        return None
 
     async def _tree_index_source(self, source: str, *, read_path: str | None = None) -> str | None:
         """Upload a document to PageIndex and save the tree index.
@@ -413,7 +408,9 @@ class KnowledgeOrchestrator:
         """
         from genesis.knowledge.tree_index import save_tree_index
 
-        doc_id = await self._tree_index.upload_document(source if read_path is None else read_path)
+        doc_id = await self._tree_index.upload_document(
+            source if read_path is None else read_path, require_home=True,
+        )
         tree = await self._tree_index.get_tree(doc_id)
         save_tree_index(source, doc_id, tree)
         logger.info("Tree index built for %s (doc_id=%s)", source, doc_id)

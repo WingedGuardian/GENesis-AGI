@@ -37,7 +37,14 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             manifest.add_source(identity, source_type="text", extracted_path=extracted,
                                 unit_ids=[f"prior-unit-{index}"],
                                 content_hash=hashlib.sha256(b"CALLER fixture").hexdigest()[:32])
-    env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted")
+    staging = tmp_path / "pageindex-tmp"
+    env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted",
+               GENESIS_BIG_TMP=str(staging))
+    inside_pdf = Path(env["HOME"]) / "inside.pdf"
+    inside_pdf.write_text("CALLER inside PDF fixture")
+    (caller / "linked.pdf").symlink_to(inside_pdf)
+    (caller / "outside.pdf").write_text("CALLER outside PDF fixture")
+    (server / "linked.pdf").write_text("SERVER PDF collision")
     headers = {"Authorization": "Bearer " + "f" * 43,
                "X-Genesis-Caller": json.dumps({"dispatched": True, "supervised": False,
                                               "origin": "external_untrusted"})}
@@ -169,6 +176,27 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             assert reply["result"]["structuredContent"]["source"] == actual_path
             assert json.loads(events.read_text().splitlines()[-1]) == {
                 "event": "distill", "text": "CALLER fixture", "source": actual_path}
+            for source, indexed in (("linked.pdf", True), ("outside.pdf", False)):
+                request = frame(source, "tools/call", name="knowledge_ingest_source",
+                                arguments={"source": source, "project_type": "synthetic"})
+                if era == "2025-06-18":
+                    request["params"].pop("_meta")
+                await send(frontend, request)
+                reply = await receive(frontend)
+                assert reply["id"] == source and not reply["result"].get("isError"), reply
+                result = reply["result"]["structuredContent"]
+                assert result["source"] == source and result["error"] is None
+                assert "tree_index_failed" not in result["quality_flags"]
+                expected_id = "pi-fixture" if indexed else None
+                assert result.get("tree_index_doc_id") == expected_id
+                assert ManifestManager(root=tmp_path / "manifest").get_tree_index_doc_id(source) == expected_id
+            uploads = [event for line in events.read_text().splitlines()
+                       if (event := json.loads(line))["event"] == "pageindex-submit"]
+            (upload,) = uploads
+            staged = Path(upload["path"])
+            assert staged.is_relative_to(staging) and staged.name == "linked.pdf"
+            assert upload["text"] == "CALLER inside PDF fixture"
+            assert not staged.parent.exists()
             (tmp_path / "path-refusals.json").write_text(json.dumps(refused, indent=2))
             frontend.stdin.close()
             assert await asyncio.wait_for(frontend.wait(), 30) == 0

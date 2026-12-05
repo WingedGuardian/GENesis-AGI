@@ -16,16 +16,94 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import logging
 import os
+import stat
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from typing import BinaryIO
+
+from genesis.util.tmp import big_tmp_dir
 
 logger = logging.getLogger(__name__)
 
 _INDICES_DIR = Path.home() / ".genesis" / "knowledge" / "indices"
+_COPY_CHUNK_BYTES = 1024 * 1024
+
+
+class TreeIndexInputUnavailable(ValueError):
+    """The optional ingest index has no verified local PDF to upload."""
+
+
+@contextmanager
+def _open_ingest_pdf(path: str) -> Iterator[tuple[BinaryIO, int]]:
+    """Open a regular PDF through the checked HOME directory."""
+    home = Path.home().resolve(strict=True)
+    try:
+        resolved = Path(os.path.realpath(path, strict=True))
+        relative = resolved.relative_to(home)
+        if not relative.parts:
+            raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME")
+
+        # Search permission is sufficient to open an explicitly named child.
+        directory_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+        dir_fd = os.open(home, directory_flags)
+        try:
+            for part in relative.parts[:-1]:
+                parent_fd = dir_fd
+                dir_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    except ValueError:
+        raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME") from None
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            raise
+        raise TreeIndexInputUnavailable("Tree indexing input is unavailable") from None
+
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or os.readlink(f"/proc/self/fd/{fd}") != str(resolved):
+            raise TreeIndexInputUnavailable("Tree indexing could not verify the opened file")
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            yield source, info.st_size
+    finally:
+        os.close(fd)
+
+
+def _copy_ingest_pdf(source: BinaryIO, target: BinaryIO, remaining: int) -> None:
+    while remaining:
+        chunk = source.read(min(remaining, _COPY_CHUNK_BYTES))
+        if not chunk:
+            raise TreeIndexInputUnavailable("Tree indexing input changed during staging")
+        target.write(chunk)
+        remaining -= len(chunk)
+    if source.read(1):
+        raise TreeIndexInputUnavailable("Tree indexing input changed during staging")
+
+
+def _submit_ingest_pdf(submit: Callable[[str], dict], path: str) -> dict:
+    # The worker owns the copy even if the awaiting coroutine is cancelled.
+    with ExitStack() as cleanup:
+        with _open_ingest_pdf(path) as (source, size):
+            directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="pageindex-", dir=big_tmp_dir()))
+            staged = Path(directory) / Path(path).name
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as target:
+                    _copy_ingest_pdf(source, target, size)
+            finally:
+                os.close(fd)
+        return submit(str(staged))
 
 
 class TreeIndexClient:
@@ -46,14 +124,19 @@ class TreeIndexClient:
         path: str,
         *,
         timeout_seconds: int = 300,
+        require_home: bool = False,
     ) -> str:
         """Upload a PDF and poll until processing completes.
 
-        Returns the doc_id on success.
+        Returns the doc_id on success. Automatic ingestion uses require_home
+        to upload a private copy of a verified file beneath HOME.
         Raises TimeoutError if processing doesn't complete within timeout.
         Raises RuntimeError if PageIndex reports processing failure.
         """
-        result = await asyncio.to_thread(self._client.submit_document, path)
+        submit = self._client.submit_document
+        if require_home:
+            submit = partial(_submit_ingest_pdf, submit)
+        result = await asyncio.to_thread(submit, path)
         doc_id = result.get("doc_id") or result.get("id")
         if not doc_id:
             raise RuntimeError(f"No doc_id in submit response: {result}")

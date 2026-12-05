@@ -65,6 +65,12 @@ file. This adds no persistent alias mapping or cache migration. Optional
 `read_path`/`read_directory` orchestrator arguments default to the existing
 ordinary behavior; ordinary callers omit them.
 
+Automatic PageIndex indexing stages a private copy of a verified regular PDF
+under the configured large-temp root. The existing HOME policy applies to the
+opened source. PageIndex receives the staged copy under the original filename,
+and the source identity remains the tree key. The submission worker removes the
+copy when the SDK call returns or raises. A stalled SDK call can retain its copy.
+
 The reserved `_meta["genesis/callerPath"]` hint is emitted only for rewritten
 source/directory arguments. The backend checks its exact shape and binding to
 the current argument. A missing optional hint on an absolute call is valid;

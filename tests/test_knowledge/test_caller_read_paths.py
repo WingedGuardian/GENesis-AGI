@@ -1,8 +1,10 @@
 """Read-location changes preserve ordinary manifest, cache and tree identities."""
 
 import hashlib
+import stat
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -107,24 +109,36 @@ async def test_omitted_keyword_retains_custom_processor_source(tmp_path, explici
     assert distill.await_args.args[0].source_path == ("identity.txt" if explicit else "processor-owned-origin")
 
 
-@pytest.mark.parametrize("location", ["inside", "outside", "escaping-link"])
+@pytest.mark.parametrize("location", [
+    "inside", "inside-link", "inside-search-only", "inside-verification-error", "outside", "escaping-link",
+])
 @pytest.mark.parametrize("explicit", [False, True], ids=["ordinary", "split-read"])
 async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeypatch, explicit, location):
     from genesis.knowledge import tree_index
 
     home = tmp_path / "home"
     home.mkdir()
+    scratch = tmp_path / "staging"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GENESIS_BIG_TMP", str(scratch))
     monkeypatch.setattr(tree_index, "_INDICES_DIR", tmp_path / "indices")
-    actual = (home if location == "inside" else tmp_path) / "read.pdf"
+    target = home if location.startswith("inside") else tmp_path
+    if location in {"inside-link", "inside-search-only"}:
+        target = home / "nested"
+        target.mkdir()
+    actual = target / "read.pdf"
     actual.write_text("CALLER PDF fixture")
-    if location == "escaping-link":
+    if location.endswith("-link"):
         (home / "read.pdf").symlink_to(actual)
         actual = home / "read.pdf"
     caller = actual.parent
     server = tmp_path / "server"
     server.mkdir()
     (server / "read.pdf").write_text("SERVER PDF collision")
+    if location == "inside-verification-error":
+        missing_proc_entry = Mock(side_effect=FileNotFoundError(2, "synthetic descriptor verification error"))
+        worker_os = SimpleNamespace(**{**vars(tree_index.os), "readlink": missing_proc_entry})
+        monkeypatch.setattr(tree_index, "os", worker_os)
 
     class PDF:
         async def process(self, source):
@@ -134,24 +148,47 @@ async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeyp
         def can_handle(self, source):
             return True
 
-    tree = type("SyntheticPageIndex", (), {
-        "upload_document": AsyncMock(return_value="pi-synthetic"),
-        "get_tree": AsyncMock(return_value={"result": []}),
-    })()
+    submissions = []
+
+    def submit_document(path):
+        file = Path(path).absolute()
+        submissions.append((file, file.read_bytes(), stat.S_IMODE(file.stat().st_mode)))
+        return {"doc_id": "pi-synthetic"}
+
+    sdk = SimpleNamespace(
+        submit_document=Mock(side_effect=submit_document),
+        get_document=Mock(return_value={"status": "completed"}),
+        get_tree=Mock(return_value={"result": []}),
+    )
+    tree = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
+    tree._client = sdk
     orch, manifest, _ = orchestrator(tmp_path, PDF(), extension=".pdf", tree=tree)
     monkeypatch.chdir(server if explicit else caller)
-    result = await orch.ingest_source("read.pdf", project_type="synthetic",
-                                      **({"read_path": str(actual)} if explicit else {}))
-    if location == "inside":
+    if location == "inside-search-only":
+        target.chmod(0o100)
+    try:
+        result = await orch.ingest_source("read.pdf", project_type="synthetic",
+                                          **({"read_path": str(actual)} if explicit else {}))
+    finally:
+        if location == "inside-search-only":
+            target.chmod(0o700)
+    if location in {"inside", "inside-link", "inside-search-only"}:
         assert result.tree_index_doc_id == "pi-synthetic"
-        tree.upload_document.assert_awaited_once_with(str(actual) if explicit else "read.pdf")
+        sdk.submit_document.assert_called_once()
+        (staged, data, mode), = submissions
+        assert staged.is_relative_to(scratch)
+        assert staged.name == "read.pdf"
+        assert data == b"CALLER PDF fixture"
+        assert mode == 0o600
+        assert not staged.parent.exists()
         assert tree_index.load_tree_index("read.pdf")["doc_id"] == "pi-synthetic"
         assert manifest.get_tree_index_doc_id("read.pdf") == "pi-synthetic"
         if explicit:
             assert tree_index.load_tree_index(str(actual)) is None
     else:
         assert result.tree_index_doc_id is None
-        tree.upload_document.assert_not_awaited()
+        assert ("tree_index_failed" in result.quality_flags) == (location == "inside-verification-error")
+        sdk.submit_document.assert_not_called()
 
 
 @pytest.mark.parametrize("link", [False, True], ids=["file", "symlink"])

@@ -606,6 +606,10 @@ non-regular input. The task cases cover required fields and failed home
 expansion in both protocol eras. Ordinary API tests
 cover cache states, copied originals, batch spelling/symlinks, tree keys/HOME
 guards and real PDF extraction with pool shutdown.
+The ingestion fixtures verify the actual PageIndex wrapper stages eligible
+documents and removes the copy after submission. The shared fixture exercises
+this through stdio and HTTP in both protocol eras. The worker checks cover
+refusal, copy failures, SDK failure and cancellation while submission settles.
 They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
 and a floor of 387 cases. Installation, collection, test or report-check failure
