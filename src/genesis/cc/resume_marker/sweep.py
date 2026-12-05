@@ -10,8 +10,8 @@ provably dead. Any doubt about liveness counts as live.
 A session whose transcript size, last-entry timestamp, judge prompts and
 charter/ledger are unchanged since its stored verdict is not judged again. A
 marked session gets one appended ``custom-title`` line, written only in ``live``
-mode, only after liveness, size, last entry and the open-ledger veto are checked
-again, and through the strip hook's
+mode, only after liveness, size, last entry and the charter/ledger hash are
+checked again, and through the strip hook's
 own ``title_line`` so the hook recognises it. The file's mtime is left as the
 append sets it: the picker orders by the last timestamped entry, and a title
 line has none (measured). The same pass re-applies the strip hook's rule to
@@ -35,7 +35,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from genesis.cc.resume_marker import config, judges, vetoes
+from genesis.cc.resume_marker import config, judges
 from genesis.db.crud import resume_marks, session_heartbeats
 from genesis.env import cc_project_dir, repo_root
 from genesis.util.proc_io import claude_pid_dead
@@ -292,9 +292,6 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
     """Append the ✓ title if nothing changed since judging. Returns what happened."""
     if await is_live(db, session_id, now=now):
         return "live"
-    ctx = await session_context(db, session_id)
-    if vetoes.veto(ctx["ledger"], None)[0]:
-        return "ledger_open"  # a row opened since judging; the next run re-judges it
     facts = await asyncio.to_thread(read_facts, path)
     if facts.marked:
         return "already_marked"
@@ -305,6 +302,13 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
         return "changed"
     if not facts.title:
         return "no_title"
+    # Bind the write to the stored verdict: another run (a manual one can overlap
+    # the morning job) may have stored a newer, non-MARK verdict since this one judged.
+    row = await resume_marks.get(db, session_id)
+    if row is None or row["verdict"] != judges.MARK:
+        return "not_mark"
+    if row.get("context_hash") != context_hash(await session_context(db, session_id)):
+        return "context_changed"  # the charter or ledger moved since judging; the next run re-judges it
     append_line(path, strip_hook().title_line(MARK + facts.title, session_id))
     await resume_marks.mark(db, session_id)
     return "marked"
@@ -497,8 +501,10 @@ async def _triage(db, sid, path, now, idle, phash, queues, limit) -> str | None:
             await resume_marks.mark(db, sid)  # the line landed; the run stopped before recording it
         to_strip.append((sid, path))
         return "marked"
-    if row and row.get("marked_at") and not row.get("stripped_seen_at"):
-        await resume_marks.record_stripped(db, sid)  # the strip hook took the mark off
+    # The strip hook took the mark off, provided the quick read found the latest
+    # title and it is unmarked; no title in the tail it reads proves nothing.
+    if row and row.get("marked_at") and not row.get("stripped_seen_at") and quick.custom_title:
+        await resume_marks.record_stripped(db, sid)
     age = idle_since(quick.last_entry_ts, now)
     if age is None:
         return "no_timestamp"

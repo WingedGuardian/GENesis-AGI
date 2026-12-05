@@ -1,0 +1,1 @@
+- Inbox evaluations no longer use Claude Code's built-in WebFetch while Genesis's own web_fetch is available; in background sessions it often took minutes per call and pushed evaluations into their timeout. It stays available when Genesis's tools fail to load.

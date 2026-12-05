@@ -98,6 +98,11 @@ def _eval_disallowed_tools() -> list[str]:
     servers wholesale (fail-closed): the judge then has no ``web_fetch`` and can
     fetch only with the built-in WebFetch, so a YouTube item reports the gap.
 
+    Otherwise the built-in WebFetch is denied too. Measured 2026-12-03 over 31
+    WebFetch calls in background sessions: median 126 s, 24 over a minute, against
+    a 2.9 s median for ``web_fetch`` over 472 calls. The evaluations that used it
+    ran to the timeout, so ``web_fetch`` is the judge's only fetcher while it has one.
+
     NOTE: the retained ``observation_write`` now STAMPS the session origin (WS-3):
     an eval-session write lands ``origin_class='external_untrusted'`` (like the
     procedural/knowledge writers). Two PRIVILEGED-WRITE consumers are now gated on
@@ -118,7 +123,15 @@ def _eval_disallowed_tools() -> list[str]:
     now passes. Wrapping them there is the tabled "external-origin observation
     content" follow-up.
     """
-    return SessionConfigBuilder().build_reflection_disallowed()
+    disallowed = SessionConfigBuilder().build_reflection_disallowed()
+    if not any(t in disallowed for t in _WEB_FETCH_DENIALS):
+        disallowed.append("WebFetch")
+    return disallowed
+
+
+# Entries that mean the judge has NO genesis web_fetch (the fail-closed denylist
+# denies the whole server). Only then does it keep the built-in WebFetch.
+_WEB_FETCH_DENIALS = ("mcp__genesis-health__web_fetch", "mcp__genesis-health__*")
 
 
 # URL extraction now lives in scanner.py (canonical). Kept as a module-level

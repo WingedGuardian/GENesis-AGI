@@ -11,8 +11,8 @@ Access posture (deliberate, see also `routes/outreach.py`): this is a plain
 LAN clients via the incus `0.0.0.0:5000 → 127.0.0.1:5000` proxy, which makes
 every request present as loopback (so an IP guard would be non-functional). No
 extra auth is added here: the operation is intrinsically **owner-approval-gated**
-— it sends an APPROVE/DENY prompt to the owner's own channel and only on an
-explicit APPROVE runs the host execute verb (which re-checks the guardian
+— it sends an Approve/Reject button prompt to the owner's Approvals topic and
+only on a tapped Approve runs the host execute verb (which re-checks the guardian
 due-diligence gate). A LAN caller can at worst prompt the owner; nothing mutates
 without the owner's reply.
 """
@@ -34,7 +34,7 @@ async def provision_grow_rpc():
     """Grow this VM's disk or RAM from the hypervisor — approval-gated.
 
     Body: {kind: "disk"|"memory", disk, gib, mib, timeout_seconds}. Blocks until
-    the owner replies APPROVE/DENY (or the timeout). Returns the coordinator dict.
+    the owner taps Approve/Reject (or the timeout). Returns the coordinator dict.
     """
     from genesis.outreach.rpc import grow_via_pipeline
     from genesis.runtime import GenesisRuntime
@@ -61,8 +61,8 @@ async def provision_grow_rpc():
 async def provision_vzdump_rpc():
     """Take a hypervisor backup (vzdump) — approval-gated, two-phase.
 
-    Body: {timeout_seconds, wall_seconds}. Blocks only for the APPROVE/DENY
-    reply + the start verb, then returns {stage: "started", upid}; a tracked
+    Body: {timeout_seconds, wall_seconds}. Blocks only for the Approve/Reject
+    tap + the start verb, then returns {stage: "started", upid}; a tracked
     background task on the runtime loop polls verification and messages the
     outcome. Same access posture as /provision/grow above: intrinsically
     owner-approval-gated; a LAN caller can at worst prompt the owner.
@@ -88,7 +88,7 @@ async def provision_vzdump_rpc():
 async def provision_disk_limits_rpc():
     """Set one Proxmox VM disk's IO limits (#5161), approval-gated.
 
-    Body: {disk, limits, timeout_seconds}. Blocks for the APPROVE/DENY reply and
+    Body: {disk, limits, timeout_seconds}. Blocks for the Approve/Reject tap and
     the host verb, then returns its outcome. Same access posture as
     /provision/grow above: intrinsically owner-approval-gated; a LAN caller can
     at worst prompt the owner.

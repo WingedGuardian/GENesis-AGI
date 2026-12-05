@@ -846,6 +846,20 @@ def _bare_decision(text: str) -> str | None:
     return scoped_decision(text)
 
 
+async def _try_button_only_reply_nudge(ctx: HandlerContext, msg, reply_to_id: str) -> bool:
+    """A quote-reply to a button-only prompt (a host-change approval) does not
+    answer it. Say so, and consume it rather than pass it to a conversation.
+    """
+    waiter = ctx.reply_waiter
+    if waiter is None or not waiter.is_button_only_message(msg.chat.id, reply_to_id):
+        return False
+    try:
+        await msg.reply_text("That request is answered only by its Approve or Reject button.")
+    except Exception:
+        log.debug("Failed to send button-only reply nudge", exc_info=True)
+    return True
+
+
 async def _try_bare_approval_resolution(
     ctx: HandlerContext,
     msg,
@@ -861,9 +875,10 @@ async def _try_bare_approval_resolution(
     This is the fix for the "I typed 'approve' and nothing happened
     because I didn't formally quote-reply" UX bug: in the Approvals
     topic, a bare 'approve' resolves the most recent pending request.
+
+    Exception: while a button-only ask (a host-change approval) waits, the
+    word is consumed with a "tap the button" reply and resolves nothing.
     """
-    if ctx.autonomous_cli_gate is None:
-        return False
     # Quote-replies NEVER take this path: the user pointed at a specific
     # message, so the reply-specific resolution (which resolves the QUOTED
     # request) must handle it. Without this guard, the widened matcher
@@ -905,6 +920,23 @@ async def _try_bare_approval_resolution(
         )
         return False
 
+    # A host-change ask in this topic answers only to its buttons. While one
+    # waits, a bare word here is ambiguous: it may be meant for that ask, and
+    # resolving the newest CLI request with it would approve something the
+    # owner did not point at. Say so and act on nothing; every CLI request
+    # has its own button.
+    if ctx.reply_waiter is not None and ctx.reply_waiter.button_only_pending():
+        try:
+            await msg.reply_text(
+                "A request in this topic is waiting for a button tap, so a typed "
+                "word does nothing here. Tap Approve or Reject on the message you mean.",
+            )
+        except Exception:
+            log.debug("Failed to send button-only nudge", exc_info=True)
+        return True
+
+    if ctx.autonomous_cli_gate is None:
+        return False
     try:
         resolved_id = await ctx.autonomous_cli_gate.resolve_most_recent_pending(
             decision=decision,
@@ -1432,6 +1464,9 @@ async def handle_text(ctx: HandlerContext, update: Update, context: ContextTypes
     if msg.reply_to_message:
         reply_to_id = str(msg.reply_to_message.message_id)
 
+        if await _try_button_only_reply_nudge(ctx, msg, reply_to_id):
+            return
+
         # Resolve autonomous CLI fallback approvals before generic reply waiters.
         if ctx.autonomous_cli_gate is not None:
             try:
@@ -1792,7 +1827,7 @@ async def handle_callback_query(
                     text=(
                         f"{original}\n\n<b>⏰ Prompt expired</b> — your "
                         f"“{decision_label.lower()}” was <b>not</b> recorded. "
-                        "Genesis will re-ask if this still needs a decision."
+                        "Request it again if it is still needed."
                     ),
                     parse_mode="HTML",
                 )

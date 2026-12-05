@@ -386,24 +386,31 @@ async def test_a_cached_mark_is_judged_again_when_the_ledger_reopens(db, folder,
     path = write(folder, sid, entries())
     await sweep_run(db, Router(), folder, settings, mode="dry")
     assert (await resume_marks.get(db, sid))["verdict"] == "MARK"
-    await _open_row(db, sid)  # another session opens an obligation; the transcript is unchanged
-    summary = await sweep_run(db, Router(), folder, settings)
-    assert summary["marked"] == 0 and "✓" not in path.read_text()
-    assert (await resume_marks.get(db, sid))["veto"] == "A"
+    # Another session opens a row; the transcript is unchanged. The judges see it.
+    await _open_row(db, sid)
+    router = Router(judge="NOT_DONE")
+    summary = await sweep_run(db, router, folder, settings)
+    assert router.calls and summary["marked"] == 0 and "✓" not in path.read_text()
+    row = await resume_marks.get(db, sid)
+    assert row["verdict"] == "NOT_DONE" and row["veto"] is None  # weighed, not vetoed
     await db.execute("UPDATE session_ledger SET status = 'done' WHERE session_id = ?", (sid,))
     await db.commit()
     summary = await sweep_run(db, Router(), folder, settings)  # closed: judged again, not cached
     assert summary["marked"] == 1 and "✓" in path.read_text()
 
 
-async def test_write_mark_refuses_a_session_with_an_open_ledger_row(db, folder):
+async def test_write_mark_refuses_when_the_ledger_changed_since_judging(db, folder):
     sid = SID + "71"
     path = write(folder, sid, entries())
     facts = sweep.read_facts(path)
     judged = {"size_at_judge": facts.size, "last_entry_ts_at_judge": facts.last_entry_ts}
+    await resume_marks.upsert_verdict(
+        db, session_id=sid, verdict="MARK", prompt_hash=sweep.prompt_hash(),
+        context_hash=sweep.context_hash(await sweep.session_context(db, sid)), **judged,
+    )  # fmt: skip
     await _open_row(db, sid, status="in_progress")
     before = path.read_bytes()
-    assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "ledger_open"
+    assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "context_changed"
     assert path.read_bytes() == before
 
 
@@ -455,3 +462,44 @@ async def test_a_session_that_always_fails_cannot_starve_the_rest(
         "verdict"
     ] == "NOT_DONE"  # reached despite the failure
     assert await resume_marks.get(db, bad) is None  # FAILED stays unstored and retryable
+async def test_a_session_whose_open_row_is_handed_off_can_be_marked(db, folder, settings):
+    # The judges weigh rows: one that tracks work another session owns does not
+    # keep a finished session unmarked (with both judges DONE/high and a CONFIRM).
+    sid = SID + "72"
+    path = write(folder, sid, entries())
+    await db.execute(
+        "INSERT INTO session_ledger (id, session_id, text, status, created_at, updated_at) "
+        "VALUES (?, ?, 'The closing session drives PR 123 to merge', 'open', ?, ?)",
+        (f"r-{sid}", sid, OLD, OLD),
+    )
+    await db.commit()
+    router = Router()
+    summary = await sweep_run(db, router, folder, settings)
+    assert router.calls and summary["marked"] == 1 and "✓" in path.read_text()
+
+
+async def test_no_title_in_the_quick_read_does_not_count_as_a_strip(db, folder, settings):
+    # A marked row whose transcript shows no title in the quick read's tail proves
+    # nothing about a strip, so stripped_seen_at stays empty.
+    sid = SID + "73"
+    write(folder, sid, entries())
+    await resume_marks.upsert_verdict(
+        db, session_id=sid, verdict="MARK", size_at_judge=1, last_entry_ts_at_judge=OLD
+    )
+    await resume_marks.mark(db, sid)
+    await sweep_run(db, Router(), folder, settings, mode="dry")
+    assert (await resume_marks.get(db, sid))["stripped_seen_at"] is None
+async def test_write_mark_refuses_when_another_run_stored_a_newer_verdict(db, folder):
+    # A manual run can overlap the morning job: if it stored NOT_DONE after this
+    # run judged MARK, the write must not happen.
+    sid = SID + "74"
+    path = write(folder, sid, entries())
+    facts = sweep.read_facts(path)
+    judged = {"size_at_judge": facts.size, "last_entry_ts_at_judge": facts.last_entry_ts}
+    await resume_marks.upsert_verdict(
+        db, session_id=sid, verdict="NOT_DONE", prompt_hash=sweep.prompt_hash(),
+        context_hash=sweep.context_hash(await sweep.session_context(db, sid)), **judged,
+    )  # fmt: skip
+    before = path.read_bytes()
+    assert await sweep.write_mark(db, path, sid, judged, now=NOW) == "not_mark"
+    assert path.read_bytes() == before
