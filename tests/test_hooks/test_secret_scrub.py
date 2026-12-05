@@ -9,6 +9,7 @@ telemetry is cheap, but redacting normal env vars / paths would gut the notes).
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1248,3 +1249,105 @@ class TestQuotedKeyCredentials:
     def test_joined_label_lookalikes_are_kept(self, key):
         text = '{"' + key + '": "v1"}'
         assert s.scrub(text) == text
+
+
+# "label is: value": the word "is" followed by a colon (issue #5322). Invented values.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the password is: hunter2here",
+        "password is : hunter2here",
+        "my pin is: 4821",
+        "the api key is: abcdefgh12345678",
+        "access token is:abcdefgh12345678",
+    ],
+)
+def test_label_is_colon_value_is_redacted(text):
+    out = s.scrub(text)
+    assert "[REDACTED]" in out and "hunter2here" not in out and "abcdefgh12345678" not in out
+    assert "4821" not in out
+
+
+@pytest.mark.parametrize("text", ["this is: fine", "the password policy is strict"])
+def test_prose_with_is_colon_is_kept(text):
+    assert s.scrub(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pin is: password: hunter2here",
+        "pin: password: hunter2here",
+        "pass is: pwd= hunter2here",
+        "password is= hunter2here",
+        "pin is: password is hunter2here",
+        "the secret key is: secret_access_key = hunter2hereAAAAAAAAAA",
+        "api key is: secret-access-key: hunter2hereAAAAAAAAAA",
+    ],
+)
+def test_a_label_is_never_taken_as_the_value_of_another(text):
+    out = s.scrub(text)
+    assert "hunter2here" not in out and "[REDACTED]" in out
+
+
+@pytest.mark.parametrize("text", ["password: pin=123", "password: password:abc"])
+def test_a_nested_label_with_a_short_value_stays_redacted(text):
+    # Taking the nested label into the value never redacts less than before.
+    assert s.scrub(text).endswith("[REDACTED]")
+
+
+def test_a_long_run_of_labels_stays_linear():
+    start = time.perf_counter()
+    s.scrub("pin is: " * 25_000)
+    s.scrub("api key is: " * 25_000)
+    assert time.perf_counter() - start < 5
+
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password: pin: pin: pin: pin: hunter2here",
+        "password: password: password: password: password: hunter2here",
+        "api key: password: hunter2here!rest",
+        "api key: password: hunter2@here",
+    ],
+)
+def test_every_link_of_a_label_chain_is_redacted(text):
+    out = s.scrub(text)
+    assert "hunter2" not in out and "rest" not in out and "here" not in out
+
+
+def test_a_long_joined_name_stays_linear():
+    start = time.perf_counter()
+    s.scrub("password: " + "pin_" * 25_000 + "x")
+    assert time.perf_counter() - start < 5
+
+
+
+# Redaction the ordered rules make because an earlier rule ran first (a placeholder
+# a later label can follow, a quote a header ate, a bracket count a header changed).
+# The "label is: value" spans are joined to the rules' own spans, never replace them.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AKIAABCDEFGHIJKLMNOPpassword=hunter2hereZZ",
+        "ASIAABCDEFGHIJKLMNOPpin=hunter2hereZZ",
+        '{"password": ["authorization: abc"],\n  "note": "hunter2hereZZ"\n}',
+        "'pwd': [Bearer x]y\nhunter2hereZZ\n]",
+        'pwd="ab authorization: x"y\nhunter2hereZZ\n"',
+        'API_KEY="ab cookie: x"y\nhunter2hereZZ\n"',
+        "pwd: password is\nabcdefgh/DB_PASSWORD=x;hunter2hereZZ",
+    ],
+)
+def test_what_the_ordered_rules_redact_is_never_lost(text):
+    assert "hunter2hereZZ" not in s.scrub(text)
+
+
+@pytest.mark.parametrize(
+    "unit", ["pin:", "pass=abcd&", "pin: ", "pin:'", "pin is: ", "api key is: ", "PASSWORD=abcdefg "]
+)
+def test_a_long_run_of_labels_is_linear_for_every_rule(unit):
+    start = time.perf_counter()
+    s.scrub(unit * (200_000 // len(unit)))
+    assert time.perf_counter() - start < 5
