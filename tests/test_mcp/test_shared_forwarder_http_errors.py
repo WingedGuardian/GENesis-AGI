@@ -16,6 +16,14 @@ from mcp.shared.inbound import decode_header_value
 from mcp_types import ErrorData, JSONRPCError, JSONRPCResponse
 
 from genesis.mcp.shared_client import _connection
+from genesis.mcp.shared_paths import FORWARDER_ENDPOINT
+
+
+def peer_settings():
+    return SimpleNamespace(
+        http=SimpleNamespace(service="health", url="http://127.0.0.1:1/mcp"),
+        shutdown_grace_s=.25,
+    )
 
 
 @asynccontextmanager
@@ -26,7 +34,7 @@ async def mock_peer(monkeypatch, backend):
         return actual_client(*args, **kwargs, transport=httpx2.MockTransport(backend))
 
     monkeypatch.setattr(_connection.httpx2, "AsyncClient", client)
-    settings = SimpleNamespace(http=SimpleNamespace(url="http://127.0.0.1:1/mcp"), shutdown_grace_s=.25)
+    settings = peer_settings()
     async with anyio.create_task_group() as owners:
         peer = _connection.RemotePeer(owners, settings, lambda: {"Authorization": "Bearer fixture"})
         try:
@@ -67,7 +75,7 @@ async def exchange(monkeypatch, response, method="tools/call"):
     ("tools/call", {"name": chr(0xD800)}),
 ])
 async def test_unrepresentable_request_headers_refuse_before_connecting(method, params):
-    peer = _connection.RemotePeer(None, None, None)
+    peer = _connection.RemotePeer(None, peer_settings(), None)
     with pytest.raises(MCPError) as caught:
         await peer.request(SimpleNamespace(request_id="original"), method, params)
     assert caught.value.code == -32600
@@ -89,14 +97,14 @@ async def test_initialize_rejects_version_that_later_headers_cannot_carry(monkey
 ])
 @pytest.mark.parametrize("name", ["ordinary", "café", "=?base64?YWJj?="])
 def test_name_headers_round_trip_through_sdk(method, key, name):
-    peer = _connection.RemotePeer(None, None, None)
+    peer = _connection.RemotePeer(None, peer_settings(), None)
     headers = peer._stamp(method, {key: name})
     assert headers["mcp-name"].isascii()
     assert decode_header_value(headers["mcp-name"]) == name
 
 
 async def test_initial_notification_is_recorded_only_after_dispatch(monkeypatch):
-    peer = _connection.RemotePeer(None, None, None)
+    peer = _connection.RemotePeer(None, peer_settings(), None)
 
     async def dispatch(*_):
         assert not peer.initialized
@@ -245,6 +253,7 @@ async def test_legacy_session_rechecks_before_the_next_tool(monkeypatch, canonic
     probe_entered = anyio.Event()
 
     async def backend(request):
+        assert request.url.path == FORWARDER_ENDPOINT
         session = request.headers.get("mcp-session-id")
         if request.method == "GET":
             assert request.headers["accept"] == "application/json"

@@ -6,8 +6,8 @@ existing shared service. It uses the same four service names and trusted
 Genesis service, runtime, provider or Qdrant client. Ordinary registrations,
 `adapter.argv`, the rollout ceiling and installed units stay unchanged.
 
-This is the transport increment. Caller-relative path integration, the complete
-local/shared tool union, bookmarks, payment ancestry and per-tool stage routing
+This is an explicit shared-only connection. The complete local/shared tool
+union, bookmarks, payment ancestry and per-tool stage routing
 remain required before it can replace a registration. The shared catalog
 deliberately excludes local tools. Native-client/provider qualification and
 matched memory measurements remain activation gates.
@@ -30,6 +30,68 @@ does not accept rollout stages or external-profile flags.
 The same exact shared-stack fence applies: FastMCP 4.1.4, MCP 2.3.0 and Uvicorn
 0.54.0. Ordinary floating dependencies remain supported by the ordinary stdio
 path; an unqualified explicit forwarder refuses before opening its transport.
+
+## Caller files and backend compatibility
+
+The trusted service URL still ends in `/mcp`. The forwarder derives `/mcp/v1`
+for every HTTP generation and cleanup request. Both routes use the same server,
+SDK session manager and limits. An older backend without the versioned endpoint
+refuses the connection before a tool runs; the frontend never downgrades or
+resends a tool call after rollback.
+
+Only immediate input-file fields are interpreted in the forwarder's cwd:
+
+| Tool | Field | Caller interpretation |
+|---|---|---|
+| `evo_run`, `experiment_run` | `golden_set_path` | Nonempty paths become absolute; empty keeps the managed default |
+| `skill_replay_run` | `suite_path` | Nonempty paths become absolute; empty keeps the managed default |
+| `task_submit` | `plan_path` | Validate required input first, then strip, expand `~` and make absolute; existing plan-root, content and intake checks remain |
+| `document_index` | `path` | Expand `~` and make absolute, including empty cwd input |
+| `document_query` | `path_or_doc_id` | Keep `pi-` IDs; otherwise expand `~` and make absolute |
+| `knowledge_ingest_source` | `source` | Keep URLs accepted by the existing processor registry; otherwise make the read path absolute |
+| `knowledge_ingest_batch` | `directory` | Make absolute, including empty cwd input |
+| `resume_review` | `resume_source` | Existing caller paths select file input; other strings select literal text |
+
+The golden/suite, ingestion and resume rules do not expand `~`. Absolute paths
+retain symlink spelling; the tool's existing resolver and guards remain in
+charge. Non-string arguments reach authoritative schema validation unchanged.
+Remote-repository paths, glob patterns, durable strategy/charter references and
+browser upload are outside this immediate shared-file mapping.
+
+Rewritten ingestion arguments carry request-local original identity metadata:
+cache keys, unit IDs, manifest sources and tree keys retain the supplied source
+or directory spelling, while extraction and uploads read the caller's absolute
+file. This adds no persistent alias mapping or cache migration. Optional
+`read_path`/`read_directory` orchestrator arguments default to the existing
+ordinary behavior; ordinary callers omit them.
+
+Automatic PageIndex indexing stages a private copy of a verified regular PDF
+under the configured large-temp root. The existing HOME policy applies to the
+opened source. PageIndex receives the staged copy under the original filename,
+and the source identity remains the tree key. The submission worker removes the
+copy when the SDK call returns or raises. A stalled SDK call can retain its copy.
+
+The reserved `_meta["genesis/callerPath"]` hint is emitted only for rewritten
+source/directory arguments. The backend checks its exact shape and binding to
+the current argument. A missing optional hint on an absolute call is valid;
+missing required request context or a malformed/misbound supplied hint refuses
+before the file/provider consumer. Scope resets on success, error and cancellation.
+
+The forwarder also reserves `_meta["genesis/callerFileIntent"]` on `/mcp/v1`.
+It carries the caller's file or text decision for resumes and reports a plan home
+expansion failure to `task_submit` without resolving the plan on the backend.
+If a selected resume file becomes unreadable, the backend returns a file error
+before review. Shared text reads check the opened file and run off the event
+loop. Shared PDFs get a regular-file check before parsing in the existing
+time-limited pool. The forwarder rejects malformed metadata before the SDK
+can normalize it.
+
+On the retained `/mcp` route, unambiguous absolute paths, URLs, IDs and managed
+defaults remain valid. Relative paths that would reach a file operation and
+relative resume strings are rejected. On `/mcp/v1`, unmarked relative resume
+strings remain text for compatibility. Marked text stays text even if an
+absolute-looking value names a file by the time it reaches the backend.
+Ordinary stdio keeps its existing file/text interpretation.
 
 ## Identity and credentials
 

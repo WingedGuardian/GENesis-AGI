@@ -1837,6 +1837,12 @@ other intake evidence retains its dated basis.
   contrast the intake bypass in entry 4. A distilled batch's credential units
   go through the credential chokepoint; its other units are stored as written
   (uploaded documents are not redacted, owner ruling 2026-11-23).
+  Scoped caller-file change: optional orchestrator read locations keep original
+  source/directory identities in manifest/cache/tree keys; actual file extraction,
+  original copies and PageIndex uploads use the read location. Omitted options
+  retain ordinary processor origins and traversal behavior. The existing HOME
+  guard applies to the actual tree-upload file. This stamp covers that path
+  contract; other intake mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1
   `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.
@@ -2099,9 +2105,15 @@ The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
 credentials and forwards shared-only RPC through the qualified SDK dispatcher.
 It preserves request IDs, reports uncertain outcomes without resending tools,
 retires failed generations for later requests and handles stdin EOF with
-cancellable pipe output. This remains inert groundwork: caller-path integration,
-the local/bookmark union, per-tool stages, native-client checks and matched
-measurements still gate registration changes. See
+cancellable pipe output. Its versioned `/mcp/v1` endpoint shares the same SDK
+manager and guards as `/mcp`; nine immediate file fields use caller-cwd
+interpretation, and ingestion keeps original cache/manifest identities while
+reading the caller file. The caller's resume file/text decision travels with
+the request. Task submission validates required input before path interpretation.
+Missing shared scope and invalid supplied hints refuse before file consumers.
+Ordinary stdio retains its defaults.
+This remains inert groundwork: the local/bookmark union, per-tool stages,
+native-client checks and matched measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
 
 The neural monitor includes the non-routing **Fallback** observation, and the

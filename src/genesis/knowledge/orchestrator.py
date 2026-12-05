@@ -13,13 +13,14 @@ import hashlib
 import json
 import logging
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
 from genesis.knowledge.manifest import ManifestManager
 from genesis.knowledge.processors.base import ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
+from genesis.knowledge.tree_index import TreeIndexInputUnavailable
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
 logger = logging.getLogger(__name__)
@@ -85,8 +86,10 @@ class KnowledgeOrchestrator:
         purpose: list[str] | None = None,
         user_context: str | None = None,
         on_chunk_done: typing.Callable | None = None,
+        read_path: str | None = None,
     ) -> IngestResult:
-        """Ingest a single source (file path or URL) into the knowledge base."""
+        """Ingest source identity, optionally reading its file from read_path."""
+        read_source = source if read_path is None else read_path
         # NB: dedup is content-hash based and runs AFTER extraction (the
         # "content-hash dedup gate" below). The old source-identity gate that lived
         # here was removed so a re-ingest with CHANGED content re-distills instead
@@ -104,7 +107,9 @@ class KnowledgeOrchestrator:
 
         # 3. Process
         try:
-            content = await processor.process(source)
+            content = await processor.process(read_source)
+            if read_path is not None:
+                content = replace(content, source_path=source)
         except Exception as exc:
             # Regression guard for the content-hash gate move: every re-ingest now
             # runs the processor BEFORE any dedup check. If a previously-cached
@@ -174,19 +179,11 @@ class KnowledgeOrchestrator:
 
         # 3b. Kick off tree indexing in parallel (if applicable)
         tree_task: asyncio.Task | None = None
-        source_resolved = None
-        if not source.startswith(("http://", "https://")):
-            candidate = Path(source).resolve()
-            # Path traversal guard: only allow files under $HOME
-            home = Path.home().resolve()
-            if candidate.is_relative_to(home):
-                source_resolved = candidate
         should_tree_index = (
             self._tree_index is not None
+            and not source.startswith(("http://", "https://"))
             and content.source_type == "pdf"
             and content.metadata.get("page_count", 0) >= self._tree_index_threshold
-            and source_resolved is not None
-            and source_resolved.exists()
         )
         if should_tree_index:
             # Bare create_task BY DESIGN (reflex A4 sweep, 2026-07-21): this
@@ -194,7 +191,7 @@ class KnowledgeOrchestrator:
             # cancelled+awaited on every error path, so exceptions propagate
             # to the caller — tracked_task would double-report them.
             tree_task = asyncio.create_task(
-                self._tree_index_source(source),
+                self._tree_index_source(source, **({"read_path": read_path} if read_path is not None else {})),
                 name=f"tree-index-{Path(source).name}",
             )
 
@@ -210,7 +207,7 @@ class KnowledgeOrchestrator:
 
             # 5. Optionally save original
             original_path = None
-            source_path = Path(source)
+            source_path = Path(read_source)
             if source_path.exists():
                 original_path = self._manifest.save_original(source, source_path)
 
@@ -241,10 +238,8 @@ class KnowledgeOrchestrator:
                 content_hash=content_hash,
             )
             # Still collect tree result if started
-            tree_doc_id = await self._collect_tree_result(tree_task, source)
             flags = ["no_units_extracted"]
-            if tree_task is not None and tree_doc_id is None:
-                flags.append("tree_index_failed")
+            tree_doc_id = await self._collect_tree_result(tree_task, source, flags)
             return IngestResult(
                 source=source,
                 source_type=content.source_type,
@@ -320,9 +315,7 @@ class KnowledgeOrchestrator:
             quality_flags.append("thin_extraction")
 
         # 9. Collect tree indexing result (if started)
-        tree_doc_id = await self._collect_tree_result(tree_task, source)
-        if tree_task is not None and tree_doc_id is None:
-            quality_flags.append("tree_index_failed")
+        tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)
 
         return IngestResult(
             source=source,
@@ -341,9 +334,10 @@ class KnowledgeOrchestrator:
         domain: str = "auto",
         purpose: list[str] | None = None,
         extensions: list[str] | None = None,
+        read_directory: str | None = None,
     ) -> list[IngestResult]:
-        """Batch-ingest all supported files from a directory."""
-        dir_path = Path(directory)
+        """Ingest directory identities, optionally reading a separate location."""
+        dir_path = Path(directory if read_directory is None else read_directory)
         if not dir_path.is_dir():
             return [
                 IngestResult(
@@ -367,10 +361,11 @@ class KnowledgeOrchestrator:
                 continue
 
             result = await self.ingest_source(
-                str(file_path),
+                str(file_path) if read_directory is None else str(Path(directory) / file_path.relative_to(dir_path)),
                 project_type=project_type,
                 domain=domain,
                 purpose=purpose,
+                **({"read_path": str(file_path)} if read_directory is not None else {}),
             )
             results.append(result)
 
@@ -380,6 +375,7 @@ class KnowledgeOrchestrator:
         self,
         tree_task: asyncio.Task | None,
         source: str,
+        flags: list[str],
     ) -> str | None:
         """Await a tree indexing task and update manifest on success.
 
@@ -391,23 +387,30 @@ class KnowledgeOrchestrator:
             doc_id = await tree_task
             if doc_id:
                 self._manifest.add_tree_index(source, doc_id=doc_id)
-            return doc_id
+        except TreeIndexInputUnavailable:
+            return None
         except Exception as exc:
             logger.warning(
                 "Tree indexing failed for %s (non-blocking): %s",
                 source,
                 exc,
             )
-            return None
+        else:
+            if doc_id is not None:
+                return doc_id
+        flags.append("tree_index_failed")
+        return None
 
-    async def _tree_index_source(self, source: str) -> str | None:
+    async def _tree_index_source(self, source: str, *, read_path: str | None = None) -> str | None:
         """Upload a document to PageIndex and save the tree index.
 
         Returns the doc_id on success, None on failure.
         """
         from genesis.knowledge.tree_index import save_tree_index
 
-        doc_id = await self._tree_index.upload_document(source)
+        doc_id = await self._tree_index.upload_document(
+            source if read_path is None else read_path, require_home=True,
+        )
         tree = await self._tree_index.get_tree(doc_id)
         save_tree_index(source, doc_id, tree)
         logger.info("Tree index built for %s (doc_id=%s)", source, doc_id)
