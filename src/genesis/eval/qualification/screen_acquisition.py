@@ -22,6 +22,7 @@ from . import (
     screen_prior,
     screen_probe_lineage,
     screen_progress,
+    screen_resume,
     study_report,
 )
 from .evidence import (
@@ -114,7 +115,7 @@ class SourceCensus:
 
 
 async def _acquire(plan, cohort, manifests, config, params, cases, baseline, generations,
-                  inherited, lock_keys, inputs, *, transport=None):
+                  inherited, lock_keys, inputs, *, transport=None, resume=None):
     root = Path(plan["root"])
     allowance = accounting.currency(plan["combined_allowance"])
     seen = set(generations)
@@ -138,7 +139,7 @@ async def _acquire(plan, cohort, manifests, config, params, cases, baseline, gen
                                 for a, m in manifests.items()}
                     decisions = {}
                     for alias, manifest in manifests.items():
-                        progress = screen_progress.ArmProgress(cohort, baseline, independent=plan["version"] == 2)
+                        progress = _progress(plan, alias, cohort, baseline, resume)
 
                         async def admission(_router, attempt, _info, *, alias=alias):
                             _check(inputs)
@@ -169,7 +170,15 @@ async def _acquire(plan, cohort, manifests, config, params, cases, baseline, gen
                     raise
 
         return await report(plan, cohort, manifests, config, params, cases, baseline,
-                            generations, inherited, inputs)
+                            generations, inherited, inputs, resume=resume)
+
+
+def _progress(plan, alias, cohort, baseline, resume):
+    if resume is not None:
+        return resume.fresh(alias)
+    if plan.get("version") == 3:
+        raise Incomplete("judge screen continuation requires verified predecessor progress")
+    return screen_progress.ArmProgress(cohort, baseline, independent=plan.get("version") == 2)
 
 
 def _measure(view, verified):
@@ -226,7 +235,7 @@ async def _report_arm(view, state, adapter, progress, cases, conflicts):
 
 
 async def report(plan, cohort, manifests, config, params, cases, baseline, generations, inherited, inputs,
-                 *, expense_attachments=None):
+                 *, expense_attachments=None, resume=None):
     """A completed verdict must be reproducible from closed private journals."""
     root = Path(plan["root"])
     generations = set(generations)
@@ -234,6 +243,8 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
         return {"status": "incomplete", "closure": "unstarted"}
     result = {"status": "incomplete", "scope": "diagnostic judge screen", "baseline_cases": len(baseline),
               "inherited_settled_plus_reserved": str(inherited)}
+    if resume is not None:
+        result["continuation"] = resume.evidence()
     try:
         check_directory(root)
         with closing(execution.Input(root / "answers.jsonl", decode=bytes)) as stamp:
@@ -278,14 +289,14 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
         decisions, arms = {}, {}
         for alias, view in views.items():
             state = states[alias]
-            if not any(row["dispatched"] for row in state.attempts.values()):
+            if resume is None and not any(row["dispatched"] for row in state.attempts.values()):
                 arms[alias] = {"attempts": 0, "eligible_prefix": 0}
                 continue
             try:
                 # Replay verifies individual rows so later failures cannot hide earlier answers.
                 read = SimpleNamespace(state=state, attempt=state.attempts.__getitem__, ready=lambda: None)
                 adapter = pinned.PinnedRouter(read, alias=alias, params=params[alias], config=config, dispatch=False)
-                progress = screen_progress.ArmProgress(cohort, baseline, independent=plan.get("version") == 2)
+                progress = _progress(plan, alias, cohort, baseline, resume)
                 measurements, verdict = await _report_arm(view, state, adapter, progress, cases, conflicts)
                 arms[alias] = {**measurements, "replayed_prefix": verdict}
                 if (measurements["attempts"] == measurements["eligible_prefix"]
@@ -330,7 +341,8 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
         except (ValueError, OSError, KeyError, TypeError):
             return {**result, "closure": "unverified"}
     outcomes = {v["outcome"] for v in decisions.values()}
-    status = "incomplete" if "invalid_grade" in outcomes else "pass" if "survives" in outcomes else "fail"
+    status = ("incomplete" if outcomes & {"incomplete", "invalid_grade"}
+              else "pass" if "survives" in outcomes else "fail")
     return {**result, "status": status, "closure": "verified", "models": decisions}
 
 
@@ -377,7 +389,7 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
         index = {(name, c["id"]): c for name in screen.CONTRACTS for c in cases[name]}
         baseline, generations, stamps, inherited = await screen_history.read(plan, cohort, index, stack)
         inputs.extend(stamps)
-        if plan["version"] == 2:
+        if plan["version"] >= 2:
             screen_progress.require_improvement_headroom(cohort, baseline)
             inherited = accounting.total([inherited, screen_prior.read(plan, cohort, generations, stack, inputs)])
         inputs.extend(continuation.source_inputs(checked, options))
@@ -387,19 +399,30 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
                       for name, sha in plan["source"]["runner_sources"].items())
         allocation = accounting.total(accounting.currency(r["max_charge"])
                                       for m in manifests.values() for r in m["attempts"])
+        resume = None
+        if plan["version"] == 3:
+            resume, archive = await screen_resume.prepare(
+                plan, cohort, manifests, index, baseline, config, params, generations, stack)
+            inputs.append(archive)
+            inherited = accounting.total([inherited, archive.charges_and_reserves])
+            generations = archive.generations
+            allocation = resume.allocation
         if command != "screen-report":
             fund(accounting.currency(plan["combined_allowance"]), inherited, allocation)
         _check(inputs, final=True)
         if command == "screen-plan-check":
             root = Path(plan["root"])
-            return {"status": "incomplete" if root.exists() or root.is_symlink() else "pass",
-                    "scope": "offline judge screen plan admission", "plan_sha256": digest(plan),
-                    "max_new_attempts": screen_plan.MAX_NEW_ATTEMPTS,
-                    "unverified_gateway_receipts": sorted(missing_receipts),
-                    "new_allocation": str(allocation), "history_liability": str(inherited)}
+            result = {"status": "incomplete" if root.exists() or root.is_symlink() else "pass",
+                      "scope": "offline judge screen plan admission", "plan_sha256": digest(plan),
+                      "max_new_attempts": plan["max_new_attempts"],
+                      "unverified_gateway_receipts": sorted(missing_receipts),
+                      "new_allocation": str(allocation), "history_liability": str(inherited)}
+            if resume is not None:
+                result["continuation"] = resume.evidence()
+            return result
         if consent:
             return await _acquire(plan, cohort, manifests, config, params, index, baseline, generations,
-                          inherited, keys, inputs, transport=transport)
+                          inherited, keys, inputs, transport=transport, resume=resume)
         attachments = None
         if expense_attachments_path is not None:
             try:
@@ -409,4 +432,4 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
             else:
                 stack.callback(attachments.close)
         return await report(plan, cohort, manifests, config, params, index, baseline, generations, inherited,
-                            inputs, expense_attachments=attachments)
+                            inputs, expense_attachments=attachments, resume=resume)
