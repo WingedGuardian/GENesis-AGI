@@ -10,6 +10,7 @@ import asyncio
 import html
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
@@ -399,10 +400,11 @@ class TelegramAlertChannel(AlertChannel):
         test pins this value.
 
         A tap counts only on the gate message's own button, in the configured
-        chat. It is answered ("Received") after the keyword is decided, in a
-        call that cannot raise: a stale tap's answer often fails, and with no
-        offset the same update returns every poll, so a failure that lost the
-        keyword would leave the gate unanswerable.
+        chat. It is answered ("Received") on a separate thread, in a call that
+        cannot raise, so the acknowledgement neither delays the keyword (a tap
+        just before a deadline stays on time) nor can lose it (a stale tap's
+        answer often fails, and with no offset the same update returns every
+        poll, so a lost keyword would leave the gate unanswerable).
 
         Returns:
             - the matched keyword (uppercased) if a tap or reply matches,
@@ -443,10 +445,15 @@ class TelegramAlertChannel(AlertChannel):
                 if tap is not None:
                     keyword, query_id = tap
                     if query_id:
-                        self._api_call(
-                            "answerCallbackQuery",
-                            {"callback_query_id": query_id, "text": "Received"},
-                        )
+                        # Off the answer path: the acknowledgement is cosmetic
+                        # and can take up to the socket timeout, which must
+                        # never turn a tap made before a deadline into a late one.
+                        threading.Thread(
+                            target=self._api_call,
+                            args=("answerCallbackQuery",
+                                  {"callback_query_id": query_id, "text": "Received"}),
+                            daemon=True,
+                        ).start()
                     return keyword
                 message = update.get("message")
                 if not isinstance(message, dict):

@@ -471,6 +471,16 @@ def _tap(message_id: int, data: str, chat: dict | None = None, query_id: str = "
     }}
 
 
+class _InlineThread:
+    """Runs a side call's thread target at start(), so a test sees it deterministically."""
+
+    def __init__(self, target, args=(), daemon=None):
+        self._target, self._args = target, args
+
+    def start(self):
+        self._target(*self._args)
+
+
 class TestTelegramGateButtons:
     """Approve/Deny buttons on a gate: a tap on the gate's own button, in the
     configured chat, answers it; the typed reply stays a backup route."""
@@ -489,7 +499,10 @@ class TestTelegramGateButtons:
                 return _urlopen_returning({"ok": True, "result": updates})
             return _urlopen_returning({"ok": True, "result": True})
 
-        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+        with (
+            patch.object(urllib.request, "urlopen", side_effect=_fake),
+            patch("genesis.guardian.alert.telegram.threading.Thread", _InlineThread),
+        ):
             kw = channel._poll_for_keyword_sync(100, keywords)
         return kw, calls
 
@@ -543,8 +556,32 @@ class TestTelegramGateButtons:
                 return _urlopen_returning({"ok": True, "result": [_tap(100, "guardian:APPROVE")]})
             raise urllib.error.HTTPError(req.full_url, 400, "query is too old", {}, None)
 
-        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+        with (
+            patch.object(urllib.request, "urlopen", side_effect=_fake),
+            patch("genesis.guardian.alert.telegram.threading.Thread", _InlineThread),
+        ):
             assert channel._poll_for_keyword_sync(100, frozenset({"APPROVE"})) == "APPROVE"
+
+    def test_a_slow_tap_answer_never_delays_the_keyword(self, channel) -> None:
+        """The acknowledgement runs off the answer path: a tap made just before
+        a gate's deadline must not become late while it waits on Telegram."""
+        import threading
+        import time
+
+        release = threading.Event()
+
+        def _fake(req, timeout=None):
+            if req.full_url.endswith("/getUpdates"):
+                return _urlopen_returning({"ok": True, "result": [_tap(100, "guardian:APPROVE")]})
+            release.wait(5)  # a slow answerCallbackQuery
+            return _urlopen_returning({"ok": True, "result": True})
+
+        with patch.object(urllib.request, "urlopen", side_effect=_fake):
+            start = time.monotonic()
+            kw = channel._poll_for_keyword_sync(100, frozenset({"APPROVE"}))
+            elapsed = time.monotonic() - start
+            release.set()
+        assert kw == "APPROVE" and elapsed < 1.0
 
     def test_an_at_name_chat_matches_by_username(self) -> None:
         channel = TelegramAlertChannel(bot_token="t", chat_id="@OpsChat")

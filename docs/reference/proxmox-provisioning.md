@@ -34,7 +34,7 @@ Any other driver (e.g. `dir`) is refused without touching anything.
   every capacity read; a **provision** token (write, scoped to *this VM's*
   disk + memory config only) does the two mutating calls. Reads can never
   write; the provision token can't touch any other VM or power state.
-- **Every mutation is approval-gated** (while Genesis is up: Approve/Reject buttons in the Telegram Approvals topic, answered only by a tap; while it is down: a typed APPROVE/DENY reply to the guardian) and
+- **Every mutation is approval-gated** (while Genesis is up: Approve/Reject buttons in the Telegram Approvals topic, answered only by a tap; while it is down: the guardian's own Approve/Deny buttons, or a typed APPROVE/DENY reply to its message) and
   **rate-capped** (`max_actions_per_week`, counting executed mutations).
 - **Never-raise contract.** Adapter methods return typed failure forms, never
   raise — a provisioning bug cannot crash the guardian tick.
