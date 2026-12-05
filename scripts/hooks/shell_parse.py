@@ -4097,9 +4097,10 @@ def _coproc_body(argv: list[str]) -> list[str]:
     return body
 
 
-#: More launcher payloads than this in ONE segment sets the parse's bound flag
-#: (a loud blind spot) instead of opening any of them. A count bound only; the
-#: real cost bound is the shared work budget each payload is charged to.
+#: More launcher payloads than this in ONE segment: none is opened, and all are
+#: dropped (kept unread on `Segment.dropped`), never blinding the command.
+#: A count bound only; the real cost bound is the carried-work budget, separate
+#: from the substitution budget, that every payload's subtree runs on.
 LAUNCHER_PAYLOAD_LIMIT = 16
 #: The smallest payload work budget, in characters. Reading 4 KiB of payload costs
 #: milliseconds; the budget exists for the length cap (49 KiB), not short commands.
