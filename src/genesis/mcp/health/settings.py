@@ -1287,10 +1287,29 @@ def _validate_surplus(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_ego(changes: dict, *, overlay_after_write: dict | None = None) -> list[str]:
+def _validate_ego(changes: dict) -> list[str]:
     from genesis.ego.config import validate_ego_config
 
-    return validate_ego_config(changes, overlay_after_write=overlay_after_write)
+    return validate_ego_config(changes)
+
+
+def _prepare_ego_settings_write(changes: dict) -> tuple[dict, dict, list[str]]:
+    """Read strict inputs once and validate the same overlay the caller writes."""
+    from genesis._config_overlay import ConfigOverlayError
+    from genesis.ego.config import (
+        load_ego_settings_base,
+        load_ego_settings_overlay,
+        validate_ego_config,
+    )
+
+    try:
+        base = load_ego_settings_base()
+        overlay = load_ego_settings_overlay(strict=True)
+    except (OSError, ValueError, yaml.YAMLError, ConfigOverlayError):
+        return {}, {}, ["Cannot update Ego settings until the base and active overlay are readable mappings"]
+    proposed = _deep_merge(overlay, changes)
+    effective = _deep_merge(base, proposed)
+    return base, proposed, validate_ego_config(changes, effective_after_write=effective)
 
 
 def _validate_channels(changes: dict) -> list[str]:
@@ -2557,14 +2576,11 @@ async def _impl_settings_update(
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    # Ego validation needs the same prospective overlay that will be written.
-    ego_overlay = (
-        _deep_merge(_load_yaml_local(entry.config_filename), changes) if domain == "ego" else None
-    )
-    validator = _DOMAIN_VALIDATORS.get(domain)
-    if ego_overlay is not None:
-        errors = _validate_ego(changes, overlay_after_write=ego_overlay)
+    ego_base = ego_overlay = None
+    if domain == "ego":
+        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
     else:
+        validator = _DOMAIN_VALIDATORS.get(domain)
         errors = validator(changes) if validator else []
     if errors:
         return {
@@ -2591,7 +2607,7 @@ async def _impl_settings_update(
 
     if dry_run:
         # Show what the full merged config would look like
-        base = _load_yaml(entry.config_filename)
+        base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
         return {
             "domain": domain,
             "status": "dry_run_ok",

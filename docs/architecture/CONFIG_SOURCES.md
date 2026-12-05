@@ -188,7 +188,8 @@ the domain's `needs_restart` flag is the stated contract.
   The runtime and both settings surfaces use the overlay selected for that
   base, so a save cannot activate a repo-local value the Ego was ignoring.
   The dashboard saves continuous-window keys only when they were edited, and
-  unattended MCP callers cannot write those keys.
+  unattended MCP callers cannot write those keys. Both settings writers reject
+  unreadable or non-mapping Ego inputs before replacing an overlay.
 - **Backup:** `scripts/backup.sh` §6g encrypts every file in `~/.genesis/config/`
   (except `genesis.yaml`, which §8 covers) and `scripts/restore.sh` §4e puts them
   back; the repo-sibling `config/*.local.yaml` overlays are §6 / restore §6.
