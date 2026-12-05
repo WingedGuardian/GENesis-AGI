@@ -83,7 +83,9 @@ def _transcript(tmp_path, records):
             "isSidechain": False,
             "message": {
                 "role": "assistant",
-                "content": [{"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {}}],
+                "content": [
+                    {"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {}}
+                ],
             },
         }
         lines.append(json.dumps(call, separators=(",", ":")))
@@ -96,6 +98,9 @@ def _transcript(tmp_path, records):
 def _run(payload, db, *, dispatched=False):
     env = {k: v for k, v in os.environ.items() if k != "GENESIS_CC_SESSION"}
     env["GENESIS_DB_PATH"] = str(db)
+    # The real hook would start the judge worker, which calls a hosted model:
+    # never from a test. The spawn has its own tests below, with Popen stubbed.
+    env["GENESIS_RULING_JUDGE_DISABLED"] = "1"
     if dispatched:
         env["GENESIS_CC_SESSION"] = "1"
     stdin = payload if isinstance(payload, str) else json.dumps(payload)
@@ -191,6 +196,64 @@ def test_the_hook_is_on_the_review_hook_surface():
         if isinstance(node, ast.Assign) and any(
             isinstance(t, ast.Name) and t.id == "HOOK_SURFACE_FILES" for t in node.targets
         ):
-            names = {c.value for c in ast.walk(node.value) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+            names = {
+                c.value
+                for c in ast.walk(node.value)
+                if isinstance(c, ast.Constant) and isinstance(c.value, str)
+            }
     assert names, "HOOK_SURFACE_FILES not found: this test would pass vacuously"
     assert "scripts/structured_answer_capture.py" in names
+
+
+@pytest.fixture
+def spawner(tmp_path, monkeypatch):
+    """The hook loaded in-process with its stamp and log under tmp_path and Popen recorded."""
+    hook = private_module("structured_answer_capture_spawn", HOOK)
+    monkeypatch.setattr(hook, "_JUDGE_STAMP", tmp_path / "sa" / "ruling_judge.stamp")
+    monkeypatch.setattr(hook, "_JUDGE_ERR_LOG", tmp_path / "sa" / "ruling_judge_err.log")
+    monkeypatch.delenv("GENESIS_RULING_JUDGE_DISABLED", raising=False)
+    calls = []
+    monkeypatch.setattr(hook.subprocess, "Popen", lambda argv, **kw: calls.append((argv, kw)))
+    return hook, calls
+
+
+def test_the_judge_starts_at_most_once_per_interval(spawner):
+    hook, calls = spawner
+    assert hook.spawn_judge(now=10_000.0) is True
+    assert hook.spawn_judge(now=10_000.0 + hook.SPAWN_INTERVAL_S - 1) is False
+    assert hook.spawn_judge(now=10_000.0 + hook.SPAWN_INTERVAL_S + 1) is True
+    assert len(calls) == 2
+    argv, kw = calls[0]
+    assert argv[1].endswith("ruling_judge_worker.py") and argv[2] == "--db-path"
+    assert kw["start_new_session"] is True and kw["stdout"] is hook.subprocess.DEVNULL
+
+
+def test_the_kill_switch_stops_the_spawn(spawner, monkeypatch):
+    hook, calls = spawner
+    monkeypatch.setenv("GENESIS_RULING_JUDGE_DISABLED", "1")
+    assert hook.spawn_judge(now=10_000.0) is False and calls == []
+
+
+def test_a_failed_spawn_never_raises(spawner, monkeypatch, capsys):
+    hook, _ = spawner
+
+    def boom(*_a, **_k):
+        raise OSError("no fork")
+
+    monkeypatch.setattr(hook.subprocess, "Popen", boom)
+    assert hook.spawn_judge(now=10_000.0) is False
+    assert "judge not started" in capsys.readouterr().err
+
+
+def test_main_spawns_after_capture_even_when_capture_fails(spawner, monkeypatch):
+    hook, calls = spawner
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setattr(hook.sys, "stdin", __import__("io").StringIO("not json"))
+    assert hook.main() == 0 and len(calls) == 1
+
+
+def test_a_stamp_from_the_future_does_not_block_the_judge(spawner):
+    hook, calls = spawner
+    assert hook.spawn_judge(now=50_000.0) is True
+    assert hook.spawn_judge(now=40_000.0) is True  # the clock went back: stamp is in the future
+    assert len(calls) == 2

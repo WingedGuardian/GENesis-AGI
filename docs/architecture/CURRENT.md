@@ -681,7 +681,8 @@ agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
 **Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
-once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+in Claude Code sessions started after the deploy, since Claude Code reads its hooks
+at session start, and once the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
 dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
 runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
@@ -702,6 +703,30 @@ from past transcripts (dry run by default; `--apply` refused unless the known
 values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
 questions in 14 days on a live install), so no prune: the rows are the history a
 judge and a lapse job read.
+
+**Ruling judge, SHADOW (2026-12-03, memory spec PR 3a-2)** — wired (live in
+sessions started after the deploy, once the server has created
+`ruling_verdicts`). After its capture, `structured_answer_capture.py` starts
+`scripts/ruling_judge_worker.py` detached, rate-limited across the machine by a
+stamp under `~/.genesis/session_awareness/`; the worker runs
+`genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
+dispatched sessions. Each run scrubs every candidate through one fail-closed
+egress function (known secret values, then the text in canonical form with
+invisible characters removed and look-alikes folded, the shared credential
+scrubber, whole-component location and email placeholders backed by a final scan
+of the same table plus anchors it must always consume, and a credential scan; a
+location shape the table lacks entirely is not caught; a change to any egress
+source file re-checks withheld rows; nothing is sent when the known values or the scrubber fail to load, a row
+with any other finding is stored `skipped_secret`, and text that cannot be encoded
+is never sent), asks
+the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the
+shared headless runner) for a one-sentence restatement that must not copy the
+owner's free text. Verdicts go to `ruling_verdicts` (one row per source item,
+per-stage state, attempts, `judge_version`; SQL in `db/crud/ruling_verdicts.py`); answers are stored as they land, and a provider-wide fault never uses an
+attempt. Batch sizes and limits live in the module docstring. Nothing reads
+verdicts as rulings; per-anchor scope stays `not_run` until PR 3a-3. Levers:
+`config/ruling_judge.yaml` (`mode: off | shadow`) and
+`GENESIS_RULING_JUDGE_DISABLED=1`.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis

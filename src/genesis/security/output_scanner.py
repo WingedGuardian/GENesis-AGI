@@ -36,6 +36,7 @@ Stated residuals. Content that passes is not proven clean:
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 import unicodedata
@@ -368,6 +369,113 @@ def redact_credentials(content: str) -> tuple[str, list[str]]:
             if count:
                 found.append(name)
     return content, found
+
+
+# Wider than the location detectors above, for text leaving this machine: a user
+# directory keeps no part of its user name; private addresses beyond RFC 1918
+# (loopback, link-local, carrier-grade NAT as used by Tailscale, IPv6
+# unique-local) and private-network names (.ts.net, .local, .internal,
+# .home.arpa, .lan) are replaced too, as are email addresses. Names and IPv6 are
+# matched case-insensitively. The detectors above keep their own (narrower)
+# shapes, which other callers rely on.
+# A user directory is taken whole, up to the next separator or the end of the
+# line, so a name with spaces or quotes leaves nothing behind (a bare path in prose
+# loses the rest of its line). Email and host patterns are left-anchored, which
+# keeps them linear on long dotted runs.
+_LEAVING_LOCATIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "email",
+        re.compile(
+            r"(?i)(?:(?<![\w.'+-])[\w.'+-]+|\"[^\"\r\n]{1,64}\")@"
+            r"(?:(?:[\w-]+(?:\.[\w-]+)+|localhost)\b|\[[^\]\s]{1,64}\])"
+        ),
+    ),
+    ("home_path", re.compile(r"(?:/home/|/Users/)[^/\r\n]*|/root\b|~/\.genesis\b")),
+    ("home_path", re.compile(r"(?<![\w~])~[A-Za-z_][\w.-]{0,31}(?=/)")),
+    ("home_path", re.compile(r"(?i)[a-z]:\\+Users\\+[^\\\r\n]+")),
+    (
+        "private_host",
+        re.compile(
+            r"(?i)(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|internal|home\.arpa|lan)\b"
+        ),
+    ),
+    ("private_ip", re.compile(r"\b127\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
+    ("private_ip", re.compile(r"\b169\.254\.\d{1,3}\.\d{1,3}\b")),
+    ("private_ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    # Bounded to an address's length, so a long run of prefixes stays linear.
+    ("private_ip", re.compile(r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f]{0,4}:[0-9a-f:]{0,32}(?![\w:])")),
+    ("private_ip", re.compile(r"(?i)\bfe[89ab][0-9a-f]:[0-9a-f]{0,4}:[0-9a-f:]{0,32}(?![\w:])")),
+    ("private_ip", re.compile(r"(?<![\w:])::1(?![\w:])")),
+)
+# Independent of the table above: anchors that should never survive its redaction.
+# A table edit that stops consuming one of them withholds instead of leaking.
+_LEAVING_TELLS = re.compile(
+    r"/home/|/Users/|(?i:[a-z]:\\+users\\+)|(?i:\bf[cd][0-9a-f]{2}:|\bfe[89ab][0-9a-f]:)"
+)
+
+
+# Escaped spellings a reader decodes on sight: JSON/Python backslash escapes and
+# percent-encoded ASCII. HTML character references go through ``html.unescape``.
+_BACKSLASH_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(/))")
+_PERCENT_ASCII = re.compile(r"%([0-7][0-9a-fA-F])")
+
+
+def _unescape_once(content: str) -> str:
+    def backslash(m: re.Match[str]) -> str:
+        if m.group(3):
+            return "/"
+        code = int(m.group(1) or m.group(2), 16)
+        # A lone surrogate cannot be encoded: leave its spelling as written.
+        return m.group(0) if 0xD800 <= code <= 0xDFFF else chr(code)
+
+    content = _BACKSLASH_ESCAPE.sub(backslash, content)
+    content = _PERCENT_ASCII.sub(lambda m: chr(int(m.group(1), 16)), content)
+    return html.unescape(content)
+
+
+def decoded_text(content: str) -> str:
+    """``content`` with escaped spellings decoded (JSON ``\\uXXXX``, ``\\xXX`` and
+    ``\\/``, HTML character references, percent-encoded ASCII), up to three layers
+    deep. Invisible characters are kept, so a caller can still see what they split."""
+    for _ in range(3):
+        decoded = _unescape_once(content)
+        if decoded == content:
+            break
+        content = decoded
+    return content
+
+
+def canonical_text(content: str) -> str:
+    """``content`` as a reader would see it: ``decoded_text``, then Unicode
+    control and format characters removed (LF and TAB kept) and NFKC applied. A
+    caller that needs a fixed point checks ``canonical_text(x) == x`` on the
+    result: deeper encodings, or escapes split by an invisible or fullwidth
+    character, change again on a second pass."""
+    return unicodedata.normalize("NFKC", _invisible_replaced(decoded_text(content), ""))
+
+
+def redact_locations(content: str) -> str:
+    """Replace private locations and email addresses with ``[location:<kind>]``,
+    for text headed off this machine: every ``LOCATION_FINDINGS`` shape plus the
+    wider ``_LEAVING_LOCATIONS`` set."""
+    for name, pattern in _LEAVING_LOCATIONS:
+        content = pattern.sub(f"[location:{name}]", content)
+    for name in sorted(LOCATION_FINDINGS):
+        content = _DETECTORS[name].sub(f"[location:{name}]", content)
+    return content
+
+
+def scan_leaving(content: str) -> set[str]:
+    """The ``_LEAVING_LOCATIONS`` kinds still present in ``content``, in the same
+    two control-normalised views ``scan_outbound_normalised`` uses, plus
+    ``location_tell`` when an anchor the table should always consume survives.
+    The table half only finds a shape the table knows; a shape it lacks entirely
+    (a dotless user@host such as ``user@buildbox``) is not seen by either."""
+    views = {content, _invisible_replaced(content, ""), _invisible_replaced(content, " ")}
+    found = {name for name, pattern in _LEAVING_LOCATIONS for v in views if pattern.search(v)}
+    if any(_LEAVING_TELLS.search(v) for v in views):
+        found.add("location_tell")
+    return found
 
 
 def _cut_assignments(content: str) -> tuple[str, list[str]]:
