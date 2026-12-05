@@ -1067,6 +1067,131 @@ async def test_submit_raw_and_wait_with_key_still_resolves(config):
     assert reply == "go"
 
 
+def _button_only_pipeline():
+    from genesis.outreach.reply_waiter import ReplyWaiter
+
+    pipeline = OutreachPipeline.__new__(OutreachPipeline)
+    pipeline._reply_waiter = ReplyWaiter()
+    pipeline._inflight_awaited = set()
+    pipeline.submit_raw = AsyncMock(return_value=_delivered_result())
+    return pipeline
+
+
+@pytest.mark.asyncio
+async def test_button_only_wait_ignores_typed_and_quoted_replies(config):
+    """Host-change approvals: no text in the topic, and no quote-reply to the
+    message (its delivery id), may resolve a button-only waiter."""
+    pipeline = _button_only_pipeline()
+    task = asyncio.ensure_future(pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=0.3, waiter_key="uuid-1", button_only=True,
+    ))
+    for _ in range(200):
+        if pipeline._reply_waiter.is_button_only_message(-100123, "555"):
+            break
+        await asyncio.sleep(0.005)
+    # The delivered prompt is recorded under its own chat, from the result.
+    assert pipeline._reply_waiter.is_button_only_message(-100123, "555")
+    assert not pipeline._reply_waiter.is_button_only_message(777, "555")
+    assert pipeline._reply_waiter.resolve_scoped_pending(
+        "approve", thread_key="-100123:42") == []
+    assert pipeline._reply_waiter.resolve("555", "approve") is False
+    _result, reply = await task
+    assert reply is None
+    assert pipeline._reply_waiter.pending_count == 0
+    assert pipeline._reply_waiter._button_only_keys == set()  # cleared on timeout
+    assert pipeline._reply_waiter._button_only_msgs == {}
+
+
+@pytest.mark.asyncio
+async def test_button_only_wait_resolves_from_the_button_key(config):
+    pipeline = _button_only_pipeline()
+    task = asyncio.ensure_future(pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=5.0, waiter_key="uuid-1", button_only=True,
+    ))
+    for _ in range(200):
+        if pipeline._reply_waiter.resolve("uuid-1", "approve"):
+            break
+        await asyncio.sleep(0.005)
+    _result, reply = await task
+    assert reply == "approve"
+    assert pipeline._reply_waiter._button_only_keys == set()  # cleared on tap
+    assert pipeline._reply_waiter._button_only_msgs == {}
+
+
+@pytest.mark.asyncio
+async def test_button_only_is_pending_while_the_prompt_is_being_sent(config):
+    """The prompt shows before submit_raw returns; a typed word in that gap
+    must already meet a pending button-only ask."""
+    pipeline = _button_only_pipeline()
+    seen = []
+
+    async def send(*_a, **_k):
+        seen.append(pipeline._reply_waiter.button_only_pending())
+        return _delivered_result()
+
+    pipeline.submit_raw = send
+    await pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=0.05, waiter_key="uuid-1", button_only=True,
+    )
+    assert seen == [True]
+    assert not pipeline._reply_waiter.button_only_pending()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("button_only", [True, False])
+async def test_a_tap_made_while_the_prompt_is_being_sent_is_kept(config, button_only):
+    """A tap that lands before submit_raw returns (its post-send writes) must
+    not be lost to a fresh future, on the button-only and the plain button
+    (Sentinel) paths alike."""
+    pipeline = _button_only_pipeline()
+
+    async def send(*_a, **_k):
+        assert pipeline._reply_waiter.resolve("uuid-1", "approve")
+        return _delivered_result()
+
+    pipeline.submit_raw = send
+    if not button_only:
+        pipeline._attach_waiter_context = MagicMock()
+    _result, reply = await pipeline.submit_raw_and_wait(
+        "txt", MagicMock(), timeout_s=0.5, waiter_key="uuid-1", button_only=button_only,
+    )
+    assert reply == "approve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["raise", "cancel", "undelivered"])
+async def test_button_only_record_cleared_when_the_send_fails(config, outcome):
+    from genesis.outreach.types import OutreachResult
+
+    pipeline = _button_only_pipeline()
+    if outcome in ("raise", "cancel"):
+        exc = RuntimeError if outcome == "raise" else asyncio.CancelledError
+        pipeline.submit_raw = AsyncMock(side_effect=exc("send failed"))
+        with pytest.raises(exc):
+            await pipeline.submit_raw_and_wait(
+                "txt", MagicMock(), waiter_key="uuid-1", button_only=True,
+            )
+    else:
+        pipeline.submit_raw = AsyncMock(return_value=OutreachResult(
+            outreach_id="o-1", status=OutreachStatus.FAILED, channel="telegram",
+            message_content="hi",
+        ))
+        _result, reply = await pipeline.submit_raw_and_wait(
+            "txt", MagicMock(), waiter_key="uuid-1", button_only=True,
+        )
+        assert reply is None
+    assert pipeline._reply_waiter._button_only_keys == set()
+    assert not pipeline._reply_waiter.button_only_pending()
+    assert pipeline._reply_waiter.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_button_only_without_a_key_is_refused(config):
+    pipeline = _button_only_pipeline()
+    with pytest.raises(ValueError, match="waiter_key"):
+        await pipeline.submit_raw_and_wait("txt", MagicMock(), button_only=True)
+
+
 # ── WS-2 P1b: ledger prediction hook at the _deliver chokepoint ──────────────
 
 

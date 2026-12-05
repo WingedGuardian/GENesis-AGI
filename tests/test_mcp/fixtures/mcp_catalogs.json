@@ -4878,7 +4878,7 @@
     },
     {
       "name": "provision_disk_io_limits",
-      "description": "Set IO limits on one of this VM's Proxmox disks — approval-gated.\n\n``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,\nmbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named\nkeys change; the disk's other limits are kept. Sends an APPROVE/DENY request\nshowing the disk's limits before and after; only on APPROVE does the\nguardian set them once and re-read. The outcome is applied, pending (at\nthe next VM restart), failed (nothing changed), unverified (check the disk)\nor refused (nothing sent). One disk per approval; reversible in the GUI.",
+      "description": "Set IO limits on one of this VM's Proxmox disks — approval-gated.\n\n``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,\nmbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named\nkeys change; the disk's other limits are kept. Sends an Approve/Reject button\nrequest showing the disk's limits before and after; only on a tapped Approve\ndoes the\nguardian set them once and re-read. The outcome is applied, pending (at\nthe next VM restart), failed (nothing changed), unverified (check the disk)\nor refused (nothing sent). One disk per approval; reversible in the GUI.",
       "inputSchema": {
         "properties": {
           "disk": {
@@ -4905,7 +4905,7 @@
     },
     {
       "name": "provision_grow",
-      "description": "Grow this VM's or container's capacity — approval-gated.\n\nThe container-owned approval path (used while Genesis is up): sends an\nAPPROVE/DENY request to your own channel and, only on APPROVE, executes\nhost-side via the guardian gateway (which re-checks the due-diligence gate).\nDisabled or unconfigured installs return a clean error and never mutate.\n\nkind=\"disk\" grows <disk> by <gib> GiB and absorbs it into the thin pool;\nkind=\"memory\" grows configured VM RAM to <mib> MiB (needs a later VM reboot);\nkind=\"root\" grows the CONTAINER root volume to <gib> GB total (incus resizes\n  the thin LV + filesystem online, no restart);\nkind=\"limits\" raises the CONTAINER cgroup caps to <mib> MiB memory and/or\n  <cpu> cores (grow-only, applied live) — the VM↔container coupling.",
+      "description": "Grow this VM's or container's capacity — approval-gated.\n\nThe container-owned approval path (used while Genesis is up): sends an\nApprove/Reject button request to the Approvals topic and, only on a tapped\nApprove, executes\nhost-side via the guardian gateway (which re-checks the due-diligence gate).\nDisabled or unconfigured installs return a clean error and never mutate.\n\nkind=\"disk\" grows <disk> by <gib> GiB and absorbs it into the thin pool;\nkind=\"memory\" grows configured VM RAM to <mib> MiB (needs a later VM reboot);\nkind=\"root\" grows the CONTAINER root volume to <gib> GB total (incus resizes\n  the thin LV + filesystem online, no restart);\nkind=\"limits\" raises the CONTAINER cgroup caps to <mib> MiB memory and/or\n  <cpu> cores (grow-only, applied live) — the VM↔container coupling.",
       "inputSchema": {
         "properties": {
           "kind": {
@@ -4942,7 +4942,7 @@
     },
     {
       "name": "provision_vzdump",
-      "description": "Take a hypervisor backup (vzdump) of the host VM — approval-gated.\n\nSends an APPROVE/DENY request to your own channel; only on APPROVE starts\nthe backup, then RETURNS IMMEDIATELY with the task handle (a full-VM dump\nruns for tens of minutes+). A background task polls it to completion and\nmessages the outcome; old backups rotate automatically once the new one\nverifies. ``wall_seconds`` bounds only how long the poller waits before\nabandoning as UNVERIFIED (the backup itself is never killed).\n\nBackups normally happen just-in-time as the precondition of a grow — use\nthis for an explicit, user-requested backup.",
+      "description": "Take a hypervisor backup (vzdump) of the host VM — approval-gated.\n\nSends an Approve/Reject button request to the Approvals topic; only on a\ntapped Approve starts\nthe backup, then RETURNS IMMEDIATELY with the task handle (a full-VM dump\nruns for tens of minutes+). A background task polls it to completion and\nmessages the outcome; old backups rotate automatically once the new one\nverifies. ``wall_seconds`` bounds only how long the poller waits before\nabandoning as UNVERIFIED (the backup itself is never killed).\n\nBackups normally happen just-in-time as the precondition of a grow — use\nthis for an explicit, user-requested backup.",
       "inputSchema": {
         "properties": {
           "timeout_seconds": {
