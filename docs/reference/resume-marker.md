@@ -30,19 +30,23 @@ While a resumed ✓ session is still open, its ✓ stays visible in the picker
 until it exits. The hook never prints, never creates or rewrites a file, and
 skips dispatched sessions.
 
-Cost: Claude Code gives SessionEnd hooks 1500 ms by default
-(`CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`). An unmarked session, nearly every
-exit, costs one byte search for the last title within the transcript's last
-8 MB. A resumed session re-writes its title every turn. Measured over the last
-16 MB of each transcript on a live install, the last title sat at most 30 KB
-from the end, and the largest gap between two title lines (about one turn) was
-5.5 MB, so the window holds a live mark even when the session exits mid-way
-through a large turn. A mark further back is not taken off at exit; the morning
-sweep's backstop searches the whole file. The bound matters when the file is
-not cached: an unbounded search of a cold 22.6 MB transcript took 12 s, and the
-bounded one on a cold 227 MB copy took 0.6 s (measured). A marked session is read backward and stops at the owner's
-last prompt. Only a resume that ends without typing reads far back, and
-if that runs out of time the outcome is the same: the ✓ stays.
+Cost: Claude Code waits for SessionEnd hooks before it exits. It allows them
+1500 ms by default, raised to the largest `timeout` a SessionEnd hook declares
+(capped at 60 s; read from Claude Code 2.1.299), so 30 s with this repo's
+settings; `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` overrides both. Closing the
+terminal window does not cut the hook short (measured: a 5 s hook finished
+after a SIGHUP). An unmarked session, nearly every exit, costs one byte search
+for the last title within the transcript's last 8 MB. A resumed session
+re-writes its title every turn. Measured over the last 16 MB of each transcript
+on a live install, the last title sat at most 30 KB from the end, and the
+largest gap between two title lines (about one turn) was 5.5 MB, so the window
+holds a live mark even when the session exits mid-way through a large turn. A
+mark further back is not taken off at exit; the morning sweep's backstop
+searches the whole file. The bound matters when the file is not cached: an
+unbounded search of a cold 22.6 MB transcript took 12 s, and the bounded one on
+a cold 227 MB copy took 0.6 s (measured). A marked session is read backward and
+stops at the owner's last prompt. Only a resume that ends without typing reads
+far back, and if that runs out of time the outcome is the same: the ✓ stays.
 
 The morning sweep applies the same rule to every marked session that is not
 live, so a crash or a missed SessionEnd is caught the next morning.
