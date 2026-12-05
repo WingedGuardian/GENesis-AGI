@@ -2680,6 +2680,7 @@ def _driver(box, runner, cmd):
         text=True,
         env=env,
         cwd=box.tmp,
+        timeout=120,  # a hook that never ends fails here, not after the suite's timeout
     )
 
 
@@ -2698,6 +2699,30 @@ def test_a_budget_spent_inside_the_ref_read_cannot_be_judged(box):
     )
     done = _driver(box, runner, CREATE)
     assert done.returncode == 2 and "could not verify the spec check" in done.stderr, done.stderr
+
+
+def test_the_budget_alarm_firing_inside_the_ref_read_cannot_be_judged(box):
+    """D4: the real alarm, landing while the new read blocks, ends as AM-25 (the #5241
+    shape), never as a failed read that ties as before. Either the read's own re-raise or
+    the `_time_left()` after its catch carries the spent budget; this pins the outcome."""
+    _agent(box)
+    runner = (
+        "import sys, time; sys.path.insert(0, sys.argv[1]); import pr_open_review_gate as g; "
+        "real = g._git_run\n"
+        "def run(cwd, *args):\n"
+        "    if 'for-each-ref' in args:\n"
+        "        print('REACHED-THE-REF-READ', file=sys.stderr, flush=True)\n"
+        "        time.sleep(30)\n"
+        "    return real(cwd, *args)\n"
+        "g._git_run = run; g._BUDGET_S = 3.0\n"
+        "from hook_input import run_guard; run_guard(g.main, 'pr_open_review_gate')"
+    )
+    started = time.monotonic()
+    done = _driver(box, runner, CREATE)
+    assert time.monotonic() - started < 15, "the alarm did not stop the blocked read"
+    assert "REACHED-THE-REF-READ" in done.stderr, "the budget ran out before the read"
+    assert done.returncode == 2 and "could not verify the spec check" in done.stderr, done.stderr
+    assert "time budget" in done.stderr, done.stderr
 
 
 class TestRemedyTexts:
