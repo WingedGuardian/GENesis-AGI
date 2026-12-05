@@ -37,10 +37,17 @@ import re
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 LABEL = "flaky"
+#: One label per required axis (config/issue_labels.yaml). An issue this workflow
+#: opens with its own token starts no premise-gate run, so nothing would label it
+#: later; tests/test_scripts/test_flaky_reruns.py pins these to the file.
+AXIS_LABELS = ("kind:defect", "area:tooling", "source:ci", "priority:normal")
+#: ``flaky`` first: the dedup listing and the tests key on it.
+LABELS = (LABEL, *AXIS_LABELS)
 TITLE_PREFIX = "Flaky test: "
 TITLE_MAX = 256  # GitHub's issue title limit
 ID_MAX = 8192  # well inside GitHub's 65,536-character body; the title has its own bound
@@ -95,35 +102,36 @@ def title_for(nodeid: str) -> str:
 
 
 def ensure_label(repo: str, run: Runner, dry_run: bool) -> str | None:
-    """None when the label exists (or was just created), else why it cannot be used.
+    """None when every label in ``LABELS`` exists (or was just created), else why
+    one cannot be used.
 
     ``gh issue create --label`` refuses a label the repository does not have, so
     without this every create fails. An existing label is never rewritten (no
-    ``--force``): its colour and description are the owner's."""
-    if run(["gh", "api", f"repos/{repo}/labels/{LABEL}", "--silent"]).returncode == 0:
-        return None
-    if dry_run:
-        print(f"dry run: would create the {LABEL!r} label")
-        return None
-    out = run(
-        [
-            "gh",
-            "label",
-            "create",
-            LABEL,
-            "--repo",
-            repo,
-            "--color",
-            "d93f0b",
-            "--description",
-            "A test that passed only on its CI retry",
-        ]
-    )
-    if out.returncode != 0:
-        return (
-            f"the {LABEL!r} label is missing and could not be created: {out.stderr.strip()[:300]}"
+    ``--force``): its colour and description are the owner's.
+    ``scripts/sync_issue_labels.py`` normally creates the axis labels with their
+    own colours; this only covers a repository that has not run it."""
+    for name in LABELS:
+        path = f"repos/{repo}/labels/{urllib.parse.quote(name, safe='')}"
+        if run(["gh", "api", path, "--silent"]).returncode == 0:
+            continue
+        if dry_run:
+            print(f"dry run: would create the {name!r} label")
+            continue
+        color, description = (
+            ("d93f0b", "A test that passed only on its CI retry")
+            if name == LABEL
+            else ("ededed", "Required issue label; see config/issue_labels.yaml")
         )
-    print(f"created the {LABEL!r} label")
+        out = run(
+            ["gh", "label", "create", name, "--repo", repo, "--color", color,
+             "--description", description]
+        )
+        if out.returncode != 0:
+            return (
+                f"the {name!r} label is missing and could not be created: "
+                f"{out.stderr.strip()[:300]}"
+            )
+        print(f"created the {name!r} label")
     return None
 
 
@@ -232,8 +240,7 @@ def main(argv: list[str] | None = None, run: Runner = _run) -> int:
                 args.repo,
                 "--title",
                 title,
-                "--label",
-                LABEL,
+                *(arg for name in LABELS for arg in ("--label", name)),
                 "--body",
                 body,
             ]

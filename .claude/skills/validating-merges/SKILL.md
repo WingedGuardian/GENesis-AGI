@@ -234,9 +234,11 @@ finding or remaining acceptance and its impact, then the `## What happens` and
 `## Expected` sections, then the numbered premise section. Every validator
 client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
-attribution and `source:validation` label. Use `needs-genesis-instance` when acceptance
-requires a running install. Read back the exact public body, issue URL, area,
-difficulty and source labels alongside the tracking receipt.
+attribution and makes the source `source:validation`. Every new issue also passes
+`--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
+`area:tooling` for hooks, gates, CI and review machinery). Use `needs-genesis-instance` when acceptance
+requires a running install. Read back the exact public body, issue URL, kind,
+area, source, priority and difficulty labels alongside the tracking receipt.
 Public-by-default applies to security-related and install-local
 findings too. Redact sensitive supporting evidence; keep the whole task private
 only under CLAUDE.md's concrete disclosure-harm test. A successful scan is not
@@ -436,7 +438,8 @@ loop's end.
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
    `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
-   --validation-client claude-code` (its own exit 4 means indeterminate: reconcile
+   --validation-client claude-code` with `--kind`, `--area` and `--priority`
+   (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and
    run `.venv/bin/python scripts/validator_checkpoint.py checkpoint --repo <repo> --pr <N> --db-path <the record: line's path>`;

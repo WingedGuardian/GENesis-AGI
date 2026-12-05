@@ -213,11 +213,21 @@ def _repo(tmp_path: Path, url: str, name: str = "repo") -> Path:
     return path
 
 
-def _create(*rest: str, repo: str | None = CANON, sub: str = "create") -> str:
-    """A `gh issue create` command line; ``repo`` adds `-R <repo>` after the group."""
+#: One valid label per required axis (config/issue_labels.yaml), so a test about the
+#: premise answers is never blocked by the label rule; label tests pass ``labels=``.
+FULL_LABELS = ("kind:gap", "area:memory", "source:session", "priority:normal")
+
+
+def _create(
+    *rest: str, repo: str | None = CANON, sub: str = "create", labels=FULL_LABELS
+) -> str:
+    """A `gh issue create` command line; ``repo`` adds `-R <repo>` after the group,
+    ``labels`` one `-l` per label (a complete set unless the test says otherwise)."""
     words = ["gh", "issue", sub, "-t", "A title"]
     if repo:
         words += ["-R", repo]
+    for name in labels:
+        words += ["-l", name]
     return " ".join([shlex.join(words), *rest])
 
 
@@ -312,7 +322,8 @@ def test_owed_message_names_the_numbers_the_format_and_the_placeholder():
 
 
 def test_owed_answers_adds_no_module_import_to_the_action_script():
-    """The Action sparse-checks out five files; a new import would break it there."""
+    """The Action sparse-checks out a fixed file list; a new import must join it
+    (``test_each_job_checks_out_every_file_the_script_needs`` checks the list)."""
     tree = ast.parse((_SCRIPTS / "premise_gate.py").read_text(encoding="utf-8"))
     modules = set()
     for node in tree.body:
@@ -322,6 +333,7 @@ def test_owed_answers_adds_no_module_import_to_the_action_script():
             modules.add(node.module)
     assert modules == {
         "__future__",
+        "contextlib",
         "json",
         "os",
         "re",
@@ -333,6 +345,7 @@ def test_owed_answers_adds_no_module_import_to_the_action_script():
         "pathlib",
         "plan_doc",
         "plan_premise_gate",
+        "issue_labels",
     }
 
 
@@ -578,7 +591,8 @@ def test_7_heredoc_bodies_the_parser_excised_are_judged(monkeypatch, capsys):
     "command",
     [
         "cat > /tmp/b.md <<'EOF'\n## Example\ngh issue create -R acme/widget -t x -b short\nEOF",
-        "gh -R acme/widget issue create -t T -F - <<'EOF'\ngh issue create -R acme/widget -t x -b y\nEOF",
+        # the outer create is real and carries its labels; only the body line is data
+        "gh -R acme/widget issue create -t T -l kind:gap -l area:memory -l source:session -l priority:normal -F - <<'EOF'\ngh issue create -R acme/widget -t x -b y\nEOF",
         "python3 - <<'EOF'\nprint('x')\ngh issue create -R acme/widget -t x -b y\nEOF",
         "cat <<EOF > /tmp/b.md\ngh issue create -R acme/widget -t x -b y\nEOF",
     ],
@@ -934,7 +948,7 @@ def test_19d_the_hook_parses_each_text_once(monkeypatch, capsys, tmp_path):
 def test_r1_a_body_value_with_any_expansion_character_is_unknown(monkeypatch, capsys):
     """Devin c4461473825: quoting was inferred from the raw text, so a single-quoted
     `$BODY` elsewhere in the command made a double-quoted `"$BODY"` read as literal."""
-    cmd = shlex.join(["gh", "issue", "create", "-R", CANON, "-t", "$BODY"]) + ' -b "$BODY"'
+    cmd = shlex.join(["gh", "issue", "create", "-R", CANON, "-t", "$BODY"]) + ' -l kind:gap -l area:memory -l source:session -l priority:normal -b "$BODY"'
     assert _call(monkeypatch, capsys, cmd)[0] == 0
     # an empty backtick pair is a substitution the parser shows no segment for
     assert _call(monkeypatch, capsys, _create('-b "' + MISSING + ' `` here"'))[0] == 0
@@ -1260,12 +1274,14 @@ def test_the_hook_is_wired_on_bash_through_the_launcher():
 def test_the_server_gate_is_on_the_hook_surface():
     rb = private_module("review_budget_for_premise_test", _SCRIPTS / "review_budget.py")
     assert "scripts/premise_gate.py" in rb.HOOK_SURFACE_FILES
+    # The label rule and its file decide a block for this hook too.
+    assert {"scripts/issue_labels.py", "config/issue_labels.yaml"} <= rb.HOOK_SURFACE_FILES
 
 
 # -- the generated matrix ---------------------------------------------------------
 
 
-def _shape_command(sub, shape, rpos, wrap, body, path):
+def _shape_command(sub, shape, rpos, wrap, body, path, labels=FULL_LABELS):
     """One cell's command line, or None when the cell cannot be spelled."""
     head = ["gh"]
     if rpos == "before":
@@ -1274,6 +1290,8 @@ def _shape_command(sub, shape, rpos, wrap, body, path):
     if rpos == "after":
         head += ["-R", CANON]
     head += ["-t", "T"]
+    for name in labels:
+        head += ["-l", name]
     base = shlex.join(head)
     if shape == "-b":
         cmd = f"{base} -b {shlex.quote(body)}"
@@ -1310,6 +1328,16 @@ def _judged(sub, shape, rpos, wrap):
     return True
 
 
+def _labels_judged(shape, wrap):
+    """The declared model for the label rule: the labels need no body, so every
+    create that is a command is judged; a create inside another command's heredoc
+    body is data. One more passes: the `$(cat <<'EOF'` idiom nested in `bash -c`,
+    whose create the parser cannot place in the text while a heredoc opener is
+    present, so the hook's heredoc-body guard passes it unread (the server flag is
+    the backstop)."""
+    return wrap != "heredoc" and not (shape == "idiom" and wrap == "bash -c")
+
+
 def test_the_generated_matrix(monkeypatch, capsys, tmp_path):
     repo = _repo(tmp_path, "https://github.com/acme/widget.git")
     cells = list(
@@ -1320,21 +1348,23 @@ def test_the_generated_matrix(monkeypatch, capsys, tmp_path):
             ["single", "&&", ";", "bash -c", "heredoc"],
             ["complete", "missing"],
             [False, True],
+            ["full", "none"],
         )
     )
     wrong = []
     blocks = 0
-    for i, (sub, shape, rpos, wrap, kind, dispatched) in enumerate(cells):
+    for i, (sub, shape, rpos, wrap, kind, dispatched, lab) in enumerate(cells):
         body = NEW_PROBLEM if kind == "complete" else MISSING
-        cmd = _shape_command(sub, shape, rpos, wrap, body, tmp_path / f"b{i}.md")
-        expect = (
-            2 if (not dispatched and kind == "missing" and _judged(sub, shape, rpos, wrap)) else 0
-        )
+        labels = FULL_LABELS if lab == "full" else ()
+        cmd = _shape_command(sub, shape, rpos, wrap, body, tmp_path / f"b{i}.md", labels)
+        owes_premise = kind == "missing" and _judged(sub, shape, rpos, wrap)
+        owes_labels = lab == "none" and _labels_judged(shape, wrap)
+        expect = 2 if (not dispatched and (owes_premise or owes_labels)) else 0
         code, out, _err = _call(monkeypatch, capsys, cmd, cwd=repo, dispatched=dispatched)
         blocks += code == 2
         if code != expect or out:
             wrong.append((sub, shape, rpos, wrap, kind, dispatched, code, out[:80]))
-    assert len(cells) == 600 and blocks > 50
+    assert len(cells) == 1200 and blocks > 50
     assert not wrong, f"{len(wrong)} cells disagree with the model: {wrong[:10]}"
 
 
@@ -1462,3 +1492,146 @@ def test_the_hook_and_the_server_agree_on_the_sections(monkeypatch, capsys, tmp_
     path = _file(tmp_path, text, "parity.md")
     _, _, err = _call(monkeypatch, capsys, _create("-F", str(path)))
     assert ("BLOCKED (issue sections)" in err) == (gate.SECTIONS_LABEL in plan.add)
+
+
+# -- required labels (config/issue_labels.yaml) ------------------------------------
+
+
+def test_labels_a_create_without_them_is_refused_naming_each_axis(monkeypatch, capsys):
+    code, _, err = _call(monkeypatch, capsys, _create(_b(NEW_PROBLEM), labels=()))
+    assert code == 2 and "BLOCKED (issue labels)" in err
+    for axis in ("kind", "area", "source", "priority"):
+        assert f"  {axis}: missing" in err
+    assert "-l kind:gap -l area:memory -l source:session -l priority:normal" in err
+    assert "BLOCKED (issue premise check)" not in err  # the body is fine
+
+
+def test_labels_a_complete_set_passes(monkeypatch, capsys):
+    assert _call(monkeypatch, capsys, _create(_b(NEW_PROBLEM))) == (0, "", "")
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "-l kind:gap -l area:memory -l source:session -l priority:normal",
+        "--label kind:gap,area:memory,source:session,priority:normal",
+        "--label=kind:gap,area:memory --label=source:session,priority:normal",
+        "-lkind:gap -larea:memory -lsource:session -lpriority:normal",
+        "-l 'kind:gap,area:memory,,source:session' -l priority:normal",  # an empty item
+        "-l Kind:Gap -l AREA:memory -l source:Session -l priority:NORMAL",
+    ],
+)
+def test_labels_every_spelling_gh_accepts_is_read(monkeypatch, capsys, spelling):
+    assert _call(monkeypatch, capsys, _create(spelling, _b(NEW_PROBLEM), labels=()))[0] == 0
+
+
+def test_labels_a_duplicate_or_an_unknown_value_is_refused(monkeypatch, capsys):
+    dup = _create("-l kind:defect", _b(NEW_PROBLEM))
+    code, _, err = _call(monkeypatch, capsys, dup)
+    assert code == 2 and "kind: more than one" in err
+    bad = _create("-l kind:bug -l area:memory -l source:session -l priority:normal",
+                  _b(NEW_PROBLEM), labels=())
+    code, _, err = _call(monkeypatch, capsys, bad)
+    assert code == 2 and "kind: not an allowed value" in err
+
+
+def test_labels_bug_supplies_the_kind(monkeypatch, capsys):
+    rest = "-l bug -l area:memory -l source:session -l priority:normal"
+    assert _call(monkeypatch, capsys, _create(rest, _b(NEW_PROBLEM), labels=()))[0] == 0
+
+
+def test_labels_a_bug_form_body_supplies_the_kind(monkeypatch, capsys, tmp_path):
+    f = _file(tmp_path, _bug_form_body())
+    rest = "-l area:memory -l source:session -l priority:normal"
+    assert _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))[0] == 0
+
+
+def test_labels_are_judged_when_the_body_cannot_be_read(monkeypatch, capsys):
+    cmd = _create('-b "$BODY"', labels=())
+    code, _, err = _call(monkeypatch, capsys, cmd)
+    assert code == 2 and "BLOCKED (issue labels)" in err
+    assert "body could not be read here" in err
+    assert _call(monkeypatch, capsys, _create('-b "$BODY"'))[0] == 0  # control: full set
+
+
+def test_labels_an_expanded_label_value_passes_unread(monkeypatch, capsys):
+    """The hook blocks only what it can read; the server flag is the backstop."""
+    assert _call(monkeypatch, capsys, _create('-l "$KIND"', _b(NEW_PROBLEM), labels=()))[0] == 0
+
+
+def test_labels_a_dispatched_session_is_never_blocked(monkeypatch, capsys):
+    cmd = _create(_b(NEW_PROBLEM), labels=())
+    assert _call(monkeypatch, capsys, cmd, dispatched=True) == (0, "", "")
+
+
+def test_labels_both_rules_report_together(monkeypatch, capsys):
+    code, _, err = _call(monkeypatch, capsys, _create(_b(MISSING), labels=()))
+    assert code == 2
+    assert "BLOCKED (issue premise check)" in err and "BLOCKED (issue labels)" in err
+
+
+def test_labels_an_unreadable_label_file_blocks_nothing_and_says_so(monkeypatch, capsys):
+    hook._load()
+
+    def broken(*_a, **_k):
+        raise hook.issue_labels.LabelConfigError("config/issue_labels.yaml: gone")
+
+    monkeypatch.setattr(hook.issue_labels, "load", broken)
+    code, out, _ = _call(monkeypatch, capsys, _create(_b(NEW_PROBLEM), labels=()))
+    assert code == 0
+    assert "Required-label check did not run" in json.loads(out)["hookSpecificOutput"][
+        "additionalContext"
+    ]
+
+
+#: Per-axis states for the generated parity matrix: what each axis carries.
+_AXIS_STATES = {
+    "kind": {"missing": (), "valid": ("kind:gap",), "duplicate": ("kind:gap", "kind:docs"),
+             "invalid": ("kind:bug",)},
+    "area": {"missing": (), "valid": ("area:tooling",), "duplicate": ("area:memory", "area:eval"),
+             "invalid": ("area:infra",)},
+    "source": {"missing": (), "valid": ("source:session",)},
+    "priority": {"missing": (), "valid": ("priority:low",), "invalid": ("priority:urgent",)},
+}
+
+
+def test_labels_the_hook_and_the_server_agree_on_a_generated_matrix(monkeypatch, capsys):
+    """Parity: over every combination of axis states and bug signal, the hook
+    refuses exactly the creates the server would flag ``labels-missing`` (outside
+    authors are server-only by design, so every cell is the owner's)."""
+    cells = list(itertools.product(
+        *(_AXIS_STATES[a].items() for a in ("kind", "area", "source", "priority")),
+        ["none", "bug-label", "bug-form"],
+    ))
+    wrong, blocks = [], 0
+    for *axes, signal in cells:
+        labels = [name for _state, names in axes for name in names]
+        if signal == "bug-label":
+            labels.append("bug")
+        body = _bug_form_body() if signal == "bug-form" else NEW_PROBLEM
+        issue = {
+            "number": 1,
+            "body": body,
+            "labels": [{"name": n} for n in labels],
+            "created_at": "2026-12-06T00:00:00Z",
+        }
+        server_flags = "labels-missing" in gate.decide({"action": "opened", "issue": issue}).add
+        code = _call(monkeypatch, capsys, _create(_b(body), labels=labels))[0]
+        blocks += code == 2
+        if (code == 2) != server_flags:
+            wrong.append(([s for s, _ in axes], signal, code, server_flags))
+    assert len(cells) == 288 and 0 < blocks < len(cells)
+    assert not wrong, f"{len(wrong)} cells disagree: {wrong[:8]}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    ['"kind:gap",area:memory', "kind:gap\narea:memory", 'kind:gap,"x'],
+    ids=["quoted-field", "line-break", "bare-quote"],
+)
+def test_labels_a_value_gh_reads_differently_passes_unread(monkeypatch, capsys, value):
+    """gh reads a -l value as ONE CSV record with Go's reader: a quote or a line
+    break inside the value can split differently from a comma split, so the hook
+    passes the create unread and the server flag is the backstop."""
+    cmd = _create("-l", shlex.quote(value), _b(NEW_PROBLEM), labels=())
+    assert _call(monkeypatch, capsys, cmd)[0] == 0

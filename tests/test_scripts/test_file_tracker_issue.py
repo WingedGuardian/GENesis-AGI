@@ -197,17 +197,68 @@ def test_failed_duplicate_lookup_refuses_rather_than_assuming_none():
 # --- round 3: area:docs / area:infra do not exist and make `gh` fail ---------
 
 
+_AXES = ("kind:gap", "area:memory", "source:session", "priority:normal")
+
+
 def test_plausible_but_nonexistent_area_labels_are_rejected():
-    """The routing rule says 'docs, infra' — so these are what an agent reaches for."""
-    for bogus in ("area:docs", "area:infra", "area:tooling"):
-        with pytest.raises(fti.Refused, match="not a real area label"):
-            fti.validate_labels(bogus, "help wanted")
+    """The routing rule says 'docs, infra' — so these are what an agent reaches for.
+    (`area:tooling` was on this list until config/issue_labels.yaml added it.)"""
+    for bogus in ("area:docs", "area:infra"):
+        with pytest.raises(fti.Refused, match="area: not an allowed value"):
+            fti.validate_labels("kind:gap", bogus, "source:session", "priority:normal", "help wanted")
 
 
-def test_bad_difficulty_label_rejected_and_good_pair_accepted():
+def test_bad_difficulty_label_rejected_and_good_set_accepted():
     with pytest.raises(fti.Refused, match="not a real difficulty"):
-        fti.validate_labels("area:memory", "easy")
-    assert fti.validate_labels("area:memory", "help wanted") == ["area:memory", "help wanted"]
+        fti.validate_labels(*_AXES, "easy")
+    assert fti.validate_labels(*_AXES, "help wanted") == [*_AXES, "help wanted"]
+
+
+@pytest.mark.parametrize("missing", range(4))
+def test_each_required_axis_is_refused_when_absent(missing):
+    given = [None if i == missing else v for i, v in enumerate(_AXES)]
+    axis = _AXES[missing].split(":")[0]
+    with pytest.raises(fti.Refused, match=f"{axis}: missing"):
+        fti.validate_labels(*given, "help wanted")
+
+
+def test_labels_are_sent_in_the_files_spelling():
+    got = fti.validate_labels(" Kind:Gap", "AREA:memory", "source:Session", "priority:LOW",
+                              "help wanted")
+    assert got == ["kind:gap", "area:memory", "source:session", "priority:low", "help wanted"]
+
+
+def test_two_labels_on_one_axis_are_refused():
+    with pytest.raises(fti.Refused, match="kind: not an allowed value"):
+        fti.validate_labels("kind:gap,kind:docs", *_AXES[1:], "help wanted")
+
+
+def test_a_validator_filing_is_source_validation():
+    got = fti.validate_labels("kind:gap", "area:memory", None, "priority:low", "help wanted",
+                              validation=True)
+    assert got == ["kind:gap", "area:memory", "source:validation", "priority:low", "help wanted"]
+    with pytest.raises(fti.Refused, match="a validator filing is source:validation"):
+        fti.validate_labels(*_AXES, "help wanted", validation=True)
+
+
+def test_an_unreadable_label_file_refuses(monkeypatch):
+    import issue_labels  # noqa: PLC0415 - validate_labels put scripts/ on the path
+
+    def broken(*_a, **_k):
+        raise issue_labels.LabelConfigError("gone")
+
+    monkeypatch.setattr(issue_labels, "load", broken)
+    with pytest.raises(fti.Refused, match="required-label file could not be read"):
+        fti.validate_labels(*_AXES, "help wanted")
+
+
+def test_issue_creation_requires_every_axis_but_source_with_a_validator(tmp_path, capsys):
+    t, b = tmp_path / "t.txt", tmp_path / "b.md"
+    t.write_text("x"), b.write_text("y")
+    with pytest.raises(SystemExit):
+        fti.main(["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+                  "--difficulty", "help wanted"], lambda argv: None)
+    assert "--kind" in capsys.readouterr().err
 
 
 def test_label_sets_match_the_canonical_server_side_sets():
@@ -224,7 +275,9 @@ def test_label_sets_match_the_canonical_server_side_sets():
         start = src.index(f"{name} = frozenset")
         end = src.index(")", src.index("}", start)) + 1
         exec(compile(src[start:end], "<canonical>", "exec"), ns)  # noqa: S102
-    assert ns["_AREA_LABELS"] == fti.AREA_LABELS
+    import issue_labels  # noqa: PLC0415
+
+    assert ns["_AREA_LABELS"] == set(issue_labels.load().values["area"])
     assert ns["_ENV_DIFFICULTY_LABELS"] == fti.DIFFICULTY_LABELS
 
 
@@ -322,8 +375,14 @@ def test_main_dry_run_passes_every_check_without_posting(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
             "--dry-run",
@@ -363,8 +422,14 @@ def test_main_refuses_on_a_fork_without_write_access(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -393,8 +458,14 @@ def test_main_reports_duplicate_and_files_nothing(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:other",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -416,8 +487,14 @@ def test_main_refuses_an_empty_title(tmp_path, capsys):
             str(t),
             "--body-file",
             str(b),
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -558,7 +635,7 @@ def test_main_reports_exit_4_for_an_indeterminate_post(tmp_path, capsys):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--area", "area:memory",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -605,7 +682,7 @@ def test_lookup_and_create_run_inside_the_tracker_lock(tmp_path, monkeypatch):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--area", "area:memory",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -761,7 +838,7 @@ def test_a_reporting_failure_does_not_reclassify_a_posted_issue(tmp_path, capsys
     monkeypatch.setattr("builtins.print", flaky)
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -835,7 +912,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
     b = tmp_path / "body.md"
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
-        ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+        ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         _runner({}),
     )
@@ -848,7 +925,7 @@ def test_missing_title_file_is_exit_2(tmp_path, capsys):
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(tmp_path / "nope.txt"), "--body-file", str(b),
-         "--area", "area:memory", "--difficulty", "help wanted"],
+         "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
         _runner({}),
     )
     assert rc == 2
@@ -867,7 +944,7 @@ def test_over_long_and_multiline_titles_refuse_before_any_network_call(tmp_path)
         t = tmp_path / "title.txt"
         t.write_text(bad, encoding="utf-8")
         rc = fti.main(
-            ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+            ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -908,7 +985,7 @@ def test_confirmed_post_does_not_exit_120_when_stdout_is_full(tmp_path):
     with open("/dev/full", "w", encoding="utf-8") as full:
         proc = subprocess.run(
             [sys.executable, str(_SCRIPT), "--title-file", str(title), "--body-file",
-             str(body), "--area", "area:memory", "--difficulty", "help wanted"],
+             str(body), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
             stdout=full, stderr=subprocess.PIPE, text=True, timeout=60, check=False,
             env=env,
         )
@@ -1002,7 +1079,7 @@ def test_a_late_interrupt_after_creation_reports_the_post_not_a_refusal(tmp_path
     with unittest.mock.patch.object(fti, "tracker_lock", InterruptingLock):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1044,7 +1121,7 @@ def test_dry_run_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted", "--dry-run"],
         run,
     )
@@ -1067,7 +1144,7 @@ def test_duplicate_path_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -1118,7 +1195,7 @@ def test_interrupt_while_creating_is_indeterminate_not_refused(tmp_path, capsys)
     with unittest.mock.patch.object(fti, "create_issue", interrupting):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1158,7 +1235,7 @@ class TestSigtermHandlerIsScoped:
         return [
             "--title-file", t_,
             "--body-file", b_,
-            "--area", "area:memory",
+            "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
             "--difficulty", "help wanted",
             "--dry-run",
         ]
@@ -1245,14 +1322,20 @@ def _file(tmp_path, title: str, body: str) -> tuple[str, str]:
 
 
 def _main(t, b, run, *extra):
+    source = [] if "--validation-pr" in extra else ["--source", "source:session"]
     return fti.main(
         [
             "--title-file",
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:other",
+            *source,
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
             *extra,
@@ -1308,7 +1391,7 @@ def test_validator_filing_marks_source_in_published_bytes_and_labels(tmp_path, n
         < posted.index(_SOURCE)
         < posted.index("## What happens")
     )
-    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
     # The inserted separators follow the draft's newline style: no mixed endings.
     assert not re.search(r"\r|\n", posted.replace(newline, ""))
 
@@ -1355,7 +1438,7 @@ def test_validator_attribution_follows_the_whole_summary_the_gate_reads(tmp_path
     assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
     posted = created["body"]
     assert posted.index(_PART_B) < posted.index(_SOURCE) < posted.index("## What happens")
-    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
 
 
 def test_validator_privacy_refusal_names_the_draft_line(tmp_path, capsys):
@@ -2150,3 +2233,14 @@ def test_a_body_without_its_narrative_sections_is_refused():
     assert "`## What happens` and `## Expected`" in reason
     assert "plain-words summary" not in reason
     assert fti.premise_refusal(_GOOD_BODY) == ""
+
+
+def test_a_repeated_axis_flag_is_refused_not_last_one_wins(tmp_path, capsys):
+    """The hook refuses two values on one axis; the script must not quietly keep the last."""
+    t, b = tmp_path / "t.txt", tmp_path / "b.md"
+    t.write_text("x"), b.write_text("y")
+    with pytest.raises(SystemExit):
+        fti.main(["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap",
+                  "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session",
+                  "--priority", "priority:low", "--difficulty", "help wanted"], lambda argv: None)
+    assert "--kind given more than once" in capsys.readouterr().err

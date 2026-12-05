@@ -62,6 +62,8 @@ gate-surface:
           - 'config/external_review.yaml'
           - 'scripts/external_review.py'
           - 'scripts/premise_gate.py'
+          - 'scripts/issue_labels.py'
+          - 'config/issue_labels.yaml'
           - 'scripts/delivery_marker.py'
           - 'scripts/review_budget.py'
           - 'scripts/review_findings.py'
