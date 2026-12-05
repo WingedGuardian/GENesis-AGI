@@ -89,6 +89,9 @@ class CompactionEngine:
             output_hash=content_hash(cycle.output_text),
             output_size=content_size(cycle.output_text),
             ego_source=cycle.ego_source,
+            mode=cycle.mode,
+            window_id=cycle.window_id,
+            turn_index=cycle.turn_index,
         )
 
     async def assemble_context(
