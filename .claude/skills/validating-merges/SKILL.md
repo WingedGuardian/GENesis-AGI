@@ -1010,6 +1010,22 @@ too but are NOT in this group; see the warning below before reaching for either.
   coupling to this session, which is what every remaining candidate runs through.
   It is not immunity in general: an OOM kill reaches a systemd unit just as readily.
 
+**Use the launcher:** `scripts/deploy_detached.sh update [--post-merge] [--take-template <x>]...`
+or `scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items>]`,
+run from the main checkout. It does everything below in one command:
+- checks linger, and noninteractive sudo for an update;
+- forwards only the variables actually set;
+- launches the transient unit, with output to `~/tmp/deploy-<mode>-<stamp>.log`;
+- verifies the launch, printing the unit, the log and the poll commands.
+
+When the unit finishes, fails or is stopped, systemd appends one line to the log (not when the user
+manager or the host itself goes down):
+`[deploy-detached] unit=<unit> result=… code=… status=N`. Its payload is a closed list (the two scripts
+and their documented flags), so it refuses anything else. It also refuses when the
+caller is a session genesis-server launched and asks for an update or
+`--allow-killing`, since that restart would end the caller. The hand recipe below is
+the fallback; the reasoning after it is why the launcher checks what it checks.
+
 ```bash
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
 DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
@@ -1067,8 +1083,12 @@ which is how it reached review here.
 Only what you name with `--setenv` crosses over, so a deploy depending on an
 exported variable silently changes behaviour: `SSH_AUTH_SOCK` (`update.sh`'s
 `git fetch` of a private SSH remote fails without the agent) and
-`GENESIS_SYNC_PRIVATE_PATTERNS` (`bootstrap.sh` branches on it) are forwarded above. Naming an unset variable is
-harmless — measured, the unit still starts.
+`GENESIS_SYNC_PRIVATE_PATTERNS` (`bootstrap.sh` branches on it) are forwarded above. Naming an unset variable
+does not leave it unset. The unit still starts, but `--setenv=NAME` with NAME unset hands
+the unit `NAME=` (empty) (MEASURED 2026-12-01, systemd 255). The `GENESIS_HOME` readers
+in `scripts/` that were checked treat empty as unset (`${GENESIS_HOME:-…}`,
+`os.environ.get(…) or …`), so no breakage is known. Empty is still not unset, and the
+launcher forwards only the variables that are set.
 
 **Never apply this to `bootstrap.sh` or `host-setup.sh`.** Both need a channel a
 detached service does not have. `bootstrap.sh` runs under `set -euo pipefail` and
@@ -1089,6 +1109,10 @@ programmatically, quote the
 whole inner script as one unit (`shlex.quote`) rather than interpolating an
 already-quoted command into `bash -c '…'`: MEASURED, the naive form turns
 `--msg 'a b'` into `--msg a` and executes a `$(…)` the user quoted as data.
+Quoting is not enough on its own either: systemd itself expands `$NAME`, `${NAME}`
+and `$$` in a transient unit's arguments before the program sees them (MEASURED
+2026-12-01, systemd 255: `'$HOME'` arrived as the home path). The launcher runs the
+script directly, with no `bash -c`, and admits no `$` in any value.
 
 `--setenv=PATH` is load-bearing: a `--user` unit otherwise gets systemd's default
 PATH, which omits `~/.local/bin`, so bootstrap takes its `uv not found — installing…`
