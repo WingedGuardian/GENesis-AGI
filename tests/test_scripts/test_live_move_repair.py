@@ -135,6 +135,56 @@ def test_td2_a_rollback_killed_partway_finishes_toward_the_tag(w, victim):
     assert foreign_rows(w) == [], "the rollback's own files were reported as foreign"
 
 
+_HAND_TAG = "live-move-20261205T000000Z-4242"
+
+
+def _hand_row(w: World, phase: str = "moving") -> dict:
+    """A hand move's own row (the engine's, with no calling update.sh), its
+    rollback tag created at the tag commit as the engine creates it."""
+    _git(w.root, "tag", _HAND_TAG, w.tag)
+    row = w.row(phase, writer="deploy_candidates", rollback_tag=_HAND_TAG)
+    row.pop("deploy_head")
+    return row
+
+
+def test_a_hand_move_killed_mid_switch_is_healed_toward_its_tag(w):
+    """The Guardian's drop, or any hand move, killed while git wrote the tree:
+    its own row makes the half-written tree one the repair heals, exactly as
+    for update.sh's row."""
+    killed_tag_side(w, "Z3")
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 4, "control: the kill left a mixed tree"
+    before = w.snapshot()
+    r = w.repair()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert_healed(w, before)
+    assert _git(w.root, "rev-parse", "HEAD") == w.tag
+    assert not w.state.exists(), "the healed row was kept"
+
+
+def _hand_row_view(w: World) -> dict:
+    """The row as written, for guard_rc (its tag already exists)."""
+    return json.loads(w.state.read_text())
+
+
+@pytest.mark.parametrize("mode", ["--command", "--boot"])
+def test_a_finished_hand_move_whose_record_was_left_is_cleared(w, mode):
+    """HEAD reached the target on `live` but the engine never cleared its row
+    (killed after the switch): the move finished. The repair syncs the hooks to
+    what HEAD holds, clears the row and drops its tag, never moving `live` back
+    (a hand move has no rollback to finish)."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 10, "control: the shared rule calls it finished"
+    r = w.repair(mode=mode)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not w.state.exists(), "the finished hand row was kept"
+    assert _git(w.root, "rev-parse", "HEAD") == w.to, "`live` was moved back"
+    assert not _git(w.root, "tag", "-l", "live-move-*"), "its tag was left"
+    calls = w.hook_calls()
+    assert [c["argv"] for c in calls] == [["restore-hooks", w.tag, w.to]], calls
+
+
 def test_td2_a_detached_head_at_the_target_is_never_finished(w, mod):
     """The forward case is HEAD on `live` at the target, as the guard's live
     rule has it. Detached there (the guard made to say mixed regardless), the

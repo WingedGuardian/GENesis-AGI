@@ -6094,7 +6094,23 @@ logger or unrelated exceptions with copied text and no provenance.
   written before the move refuses it; the row outlives the run, so a crash
   leaves it for every reader; the old `~/.genesis/live_move.json` side file is
   no longer written or read: no engine ever moved a checkout before it, as
-  readiness refuses every move until PR C2's marker exists), never inferred from git: a moved checkout is adopted only when HEAD is on
+  readiness refuses every move until PR C2's marker exists). A move with no
+  calling update.sh (a hand `rebuild`/`drop`, the Guardian's drop) writes a
+  row of its own into `update_state.json` at its first record point (it holds
+  update.lock and proceeds only when no row stands, after retiring a harmless
+  one): `writer: "deploy_candidates"`, phase "merging", `started_at`, a rollback
+  tag `live-move-<UTC>-<pid>` it creates at the source head, and the same
+  `live_move` record. `clean` and a finished move (after the hook sync, before
+  drop's own confirmation) remove the row and the tag; a kill leaves them, so
+  every reader of the file treats a killed hand move as it treats a killed
+  update, and the boot repair heals it. The shared rule calls a hand row on
+  `live` at its target SAFE (a hand move never bootstraps); the repair then
+  syncs the hooks to HEAD (a sync that fails pages with the `restore-hooks`
+  command, and never keeps the row), clears the row and drops its tag, never
+  moving `live` back; a hand-run bootstrap there refuses naming `repair-move`,
+  never `--post-merge`, and records no crashed update. Orphan `live-move-*`
+  tags are pruned by the next hand move.
+  What the engine did is read from that record, never inferred from git: a moved checkout is adopted only when HEAD is on
   `live` at exactly the commit the record names, then moved back to the
   rollback tag with its git hooks restored (`restore-hooks`), and the services
   restart on the old tip. `restore-hooks` exits 1 when a hook could not be
