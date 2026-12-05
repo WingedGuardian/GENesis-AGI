@@ -1351,3 +1351,58 @@ def test_a_long_run_of_labels_is_linear_for_every_rule(unit):
     start = time.perf_counter()
     s.scrub(unit * (200_000 // len(unit)))
     assert time.perf_counter() - start < 5
+
+
+class TestLabelIsColonFromContributor:
+    """Ported from #5330 (by Beehtrix): ``label is: value`` cut like ``label is value``,
+    on one line, and through a nested label that has its own assignment."""
+
+    @pytest.mark.parametrize("text", ["the password is: hunter2here", "the password is : hunter2here"])
+    def test_password_arm_cuts_is_colon(self, text):
+        out = s.scrub(text)
+        assert "hunter2here" not in out
+        assert R in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :"])
+    def test_token_arm_cuts_is_colon(self, sep):
+        out = s.scrub(f"the api_key {sep} abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    def test_token_is_colon_does_not_cross_newline(self):
+        out = s.scrub("api_key is:\nsecret_access_key: abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    def test_password_is_colon_does_not_cross_newline(self):
+        out = s.scrub("password is:\npassword: hunter2here")
+        assert "hunter2here" not in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :", "is: "])
+    def test_token_is_colon_then_next_label_same_line(self, sep):
+        out = s.scrub(f"api_key {sep} secret_access_key: abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    @pytest.mark.parametrize("sep", ["is:", "is :"])
+    def test_password_is_colon_then_next_label_same_line(self, sep):
+        out = s.scrub(f"password {sep} password: hunter2here")
+        assert "hunter2here" not in out
+
+    def test_token_is_colon_then_equals_label_same_line(self):
+        out = s.scrub("api_key is: password=hunter2here")
+        assert "hunter2here" not in out
+
+    def test_password_is_colon_then_is_label(self):
+        out = s.scrub("password is: password is hunter2here")
+        assert "hunter2here" not in out
+
+    def test_token_is_colon_then_is_label(self):
+        out = s.scrub("api_key is: secret_access_key is abcdefghij0123456789")
+        assert "abcdefghij0123456789" not in out
+
+    @pytest.mark.parametrize("sep", ["is\n:", "is\r\n=", "is\n\t:"])
+    def test_is_separator_does_not_span_newline(self, sep):
+        text = f"password {sep} documentation"
+        assert s.scrub(text) == text
+
+    @pytest.mark.parametrize("space", ["\xa0", "\x0c", "\x0b", " \t"])
+    def test_is_separator_takes_any_space_on_its_line(self, space):
+        assert "hunter2here" not in s.scrub(f"password is{space}: hunter2here")

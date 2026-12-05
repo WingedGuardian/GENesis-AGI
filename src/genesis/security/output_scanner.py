@@ -100,7 +100,8 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "credential_assignment",
         re.compile(
-            r"(?i)(password|token|secret|api[_\s]?key)\s*(?:is\s*)?[:=]\s*['\"]?"
+            # "is" and its ":"/"=" stay on one line (from #5330).
+            r"(?i)(password|token|secret|api[_\s]?key)\s*(?:is[^\S\r\n]*)?[:=]\s*['\"]?"
             r"[a-zA-Z0-9/+=_\-]{8,}",
         ),
     ),
@@ -393,24 +394,29 @@ def _whole_keys(content: str, spans: list[tuple[int, int, str]]) -> list[tuple[i
     A label has no left anchor, so a label glued to the end of a key
     (``ghp_...token is: x``) starts its cut inside the key; the key redactors run
     after the cut and the short remainder no longer matches them, so most of the
-    key would stay. Moving the start to the key's start cuts the key whole."""
+    key would stay. Moving the start to the key's start cuts the key whole.
+
+    Keys can overlap (one key shape inside another), and the start moved into an
+    inner key may still sit inside an outer one. Overlapping keys are merged
+    first, so the start moves to the earliest key of the chain in one step."""
     keys = [m.span() for p in _REDACTORS.values() for m in p.finditer(content)]
     if _shared_shape_present(content):
         keys += [m.span() for p in _SHARED_REDACTORS.values() for m in p.finditer(content)]
     if not keys:
         return spans
     keys.sort()
-    starts = [k[0] for k in keys]
-    reach: list[int] = []  # the furthest key end among keys starting at or before i
-    for _, end in keys:
-        reach.append(max(end, reach[-1]) if reach else end)
+    merged: list[list[int]] = []
+    for key_start, key_end in keys:
+        if merged and key_start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], key_end)
+        else:
+            merged.append([key_start, key_end])
+    starts = [m[0] for m in merged]
     out = []
     for start, end, name in spans:
-        i = bisect.bisect_left(starts, start) - 1  # keys starting strictly before
-        while i >= 0 and keys[i][1] <= start and reach[i] > start:
-            i -= 1
-        if i >= 0 and keys[i][1] > start:
-            start = keys[i][0]
+        i = bisect.bisect_left(starts, start) - 1  # the merged run starting strictly before
+        if i >= 0 and merged[i][1] > start:
+            start = merged[i][0]
         out.append((start, end, name))
     return out
 

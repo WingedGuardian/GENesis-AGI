@@ -802,3 +802,75 @@ def test_a_label_glued_to_a_key_never_leaves_part_of_the_key(text):
 
     out, _ = redact_credentials(text)
     assert "A1b2" not in out and "AAAAAAAAAA" not in out and "hunter22hunter" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-proj-AAAAAAAAAA-sk-ant-" + "B" * 20 + "token is: hunter2here",
+        "sk-privatePrefix123-glpat-" + "B" * 15 + "secret: hunter2here",
+        "sk-proj-AAAAAAAAAA-sk-ant-" + "B" * 20 + "token: hunter2here",
+        "sk-proj-AAAAAAAAAA-sk-ant-BBBBBglpat-" + "C" * 15 + "token is: hunter2here",
+    ],
+)
+def test_a_cut_inside_overlapping_keys_starts_at_the_earliest_key(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(text)
+    assert out.startswith("[redacted:"), out
+    assert "AAAAAAAAAA" not in out and "privatePrefix" not in out and "hunter2here" not in out
+
+
+@pytest.mark.parametrize("space", ["\xa0", "\x0c", "\x0b", " \t"])
+def test_is_separator_takes_any_space_on_its_line(space):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(f"token is{space}: hunter2hunter2")
+    assert "hunter2hunter2" not in out
+
+
+# The tests below are ported from #5330 (by Beehtrix): nested labels behind an
+# "is" separator, quoted or not, and a separator that never spans a newline.
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_detects_credential_assignment_is_colon(sep):
+    result = scan_outbound(f"the password {sep} hunter2here")
+    assert "credential_assignment" in result.detected
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_redacts_value_on_line_after_is_colon_label(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} password:\nhunter2here"
+    redacted, found = redact_credentials(text)
+    assert "hunter2here" not in redacted
+    assert found
+    assert scan_outbound(redacted).safe
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password is: "password:\nhunter2hunter2"',
+        "password is= password:\nhunter2hunter2",
+        'password is= "password:\nhunter2hunter2"',
+        "password is= password is= hunter2hunter2",
+    ],
+)
+def test_redacts_nested_label_after_is_separator(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    redacted, found = redact_credentials(text)
+    assert "hunter2hunter2" not in redacted
+    assert found
+
+
+@pytest.mark.parametrize("sep", ["is\n:", "is\r\n=", "is\n\t:"])
+def test_is_separator_does_not_span_newline(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} documentation"
+    assert "credential_assignment" not in scan_outbound(text).detected
+    redacted, found = redact_credentials(text)
+    assert redacted == text
+    assert not found

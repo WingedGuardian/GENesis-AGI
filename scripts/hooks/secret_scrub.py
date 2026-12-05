@@ -335,7 +335,8 @@ _SINGLE_CREDENTIAL_PATTERN = re.compile(
 # expected ("pin is: password: x") cannot hide the value after it. Each regex stops
 # at the value's minimum length and the value's end comes from one scan of its run,
 # shared by every label inside that run, so a long run of labels stays linear.
-_LABEL_SEPARATOR = r"\s*(?:is\s*[:=]\s*|is\s+|[:=]\s*)"
+# "is" and its ":"/"=" stay on one line (from #5330).
+_LABEL_SEPARATOR = r"\s*(?:is[^\S\r\n]*[:=]\s*|is\s+|[:=]\s*)"
 _TOKEN_FLOOR_PATTERN = re.compile(
     _TOKEN_LABEL + _LABEL_SEPARATOR + r"(?P<value>[A-Za-z0-9_\-\./+]{16})", re.IGNORECASE
 )
