@@ -1,0 +1,1 @@
+- Rewrite the README against the current code: describe the FalkorDB graph store, cross-store repair and the A2A peer layer; scope claims about self-edits, self-healing and outbound gating to what ships; correct stale counts; and restate the roadmap (coordination between instances moves to V3.x on top of A2A; V4 is one coherent, measured mind on a single install).
