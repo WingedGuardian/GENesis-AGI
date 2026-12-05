@@ -1137,6 +1137,11 @@ diff, not just the section.
 - **It does not merge without the owner's authorization** (step 4): a per-PR
   yes, or the owner's closing request covering a PR whose every gate passes.
   Ever.
+- **A premise you stated behind an owner's decision that turns out wrong is
+  asked again at once** (a merge yes, an accepted finding, a send-back), with the
+  corrected fact (genesis-development, "A premise behind an owner's decision
+  turns out wrong"). A merge yes resting on that premise does not cover the PR
+  until the owner answers again.
 - **It fixes findings on other sessions' PRs.** That is the normal case, not an
   exception — measured: PR #1541's originating session had died and the work sat
   unowned. Ownership lives with the queue, not with the author.
