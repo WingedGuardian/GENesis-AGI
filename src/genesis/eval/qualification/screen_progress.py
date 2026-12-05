@@ -45,6 +45,7 @@ class ArmProgress:
         self.independent = independent
         self.keys = [case.contract if independent else None for case in cohort]
         self.groups = {}
+        self.skipped = set()
         for key, case, prior in zip(self.keys, cohort, baseline, strict=True):
             selected, paired, grades = self.groups.setdefault(key, ([], [], []))
             selected.append(case)
@@ -56,7 +57,15 @@ class ArmProgress:
         return grade_prefix(*self.groups[key], contracts=scope)
 
     def pending(self, index):
-        return self.verdicts[self.keys[index]]["outcome"] == "pending"
+        return index not in self.skipped and self.verdicts[self.keys[index]]["outcome"] == "pending"
+
+    def skip_acquired(self, indices):
+        self.skipped.update(indices)
+
+    def quarantine(self, contract):
+        if self.verdicts[contract]["outcome"] != "pending":
+            raise Incomplete("judge screen quarantined a finished contract")
+        self.verdicts[contract]["outcome"] = "incomplete"
 
     def record(self, index, grade):
         key = self.keys[index]
@@ -67,7 +76,8 @@ class ArmProgress:
         if not self.independent:
             return self.verdicts[None]
         outcomes = {verdict["outcome"] for verdict in self.verdicts.values()}
-        outcome = next(name for name in ("pending", "invalid_grade", "survives", "eliminated") if name in outcomes)
+        outcome = next(name for name in ("pending", "incomplete", "invalid_grade", "survives", "eliminated")
+                       if name in outcomes)
         return {"outcome": outcome, "contracts": self.verdicts}
 
 

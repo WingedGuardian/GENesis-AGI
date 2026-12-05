@@ -331,6 +331,21 @@ checks the owner chronology and raw journals as well as the frozen consent and
 account fingerprints. It derives a unique successor path without launching
 it.
 
+For an interrupted v2 screen with eligible archived evidence, use plan version
+3 and protocol `judge_screen_v3`. Preserve the full frozen v2 geometry and
+effective requests. Add `interrupted_screen` with file references for the
+old plan, decision, owner journal, report, and every child journal, plus the
+quarantined model alias and attempt ID. Use the reader-derived successor path.
+Offline admission replays the earlier eligible grades and computes the new
+attempt ceiling. The spending decision binds that derived count and the
+new plan hash. Only remaining eligible requests enter the new allocation.
+
+The successor inherits all prior charges and the unresolved reservation,
+including evidence from the stopped v2 screen. The original receipt and
+response remain private historical evidence. Its quarantined contract appears
+as incomplete in the successor report even when the successor journal seals
+and other contracts reach their diagnostic decisions.
+
 An exclusive launch directory owns five private attempt journals. An
 existing directory always prevents another launch. In v1, each arm stops at
 two errors in a class or an invalid grade. A valid v1 candidate improves the
