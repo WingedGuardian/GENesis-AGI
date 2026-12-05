@@ -1,1 +1,0 @@
-- An interactive Claude Code session whose session-start registration failed now gets its `cc_sessions` row, with its claude pid, at its next prompt (best effort), so the reaper and the MCP verification session stamp see the right process. The same per-prompt write keeps the row's pid and `model` current.

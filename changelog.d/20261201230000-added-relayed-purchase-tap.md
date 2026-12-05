@@ -1,1 +1,0 @@
-- A relayed session (a peer relaying the owner's request) that reaches a control reading as a purchase now asks the owner's one-tap Telegram approval, with Approve and Deny, instead of being refused. One tap lets one action through, once; `relay_purchase_approval.enabled: false` in `config/payments.yaml` restores the refusal.

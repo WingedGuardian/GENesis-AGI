@@ -1,1 +1,0 @@
-- Defer a scheduled transcript analytics tick while the default projects directory is missing and the store is fresh. Missing sources remain errors for historical stores and nondefault projects paths.
