@@ -146,6 +146,13 @@ validated request identity; ordinary legacy environment reads remain raw.
 Each step runs on one session first (`GENESIS_MCP_SHARED_STAGE=<stage>` in that
 session's environment), then for the install (the overlay).
 
+Before activating shared knowledge writers, verify that the shared service,
+dashboard and running stdio writers using the same knowledge directory all
+enforce file-source ownership. Older stdio processes can outlive a change in
+the default launch command. Drain those writers before activation. Switching
+to stdio on an upgraded runtime keeps the ownership check. An older binary
+ignores the stored claims, so a binary rollback suspends the guarantee.
+
 1. `status` names the expected units as ready and the expected servers as `adapter`.
 2. A foreground session at `memory-floor`: a recall returns results; the memory MCP
    process count for that session is the adapter, not a full server.

@@ -10,15 +10,31 @@ async def configure_tools(root, service, record):
         knowledge = importlib.import_module("genesis.mcp.memory.knowledge")
         from genesis.knowledge import tree_index
         from genesis.knowledge.applications import resume_review
+        from genesis.knowledge.file_sources import check_file_origin
+        from genesis.knowledge.manifest import ManifestManager
         from genesis.runtime._core import GenesisRuntime
 
+        manifest = ManifestManager(root / "document-origins")
+        documents.ManifestManager = lambda: manifest
+        mismatch = (root / "caller/claimed.pdf").resolve()
+        check_file_origin(manifest, str(mismatch), root / "synthetic-assigned-origin", reserve=True)
+        # The index and query cases exercise cache-miss and cache-hit ownership
+        # checks on files controlled by this fixture.
+        cached_mismatch = (root / "caller/claimed-cached.pdf").resolve()
+        check_file_origin(manifest, str(cached_mismatch), root / "synthetic-assigned-origin", reserve=True)
+        for name in ["ordinary-indices", "shared-indices"]:
+            tree_index._INDICES_DIR = root / name
+            tree_index.save_tree_index(str(cached_mismatch), "pi-retained-fixture", {})
         tree_index._INDICES_DIR = root / "ordinary-indices"
 
         class PageIndex:
-            async def upload_document(self, path):
+            async def upload_document(self, path, *, verified):
                 from pathlib import Path
 
-                record("upload", text=Path(path).read_text())
+                assert Path(path).resolve() == verified.origin
+                text = Path(path).read_text()
+                verified.reserve()
+                record("upload", text=text)
                 return "pi-caller-fixture"
 
             async def get_tree(self, doc_id):

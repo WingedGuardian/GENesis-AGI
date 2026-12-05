@@ -21,15 +21,16 @@ import hashlib
 import json
 import logging
 import os
-import stat
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
+from genesis.knowledge.file_sources import FileSourceError, open_verified_file
 from genesis.util.tmp import big_tmp_dir
 
 logger = logging.getLogger(__name__)
@@ -42,42 +43,35 @@ class TreeIndexInputUnavailable(ValueError):
     """The optional ingest index has no verified local PDF to upload."""
 
 
+@dataclass(frozen=True)
+class VerifiedTreeInput:
+    """File location and optional ownership claim for a staged upload."""
+
+    origin: Path | None = None
+    require_home: bool = False
+    reserve: Callable[[], None] | None = None
+
+
 @contextmanager
-def _open_ingest_pdf(path: str) -> Iterator[tuple[BinaryIO, int]]:
-    """Open a regular PDF through the checked HOME directory."""
-    home = Path.home().resolve(strict=True)
+def _open_ingest_pdf(path: str, verified: VerifiedTreeInput) -> Iterator[tuple[BinaryIO, int]]:
+    """Open a regular PDF through the checked root and verify its origin."""
     try:
         resolved = Path(os.path.realpath(path, strict=True))
-        relative = resolved.relative_to(home)
-        if not relative.parts:
-            raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME")
-
-        # Search permission is sufficient to open an explicitly named child.
-        directory_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
-        dir_fd = os.open(home, directory_flags)
-        try:
-            for part in relative.parts[:-1]:
-                parent_fd = dir_fd
-                dir_fd = os.open(part, directory_flags, dir_fd=parent_fd)
-                os.close(parent_fd)
-            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        finally:
-            os.close(dir_fd)
-    except ValueError:
-        raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME") from None
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
             raise
         raise TreeIndexInputUnavailable("Tree indexing input is unavailable") from None
-
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or os.readlink(f"/proc/self/fd/{fd}") != str(resolved):
-            raise TreeIndexInputUnavailable("Tree indexing could not verify the opened file")
-        with os.fdopen(fd, "rb", closefd=False) as source:
-            yield source, info.st_size
-    finally:
-        os.close(fd)
+    if verified.origin is not None and resolved != verified.origin:
+        raise TreeIndexInputUnavailable("Tree indexing file origin changed")
+    root = Path.home().resolve(strict=True) if verified.require_home else Path(resolved.anchor)
+    if not resolved.is_relative_to(root):
+        raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME")
+    with ExitStack() as opened:
+        try:
+            source = opened.enter_context(open_verified_file(resolved, root=root))
+        except FileSourceError as exc:
+            raise TreeIndexInputUnavailable(str(exc)) from None
+        yield source
 
 
 def _copy_ingest_pdf(source: BinaryIO, target: BinaryIO, remaining: int) -> None:
@@ -91,18 +85,32 @@ def _copy_ingest_pdf(source: BinaryIO, target: BinaryIO, remaining: int) -> None
         raise TreeIndexInputUnavailable("Tree indexing input changed during staging")
 
 
-def _submit_ingest_pdf(submit: Callable[[str], dict], path: str) -> dict:
+def _cleanup_staged_pdf(directory: tempfile.TemporaryDirectory[str]) -> None:
+    try:
+        directory.cleanup()
+    except OSError as error:
+        logger.warning("Could not remove PageIndex staging directory (%s)", error.errno)
+
+
+def _submit_ingest_pdf(
+    submit: Callable[[str], dict], path: str, verified: VerifiedTreeInput,
+) -> dict:
     # The worker owns the copy even if the awaiting coroutine is cancelled.
     with ExitStack() as cleanup:
-        with _open_ingest_pdf(path) as (source, size):
-            directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="pageindex-", dir=big_tmp_dir()))
-            staged = Path(directory) / Path(path).name
+        with _open_ingest_pdf(path, verified) as (source, size):
+            if verified.reserve is not None and size == 0:
+                raise TreeIndexInputUnavailable("Tree indexing input is empty")
+            directory = tempfile.TemporaryDirectory(prefix="pageindex-", dir=big_tmp_dir())
+            cleanup.callback(_cleanup_staged_pdf, directory)
+            staged = Path(directory.name) / Path(path).name
             fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(fd, "wb", closefd=False) as target:
                     _copy_ingest_pdf(source, target, size)
             finally:
                 os.close(fd)
+        if verified.reserve is not None:
+            verified.reserve()
         return submit(str(staged))
 
 
@@ -124,18 +132,18 @@ class TreeIndexClient:
         path: str,
         *,
         timeout_seconds: int = 300,
-        require_home: bool = False,
+        verified: VerifiedTreeInput | None = None,
     ) -> str:
         """Upload a PDF and poll until processing completes.
 
-        Returns the doc_id on success. Automatic ingestion uses require_home
-        to upload a private copy of a verified file beneath HOME.
+        A verified input is staged privately before the worker claims the
+        file key and calls the provider. Its HOME restriction is optional.
         Raises TimeoutError if processing doesn't complete within timeout.
         Raises RuntimeError if PageIndex reports processing failure.
         """
         submit = self._client.submit_document
-        if require_home:
-            submit = partial(_submit_ingest_pdf, submit)
+        if verified is not None:
+            submit = partial(_submit_ingest_pdf, submit, verified=verified)
         result = await asyncio.to_thread(submit, path)
         doc_id = result.get("doc_id") or result.get("id")
         if not doc_id:

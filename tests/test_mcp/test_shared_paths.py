@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from genesis.knowledge.file_sources import check_file_origin
 from genesis.knowledge.manifest import ManifestManager
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
 from tests.test_mcp.test_shared_forwarder import frame, receive, send, stop_child
@@ -33,10 +34,14 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             (folder / f"case-{index}").mkdir(parents=True)
             (folder / identity).write_text(text)
         if cached:
+            check_file_origin(manifest, identity, (caller / identity).resolve(), reserve=True)
             extracted = manifest.save_extracted_text(identity, "CALLER fixture", "text")
             manifest.add_source(identity, source_type="text", extracted_path=extracted,
                                 unit_ids=[f"prior-unit-{index}"],
                                 content_hash=hashlib.sha256(b"CALLER fixture").hexdigest()[:32])
+    legacy_source = "retired.txt"
+    legacy_path = manifest.save_extracted_text(legacy_source, "kept legacy fixture", "text")
+    manifest.add_source(legacy_source, source_type="text", extracted_path=legacy_path, unit_ids=["legacy-unit"])
     staging = tmp_path / "pageindex-tmp"
     env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted",
                GENESIS_BIG_TMP=str(staging))
@@ -107,10 +112,23 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                     mismatches.append(receipt)
             (tmp_path / "path-receipts.json").write_text(json.dumps(receipts, indent=2))
             actual_sources = {item["source"] for item in ManifestManager(root=tmp_path / "manifest").list_sources()}
-            assert actual_sources == {f"case-{index}/note.txt" for index in range(4)}
+            assert actual_sources == {f"case-{index}/note.txt" for index in range(4)} | {legacy_source}
+            events = tmp_path / "path-events.jsonl"
+            previous = len(events.read_text().splitlines())
+            request = frame("legacy-owner", "tools/call", name="knowledge_ingest_source",
+                            arguments={"source": legacy_source, "project_type": "synthetic"})
+            if era == "2025-06-18":
+                request["params"].pop("_meta")
+            await send(frontend, request)
+            reply = await receive(frontend)
+            result = reply["result"]["structuredContent"]
+            assert reply["id"] == "legacy-owner" and "file origin" in result["error"], reply
+            assert result["unit_ids"] == [] and legacy_path.read_text() == "kept legacy fixture"
+            assert [json.loads(line)["event"] for line in events.read_text().splitlines()[previous:]] == [
+                "orchestrator",
+            ]
             # Exercise the public metadata seam on the actual backend. No
             # malformed/misbound hint may reach its orchestrator constructor.
-            events = tmp_path / "path-events.jsonl"
             actual_path = str(caller / "case-0/note.txt")
             control_path = caller / "direct-control.txt"
             control_path.write_text("CALLER direct control")
@@ -162,7 +180,8 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                 })
             await send(frontend, request)
             reply = await receive(frontend)
-            assert reply["id"] == "native-conflict" and "error" in reply
+            assert reply["id"] == "native-conflict" and reply["error"]["code"] == -32600
+            assert reply["error"]["message"] == "Caller file metadata is reserved for the forwarder"
             assert events.read_text() == before
             # Absence of the OPTIONAL hint remains valid on an absolute call,
             # after the malformed requests and frontend refusal.

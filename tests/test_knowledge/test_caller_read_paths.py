@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from genesis.knowledge import file_sources
+from genesis.knowledge.file_sources import check_file_origin
 from genesis.knowledge.manifest import ManifestManager
 from genesis.knowledge.orchestrator import KnowledgeOrchestrator
 from genesis.knowledge.processors.base import ProcessedContent
@@ -25,8 +27,38 @@ def orchestrator(tmp_path, processor=None, *, extension=".txt", tree=None):
                                  tree_index_client=tree), manifest, distill
 
 
+async def test_unverified_legacy_source_stays_readable_without_serving_ingest_cache(tmp_path):
+    missing = tmp_path / "retired.txt"
+    source = str(missing)
+    orch, manifest, distill = orchestrator(tmp_path)
+    extracted = manifest.save_extracted_text(source, "retained fixture", "text")
+    manifest.add_source(source, source_type="text", extracted_path=extracted, unit_ids=["prior-unit"])
+    before = manifest.manifest_path.read_bytes()
+
+    result = await orch.ingest_source(source, project_type="synthetic")
+
+    assert result.error and "file origin" in result.error
+    assert result.unit_ids == []
+    assert manifest.manifest_path.read_bytes() == before
+    assert extracted.read_text() == "retained fixture"
+    assert manifest.get_units_for_source(source) == ["prior-unit"]
+    distill.assert_not_awaited()
+
+
+async def test_missing_path_with_parent_segments_cannot_ingest_existing_file(tmp_path):
+    actual = tmp_path / "note.txt"
+    actual.write_text("synthetic note")
+    path = tmp_path / "missing" / ".." / actual.name
+    orch, manifest, distill = orchestrator(tmp_path)
+
+    result = await orch.ingest_source(str(path), project_type="synthetic")
+
+    assert result.error and "Processing failed" in result.error
+    assert manifest.list_sources() == []
+    distill.assert_not_awaited()
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["ordinary", "split-read"])
-@pytest.mark.parametrize("state", ["fresh", "unchanged", "changed", "legacy", "unreachable"])
+@pytest.mark.parametrize("state", ["fresh", "unchanged", "changed", "no-hash", "unreachable"])
 async def test_original_cache_and_copied_bytes_follow_read_location(tmp_path, monkeypatch, explicit, state):
     caller, server = tmp_path / "caller", tmp_path / "server"
     caller.mkdir()
@@ -36,10 +68,11 @@ async def test_original_cache_and_copied_bytes_follow_read_location(tmp_path, mo
     (server / "note.txt").write_text("SERVER collision")
     orch, manifest, distill = orchestrator(tmp_path)
     if state != "fresh":
+        check_file_origin(manifest, "note.txt", actual.resolve(), reserve=True)
         previous = "CALLER current" if state == "unchanged" else "previous content"
         extracted = manifest.save_extracted_text("note.txt", previous, "text")
         manifest.add_source("note.txt", source_type="text", extracted_path=extracted,
-                            unit_ids=["prior-unit"], content_hash=None if state == "legacy" else
+                            unit_ids=["prior-unit"], content_hash=None if state == "no-hash" else
                             hashlib.sha256(previous.encode()).hexdigest()[:32])
     if state == "unreachable":
         actual.unlink()  # The owned fixture only; leave server lookalike in place.
@@ -104,9 +137,30 @@ async def test_omitted_keyword_retains_custom_processor_source(tmp_path, explici
             return True
 
     orch, _, distill = orchestrator(tmp_path, Processor())
-    await orch.ingest_source("identity.txt", project_type="synthetic",
-                             **({"read_path": str(tmp_path / "read.txt")} if explicit else {}))
-    assert distill.await_args.args[0].source_path == ("identity.txt" if explicit else "processor-owned-origin")
+    identity = str(tmp_path / "identity.txt")
+    actual = tmp_path / "read.txt" if explicit else Path(identity)
+    actual.touch()
+    await orch.ingest_source(identity, project_type="synthetic",
+                             **({"read_path": str(actual)} if explicit else {}))
+    assert distill.await_args.args[0].source_path == (identity if explicit else "processor-owned-origin")
+
+
+async def test_alias_keeps_presented_filename_but_reads_the_bound_origin(tmp_path):
+    actual = tmp_path / "document.payload"
+    actual.write_text("owned note")
+    alias = tmp_path / "note.TXT"
+    alias.symlink_to(actual)
+    orch, manifest, distill = orchestrator(tmp_path)
+
+    result = await orch.ingest_source(str(alias), project_type="synthetic")
+
+    assert result.error is None
+    content = distill.await_args.args[0]
+    assert content.source_path == str(alias)
+    assert content.metadata["filename"] == "note.TXT" and content.metadata["extension"] == ".TXT"
+    original = Path(manifest.list_sources()[0]["original_path"])
+    assert original.suffix == ".TXT" and original.read_text() == "owned note"
+    check_file_origin(manifest, str(alias), actual.resolve())
 
 
 @pytest.mark.parametrize("location", [
@@ -137,8 +191,8 @@ async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeyp
     (server / "read.pdf").write_text("SERVER PDF collision")
     if location == "inside-verification-error":
         missing_proc_entry = Mock(side_effect=FileNotFoundError(2, "synthetic descriptor verification error"))
-        worker_os = SimpleNamespace(**{**vars(tree_index.os), "readlink": missing_proc_entry})
-        monkeypatch.setattr(tree_index, "os", worker_os)
+        worker_os = SimpleNamespace(**{**vars(file_sources.os), "readlink": missing_proc_entry})
+        monkeypatch.setattr(file_sources, "os", worker_os)
 
     class PDF:
         async def process(self, source):

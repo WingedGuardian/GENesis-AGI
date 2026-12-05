@@ -605,7 +605,11 @@ disappearing files, an absolute-looking literal that becomes a file, and
 non-regular input. The task cases cover required fields and failed home
 expansion in both protocol eras. Ordinary API tests
 cover cache states, copied originals, batch spelling/symlinks, tree keys/HOME
-guards and real PDF extraction with pool shutdown.
+guards and real PDF extraction with pool shutdown. The file-origin cases
+exercise atomic claim publication, orphan artifacts, legacy refusal and
+re-ingestion through the same key. The shared ingestion fixture also verifies
+that refusing an unverified legacy key preserves its saved data and stops
+before distillation.
 The ingestion fixtures verify the actual PageIndex wrapper stages eligible
 documents and removes the copy after submission. The shared fixture exercises
 this through stdio and HTTP in both protocol eras. The worker checks cover

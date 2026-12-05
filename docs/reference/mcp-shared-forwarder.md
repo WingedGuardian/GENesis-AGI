@@ -61,15 +61,27 @@ browser upload are outside this immediate shared-file mapping.
 Rewritten ingestion arguments carry request-local original identity metadata:
 cache keys, unit IDs, manifest sources and tree keys retain the supplied source
 or directory spelling, while extraction and uploads read the caller's absolute
-file. This adds no persistent alias mapping or cache migration. Optional
-`read_path`/`read_directory` orchestrator arguments default to the existing
-ordinary behavior; ordinary callers omit them.
+file. The stored keys and existing records keep their format. Ordinary callers
+omit the optional `read_path` and `read_directory` arguments.
+
+Ordinary and shared file ingestion bind each stored key to one canonical file
+location before publishing. Re-ingestion from the same location can reuse the
+cache or update the artifacts. A different origin, an unreadable claim or a
+legacy record without a claim refuses the ingest. Existing records can still
+be read. An ambiguous key needs explicit owner reconciliation before it can be
+reused. A claim contains a digest of the source key and location and remains
+after cancellation or deletion of the last unit. The file and its derived
+artifacts may have different lifetimes. The claim covers file-source identity.
+URL ingestion and knowledge-unit upserts by concept keep their existing rules.
 
 Automatic PageIndex indexing stages a private copy of a verified regular PDF
 under the configured large-temp root. The existing HOME policy applies to the
 opened source. PageIndex receives the staged copy under the original filename,
-and the source identity remains the tree key. The submission worker removes the
-copy when the SDK call returns or raises. A stalled SDK call can retain its copy.
+and the source identity remains the tree key. Explicit document indexing and
+query auto-indexing also check the origin and stage a verified copy. Their file
+locations remain eligible under their existing policy. A legacy cached tree
+remains readable by its path. The submission worker removes the copy when the
+SDK call returns or raises. A stalled SDK call can retain its copy.
 
 The reserved `_meta["genesis/callerPath"]` hint is emitted only for rewritten
 source/directory arguments. The backend checks its exact shape and binding to

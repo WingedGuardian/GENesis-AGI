@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from genesis.knowledge import tree_index
+from genesis.knowledge import file_sources, tree_index
+from genesis.knowledge.file_sources import FileSourceError
 from genesis.knowledge.tree_index import (
+    VerifiedTreeInput,
     delete_tree_index,
     get_client,
     load_tree_index,
@@ -89,7 +91,7 @@ async def test_ingest_upload_skips_unavailable_input(tmp_path, monkeypatch, kind
         size = 100 if kind == "short-copy" else 1
 
         @contextmanager
-        def opened_fixture(_):
+        def opened_fixture(_, verified):
             with source:
                 yield source, size
 
@@ -99,7 +101,7 @@ async def test_ingest_upload_skips_unavailable_input(tmp_path, monkeypatch, kind
     client._client = sdk
 
     with pytest.raises(tree_index.TreeIndexInputUnavailable):
-        await client.upload_document(str(path), require_home=True)
+        await client.upload_document(str(path), verified=VerifiedTreeInput(require_home=True))
     sdk.submit_document.assert_not_called()
     assert list(staging.glob("*")) == []
     if kind.endswith("-copy"):
@@ -116,13 +118,94 @@ async def test_ingest_upload_removes_staging_when_sdk_raises(tmp_path, monkeypat
     client._client = sdk
 
     with pytest.raises(RuntimeError, match="fixture upload error"):
-        await client.upload_document(str(source), require_home=True)
+        await client.upload_document(str(source), verified=VerifiedTreeInput(require_home=True))
     staged = Path(sdk.submit_document.call_args.args[0])
     assert staged.is_relative_to(tmp_path / "staging")
     assert not staged.parent.exists()
     assert source.read_bytes() == b"synthetic PDF"
 
 
+async def test_explicit_index_stages_its_verified_origin_outside_home(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GENESIS_BIG_TMP", str(tmp_path / "staging"))
+    source = tmp_path / "report.pdf"
+    source.write_bytes(b"synthetic source")
+    claim = Mock()
+
+    def submit(path):
+        claim.assert_called_once_with()
+        assert Path(path).parent.parent == tmp_path / "staging"
+        assert Path(path).read_bytes() == b"synthetic source"
+        raise RuntimeError("synthetic provider result")
+
+    client = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
+    client._client = SimpleNamespace(submit_document=Mock(side_effect=submit))
+    with pytest.raises(RuntimeError, match="synthetic provider result"):
+        await client.upload_document(str(source), verified=VerifiedTreeInput(source.resolve(), reserve=claim))
+    client._client.submit_document.assert_called_once()
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+async def test_direct_empty_index_does_not_claim_or_submit(tmp_path):
+    path = tmp_path / "empty.pdf"
+    path.touch()
+    client = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
+    client._client = SimpleNamespace(submit_document=Mock())
+    claim = Mock()
+    with pytest.raises(tree_index.TreeIndexInputUnavailable, match="empty"):
+        await client.upload_document(str(path), verified=VerifiedTreeInput(path, reserve=claim))
+    claim.assert_not_called()
+    client._client.submit_document.assert_not_called()
+
+
+async def test_direct_index_removes_staged_copy_after_ownership_refusal(tmp_path, monkeypatch):
+    staging = tmp_path / "staging"
+    monkeypatch.setenv("GENESIS_BIG_TMP", str(staging))
+    path = tmp_path / "report.pdf"
+    path.write_bytes(b"owned PDF fixture")
+    client = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
+    client._client = SimpleNamespace(submit_document=Mock())
+
+    def refuse():
+        staged, = staging.glob("*/report.pdf")
+        assert staged.read_bytes() == b"owned PDF fixture"
+        raise FileSourceError("synthetic ownership refusal")
+
+    with pytest.raises(FileSourceError, match="synthetic ownership refusal"):
+        await client.upload_document(str(path), verified=VerifiedTreeInput(path, reserve=refuse))
+    client._client.submit_document.assert_not_called()
+    assert list(staging.iterdir()) == []
+
+
+@pytest.mark.parametrize("submit_fails", [False, True])
+def test_staging_cleanup_preserves_the_submission_outcome(tmp_path, monkeypatch, caplog, submit_fails):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GENESIS_BIG_TMP", str(tmp_path / "staging"))
+    source = tmp_path / "report.pdf"
+    source.write_bytes(b"owned PDF fixture")
+
+    class UnreliableCleanup(tree_index.tempfile.TemporaryDirectory):
+        def cleanup(self):
+            super().cleanup()
+            raise OSError("synthetic cleanup error")
+
+    monkeypatch.setattr(tree_index, "tempfile", SimpleNamespace(TemporaryDirectory=UnreliableCleanup))
+    outcome = {"doc_id": "pi-synthetic"}
+    submit = Mock(side_effect=RuntimeError("synthetic submission error") if submit_fails else None,
+                  return_value=outcome)
+
+    def run():
+        return tree_index._submit_ingest_pdf(submit, str(source), VerifiedTreeInput(source, require_home=True))
+
+    if submit_fails:
+        with pytest.raises(RuntimeError, match="synthetic submission error"):
+            run()
+    else:
+        assert run() is outcome
+    assert "Could not remove PageIndex staging directory" in caplog.text
+    assert list((tmp_path / "staging").iterdir()) == []
 @pytest.mark.parametrize("mode", ["rb", "wb"])
 async def test_ingest_worker_owns_descriptors_when_stream_setup_fails(tmp_path, monkeypatch, mode):
     source = tmp_path / "report.pdf"
@@ -146,11 +229,12 @@ async def test_ingest_worker_owns_descriptors_when_stream_setup_fails(tmp_path, 
 
     worker_os = SimpleNamespace(**{**vars(tree_index.os), "fdopen": fail_setup, "close": count_close})
     monkeypatch.setattr(tree_index, "os", worker_os)
+    monkeypatch.setattr(file_sources, "os", worker_os)
     client = tree_index.TreeIndexClient.__new__(tree_index.TreeIndexClient)
     client._client = SimpleNamespace(submit_document=Mock())
     try:
         with pytest.raises(OSError, match="synthetic stream setup error"):
-            await client.upload_document(str(source), require_home=True)
+            await client.upload_document(str(source), verified=VerifiedTreeInput(require_home=True))
         (fd, closefd), = failed
         assert closefd is False
         assert closed == [fd]
@@ -181,14 +265,14 @@ async def test_cancelled_ingest_upload_keeps_staging_until_worker_settles(tmp_pa
     client._client = sdk
     stage_and_submit = tree_index._submit_ingest_pdf
 
-    def worker(submit, path):
+    def worker(submit, path, **kwargs):
         try:
-            return stage_and_submit(submit, path)
+            return stage_and_submit(submit, path, **kwargs)
         finally:
             loop.call_soon_threadsafe(settled.set)
 
     monkeypatch.setattr(tree_index, "_submit_ingest_pdf", worker)
-    task = asyncio.create_task(client.upload_document(str(source), require_home=True))
+    task = asyncio.create_task(client.upload_document(str(source), verified=VerifiedTreeInput(require_home=True)))
     try:
         staged = await asyncio.wait_for(arrived.get(), 10)
         task.cancel()
@@ -270,7 +354,9 @@ async def test_orchestrator_skips_tree_index_below_threshold(tmp_path: Path):
         tree_index_threshold=25,
     )
 
-    result = await orch.ingest_source("/fake.pdf", project_type="test")
+    source = tmp_path / "small.pdf"
+    source.write_bytes(b"synthetic PDF")
+    result = await orch.ingest_source(str(source), project_type="test")
 
     # Tree client should never have been called
     mock_tree_client.upload_document.assert_not_called()

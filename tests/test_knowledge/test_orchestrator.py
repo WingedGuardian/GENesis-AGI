@@ -346,7 +346,7 @@ async def test_distill_failure_cancels_orphan_tree_task(tmp_path: Path, monkeypa
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def fake_tree_source(source):
+    async def fake_tree_source(source, **kwargs):
         started.set()
         try:
             await asyncio.sleep(3600)

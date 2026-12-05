@@ -19,6 +19,8 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
+from genesis.knowledge.file_sources import FileSourceError, open_verified_file
+
 logger = logging.getLogger(__name__)
 
 _KNOWLEDGE_ROOT = Path.home() / ".genesis" / "knowledge"
@@ -97,21 +99,28 @@ class ManifestManager:
         path.write_text(text)
         return path
 
-    def save_original(self, source: str, source_path: Path) -> Path | None:
-        """Copy original source to originals/ if text-based and small enough.
+    def save_original(self, source: str, source_path: Path, *, suffix: str | None = None) -> Path | None:
+        """Copy the canonical source to originals/ if text-based and small enough.
 
         Returns the copied path, or None if skipped.
         """
-        if not source_path.exists():
+        if suffix is None:
+            suffix = source_path.suffix
+        if suffix.lower() not in _TEXT_EXTENSIONS:
             return None
-        if source_path.stat().st_size > _MAX_ORIGINAL_SIZE:
+        try:
+            with open_verified_file(source_path, root=Path(source_path.anchor)) as (original, size):
+                if size > _MAX_ORIGINAL_SIZE:
+                    return None
+                content = original.read(_MAX_ORIGINAL_SIZE + 1)
+        except FileSourceError:
             return None
-        if source_path.suffix.lower() not in _TEXT_EXTENSIONS:
+        if len(content) > _MAX_ORIGINAL_SIZE:
             return None
         self.ensure_dirs()
         h = self.source_hash(source)
-        dest = self.originals_dir / f"{h}{source_path.suffix}"
-        dest.write_bytes(source_path.read_bytes())
+        dest = self.originals_dir / f"{h}{suffix}"
+        dest.write_bytes(content)
         return dest
 
     def add_source(

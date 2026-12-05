@@ -1841,8 +1841,11 @@ other intake evidence retains its dated basis.
   source/directory identities in manifest/cache/tree keys; actual file extraction,
   original copies and PageIndex uploads use the read location. Omitted options
   retain ordinary processor origins and traversal behavior. The existing HOME
-  guard applies to the actual tree-upload file. This stamp covers that path
-  contract; other intake mechanisms retain their individual evidence below.
+  guard applies to the automatic tree upload. Ordinary and shared file
+  writers claim the canonical origin before publishing under a stored key.
+  An incompatible or unverified legacy origin refuses replacement. Existing
+  records stay readable. This stamp covers that path contract; other intake
+  mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1
   `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.

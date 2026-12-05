@@ -34,7 +34,7 @@ def cases_for(tmp_path, service, install):
             "id": "synthetic", "category": "drafting", "prompt": marker, "expected": "synthetic",
         }) + "\n")
         (directory / "resume.txt").write_text(marker + " resume")
-        for name in ("index.pdf", "query.pdf"):
+        for name in ("index.pdf", "query.pdf", "claimed.pdf", "claimed-cached.pdf"):
             (directory / name).write_text(marker + " synthetic PageIndex upload")
     # A raw string with a server-cwd lookalike must remain literal resume text.
     (server / "literal-resume").write_text("SERVER should never reach reviewer")
@@ -55,6 +55,8 @@ def cases_for(tmp_path, service, install):
             case("missing-document", "document_index", path="missing.pdf"),
             case("file-resume", "resume_review", resume_source="resume.txt"),
             case("raw-resume", "resume_review", resume_source="literal-resume"),
+            case("claimed-index", "document_index", path="claimed.pdf"),
+            case("claimed-query", "document_query", path_or_doc_id="claimed-cached.pdf", question="synthetic"),
         ]
     return [
         case("evo", "evo_run", base_prompt="synthetic", n_variants=1, eval_limit=1,
@@ -177,6 +179,10 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 assert expected_events["index"] == [{"event": "upload", "text": "CALLER synthetic PageIndex upload"}]
                 assert expected_events["file-resume"][-1]["text"] == "CALLER resume"
                 assert expected_events["raw-resume"][-1]["text"] == "literal-resume"
+                for index, case in enumerate(cases):
+                    if case["label"].startswith("claimed-"):
+                        assert "file origin" in oracle[index]["error"]
+                        assert expected_events[case["label"]] == []
             (tmp_path / "tool-path-receipts.json").write_text(json.dumps(receipts, indent=2))
             frontend.stdin.close()
             assert await asyncio.wait_for(frontend.wait(), 30) == 0
