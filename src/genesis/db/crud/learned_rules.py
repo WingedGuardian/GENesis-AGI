@@ -239,7 +239,7 @@ async def apply_add_rule(
     _check_evidence(source, "capture", words)
     cursor = await db.execute(
         "SELECT 1 FROM learned_rule_evidence "
-        "WHERE source = ? AND session_id = ? AND locator = ? AND kind = 'capture'",
+        "WHERE source = ? AND session_id = ? AND locator = ?",
         (source, session_id, locator),
     )
     if await cursor.fetchone() is not None:

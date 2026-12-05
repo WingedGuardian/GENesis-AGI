@@ -201,6 +201,14 @@ async def test_one_owner_line_is_never_both_capture_and_restatement(raw):
     assert await lr.count_restatements(raw, rule_id, since="2000-01-01") == 0
 
 
+async def test_add_rule_from_a_line_recorded_as_a_restatement_is_a_quiet_no_op(raw):
+    rule_id = await _add(raw)
+    args = {"source": "claude_code", "session_id": "s9", "locator": "3"}
+    assert await lr.add_evidence(raw, rule_id, kind="restatement", words="again", **args)
+    assert await _add(raw, rule="Never page me on Sunday.", **args) is None
+    assert len(await lr.list_active(raw, "global")) == 1
+
+
 async def test_count_restatements_since(raw):
     rule_id = await _add(raw)
     for line in ("1", "2"):
