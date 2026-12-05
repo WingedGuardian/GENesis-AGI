@@ -184,6 +184,9 @@ async def test_no_unexpected_tables(db):
         "peer_grants",  # peer registry: per-peer grants
         "peer_outbox",  # retained collection and reply anchors
         "resume_marks",  # /resume done-marker verdicts, one row per judged session
+        "learned_rules",  # rules learned from the owner's corrections
+        "learned_rule_evidence",  # the owner words each learned rule rests on
+        "learned_rules_history",  # one row per change to a learned rule
     }
     for table in tables:
         assert table in known, f"Unexpected table: {table}"
