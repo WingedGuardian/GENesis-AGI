@@ -16,6 +16,7 @@ from genesis.mcp.health.settings import (
     _load_yaml_local,
     _load_yaml_merged,
     _local_filename,
+    _validate_ego,
     gate_disable_error,
 )
 
@@ -173,13 +174,26 @@ async def settings_update(domain_name: str):
 
     if domain_name in _CHANGED_KEYS_ONLY:
         changes = _changed_keys(domain.config_filename, changes, shown)
+    elif domain_name == "ego" and isinstance(shown, dict):
+        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
 
-    # Validate
+        edited = _changed_keys(domain.config_filename, changes, shown)
+        changes = {
+            key: value for key, value in changes.items()
+            if key not in CONTINUOUS_SETTING_KEYS or key in edited
+        }
+
+    # Keep the overlay validated for Ego cross-field constraints through the write.
+    ego_overlay = (
+        _deep_merge(_load_yaml_local(domain.config_filename), changes) if domain_name == "ego" else None
+    )
     validator = _DOMAIN_VALIDATORS.get(domain_name)
-    if validator:
-        errors = validator(changes)
-        if errors:
-            return jsonify({"error": "Validation failed", "details": errors}), 422
+    if ego_overlay is not None:
+        errors = _validate_ego(changes, overlay_after_write=ego_overlay)
+    else:
+        errors = validator(changes) if validator else []
+    if errors:
+        return jsonify({"error": "Validation failed", "details": errors}), 422
 
     # Protected key: disabling the mandatory approval gate requires explicit
     # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
@@ -204,8 +218,9 @@ async def settings_update(domain_name: str):
 
     # Write changes to the local overlay (not the base file)
     try:
-        local = _load_yaml_local(domain.config_filename)
-        new_local = _deep_merge(local, changes)
+        new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+            _load_yaml_local(domain.config_filename), changes,
+        )
         local_file = _local_filename(domain.config_filename)
         _atomic_yaml_write(
             local_file, new_local, provenance="user via dashboard PUT",

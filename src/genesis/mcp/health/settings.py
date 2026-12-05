@@ -751,6 +751,10 @@ def _load_yaml(filename: str) -> dict:
     This reads ONLY the base (git-tracked) config file. For the merged
     view (base + local overrides), use ``_load_yaml_merged()``.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_base
+
+        return load_ego_settings_base()
     path = _CONFIG_DIR / filename
     if not path.is_file():
         return {}
@@ -770,6 +774,10 @@ def _load_yaml_local(filename: str) -> dict:
     Checks user config dir first (~/.genesis/config/), falls back to
     repo config/ for backwards compatibility with existing installs.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_overlay
+
+        return load_ego_settings_overlay()
     local_name = _local_filename(filename)
     user_path = _USER_CONFIG_DIR / local_name
     path = user_path if user_path.is_file() else _CONFIG_DIR / local_name
@@ -1279,10 +1287,10 @@ def _validate_surplus(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_ego(changes: dict) -> list[str]:
+def _validate_ego(changes: dict, *, overlay_after_write: dict | None = None) -> list[str]:
     from genesis.ego.config import validate_ego_config
 
-    return validate_ego_config(changes)
+    return validate_ego_config(changes, overlay_after_write=overlay_after_write)
 
 
 def _validate_channels(changes: dict) -> list[str]:
@@ -2538,20 +2546,32 @@ async def _impl_settings_update(
             "error": f"Use the '{entry.dedicated_tool}' tool to modify {domain} settings.",
         }
 
+    if domain == "ego" and not dry_run:
+        from genesis.caller_context import caller_context
+        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
+
+        if CONTINUOUS_SETTING_KEYS.intersection(changes) and caller_context().unsupervised_dispatched:
+            return {"domain": domain, "error": "Continuous Ego settings require an owner-attended session"}
+
     # Normalize: inbox_monitor YAML has a top-level wrapper key
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    # Validate
+    # Ego validation needs the same prospective overlay that will be written.
+    ego_overlay = (
+        _deep_merge(_load_yaml_local(entry.config_filename), changes) if domain == "ego" else None
+    )
     validator = _DOMAIN_VALIDATORS.get(domain)
-    if validator:
-        errors = validator(changes)
-        if errors:
-            return {
-                "domain": domain,
-                "error": "validation failed",
-                "validation_errors": errors,
-            }
+    if ego_overlay is not None:
+        errors = _validate_ego(changes, overlay_after_write=ego_overlay)
+    else:
+        errors = validator(changes) if validator else []
+    if errors:
+        return {
+            "domain": domain,
+            "error": "validation failed",
+            "validation_errors": errors,
+        }
 
     # Protected key: disabling the mandatory approval gate needs explicit
     # confirmation (see gate_disable_error).
@@ -2565,8 +2585,9 @@ async def _impl_settings_update(
 
     # Merge changes into the local overlay (NOT the base file).
     # The base file stays git-tracked and clean for upstream updates.
-    local = _load_yaml_local(entry.config_filename)
-    new_local = _deep_merge(local, changes)
+    new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+        _load_yaml_local(entry.config_filename), changes,
+    )
 
     if dry_run:
         # Show what the full merged config would look like
