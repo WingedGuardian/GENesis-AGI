@@ -2,9 +2,9 @@
 
 When Genesis is up it owns approval: it reads the user's reply on its OWN bot
 with zero getUpdates contention (the main bot is the only poller). This module
-fetches host capacity via the read-only gateway verb, asks the user to
-APPROVE/DENY on their own channel, and only on APPROVE invokes the host gateway
-EXECUTE verb — which re-checks the due-diligence gate and executes host-side.
+fetches host capacity via the read-only gateway verb, asks the user to approve
+on their own channel (Approve/Reject buttons in the Approvals topic, answered
+only by a tap), and only on approval invokes the host gateway EXECUTE verb — which re-checks the due-diligence gate and executes host-side.
 
 No mutation code lives here. All hypervisor/LVM mutation is host-side in the
 guardian; the container only orchestrates approval + dispatches the verb. The
@@ -47,7 +47,7 @@ def _disk_proposal(cap: dict, disk: str, add_gib: int) -> str:
         f"🔧 Grow VM disk {disk} by {add_gib}G ({cur_s} → {new_s}).\n"
         f"Host storage free: {_fmt_gib(cap.get('storage_free_bytes'))}. "
         "Irreversible — one attempt, no auto-retry.\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
 
 
@@ -95,7 +95,7 @@ def _chain_proposal(cap: dict, backup: dict, disk: str, add_gib: int,
         "grow executes AUTOMATICALLY after a fresh due-diligence re-check.\n"
         "3. If the backup fails or the re-check refuses, the grow does NOT "
         "run and you are notified — nothing retries on its own.\n"
-        "Reply APPROVE to run the whole chain or DENY to cancel."
+        "Tap Approve to run the whole chain or Reject to cancel."
     )
 
 
@@ -238,7 +238,7 @@ async def coordinate_vzdump(
         "Reads the whole live VM disk (expect I/O load; crash-consistent "
         "without a guest agent), lands on the backup datastore, then rotates "
         "old backups per keep-last.\n"
-        "Reply APPROVE to start or DENY to cancel."
+        "Tap Approve to start or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
@@ -268,12 +268,79 @@ async def coordinate_grow_memory(remote, ask: AskFn, *, new_mib: int) -> dict:
     proposal = (
         f"🔧 Grow VM memory to {new_mib} MiB (current {cur} MiB).\n"
         "⚠️ Takes effect only after a VM reboot (~2 min downtime, scheduled).\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
         return {"ok": False, "stage": "denied", "reply": reply}
     return await remote.request_grow_memory(new_mib)
+
+
+def _limits_text(limits: dict | None) -> str:
+    if not limits:
+        return "none"
+    return ", ".join(f"{k}={v}" for k, v in sorted(limits.items()))
+
+
+async def coordinate_disk_limits(remote, ask: AskFn, *, disk: str, limits: str) -> dict:
+    """In-force limits → ask the user → on APPROVE run the host disk-limits verb.
+
+    One disk per approval (#5161, spec A Decided 11). Everything the container
+    can check is checked before the user is asked: the request's own form, that
+    the disk and its in-force limits are readable, and Proxmox's drive rules on
+    the merged set (AM-9, AM-11). The guardian re-checks all of it at execute
+    time, plus the weekly cap and any pending change on the disk.
+    """
+    from genesis.guardian.provisioning import disk_limits
+    from genesis.infra_profile.hypervisor_disks import _has_ceiling
+
+    def refused(error: str) -> dict:
+        return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                "stage": "refused", "disk": disk, "requested": limits, "error": error}
+
+    try:
+        request = disk_limits.parse_request(limits)
+    except disk_limits.RequestError as exc:
+        return refused(str(exc))
+    status = await remote.provision_status()
+    if not status.get("ok"):
+        return {"ok": False, "stage": "no_capacity", "outcome": "refused", "detail": status}
+    cap = status.get("capacity") or {}
+    if not cap.get("detected"):
+        return refused(f"host capacity not detected: {cap.get('detail') or 'unknown'}")
+    in_force = cap.get("disk_limits")
+    if not isinstance(in_force, dict):
+        return refused("the disk's in-force limits cannot be read: "
+                       f"{cap.get('disk_limits_detail') or 'the guardian predates the read'}")
+    current = in_force.get(disk)
+    if not isinstance(current, dict):
+        return refused(f"{disk} is not a disk on this VM (cdroms excluded)")
+    merged = disk_limits.merge(current, request)
+    errors = disk_limits.constraint_errors(merged)
+    if disk_limits.values_match(current, request):
+        errors.append("already in force: nothing to change")
+    if errors:
+        return refused("; ".join(errors))
+
+    ceiling = ("caps this disk's IO" if _has_ceiling(merged)
+               else "⚠️ still sets NO effective ceiling (no non-zero base rate)")
+    lines = [
+        f"🔧 Set IO limits on VM disk {disk}.",
+        f"Now: {_limits_text(current)}",
+        f"After: {_limits_text(merged)} ({ceiling})",
+        "Applied live when Proxmox can, otherwise at the next VM restart. "
+        "Reversible in the Proxmox GUI (Hardware → the disk → Bandwidth).",
+        "A change already pending on this disk is caught only by the guardian, "
+        "which then refuses.",
+    ]
+    if any(k in current for k in disk_limits.DEPRECATED_KEYS):
+        lines.append("Note: saving converts this disk's bps* byte rates to their mbps* "
+                     "forms (same values).")
+    lines.append("Tap Approve to execute or Reject to cancel.")
+    reply = await ask("\n".join(lines))
+    if not _approved(reply):
+        return {"ok": False, "stage": "denied", "outcome": "refused", "reply": reply}
+    return await remote.request_disk_limits(disk, limits)
 
 
 async def coordinate_grow_root(remote, ask: AskFn, *, new_gb: int) -> dict:
@@ -286,7 +353,7 @@ async def coordinate_grow_root(remote, ask: AskFn, *, new_gb: int) -> dict:
         f"\U0001f527 Grow the CONTAINER root volume to {new_gb}GB total.\n"
         "incus resizes the thin LV + filesystem online (no restart). Grow-only, "
         "refused if the thin pool is near-full.\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
@@ -314,7 +381,7 @@ async def coordinate_set_container_limits(
     proposal = (
         f"\U0001f527 Raise container cgroup limits ({', '.join(parts)}) - grow-only, "
         "applied live (no restart).\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):

@@ -88,6 +88,11 @@ live in code with `tests/test_scripts/test_file_tracker_issue.py` pinning each o
 - **Validates both labels against the real sets.** `area:docs` and `area:infra` do
   not exist; a nonexistent mandatory label makes `gh issue create` fail. Use
   `area:other` when nothing fits.
+- **Records validator provenance.** Pass `--validation-pr N --validation-client
+  codex` or use `claude-code` for a Claude Code validator. The draft is checked
+  as written; the filer then adds the attribution just before the first section
+  heading and the `source:validation` label. After filing, verify the posted
+  body and area, difficulty and source labels.
 
 **A raw `gh issue create` gets a near-match note right after it files.** The advisory
 hook `scripts/hooks/issue_dup_advisory.py` reads the new issue's URL from the command's

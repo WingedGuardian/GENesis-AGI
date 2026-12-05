@@ -45,7 +45,13 @@ PEER_RESTORE = REPO / "src" / "genesis" / "db" / "crud" / "peer_restore.py"
 TAG = "pre-update-test"
 LIBS = "".join(
     f'. "{SCRIPTS / "lib" / name}"\n'
-    for name in ("deploy_marker.sh", "deploy_checkout.sh", "checkout_lock.sh", "deploy_recovery.sh")
+    for name in (
+        "deploy_marker.sh",
+        "deploy_checkout.sh",
+        "checkout_lock.sh",
+        "deploy_recovery.sh",
+        "dr_lock.sh",
+    )
 )
 _GIT_ENV = {
     "GIT_AUTHOR_NAME": "t",

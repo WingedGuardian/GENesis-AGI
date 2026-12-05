@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape as html_escape
@@ -41,11 +42,13 @@ from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
 from genesis.guardian.alert.telegram import CONFLICT_SENTINEL, TelegramAlertChannel
 from genesis.guardian.config import GuardianConfig
+from genesis.guardian.provisioning import disk_limits
 from genesis.guardian.provisioning.base import ProvisioningAdapter
 from genesis.guardian.provisioning.expand import expand_storage
 from genesis.guardian.provisioning.gate import (
     DueDiligenceReport,
     evaluate_disk_grow,
+    evaluate_disk_limits,
     evaluate_memory_grow,
     evaluate_vzdump,
 )
@@ -262,6 +265,114 @@ async def execute_provisioning_action(
         "requires_reboot": result.requires_reboot,
         "error": result.error,
         "expand": expand_result,
+    }
+
+
+def _limits_text(limits: dict[str, str] | None) -> str:
+    if limits is None:
+        return "unknown"
+    return ", ".join(f"{k}={v}" for k, v in sorted(limits.items())) or "none"
+
+
+async def execute_disk_limits_action(
+    config: GuardianConfig,
+    disk: str,
+    request_text: str,
+    adapter: ProvisioningAdapter,
+    dispatcher: AlertDispatcher,
+    ledger: ProvisioningLedger,
+) -> dict:
+    """Set one disk's IO limits, ALREADY APPROVED (#5161, spec A A2). No gate here.
+
+    The execute-only core for the host verb: a fresh capacity read and gate
+    (state may have moved since approval; it also enforces the weekly cap),
+    then one adapter call. Its ``before_put`` callback writes the ledger row
+    just before the PUT, with a fresh id and ``outcome="unverified"``, and
+    raises when that write fails, so nothing is sent unledgered (AM-13). The
+    outcome is then marked on that row by id. Never retries.
+
+    Callers MUST have obtained a fresh APPROVE before invoking this.
+    """
+    requested = f"{disk} {request_text}"
+    cap = await adapter.get_capacity()
+    report = evaluate_disk_limits(
+        cap, config.provisioning, disk, request_text,
+        ledger.actions_in_window(action_prefix="set_disk_limits"),
+    )
+    if not report.passed:
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING,
+            title=f"Disk limits not set: {requested}",
+            body="Due-diligence re-check failed at execute time:\n"
+                 + "\n".join(report.as_lines()),
+        ))
+        return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                "stage": "recheck_failed", "disk": disk, "requested": request_text,
+                "checks": report.as_lines(), "failed_checks": report.failed_names()}
+
+    row_id = uuid.uuid4().hex
+
+    def ledger_intent(_req: dict[str, str]) -> None:
+        if not ledger.record_action(
+            "set_disk_limits", requested, ok=False, verified=False,
+            outcome="unverified", row_id=row_id,
+        ):
+            raise RuntimeError("the provisioning ledger row could not be written")
+
+    result = await adapter.set_vm_disk_limits(
+        disk, disk_limits.parse_request(request_text), ledger_intent,
+    )
+    marked = True
+    if result.attempted:
+        marked = ledger.mark_limits_result(row_id, result.outcome)
+        if not marked:
+            logger.warning("disk limits %s: ledger row %s not marked %s",
+                           requested, row_id, result.outcome)
+
+    before, after = _limits_text(result.before), _limits_text(result.after)
+    if result.outcome == "applied":
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.INFO,
+            title=f"Disk limits applied: {disk}",
+            body=f"{before} → {after}. In force now.",
+        ))
+    elif result.outcome == "pending":
+        # A pending change after an error means Proxmox tried to apply it and
+        # failed; the next VM start applies it again (spec A AM-10).
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING if result.error else AlertSeverity.INFO,
+            title=f"Disk limits pending: {disk}",
+            body=f"{request_text} takes effect at the next VM restart "
+                 f"(in force now: {before})."
+                 + (f"\nProxmox could not apply it live: {result.error}" if result.error else ""),
+        ))
+    elif result.outcome == "refused":
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING,
+            title=f"Disk limits not set: {requested}",
+            body=f"Refused before anything was sent: {result.error or 'unknown'}",
+        ))
+    else:
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.CRITICAL,
+            title=f"Disk limits {result.outcome.upper()}: {requested}",
+            body=f"{result.error or 'unknown'}\n"
+                 + ("Proxmox applied nothing." if result.outcome == "failed"
+                    else "The change may have landed; check the disk's Bandwidth tab.")
+                 + "\nNo auto-retry.",
+        ))
+
+    return {
+        "ok": result.outcome in ("applied", "pending"),
+        "action": "set_disk_limits",
+        "outcome": result.outcome,
+        "stage": "executed" if result.attempted else "refused",
+        "disk": disk,
+        "requested": request_text,
+        "before": result.before,
+        "after": result.after,
+        "error": result.error,
+        "ledger_marked": marked,
     }
 
 

@@ -8,13 +8,13 @@ Serves three categories of editable files:
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from pathlib import Path
 
 import yaml
 from flask import jsonify, request
 
+from genesis.dashboard import _identity_layer as identity_layer
 from genesis.dashboard._blueprint import blueprint
 from genesis.env import cc_project_dir
 from genesis.identity import paths as identity_paths
@@ -185,10 +185,7 @@ def config_files():
 def _layer_name(name: str) -> str | None:
     """The resolver's own key for *name* when it is a LAYER identity file
     (CONVERSATION.md, STEERING.md); the request string never reaches a path."""
-    for key, policy in identity_paths.POLICY.items():
-        if key == name and policy == identity_paths.LAYER:
-            return key
-    return None
+    return identity_layer.layer_key(name)
 
 
 def _misspelled_layer(name: str) -> bool:
@@ -203,10 +200,6 @@ def _misspelled_layer(name: str) -> bool:
     return name != base and (bool(_layer_name(base)) or base.endswith(".local.md"))
 
 
-def _version(text: str | None) -> str:
-    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
-
-
 @blueprint.route("/api/genesis/config-files/<path:name>")
 def config_file_content(name: str):
     """Return the content of a config, identity, or memory file.
@@ -219,25 +212,10 @@ def config_file_content(name: str):
         return jsonify({"error": "name the identity file without a path prefix"}), 403
     layer = _layer_name(name)
     if layer:
-        name = layer
-        try:
-            # The non-blocking regular-file reads first, so a symlink or FIFO at
-            # the shipped or local path is refused before the resolver opens it.
-            identity_paths.read_regular(_IDENTITY_DIR / name)
-            identity_paths.read_regular(identity_paths.local_path(name, _IDENTITY_DIR))
-            content = identity_paths.read_identity(name, _IDENTITY_DIR)
-        except Exception as exc:
-            logger.error("Failed to read identity file %s: %s", name, exc, exc_info=True)
-            return jsonify({"name": name, "content": "(failed to read file)"}), 500
-        if content is None:
-            return jsonify({"error": "not found"}), 404
-        return jsonify({
-            "name": name,
-            "path": str(identity_paths.local_path(name, _IDENTITY_DIR)),
-            "content": content,
-            "syntax": "markdown",
-            "version": _version(content),
-        })
+        body, status = identity_layer.read_layer(_IDENTITY_DIR, layer)
+        if status == 200:
+            body["syntax"] = "markdown"
+        return jsonify(body), status
     target, syntax = _resolve_file(name)
     if target is None:
         return jsonify({"error": "not found"}), 404
@@ -276,7 +254,8 @@ def config_file_update(name: str):
         return jsonify({"error": "edit the shipped file's name; its local layer is written for you"}), 403
     layer = _layer_name(name)
     if layer:
-        return _save_layer(layer, content, data.get("version"))
+        body, status = identity_layer.save_layer(_IDENTITY_DIR, layer, content, data.get("version"))
+        return jsonify(body), status
 
     target, allowed_dir = _resolve_file_for_write(name)
 
@@ -303,56 +282,6 @@ def config_file_update(name: str):
     except Exception as exc:
         logger.error("Failed to write config file %s: %s", name, exc, exc_info=True)
         return jsonify({"error": "write failed"}), 500
-
-
-def _save_layer(name: str, content: str, version: object):
-    """Save an edit to a LAYER identity file into its ``<stem>.local.md``.
-
-    The tracked file is never written. The edit is stored as the layer that
-    makes the file resolve to *content* (``identity_paths.layer_for``), under
-    the identity directory's lock, which the steering writer also takes. A save
-    whose ``version`` is not the text's current one is refused, so a rule
-    captured while the editor was open is never silently dropped.
-    """
-    shipped = _IDENTITY_DIR / name
-    local = identity_paths.local_path(name, _IDENTITY_DIR)
-    try:
-        with identity_paths.locked(_IDENTITY_DIR):
-            # Regular-file reads first: a symlink or FIFO is refused before the
-            # resolver opens it, so the lock is never held across a blocking read.
-            existing = identity_paths.read_regular(local)
-            default = identity_paths.read_regular(shipped)
-            current = identity_paths.read_identity(name, _IDENTITY_DIR)
-            if version != _version(current):
-                return jsonify({
-                    "error": f"{name} changed since you opened it; reload it and edit again",
-                }), 409
-            if content == current:
-                # Nothing changed: write nothing, and the layer keeps its kind.
-                layer, saved = existing or "", current
-            else:
-                pinned = existing is not None and identity_paths.is_replace(existing)
-                try:
-                    layer = identity_paths.layer_for(name, default, content, pinned=pinned)
-                except ValueError:
-                    return jsonify({
-                        "error": f"an empty {name} would drop every shipped line; remove text selectively",
-                    }), 422
-                if layer or existing is not None:
-                    identity_paths.write_atomic(local, layer)
-                saved = identity_paths.read_identity(name, _IDENTITY_DIR)
-    except Exception as exc:
-        logger.error("Failed to save identity layer %s: %s", name, exc, exc_info=True)
-        return jsonify({"error": "write failed"}), 500
-    logger.info("Dashboard saved %s into %s (%d chars)", name, local.name, len(layer))
-    return jsonify({
-        "status": "ok",
-        "name": name,
-        "path": str(local),
-        "version": _version(saved),
-        "content": saved,
-        "replaced": identity_paths.is_replace(layer),
-    })
 
 
 @blueprint.route("/api/genesis/config-files/<path:name>", methods=["DELETE"])

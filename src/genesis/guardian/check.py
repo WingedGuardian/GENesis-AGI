@@ -39,7 +39,7 @@ from genesis.guardian.alert.telegram import (
 )
 from genesis.guardian.collector import collect_diagnostics
 from genesis.guardian.config import GuardianConfig, load_config, load_secrets
-from genesis.guardian.deletion_window import resolve_window
+from genesis.guardian.deletion_window import resolve_window, still_open
 from genesis.guardian.diagnosis import DiagnosisEngine
 from genesis.guardian.diagnosis_writer import write_diagnosis_result
 from genesis.guardian.dialogue import DialogueStatus, build_request, send_dialogue
@@ -941,7 +941,10 @@ def _routine_delete_guard(config, snapshots, window):
         failed = isinstance(getattr(snapshots, "last_delete_error", None), str)
         stopped = stopped or (failed and not stuck)
         now = datetime.now(UTC)
-        if stopped or (not pressure and not window.contains(now)):
+        # Each boundary re-resolves the window too (still_open): the host
+        # clock's zone can move mid-pass, and the pass's copy would judge the
+        # old one.
+        if stopped or (not pressure and not still_open(config, window, now)):
             return False
         if (pressure or not stuck) and not settled(config, now):
             return False
@@ -950,7 +953,7 @@ def _routine_delete_guard(config, snapshots, window):
             return False
         started = True
         # The stamp itself can block on storage. Do not reuse its start time.
-        return pressure or window.contains(datetime.now(UTC))
+        return pressure or still_open(config, window, datetime.now(UTC))
 
     return allowed
 

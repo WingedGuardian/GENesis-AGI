@@ -51,6 +51,10 @@ DEFAULT_CATEGORIES: dict[str, str] = {
     # Marketing campaign updates (tick digest / reply pings) — its own topic so
     # they don't share the Morning Reports topic that generic digests use.
     "marketing": "Marketing",
+    # Records of what ran, not problems: a relayed session's report that a peer
+    # acted for the owner, and skill-improvement proposals. Kept out of Alerts so
+    # that topic holds only things that need attention (#5287).
+    "activity": "Activity",
 }
 
 

@@ -1713,6 +1713,11 @@ async def init(rt: GenesisRuntime) -> None:
 
         _wire_memory_integrity_jobs(rt._learning_scheduler, rt)
 
+        # /resume done-marker morning sweep (mode-gated; off by default).
+        from genesis.runtime.init.resume_marker import _wire_resume_marker_job
+
+        _wire_resume_marker_job(rt._learning_scheduler, rt)
+
         # NOTE: the daily deep `git fsck --full` (F.1) is NOT wired here. It runs
         # from the awareness loop (`_check_git_health_deep`) on a ~daily guard so
         # it survives a router-degraded startup that skips this learning init.

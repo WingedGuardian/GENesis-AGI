@@ -399,11 +399,16 @@ def backup(root, destination, scratch, password, project=None):
             raise ValueError("project must be one directory name")
         if root.is_symlink() or not root.is_dir():
             raise ValueError("source root is missing or a symlink")
-        discovery_root = root / project if project is not None else root
-        if project is not None and not discovery_root.exists() and not discovery_root.is_symlink():
-            discovered = ()  # no transcripts yet in the selected project
+        if project is None:
+            discovered = sources(root)
         else:
-            discovered = sources(discovery_root, recursive=project is None)
+            discovery_root = root / project
+            try:
+                discovery_root.lstat()
+            except FileNotFoundError:
+                discovered = ()  # no transcripts yet in the selected project
+            else:
+                discovered = sources(discovery_root, recursive=False)
         for source in discovered:
             relative = source.relative_to(root).as_posix()
             if project is not None and (
@@ -700,15 +705,46 @@ def restore_set(
 _POOL_OBJECT = re.compile(r"([0-9]+)-([a-f0-9]{64})\.gpg\Z")
 _CAPTURE_NAME = re.compile(r"(?:v2-[a-f0-9]{64}\.tar|[A-Za-z0-9._-]+\.jsonl)\.gpg\Z")
 _POOL_PARTIAL = re.compile(r"\.partial-([0-9]+)-[0-9]+-[0-9]+-[0-9]+\Z")
+_POOL_GENERATION = re.compile(r"[a-f0-9]{32}")
 
 
-def pool_rows(document, snapshot):
+def pool_marker_generation(marker: bytes) -> str | None:
+    """Return a declared generation, or None for the existing formats."""
+    declarations = {b"transcript-pool": [], b"transcript-pool-format": [],
+                    b"transcript-pool-generation": []}
+    lines = marker.split(b"\n")
+    for line in lines:
+        words = line.split(maxsplit=1)
+        if words and words[0] in declarations:
+            declarations[words[0]].append(line)
+    family = declarations[b"transcript-pool"]
+    versions = declarations[b"transcript-pool-format"]
+    generations = declarations[b"transcript-pool-generation"]
+    if not versions and not generations:
+        return None
+    if (lines[0] != b"genesis-snapshot 1"
+            or family != [b"transcript-pool 1"] or versions != [b"transcript-pool-format 2"]
+            or len(generations) != 1):
+        raise ValueError("invalid transcript pool declaration")
+    match = re.fullmatch(rb"transcript-pool-generation ([a-f0-9]{32})", generations[0])
+    if match is None:
+        raise ValueError("invalid transcript pool declaration")
+    return match[1].decode("ascii")
+
+
+def pool_rows(document, snapshot, *, generation=None):
+    version = 2 if generation is not None else 1
     if (
         not isinstance(document, dict)
         or type(document.get("version")) is not int
-        or document.get("version") != 1
+        or document["version"] != version
         or document.get("snapshot") != snapshot
         or not isinstance(document.get("captures"), list)
+        or (generation is not None and (
+            _POOL_GENERATION.fullmatch(generation) is None
+            or document.get("generation") != generation
+            or document.get("host") != snapshot.rsplit("/", 1)[0]
+        ))
     ):
         raise ValueError("invalid or mismatched transcript manifest")
     seen = set()
@@ -761,11 +797,11 @@ def pool_manifest(directory, target, snapshot, scratch, password):
     return rows
 
 
-def pool_read(source, snapshot, scratch, password):
+def pool_read(source, snapshot, scratch, password, *, generation=None):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-manifest-") as temp:
         plain = Path(temp) / "manifest.json"
         crypt(source, plain, password, decrypt=True)
-        return pool_rows(json.loads(plain.read_text()), snapshot)
+        return pool_rows(json.loads(plain.read_text()), snapshot, generation=generation)
 
 
 def pool_verify(source, object_id, size):
@@ -829,6 +865,7 @@ def main():
             "name",
             "validate-preferences",
             "pool-manifest",
+            "pool-marker",
             "pool-read",
             "pool-verify",
             "pool-gc",
@@ -841,6 +878,7 @@ def main():
     parser.add_argument("--destination", type=Path)
     parser.add_argument("--project")
     parser.add_argument("--snapshot")
+    parser.add_argument("--generation")
     parser.add_argument("--object-id")
     parser.add_argument("--size", type=int)
     parser.add_argument("--selected", type=Path)
@@ -868,6 +906,11 @@ def main():
         for name in pool_gc(Path(args.source), args.selected):
             print(name)
         return 0
+    if args.operation == "pool-marker":
+        generation = pool_marker_generation(Path(args.source).read_bytes())
+        if generation is not None:
+            print(generation)
+        return 0
     password = sys.stdin.buffer.read()
     if args.operation in ("pool-manifest", "pool-read"):
         if args.operation == "pool-manifest":
@@ -875,7 +918,9 @@ def main():
                 Path(args.source), args.destination, args.snapshot, args.scratch, password
             )
         else:
-            rows = pool_read(Path(args.source), args.snapshot, args.scratch, password)
+            rows = pool_read(
+                Path(args.source), args.snapshot, args.scratch, password, generation=args.generation
+            )
         for row in rows:
             print("\t".join(map(str, row)))
         return 0

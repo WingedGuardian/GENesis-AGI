@@ -73,7 +73,7 @@ def packet(tmp_path):
             (path.parent / "workspace").mkdir()
             (path.parent / "workspace/resume.txt").write_text("fixture")
         else:
-            evidence.update(versions={"cli": "codex-cli 0.166.0", "app": "codex-cli 0.166.0"},
+            evidence.update(versions={"cli": "codex-cli 0.173.0", "app": "codex-cli 0.173.0"},
                             client="cli" if nodeid.endswith("-cli]") else "app", requests=[{}, {}])
             if evidence["client"] == "cli":
                 evidence["events"] = [{"type": "turn.completed"}]

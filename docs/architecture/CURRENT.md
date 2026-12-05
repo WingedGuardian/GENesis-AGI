@@ -77,7 +77,7 @@ verified: 6a96fe673 2026-11-28
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
-verification covers weekly dream centrality. The 2026-11-07
+verifications cover weekly dream centrality and weekly worklist publication. The 2026-11-07
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
@@ -360,9 +360,25 @@ The scheduled weekly report distinguishes complete, partial and aborted runs.
 Only a complete run advances job health's last success. A failed phase or
 preflight records a bounded problem summary. A discovery exception continues
 through the scheduler's typed failure and reflex path, even after a semantic
-partial result. Job-health counters count the current disposition. Failed
-worklist inserts are counted as a partial result. Worklist replacement still
-follows the existing weekly scan policy.
+partial result. A clustering or cross-wing failure makes the scan
+incomplete. That includes a missing vector for a point a search uses as its
+query; the cross-wing scan fetches vectors only for the wings it queries
+with, not for the last wing, which is only searched. After an incomplete
+scan, the previous worklist is kept only while it still has pending slices.
+Otherwise the fresh value-ranked list is published, and the run and its
+weekly report stay partial. A shield failure always keeps the previous
+worklist, because a fresh list would be unshielded. If the pending-slice
+count itself fails, the previous worklist is kept and the failure is
+recorded. The count is read before the replacement transaction; the daily
+drain is scheduled hours after the weekly scan. A published list replaces prior unclaimed slices in one SQLite
+transaction, including when it has zero eligible slices. The commit publishes
+the entire batch even if the caller is cancelled while SQLite is processing
+it. Pre-commit write failures roll back the replacement and are reported as a
+publication error. A writer close failure after the commit is reported
+separately, with the batch counted as enqueued. Either marks the run partial.
+The daily drain claims still-pending slices before rehydrating them.
+Already-claimed slices can finish or retry. Failures in the later
+maintenance phases affect weekly job health independently of publication.
 
 **Importance shield (Phase 2c)** — `memory/dream_shield.py` +
 `memory/dream_shield_config.py` (config: `config/dream_shield.yaml` + local
@@ -2277,6 +2293,16 @@ the shared banner is not an assertion about all concurrent sessions.
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
   This wiring preserves negative readiness and does not activate indexing.
+  Scoped code-intelligence contribution verification against main70fa89bf5
+  (2026-11-15; observer implementation belongs to this contribution): the runner's
+  source-only queue-health observer retains a boot-local consecutive-busy clock,
+  queues a warning after two observed hours, and retries pending notices through
+  the existing best-effort guardian transport. Captured helper bytes, exact
+  per-descriptor kernel lock records on layered filesystems and a bounded own
+  notification worker preserve the original tick status. The timing record is
+  observation-only; provider state, quarantine and launch/readiness authority are
+  unchanged. This check does not requalify the other channel/interface subsystems
+  or native production capacity.
   Initial owner admission observes the complete known managed-scope namespace
   before reservation, rechecking terminal identities and recursive population.
   This point-in-time census is not global physical exclusion. Standalone manual
@@ -2792,7 +2818,7 @@ radius) and the container-side Sentinel (CC-driven diagnosis/repair).
 
 ```yaml subsystem-map
 entry: guardian-sentinel
-modules: [guardian, sentinel]
+modules: [guardian, sentinel, tz_align_config.py]
 verified: 204c69c1f 2026-11-22
 ```
 
@@ -2836,7 +2862,22 @@ verified: 204c69c1f 2026-11-22
   reports which (`config|user|system|fallback`). Guardian log stamps carry
   their UTC offset. The gateway `set-timezone <zone>` verb sets the host
   clock's zone, then the container's, with the installers' calls; host jobs
-  then follow local time, as on a fresh install.
+  then follow local time, as on a fresh install. `scripts/tz_align.sh` calls it
+  with genesis.yaml's zone, from `genesis-tz-align.timer` (12:20 local daily)
+  and from the dashboard's Timezone control (which starts the service and
+  writes `timezone_chosen: true`, so a chosen UTC is told apart from the shipped
+  placeholder); without a guardian it sets the container clock through
+  `sudo -n timedatectl`. Settings lever `tz_align` (off/live, default live; an
+  invalid mode reads as off; read by `tz_align_config.py`) + `GENESIS_TZ_ALIGN_DISABLED`. A move runs each
+  daily or weekly host job whose new local time falls between its last run and
+  the move once, at the move (systemd recomputes calendar timers from their last
+  trigger); midday keeps that burst out of the deletion window when the
+  container already reads the install's zone. A zone changed again while a run
+  is applying is re-read and applied (up to 3 passes); a host that does not
+  answer within 120 s fails the unit. The dashboard starts it only for a real change (a new or
+  newly chosen zone), and a host move to a different zone waits 60 min after the
+  last one (`~/.genesis/state/tz_align_last_move`), since each move can re-run
+  daily host jobs.
   The healthy snapshot is still created on its cadence. Reserve relief and
   delete-first never wait; early relief waits only while the pool stays above
   its reserve until the window opens. `any` restores immediate scheduling.
@@ -3223,6 +3264,16 @@ verified: 204c69c1f 2026-11-22
   grow-only, spike-proven). Both flow through `provision_grow(kind=disk|memory|
   root|limits)` → owner-approval → the execute verb. The limits verb closes the
   VM↔container coupling (a grown VM's RAM/cores reach the container).
+- Proxmox disk IO limits (#5161): `provision_disk_io_limits(disk, limits)` →
+  `outreach/rpc.disk_limits_via_pipeline` → `guardian/provisioning/container.
+  coordinate_disk_limits` (refuses before asking on anything
+  `guardian/provisioning/disk_limits.py` or the in-force read can settle, then
+  asks with before/after) → the `provision-disk-limits` execute verb →
+  `flow.execute_disk_limits_action` (fresh gate, own weekly cap
+  `max_disk_limit_sets_per_week`, ledger row by id before the PUT) →
+  `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
+  config and `/pending`, outcome applied / pending / failed / unverified /
+  refused, never retried). A grep test locks each hop to its one caller.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
@@ -3742,8 +3793,12 @@ verified: 41c7343b3 2026-11-15
   its cached list as a lead and reruns the guard
   (`scripts/hooks/git_push_guard.py`, `--check-pr`) before acting. A parked PR
   needs a maintainer `## Parked` reason and return condition; the list warns
-  when that comment is missing and shows its age when present. The sweep does
-  not auto-wake parked work or write to GitHub. Live install and timer
+  when that comment is missing and shows its age when present. Each non-draft
+  PR also carries an advisory `codex` clause (#5271): Codex's own state line at
+  the head commit, a request made after the head (the first check suite's time,
+  else the commit time), or a limit or error reply, whichever is newest. It
+  never touches readiness. The sweep does not auto-wake parked work or write to
+  GitHub. Live install and timer
   verification remain pending.
 - **Holdout scenarios** (shipped; per-install data, none in the repo): hidden
   exact checks that builders never see, in `$GENESIS_HOME/holdout/HOLDOUT.md`,
@@ -5138,8 +5193,21 @@ verified: 9a95483a8e7f 2026-10-09
   a `choice` / `score` / `noul` question and what it `consumes`. Only a
   `threshold` consumer needs calibration, and it must also declare a
   `dead_band` and `tie_rule`, so `DecisionSpec.gate()` abstains near the cut
-  instead of taking a branch a retry could reverse. DECLARED ONLY: no runtime
-  caller reads the registry yet.
+  instead of taking a branch a retry could reverse. The client
+  (`decisions/client.py`, `decide_many`) asks one or more registered questions
+  about one state in a single request through a `DecisionBackend` protocol and
+  returns `Decision` values (confidence = the chosen option's probability).
+  Its one backend is TypeSafe's hosted model (Jev, `typesafe-sdk`, pinned to
+  `jev-1.13.0`, key `API_KEY_TYPESAFE`; use it as `async with`). A hosted
+  backend runs in Typed mode, so the client refuses a `threshold` site there;
+  no key means Legacy mode and no call. Provider trouble returns a
+  `DecisionFailure` (`unavailable`, `auth`, `malformed`, `internal`), never an
+  exception; answers that do not fit the spec are listed as malformed, never
+  guessed. `record_usage` writes one `cost_events` row per request (tokens,
+  price unknown) and never raises. The three `ruling_*` sites (memory spec PR 3a) are declared for the
+  ruling judge. NO RUNTIME CALLER yet: the judge lands in the next PR. (This
+  bullet was written with the change on branch feat/decision-client-typesafe,
+  2026-12-02; the entry stamp above is older and covers the rest.)
 
 ## 12. Platform & data
 
@@ -5151,16 +5219,20 @@ entry: platform-data
 modules: [db, runtime, resilience, observability, security, codebase,
           restore, util, infra_profile, onboarding, hostmetrics, trash, payments,
           env.py, secrets_location.py, _config_overlay.py, caller_context.py, caller_credentials.py]
-verified: 5a3de4eee 2026-11-08
+verified: 0c211772b 2026-11-29
 ```
 
-Scoped verification: the caller identity boundary only. Shared mode refuses
+November 29 verification covers the verified-format transcript recovery in
+`restore/` below.
+
+The November 8 verification at `5a3de4eee` covers the caller identity boundary.
+Shared mode refuses
 process-environment identity through both accessors, including after environment
 drift; validated requests use `caller_context()`. Legacy reads remain raw and
 per-call. This does not requalify the remaining platform/data subsystems or
 activate shared MCP.
 
-A 2026-11-07 verification at the same commit covers the request-ownership
+A 2026-11-07 verification at `5a3de4eee` covers the request-ownership
 prerequisite below; the other platform descriptions retain their individually
 cited verification dates.
 
@@ -5277,6 +5349,15 @@ logger or unrelated exceptions with copied text and no provenance.
   verified genesis-health peer; `release_client.py` is that peer's side, used
   by `browser_fill_card`, and `card_fill.py` holds the tool's rules (the
   switch, launch prefs, argument checks, fixed result texts).
+  `action.py` serves the relayed-action approval ops (request, status,
+  consume, cancel) to the same verified peer, with no key or card: a relayed
+  session's purchase-like click, key press or line break asks the owner
+  through the same registry (kind `ACTION`: Approve and `paydeny:` Deny), one
+  pending request per requesting process, and a grant consumed once within
+  120 s for the exact host, action and label shown; `action_*` rows only.
+  The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
+  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
+  turns it off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite
@@ -5778,10 +5859,13 @@ logger or unrelated exceptions with copied text and no provenance.
   beyond those reset targets; required peer tables must be ordinary tables.
   Guardian snapshot rollback instead warns at its existing action-approval gate
   that approval explicitly reauthorizes saved peers.
-  encrypted `scripts/backup.sh` timer). Recovery pins a selected off-site snapshot across retries,
-  authenticates legacy and v2 transcript archives, and verifies pooled
-  objects before restoring. Pooled SMB downloads retain the backend credential
-  lease until the off-site pull returns; library definitions load before that lease.
+  Recovery pins a selected off-site snapshot across retries, authenticates
+  legacy and v2 transcript archives, and verifies pooled objects before
+  restoring. Verified-format manifests must agree with the selected date,
+  source host and COMPLETE generation. Remote object lookups and the
+  verified cache use that generation's namespace. Pooled SMB downloads retain the
+  backend credential lease until the off-site pull returns; library definitions
+  load before that lease.
   Explicit local directories take precedence over
   off-site configuration; independently identified Tier-1 audit records restore
   additively with separate provenance. Cache entry points validate selected identity
@@ -5790,7 +5874,9 @@ logger or unrelated exceptions with copied text and no provenance.
   transcript bytes targeting the same path collapse across legacy and v2 formats.
   A matching v2 capture supplies its source timestamp. Distinct decoded copies
   require an explicit encoding choice.
-  Reader support precedes new-format capture;
+  The standalone transcript capture helper reports an incomplete capture if
+  inspection of a selected project fails. A missing optional project is an
+  empty input. Reader support precedes new-format capture;
   persistent analytics settings recovery lands separately.
 - **util/**: `atomic_write_text`, `tracked_task` (logs swallowed exceptions),
   `process_lock` (the reason bare `python -m genesis serve` blocks systemd),
@@ -6738,7 +6824,7 @@ verified: 81bbdb0a9 2026-11-08
   root/writer liveness, same-census ancestry and frozen known-child retirement
   before fallback cleanup. Independent golden replies and atomic provider
   indexing pin these witnesses; final contained verification remains required.
-  Interactive native qualification records a Codex0.166.0 reference binary.
+  Interactive native qualification records a Codex0.173.0 reference binary.
   The launcher warns on other recognizable versions and retains its startup
   inspection/refusal checks; those inspect state, not actual tool denial.
   Release-time native allow/deny controls do not certify future clients.
@@ -7010,6 +7096,21 @@ follow-on work. The shipped mode is `off`.
     running `genesis-builder-*` unit (`systemctl list-units`). A session with
     no pinned issue holds its place; an issue whose card left the board is read
     live. The host reads live in `board/launcher/probes.py`.
+  - **Watch** (`board/builder_watch.py`, ticket E3b), every pass, armed or not,
+    before any launch: a builder whose tmux session is gone is `builder_exited`
+    (status from `~/.genesis/logs/cc_exit_<slot>.log`, one owner line, never
+    relaunched), or `builder_closed` when its issue has an open closing PR. With
+    a good board read, a builder whose card is back in Ready or Proposed (no
+    open closing PR) is stopped with SIGTERM to its claude and its session
+    closed (`builder_paused`), and one an hour past its PR's creation with no
+    client attached is closed (`builder_closed`). A stop writes its row only
+    once the session is confirmed gone. A held move whose card left Build is
+    `launch_withdrawn`.
+  - **Resume:** a Build move for an issue whose newest earlier builder was
+    paused or exited (not closed) relaunches it with `--resume` and the same
+    session id, when its conversation file
+    (`~/.claude/projects/<checkout path>/<id>.jsonl`) and its worktree both
+    exist; otherwise it starts fresh and the owner's line says why.
 - **`board_status`** reads the stored heartbeats only, never GitHub: the newest
   pulse (alive, mode, error) and the newest SUCCESSFUL read with its age,
   including that tick's `writes` block (None on a summary from before #4400).

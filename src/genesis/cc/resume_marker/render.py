@@ -2,8 +2,10 @@
 
 Ported unchanged from the measurement harness the go-live numbers came from: the
 judges see the last 6 substantive turns (1,500 characters each, 2,500 for the
-final one, head and tail kept), the auditor the last 12 (2,500 each). Any change
-here changes what was measured; the golden test in
+final one, head and tail kept), the auditor the last 12 (2,500 each). One change
+since: live ledger rows (any status but done, absorbed or dropped) are no longer
+cut to 200 characters, because the judges now weigh them instead of a veto. Any
+other change here changes what was measured; the golden test in
 ``tests/test_cc/test_resume_marker_render.py`` pins the output byte for byte.
 
 No database access: the caller passes the mission, origin prompt and ledger rows.
@@ -21,6 +23,8 @@ N_MSGS = 6
 MSG_CHARS = 1500
 AUDIT_TURNS = 12
 AUDIT_MSG_CHARS = 2500
+#: Ledger statuses rendered cut to 200 chars; every other row goes whole.
+_CLOSED = frozenset({"done", "absorbed", "dropped"})
 
 SKIP_USER_PREFIXES = (
     "<command-",
@@ -153,7 +157,14 @@ def session_block(
         "Ledger rows (status at review time):",
     ]
     if ledger:
-        lines += [f"  - [{r['status']}] {cut(r['text'], 200)}" for r in ledger]
+        # A live row goes whole: its ending can be the step the session still
+        # owes. Any status but a closed one is live, including the backtest's
+        # "open(at snapshot)". Row text is capped at 1000 chars when written.
+        lines += [
+            f"  - [{r['status']}] "
+            + (cut(r["text"], 200) if r["status"] in _CLOSED else (r["text"] or ""))
+            for r in ledger
+        ]
     else:
         lines.append("  (none)")
     la = transcript["last_asst"]

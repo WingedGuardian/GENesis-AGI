@@ -486,6 +486,9 @@ def handlers_with_waiter(mock_loop, mock_adapter, dedupe):
     # Scoped standalone resolution defaults to "nothing pending here" so
     # unrelated messages continue to normal CC flow.
     waiter.resolve_scoped_pending = MagicMock(return_value=[])
+    # No button-only (host-change) prompt is waiting.
+    waiter.is_button_only_message = MagicMock(return_value=False)
+    waiter.button_only_pending = MagicMock(return_value=False)
     return make_handlers_v2(
         mock_loop,
         allowed_users={123},

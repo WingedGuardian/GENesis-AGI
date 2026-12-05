@@ -226,12 +226,12 @@ async def test_classify_skips_the_auditor_unless_both_judges_say_done_high(trans
     assert judges.AUDITOR_SITE not in [c[0] for c in fake.calls]
 
 
-async def test_classify_makes_no_call_when_a_veto_fires(transcript, headless):
+async def test_an_open_ledger_row_goes_to_the_judges_not_a_veto(transcript, headless):
     fake = headless(_sites())
-    ledger = [{"text": "still open", "status": "open"}]
+    ledger = [{"text": "the closing session drives PR 1 to merge", "status": "open"}]
     decision = await judges.classify(transcript, **{**_CONTEXT, "ledger": ledger})
-    assert decision.verdict == judges.VETO and decision.veto == "A"
-    assert fake.calls == []
+    assert decision.veto is None and fake.calls
+    assert "[open] the closing session drives PR 1 to merge" in fake.calls[0][1]
 
 
 _TIMEOUT = {"status": "timeout"}

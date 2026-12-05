@@ -1592,7 +1592,7 @@ async def _select(handle, value: str, kind: str = "") -> None:
     raise RuntimeError("no matching option")
 
 
-async def _keep_alive(pages) -> None:
+async def keep_alive(pages) -> None:
     """A small mouse move in each page: a checkout's own idle tracker (a measured
     idle logout empties the cart) sees activity, so the tap wait never outlasts
     it. No click, no key."""
@@ -1616,7 +1616,7 @@ async def _await_grant(flow: _Flow, ppage, hooks: Hooks, report, main_page=None)
             raise _Stop(why)
         hooks.touch()
         if loop.time() >= next_alive:
-            await _keep_alive([ppage, *([main_page] if main_page is not None else [])])
+            await keep_alive([ppage, *([main_page] if main_page is not None else [])])
             next_alive = loop.time() + KEEPALIVE_S
         final = loop.time() >= backstop
         try:
