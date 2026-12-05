@@ -470,7 +470,7 @@ Confidence uses Laplace smoothing: `(successes + 1) / (total + 2)`. A newly extr
 
 **Skills evolve by proposal.** Once a week Genesis reviews how its skills performed and drafts improvements. Drafts are staged for your review; Genesis never writes a skill file on its own.
 
-**Drive adaptation:** outcomes feed back into Genesis's four behavioral drives (cooperation, competence, curiosity, preservation) through EMA updates with a small learning rate (α=0.005). It takes dozens of interactions to shift a drive weight noticeably, so no single event overcorrects. A set of protected behaviors (honesty, transparency, pushback, safety) is defined, with the rule that weak signals must not erode them. That rule is groundwork: it isn't wired into the drive-update path yet, so today it constrains nothing.
+**Drive adaptation:** outcomes feed back into Genesis's four behavioral drives (cooperation, competence, curiosity, preservation) as small fixed steps (0.005 per outcome) inside fixed bounds. No single event overcorrects, but nothing pulls a weight back toward its baseline either, so over hundreds of outcomes the weights end up at their bounds. Fixing that is an open issue. A set of protected behaviors (honesty, transparency, pushback, safety) is defined, with the rule that weak signals must not erode them. That rule is groundwork: it isn't wired into the drive-update path yet, so today it constrains nothing.
 
 **Calibration you can check.** Genesis writes falsifiable predictions at the points where it commits to something, then grades them mechanically twice a day with no LLM involved. The results are Brier-scored and rolled into calibration tables, so "Genesis is 80% sure" can be compared with how often it's right when it says that.
 
