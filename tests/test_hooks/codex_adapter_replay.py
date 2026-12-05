@@ -88,7 +88,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunRef",
     "_DryRunVerdict",
     "_FixEvidence",
+    "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
     "_check_codex_round_escalation",
@@ -105,6 +107,7 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_legacy_remote_file_exists",
     "_looks_like_url",
     "_main_with_note",
+    "_modelled_launcher",
     "_neighbours_are_inert",
     "_open_pr_count_for_branch",
     "_open_prs_for_branch",
@@ -143,7 +146,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "97ccb00a43b0f1016e21278cb27c9c4f962e64267f03190d0a0c7dbd64b983a8"
+# Re-pinned for #2997: the six allowances now pass `_modelled_launcher` (each is a
+# plain push, so it returns False) and the carried and found-program refusals, which
+# fire only on launcher segments; the allowances themselves are unchanged. Recomputed
+# over the merge with #5040, whose own re-pin covered its merge-receipt change.
+PUBLISHING_GUARD_DIGEST = "8f47658a2636a56099d2470bf1a252875a2ef2b212315cee15c3fefa9ba51584"
 
 
 def direct_publishing_allowance(request, guard):

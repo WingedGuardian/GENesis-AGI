@@ -1243,3 +1243,140 @@ def test_the_dump_side_file_holds_a_flag_never_a_line_of_the_dump(tmp_path, dump
     )
     assert out.stdout == dump, "the stream must pass through unchanged"
     assert side.read_text().splitlines() == [str(dump.count("\n")), flag]
+
+
+# ── #5288: an update-triggered backup waits for a running scheduled backup ──
+
+
+def _hold_lock(sandbox, line: str):
+    """Hold the DR lock from this process, as a running backup would."""
+    lock_dir = sandbox["home"] / ".genesis" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_dir / "backup-restore.lock"
+    lock_file.write_text(line)
+    fh = open(lock_file, "a")  # noqa: SIM115 - released by the caller
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock_file, fh
+
+
+def _status_path(sandbox) -> Path:
+    return sandbox["home"] / ".genesis" / "backup_status.json"
+
+
+def test_update_backup_waits_for_a_running_backup_then_runs(sandbox):
+    import time
+
+    _install_curl(sandbox, _CURL_ABSENT)
+    _lock_file, fh = _hold_lock(sandbox, "99999 backup 2026-01-01T00:00:00\n")
+    proc = subprocess.Popen(
+        ["bash", str(_BACKUP)],
+        env=_env(sandbox, GENESIS_BACKUP_TRIGGER="update", GENESIS_BACKUP_RUN_ID="wait-run"),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, "the update backup must wait, not exit"
+            assert not _status_path(sandbox).exists(), "no status file while waiting"
+            time.sleep(0.2)
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+    out, _ = proc.communicate(timeout=600)
+    assert proc.returncode == 0, out
+    assert "waiting up to 3600s" in out and "99999 backup" in out, out
+    assert re.search(r"acquired after \d+s", out), out
+    status = json.loads(_status_path(sandbox).read_text())
+    assert status["run_id"] == "wait-run"
+    assert status["db_integrity_status"] == "healthy"
+
+
+def test_update_backup_gives_up_after_the_bound(sandbox):
+    _install_curl(sandbox, _CURL_ABSENT)
+    _lock_file, fh = _hold_lock(sandbox, "99999 backup 2026-01-01T00:00:00\n")
+    try:
+        proc, status = _run_backup(
+            sandbox, GENESIS_BACKUP_TRIGGER="update", GENESIS_BACKUP_RUN_ID="bound-run",
+            GENESIS_BACKUP_UPDATE_LOCK_WAIT_S="2",
+        )
+    finally:
+        fh.close()
+    assert proc.returncode == 73, proc.stdout + proc.stderr
+    assert status["failure_stage"] == "lock_busy"
+    assert re.search(r"after waiting \d+s", status["failure_reason"]), status["failure_reason"]
+
+
+def test_a_restore_taking_over_during_the_wait_ends_it(sandbox):
+    import threading
+
+    _install_curl(sandbox, _CURL_ABSENT)
+    lock_file, fh = _hold_lock(sandbox, "99999 backup 2026-01-01T00:00:00\n")
+    flip = threading.Timer(1.0, lambda: lock_file.write_text("88888 restore 2026-01-01T00:00:00\n"))
+    flip.start()
+    try:
+        proc, status = _run_backup(
+            sandbox, GENESIS_BACKUP_TRIGGER="update", GENESIS_BACKUP_RUN_ID="flip-run",
+            GENESIS_BACKUP_UPDATE_LOCK_WAIT_S="40",
+        )
+    finally:
+        flip.cancel()
+        fh.close()
+    assert proc.returncode == 73, proc.stdout + proc.stderr
+    assert status["failure_stage"] == "lock_busy"
+    assert "88888 restore" in status["failure_reason"]
+    # It waited for the backup first, then stopped when a restore took over.
+    assert re.search(r"after waiting \d+s", status["failure_reason"]), status["failure_reason"]
+
+
+def test_a_timer_backup_still_skips_a_busy_lock(sandbox):
+    _install_curl(sandbox, _CURL_ABSENT)
+    _lock_file, fh = _hold_lock(sandbox, "99999 backup 2026-01-01T00:00:00\n")
+    try:
+        proc, status = _run_backup(sandbox)
+    finally:
+        fh.close()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SKIPPED" in proc.stdout
+    assert status is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "bound"),
+    [("2", "2"), ("08", "3600"), ("0030", "3600"), ("", "3600"), ("-5", "3600"),
+     ("99999999999999999999", "3600"), ("abc", "3600"), (None, "3600")],
+)
+def test_the_update_wait_bound_is_a_plain_positive_integer(raw, bound):
+    env = {k: v for k, v in os.environ.items() if k != "GENESIS_BACKUP_UPDATE_LOCK_WAIT_S"}
+    if raw is not None:
+        env["GENESIS_BACKUP_UPDATE_LOCK_WAIT_S"] = raw
+    out = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; . "{_SCRIPTS}/lib/dr_lock.sh"; dr_lock_update_wait_s'],
+        env=env, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == bound
+
+
+def test_an_empty_holder_line_is_read_twice(tmp_path):
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    lock_file = lock_dir / "backup-restore.lock"
+    lock_file.write_text("")
+    script = (
+        f'set -euo pipefail; GENESIS_HOME="{tmp_path}"; . "{_SCRIPTS}/lib/dr_lock.sh"; '
+        f'( sleep 0.05; echo "77777 backup now" > "{lock_file}" ) & dr_lock_holder_role; wait'
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "backup"
+
+
+def test_a_glob_in_the_holder_line_is_not_expanded(tmp_path):
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir()
+    (lock_dir / "backup-restore.lock").write_text("* x y\n")
+    (tmp_path / "backup").write_text("")
+    script = (
+        f'set -euo pipefail; cd "{tmp_path}"; GENESIS_HOME="{tmp_path}"; '
+        f'. "{_SCRIPTS}/lib/dr_lock.sh"; dr_lock_holder_role'
+    )
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    assert out.stdout == "x"

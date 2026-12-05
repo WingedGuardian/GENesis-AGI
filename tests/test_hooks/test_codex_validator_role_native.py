@@ -32,7 +32,7 @@ def test_native_role_controls_only_owned_sinks(tmp_path, monkeypatch, native_bin
     monkeypatch.syspath_prepend(str(ROOT / 'scripts/hooks'))
     definition = private_module('role_native_definition', ROOT / 'scripts/hooks/codex_validator_adapter.py')
     binaries, versions = native_binaries
-    assert set(versions.values()) == {'codex-cli 0.166.0'}
+    assert set(versions.values()) == {'codex-cli 0.173.0'}
     binary, app = binaries[client], binaries['app']
     runtime = source_copy(tmp_path)
     source_hashes = {str(p.relative_to(runtime)): hashlib.sha256(p.read_bytes()).hexdigest()

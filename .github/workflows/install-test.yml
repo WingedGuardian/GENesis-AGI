@@ -408,3 +408,75 @@ jobs:
           . scripts/lib/cc_version.sh
           claude --version | grep -q "$CC_VERSION"
           .venv/bin/python -c "import genesis, sys; print(genesis.__file__)"
+
+      - name: Verify opt-in transcript analytics
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/transcript-analytics.XXXXXX")
+          overlay="$HOME/.genesis/config/transcript_analytics.local.yaml"
+          timer=genesis-transcript-analytics.timer
+          service=genesis-transcript-analytics.service
+          GENESIS_ROOT="$PWD"
+          . scripts/lib/venv_setup.sh
+          . scripts/lib/managed_units.sh
+
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              systemctl --user status "$timer" "$service" --no-pager || true
+              journalctl --user -u "$service" --no-pager -n 50 || true
+            fi
+            systemctl --user disable "$timer" || status=1
+            systemctl --user stop "$timer" "$service" || status=1
+            rm -f -- "$overlay" || status=1
+            exit "$status"
+          }
+          mkdir -p -- "${overlay%/*}"
+          .venv/bin/python -c 'import sys; open(sys.argv[1], "x").close()' "$overlay"
+          trap cleanup EXIT
+
+          # Seed data before starting the timer so an immediate tick can ingest it.
+          .venv/bin/python - "$scratch" "$overlay" <<'PY'
+          import json
+          import sys
+          from datetime import UTC, datetime
+          from pathlib import Path
+
+          scratch, overlay = map(Path, sys.argv[1:])
+          projects = scratch / "projects"
+          project = projects / "synthetic-project"
+          project.mkdir(parents=True)
+          session = "30040000-0000-4000-8000-000000000001"
+          record = {
+              "type": "assistant",
+              "uuid": session,
+              "sessionId": session,
+              "timestamp": datetime.now(UTC).isoformat(),
+              "message": {
+                  "id": "msg_hosted_fixture",
+                  "role": "assistant",
+                  "model": "fixture",
+                  "content": [{"type": "tool_use", "id": "toolu_hosted_fixture",
+                               "name": "Read", "input": {"file_path": "/synthetic/README.md"}}],
+              },
+          }
+          (project / f"{session}.jsonl").write_text(json.dumps(record) + "\n")
+          overlay.write_text(json.dumps({"enabled": True, "projects_dir": str(projects),
+                                         "data_dir": str(scratch / "store")}))
+          PY
+
+          install_transcript_analytics_extra "$PWD" "$PWD/.venv"
+          transcript_analytics_apply_timer "$PWD/.venv" "$PWD"
+          test "$(systemctl --user show "$timer" -p UnitFileState --value)" = enabled
+          systemctl --user is-active --quiet "$timer"
+          # A calendar tick could contend with the explicit tick and readers.
+          systemctl --user stop "$timer"
+          timeout 120s systemctl --user start "$service"
+          test "$(systemctl --user show "$service" -p Result --value)" = success
+
+          # systemd also calls a deferred tick successful. Require the fixture row.
+          rows=$(.venv/bin/python -m genesis transcripts sql \
+            "SELECT count(*) AS matched FROM tool_calls WHERE tool_use_id = 'toolu_hosted_fixture'" --csv)
+          test "$(printf '%s' "$rows" | tr -d '\r')" = $'matched\n1'
+          .venv/bin/python -m genesis transcripts verify

@@ -1244,7 +1244,7 @@ def _file(tmp_path, title: str, body: str) -> tuple[str, str]:
     return str(t), str(b)
 
 
-def _main(t, b, run):
+def _main(t, b, run, *extra):
     return fti.main(
         [
             "--title-file",
@@ -1255,9 +1255,137 @@ def _main(t, b, run):
             "area:other",
             "--difficulty",
             "help wanted",
+            *extra,
         ],
         run,
     )
+
+
+def _draft(tmp_path, body: str) -> tuple[str, str]:
+    """Title and body files holding exactly ``body``, with nothing appended."""
+    t, b = tmp_path / "title.txt", tmp_path / "body.md"
+    t.write_text("A real title", encoding="utf-8")
+    b.write_bytes(body.encode("utf-8"))
+    return str(t), str(b)
+
+
+_VALIDATOR = ("--validation-pr", "123", "--validation-client", "codex")
+_SOURCE = "Found by Codex during post-merge validation of #123."
+
+
+def _creating_runner(created: dict):
+    """A scan runner that also records the posted body bytes and labels."""
+    inner = _scan_runner([])
+
+    def run(argv):
+        if argv[1:3] == ["issue", "create"]:
+            created["body"] = Path(argv[argv.index("--body-file") + 1]).read_bytes().decode("utf-8")
+            created["labels"] = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--label"]
+        return inner(argv)
+
+    return run
+
+
+@pytest.mark.parametrize("validator", [(), _VALIDATOR])
+@pytest.mark.parametrize("mode", [(), ("--dry-run",)])
+def test_missing_premise_answer_refuses_before_tracker_access(tmp_path, capsys, mode, validator):
+    calls = []
+    t, b = _draft(tmp_path, _GOOD_BODY.replace("Stated:", "Stated in"))
+    assert _main(t, b, _scan_runner(calls), *mode, *validator) == 2
+    assert calls == []
+    assert "has no `Stated:` answer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_validator_filing_marks_source_in_published_bytes_and_labels(tmp_path, newline):
+    t, b = _draft(tmp_path, _GOOD_BODY.replace("\n", newline))
+    created: dict = {}
+    assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
+    posted = created["body"]
+    assert posted.splitlines()[0] == "## Summary"
+    assert (
+        posted.index("only a real deletion is reported.")
+        < posted.index(_SOURCE)
+        < posted.index("## What happens")
+    )
+    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+    # The inserted separators follow the draft's newline style: no mixed endings.
+    assert not re.search(r"\r|\n", posted.replace(newline, ""))
+
+
+def test_validator_filing_requires_summary_above_premises(tmp_path, capsys):
+    body = _GOOD_BODY[_GOOD_BODY.index("## What happens") :]
+    t, b = _draft(tmp_path, body)
+    calls = []
+    assert _main(t, b, _scan_runner(calls), *_VALIDATOR) == 2
+    assert calls == []
+    assert "summary" in capsys.readouterr().err
+
+
+_SECTIONS = _GOOD_BODY[_GOOD_BODY.index("## What happens") :]
+_PART_A = (
+    "The guard in `scripts/x.py` compares against the wrong base, so a migration merged "
+    "after checkout is reported as deleted."
+)
+_PART_B = (
+    "An unrelated PR is blocked; comparing against the merge base reports only a real deletion."
+)
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        f"## **Summary**\n{_PART_A} {_PART_B}",
+        f"## Summary:\n{_PART_A} {_PART_B}",
+        f"## Summary\n- {_PART_A}\n- {_PART_B}",
+        f"## Summary\n\n{_PART_A}\n\n{_PART_B}",
+    ],
+    ids=["bold-heading", "colon-heading", "bulleted", "two-paragraphs"],
+)
+def test_validator_attribution_follows_the_whole_summary_the_gate_reads(tmp_path, summary):
+    """The publisher places the attribution where the shared gate ends the summary,
+    so every summary shape the gate accepts is accepted here too."""
+    sys.path.insert(0, str(Path(fti.__file__).resolve().parent))
+    import premise_gate
+
+    draft = f"{summary}\n\n{_SECTIONS}"
+    assert not premise_gate.summary_short({"body": draft})
+    t, b = _draft(tmp_path, draft)
+    created: dict = {}
+    assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
+    posted = created["body"]
+    assert posted.index(_PART_B) < posted.index(_SOURCE) < posted.index("## What happens")
+    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+
+
+def test_validator_privacy_refusal_names_the_draft_line(tmp_path, capsys):
+    """The draft is scanned on its own, so a finding names the line the author
+    wrote, not that line shifted by the inserted attribution."""
+    draft = _GOOD_BODY.replace(
+        "on main at abc123.\n", "on main at abc123, from /home/someoperator/genesis.\n", 1
+    )
+    assert draft.splitlines()[6].endswith("/home/someoperator/genesis.")
+    t, b = _draft(tmp_path, draft)
+    calls = []
+    assert _main(t, b, _scan_runner(calls), *_VALIDATOR) == 2
+    assert calls == []
+    err = capsys.readouterr().err
+    assert "in the body line 7" in err, err
+
+
+@pytest.mark.parametrize("validator", [(), _VALIDATOR])
+def test_short_summary_is_refused_whatever_the_attribution_adds(tmp_path, capsys, validator):
+    """The summary floor is judged on the draft: the attribution sits before the
+    first section heading and must not count toward it."""
+    short = (
+        "The guard compares against the wrong base, so a merged migration reads as deleted. " * 2
+    ).strip()
+    assert 150 <= len(short) < 200 <= len(short) + len(_SOURCE)
+    t, b = _draft(tmp_path, f"## Summary\n{short}\n\n{_SECTIONS}")
+    calls = []
+    assert _main(t, b, _scan_runner(calls), *validator) == 2
+    assert calls == []
+    assert "plain-words summary" in capsys.readouterr().err
 
 
 def test_acceptance_a_home_path_in_the_body_is_refused_with_no_network_call(tmp_path, capsys):

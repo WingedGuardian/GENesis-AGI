@@ -1,0 +1,1 @@
+- The push and merge gates, and the other command guards, now also inspect commands launched by other commands. A publish or merge run as its own command is checked as before.

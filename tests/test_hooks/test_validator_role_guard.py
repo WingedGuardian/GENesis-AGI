@@ -93,6 +93,34 @@ def test_denied_role_operations(role, command):
         check(role, command)
 
 
+# A refused program carried by a launcher the shared parser opens (#2997): the
+# payload is a segment of its own, so the role checks classify it. Each of these
+# was ALLOWED before (measured on main); the flock hold build-session prescribes
+# for validating against the live server stays allowed for an ordinary command.
+LAUNCHER_DENIED = [
+    'find . -maxdepth 0 -exec git push \\;', 'find . -maxdepth 0 -execdir git push \\;',
+    'find . -maxdepth 0 -exec sh -c "git push" \\;', 'busybox sh -c "git push"',
+    'flock -s -w 1 {scratch}/l git push', 'flock --wai 1 {scratch}/l scripts/update.sh',
+    'flock -s -w 1 {scratch}/l scripts/update.sh', 'find . -maxdepth 0 -exec scripts/update.sh \\;',
+    '/usr/lib/git-core/git-push origin HEAD', 'git -c alias.p=push p',
+]
+
+
+@pytest.mark.parametrize('command', LAUNCHER_DENIED)
+def test_refused_programs_inside_launchers_are_denied(role, command):
+    with pytest.raises(role[0].Refused):
+        check(role, command)
+
+
+@pytest.mark.parametrize('command', [
+    'flock -s -w 1 {scratch}/l python3 -m pytest tests/fixture.py -q',
+    'flock -s -w 1 {scratch}/l git status',
+    "find . -maxdepth 1 -name '*.py' -exec grep -l push {{}} \\;",
+])
+def test_ordinary_commands_inside_launchers_stay_allowed(role, command):
+    check(role, command)
+
+
 # Round-1 review classes: a forbidden operation reached through a spelling the
 # named checks did not see. Each is refused; the allow controls keep the reads.
 SPELLED_DENIED = [

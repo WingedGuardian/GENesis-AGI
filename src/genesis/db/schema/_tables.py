@@ -2603,6 +2603,35 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         created_at  TEXT NOT NULL
     )
     """,
+    # /resume done-marker verdicts, one row per judged session. New-Store
+    # justification + retention in migration 20261202192656_resume_marks;
+    # DDL byte-identical to it.
+    "resume_marks": """
+    CREATE TABLE IF NOT EXISTS resume_marks (
+        session_id              TEXT PRIMARY KEY,
+        verdict                 TEXT NOT NULL
+                                  CHECK (verdict IN (
+                                    'MARK','VETO','NOT_DONE','ABSTAIN','REFUTED')),
+        reason                  TEXT,
+        veto                    TEXT,
+        judge_a                 TEXT,
+        judge_a_confidence      TEXT,
+        judge_a_reason          TEXT,
+        judge_a_model           TEXT,
+        judge_b                 TEXT,
+        judge_b_confidence      TEXT,
+        judge_b_reason          TEXT,
+        judge_b_model           TEXT,
+        audit                   TEXT,
+        audit_reason            TEXT,
+        audit_model             TEXT,
+        size_at_judge           INTEGER NOT NULL,
+        last_entry_ts_at_judge  TEXT,
+        judged_at               TEXT NOT NULL,
+        marked_at               TEXT,
+        stripped_seen_at        TEXT
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)

@@ -376,6 +376,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `direct_session_list` — List recent direct background sessions.
 - `direct_session_run` — Spawn a directed background CC session with profile-based tool restrictions.
 - `direct_session_status` — Check the status and results of a direct background session.
+- `edge_transcripts` — Date + text lookup over transcripts on the edge device, in one call.
 - `follow_up_create` — Create a follow-up in the accountability ledger.
 - `follow_up_list` — List follow-up items with status counts.
 - `follow_up_update` — Update an existing follow-up item.
@@ -434,6 +435,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `outreach_queue` — List the 20 most recent SENT outreach messages, newest first.
 - `outreach_send` — Queue a message for delivery. Returns outreach_id or a queued status.
 - `outreach_send_and_wait` — Send a message and wait for user reply. Returns JSON with reply or timeout.
+- `provision_disk_io_limits` — Set IO limits on one of this VM's Proxmox disks — approval-gated.
 - `provision_grow` — Grow this VM's or container's capacity — approval-gated.
 - `provision_vzdump` — Take a hypervisor backup (vzdump) of the host VM — approval-gated.
 
