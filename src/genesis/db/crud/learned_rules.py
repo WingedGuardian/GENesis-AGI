@@ -10,7 +10,7 @@ overwrites an owner decision. A rule the owner retired blocks the same text
 (compared case-keeping, ``identity.loader._rule_key``) from being added again in
 its scope.
 
-Evidence is append-only and idempotent on ``(source, session_id, locator, kind)``,
+Evidence is append-only and idempotent on ``(source, session_id, locator)``,
 so a transcript line read twice is one row. Adding evidence does not change the
 rule, so it bumps no version.
 
@@ -303,7 +303,7 @@ async def apply_evidence(
         "INSERT INTO learned_rule_evidence "
         "(rule_id, source, session_id, locator, words, kind, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT (source, session_id, locator, kind) DO NOTHING",
+        "ON CONFLICT (source, session_id, locator) DO NOTHING",
         (rule_id, source, session_id, locator, words, kind, _now()),
     )
     return cursor.rowcount == 1

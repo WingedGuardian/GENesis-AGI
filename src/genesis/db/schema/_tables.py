@@ -2659,7 +2659,7 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         words       TEXT NOT NULL,
         kind        TEXT NOT NULL,
         created_at  TEXT NOT NULL,
-        UNIQUE (source, session_id, locator, kind)
+        UNIQUE (source, session_id, locator)
     )
     """,
     "learned_rules_history": """

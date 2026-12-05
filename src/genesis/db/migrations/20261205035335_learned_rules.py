@@ -6,7 +6,7 @@ Three tables (spec 2026-12-05 learned-rules rev 2, PR1):
   is bumped on every change, so a consolidation pass that read a row can tell
   whether it changed since (the owner always wins; see ``crud.learned_rules``).
 - ``learned_rule_evidence``: the owner words each rule rests on, one row per
-  capture or restatement, unique on ``(source, session_id, locator, kind)`` so a
+  capture or restatement, unique on ``(source, session_id, locator)`` so a
   re-read transcript line never counts twice. The repeat-correction measure is a
   count over this table.
 - ``learned_rules_history``: one row per change to a rule (before and after as
@@ -64,7 +64,7 @@ TABLES = {
         words       TEXT NOT NULL,
         kind        TEXT NOT NULL,
         created_at  TEXT NOT NULL,
-        UNIQUE (source, session_id, locator, kind)
+        UNIQUE (source, session_id, locator)
     )
     """,
     "learned_rules_history": """

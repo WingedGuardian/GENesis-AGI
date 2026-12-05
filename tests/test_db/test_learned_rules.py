@@ -191,6 +191,16 @@ async def test_evidence_is_idempotent_on_its_key(raw):
         await lr.add_evidence(raw, rule_id, kind="restate", **args)
 
 
+async def test_one_owner_line_is_never_both_capture_and_restatement(raw):
+    """The repeat metric counts restatements from this table, so the line that
+    captured a rule can never also count as its own restatement."""
+    rule_id = await _add(raw)
+    ev = (await lr.evidence(raw, rule_id))[0]
+    args = {"source": ev["source"], "session_id": ev["session_id"], "locator": ev["locator"]}
+    assert not await lr.add_evidence(raw, rule_id, kind="restatement", words="again", **args)
+    assert await lr.count_restatements(raw, rule_id, since="2000-01-01") == 0
+
+
 async def test_count_restatements_since(raw):
     rule_id = await _add(raw)
     for line in ("1", "2"):
