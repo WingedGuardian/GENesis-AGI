@@ -99,7 +99,13 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "credential_assignment",
         re.compile(
-            r"(?i)(password|token|secret|api[_\s]?key)\s*[:=]\s*['\"]?"
+            # After ``is:`` / ``is=`` the value (past an optional quote) must
+            # not be another credential label that has its own assignment, or
+            # _cut_assignments stops at that label's line and a value on the
+            # next line survives.
+            r"(?i)(password|token|secret|api[_\s]?key)\s*"
+            r"(?:is[ \t]*[:=]\s*(?!['\"]?(?:password|token|secret|api[_\s]?key)\s*(?:is\s*[:=]|is\s+|[:=]))"
+            r"|[:=]\s*)['\"]?"
             r"[a-zA-Z0-9/+=_\-]{8,}",
         ),
     ),

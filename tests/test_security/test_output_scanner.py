@@ -760,3 +760,48 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
         scan_outbound(clean + _NVAPI)
     with pytest.raises(AssertionError, match="per-shape redactor ran"):
         output_scanner.redact_credentials(clean + _NVAPI)
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_detects_credential_assignment_is_colon(sep):
+    result = scan_outbound(f"the password {sep} hunter2here")
+    assert "credential_assignment" in result.detected
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_redacts_value_on_line_after_is_colon_label(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} password:\nhunter2here"
+    redacted, found = redact_credentials(text)
+    assert "hunter2here" not in redacted
+    assert found
+    assert scan_outbound(redacted).safe
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password is: "password:\nhunter2hunter2"',
+        "password is= password:\nhunter2hunter2",
+        'password is= "password:\nhunter2hunter2"',
+        "password is= password is= hunter2hunter2",
+    ],
+)
+def test_redacts_nested_label_after_is_separator(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    redacted, found = redact_credentials(text)
+    assert "hunter2hunter2" not in redacted
+    assert found
+
+
+@pytest.mark.parametrize("sep", ["is\n:", "is\r\n=", "is\n\t:"])
+def test_is_separator_does_not_span_newline(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} documentation"
+    assert "credential_assignment" not in scan_outbound(text).detected
+    redacted, found = redact_credentials(text)
+    assert redacted == text
+    assert not found
