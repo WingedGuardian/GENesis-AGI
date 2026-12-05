@@ -107,11 +107,13 @@ async def test_only_a_partial_week_skips_the_consecutive_failure_retry(monkeypat
     [
         ("clustering", "1 item error(s)"),
         ("cross_wing", "1 item error(s)"),
-        ("shield", "failed"),
-        ("worklist_persist", "failed"),
-        ("writer_close", "failed"),
-        ("write_and_close", "failed"),
-        ("entity_resolution", "failed"),
+        # A failed phase names its error (#5285), the exception type even when
+        # its message is empty.
+        ("shield", "failed: RuntimeError: "),
+        ("worklist_persist", "failed: IntegrityError: fixture enqueue failure"),
+        ("writer_close", "failed: RuntimeError: fixture close failure"),
+        ("write_and_close", "failed: IntegrityError: fixture enqueue failure"),
+        ("entity_resolution", "failed: TimeoutError: "),
     ],
 )
 async def test_weekly_publication_and_health_on_phase_failure(file_db, monkeypatch, phase, detail):
@@ -259,7 +261,7 @@ async def test_an_incomplete_week_publishes_unless_prior_work_is_pending(file_db
     else:
         assert "cross_wing (1 item error(s))" in health["last_error"]
     if prior == "count_failure":
-        assert "worklist_pending_count (failed)" in health["last_error"]
+        assert "worklist_pending_count (failed: RuntimeError: )" in health["last_error"]
     report = await db.execute_fetchall(
         "SELECT content FROM observations WHERE type = 'dream_cycle_report'",
     )
@@ -354,3 +356,113 @@ async def test_weekly_failure_leaves_work_for_the_scheduled_daily_drain(file_db,
         assert runtime.job_health["dream_cycle"]["consecutive_failures"] == 0
     finally:
         qdrant.close()
+
+
+# --- #5285: a failed phase names its error, within the 500-character cap ---
+
+_RAISING_PHASES = (
+    "cross_wing", "shield", "worklist_persist", "link_repair",
+    "entity_resolution", "orphan_detection", "centrality",
+)
+
+
+def test_a_raised_phase_carries_its_error_text():
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    report = {"errors": [{"phase": "entity_resolution", "error": "ReadTimeout: timed out"}]}
+    assert _weekly_outcome(report) == (
+        "partial", "entity_resolution (failed: ReadTimeout: timed out)",
+    )
+
+
+def test_a_phase_result_error_carries_its_text():
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    report = {"errors": [], "centrality": {"error": "centrality worker exited 4"}}
+    assert _weekly_outcome(report)[1] == "centrality (failed: centrality worker exited 4)"
+
+
+def test_every_failed_phase_stays_named_within_the_cap():
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    report = {"errors": [{"phase": p, "error": "x" * 500} for p in _RAISING_PHASES]}
+    outcome, summary = _weekly_outcome(report)
+
+    assert outcome == "partial"
+    assert len(summary) <= 500
+    for phase in _RAISING_PHASES:
+        assert f"{phase} (failed: x" in summary, phase
+
+
+def test_no_room_left_renders_failed_without_text():
+    """A summary already at the cap leaves a share of 0: the phase is still named."""
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    report = {
+        "errors": [{"phase": "shield", "error": "boom"}],
+        "centrality": {"not_applicable": "n" * 480},
+    }
+    summary = _weekly_outcome(report)[1]
+    assert summary.startswith("shield (failed), centrality (skipped: n")
+    assert len(summary) <= 500
+
+
+def test_a_skipped_phase_takes_no_share_of_the_cap():
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    report = {
+        "errors": [{"phase": "centrality", "error": "x" * 500}, {"phase": "shield", "error": "y" * 500}],
+        "centrality": {"not_applicable": "disabled"},
+    }
+    summary = _weekly_outcome(report)[1]
+    assert "centrality (skipped: disabled)" in summary
+    assert len(summary) == 500  # shield alone takes all the room left
+
+
+def test_an_empty_error_text_renders_as_failed():
+    from genesis.surplus.jobs.dream import _weekly_outcome
+
+    assert _weekly_outcome({"errors": [{"phase": "shield", "error": ""}]})[1] == "shield (failed)"
+
+
+@pytest.mark.parametrize(
+    ("phase", "target"),
+    [
+        ("shield", "genesis.memory.dream_shield.compute_shield_state"),
+        ("worklist_persist", "genesis.memory.dream_cycle._persist_worklist"),
+        ("link_repair", "genesis.memory.dream_link_repair.run_link_repair"),
+        ("orphan_detection", "genesis.memory.dream_orphan_detection.run_orphan_detection"),
+        ("centrality", "genesis.memory.dream_centrality.run_centrality_recompute"),
+    ],
+)
+async def test_a_message_less_phase_error_still_names_its_type(db, monkeypatch, phase, target):
+    """AM-2: a phase whose exception has no message records the exception type."""
+    points = [
+        SimpleNamespace(id=point_id, payload={"wing": "memory", "room": "store"})
+        for point_id in ("a", "b")
+    ]
+    qdrant = MagicMock()
+    qdrant.scroll.return_value = (points, None)
+    qdrant.retrieve.return_value = []
+    runtime = GenesisRuntime()
+    runtime._db = db
+    runtime._router = MagicMock()
+    runtime._memory_store = SimpleNamespace(qdrant_client=qdrant)
+    monkeypatch.setattr(GenesisRuntime, "instance", lambda: runtime)
+    monkeypatch.setattr(runtime, "_persist_job_health", MagicMock())
+    monkeypatch.setattr(dream_cycle, "_read_mem_available_mb", lambda: None)
+    for phase_path in (
+        "dream_link_repair.run_link_repair",
+        "dream_entity_scan.run_entity_resolution",
+        "dream_orphan_detection.run_orphan_detection",
+        "dream_centrality.run_centrality_recompute",
+    ):
+        monkeypatch.setattr(f"genesis.memory.{phase_path}", AsyncMock(return_value={}))
+    candidates = [{"id": p.id, "wing": "memory", "room": "store", "payload": p.payload} for p in points]
+    monkeypatch.setattr(dream_cycle, "_cluster_bucket", AsyncMock(return_value=[candidates]))
+    monkeypatch.setattr(target, AsyncMock(side_effect=TimeoutError()))
+
+    await run_dream_cycle()
+
+    last_error = runtime.job_health["dream_cycle"]["last_error"]
+    assert f"{phase} (failed: TimeoutError: )" in last_error, last_error

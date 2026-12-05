@@ -19,11 +19,25 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+_SUMMARY_CAP = 500
+
+
 def _weekly_outcome(report: dict[str, Any]) -> tuple[str, str]:
-    """Summarize phase errors without repeating item IDs or report payloads."""
+    """Summarize phase errors without repeating item IDs or report payloads.
+
+    A phase that raised carries the error string it put in the report (#5285),
+    so the job record says why after the log has rotated. Every failed phase
+    stays named within the cap: the error texts share equally what is left of
+    the cap once each is rendered empty, and a phase with no room or no text
+    renders ``(failed)``.
+    """
     if "aborted" in report:
-        return "aborted", str(report["aborted"])[:500]
-    failures = {entry["phase"]: "failed" for entry in report.get("errors", ())}
+        return "aborted", str(report["aborted"])[:_SUMMARY_CAP]
+    failures: dict[str, str | None] = {}
+    texts: dict[str, str] = {}
+    for entry in report.get("errors", ()):
+        failures[entry["phase"]] = None
+        texts.setdefault(entry["phase"], str(entry.get("error") or ""))
     skipped = {}
     for phase in (
         "clustering", "cross_wing", "link_repair",
@@ -35,14 +49,32 @@ def _weekly_outcome(report: dict[str, Any]) -> tuple[str, str]:
             # Its own key: entity resolution's "skipped" is a count, not a skip.
             skipped[phase] = f"skipped: {detail['not_applicable']}"
         elif "error" in detail:
-            failures[phase] = "failed"
+            failures[phase] = None
+            texts.setdefault(phase, str(detail.get("error") or ""))
         else:
             item_failures = len(detail.get("errors", ())) + sum(detail.get("failure_counts", {}).values())
             if item_failures:
                 failures[phase] = f"{item_failures} item error(s)"
-    named = {**failures, **skipped}
-    summary = ", ".join(f"{phase} ({reason})" for phase, reason in named.items())
-    return ("partial" if failures else "complete"), summary[:500]
+
+    def render(shown: dict[str, str]) -> str:
+        named = {
+            phase: count if count is not None
+            else ("failed" if phase not in shown else f"failed: {shown[phase]}")
+            for phase, count in failures.items()
+        }
+        named.update(skipped)
+        return ", ".join(f"{phase} ({reason})" for phase, reason in named.items())
+
+    # A phase rendered as skipped shows no error text, so it takes no share.
+    texted = [
+        phase for phase, count in failures.items()
+        if count is None and texts.get(phase) and phase not in skipped
+    ]
+    share = 0
+    if texted:
+        share = max(0, _SUMMARY_CAP - len(render(dict.fromkeys(texted, "")))) // len(texted)
+    shown = {phase: texts[phase][:share] for phase in texted} if share > 0 else {}
+    return ("partial" if failures else "complete"), render(shown)[:_SUMMARY_CAP]
 
 
 async def run_dream_cycle() -> None:
