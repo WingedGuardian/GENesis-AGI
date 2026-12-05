@@ -106,7 +106,8 @@ def _proposal_html(request: ProvisionRequest, report: DueDiligenceReport) -> str
     origin = f"Origin: {html_escape(request.origin)}"
     checks = "\n".join(html_escape(line) for line in report.as_lines())
     footer = (
-        "\nReply <b>APPROVE</b> to execute or <b>DENY</b> to cancel.\n"
+        "\n<b>Tap Approve</b> to execute or <b>Deny</b> to cancel "
+        "(or reply APPROVE or DENY).\n"
         "⚠️ This grow is irreversible. One attempt, no auto-retry."
     )
     return f"{header}\n{action}\n{origin}\n\nDue diligence:\n{checks}\n{footer}"
@@ -118,7 +119,8 @@ async def _wait_for_provision_reply(
     gate_msg_id: int,
     timeout_s: int,
 ) -> str | None:
-    """Bounded wait for APPROVE/DENY. Returns the keyword, or None on timeout.
+    """Bounded wait for an Approve/Deny tap (or typed reply). Returns the
+    keyword, or None on timeout.
 
     Guardian-only (Genesis-DOWN) path. A getUpdates 409 here means the main
     Genesis bot started polling again mid-approval — i.e. Genesis RECOVERED and
@@ -142,7 +144,7 @@ async def _wait_for_provision_reply(
                     body=(
                         "The main Genesis bot is polling again, so Genesis has "
                         "recovered and now owns approval. Re-initiate the grow "
-                        "from Genesis (it can read your reply); Guardian stands "
+                        "from Genesis (it can read your answer); Guardian stands "
                         "down on this one."
                     ),
                 ))
@@ -432,11 +434,14 @@ async def run_provisioning_flow(
         return {"ok": False, "stage": "no_channel", "requested": report.requested}
 
     # 4. Propose + block for approval (getUpdates).
-    msg_id = await channel.send_text(_proposal_html(request, report))
+    msg_id = await channel.send_gate(_proposal_html(request, report))
     if not msg_id:
         return {"ok": False, "stage": "no_channel", "requested": report.requested,
                 "error": "failed to send proposal"}
-    kw = await _wait_for_provision_reply(channel, dispatcher, msg_id, pc.approval_timeout_s)
+    try:
+        kw = await _wait_for_provision_reply(channel, dispatcher, msg_id, pc.approval_timeout_s)
+    finally:
+        await channel.close_gate(msg_id)  # no buttons left once nothing reads them
     if kw != "APPROVE":
         stage = "denied" if kw == "DENY" else "timeout"
         await dispatcher.send(Alert(

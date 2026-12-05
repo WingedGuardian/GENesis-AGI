@@ -376,7 +376,8 @@ async def test_an_attempted_branch_no_longer_newest_proposes_the_current_newest(
 
 def _gate_channel() -> MagicMock:
     channel = MagicMock()
-    channel.send_text = AsyncMock(return_value=1)
+    channel.send_text = channel.send_gate = AsyncMock(return_value=1)
+    channel.close_gate = AsyncMock()
     channel.poll_for_keyword = AsyncMock(side_effect=["APPROVE", "APPROVE"])
     return channel
 
@@ -1320,7 +1321,9 @@ async def test_flag_off_or_off_live_mid_wait_ends_the_wait_on_mains_path(armed, 
 
 def _frozen_channel(*replies) -> MagicMock:
     channel = MagicMock()
-    channel.send_text = AsyncMock(return_value=7)
+    # Prompts with buttons and plain messages land in one ordered list.
+    channel.send_text = channel.send_gate = AsyncMock(return_value=7)
+    channel.close_gate = AsyncMock()
     channel.poll_for_keyword = AsyncMock(side_effect=list(replies))
     return channel
 
@@ -1330,9 +1333,12 @@ async def test_the_frozen_gate_is_an_approve_gate_and_deny_keeps_waiting():
     sm = _waiting_sm(config, 2.5)
     box = LockContainer(lock=(1,), status="Frozen")
     channel = _frozen_channel("DENY")
+    channel.send_gate = AsyncMock(return_value=7)  # its own mock: the gate has buttons
     dispatcher, approve, _ = await _tick(config, sm, box, channel=channel)
-    gate = channel.send_text.await_args_list[0].args[0]
-    assert "APPROVE" in gate and "frozen" in gate.lower()
+    gate = channel.send_gate.await_args_list[0].args[0]
+    assert "Tap Approve" in gate and "frozen" in gate.lower()
+    assert not any("Tap Approve" in c.args[0] for c in channel.send_text.await_args_list)
+    channel.close_gate.assert_awaited_once_with(7)  # buttons dropped once denied
     assert "boot repair, where one is installed" in gate  # NOTE 9
     assert "about 1 h" in gate and "2 h" in gate
     approve.assert_not_awaited()
@@ -1407,7 +1413,7 @@ async def test_the_first_unreadable_alert_is_the_frozen_gate():
     assert sm.state.waiting_on_update_lock is True and sm.state.down_alert_sent is True
     channel = _frozen_channel("DENY")
     await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
-    assert "Reply APPROVE" in channel.send_text.await_args_list[0].args[0]
+    assert "Tap Approve" in channel.send_text.await_args_list[0].args[0]
 
 
 @pytest.mark.parametrize("telegram", ["failed", "absent"])
@@ -1418,13 +1424,13 @@ async def test_a_frozen_gate_that_cannot_be_sent_falls_back_to_a_plain_alert(tel
     sm = _waiting_sm(config, 2.5)
     stamp = sm.state.last_alert_at
     channel = _frozen_channel()
-    channel.send_text = AsyncMock(return_value=None)
+    channel.send_text = channel.send_gate = AsyncMock(return_value=None)
     box = LockContainer(lock=(1,))
     dispatcher, _, _ = await _tick(
         config, sm, box, channel=channel, no_channel=telegram == "absent"
     )
     alerts = [c.args[0] for c in dispatcher.send.await_args_list]
-    assert len(alerts) == 1 and "Reply APPROVE" not in alerts[0].body
+    assert len(alerts) == 1 and "Tap Approve" not in alerts[0].body
     assert not box.sent("incus restart")
     # Delivered or queued, it stands for this wait's gate: the next in 2 h.
     assert sm.state.last_alert_at != stamp and sm.state.frozen_gate_sent is True
@@ -1439,7 +1445,7 @@ async def test_a_gate_stand_in_that_was_neither_sent_nor_queued_retries_after_10
     config = _armed()
     sm = _waiting_sm(config, 2.5)
     channel = _frozen_channel()
-    channel.send_text = AsyncMock(return_value=None)
+    channel.send_text = channel.send_gate = AsyncMock(return_value=None)
     box = LockContainer(lock=(1,))
     d1, _, _ = await _tick(config, sm, box, channel=channel, undelivered=True)
     assert d1.send.await_count == 1 and sm.state.frozen_gate_sent is False
@@ -1454,7 +1460,7 @@ async def test_a_gate_stand_in_that_was_neither_sent_nor_queued_retries_after_10
 
 
 def _gates(channel) -> int:
-    return sum("Reply APPROVE" in c.args[0] for c in channel.send_text.await_args_list)
+    return sum("Tap Approve" in c.args[0] for c in channel.send_text.await_args_list)
 
 
 async def test_a_held_wait_that_turns_unreadable_gets_its_gate_at_once_then_every_2_h():
@@ -1520,6 +1526,17 @@ async def test_the_frozen_gate_wait_has_a_deadline():
         await _tick(config, sm, box, channel=channel)
     assert channel.poll_for_keyword.await_count == 0  # checked at the loop's top
     assert not box.sent("incus restart") and sm.state.waiting_on_update_lock is True
+    channel.close_gate.assert_awaited_once_with(7)  # buttons dropped at the deadline
+
+
+async def test_a_gate_wait_that_raises_still_drops_its_buttons():
+    config = _armed()
+    sm = _waiting_sm(config, 2.5)
+    channel = _frozen_channel()
+    channel.poll_for_keyword = AsyncMock(side_effect=RuntimeError("poll broke"))
+    with pytest.raises(RuntimeError):
+        await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.close_gate.assert_awaited_once_with(7)
 
 
 async def test_the_gate_deadline_holds_through_getupdates_conflicts():
@@ -1764,7 +1781,7 @@ async def test_a_kept_approval_does_not_pause_the_2_h_re_alert():
     dispatcher, _, _ = await _tick(config, sm, box, channel=channel)
     alerts = [c.args[0] for c in dispatcher.send.await_args_list]
     assert len(alerts) == 1 and alerts[0].severity == AlertSeverity.EMERGENCY
-    assert "Reply APPROVE" not in alerts[0].body and _gates(channel) == 0
+    assert "Tap Approve" not in alerts[0].body and _gates(channel) == 0
     assert not box.sent("incus restart") and sm.state.frozen_approved_at
     assert datetime.fromisoformat(sm.state.last_alert_at) > datetime.now(UTC) - timedelta(minutes=1)
     dispatcher, _, _ = await _tick(config, sm, box, channel=channel)  # the next tick
