@@ -1157,14 +1157,19 @@ session assumed deploy "happens somehow").
    - `fresh: yes` means the canary ran after every change that can break CC auth:
      the guardian's own last deploy (`guardian_deployed_at`; not the Genesis
      deploy, since `update.sh` redeploys the guardian only when guardian paths
-     changed), the host's resolved `claude` binary (`cc_binary_changed_at`, so a
-     CC upgrade counts) and the synced token file (`cc_token_changed_at`).
+     changed), the `claude` binary the canary itself ran (`cc_binary_changed_at`,
+     the newest change over every symlink hop and its target, so a CC upgrade or
+     a relink, including a symlinked directory in its path, counts) and the
+     synced token file (`cc_token_changed_at`; removing a token that existed at
+     the run makes it `fresh: no`). Not measured: a host `claude login` that
+     changes after a run, when the canary used that login and not the token.
    - `verified: yes` means fresh AND the run passed. Only that line verifies auth.
      `fresh: no` means something changed after the last run, so the result is
      unverified until the canary's next run.
    - `fresh: unknown` when the guardian deploy time or the binary cannot be read.
-     The binary is looked up on the gateway's PATH, so a `cc.path` in guardian.yaml
-     pointing elsewhere reads as unknown, never as unchanged.
+     The binary is the one the canary recorded running (its `cc.path`, resolved
+     through its own PATH), so a result from before the canary recorded one, or a
+     binary that has since vanished, reads as unknown, never as unchanged.
    - The same command reads `status` and `version`. It calls no write verb,
      though `version` may refresh the host's cached auth probe.
    - It exits 1 when the call failed.

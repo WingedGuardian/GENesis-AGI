@@ -494,11 +494,14 @@ _CANARY_CHANGES = ("guardian_deployed_at", "cc_binary_changed_at", "cc_token_cha
 
 def canary_freshness(payload: dict) -> str:
     """``yes`` when the canary last ran at or after every reported change (the
-    guardian deploy, the CC binary, the token), ``no`` when any change is newer,
-    ``unknown`` when the run time, the deploy time or the CC binary's time is
-    missing: not finding the binary, or a deploy_state.json read torn by a deploy
-    in progress, is never read as "unchanged". Only the token time may be absent
-    (an install with no synced token file is normal), and then it is skipped."""
+    guardian deploy, the CC binary it ran, the token), ``no`` when any change is
+    newer, the synced token present at its run has since been removed, or its
+    recorded binary path now reaches a different file, ``unknown`` when the
+    run time, the deploy time or the CC binary's time is missing: a binary the
+    canary did not record (a result from before it recorded one) or that has
+    since vanished, or a deploy_state.json read torn by a deploy in progress, is
+    never read as "unchanged". Only the token time may be absent (an install with
+    no synced token file is normal), and then it is skipped."""
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         return "unknown"
     canary = payload.get("canary")
@@ -507,6 +510,14 @@ def canary_freshness(payload: dict) -> str:
         changes = [datetime.fromisoformat(v) for k in _CANARY_CHANGES if isinstance(v := payload.get(k), str)]
         if any(last < c for c in changes):
             return "no"
+        # A removed file leaves no ctime to compare, so removal is its own change.
+        if canary.get("cc_token_present") is True and payload.get("cc_token_present") is False:
+            return "no"
+        # The recorded path now reaches a different file (a symlinked directory in
+        # it repointed, or a version directory swapped): no ctime it walks moves.
+        ran, now = canary.get("cc_binary_id"), payload.get("cc_binary_id")
+        if isinstance(ran, list) and isinstance(now, list) and ran != now:
+            return "no"
         required = ("guardian_deployed_at", "cc_binary_changed_at")
         return "yes" if all(isinstance(payload.get(k), str) for k in required) else "unknown"
     except (TypeError, ValueError):
@@ -514,8 +525,12 @@ def canary_freshness(payload: dict) -> str:
 
 
 def canary_verified(payload: dict) -> str:
-    """``yes`` only when the result is fresh AND the run passed; ``no`` when it is
-    fresh and failed, or stale; ``unknown`` when freshness cannot be told."""
+    """``yes`` only when the result is fresh AND the run passed; ``no`` when the
+    last run failed (fresh or not: nothing verified it), or it is stale;
+    ``unknown`` when freshness cannot be told of a run that passed."""
+    canary = payload.get("canary") if isinstance(payload, dict) else None
+    if isinstance(canary, dict) and payload.get("ok") is True and canary.get("ok") is False:
+        return "no"
     fresh = canary_freshness(payload)
     if fresh != "yes":
         return "no" if fresh == "no" else "unknown"

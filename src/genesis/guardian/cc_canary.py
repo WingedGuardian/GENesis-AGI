@@ -27,6 +27,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -45,6 +46,8 @@ from genesis.util.proc_kill import kill_process_group, reap_bounded
 logger = logging.getLogger(__name__)
 
 _STATE_FILE = "cc_canary.json"
+# The synced CC token, relative to the state dir (credential_bridge writes it).
+_TOKEN_FILE = Path("shared") / "guardian" / "cc_oauth_token.env"  # noqa: S105 - a path, not a token
 # One tiny turn: node startup plus a single round-trip. Generous for a slow
 # host, far below the tick's own timer, and bounded so a wedged CLI is reaped.
 _CANARY_TIMEOUT_S = 180
@@ -102,10 +105,29 @@ def _unconfirmed_reason(out: str, envelope: object) -> str | None:
     return None
 
 
-async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[str, str]:
-    """(status, reason) for one minimal real call through the diagnosis's credentials.
+def _binary_id(binary: str | None) -> list | None:
+    """[resolved path, device, inode] of the file a path runs, or None.
 
-    status is "ok", "failed" or "unconfirmed".
+    canary-status compares it with the same path's identity now: a symlinked
+    directory anywhere in the path, or a version directory swapped by rename,
+    changes the file the path reaches without moving any ctime the gateway walks.
+    """
+    if not binary:
+        return None
+    try:
+        st = os.stat(binary)
+        return [os.path.realpath(binary), st.st_dev, st.st_ino]
+    except OSError:
+        return None
+
+
+async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[str, str, str | None]:
+    """(status, reason, binary) for one minimal real call through the diagnosis's credentials.
+
+    status is "ok", "failed" or "unconfirmed". binary is the executable the call
+    resolved to, through the same PATH the subprocess gets, or None when it does
+    not resolve: canary-status measures this file, not whatever `claude` the
+    gateway's own PATH finds.
     """
     cc_path = str(Path(config.cc.path).expanduser())
     work_dir = _ensure_work_dir(Path(config.cc.work_dir).expanduser())
@@ -117,13 +139,15 @@ async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[st
     cmd += ["--mcp-config", _ensure_no_mcp_config(work_dir), "--strict-mcp-config"]
     cmd.append(_PROMPT)
     env = await engine._resolve_cc_env(cc_path)
+    child_env = pin_dispatched_env(dict(env or os.environ))
+    binary = shutil.which(cc_path, path=child_env.get("PATH", os.defpath))
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(work_dir),
-        env=pin_dispatched_env(dict(env or os.environ)),
+        env=child_env,
         start_new_session=True,
     )
     try:
@@ -131,7 +155,7 @@ async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[st
     except TimeoutError:
         kill_process_group(proc)
         await reap_bounded(proc)
-        return "failed", f"timed out after {_CANARY_TIMEOUT_S}s"
+        return "failed", f"timed out after {_CANARY_TIMEOUT_S}s", binary
     except asyncio.CancelledError:
         kill_process_group(proc)
         await reap_bounded(proc)
@@ -146,11 +170,11 @@ async def _run_once(config: GuardianConfig, engine: DiagnosisEngine) -> tuple[st
         return "failed", f"exit {proc.returncode}: " + _cc_error_reason(
             out,
             stderr.decode("utf-8", errors="replace"),
-        )
+        ), binary
     unconfirmed = _unconfirmed_reason(out, envelope)
     if unconfirmed:
-        return "unconfirmed", f"exit 0 with {unconfirmed}"
-    return "ok", "ok"
+        return "unconfirmed", f"exit 0 with {unconfirmed}", binary
+    return "ok", "ok", binary
 
 
 async def maybe_run_cc_canary(
@@ -175,12 +199,15 @@ async def maybe_run_cc_canary(
     except OSError:
         logger.warning("cannot write %s; skipping the auth canary this tick", path, exc_info=True)
         return
+    # Whether the synced token existed when this run was made: canary-status reads
+    # a token removed since a passing run as a change, so the pass stops counting.
+    token_present = (config.state_path / _TOKEN_FILE).is_file()
     try:
-        status, reason = await _run_once(config, engine)
+        status, reason, binary = await _run_once(config, engine)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # spawn failure, missing binary, unwritable work dir
-        status, reason = "failed", f"{type(exc).__name__}: {exc}"[:300]
+        status, reason, binary = "failed", f"{type(exc).__name__}: {exc}"[:300], None
 
     ok = status == "ok"
     was_alerted = bool(state.get("alerted"))
@@ -190,6 +217,11 @@ async def maybe_run_cc_canary(
         "status": status,
         "reason": reason,
         "alerted": was_alerted,
+        # What this run used, so canary-status measures these and not whatever the
+        # gateway's own PATH finds (#5278).
+        "cc_binary": binary,
+        "cc_binary_id": _binary_id(binary),
+        "cc_token_present": token_present,
     }
     if ok:
         logger.info("Guardian recovery-brain auth canary: ok")

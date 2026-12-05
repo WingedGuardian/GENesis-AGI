@@ -99,6 +99,50 @@ def test_freshness_counts_every_change_that_can_break_auth(changes, expected):
     assert canary_freshness(payload) == expected
 
 
+@pytest.mark.parametrize(
+    ("at_run", "now", "expected"),
+    [
+        # The token the canary ran with has been removed: its pass no longer counts (#5278).
+        (True, False, "no"),
+        (True, True, "yes"),
+        # An install with no synced token never had one to lose.
+        (False, False, "yes"),
+        # A result from before the canary recorded presence: nothing to compare.
+        (None, False, "yes"),
+    ],
+)
+def test_a_removed_token_makes_the_canary_stale(at_run, now, expected):
+    canary = dict(_CANARY) if at_run is None else {**_CANARY, "cc_token_present": at_run}
+    payload = {"ok": True, "canary": canary, "guardian_deployed_at": "2026-12-01T20:00:00+00:00",
+               "cc_binary_changed_at": "2026-11-01T00:00:00+00:00", "cc_token_present": now}
+    assert canary_freshness(payload) == expected
+    assert remote_mod.canary_verified(payload) == expected
+
+
+@pytest.mark.parametrize(
+    ("ran", "now", "expected"),
+    [
+        (["/v/2.0/claude", 1, 10], ["/v/1.0/claude", 1, 11], "no"),
+        (["/v/2.0/claude", 1, 10], ["/v/2.0/claude", 1, 10], "yes"),
+        # Either side unrecorded: nothing to compare, the ctimes still decide.
+        (None, ["/v/1.0/claude", 1, 11], "yes"),
+        (["/v/2.0/claude", 1, 10], None, "yes"),
+    ],
+)
+def test_a_binary_path_that_now_reaches_another_file_is_stale(ran, now, expected):
+    payload = {"ok": True, "canary": {**_CANARY, "cc_binary_id": ran},
+               "guardian_deployed_at": "2026-12-01T20:00:00+00:00",
+               "cc_binary_changed_at": "2026-11-01T00:00:00+00:00", "cc_binary_id": now}
+    assert canary_freshness(payload) == expected
+
+
+def test_a_failed_run_is_never_verified_even_when_freshness_is_unknown():
+    payload = {"ok": True, "canary": {**_CANARY, "ok": False, "status": "failed"},
+               "guardian_deployed_at": "2026-12-01T20:00:00+00:00", "cc_binary_changed_at": None}
+    assert canary_freshness(payload) == "unknown"
+    assert remote_mod.canary_verified(payload) == "no"
+
+
 def test_freshness_of_a_failed_call_is_unknown():
     assert canary_freshness({"ok": False, "error": "x"}) == "unknown"
 
