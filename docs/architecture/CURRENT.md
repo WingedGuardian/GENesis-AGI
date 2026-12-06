@@ -853,6 +853,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   cause. Missing/unusable overload turn counts remain retryable by explicit
   policy, not proof of pre-work failure. See `cc/exceptions.py`,
   `cc/transient_retry.py` and `docs/reference/inbox-replay-safety.md`.
+- The continuous Ego window driver wraps the Claude Agent SDK. A launcher
+  owns the process group and waits for a durable run receipt before starting
+  Claude Code. The driver groups results at the CLI's idle boundary, reports
+  per-turn usage, and reports whether replay is safe after a transient error.
 
 - **`gh` holds NO GitHub credential in any dispatched session — the SESSION may
   still reach one** (`cc/invoker.py` `_sealed_gh_config_dir` / `_gh_hardening` /
