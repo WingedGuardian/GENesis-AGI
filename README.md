@@ -368,7 +368,7 @@ To be straight about where this stands: most edges today come from similarity li
 
 ### Consolidation
 
-A weekly dream cycle clusters related memories and ranks the clusters by how much merging them would be worth, and a daily job works through the top of that list on a budget. The merges themselves are hard-wired to dry-run today: Genesis records what it *would* consolidate, and switching to live merging is a separate change that needs your approval. A salience shield, built on weekly centrality scoring, keeps well-connected memories from being merged away.
+A weekly dream cycle clusters related memories and ranks the clusters by how much merging them would be worth, and a daily job works through the top of that list on a budget. The daily merges are hard-wired to dry-run today: Genesis records what it *would* consolidate, and switching to live merging is a separate change that needs your approval. The weekly cycle's own destructive steps (entity resolution, link repair) also run as dry-runs unless an environment variable turns them on. A salience shield, built on weekly centrality scoring, keeps well-connected memories from being merged away.
 
 ### Activation and lifecycle
 
@@ -470,7 +470,7 @@ Confidence uses Laplace smoothing: `(successes + 1) / (total + 2)`. A newly extr
 
 **Skills evolve by proposal.** Once a week Genesis reviews how its skills performed and drafts improvements. Drafts are staged for your review; Genesis never writes a skill file on its own.
 
-**Drive adaptation:** outcomes feed back into Genesis's four behavioral drives (cooperation, competence, curiosity, preservation) as small fixed steps (0.005 per outcome) inside fixed bounds. No single event overcorrects, but nothing pulls a weight back toward its baseline either, so over hundreds of outcomes the weights end up at their bounds. Fixing that is an open issue. A set of protected behaviors (honesty, transparency, pushback, safety) is defined, with the rule that weak signals must not erode them. That rule is groundwork: it isn't wired into the drive-update path yet, so today it constrains nothing.
+**Drive adaptation:** outcomes feed back into Genesis's four behavioral drives (cooperation, competence, curiosity, preservation) as small fixed steps (0.005 per drive per outcome, half that for curiosity's nudge on a success) inside fixed bounds. No single event overcorrects, but nothing pulls a weight back toward its baseline either, so over hundreds of outcomes the weights end up at their bounds. Fixing that is an open issue. A set of protected behaviors (honesty, transparency, pushback, safety) is defined, with the rule that weak signals must not erode them. That rule is groundwork: it isn't wired into the drive-update path yet, so today it constrains nothing.
 
 **Calibration you can check.** Genesis writes falsifiable predictions at the points where it commits to something, then grades them mechanically twice a day with no LLM involved. The results are Brier-scored and rolled into calibration tables, so "Genesis is 80% sure" can be compared with how often it's right when it says that.
 
