@@ -487,9 +487,11 @@ pending request. A failure charges only its claimed provider and is applied once
 
 Automatic consumption is paused while the queue protocol is incomplete. The
 runner holds its ordinary lock, then observes readiness before reconciliation,
-listing, claiming or invoking a provider. Missing, legacy and incomplete queues
-with supported metadata defer with exit 0. Unsupported metadata, observation
-failures and a crashed readiness helper stop with exit 76. Positive readiness
+listing, claiming or invoking a provider. Missing queues and supported
+incomplete readiness results defer with exit 0. An existing schema-0 queue
+can be converted explicitly, and its readiness check reports an observation
+error before conversion. Observation errors, unsupported metadata and a
+crashed readiness helper stop with exit 76. Positive readiness
 requires the committed schema-5 completion record and flag from the supervised
 strict cutover. It permits the captured runner to reach typed reconciliation,
 claims and provider admission under their existing gates.
