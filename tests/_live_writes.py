@@ -556,13 +556,19 @@ def install(config) -> None:
     _S.allowed_files = frozenset({os.path.realpath(str(lock))} if lock else ())
     repo = os.path.realpath(str(Path(__file__).resolve().parent.parent))
     deployed = os.path.realpath(os.path.join(home, "genesis"))
-    classes = [
-        (deployed, "the deployed checkout (~/genesis)"),
+    home_classes = (
         (os.path.join(home, ".genesis"), "~/.genesis"),
         (os.path.join(home, ".claude"), "~/.claude"),
-    ]
+    )
+    classes = [(deployed, "the deployed checkout (~/genesis)"), *home_classes]
     if repo != deployed:
         classes.append((repo, "this checkout"))
+    # Name-only operations still identify the link itself. Include its target
+    # for writes through the link while retaining the lexical class above.
+    for root, label in home_classes:
+        target = os.path.realpath(root)
+        if target != root:
+            classes.append((target, label))
     # Most specific root first, so a checkout inside another path wins.
     _S.classes = tuple(sorted(classes, key=lambda c: -len(c[0])))
     _S.credential_files = frozenset({os.fspath(home_config_location(Path(home)))}) | frozenset(
