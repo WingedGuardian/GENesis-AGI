@@ -43,6 +43,7 @@ from dataclasses import dataclass
 
 from genesis.security.card_shapes import contains_card_number
 from genesis.security.credential_shapes import (
+    ESCAPE_BOUNDARY,
     KEY_PREFIX_SHAPES,
     KNOWN_KEY_PREFIX_PATTERN,
     PREFIX_ANCHOR,
@@ -62,6 +63,10 @@ class ScanResult:
     risk_level: str  # "none", "medium", "high"
 
 
+# The start of a key in this module's own key families: a word boundary, or an
+# escape that ends right before the key (``ESCAPE_BOUNDARY`` in the shared table).
+_KEY_START = r"(?=[gs])(?:\b|" + ESCAPE_BOUNDARY + ")"  # all four families start g or s
+
 # This module's own patterns: high-confidence shapes that almost certainly
 # indicate sensitive data leakage. Intentionally conservative to minimize
 # false positives. The recall-first shared shapes are added below.
@@ -74,17 +79,17 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         # shape. Floor stays 20 (real keys are 40-165 chars) — a lower floor
         # false-positives on benign hyphenated slugs like "sk-learn-pipeline".
         "api_key_openai",
-        re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+        re.compile(_KEY_START + r"sk-[A-Za-z0-9_-]{20,}\b"),
     ),
     (
         # Anthropic key bodies contain underscores — the shipped charset
         # (no '_') could truncate a real key below the length floor.
         "api_key_anthropic",
-        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+        re.compile(_KEY_START + r"sk-ant-[A-Za-z0-9_-]{20,}\b"),
     ),
     (
         "api_key_groq",
-        re.compile(r"\bgsk_[a-zA-Z0-9]{20,}\b"),
+        re.compile(_KEY_START + r"gsk_[a-zA-Z0-9]{20,}\b"),
     ),
     (
         # GitHub tokens, constrained to the real token shapes (high-confidence
@@ -94,7 +99,7 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         # non-token like "ghi_abcdef…" cannot false-positive. The '_'
         # separator is GitHub's own anti-base64-collision design.
         "api_key_github",
-        re.compile(r"\b(?:gh[posur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b"),
+        re.compile(_KEY_START + r"(?:gh[posur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b"),
     ),
     (
         "credential_assignment",
@@ -133,7 +138,12 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # one key under two names and bring in the table's wider floors.
 _LOCAL_FAMILIES = frozenset({"github", "github_fine_grained", "openai_compatible", "groq"})
 _SHARED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (f"credential_{name}", re.compile(anchor + "(?:" + fragment + ")"))
+    # A key shape also checks its own first letter first, so its pass runs the
+    # anchor's lookbehinds only where that shape can start.
+    (
+        f"credential_{name}",
+        re.compile(("(?=" + fragment[0] + ")" if anchor else "") + anchor + "(?:" + fragment + ")"),
+    )
     for shapes, anchor in ((KEY_PREFIX_SHAPES, PREFIX_ANCHOR), (STRUCTURED_SHAPES, ""))
     for name, fragment in shapes
     if name not in _LOCAL_FAMILIES
