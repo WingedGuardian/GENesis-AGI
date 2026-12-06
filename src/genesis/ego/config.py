@@ -62,24 +62,31 @@ def _config_path() -> Path:
 
 def _read_base(path: Path) -> dict:
     with path.open() as file:
-        raw = yaml.safe_load(file) or {}
+        raw = yaml.safe_load(file)
+    if raw is None:
+        return {}
     if not isinstance(raw, dict):
         raise ValueError("ego configuration must be a mapping")
     return raw
 
 
-def load_ego_settings_overlay() -> dict:
+def load_ego_settings_overlay(*, strict: bool = False) -> dict:
     """Use the overlay the Ego currently sees as the seed for a settings write."""
     from genesis._config_overlay import merge_local_overlay
 
-    return merge_local_overlay({}, _config_path())
+    return merge_local_overlay({}, _config_path(), strict=strict)
 
 
 def load_ego_settings_base() -> dict:
     path = _config_path()
     values = vars(EgoConfig())
-    defaults = {key: values[key] for key in CONTINUOUS_SETTING_KEYS}
-    return {**defaults, **(_read_base(path) if path.exists() else {})}
+    base = _read_base(path) if path.exists() else {}
+    # Keep classic fields available on partially configured installs. Use the
+    # runtime's actual defaults for the fields absent from the selected base.
+    shipped = _read_base(_REPO_CONFIG) if path != _REPO_CONFIG and _REPO_CONFIG.exists() else base
+    editable = dict.fromkeys((*shipped, *sorted(CONTINUOUS_SETTING_KEYS)))
+    defaults = {key: values[key] for key in editable if key in values}
+    return {**defaults, **base}
 
 
 def load_ego_config(path: Path | None = None) -> EgoConfig:
@@ -164,27 +171,22 @@ def save_ego_config(config: EgoConfig, path: Path | None = None) -> None:
         raise
 
 
-def _validate_window_changes(changes: dict, overlay_after_write: dict | None) -> list[str]:
+def _validate_window_changes(changes: dict, effective_after_write: dict | None) -> list[str]:
     errors = list(_window_errors(changes).values())
     if errors or not {_WAKE_BASE, _WAKE_CAP}.intersection(changes):
         return errors
-    if overlay_after_write is None:
-        current = vars(load_ego_config())
-    else:
-        try:
-            current = {**load_ego_settings_base(), **overlay_after_write}
-        except (OSError, ValueError, yaml.YAMLError):
-            return ["Cannot validate the wake range against an unreadable ego configuration"]
-    effective = {**current, **changes}
+    effective = (
+        {**vars(load_ego_config()), **changes} if effective_after_write is None else effective_after_write
+    )
     errors = list(_window_errors({key: effective[key] for key in (_WAKE_BASE, _WAKE_CAP)}).values())
     if not errors and effective[_WAKE_CAP] < effective[_WAKE_BASE]:
         errors.append(f"{_WAKE_CAP} must be at least {_WAKE_BASE}")
     return errors
 
 
-def validate_ego_config(changes: dict, *, overlay_after_write: dict | None = None) -> list[str]:
+def validate_ego_config(changes: dict, *, effective_after_write: dict | None = None) -> list[str]:
     """Validate proposed ego config changes. Returns list of error strings."""
-    errors = _validate_window_changes(changes, overlay_after_write)
+    errors = _validate_window_changes(changes, effective_after_write)
     if "cadence_minutes" in changes:
         v = changes["cadence_minutes"]
         if not isinstance(v, (int, float)) or v < 1:

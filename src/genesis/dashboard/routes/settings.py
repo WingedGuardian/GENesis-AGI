@@ -16,7 +16,7 @@ from genesis.mcp.health.settings import (
     _load_yaml_local,
     _load_yaml_merged,
     _local_filename,
-    _validate_ego,
+    _prepare_ego_settings_write,
     gate_disable_error,
 )
 
@@ -183,14 +183,11 @@ async def settings_update(domain_name: str):
             if key not in CONTINUOUS_SETTING_KEYS or key in edited
         }
 
-    # Keep the overlay validated for Ego cross-field constraints through the write.
-    ego_overlay = (
-        _deep_merge(_load_yaml_local(domain.config_filename), changes) if domain_name == "ego" else None
-    )
-    validator = _DOMAIN_VALIDATORS.get(domain_name)
-    if ego_overlay is not None:
-        errors = _validate_ego(changes, overlay_after_write=ego_overlay)
+    ego_base = ego_overlay = None
+    if domain_name == "ego":
+        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
     else:
+        validator = _DOMAIN_VALIDATORS.get(domain_name)
         errors = validator(changes) if validator else []
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 422
@@ -240,7 +237,7 @@ async def settings_update(domain_name: str):
 
             await resolve_gate_disable_alert("user via dashboard PUT")
         # Return the full merged view
-        base = _load_yaml(domain.config_filename)
+        base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
         merged = _deep_merge(base, new_local)
         _strip_hidden(domain, merged)
         return jsonify({

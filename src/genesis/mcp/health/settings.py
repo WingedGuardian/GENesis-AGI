@@ -126,6 +126,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per grading pass by ws2_ledger_config
     ),
+    "learned_rules": SettingsDomain(
+        name="learned_rules",
+        description=(
+            "Rules learned from the owner's corrections — `mode` off/shadow/live "
+            "and `max_new_per_day` (0-50, default 10). Shadow (default) stores "
+            "rules but no session sees them; live lets them reach sessions; off "
+            "learns nothing. An invalid mode "
+            "degrades to off. Read live by genesis.learning.learned_rules_config."
+        ),
+        config_filename="learned_rules.yaml",
+        readonly=False,
+        needs_restart=False,  # read live per use
+    ),
     "lesson_builder": SettingsDomain(
         name="lesson_builder",
         description=(
@@ -1287,10 +1300,29 @@ def _validate_surplus(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_ego(changes: dict, *, overlay_after_write: dict | None = None) -> list[str]:
+def _validate_ego(changes: dict) -> list[str]:
     from genesis.ego.config import validate_ego_config
 
-    return validate_ego_config(changes, overlay_after_write=overlay_after_write)
+    return validate_ego_config(changes)
+
+
+def _prepare_ego_settings_write(changes: dict) -> tuple[dict, dict, list[str]]:
+    """Read strict inputs once and validate the same overlay the caller writes."""
+    from genesis._config_overlay import ConfigOverlayError
+    from genesis.ego.config import (
+        load_ego_settings_base,
+        load_ego_settings_overlay,
+        validate_ego_config,
+    )
+
+    try:
+        base = load_ego_settings_base()
+        overlay = load_ego_settings_overlay(strict=True)
+    except (OSError, ValueError, yaml.YAMLError, ConfigOverlayError):
+        return {}, {}, ["Cannot update Ego settings until the base and active overlay are readable mappings"]
+    proposed = _deep_merge(overlay, changes)
+    effective = _deep_merge(base, proposed)
+    return base, proposed, validate_ego_config(changes, effective_after_write=effective)
 
 
 def _validate_channels(changes: dict) -> list[str]:
@@ -1631,6 +1663,23 @@ def _validate_lesson_builder(changes: dict) -> list[str]:
             errors.append(f"Unknown key '{key}'. Valid: {', '.join(allowed)}")
         elif value not in allowed[key]:
             errors.append(f"'{key}' must be one of {', '.join(allowed[key])}; got {value!r}")
+    return errors
+
+
+def _validate_learned_rules(changes: dict) -> list[str]:
+    """Validate learned_rules lever changes (see genesis.learning.learned_rules_config)."""
+    from genesis.learning.learned_rules_config import MODES, valid_max_new_per_day
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif key == "max_new_per_day":
+            if not valid_max_new_per_day(value):
+                errors.append(f"'max_new_per_day' must be an integer from 0 to 50; got {value!r}")
+        else:
+            errors.append(f"Unknown key '{key}'. Valid: mode, max_new_per_day")
     return errors
 
 
@@ -2394,6 +2443,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "memory_recall": _validate_memory_recall,
     "session_ledger_shadow": _validate_session_ledger_shadow,
     "ws2_ledger": _validate_ws2_ledger,
+    "learned_rules": _validate_learned_rules,
     "lesson_builder": _validate_lesson_builder,
     "repo_pulse": _validate_repo_pulse,
     "zero_drop": _validate_zero_drop,
@@ -2557,14 +2607,11 @@ async def _impl_settings_update(
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    # Ego validation needs the same prospective overlay that will be written.
-    ego_overlay = (
-        _deep_merge(_load_yaml_local(entry.config_filename), changes) if domain == "ego" else None
-    )
-    validator = _DOMAIN_VALIDATORS.get(domain)
-    if ego_overlay is not None:
-        errors = _validate_ego(changes, overlay_after_write=ego_overlay)
+    ego_base = ego_overlay = None
+    if domain == "ego":
+        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
     else:
+        validator = _DOMAIN_VALIDATORS.get(domain)
         errors = validator(changes) if validator else []
     if errors:
         return {
@@ -2591,7 +2638,7 @@ async def _impl_settings_update(
 
     if dry_run:
         # Show what the full merged config would look like
-        base = _load_yaml(entry.config_filename)
+        base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
         return {
             "domain": domain,
             "status": "dry_run_ok",

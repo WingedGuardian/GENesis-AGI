@@ -1,5 +1,6 @@
 """Continuous Ego settings and the durable launch and accounting boundaries."""
 
+import asyncio
 import json
 from dataclasses import replace
 from importlib import import_module
@@ -93,13 +94,54 @@ async def test_settings_writer_never_activates_an_inactive_repo_overlay(tmp_path
     with request_caller(CallerContext(dispatched=True)):
         result = await settings.settings_update("ego", {"cadence_minutes": 60})
         assert result["status"] == "applied"
-    result = await settings.settings_update("ego", {"continuous_wake_base_seconds": 600})
+    with request_caller(CallerContext(dispatched=True, supervised=True)):
+        result = await settings.settings_update("ego", {"continuous_wake_base_seconds": 600})
     assert result["status"] == "applied"
     assert yaml.safe_load((user / "ego.local.yaml").read_text()) == {
         "cadence_minutes": 60, "continuous_wake_base_seconds": 600,
     }
     loaded = config.load_ego_config()
     assert (loaded.genesis_cycle_mode, loaded.continuous_wake_cap_seconds) == ("classic", 1800)
+
+
+@pytest.mark.parametrize("invalid", ["[one, two]\n", "[]\n", "false\n", "0\n", '\"\"\n', "[broken\n"])
+@pytest.mark.parametrize("target", ["base", "overlay"])
+def test_invalid_settings_document_is_preserved_by_both_writers(
+    tmp_path, monkeypatch, invalid, target,
+):
+    base = tmp_path / "ego.yaml"
+    overlay = tmp_path / "ego.local.yaml"
+    base.write_text("cadence_minutes: 60\n")
+    overlay.write_text("cadence_minutes: 61\n")
+    invalid_file = base if target == "base" else overlay
+    invalid_file.write_text(invalid)
+    before = (base.read_bytes(), overlay.read_bytes())
+    monkeypatch.setattr(config, "_USER_CONFIG", base)
+    monkeypatch.setattr(settings, "_USER_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr("genesis._config_overlay._user_config_dir", lambda: tmp_path)
+    with request_caller(CallerContext(dispatched=False)):
+        response = asyncio.run(settings.settings_update("ego", {"cadence_minutes": 62}))
+    assert "error" in response
+    app = Flask(__name__)
+    app.register_blueprint(blueprint)
+    response = app.test_client().put("/api/genesis/settings/ego", json={"cadence_minutes": 63})
+    assert response.status_code == 422
+    assert (base.read_bytes(), overlay.read_bytes()) == before
+
+
+async def test_partial_user_base_can_edit_classic_fields_visible_at_the_effective_value(
+    tmp_path, monkeypatch,
+):
+    shipped = tmp_path / "shipped.yaml"
+    shipped.write_text("cadence_minutes: 90\ncycle_mode: classic\n")
+    user = tmp_path / "ego.yaml"
+    user.write_text("cycle_mode: continuous\n")
+    monkeypatch.setattr(config, "_REPO_CONFIG", shipped)
+    monkeypatch.setattr(config, "_USER_CONFIG", user)
+    monkeypatch.setattr("genesis._config_overlay._user_config_dir", lambda: tmp_path)
+    observed = await settings.settings_get("ego")
+    assert observed["config"]["cadence_minutes"] == config.load_ego_config().cadence_minutes
+    assert observed["config"]["cycle_mode"] == "continuous"
 
 
 async def test_only_attended_settings_tool_can_write_continuous_keys(tmp_path, monkeypatch):
@@ -123,7 +165,7 @@ def test_dashboard_uses_one_validated_overlay_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "_USER_CONFIG_DIR", tmp_path)
     overlay = tmp_path / "ego.local.yaml"
     snapshots = iter([{"continuous_wake_cap_seconds": 900}, {"continuous_wake_cap_seconds": 500}])
-    monkeypatch.setattr(config, "load_ego_settings_overlay", lambda: next(snapshots))
+    monkeypatch.setattr(config, "load_ego_settings_overlay", lambda *, strict: next(snapshots))
     app = Flask(__name__)
     app.register_blueprint(blueprint)
     response = app.test_client().put(
