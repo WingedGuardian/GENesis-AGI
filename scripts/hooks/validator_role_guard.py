@@ -50,7 +50,8 @@ GENESIS_READS = {'db': {'query'}, 'eval': {'results', 'datasets'}, 'handoffs': {
                  'session-address': None, 'lessons': {'list', 'sample'}, 'peers': {'list'},
                  'transcripts': {'status', 'verify'}}  # sql can write files (#3640)
 STORE_PORTS = frozenset([5000, 6333])
-DEPLOYS = frozenset(['update.sh', 'bootstrap.sh', 'restore.sh', 'backup.sh', 'disk_hygiene.sh'])
+DEPLOYS = frozenset(['update.sh', 'bootstrap.sh', 'restore.sh', 'backup.sh', 'disk_hygiene.sh',
+                     'deploy_detached.sh'])  # runs update.sh / deploy_code_only.sh in a unit
 READ_UNITS = frozenset(['status', 'show', 'is-active', 'list-units', 'cat'])
 SQL_WRITES = re.compile(r'\b(?:CREATE|VACUUM|ATTACH|DETACH|REINDEX|ANALYZE)\b', re.I)
 HOME_PATTERNS = variable_patterns('HOME|CODEX_HOME')
