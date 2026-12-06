@@ -58,17 +58,92 @@ def test_the_trailer_is_refused_on_any_line(tmp_path):
     assert result.returncode == 1
 
 
+def test_a_trailer_below_a_scissors_line_is_refused(tmp_path):
+    # `git commit -F` keeps everything below a scissors line; only `-v` cuts
+    # there. A pasted scissors line must not hide the trailer.
+    result = _run(
+        "fix: a change\n\n# ------------------------ >8 ------------------------\n"
+        f"Co-authored-by: Someone <{_ADDRESS}>\n",
+        tmp_path,
+    )
+    assert result.returncode == 1
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+def test_a_trailer_as_the_framing_subject_is_never_echoed(tmp_path):
+    # The framing advisory quotes the subject; here the subject is the trailer.
+    result = _run(
+        f"Co-authored-by: Someone <{_ADDRESS}> after the token was logged in plaintext\n",
+        tmp_path,
+    )
+    assert result.returncode == 1
+    assert "ADVISORY" in result.stdout  # the advisory still fires
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+def test_a_combined_privacy_and_trailer_block_offers_no_escape(tmp_path):
+    result = _run(
+        f"fix: a change\n\nSeen at 10.1.2.3.\n\nCo-authored-by: Someone <{_ADDRESS}>\n",
+        tmp_path,
+    )
+    assert result.returncode == 1
+    assert "private-range" in result.stdout  # the privacy block fired too
+    assert "Co-authored-by" in result.stdout
+    assert "--no-verify" not in result.stdout
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+def test_a_trailer_line_with_a_private_address_is_printed_by_number_only(tmp_path):
+    # The private-address layer prints its matching lines; this one holds the trailer.
+    result = _run(f"fix: a change\n\nCo-authored-by: Someone <{_ADDRESS}> via 10.1.2.3\n", tmp_path)
+    assert result.returncode == 1
+    assert "3: (a Co-authored-by line, not shown)" in result.stdout
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("comment", ["#", "# ", ";", "## ", "// "])
+def test_a_commented_out_trailer_is_refused(comment, tmp_path):
+    # `git commit -m` and `-F` keep comment lines, address and all.
+    result = _run(f"fix: a change\n\n{comment}Co-authored-by: Someone <{_ADDRESS}>\n", tmp_path)
+    assert result.returncode == 1
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+def test_a_clean_subject_is_still_quoted_when_the_trailer_is_in_the_body(tmp_path):
+    subject = "fix: the token was logged in plaintext"
+    result = _run(f"{subject}\n\nCo-authored-by: Someone <{_ADDRESS}>\n", tmp_path)
+    assert result.returncode == 1
+    assert subject in result.stdout
+    assert _ADDRESS not in result.stdout + result.stderr
+
+
+def test_a_trailer_on_a_line_number_holding_a_1_does_not_withhold_the_subject(tmp_path):
+    # Line 11: only line 1 itself is the subject.
+    subject = "fix: the token was logged in plaintext"
+    body = "".join(f"Line {n}.\n" for n in range(2, 11))
+    result = _run(f"{subject}\n{body}Co-authored-by: Someone <{_ADDRESS}>\n", tmp_path)
+    assert result.returncode == 1
+    assert "line 11" in result.stdout
+    assert subject in result.stdout
+
+
+def test_a_privacy_block_alone_still_names_its_escape(tmp_path):
+    result = _run("fix: a change\n\nSeen at 10.1.2.3.\n", tmp_path)
+    assert result.returncode == 1
+    assert "--no-verify" in result.stdout
+
+
 @pytest.mark.parametrize(
     "message",
     [
         "fix: credit the contributor\n\nPorted from #5330 by its author, credited by handle.\n",
         "docs: explain why we never add a co-authored-by trailer\n",
-        "fix: a change\n\n# Co-authored-by: a comment line git strips\n",
         # Indented: git never reads an indented line as a trailer.
         "fix: a change\n\nQuoted:\n    Co-authored-by: someone, in an example\n",
-        # Below a `git commit -v` scissors line: the diff git strips.
+        # A `git commit -v` diff below the scissors line: every diff line starts
+        # with a space, `+` or `-`, so an added trailer in the diff never matches.
         "fix: a change\n\n# ------------------------ >8 ------------------------\n"
-        "diff --git a/x b/x\nCo-authored-by: a diff line\n",
+        "diff --git a/x b/x\n+Co-authored-by: a diff line\n",
     ],
 )
 def test_a_message_without_the_trailer_commits(message, tmp_path):
