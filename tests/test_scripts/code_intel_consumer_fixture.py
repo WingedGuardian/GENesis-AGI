@@ -9,7 +9,6 @@ import inspect
 import json
 import os
 import subprocess
-from contextlib import closing
 from types import SimpleNamespace
 
 from tests.test_scripts import test_index_marker_execution as execution
@@ -40,8 +39,6 @@ def main(argv=None, *, supervisor=None):
         if get_inflight(os.environ['TEST_QUEUE_HASH']) is not None:
             Path(os.environ['TEST_RECONCILE_WITNESS']).write_text('busy after claim')
             return int(os.environ.get('TEST_CLAIM_RECONCILIATION_STATUS', '75'))
-    if command == 'automatic-ready':
-        return 0 # Owned future-capability fixture only; metadata stays zero.
     if command == 'claim-native':
         if os.environ.get('TEST_WRITE_BEFORE_CLAIM'):
             write_marker(os.environ['TEST_QUEUE_REPO'], os.environ['TEST_WRITE_BEFORE_CLAIM'], 'full')
@@ -158,25 +155,6 @@ def _commit_fixture(root):
         subprocess.run(["git", "-C", str(root), *args], env=env, check=True, capture_output=True)
 
 
-def remove_readiness_fence(root):
-    """Prepare only an owned harmless future-tail fixture, before capture."""
-    path = root / 'scripts/code_intel_runner.sh'
-    fence = '''protocol_rc=0
-TICK_OUTCOME=error
-TICK_PHASE=readiness
-_marker automatic-ready > /dev/null 2>> "$LOG_FILE" || protocol_rc=$?
-case "$protocol_rc" in
-    0) _log "readiness helper reported ready, but this protocol has no ready state — stopping tick"; exit 76 ;;
-    10) TICK_OUTCOME=nonbusy; _log "automatic queue protocol incomplete — deferring"; exit 0 ;;
-    75) TICK_OUTCOME=busy; _log "queue busy at readiness — deferring"; exit 0 ;;
-    *) _log "automatic queue protocol observation failed — stopping tick"; exit 76 ;;
-esac
-'''
-    body = path.read_text()
-    assert body.count(fence) == 1
-    path.write_text(body.replace(fence, '# Owned harmless future-tail fixture only.\n', 1))
-
-
 def build_consumer(queue, tmp_path, monkeypatch, provider_setup):
     root, source, first = case(tmp_path, monkeypatch, "runner")
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -185,23 +163,13 @@ def build_consumer(queue, tmp_path, monkeypatch, provider_setup):
     facade = lib / "index_marker.py"
     facade.write_text(facade.read_text() + QUEUE_WRAPPER)
     _install_owner(lib / "code_intel_owner_admission.py")
-    remove_readiness_fence(root)
     provider, calls = provider_setup(tmp_path)
     # Reuse the existing settings fixture, preserving the actual managed module.
     managed = root / "scripts/codebase_managed.py"
     config_only = tmp_path / "unused-manager-entry.py"
     install_manager(config_only, tmp_path, root, provider)
     managed.write_text(managed.read_text() + MANAGER_OVERRIDES)
-    queue._prepare()
-    with closing(queue._connect()) as db, queue._transaction(db):
-        queue._recovery.upgrade(db, queue._legs, queue._native)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
-        assert (
-            db.execute(
-                "SELECT value FROM queue_meta WHERE key='automatic_protocol_ready'"
-            ).fetchone()[0]
-            == "0"
-        )
+    assert queue.strict_cutover()["state"] == "converted"
 
     def environment(extra):
         env = {

@@ -1147,7 +1147,63 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             output_size     INTEGER,                 -- byte count of output_text
             ego_source      TEXT,                    -- 'user_ego_cycle' or 'genesis_ego_cycle'
             previous_hash   TEXT,                    -- chain link: previous record's chain_hash
-            chain_hash      TEXT                     -- SHA-256(previous_hash:output_hash)
+            chain_hash      TEXT,                    -- SHA-256(previous_hash:output_hash)
+            mode            TEXT,
+            window_id       TEXT,
+            turn_index      INTEGER
+        )
+    """,
+    "ego_continuous_windows": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_windows (
+            id TEXT PRIMARY KEY,
+            ego_source TEXT NOT NULL,
+            action_label TEXT NOT NULL,
+            approval_request_id TEXT UNIQUE,
+            cc_session_id TEXT,
+            pid INTEGER,
+            process_started_at INTEGER,
+            model TEXT NOT NULL,
+            window_minutes INTEGER NOT NULL CHECK (window_minutes BETWEEN 5 AND 1440),
+            requested_at TEXT NOT NULL,
+            started_at TEXT,
+            ends_at TEXT,
+            ended_at TEXT,
+            end_reason TEXT CHECK (end_reason IN (
+                'expired', 'owner_stopped', 'mode_switched', 'paused', 'crashed',
+                'turn_timeout', 'usage_limited', 'start_failed', 'server_shutdown',
+                'approval_rejected', 'request_cancelled'
+            )),
+            turns INTEGER NOT NULL DEFAULT 0,
+            idle_turns INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0
+        )
+    """,
+    "ego_continuous_turns": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_turns (
+            window_id TEXT NOT NULL REFERENCES ego_continuous_windows(id),
+            turn_index INTEGER NOT NULL CHECK (turn_index >= 1),
+            wake_kind TEXT NOT NULL CHECK (wake_kind IN ('initial', 'reactive', 'timer', 'injected')),
+            turn_class TEXT NOT NULL CHECK (
+                turn_class IN ('work', 'idle', 'thought_only', 'unparseable', 'error')
+            ),
+            model TEXT NOT NULL,
+            effort TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            gap_since_previous_s REAL,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_creation_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_ttl_bucket TEXT CHECK (cache_ttl_bucket IN ('5m', '1h')),
+            cost_usd REAL,
+            compacted INTEGER NOT NULL DEFAULT 0 CHECK (compacted IN (0, 1)),
+            PRIMARY KEY (window_id, turn_index)
         )
     """,
     "ego_proposals": """
