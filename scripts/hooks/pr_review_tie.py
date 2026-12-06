@@ -27,7 +27,6 @@ _WORD_BREAK = re.compile(r"[\s`'\"(),;<>\[\]{}=|*]+")
 _RANGE = re.compile(r"\.{2,3}")
 _REV_SUFFIX = re.compile(r"[~^]")
 _BACKTICK_SPAN = re.compile(r"`([^`\n]+)`")
-_SECOND_PATH = re.compile(r"\s[/~]")
 
 
 class Others(NamedTuple):
@@ -135,16 +134,13 @@ def _path_words(prompt: str) -> list[str]:
     """The prompt's words in text order, each once, NOT split at a diff range: a path with
     `..` in it is read whole, where the range split would cut it before it is read. A
     backtick span is also read whole, ahead of its own words, so a quoted path with a space
-    in it is one candidate; a span that is no path falls through to its words. A span with
-    a space before a `/` or `~` holds two paths and is not read whole: normalised as one, a
-    later `/..` would walk the first path somewhere else."""
+    in it is one candidate; a span that is no path falls through to its words. Such a span
+    may hold two paths, which is why a `..` may untie and never tie (`_lexical`)."""
     raws: list[str] = []
     at = 0
     for span in _BACKTICK_SPAN.finditer(prompt):
         raws += _WORD_BREAK.split(prompt[at : span.start()])
-        body = span.group(1).strip()
-        if not _SECOND_PATH.search(body):
-            raws.append(body)
+        raws.append(span.group(1).strip())
         raws += _WORD_BREAK.split(span.group(1))
         at = span.end()
     raws += _WORD_BREAK.split(prompt[at:])
@@ -193,8 +189,9 @@ def _worktree_named(words: set[str], checkout: str, worktree: str, main: str | N
     """A path into this checkout, or its bare name when that name is not a plain word.
 
     Another directory of the same name is another worktree, and a directory called `review`
-    is not named by "please review this" or by `src/review.py`. A path is read normalised,
-    as `_owner` reads it, and a relative one also against the main working tree ``main``.
+    is not named by "please review this" or by `src/review.py`. A path is read with `//` and
+    `.` collapsed and every `..` kept (`_lexical`), as `_owner` ties, and a relative one also
+    against the main working tree ``main``.
     """
     for word in words:
         if "/" not in word:
@@ -206,12 +203,12 @@ def _worktree_named(words: set[str], checkout: str, worktree: str, main: str | N
             continue  # another user's home: not this checkout
         path = expanded.rstrip("/")
         if path.startswith("/"):
-            if _is_inside(_normal(path), checkout):
+            if _is_inside(_lexical(path), checkout):
                 return True
             continue
-        if main is not None and _is_inside(_normal(f"{main}/{path}"), checkout):
+        if main is not None and _is_inside(_lexical(f"{main}/{path}"), checkout):
             return True
-        parts = _normal(path).split("/")
+        parts = _lexical(path).split("/")
         if worktree in parts:
             upto = parts[: parts.index(worktree) + 1]
             if len(upto) == 1 and "-" in worktree:
@@ -228,6 +225,17 @@ def names_this_worktree(
     a `..` path and a backtick span unsplit), relative paths read from the main tree. The
     tie and the gate's ``here`` reading both ask this, so they read a path the same way."""
     return _worktree_named(words.union(paths), checkout, worktree, others.main)
+
+
+def _lexical(path: str) -> str:
+    """``path`` with `//` and `.` segments collapsed and every `..` left in place.
+
+    A `..` may climb out of one path joined to another (`a.py,../../this-work`, a backtick
+    span of two paths, `:` or `@`), and no reader can tell that from a real parent step.
+    So where a `..` leads (`_normal`) may untie a run or mark another worktree, and a path
+    names this checkout only when this spelling of it lies inside."""
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
 def _is_inside(path: object, checkout: str) -> bool:
@@ -253,6 +261,7 @@ def _owner(word: str, checkout: str | None, others: Others) -> str | None:
         if others.main is None:
             return None
         path = f"{others.main}/{path.removeprefix('./')}"
+    spelled = _lexical(path)
     path = _normal(path)
     # Only the prefixes as deep as a known worktree can be one: linear in the word, where
     # walking every ancestor was quadratic and never ended on a leading `//`.
@@ -265,7 +274,8 @@ def _owner(word: str, checkout: str | None, others: Others) -> str | None:
             continue
         at = "/".join(parts[:depth])
         if at == checkout:
-            return "this"
+            # where a `..` leads may untie, never tie (`_lexical`)
+            return "this" if _is_inside(spelled, checkout) else None
         if at in others.linked:
             return "detached" if others.linked[at] else "other"
     if checkout and others.main:

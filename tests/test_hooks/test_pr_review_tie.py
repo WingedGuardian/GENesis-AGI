@@ -224,14 +224,23 @@ def test_the_moved_helpers_keep_their_contract():
     [
         "/repo//.claude/worktrees/this-work/a.py",
         "/repo/.claude/worktrees/./this-work/a.py",
-        f"{OTHER}/../this-work/a.py",
         "./.claude/worktrees/./this-work/a.py",
     ],
 )
 def test_this_checkout_spelled_any_way_ties_a_third_branch_run(spelling):
     """CodeRabbit 4814018579/4814018603 (AM-3): today's tie reads a path naming this
-    worktree normalised, as `_owner` does, so a run recorded on a third branch counts."""
+    worktree with `//` and `.` collapsed, as `_owner` does, so a run recorded on a third
+    branch counts."""
     assert _tie(f"Review {spelling} please.", recorded="feat/third") == (True, True)
+
+
+def test_a_dot_dot_into_this_checkout_unties():
+    """AM-5: a `..` can climb out of one path joined to another, so where it leads never
+    ties; a review naming this worktree that way re-runs."""
+    assert _tie(f"Review {OTHER}/../this-work/a.py please.", recorded="feat/third") == (
+        False,
+        False,
+    )
 
 
 def test_a_dot_dot_path_out_of_this_checkout_still_does_not_clear():
@@ -273,13 +282,45 @@ def test_a_backticked_path_with_a_space_is_read_whole():
     assert _spaced(f"Review `{THIS}/b.py`, then `/srv/wt/other work/a.py`.") == (True, True)
 
 
-def test_a_backtick_span_of_two_paths_is_not_read_as_one():
-    """A span holding a space and then a second path is two paths, not one: read whole,
-    its `/..` would walk another worktree's path into this checkout."""
-    prompt = f"Review `{OTHER}/a.py /../../this-work/b.py` please."
-    assert _tie(prompt, recorded="feat/third") == _tie(
-        prompt.replace("`", ""), recorded="feat/third"
-    )
+_JOINED_SPANS = [
+    f"{OTHER}/a.py /../../this-work/b.py",
+    f"{OTHER}/a.py ../../../this-work/b.py",  # CodeRabbit 4817746646
+    f"{OTHER}/a.py\t../../../this-work/b.py",
+    f"{OTHER}/a.py, ../../../this-work/b.py",
+    f'{OTHER}/a.py "../../../this-work/b.py"',
+    f"{OTHER}/a.py x/../../../../this-work/b.py",
+    f"{OTHER}/a.py ./../../../this-work/b.py",
+    ".claude/worktrees/other-work/a.py ../../../this-work/b.py",
+    f"{OTHER}/a.py,../../../this-work/b.py",  # fix review: joins with no whitespace
+    f"{OTHER}/a.py;../../../this-work/b.py",
+    f"{OTHER}/a.py|../../../this-work/b.py",
+    f'{OTHER}/a.py"../../../this-work/b.py',
+]
+
+
+@pytest.mark.parametrize("span", _JOINED_SPANS)
+def test_a_backtick_span_of_two_paths_never_ties_this_checkout(span):
+    """Read whole, a span's `..` can climb from another worktree's path into this checkout.
+    Where it points is a guess, so it may untie and never tie: the review, recorded on a
+    third branch, stays untied."""
+    assert _tie(f"Review `{span}` please.", recorded="feat/third") == (False, False)
+
+
+@pytest.mark.parametrize("span", _JOINED_SPANS)
+def test_a_backtick_span_never_ties_beyond_the_same_words_unquoted(span):
+    """The class, not one spelling: reading a span whole adds no tie and no clear over
+    reading its words one by one."""
+    for recorded in ("feat/third", "feat/x"):
+        quoted = _tie(f"Review `{span}` please.", recorded=recorded)
+        plain = _tie(f"Review {span} please.", recorded=recorded)
+        assert quoted[0] <= plain[0] and quoted[1] <= plain[1], (recorded, quoted, plain)
+
+
+@pytest.mark.parametrize("join", [":", "@"])
+def test_a_single_word_joined_by_a_non_break_character_never_ties(join):
+    """`:` and `@` do not break a word, so `a.py:../../../this-work` is one path word; its
+    `..` climbs out of the other worktree's path and must not tie (fix review, AM-5)."""
+    prompt = f"Review {OTHER}/a.py{join}../../../this-work/b.py please."
     assert _tie(prompt, recorded="feat/third") == (False, False)
 
 

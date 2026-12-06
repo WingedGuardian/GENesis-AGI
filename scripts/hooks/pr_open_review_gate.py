@@ -112,13 +112,17 @@ worktree ties, and one naming only another branch (a local branch, or a listed r
 with ``/`` or ``-``, not the base) does not. With neither, the recorded branch or the
 directory decides, as before. A run the prompt unties never counts as the review and
 clears nothing, but its holds count wherever the old tie ties it, so a wrong untie costs a
-re-run review, never a lost contradiction. Each refusal that asks for a review names the
+re-run review, never a lost contradiction. A path ties with `//` and `.` collapsed, where
+the old tie compared its raw text; where a `..` leads may untie a run, never tie it, since
+a `..` can climb out of one path joined to another. Each refusal that asks for a review names the
 path to put first. Residuals: a run naming nothing still ties through the session's branch;
 a review of two worktrees that lists the other first, and a stacked PR's review naming only
 its parent, are untied though they read this branch (re-run naming this worktree first); a
 design review whose first path is this checkout ties though it reviewed nothing of the
 branch; a worktree mid-rebase lists as detached; a review from a detached worktree naming
-only a PR number unties; a relative path is read from the main tree; a path spelled with
+only a PR number unties; a review naming this worktree through a `..` unties, while a `..`
+out of this checkout's own path to a place no listed worktree covers ties through its
+spelling (not where the `..` leads), as the old tie did; a relative path is read from the main tree; a path spelled with
 ``$HOME``, ``${...}`` or ``file://``, glued to the word before it (``Worktree:/...``), or
 through a symlink, is not read as a path, and another user's ``~name/...`` is read as
 some other place; a
