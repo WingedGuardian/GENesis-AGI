@@ -8,6 +8,7 @@ import errno
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,32 @@ def test_original_copy_skips_an_unavailable_canonical_leaf(tmp_path, monkeypatch
     assert manifest.save_original("note.txt", tmp_path / "note.txt") is None
     assert not manifest.originals_dir.exists()
 
+
+def test_original_copy_skips_a_read_fault_without_creating_outputs(tmp_path, monkeypatch, caplog):
+    def missing_descriptor(*args):
+        raise OSError(errno.EIO, "synthetic verification I/O error")
+
+    file_os = SimpleNamespace(**{**vars(file_sources.os), "readlink": missing_descriptor})
+    monkeypatch.setattr(file_sources, "os", file_os)
+    manifest = _mgr(tmp_path)
+    file = tmp_path / "note.txt"
+    file.write_text("fixture text")
+    assert manifest.save_original("note.txt", file) is None
+    assert not manifest.originals_dir.exists()
+    assert "Could not read optional knowledge original" in caplog.text
+
+
+def test_original_copy_skips_a_staging_preparation_fault(tmp_path, monkeypatch, caplog):
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "synthetic staging preparation error")
+
+    monkeypatch.setattr("genesis.knowledge.manifest.tempfile", SimpleNamespace(NamedTemporaryFile=unavailable))
+    manifest = _mgr(tmp_path)
+    file = tmp_path / "note.txt"
+    file.write_text("fixture text")
+    assert manifest.save_original(file.name, file) is None
+    assert list(manifest.originals_dir.iterdir()) == []
+    assert "Could not prepare optional knowledge original" in caplog.text
 
 def test_file_origin_is_exclusive_across_independent_managers(tmp_path, monkeypatch):
     monkeypatch.setattr(tree_index, "_INDICES_DIR", tmp_path / "indices")

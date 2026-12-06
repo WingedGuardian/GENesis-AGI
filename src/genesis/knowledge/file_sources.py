@@ -44,15 +44,27 @@ def _read_claim(path: Path, expected_length: int) -> str | None:
         return claim.read(expected_length + 1)
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    records = dict(pairs)
+    if len(records) != len(pairs):
+        raise FileSourceError("Saved provenance contains duplicate keys.")
+    return records
+
+
+def _manifest_records(manifest: ManifestManager, *, strict: bool = False) -> dict:
+    if not _present(manifest.manifest_path):
+        return {}
+    records = json.loads(manifest.manifest_path.read_text(), object_pairs_hook=_unique_json_object if strict else None)
+    if not isinstance(records, dict):
+        raise FileSourceError(_ORIGIN_CONFLICT)
+    return records
+
+
 def _has_legacy_artifacts(manifest: ManifestManager, key: str) -> bool:
     from genesis.knowledge.tree_index import _INDICES_DIR
 
-    if _present(manifest.manifest_path):
-        records = json.loads(manifest.manifest_path.read_text())
-        if not isinstance(records, dict):
-            raise FileSourceError(_ORIGIN_CONFLICT)
-        if key in records:
-            return True
+    if key in _manifest_records(manifest):
+        return True
     if any(_present(path) for path in (
         manifest.sources_dir / f"{key}.md", _INDICES_DIR / f"{key}.json",
         _INDICES_DIR / f"{key}.tmp",
@@ -64,34 +76,45 @@ def _has_legacy_artifacts(manifest: ManifestManager, key: str) -> bool:
         return _present(manifest.originals_dir)
 
 
+def _claim_token(source: str, origin: Path) -> str:
+    binding = json.dumps([source, str(origin)], ensure_ascii=True)
+    return "v1:" + hashlib.sha256(binding.encode("ascii")).hexdigest()
+
+
+def _matching_claim(path: Path, expected: str) -> bool:
+    current = _read_claim(path, len(expected))
+    if current is not None and current != expected:
+        raise FileSourceError(_ORIGIN_CONFLICT)
+    return current is not None
+
+
+def _publish_claim(path: Path, expected: str) -> bool:
+    try:
+        atomic_write_text(path, expected, encoding="ascii", overwrite=False)
+    except FileExistsError:
+        if not _matching_claim(path, expected):
+            raise FileSourceError(_ORIGIN_CONFLICT) from None
+        return False
+    return True
+
+
 def check_file_origin(
     manifest: ManifestManager, source: str, origin: Path, *, reserve: bool = False, legacy_read: bool = False,
 ) -> None:
-    """Check ownership, optionally assigning an unused key before publication.
-
-    The claim is independent of manifest snapshots and persists after a
-    tombstone. Both sides of the binding are hashed in its private token.
-    """
+    """Check ownership, optionally assigning an unused key before publication."""
     try:
         key = manifest.source_hash(source)
         path = manifest.root / "file-origins" / key
-        binding = json.dumps([source, str(origin)], ensure_ascii=True)
-        expected = "v1:" + hashlib.sha256(binding.encode("ascii")).hexdigest()
-        current = _read_claim(path, len(expected))
-        if current is None and (reserve or not legacy_read) and _has_legacy_artifacts(manifest, key):
+        expected = _claim_token(source, origin)
+        if _matching_claim(path, expected):
+            return
+        if (reserve or not legacy_read) and _has_legacy_artifacts(manifest, key):
             # An admitted writer may publish artifacts after the first read.
-            current = _read_claim(path, len(expected))
-            if current is None:
+            if not _matching_claim(path, expected):
                 raise FileSourceError(_ORIGIN_CONFLICT)
-        if current is None and reserve:
-            try:
-                atomic_write_text(path, expected, encoding="ascii", overwrite=False)
-            except FileExistsError:
-                current = _read_claim(path, len(expected))
-                if current is None:
-                    raise FileSourceError(_ORIGIN_CONFLICT) from None
-        if current is not None and current != expected:
-            raise FileSourceError(_ORIGIN_CONFLICT)
+            return
+        if reserve:
+            _publish_claim(path, expected)
     except (OSError, UnicodeError, json.JSONDecodeError):
         raise FileSourceError("Stored file origin could not be verified.") from None
 

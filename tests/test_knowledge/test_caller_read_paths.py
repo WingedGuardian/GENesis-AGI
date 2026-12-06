@@ -15,6 +15,7 @@ from genesis.knowledge.orchestrator import KnowledgeOrchestrator
 from genesis.knowledge.processors.base import ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
 from genesis.knowledge.processors.text import TextProcessor
+from genesis.knowledge.reconcile_source import reconcile_file_origin
 
 
 def orchestrator(tmp_path, processor=None, *, extension=".txt", tree=None):
@@ -57,6 +58,30 @@ async def test_missing_path_with_parent_segments_cannot_ingest_existing_file(tmp
     assert manifest.list_sources() == []
     distill.assert_not_awaited()
 
+
+async def test_reconciled_ordinary_batch_recovers_legacy_keys(tmp_path, monkeypatch):
+    caller = tmp_path / "caller"
+    folder = caller / "notes"
+    folder.mkdir(parents=True)
+    monkeypatch.chdir(caller)
+    orch, manifest, distill = orchestrator(tmp_path)
+    for name, text in [("stable.txt", "retained"), ("changed.txt", "new")]:
+        file = folder / name
+        file.write_text(text)
+        source = str(Path("notes") / name)
+        extracted = manifest.save_extracted_text(source, "retained", "text")
+        manifest.add_source(source, source_type="text", extracted_path=extracted,
+                            unit_ids=["prior-unit"], content_hash=hashlib.sha256(b"retained").hexdigest()[:32])
+        reconcile_file_origin(manifest, source, file, apply=True)
+
+    changed, stable = await orch.ingest_batch("notes", project_type="synthetic")
+
+    assert changed.error is None and changed.source == "notes/changed.txt"
+    assert stable.source == "notes/stable.txt" and stable.unit_ids == ["prior-unit"]
+    assert stable.quality_flags == ["duplicate_source"]
+    distill.assert_awaited_once()
+    assert distill.await_args.args[0].text == "new"
+    assert {record["source"] for record in manifest.list_sources()} == {changed.source, stable.source}
 @pytest.mark.parametrize("explicit", [False, True], ids=["ordinary", "split-read"])
 @pytest.mark.parametrize("state", ["fresh", "unchanged", "changed", "no-hash", "unreachable"])
 async def test_original_cache_and_copied_bytes_follow_read_location(tmp_path, monkeypatch, explicit, state):

@@ -12,6 +12,7 @@ async def configure_tools(root, service, record):
         from genesis.knowledge.applications import resume_review
         from genesis.knowledge.file_sources import check_file_origin
         from genesis.knowledge.manifest import ManifestManager
+        from genesis.knowledge.reconcile_source import reconcile_file_origin
         from genesis.runtime._core import GenesisRuntime
 
         manifest = ManifestManager(root / "document-origins")
@@ -54,6 +55,14 @@ async def configure_tools(root, service, record):
                                        combined_output=text, knowledge_citations=[], error=None)
 
         documents._get_tree_client = PageIndex
+        origin = (root / "caller/index.pdf").resolve()
+        retained = manifest.save_extracted_text(str(origin), "old extraction", "pdf")
+        index = await documents.mcp.get_tool("document_index")
+        refused = await index.fn(path=str(origin))
+        assert "file origin" in refused["error"]
+        assert not (root / "path-events.jsonl").exists()
+        assert reconcile_file_origin(manifest, str(origin), origin, apply=True)["document_path_key"]
+        assert retained.read_text() == "old extraction"
         resume_review.ResumeReviewer = Reviewer
         GenesisRuntime.instance = classmethod(lambda cls: SimpleNamespace(_router=object()))
         modules = {"document_index": documents, "document_query": documents,

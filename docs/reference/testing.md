@@ -609,7 +609,11 @@ guards and real PDF extraction with pool shutdown. The file-origin cases
 exercise atomic claim publication, orphan artifacts, legacy refusal and
 re-ingestion through the same key. The shared ingestion fixture also verifies
 that refusing an unverified legacy key preserves its saved data and stops
-before distillation.
+before distillation. The local reconciliation command is launched from an
+isolated HOME for preview, apply and idempotent retry. Both shared protocol
+eras verify legacy cache reuse and explicit indexing after a confirmed claim.
+Ordinary batch tests cover re-distillation of changed content and cache reuse
+for unchanged content.
 The ingestion fixtures verify the actual PageIndex wrapper stages eligible
 documents and removes the copy after submission. The shared fixture exercises
 this through stdio and HTTP in both protocol eras. The worker checks cover

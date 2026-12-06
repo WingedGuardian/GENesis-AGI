@@ -74,6 +74,34 @@ after cancellation or deletion of the last unit. The file and its derived
 artifacts may have different lifetimes. The claim covers file-source identity.
 URL ingestion and knowledge-unit upserts by concept keep their existing rules.
 
+### Reconcile an existing file key
+
+After upgrading the artifact writers, run the local command as the install
+owner. Use the exact stored source spelling, including a relative directory
+prefix if the source came from a batch. Identify the original file yourself
+and supply its canonical absolute path.
+
+```bash
+.venv/bin/python -m genesis.knowledge.reconcile_source \
+  --source 'notes/meeting.md' --file /absolute/path/notes/meeting.md
+```
+
+The preview reports the key, the selected file, and the evidence in the
+existing store. It changes nothing. If you can confirm the pair, repeat the
+same command with `--apply`. Apply rechecks both inputs and publishes just the
+claim. A matching repeat is idempotent. A conflicting claim stays in place.
+The command leaves source files, saved copies, trees, units and manifest entries
+intact and makes no provider call.
+
+A retained extracted file, original or complete tree can supply evidence for
+a source whose manifest entry was removed. You still need the exact old
+spelling. A missing input, a scratch file alone or an unrecognized key leaves
+the existing data protected. Retry through the same tool and path spelling
+after reconciliation. Explicit document tools use the canonical absolute PDF
+path as their key. A different historical ingest spelling is recovered through
+ingestion instead. The preview's `document_path_key` field identifies a key the
+explicit document tools can use.
+
 Automatic PageIndex indexing stages a private copy of a verified regular PDF
 under the configured large-temp root. The existing HOME policy applies to the
 opened source. PageIndex receives the staged copy under the original filename,

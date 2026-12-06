@@ -16,6 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import tempfile
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -115,13 +118,33 @@ class ManifestManager:
                 content = original.read(_MAX_ORIGINAL_SIZE + 1)
         except FileSourceError:
             return None
+        except OSError as exc:
+            logger.warning("Could not read optional knowledge original (%s)", exc.errno)
+            return None
         if len(content) > _MAX_ORIGINAL_SIZE:
             return None
-        self.ensure_dirs()
-        h = self.source_hash(source)
-        dest = self.originals_dir / f"{h}{suffix}"
-        dest.write_bytes(content)
-        return dest
+        with ExitStack() as cleanup:
+            try:
+                root = self.root.resolve() / self.originals_dir.name
+                if root.resolve() != root:
+                    return None
+                path = root / f"{self.source_hash(source)}{suffix}"
+                destination = os.path.realpath(path)
+                if not destination.startswith(f"{root}{os.sep}") or destination != str(path):
+                    return None
+                self.ensure_dirs()
+                staged = cleanup.enter_context(tempfile.NamedTemporaryFile(dir=root, delete=False))
+            except (OSError, RuntimeError) as exc:
+                logger.warning("Could not prepare optional knowledge original (%s)", type(exc).__name__)
+                return None
+            temporary = Path(staged.name)
+            try:
+                staged.write(content)
+                staged.close()
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+        return Path(destination)
 
     def add_source(
         self,

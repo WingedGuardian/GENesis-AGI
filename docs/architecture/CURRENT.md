@@ -1853,7 +1853,9 @@ other intake evidence retains its dated basis.
   guard applies to the automatic tree upload. Ordinary and shared file
   writers claim the canonical origin before publishing under a stored key.
   An incompatible or unverified legacy origin refuses replacement. Existing
-  records stay readable. This stamp covers that path contract; other intake
+  records stay readable. The install owner can preview and confirm a legacy
+  key's file origin with `python -m genesis.knowledge.reconcile_source`.
+  This stamp covers that path contract; other intake
   mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1

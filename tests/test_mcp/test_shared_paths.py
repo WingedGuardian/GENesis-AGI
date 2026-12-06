@@ -14,6 +14,7 @@ import pytest
 
 from genesis.knowledge.file_sources import check_file_origin
 from genesis.knowledge.manifest import ManifestManager
+from genesis.knowledge.reconcile_source import reconcile_file_origin
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
 from tests.test_mcp.test_shared_forwarder import frame, receive, send, stop_child
 from tests.test_mcp.test_shared_http_runtime import unpack
@@ -40,8 +41,11 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
                                 unit_ids=[f"prior-unit-{index}"],
                                 content_hash=hashlib.sha256(b"CALLER fixture").hexdigest()[:32])
     legacy_source = "retired.txt"
+    legacy_file = caller / legacy_source
+    legacy_file.write_text("kept legacy fixture")
     legacy_path = manifest.save_extracted_text(legacy_source, "kept legacy fixture", "text")
-    manifest.add_source(legacy_source, source_type="text", extracted_path=legacy_path, unit_ids=["legacy-unit"])
+    manifest.add_source(legacy_source, source_type="text", extracted_path=legacy_path,
+                        unit_ids=["legacy-unit"], content_hash=hashlib.sha256(b"kept legacy fixture").hexdigest()[:32])
     staging = tmp_path / "pageindex-tmp"
     env = dict(install.env, GENESIS_CC_SESSION="1", GENESIS_SESSION_ORIGIN="external_untrusted",
                GENESIS_BIG_TMP=str(staging))
@@ -124,6 +128,17 @@ async def test_actual_ingestion_keeps_caller_file_and_source_identity(tmp_path, 
             result = reply["result"]["structuredContent"]
             assert reply["id"] == "legacy-owner" and "file origin" in result["error"], reply
             assert result["unit_ids"] == [] and legacy_path.read_text() == "kept legacy fixture"
+            assert [json.loads(line)["event"] for line in events.read_text().splitlines()[previous:]] == [
+                "orchestrator",
+            ]
+            assert reconcile_file_origin(manifest, legacy_source, legacy_file, apply=True)["status"] == "reconciled"
+            previous += 1
+            request["id"] = "reconciled-owner"
+            await send(frontend, request)
+            reply = await receive(frontend)
+            result = reply["result"]["structuredContent"]
+            assert reply["id"] == "reconciled-owner" and result["error"] is None, reply
+            assert result["source_type"] == "cached" and result["unit_ids"] == ["legacy-unit"]
             assert [json.loads(line)["event"] for line in events.read_text().splitlines()[previous:]] == [
                 "orchestrator",
             ]
