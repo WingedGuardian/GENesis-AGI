@@ -119,8 +119,11 @@ def _read(refs, rendered, prior_generations, stack):
     census = screen_prior.ClosedRoot(root, plan["manifests"])
     lines = _events(root, inputs["owner"])
     owner = {"kind": screen_plan.CONTRACT_PROTOCOL, "plan_hash": digest(plan)}
+    # J9 absorbs the transport error and the qualification adapter raises Incomplete.
+    # The child evidence below establishes that either stop came from the billing incident.
     if ([line["kind"] for line in lines] != ["manifest", "failure"]
-            or lines[0].get("manifest") != owner or lines[1].get("error") != "LocalFailure"):
+            or lines[0].get("manifest") != owner
+            or lines[1].get("error") not in ("LocalFailure", "Incomplete")):
         raise Incomplete("interrupted screen owner did not record an eligible stop")
     owner_window = tuple(datetime.fromisoformat(line["at"]) for line in lines)
     if any(date.utcoffset() != timedelta(0) for date in owner_window) or owner_window[0] > owner_window[1]:

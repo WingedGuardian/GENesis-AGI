@@ -77,7 +77,7 @@ def interrupted(tmp_path, monkeypatch):
                                           "response_generation_id": generation, "attempt": identity,
                                           "request_hash": spec["request_hash"]})
         with Campaign(root) as journal:
-            journal.append("failure", error="LocalFailure")
+            journal.append("failure", error="TimeoutError" if change == "other stop" else "LocalFailure")
         if change == "late receipt":
             path = child / "answers.jsonl"
             lines = [load_json(line) for line in path.read_bytes().splitlines()]
@@ -115,6 +115,7 @@ def test_interrupted_reader_retains_the_full_reservation(interrupted):
     ("credential", "dispatch credential"),
     ("missing credential", "dispatch credential"),
     ("late receipt", "owner timeline"),
+    ("other stop", "eligible stop"),
 ])
 def test_unexplained_evidence_cannot_pass_quarantine(interrupted, change, reason):
     refs, rendered, _, _ = interrupted(change=change)
@@ -127,3 +128,82 @@ def test_interrupted_reader_checks_frozen_children(interrupted):
     refs["children"][alias]["sha256"] = "0" * 64
     with ExitStack() as stack, pytest.raises(Incomplete, match="frozen evidence changed"):
         screen_interrupted.read(refs, rendered, set(), stack)
+
+
+@pytest.mark.asyncio
+async def test_relevance_billing_stop_can_be_quarantined(tmp_path, monkeypatch):
+    import socket
+    from dataclasses import replace
+
+    import httpx
+
+    from genesis.eval.j9_batch import _RELEVANCE_PROMPT
+    from genesis.eval.qualification import corpus, screen, screen_acquisition
+    from tests.test_eval.qualification_transport_fixtures import Gateway
+
+    tmp_path.chmod(0o700)
+    (tmp_path / ".genesis").mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(pinned.KEY_ENV, "synthetic-only-key")
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, lambda *_: pytest.fail("network forbidden"))
+    campaign, alias, _, _, _ = delegate_campaign(tmp_path)
+    manifest = campaign.expected_manifest
+    params = manifest["binding"]["transports"][alias]["params"]
+    spec, = manifest["attempts"]
+    contract, case_id = corpus.RELEVANCE, spec["case_id"]
+    case = {"id": case_id, "query": "Synthetic query", "memory_content": "Synthetic memory"}
+    messages = [{"role": "user", "content": _RELEVANCE_PROMPT.format(**case)}]
+    params["relevance"]["max_tokens"] = 150
+    spec.update(contract=contract, version=corpus.versions()[contract], prompt_hash=digest(messages),
+                credential_mode="shared_existing",
+                request_hash=digest(pinned.request_body(spec["model"], params, contract, messages)))
+    manifest["binding"]["transports"][alias].update(
+        credential_mode=spec["credential_mode"], receipt_provider=spec["receipt_provider"],
+        provider_identity_evidence=spec["provider_identity_evidence"],
+    )
+    root = tmp_path / "relevance-stop"
+    protocol = screen_plan.CONTRACT_PROTOCOL
+    plan = {**dict.fromkeys(screen_plan.KEYS), "version": 2, "protocol": protocol, "root": str(root),
+            "combined_allowance": "5", "source": {"source_commit": "synthetic"},
+            "max_new_attempts": screen_plan.MAX_NEW_ATTEMPTS, "manifests": {alias: manifest},
+            "holdout_offset": 15, "prior_screen": {}}
+    approval = {"version": 1, "protocol": protocol, "plan_hash": digest(plan),
+                "max_new_attempts": plan["max_new_attempts"], "author": "owner",
+                "decision_evidence": "synthetic approval"}
+    rendered = {contract: {case_id: {"messages": messages}}}
+    admitted = {**manifest, "binding": {**manifest["binding"], "admission": {"plan": rendered},
+                "study": {"kind": protocol, "plan_hash": digest(plan), "alias": alias}}}
+    monkeypatch.setattr(screen_plan, "CANDIDATES", {alias: params["upstream"]})
+    config = pinned.routing()
+    config = replace(config, providers={alias: replace(config.providers[alias], params=None)})
+    gateway = Gateway(answer='{"relevance":1}')
+
+    def respond(request):
+        response = gateway(request)
+        if request.method == "POST":
+            body = response.json()
+            body["usage"]["cost"] = 0.0001000006
+            return httpx.Response(200, json=body, headers={"x-generation-id": body["id"]})
+        return response
+
+    coordinate = screen.Coordinate(contract, case_id, True, spec["prompt_hash"])
+    result = await screen_acquisition._acquire(
+        plan, (coordinate,), {alias: admitted}, config, {alias: params}, {(contract, case_id): case}, [True],
+        set(), Decimal(0), [spec["credential_fingerprint"]], (), transport=httpx.MockTransport(respond),
+    )
+    assert len(gateway.requests) == gateway.receipt_reads == 1
+    assert result["closure"] == "interrupted_or_unsealed"
+    owner = Campaign.read(root).lines
+    assert owner[-1]["error"] == "Incomplete"
+    child = root / digest(alias) / "answers.jsonl"
+    refs = {"plan": freeze(tmp_path / "relevance-plan", plan),
+            "decision": freeze(tmp_path / "relevance-approval", approval),
+            "report": freeze(tmp_path / "relevance-report", {"plan_sha256": digest(plan),
+                             "source_commit": "synthetic", "exit_code": 2, "report": result}),
+            "owner": ref(root / "answers.jsonl"), "children": {alias: ref(child)},
+            "quarantine": {"alias": alias, "attempt": spec["id"]}}
+    with ExitStack() as stack:
+        archive = screen_interrupted.read(refs, rendered, set(), stack)
+        assert archive.charges_and_reserves == Decimal(spec["max_charge"])
+        assert not archive.states[alias].answers
