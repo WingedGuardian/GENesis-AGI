@@ -130,7 +130,10 @@ def junit_id(target: str) -> str:
     path, sep, rest = target.partition(".py::")
     if not sep or not rest:
         return target
-    parts = rest.split("::")
+    # A parametrize value may itself hold "::"; split only before its "[".
+    name, bracket, params = rest.partition("[")
+    parts = name.split("::")
+    parts[-1] += bracket + params
     dotted = ".".join([path.replace("/", "."), *parts[:-1]])
     return f"{dotted}::{parts[-1]}"
 
@@ -538,8 +541,13 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
         if lines is False:
             return "could not load the shared PR-body scanner to read Skip-added"
         for line in lines:
-            parsed = parse_escape(line, lambda t: t in head or (root / t).is_file())
-            resolvable = parsed and (parsed[0] in head or (root / parsed[0]).is_file())
+            # os.path.isfile, not Path.is_file: a reason past 255 bytes makes the
+            # candidate a too-long name, which Path.is_file raises on (3.12).
+            def names(t: str) -> bool:
+                return t in head or os.path.isfile(root / t)
+
+            parsed = parse_escape(line, names)
+            resolvable = bool(parsed) and names(parsed[0])
             if resolvable:
                 found.append(_Escape(*parsed, where))
                 continue

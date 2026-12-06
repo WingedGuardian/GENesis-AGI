@@ -853,3 +853,15 @@ def test_a_git_failure_finding_the_base_refuses(chain, tmp_path, monkeypatch, ca
         ["find-base", "--repo", "o/r", "--start", "0" * 40, "--out", str(tmp_path / "b.xml")]
     )
     assert rc == 2 and "cannot list ancestors" in capsys.readouterr().out
+
+
+def test_a_long_reason_is_refused_not_a_crash(tmp_path, pair, capsys):
+    """Every ": " split is tried against the filesystem; a candidate past 255
+    bytes must read as no file, never raise."""
+    line = "Skip-added: tests.test_typo::t1: " + "x" * 300 + ": more"
+    assert _body_compare(tmp_path, pair, line + "\n") == 2
+    assert "names no test file or skipped id" in capsys.readouterr().out
+
+
+def test_a_pytest_id_whose_parameter_holds_double_colons():
+    assert skip_floor.junit_id("tests/test_x.py::C::t[p::q]") == "tests.test_x.C::t[p::q]"
