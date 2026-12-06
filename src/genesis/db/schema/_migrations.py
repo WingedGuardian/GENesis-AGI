@@ -39,6 +39,10 @@ async def create_all_tables(db: aiosqlite.Connection) -> None:
 
     await install_ego_window_schema(db)
 
+    from genesis.db.ego_window_digest_schema import install_ego_window_digest_schema
+
+    await install_ego_window_digest_schema(db)
+
     from genesis.db.peer_status import install_base
 
     await install_base(db)
@@ -2445,7 +2449,8 @@ async def _migrate_ego_proposals_status_check(db: aiosqlite.Connection) -> None:
                 revalidate_at     TEXT,
                 last_validated_at TEXT,
                 scope             TEXT,
-                scope_revision    INTEGER
+                scope_revision    INTEGER,
+                window_digest_revision INTEGER CHECK (window_digest_revision >= 1)
             )
         """)
         await _intersection_copy(db, src="ego_proposals", dst="ego_proposals_rebuild")

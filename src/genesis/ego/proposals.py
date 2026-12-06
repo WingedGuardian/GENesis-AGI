@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from genesis.db.crud import ego as ego_crud
+from genesis.db.crud import ego_window_digests as window_digests
 from genesis.ego.types import partition_informational
 from genesis.ego.verification import parse_expected_outputs
 from genesis.util.approval_words import (
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 TOPIC_CATEGORY = "ego_proposals"
+WINDOW_DIGEST_CHUNK_PREFIX = "Continuous Ego digest\n"
 
 
 def _serialize_expected_outputs(raw: dict | str | None) -> str | None:
@@ -151,17 +153,26 @@ def _format_digest(
     The calibrated track-record confidence drives the sort only under
     ``arbitration: enforce`` (see :func:`annotate_calibration`).
     """
+    return _format_ordered_digest(_digest_order(proposals), batch_id, ego_source)
+
+
+def _digest_order(proposals: list[dict]) -> list[dict]:
     try:
         from genesis.ledger.ws2_ledger_config import arbitration_mode
 
         enforce = arbitration_mode() == "enforce"
     except Exception:  # noqa: BLE001 — formatting must never fail on config
         enforce = False
-    sorted_proposals = _sort_proposals(proposals, enforce_calibration=enforce)
+    return _sort_proposals(proposals, enforce_calibration=enforce)
+
+
+def _format_ordered_digest(
+    proposals: list[dict], batch_id: str, ego_source: str | None, *, quote_reply: bool = False,
+) -> str:
     label = _EGO_LABELS.get(ego_source or "", "Ego")
     lines = [f"<b>{_ESC(label)}</b> \u2014 {_ESC(batch_id[:8])}\n"]
 
-    for i, p in enumerate(sorted_proposals, 1):
+    for i, p in enumerate(proposals, 1):
         urgency = p.get("urgency", "normal")
         urgency_tag = _URGENCY_TAGS.get(urgency, "")
         action_type = p.get("action_type", "?")
@@ -209,7 +220,10 @@ def _format_digest(
         lines.append("")
 
     # Separator + compact reply instructions
-    lines.append('<i>ok \u2022 no \u2022 "approve 1, reject 2" \u2022 or talk</i>')
+    if quote_reply:
+        lines.append('<i>Reply to this digest to approve, reject, or cancel by number.</i>')
+    else:
+        lines.append('<i>ok \u2022 no \u2022 "approve 1, reject 2" \u2022 or talk</i>')
     return "\n".join(lines)
 
 
@@ -349,6 +363,7 @@ class ProposalWorkflow:
         *,
         cycle_id: str | None = None,
         ego_source: str | None = None,
+        window_digest_eligible: bool = False,
     ) -> tuple[str, list[str], list[dict]]:
         """Create a batch of proposals from ego output dicts.
 
@@ -523,6 +538,7 @@ class ProposalWorkflow:
                 last_validated_at=created_at,
                 scope=_scope,
                 scope_revision=1 if _scope else None,
+                window_digest_eligible=window_digest_eligible and not _will_table,
             )
             # Signal the tabling loop in _process_proposals (session.py): a
             # develop proposal created while self-development is disabled is
@@ -590,6 +606,89 @@ class ProposalWorkflow:
         return _format_digest(proposals, batch_id, ego_source=ego_source)
 
     # -- Delivery ----------------------------------------------------------
+
+    async def freeze_window_digest(self, window_id: str) -> window_digests.FrozenWindowDigest | None:
+        """Read a pending envelope, or render and reserve the next one."""
+        frozen = await window_digests.get_undelivered(self._db, window_id)
+        if frozen is not None:
+            return frozen
+        candidates = await window_digests.list_candidates(self._db, window_id)
+        if not candidates:
+            return None
+        await self._annotate_digest_proposals(candidates)
+        proposals = _digest_order(candidates)
+        digest_id = uuid.uuid4().hex
+        body = _format_ordered_digest(proposals, digest_id, proposals[0]["ego_source"], quote_reply=True)
+        warnings = await self.validate_batch(proposals)
+        if warnings:
+            warnings_html = "\n".join(f"  - {_ESC(warning)}" for warning in warnings)
+            body = f"\u26a0\ufe0f <b>Validation:</b>\n{warnings_html}\n\n{body}"
+        digest = window_digests.FrozenWindowDigest(
+            digest_id, window_id, body,
+            tuple((proposal["id"], proposal.get("revision_num") or 1) for proposal in proposals),
+            datetime.now(UTC).isoformat(),
+        )
+        if await window_digests.freeze(self._db, digest):
+            return digest
+        return await window_digests.get_undelivered(self._db, window_id)
+
+    async def deliver_frozen_window_digest(
+        self, digest: window_digests.FrozenWindowDigest, *, final: bool = False,
+    ) -> bool:
+        if self._topic_manager is None:
+            return False
+        async with self._topic_manager.delivery_lock(TOPIC_CATEGORY):
+            return await self._deliver_frozen_window_digest_locked(digest, final=final)
+
+    async def _deliver_frozen_window_digest_locked(
+        self, digest: window_digests.FrozenWindowDigest, *, final: bool,
+    ) -> bool:
+        if await window_digests.get_undelivered(self._db, digest.window_id) != digest:
+            return False
+        if not await window_digests.claim_delivery_attempt(
+            self._db, digest, now=datetime.now(UTC).isoformat(), final=final,
+        ):
+            return False
+        receipt = await self._topic_manager.send_complete_to_category(
+            TOPIC_CATEGORY, digest.body, chunk_prefix=WINDOW_DIGEST_CHUNK_PREFIX,
+        )
+        if receipt is None:
+            return False
+        chat_id, delivery_ids = receipt
+        return await window_digests.record_delivery(
+            self._db, digest.id, delivery_ids, chat_id=chat_id, delivered_at=datetime.now(UTC).isoformat(),
+        )
+
+    async def flush_window_digest(self, window_id: str, *, final: bool = False) -> bool:
+        """Try the frozen delivery first and allow one new digest at window end."""
+        if self._topic_manager is None:
+            return False
+        async with self._topic_manager.delivery_lock(TOPIC_CATEGORY):
+            pending = await window_digests.get_undelivered(self._db, window_id)
+            if (
+                pending is not None and pending.last_attempt_at is None
+                and await window_digests.discard_unattempted(self._db, pending.id, final=final)
+            ):
+                pending = None
+            digest = pending or await self.freeze_window_digest(window_id)
+            if digest is None or not await self._deliver_frozen_window_digest_locked(digest, final=final):
+                return False
+            if final and digest.last_attempt_at is not None:
+                last = await self.freeze_window_digest(window_id)
+                if last is not None:
+                    await self._deliver_frozen_window_digest_locked(last, final=True)
+            return True
+
+    async def _annotate_digest_proposals(self, proposals: list[dict]) -> None:
+        try:
+            from genesis.ledger.ws2_ledger_config import arbitration_mode
+
+            annotate = arbitration_mode() != "off"
+        except Exception:  # noqa: BLE001 — config must never block delivery
+            annotate = True
+        if annotate:
+            for proposal in proposals:
+                await annotate_calibration(self._db, proposal)
 
     # GROUNDWORK(digest-rate-limit): 6h minimum between Telegram deliveries
     # per ego source. Proposals are stored regardless; only delivery is
@@ -663,15 +762,7 @@ class ProposalWorkflow:
         # bare DB rows (the transient _calibration_* keys are never persisted),
         # so annotating any earlier could not reach the delivered digest.
         # Delivery-time annotation also renders the freshest twice-daily cells.
-        try:
-            from genesis.ledger.ws2_ledger_config import arbitration_mode
-
-            annotate = arbitration_mode() != "off"
-        except Exception:  # noqa: BLE001 — config must never block delivery
-            annotate = True
-        if annotate:
-            for p in proposals:
-                await annotate_calibration(self._db, p)
+        await self._annotate_digest_proposals(proposals)
 
         digest_html = self.format_digest(proposals, batch_id, ego_source=ego_source)
 
@@ -835,40 +926,55 @@ class ProposalWorkflow:
             if idx < 1 or idx > len(proposals):
                 continue
             prop = proposals[idx - 1]
-            updated = await ego_crud.resolve_proposal(
-                self._db,
-                prop["id"],
-                status=status,
-                user_response=reason,
-                expected_revision=rev_snapshot.get(prop["id"]),
-            )
-            if updated:
+            if await self._resolve_one(prop, status, reason, rev_snapshot.get(prop["id"])):
                 results[prop["id"]] = status
-                logger.info(
-                    "Proposal %s → %s%s",
-                    prop["id"],
-                    status,
-                    f" ({reason})" if reason else "",
-                )
-                # Shared post-resolution hook: J-9, journal, decision
-                # capture, correction memory, and all action hooks — the
-                # SAME artifact set as the dashboard and MCP paths.
-                from genesis.ego.resolution import handle_proposal_resolution
+        return results
 
-                await handle_proposal_resolution(
-                    self._db,
-                    prop,
-                    status,
-                    reason=reason,
-                    source="telegram",
-                    memory_store=self._memory_store,
-                    autonomy_manager=self._autonomy_manager,
-                )
+    async def _resolve_one(
+        self, prop: dict, status: str, reason: str | None, revision: int | None,
+        *, receipt: window_digests.WindowDigestReceipt | None = None,
+    ) -> bool:
+        updated = await ego_crud.resolve_proposal(
+            self._db, prop["id"], status=status, user_response=reason, expected_revision=revision,
+            **({"expected_receipt": receipt} if receipt is not None else {}),
+        )
+        if not updated:
+            logger.warning("Proposal %s not updated (already resolved or revised)", prop["id"])
+            return False
+        logger.info("Proposal %s → %s%s", prop["id"], status, f" ({reason})" if reason else "")
+
+        from genesis.ego.resolution import handle_proposal_resolution
+
+        await handle_proposal_resolution(
+            self._db, prop, status, reason=reason, source="telegram",
+            memory_store=self._memory_store, autonomy_manager=self._autonomy_manager,
+        )
+        return True
+
+    async def resolve_window_digest(
+        self, digest: window_digests.FrozenWindowDigest, decisions: dict[int, tuple[str, str | None]],
+        *, receipt: window_digests.WindowDigestReceipt,
+    ) -> dict[str, str]:
+        """Apply reply positions to the exact rendered proposals and revisions."""
+        revisions = digest.proposal_revisions
+        if 0 in decisions:
+            decisions = dict.fromkeys(range(1, len(revisions) + 1), decisions[0])
+        if any(status == "cancelled" for status, _ in decisions.values()):
+            decisions = {idx: value for idx, value in decisions.items() if value[0] == "cancelled"}
+        results = {}
+        for idx, (status, reason) in decisions.items():
+            if idx < 1 or idx > len(revisions):
+                continue
+            proposal_id, revision = revisions[idx - 1]
+            prop = await ego_crud.get_proposal(self._db, proposal_id)
+            if prop is None:
+                continue
+            if status == "cancelled":
+                updated = await self._revoke_one(proposal_id, reason, expected_revision=revision, receipt=receipt)
             else:
-                logger.warning(
-                    "Proposal %s not updated (already resolved?)",
-                    prop["id"],
-                )
+                updated = await self._resolve_one(prop, status, reason, revision, receipt=receipt)
+            if updated:
+                results[proposal_id] = status
 
         return results
 
@@ -944,29 +1050,31 @@ class ProposalWorkflow:
                 continue
             if prop["status"] != "approved":
                 continue
-            ok = await ego_crud.revoke_proposal(
-                self._db,
-                prop["id"],
-                user_response=reason or "revoked by user",
-            )
-            if ok:
+            if await self._revoke_one(prop["id"], reason):
                 revoked += 1
-                # Update intervention journal
-                try:
-                    from genesis.db.crud import intervention_journal as journal_crud
-
-                    await journal_crud.resolve(
-                        self._db,
-                        prop["id"],
-                        outcome_status="rejected",
-                        actual_outcome="User revoked approval" + (f": {reason}" if reason else ""),
-                        user_response=reason,
-                    )
-                except Exception:
-                    logger.warning("Failed to update journal for revoked proposal %s", prop["id"])
         if revoked:
             logger.info("Revoked %d approved proposal(s) in batch %s", revoked, batch_id)
         return revoked
+
+    async def _revoke_one(
+        self, proposal_id: str, reason: str | None, *, expected_revision: int | None = None,
+        receipt: window_digests.WindowDigestReceipt | None = None,
+    ) -> bool:
+        if not await ego_crud.revoke_proposal(
+            self._db, proposal_id, user_response=reason or "revoked by user", expected_revision=expected_revision,
+            **({"expected_receipt": receipt} if receipt is not None else {}),
+        ):
+            return False
+        try:
+            from genesis.db.crud import intervention_journal as journal_crud
+
+            await journal_crud.resolve(
+                self._db, proposal_id, outcome_status="rejected",
+                actual_outcome="User revoked approval" + (f": {reason}" if reason else ""), user_response=reason,
+            )
+        except Exception:
+            logger.warning("Failed to update journal for revoked proposal %s", proposal_id)
+        return True
 
     # -- Late-binding for memory store (wired in init/ego.py) ----------------
 

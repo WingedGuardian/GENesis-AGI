@@ -175,6 +175,11 @@ async def test_base_vs_rebuild_schema_parity():
         await create_all_tables(legacy)
         await legacy.execute("DROP TABLE ego_proposals")
         await legacy.execute(_LEGACY_EGO_OLD_CHECK)
+        await legacy.execute("ALTER TABLE ego_proposals ADD COLUMN window_digest_revision INTEGER CHECK (window_digest_revision >= 1)")
+        await legacy.execute(
+            """INSERT INTO ego_proposals (id, action_type, content, created_at, window_digest_revision)
+               VALUES ('remember', 'investigate', 'Fixture', '2026-12-04', 2)"""
+        )
         await legacy.execute("DROP TABLE knowledge_units")
         await legacy.execute(_LEGACY_KNOWLEDGE_NO_UNIQUE)
         await legacy.commit()
@@ -182,6 +187,8 @@ async def test_base_vs_rebuild_schema_parity():
 
         for table in ("ego_proposals", "knowledge_units", "ego_proposal_revisions"):
             assert await _schema(legacy, table) == await _schema(fresh, table), table
+        cursor = await legacy.execute("SELECT window_digest_revision FROM ego_proposals WHERE id = 'remember'")
+        assert (await cursor.fetchone())[0] == 2
     finally:
         await fresh.close()
         await legacy.close()
@@ -200,7 +207,7 @@ async def test_numbered_ego_rebuilds_stay_inert_on_current_db():
             await mod.up(conn)  # guards early-return; must not shrink the table
         after = await _schema(conn, "ego_proposals")
         assert after == before
-        assert len(after) == 32  # +scope, +scope_revision (migration 0078)
+        assert len(after) == 33  # Includes continuous-window digest eligibility.
     finally:
         await conn.close()
 
