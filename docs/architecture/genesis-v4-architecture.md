@@ -1,872 +1,387 @@
 # Genesis V4 Architecture
 
-**Status:** Designed | **Last updated:** 2026-03-25
+**Status:** Designed, scope revised | **Last updated:** 2026-12-06 | **Tracking:** #V4
 
-> V3 built the organs. V4 builds the nervous system.
-
----
-
-## 1. V4 Vision: From Subsystems to Coherent Intelligence
-
-V3 delivers a complete autonomous agent: perception (Awareness Loop), cognition
-(Reflection Engine), learning (Self-Learning Loop), outreach, memory, health
-monitoring, and earned autonomy through L4. Nine phases, all operational. The
-infrastructure works.
-
-But infrastructure is not intelligence. V3's subsystems act independently --
-reflections trigger outreach, surplus computes findings, morning reports draft
-content -- with no shared awareness of what the system is focused on or what
-other modules are doing. The result feels like a collection of capable parts
-rather than a singular mind. Redundant messages, conflicting decisions, missed
-cross-cutting patterns.
-
-V4 addresses this with two moves:
-
-1. **A coordination layer** built on Global Workspace Theory that gives
-   Genesis coherent autonomous behavior -- a mechanism for subsystems to
-   compete for attention, broadcast decisions, and act as a unified whole.
-
-2. **Six feature upgrades** that replace V3's static configurations with
-   evidence-driven adaptive systems -- meta-prompting, drive weight adaptation,
-   strategic reflection, expanded outreach, research-driven capabilities, and
-   procedural confidence decay.
-
-The philosophy is unchanged. V4 does not add new principles; it makes the
-existing ones work together. A system with good perception, good cognition,
-and good learning should be more than the sum of its parts. V4 builds the
-integration layer that makes that true.
-
-### What V4 is Not
-
-V4 stays within clear boundaries:
-
-- No L5-L7 autonomy (self-modification remains V5)
-- No identity evolution (SOUL.md changes remain user-initiated)
-- No meta-learning on the learning system itself (V5)
-- No multi-agent coordination protocols (V5)
-
-These boundaries are not limitations -- they are dependencies. Each requires
-months of V4 operational data to build correctly. Building them prematurely
-means building them on guesses instead of evidence.
+> V3 built the organs. V4 makes them one mind, and measures whether it worked.
 
 ---
 
-## 2. Global Workspace Theory: The Unifying Cognitive Framework
+## 1. What V4 is
 
-### The Cognitive Science
+V3 delivers a complete autonomous agent: perception (the awareness loop),
+cognition (the reflection engine and two egos), learning (the self-learning
+loop), outreach, four-layer memory, self-healing infrastructure, and earned
+autonomy through L4. It runs.
 
-Global Workspace Theory (Baars, 1988) offers a model of how coherent behavior
-emerges from specialized, parallel processes. The core insight: the brain has
-dozens of specialized modules running simultaneously -- vision, language,
-motor planning, emotion -- but subjective experience is unified. You do not
-simultaneously "see" and "hear" and "plan" as separate streams. Something
-integrates them.
+What it does not yet have is a single point of view. The subsystems act
+independently: reflections and surplus research produce findings, outreach
+sends them, the egos propose work, and nothing holds a shared picture of what
+Genesis is focused on right now. The result is capable parts rather than one
+mind, and when something adapts, nothing measures whether the adaptation made
+it better.
 
-GWT proposes that integration happens through a **broadcast mechanism**.
-Specialized modules process in parallel. They compete for access to a shared
-workspace. Winners get broadcast to every module in the system. That broadcast
-is the moment of coherence -- the instant where distributed processing becomes
-coordinated behavior.
+V4 is **one coherent mind, measured, on a single install**:
+
+1. **A shared workspace.** A small, capacity-limited picture of what Genesis is
+   attending to, written by the ego's attention step, broadcast to every
+   session and subsystem, and fed by one propose path.
+2. **Adaptation that actually learns.** Signal weights tuned from graded
+   outcomes inside the bounded learned-settings registry that already exists,
+   and drive weights that settle instead of saturating, then tune on outcome
+   quality.
+3. **Judgment that is graded.** Ego proposals presented in order of how well
+   that kind of proposal has actually turned out.
+4. **Six measurable markers** that say whether the architecture is working.
+
+V4 does not add new principles. It makes the existing ones work together.
+
+### What V4 is not
+
+- **Not multi-agent.** Coordination between Genesis instances (shared intent
+  summaries and leases so only one instance acts on a shared item) is a V3.x
+  item built on the existing A2A peer layer, which already handles identity,
+  credentials, transport and privacy between owners. V4 is single-install.
+- **Not self-modification.** L5-L7 autonomy and source-code self-evolution are
+  V5.
+- **Not identity evolution.** SOUL.md changes stay user-initiated.
+- **Not these earlier V4 candidates**, retired by ruling on 2026-12-06:
+  meta-prompting and DSPy prompt optimization, the MANAGER/DIRECTOR strategic
+  roles (their questions fold into the two existing egos), and the
+  research-driven capability set (largely superseded by Claude Code's own tool
+  search, capability modules and MCP).
+
+---
+
+## 2. Global Workspace Theory: the unifying framework
+
+### The cognitive science
+
+Global Workspace Theory (Baars, 1988) models how coherent behaviour emerges
+from specialised, parallel processes. Many specialised modules run at once,
+but experience is unified. GWT proposes that integration happens through a
+**broadcast mechanism**: modules compete for access to a shared workspace of
+limited capacity, and the winners are broadcast to every module.
 
 The key properties:
 
-- **Competition, not consensus.** Modules do not negotiate. They compete.
-  The workspace has limited capacity. Strong signals win; weak signals wait.
-  This prevents the system from trying to attend to everything at once.
+- **Competition, not consensus.** The workspace has limited capacity. Strong
+  signals win; weak signals wait. This stops the system attending to
+  everything at once.
+- **Broadcast, not polling.** What wins is pushed to every module. Modules do
+  not have to check whether something important happened; they are told.
+- **Capacity limitation.** The workspace holds a small number of items. A
+  workspace that holds everything prioritises nothing.
 
-- **Broadcast, not polling.** When something wins the competition, it is
-  actively pushed to every module. Modules do not have to check whether
-  something important happened -- they are told.
+### The LIDA cycle
 
-- **Capacity limitation.** The workspace holds a small number of items (in
-  human cognition, roughly 5-9). This is not a deficiency -- it is the
-  mechanism that forces prioritization. A workspace that holds everything
-  prioritizes nothing.
-
-### The LIDA Cycle
-
-The Learning Intelligent Distribution Agent (LIDA) architecture (Franklin et
-al.) operationalizes GWT as an eight-step cognitive cycle:
+The LIDA architecture (Franklin et al.) turns GWT into an eight-step cycle:
 
 ```
 SENSE -> PERCEIVE -> ATTEND -> BROADCAST -> PROPOSE -> SELECT -> ACT -> LEARN
 ```
 
-Each step has a clear function:
-
-| Step | Function | Cost Model |
+| Step | Function | Cost model |
 |------|----------|------------|
-| **SENSE** | Collect raw signals from the environment | Programmatic, free |
-| **PERCEIVE** | Interpret signals -- identify patterns, flag anomalies | Cheap LLM |
-| **ATTEND** | Run the salience competition -- which signals win the workspace? | Cheap LLM |
-| **BROADCAST** | Push workspace contents to all modules | Programmatic, free |
-| **PROPOSE** | Modules submit action proposals based on broadcast | Parallel cheap LLMs |
-| **SELECT** | Evaluate proposals, resolve conflicts, make coherent decisions | Capable LLM |
+| **SENSE** | Collect raw signals | Programmatic, free |
+| **PERCEIVE** | Interpret signals, flag patterns and anomalies | Cheap LLM |
+| **ATTEND** | Run the salience competition for the workspace | Cheap LLM |
+| **BROADCAST** | Push workspace contents to every module | Programmatic, free |
+| **PROPOSE** | Modules submit action proposals | Parallel cheap LLMs |
+| **SELECT** | Evaluate proposals, resolve conflicts, decide | Capable LLM plus owner approval |
 | **ACT** | Execute approved actions | Variable |
-| **LEARN** | Track outcomes, update weights, calibrate the cycle | Existing loop |
-
-The cycle runs continuously. Light cycles (SENSE through BROADCAST) execute
-on a short cadence -- every few minutes when idle. Full cycles (all eight
-steps) run when proposals exist. No proposals means no action, no wasted
-compute.
+| **LEARN** | Track outcomes, update weights, calibrate | Existing loop |
 
 ### Mapping LIDA to Genesis
 
-The central insight of our V4 design: most LIDA steps already exist in V3
-under different names. The gap is not in the parts but in the coordination.
+Most of the cycle already exists in V3 under other names. The gap is the
+coordination between the steps.
 
 ```
-SENSE     -> Awareness Loop collectors (exists)
-PERCEIVE  -> Micro/Light reflection (exists, reframed)
-ATTEND    -> Workspace Controller (new -- extends signal weights + urgency scorer)
-BROADCAST -> Event bus + Intent State injection (new -- extends SessionStart hook)
-PROPOSE   -> Modules write proposals (new -- replaces independent action)
-SELECT    -> Workspace Controller decision session (new -- the "ego")
-ACT       -> CC dispatch, outreach MCP (exists, now gated by SELECT)
-LEARN     -> Self-Learning Loop (exists, extended with cycle metrics)
+SENSE     -> Awareness loop signal collectors                 (exists)
+PERCEIVE  -> Micro/Light reflection                           (exists)
+ATTEND    -> Ego focus selection, extended to write the
+             workspace                                         (W1, W2)
+BROADCAST -> Session-start injection (foreground and
+             dispatched), extended with the workspace;
+             subsystems read it                                (W3)
+PROPOSE   -> Ego proposals, extended so surplus, reflection
+             and outreach propose instead of acting            (W4)
+SELECT    -> Owner approval, ordered by calibration            (W5)
+ACT       -> Claude Code dispatch, outreach pipeline          (exists; W4 routes it through SELECT)
+LEARN     -> Self-learning loop, fed by Claude Code sessions
+             and a grading lane for attention decisions        (F1, A1-A4)
 ```
 
-Five of eight steps leverage existing subsystems. Two are genuinely new
-(ATTEND and SELECT, both functions of the workspace controller). One
-(BROADCAST) is an extension of existing context injection. V4 is an
-integration architecture, not a rebuild.
+### The workspace state
 
-### Six Measurable Markers
-
-We operationalize GWT through six markers, measured from day one:
-
-1. **Global Availability** -- do CC sessions reference current workspace focus
-   areas? Target: >50%.
-2. **Functional Concurrency** -- how many subsystems are active simultaneously?
-   Target: >2.
-3. **Coordinated Selection** -- are workspace entries acted upon before they
-   expire? Target: >40%.
-4. **Capacity Limitation** -- workspace stays within 3-7 focus areas. Too many
-   means loose competition; too few means over-aggressive filtering.
-5. **Persistence with Controlled Update** -- workspace turnover rate of 20-40%
-   per cycle. Below 20% is stale. Above 40% is thrashing.
-6. **Goal-Modulated Arbitration** -- positive correlation (>0.2) between drive
-   weights and workspace entry category distribution.
-
-These are not aspirational targets -- they are the diagnostic criteria that
-tell us whether the architecture is working. If we cannot measure it, we
-cannot improve it.
-
-### The Workspace State (Intent State)
-
-> **V3 bridge (2026-03-26):** Session patches + activity tiers implemented as
-> an incremental fix for cognitive state staleness. Consider activity-triggered
-> LLM regeneration as part of the V4 workspace controller -- the workspace
-> could regenerate its summary when session patch count exceeds a threshold,
-> rather than waiting for the next full deep reflection cycle.
-
-The workspace state -- what we call the intent state -- is the evolution of
-V3's cognitive state summary. It is what Genesis is "conscious of" right now:
+The workspace state is what Genesis is attending to right now:
 
 ```
-Intent State
-+-- Focus Areas (3-7 active, ranked by salience)
-|   +-- source signal, salience score, entry time, expiry
+Workspace
++-- Focus items (3-7 active, ranked by salience)
+|   +-- source signal, salience, entry time, expiry
 |   +-- rationale: why this entered the workspace
 |
-+-- Active Decisions (what SELECT decided and why)
-|   +-- action taken, rationale, confidence
-|   +-- expected outcome (for later measurement)
++-- Active decisions (what SELECT decided and why)
+|   +-- action, rationale, confidence
+|   +-- expected outcome (graded later)
 |
-+-- Pending Proposals (awaiting next SELECT cycle)
++-- Pending proposals (awaiting SELECT)
 |   +-- source module, action type, content, urgency
 |
-+-- Open Questions (persistent curiosity, carried forward)
-|   +-- question, origin, relevance decay
++-- Open questions (carried forward)
 |
-+-- State Flags (system health, budget, active blockers)
++-- State flags (health, budget, active blockers)
 ```
 
 Design decisions:
 
-- **Capacity-limited.** Maximum 7 focus areas. New winners evict lowest-
-  salience entries. This forces real competition.
-- **Expiry-based eviction.** Focus areas expire if not renewed within N
-  cycles. The workspace cannot become a stale todo list.
-- **Decisions carry rationale.** When SELECT approves an action, reasoning is
-  stored. The next cycle's SELECT reads "I decided X because Y" -- continuity
-  of intent across cycles.
-- **Dual-format.** Written as structured markdown for CC session injection.
-  Backed by database tables for querying and measurement.
+- **Capacity-limited.** At most 7 focus items. A new winner evicts the
+  lowest-salience entry. This forces real competition.
+- **Expiry-based eviction.** A focus item expires if it is not renewed within a
+  set number of cycles, so the workspace cannot become a stale todo list.
+- **Decisions carry rationale.** The next cycle reads "I decided X because Y",
+  which gives continuity of intent across cycles.
+- **Dual format.** Backed by database tables for querying and measurement,
+  rendered as structured markdown for injection into sessions.
 
-### Cycle Cadence
+### Cycle cadence
 
-- **Light cycle** (SENSE through BROADCAST): runs on the existing 5-minute
-  tick. Updates workspace state without requiring proposals or selection.
-- **Full cycle** (all 8 steps): every 15-30 minutes when idle, triggered
-  immediately on high-urgency signals.
-- **Steps 5-7** only run when proposals exist. No proposals = no action = no
-  wasted compute.
+- **SENSE and PERCEIVE** run on the existing 5-minute awareness tick.
+- **ATTEND** runs on each ego cycle, on the ego's adaptive cadence (which
+  already backs off when idle), and at once on a high-urgency signal. It writes
+  the workspace.
+- **BROADCAST** delivers the most recently written workspace: to every session
+  at its start, and to subsystems when they next act.
+- **PROPOSE through ACT** run only when proposals exist. No proposals means no
+  action and no wasted compute.
 
-### Foreground Conversation
+### Foreground conversation
 
-When the user opens a conversation session, that session becomes the core for
-its duration. It receives the intent state (broadcast) and has full decision
-authority. User actions bypass the proposal cycle -- user sovereignty is
-absolute. But the conversation session reads the workspace, so it knows what
-Genesis is focused on and what decisions have been made.
+When the owner opens a conversation, that session has full decision authority
+for its duration. Owner actions bypass the proposal cycle: user sovereignty is
+absolute. The session still receives the workspace, so it knows what Genesis is
+focused on and what has been decided.
 
-### Degraded Mode
+### Degraded mode
 
-If the workspace controller is unavailable (circuit breaker open, provider
-down), the cycle degrades gracefully:
+If the ego or its model provider is unavailable, the cycle degrades:
 
-- Steps 1-4 continue: the system perceives and broadcasts.
-- Steps 5-7 pause: no autonomous actions taken.
-- Step 8 continues: outcomes of previously approved actions are still tracked.
+- SENSE and PERCEIVE continue, and the last workspace keeps being broadcast;
+  expiry keeps it from going stale indefinitely.
+- ATTEND and PROPOSE through ACT pause: no autonomous action is taken.
+- LEARN continues: outcomes of already-approved actions are still tracked.
 
-The system enters "perception-only" mode. It watches but does not act. This
-is the correct degradation -- a system that cannot make coherent decisions
-should not make incoherent ones.
+A system that cannot make coherent decisions should not make incoherent ones.
 
 ---
 
-## 3. The Six V4 Features
+## 3. The V4 items
 
-Each feature is designed as a standalone capability that integrates into the
-LIDA cycle at a specific step. They can be enabled independently via feature
-flags, and each has a shadow mode that runs alongside V3's existing behavior
-before taking over.
+Each item is tracked under the V4 tracking issue. Dependencies are stated per
+item. Every workspace (W) and adaptation (A) item ships in shadow
+first, on a validation install, with shadows running in parallel; each goes
+live only on the owner's approval.
 
-### 3.1 Meta-Prompting Protocol
+### Foundations
 
-**LIDA integration:** PERCEIVE step (V4 static, V5 meta-prompted) and SELECT
-step (V5).
+**F1. Learning from Claude Code sessions.** The triage, outcome and attribution
+pipeline runs on work Genesis's own runtime hosts (channel conversations such
+as Telegram and the dashboard, and its own triage paths), not on terminal
+Claude Code sessions, where most of the work happens (#4713). Every adaptive
+item below would be starved of data. Done when Claude Code sessions produce
+triage outcomes the A items can consume.
 
-V3 uses static monolithic prompts for reflection. A single large prompt
-carries the full signal landscape, all instructions, and all context. This
-works, but it has two weaknesses: the LLM loses focus in large contexts
-(positional bias), and every reflection asks the same structural questions
-regardless of what the signals actually contain.
+**F2. Drive weights that settle instead of saturating (#5382).** Today each
+outcome adds a fixed step with no pull back toward a baseline, so the weights
+walk to their bounds. Done as #5382's acceptance states: weights stay inside
+their bounds under a realistic outcome mix and drift back when evidence stops.
+Marker 6 depends on it.
 
-Meta-prompting replaces this with a 3-step protocol:
+### The workspace
 
-**Step 1 -- Meta-Prompt (cheap model).** Given the full signal landscape:
-"What are the 3-5 most important questions this reflection should answer?
-Consider cross-cutting patterns, not just individual items." Cost: ~$0.01.
+**W1. The workspace object.** The persistent, capacity-limited set of focus
+items described in section 2. Today the ego picks one focus per cycle from a
+signal queue.
 
-**Step 2 -- Deep Reflection (capable model).** Each question answered
-independently with only its relevant context. Enables parallel execution,
-focused context per question, and natural cost scaling.
+**W2. Attend.** Each ego cycle writes and updates the workspace instead of a
+one-shot focus. Needs W1.
 
-**Step 3 -- Synthesis (capable model, fresh call).** Sees only the answers
-from Step 2, not the reasoning. "Do any of these answers interact? Are there
-patterns across them that the individual answers missed?" A fresh context
-prevents anchoring on Step 2's framing.
+**W3. Broadcast.** A workspace section in the session-start injection, in both
+of its forms: essential knowledge for foreground sessions and the
+cognitive-state block for dispatched ones. The subsystems that act (surplus,
+reflection, outreach) read the workspace before acting. Needs W1.
 
-The critical principle: the meta-prompter should err toward breadth. One
-unnecessary question is cheap (easily answered and discarded). One missed
-question that mattered is expensive (entire reflection misses an insight).
+**W4. One propose path.** Surplus, reflection and outreach stop initiating
+actions and submit proposals to the ego's propose step. Expanded outreach lands
+here: finding, insight and opportunity producers that propose instead of send.
+The `outreach_history` category set already includes `finding`, `insight` and
+`opportunity`. Needs W1.
 
-Total cost is often less than a single monolithic prompt because each step's
-context is smaller. Meta-prompting is cost-neutral or cheaper while producing
-better output.
+**W5. Calibrated select.** Owner approval stays the select step. The
+arbitration discount (`config/ws2_ledger.yaml`, `arbitration: shadow`) moves to
+enforce. It reads the graded track record of each proposal's class
+(`calibration_cells`, domain `ego.<action_type>`, shared by both egos), and
+under enforce it orders the proposals you see by calibrated confidence. It
+never suppresses one.
 
-V4 also introduces DSPy optimization: treating prompts as programs with
-trainable parameters, using V3's operational data (which reflections produced
-actionable outputs, which were noise) to algorithmically optimize prompt
-structure, few-shot examples, and instruction phrasing.
+### Adaptation
 
-### 3.2 Signal and Drive Weight Adaptation
+**A1. A grading lane for attention decisions.** Grade whether a
+signal-triggered reflection or focus was worth it. This is the data source the
+learned-settings trigger waits for. Needs F1.
 
-**LIDA integration:** ATTEND step (salience competition) and LEARN step
-(calibration).
+**A2. Signal weights adapt.** The deferred trigger of the learned-settings
+registry (`ledger/learned_knobs.py`, #1595) fires on A1's grades. The registry
+already bounds every change to at most 5% of baseline per step and 20% in
+total, and writes through a ledger that can roll it back.
 
-V3 uses fixed weights for both signals and drives. A signal that was important
-at deployment retains its weight forever, regardless of whether it actually
-predicts valuable reflections. V4 replaces fixed weights with two evidence-
-driven tuning loops:
+**A3. Drives adapt on outcome quality.** Needs F2 and A1. Whether this runs
+through the learned-settings registry is the design question for its issue:
+the registry would mean adding a fourth knob group, narrowing drives to 20% of
+baseline instead of today's 0.10-0.50 bounds, and routing each change through
+an owner-approved proposal (#1595) instead of per-outcome updates.
 
-**Loop 10 -- Signal Weight Adaptation (days timescale).** After each Deep or
-Strategic reflection, classify output quality: did the reflection produce
-observations that were subsequently used? For each contributing signal: if the
-reflection was actionable, nudge the signal's weight up. If noise, nudge down.
-Learning rate starts at 0.02 (conservative). Weights clamped to bounds.
+**A4. Procedural confidence decay.** A time term on procedure confidence,
+computed at query time: a procedure that stops being used fades toward a floor,
+and any successful use resets the clock. Maturity-gated, so a young install
+does not forget what it has barely learned.
 
-**Loop 9 -- Drive Weight Adaptation (weeks timescale).** Every two weeks,
-compute outcome quality per drive: what fraction of drive-aligned actions
-produced positive outcomes? Adjust weight accordingly. Adjustment rate 0.03
-per cycle (slower than signal weights -- drives are more fundamental).
+### Measurement: the acceptance test
 
-The Self-Learning Loop is the sole writer to both loops. Strategic reflection
-can propose overrides but does not directly modify weights. This separation
-prevents reflection from gaming its own triggering conditions.
+**M. The six markers**, computed, stored and charted on the dashboard:
 
-All autonomous adjustments stay within +/-20% of initial values. Adjustments
-beyond that boundary require user approval. This is not cost control -- it is
-intelligence discipline. A system that aggressively rewrites its own
-sensitivity parameters risks oscillation.
+1. **Global availability:** more than 50% of sessions reference the current
+   focus. Needs W3.
+2. **Functional concurrency:** more than 2 subsystems active at once.
+3. **Coordinated selection:** more than 40% of workspace entries acted on before
+   they expire. Needs W1 and W4.
+4. **Capacity limitation:** the workspace stays within 3-7 focus items. Too many
+   means loose competition; too few means over-aggressive filtering. Needs W1.
+5. **Persistence with controlled update:** turnover of 20-40% per cycle. Below
+   20% is stale; above 40% is thrashing. Needs W1.
+6. **Goal-modulated arbitration:** a positive correlation (above 0.2) between
+   drive weights and the category mix of workspace entries. Needs F2.
 
-### 3.3 Strategic Reflection (MANAGER/DIRECTOR)
+These are diagnostic criteria, not aspirations: they say whether the
+architecture is working.
 
-**LIDA integration:** Merges into the workspace controller. MANAGER runs as a
-periodic ATTEND enhancement (weekly). DIRECTOR runs as a periodic SELECT
-enhancement (monthly).
+### Definition of done
 
-V3's weekly self-assessment asks "Am I improving at learning?" Strategic
-reflection asks two different questions:
-
-**MANAGER (weekly):** "What should change about how the system operates?"
-Reviews architecture effectiveness, cross-references system metrics (procedure
-success rates, cost data, signal distributions, memory quality), and produces
-proposed parameter adjustments, architecture observations, capability gap
-identification, and outreach preference adjustments.
-
-**DIRECTOR (monthly -- every 4th Strategic tick):** "Am I heading where I
-should be heading?" Audits goal drift (which stated goals got zero attention?),
-reviews 30-day time allocation (what did Genesis actually spend compute on?),
-proposes budget adjustments, capability acquisitions, and strategic priority
-reordering.
-
-Both roles operate in shadow mode during their first four weeks -- proposals
-are logged but not applied. The user reviews proposals via morning report or
-dashboard. Anti-sycophancy is critical at this depth: strategic reflection
-must challenge its own prior recommendations. The model used is frontier-class
-(no fallback), because strategic depth requires frontier judgment.
-
-### 3.4 Expanded Outreach
-
-**LIDA integration:** Outreach categories become proposal types that modules
-submit to the LIDA cycle. The workspace controller (SELECT step) replaces
-independent outreach decisions with coordinated selection.
-
-V3 outreach is limited to two categories (Blocker and Alert) plus exactly one
-surplus-driven outreach per day. V4 expands to five additional categories:
-
-| Category | Source | Example |
-|----------|--------|---------|
-| **Finding** | Reconnaissance + salience threshold | "New framework relevant to your project" |
-| **Insight** | Reflection pattern detection | "You have built 3 similar pipelines -- template?" |
-| **Opportunity** | User model + new info + capability cross-ref | "Based on your skills + goals, high-leverage idea" |
-| **Digest** | Scheduled batch of low-priority items | "Here is what happened while you were away" |
-| **Surplus** | Daily brainstorm staging area | Labeled as surplus-generated |
-
-Each requires a calibrated user model and engagement data to deliver well.
-The growth ramp is explicit and evidence-gated:
-
-- **Bootstrap:** Exactly 1/day (V3 default)
-- **Calibrating:** 1-2/day (20+ data points, engagement >40%)
-- **Calibrated:** 1-3/day (50+ data points, engagement >50%, user approval)
-- **Autonomous:** Self-determined, bounded by daily cap (100+ data points,
-  consistent engagement, strategic reflection confirms)
-
-Regression is automatic: if engagement drops below 25% over two weeks,
-frequency drops one phase. The system announces the regression and its reason.
-
-Before sending outreach, the system predicts engagement probability. After
-outcome data arrives, it computes prediction error. Over time, it tracks
-prediction accuracy -- and that accuracy determines autonomy. This is
-intelligence applied to its own behavior, not a heuristic.
-
-### 3.5 Research-Driven Capabilities
-
-**LIDA integration:** New capabilities run through the LIDA proposal cycle.
-Tools and integrations are proposed by modules and approved by the workspace
-controller.
-
-V4 introduces infrastructure that enables Genesis to expand its own
-capabilities:
-
-**Hot-Reload Tool Discovery.** Directory-based tool discovery -- drop a Python
-file in a tools directory, it auto-registers as an MCP tool. Uses a decorator
-with docstring-based descriptions and type-hint-derived parameter schemas.
-Validation: tools must pass a dry-run before registration.
-
-**AI Functions.** Genesis can define new capabilities at runtime using natural
-language specifications plus validation conditions, with automatic code
-generation and validation. Procedures that can produce and execute code, not
-just guide the LLM. Safety boundary: sandboxed execution only.
-
-**API-to-MCP Gateway.** Automated conversion of REST API specs (OpenAPI)
-into MCP-compatible tools. Point at an API spec, get MCP tools. Reduces the
-marginal cost of each new API integration.
-
-**Tool Search API.** Deferred tool loading for API-routed sessions. Only 3-5
-most frequently used tools loaded immediately; the rest discoverable via
-search. Reduces tool definition context by approximately 85% as tool count
-grows past 30-50.
-
-**Context-Efficient Sessions.** Sandbox execution for tool outputs exceeding
-a size threshold -- large outputs auto-indexed into full-text search, only
-refined results enter context. Extends effective session lifetime for longer
-autonomous tasks.
-
-**Agentic Retrieval.** Wraps memory retrieval in a reason-retrieve-evaluate
-loop for background tasks where latency is tolerable. Single-pass stays for
-interactive paths.
-
-### 3.6 Procedural Confidence Decay
-
-**LIDA integration:** Feeds the LEARN step through retrieval quality
-calibration.
-
-V3 uses Laplace smoothing for procedure confidence -- a statistical estimator
-based solely on success and failure counts, with no time dimension. A
-procedure that worked perfectly six months ago but has not been used since
-retains its high confidence forever. This creates a knowledge inventory that
-never expires, where stale procedures compete unfairly with fresh ones.
-
-V4 adds exponential time decay:
-
-```
-decayed_confidence = base_confidence * (decay_rate ^ weeks_since_use)
-```
-
-With a decay rate of 0.95/week and a floor of 0.1:
-
-| Weeks Since Use | Confidence (starting 0.80) |
-|----------------|---------------------------|
-| 0 | 0.800 -- Fresh |
-| 4 | 0.654 -- Active |
-| 12 | 0.436 -- Low |
-| 26 | 0.210 -- Near floor |
-| 52 | 0.100 -- At floor |
-
-Each successful use resets the decay clock. Failed use also resets the clock
-but drops base confidence via Laplace smoothing. The net effect: actively-used
-procedures maintain confidence; unused procedures fade; procedures used but
-failing drop fastest.
-
-Decay is computed at query time -- a pure function of base confidence, last
-use timestamp, and current time. No batch job needed. Always current.
-
-Critically, decay is maturity-gated. During the EARLY maturity stage (fewer
-than 50 procedures), decay is disabled or very slow. The system needs to
-accumulate knowledge before it can afford to forget. The floor of 0.1 ensures
-procedures are never invisible -- they can be revived by successful use at
-any time.
+V4 is done when W1-W5 and A1-A4 are live and all six markers hold their target
+bands on the validation install.
 
 ---
 
-## 4. Activation Criteria
+## 4. Shadow mode
 
-V4 does not activate on a calendar date. It activates when evidence thresholds
-are met. This is a consequence of the design philosophy: build on data, not on
-schedules.
+Every W and A item runs in shadow before it takes over:
 
-### Global Prerequisites
+1. The new behaviour runs alongside the existing one.
+2. Both produce outputs; only the existing behaviour is acted on.
+3. The outputs are compared: is the new one equal or better?
+4. The owner reviews the comparison and approves the cutover.
 
-| Prerequisite | Threshold | Rationale |
-|---|---|---|
-| V3 operational data | 4+ weeks full-stack | Need baseline behavioral data |
-| Reflection quality labels | 50+ Deep, 20+ Strategic with outcomes | Required for meta-prompting and weight adaptation |
-| Engagement data | 50+ outreach events with outcomes | Required for expanded outreach calibration |
-| Self-assessment data | 4+ weekly assessments | Required for strategic reflection input |
-| Shadow mode | Required for every feature | Dual-run before cutover |
-
-### Per-Feature Gates
-
-Each feature has its own activation gate independent of the others:
-
-- **Meta-Prompting:** 50+ Deep reflections with quality labels, shadow mode
-  comparison of meta-prompted vs. monolithic output quality.
-- **Weight Adaptation:** 4+ weeks V3 data, sufficient actionable/noise
-  classifications, shadow mode logging proposed adjustments without applying.
-- **Strategic Reflection:** 4+ weekly self-assessments, meaningful procedure
-  success/failure counts, shadow mode logging proposals without acting.
-- **Expanded Outreach:** V3 basic outreach operational, 20+ surplus data
-  points, engagement rate >40%, calibrated user model.
-- **Research-Driven Capabilities:** Tool count approaching the accuracy cliff
-  (~30-50 tools) where deferred loading becomes necessary.
-- **Procedural Decay:** 50+ procedures with varying ages (spanning 2+ months),
-  usage data populated, shadow mode tracking what would change.
-
-### Shadow Mode Protocol
-
-Every V4 feature runs in shadow mode before taking over:
-
-1. The new system runs alongside V3's existing behavior.
-2. Both produce outputs; only V3's outputs are acted upon.
-3. Quality comparison: is the V4 output equal or better?
-4. User reviews comparison data and approves the cutover.
-
-This doubles cost temporarily but prevents quality regression. The cost is
-bounded (shadow mode duration is typically 4 weeks per feature) and the
-insurance value is high.
+Shadows run in parallel on a validation install whose ego, triage and
+calibration loops are active, so the markers have real data. Shadow mode is a
+quality gate, not a schedule.
 
 ---
 
-## 5. V3 Groundwork Already in Place
+## 5. Groundwork already in place
 
-V4 is not starting from scratch. V3 was designed with V4 in mind, and
-significant groundwork is already operational:
+### Schema
 
-### Schema Forward-Compatibility
+- `signal_weights` has `last_adapted_at` and `adaptation_notes` columns, unused
+  until A2.
+- `drive_weights` stores bounded weights (0.10-0.50).
+- `depth_thresholds` stores each reflection depth's threshold with a time floor
+  and a rate ceiling.
+- `autonomy_state` accepts levels 1-7; V3 caps at L4 in code, not in the schema.
+- `outreach_history.category` already accepts `finding`, `insight`,
+  `opportunity` and `digest`.
 
-- `signal_weights` table has `last_adapted_at` and `adaptation_notes` columns
-  (NULL in V3, ready for V4 adaptation tracking)
-- `drive_weights` table stores weights with bounds (0.10-0.50), independent
-  and non-normalized
-- `depth_thresholds` table with floor/ceiling constraints
-- `autonomy_state` table supports levels 1-7 (V3 caps at L4 architecturally,
-  not by schema constraint)
-- `outreach_history` table has CHECK constraint for all 7 categories including
-  V4 types (finding, insight, opportunity, digest)
-- `person_id` columns tagged `GROUNDWORK(multi-person)` across 8 tables
+### Subsystems
 
-### Operational Subsystems
+- **The learned-settings registry** (`ledger/learned_knobs.py`): a closed set of
+  three knob groups (signal weights, depth thresholds, the memory activation
+  blend), a bounds validator (at most 5% of baseline per step, 20% in total),
+  a ledgered write path that can be rolled back, and a startup applier. Its
+  trigger is deferred (#1595).
+- **The prediction ledger and calibration cells**: falsifiable predictions,
+  graded mechanically, Brier-scored. The calibration cells for each ego
+  proposal class (`ego.<action_type>`) feed the arbitration discount (shadow).
+- **The ego loop**: signal queue, focus selection, context assembly, proposals
+  with owner approval, adaptive cadence.
+- **The session-start injection**: essential knowledge for foreground
+  sessions, a cognitive-state block for dispatched ones. The broadcast channel
+  W3 extends.
+- **Procedural memory**: Laplace-smoothed confidence, tiers, quarantine, and
+  last-use tracking that A4 builds on.
 
-- **Signal weights CRUD** with clamped updates (`MAX(min_weight, MIN(max_weight, ?))`)
-- **UrgencyScorer** with time multiplier curves, ready for signal-contribution
-  tracking
-- **PromptBuilder** with round-robin and focus-based template selection, ready
-  for meta-prompting integration
-- **Engagement heuristics** with per-channel thresholds, ready for learned
-  thresholds
-- **Outreach MCP** with 5 tool stubs ready for expanded categories
-- **Procedural memory** with Laplace smoothing, quarantine mechanism, maturity
-  model, and `last_used` tracking
-- **Self-Learning Loop** with observation usage tracking (the foundation for
-  reflection quality labeling)
+### Tagged groundwork in code
 
-### Tagged Groundwork in Code
-
-V3 code contains `GROUNDWORK` tags marking infrastructure built specifically
-for future features:
-
-- `GROUNDWORK(outreach-pipeline)` -- engagement tracking interface on channel
-  base class
-- `GROUNDWORK(outreach-alerts)` -- outreach alert wiring point
-- `GROUNDWORK(v4-surplus-tasks)` -- surplus task type expansion point
-- `GROUNDWORK(v4-parallel-dispatch)` -- concurrent task dispatch capability
-- `GROUNDWORK(v4-rate-tracking)` -- per-provider rate limit tracking
-- `GROUNDWORK(skill-autonomy-graduation)` -- per-skill autonomy category
-- `GROUNDWORK(cross-vendor-review)` -- cross-vendor review for auto-approval
-- `GROUNDWORK(multi-person)` -- multi-person support across schema
-- `GROUNDWORK(unified-bridge)` -- channel adapter framework
-- `GROUNDWORK(pre-execution-gate)` -- decision gate before task execution
-- `GROUNDWORK(user-model-synthesis)` -- user model cache update point
-- `GROUNDWORK(provider-migration)` -- provider registry migration path
-
-These tags are protected by project rules: they cannot be deleted or
-refactored as "dead code." They are removed only when the feature they
-support is fully active.
-
-### Existing Event Infrastructure
-
-- `GenesisEventBus` with severity-based dispatch (V4 extends with type-based
-  subscription)
-- `SessionStart` hook with cognitive state injection (V4 evolves to intent
-  state injection)
-- `GenesisRuntime` bootstrap with capability registration
-- Composite state machine (cloud, memory, embedding, CC) for resilience
+`GROUNDWORK(<id>)` tags mark infrastructure built for later features. Tags
+relevant to V4 include `v4-surplus-tasks`, `v4-parallel-dispatch` and
+`v4-rate-tracking`. Tags are protected: they are removed only when the feature
+they support is live.
 
 ---
 
-## 6. How Features Map to the LIDA Cycle
+## 6. Resilience and failure modes
 
-| Feature | Primary LIDA Step | How It Fits |
-|---------|-------------------|-------------|
-| Meta-Prompting | PERCEIVE | 3-step protocol replaces monolithic prompts for reflection |
-| Signal/Drive Adaptation | ATTEND + LEARN | Weights feed salience competition; LEARN calibrates |
-| Strategic Reflection | ATTEND + SELECT | MANAGER enhances ATTEND weekly; DIRECTOR enhances SELECT monthly |
-| Expanded Outreach | PROPOSE | New outreach categories become proposal types |
-| Research-Driven | PROPOSE + ACT | New capabilities run through proposal cycle |
-| Procedural Decay | LEARN | Decay calibrates retrieval quality over time |
+### Ego and workspace failure
 
-This mapping is not forced. Each feature was originally designed independently
-(as standalone V4 specs), then repositioned within the LIDA framework when the
-GWT architecture was designed. The fact that they map cleanly to specific LIDA
-steps validates the framework -- it is not imposing structure on features that
-resist it.
+- **ATTEND failure:** skip to the next tick. The previous workspace stays valid;
+  expiry-based eviction means a missed cycle leaves it slightly stale, not
+  corrupted.
+- **SELECT failure:** proposals stay queued for the next cycle.
+- **Provider down:** the cycle degrades to perception and broadcast only (see
+  "Degraded mode").
 
-### What Gets Retired
+### Proposal queue
 
-- Independent outreach decisions by reflection sessions (replaced by proposals)
-- Reflections "triggering outreach" directly (replaced by proposals to SELECT)
-- Direct surplus-to-delivery pipeline (replaced by proposal cycle)
+- The queue is bounded. Today the ego caps pending proposals (15 by default,
+  `max_pending_proposals`) and tables the oldest unranked ones on overflow,
+  sparing anything under 24 hours old. When W4 routes surplus, reflection and
+  outreach into the same queue, the cap and its eviction order need revisiting.
+- A proposal that is never selected should leave the queue rather than wait
+  forever, and a run of such expiries flags a cadence mismatch.
 
-### What Gets Reframed
+### Integration with existing resilience
 
-- Awareness Loop becomes SENSE + trigger PERCEIVE
-- Micro/Light reflections become PERCEIVE
-- Deep reflection becomes a PROPOSE source
-- Strategic reflection merges into workspace controller at strategic cadence
-- Self-Learning Loop becomes LEARN with cycle-level metrics
-
----
-
-## 7. Resilience and Failure Modes
-
-### Workspace Controller Failure
-
-- **ATTEND failure:** Skip to next tick. Previous workspace state remains
-  valid -- focus areas have expiry-based eviction, so a missed ATTEND cycle
-  means slightly stale but not corrupted.
-- **SELECT failure:** Proposals remain in queue for next cycle. Previously
-  approved actions remain valid for one additional cycle (prevents action
-  stall).
-- **SELECT timeout (60s):** Cycle degrades to broadcast-only -- steps 1-4
-  run, steps 5-7 defer.
-
-### Proposal Queue Management
-
-- Maximum 50 proposals. Overflow evicts lowest-urgency first.
-- Proposals expire after 3 cycles (45-90 minutes at normal cadence). Expired
-  proposals logged for LEARN but not evaluated.
-- Consistently expiring proposals flag a cadence mismatch.
-
-### Integration with Existing Resilience
-
-The LIDA cycle integrates with V3's resilience layer: composite state machine,
-deferred work queue, circuit breakers, dead-letter recovery. CC sessions fail.
-The cycle degrades gracefully. The degradation hierarchy is clear: perception
+The cycle sits on V3's resilience layer: the composite state machine, the
+deferred-work queue, circuit breakers and dead-letter recovery. Perception
 continues, action pauses, learning persists.
 
 ---
 
-## 8. Outstanding Design Work
+## 7. Earlier design notes
 
-### 8.1 Fire Alarm Taxonomy: What Wakes the Pilot
+Two design sections from the March and April 2026 versions of this document
+have since been built or overtaken:
 
-**Status:** Implemented | **Added:** 2026-04-08 | **Implemented:** 2026-04-09
-
-The 2026-04-08 memory exhaustion incident had multiple fire alarms sounding
-simultaneously — watchdog reclaim failures, Guardian stuck in confirmed_dead,
-Guardian dialogue returning "need_help", CC unavailable for diagnosis — and
-nobody inside Genesis responded. This is now addressed by the **Sentinel** —
-Genesis's container-side guardian (see `src/genesis/sentinel/`).
-
-**Principle:** These are META-failures — not "a component is down" but "the
-system designed to detect and fix failures is itself broken." Individual
-component failures are handled by reflexes. When the reflexes fail, the
-pilot needs to know.
-
-**Tier 1: Defense mechanism failures** (the guards are down)
-- Watchdog reclaim fails — the OOM prevention mechanism is broken
-- Guardian stuck in confirmed_dead or surveying for >10min — external
-  monitor is blind
-- Guardian dialogue returns "need_help" for a condition reflexes COULD
-  handle — missed self-heal opportunity
-- CC unavailable for Guardian diagnosis — can't even think about the
-  problem (happened at 21:54 UTC during incident)
-- Auth/config blocking health probes — the monitoring system itself is
-  misconfigured
-
-**Tier 2: Cascading / compounding failures**
-- Multiple infrastructure components degraded simultaneously
-- Error spike coinciding with provider failures
-- Reflexes firing but conditions not improving (reclaim runs, memory
-  keeps climbing)
-
-**Tier 3: Persistent unresolved conditions**
-- Same reflex fires N times without resolving the underlying condition
-- An observation stays unresolved past a severity-appropriate threshold
-- A condition recurs after restart (the restart didn't fix root cause)
-
-**Response architecture: Two complementary roles**
-
-Two distinct actors, not competing but complementary:
-
-**First Responder (separate CC call):** Immediate, reactive, tactical. "Qdrant
-is down, fix it now." Spins up in seconds. No continuity, no strategic context,
-but fast. This is what the Guardian does from the host side — Genesis needs the
-same capability from INSIDE the container for conditions the Guardian can't see.
-The auth misconfiguration in the 2026-04-08 incident was invisible from outside
-because the Guardian's own probes were the thing being blocked. Only an internal
-first responder could have caught and fixed that.
-
-**Ego (incident commander):** Slower, strategic, contextual. "Qdrant has gone
-down 5 times this week — why? Is the underlying disk failing? Should we
-migrate?" Runs on its normal cadence. Sees the pattern across time. Makes
-decisions about root cause and systemic fixes.
-
-The first responder handles the immediate crisis. The ego reviews the incident
-after and decides what to change systemically. The first responder CREATES the
-observation that the ego later processes. They form a response chain:
-
-```
-Fire alarm → First Responder CC → immediate fix + observation
-                                          ↓
-              Ego (next cycle) ← observation: "Qdrant restarted 5x this week"
-                                          ↓
-              Ego proposes: "investigate disk health, consider migration"
-```
-
-**Trigger sources for the first responder CC call:**
-
-The first responder is a CC session dispatched by Genesis itself. It can be
-triggered by any of:
-
-1. **Fire alarm signals** — awareness loop detects a Tier 1/2 condition that
-   reflexes can't handle. Spawns the CC call directly.
-2. **Guardian comms** — the Guardian is already programmed to contact Genesis
-   and tell it to fix its problems before escalating. When the guardian-dialogue
-   handler receives a concern it can't reflexively fix, it dispatches a first
-   responder instead of immediately returning "need_help."
-3. **Reflection engine** — a reflection detects a pattern of failures that
-   warrants immediate investigation. Escalates to first responder.
-4. **Ego subagent** — the ego, during its cycle, identifies something that
-   needs immediate tactical attention. Dispatches a first responder as a
-   subagent rather than waiting for the next ego cycle.
-
-**Open questions:**
-- Should the ego cadence be overridden for Tier 1 events? ("Wake up NOW,
-  not in 60 minutes.") Or is the first responder CC call sufficient for
-  the immediate response, with the ego reviewing at its normal pace?
-- How many simultaneous Tier 1 signals before "drop everything"?
-- Does the first-responder CC call need continuity across invocations,
-  or is each call fresh context?
-- Where does this live architecturally? Awareness loop spawn? Remediation
-  registry escalation? New subsystem?
-- Model selection: first responder needs speed over depth. Sonnet? Or does
-  infrastructure diagnosis need Opus?
+- **Fire alarm taxonomy (what wakes the pilot)** was implemented as the
+  Sentinel, Genesis's container-side guardian (`src/genesis/sentinel/`).
+- **Ego context redesign (pilot, not dashboard)** was partly implemented and
+  then carried forward by the ego's later work. The current state of the ego,
+  Sentinel and Guardian is recorded in
+  [`CURRENT.md`](CURRENT.md), the living subsystem map.
 
 ---
 
-### 8.2 Ego Context Redesign: Pilot, Not Dashboard
+## 8. References
 
-**Status:** Partially implemented | **Added:** 2026-04-08 | **Updated:** 2026-04-09
+### Genesis
 
-The Sentinel implements the three-layer separation (EYES/REFLEXES/BRAIN) and
-the breathing metaphor for reflection integration. Sentinel events flow into
-the observation pipeline as low-priority items (resolved) or critical items
-(escalated). The ego context strip is deferred to ego wiring.
-
-The current `EgoContextBuilder` injects a full health snapshot (provider
-status, latency, resilience state, queue depths, session counts) into
-every ego cycle. This treats the ego as a reactive monitoring dashboard.
-The ego should be a **pilot** — an independent actor that decides where
-its own attention goes.
-
-**Core principle:** Everything we inject into the ego's context influences
-where its attention goes. A blanket health dump crowds out curiosity and
-strategic thinking. The ego should spend ~80% of its cycles on self-directed
-exploration and ~20% on mandatory items that only it can handle.
-
-**Architecture:**
-
-Three-layer separation:
-
-1. **Infrastructure Monitor (call site 37, free models) — EYES.** Observe,
-   detect anomalies, classify severity. Never act. Creates observations.
-
-2. **Mechanical Remediations (no LLM) — REFLEXES.** If/then rules for
-   known-safe conditions: memory reclaim, service restarts. These run in
-   the watchdog/awareness loop. When reflexes handle a condition, the
-   observation is resolved — the ego never sees it.
-
-3. **Ego — BRAIN.** Only receives:
-   - **Mandatory escalations**: CRITICAL observations that lower layers
-     explicitly escalated ("I tried, I failed, this needs judgment"). The
-     escalation itself is the signal.
-   - **Anomalies from reflections**: The reflection engine digests raw data
-     and surfaces surprising patterns, contradictions, or novel observations
-     as open questions — curiosity fuel, not conclusions.
-   - **Thread updates**: The ego's own follow-ups from previous cycles,
-     enriched by anything the reflection engine learned since.
-
-**The reflection engine is the ego's staff.** Reflections do the heavy lifting
-of reading, processing, synthesizing. The ego gets distilled insights ready
-for decision-making. Raw health data, routine observations, and resolved
-incidents never reach the ego.
-
-**Design decisions still open:**
-
-- **Urgency bypass:** Infrastructure conditions that jeopardize Genesis's
-  operations (the kind of cascading failure from 2026-04-08) should fast-path
-  directly to the ego's mandatory items, potentially skipping the reflection
-  digest. The trigger: reflexes failed AND the condition is system-threatening.
-
-- **Anomaly detection quality:** Reflections currently run on cheaper models
-  (Haiku for light, Sonnet for deep). Are these capable enough to produce
-  genuinely surprising anomalies? Bad anomaly detection is worse than none.
-  Model advancement may help — Genesis should track models.md and swap in
-  better anomaly detectors as they become available at similar cost.
-
-- **Structured follow-ups:** The ego's `follow_ups` field is freeform text.
-  Should this be a typed list of "open threads" with metadata (when started,
-  what's been tried, why it matters)? This would let the context builder
-  match threads to new information automatically rather than hoping the LLM
-  makes the connection.
-
-- **Curiosity architecture:** LLMs given an empty canvas satisfice. They
-  need hooks to pull on. The reflection engine should surface anomalies and
-  open questions as curiosity fuel. The ego's compacted history provides
-  momentum (continuing threads across cycles). Tension and contradiction
-  spark better thinking than status reports.
-
-- **What to strip from EgoContextBuilder:**
-  - Health snapshot (provider status, latency, resilience state)
-  - Routine observations (handled at lower levels)
-  - Queue depths, session counts, operational metrics
-  - Anything reflexes or the infrastructure monitor can handle
-
-- **What to keep/add:**
-  - Compacted history (continuity across cycles)
-  - Follow-ups from previous cycles (the ego's own agenda)
-  - Mandatory escalations (filtered, critical only)
-  - Anomalies from reflections (curiosity fuel)
-  - User context (who it's serving)
-  - Session heartbeats (awareness of individual active sessions)
-
-- **Session heartbeat integration:** The `session_heartbeats` table provides
-  Layer 1 (mechanical, per-prompt) cross-session awareness. Each CC session
-  writes a heartbeat on every `UserPromptSubmit` with user summary, genesis
-  summary (from tool_observations.jsonl), and timestamp. The proactive memory
-  hook reads concurrent heartbeats and injects `[Concurrent]` tags. This works
-  independently of the ego — when the ego is wired, it can query heartbeats
-  for Layer 3 (periodic synthesis) awareness of what all sessions are doing.
-  Essential knowledge also surfaces active session count at generation time.
-
-- **Cross-session awareness layers:**
-  - **Layer 1 (mechanical, per-prompt):** Session heartbeats — write/read in
-    UserPromptSubmit hook, ~15ms overhead, always completes
-  - **Layer 2 (session state):** Essential knowledge — ego focus + active
-    session count, regenerated at SessionEnd
-  - **Layer 3 (ego synthesis, periodic):** Future — ego reads heartbeats and
-    synthesizes cross-session awareness during ego cycles
-  - **Layer 4 (persistent knowledge):** Memory store — durable cross-session
-    learnings stored via memory_store
-
-- **The 80/20 split:** Enforce architecturally (context budget — cap mandatory
-  items to 20% of context tokens) or via prompt (tell the ego to prioritize
-  curiosity)? Probably both.
-
-**Implementation sequence:** Strip the health dump first (simplest, immediate
-improvement). Add escalation filtering. Then build the anomaly pipeline from
-reflections. Structured follow-ups last.
-
----
-
-## 9. References
-
-### Individual Feature Specifications
-
-For implementation-level detail on each V4 feature, see:
-
-- `docs/plans/v4-meta-prompting-spec.md` -- 3-step protocol, DSPy optimization,
-  progressive disclosure
-- `docs/plans/v4-signal-drive-weight-adaptation-spec.md` -- Loop 9/10
-  algorithms, bounded self-adjustment, shadow mode
-- `docs/plans/v4-strategic-reflection-spec.md` -- MANAGER/DIRECTOR roles,
-  proposal lifecycle, activation criteria
-- `docs/plans/v4-expanded-outreach-spec.md` -- growth ramp, self-rating,
-  channel learning, governance
-- `docs/plans/v4-research-driven-features-spec.md` -- 14 capability items with
-  dependency chains
-- `docs/plans/v4-procedural-confidence-decay-spec.md` -- decay algorithm,
-  maturity gating, amnesia prevention
-
-### Cognitive Architecture
-
-- GWT Cognitive Architecture Design (internal spec, synthesized into this document) —
-  full GWT/LIDA design with measurability framework, migration plan, and
-  infrastructure requirements
-
-### Foundation Documents
-
-- `docs/architecture/genesis-v3-vision.md` -- core philosophy, four drives,
-  identity model
-- `docs/architecture/genesis-v3-autonomous-behavior-design.md` -- primary
-  design, loop taxonomy, philosophical foundations
-- `docs/architecture/genesis-v3-build-phases.md` -- safety-ordered build plan,
-  V4 activation model
+- [`README.md`](../../README.md), "Where it's headed": the public statement of
+  the roadmap this document details.
+- [`CURRENT.md`](CURRENT.md): what each subsystem is for and how mature it is.
+- [`genesis-v5-architecture.md`](genesis-v5-architecture.md): what follows V4.
+- [`genesis-v3-vision.md`](genesis-v3-vision.md): core philosophy, the four
+  drives, the identity model.
+- [`genesis-v3-autonomous-behavior-design.md`](genesis-v3-autonomous-behavior-design.md):
+  the primary V3 design and loop taxonomy.
 
 ### Research
 
@@ -874,8 +389,7 @@ For implementation-level detail on each V4 feature, see:
   University Press.
 - Franklin, S. et al. *LIDA: A Systems-level Architecture for Cognition,
   Emotion, and Learning.*
-- Ye et al. (2025). CogniPair: first computational GWT implementation for LLM
+- Ye et al. (2025). CogniPair: a computational GWT implementation for LLM
   agents.
 - *Evaluating GWT Markers in LLM Systems* (2026). Preprints.org.
 - Lambert, N. "Lossy Self-Improvement." Interconnects AI (2026).
-- Karpathy, A. *autoresearch* (2026). Triangular experiment loop.

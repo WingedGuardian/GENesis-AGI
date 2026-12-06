@@ -1,6 +1,6 @@
 # Genesis V5 Architecture
 
-**Status:** Designed | **Last updated:** 2026-03-25
+**Status:** Designed, scope revised | **Last updated:** 2026-12-06
 
 > V4 builds the nervous system. V5 teaches it to evolve.
 
@@ -28,10 +28,31 @@ Three capabilities define V5:
 
 1. **Autonomy Progression (L5-L7)** -- graduated trust for self-modification,
    from tuning parameters to proposing identity changes.
-2. **Hybrid Agent Protocol** -- when multi-agent coordination standards mature,
-   the ability to work with and delegate to other agent systems.
+2. **Source-code self-evolution** -- Genesis proposes and builds changes to its
+   own code through the same route human-written changes take (see below).
 3. **GWT Maturation** -- replacing V4's skeleton implementations with first-
    principles cognitive components informed by months of operational data.
+
+The Hybrid Agent Protocol, listed here in earlier versions, has been overtaken:
+see section 3.
+
+### Source-code self-evolution
+
+Genesis already builds much of itself through supervised Claude Code sessions.
+V5 lets it start that work on its own initiative, through the existing route
+and nothing new:
+
+1. An ego proposal scoped `develop` (the Genesis ego stamps every proposal as
+   operating the system or developing it).
+2. A build session in an isolated worktree, against a spec and an approved
+   plan.
+3. The same review gates every human-written change passes.
+4. Post-merge verification that the change does what it claimed.
+
+It unlocks per category through earned autonomy. The switch for it,
+`genesis_self_development_enabled` in `config/ego.yaml`, ships off. The A/B
+harness and the rollback ledger, which today are tools Genesis can use, become
+mandatory steps on this route.
 
 ### What V5 Requires
 
@@ -171,6 +192,16 @@ with independent level tracking.
 
 ## 3. Hybrid Agent Protocol
 
+> **Overtaken (2026-12-06).** This section is kept as the record of the
+> March 2026 evaluation. Since then Genesis has built an agent-to-agent (A2A)
+> peer layer of its own (`src/genesis/peers/`: enrolled peers, authenticated
+> asynchronous conversations, a cross-owner privacy mode), and Codex runs as an
+> external Genesis client. Coordination between Genesis instances, including
+> the A2A subsection below, is now a V3.x item built on that A2A layer, not a
+> V5 item. The provider-abstraction
+> question below stands on its own merits; the revisit criteria have not been
+> re-measured.
+
 ### The Current State
 
 Genesis runs on a subprocess invoker (`CCInvoker`) for Claude Code sessions.
@@ -248,7 +279,8 @@ clustering parameters.
 
 ### Learned SELECT Preference Model
 
-V4: Single CC session with structured prompt evaluates proposals.
+V4: Owner approval is the select step; proposals are presented in order of
+their proposal class's calibrated track record.
 
 V5: Learned preference model trained on proposal/outcome pairs. The system
 develops judgment about which proposals tend to succeed based on accumulated
@@ -258,12 +290,11 @@ Requires: Proposal/outcome pairs from V4 cycles to train on.
 
 ### Adaptive Cycle Cadence
 
-V4: Fixed cadence (light cycles every 5 minutes, full cycles every 15-30
-minutes).
+V4: Sensing on the 5-minute awareness tick; attention on the ego's cadence,
+which already backs off when idle.
 
-V5: Cadence adapts to activity. High-signal periods trigger faster cycles.
-Idle periods extend cadence to save compute. The cycle's own frequency becomes
-a tunable parameter.
+V5: The cycle's own frequency becomes a learned parameter, tuned from outcomes
+rather than set by rule.
 
 Requires: Frequency vs. quality data from V4 to determine optimal cadence
 ranges.
@@ -401,21 +432,11 @@ These hold across all V5 capabilities, regardless of earned autonomy level:
 
 ## 7. References
 
-### V5 Feature Specifications
-
-- `docs/plans/v5-autonomy-progression-spec.md` -- L5-L7 detailed design,
-  evidence requirements, regression triggers, context ceilings
-- `docs/plans/v5-hybrid-agent-protocol.md` -- ACP/SDK evaluation findings,
-  revisit criteria, architecture
-- `docs/plans/post-v5-horizon.md` -- embedding migration, browser automation,
-  visual workspace
-
 ### Cognitive Architecture
 
-- `docs/architecture/genesis-v4-architecture.md` (GWT sections) —
-  GWT/LIDA design, V4-to-V5 progression table, measurability framework
-- `docs/architecture/genesis-v4-architecture.md` -- V4 architecture,
-  LIDA cycle, six V4 features
+- `docs/architecture/genesis-v4-architecture.md` -- V4 architecture: the
+  GWT/LIDA cycle, the V4 items, and the six measurable markers
+- `README.md`, "Where it's headed" -- the public statement of the roadmap
 
 ### Foundation Documents
 
