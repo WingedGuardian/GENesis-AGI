@@ -1,6 +1,6 @@
 # Genesis V4 Architecture
 
-**Status:** Designed, scope revised | **Last updated:** 2026-12-06 | **Tracking:** #V4
+**Status:** Designed, scope revised | **Last updated:** 2026-12-06 | **Tracking:** #5402
 
 > V3 built the organs. V4 makes them one mind, and measures whether it worked.
 
