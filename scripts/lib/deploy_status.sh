@@ -45,6 +45,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/slot_exec.sh                  # run by cc-slot.sh to give each claude its own scope
     scripts/hooks/plan_doc.py             # imported by premise_gate.py
     scripts/hooks/plan_premise_gate.py    # imported by premise_gate.py
+    scripts/issue_labels.py               # imported by premise_gate.py
     scripts/lib/live_checkout.py          # run by dashboard/routes/updates.py before an update
     scripts/lib/managed_units.py          # run by dashboard/routes/updates.py for the update status card
     scripts/lib/update_state_guard.py     # loaded by dashboard/routes/updates.py for /apply and the progress poll, and by observability/snapshots/deploy_health.py

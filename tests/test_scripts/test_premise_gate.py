@@ -428,6 +428,7 @@ def _local_imports(path: Path, seen: set[Path]) -> set[Path]:
 def test_each_job_checks_out_every_file_the_script_needs() -> None:
     needed = {str(p.relative_to(_ROOT)) for p in _local_imports(_SCRIPT, set())}
     needed.add(".github/ISSUE_TEMPLATE/bug_report.yml")
+    needed.add("config/issue_labels.yaml")  # read by issue_labels.load, not imported
     for name, job in _workflow()["jobs"].items():
         checkout = next(
             s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
@@ -918,3 +919,112 @@ def test_an_expected_subheading_inside_the_summary_ends_the_count() -> None:
     at any depth, ends the summary."""
     body = "## Summary\n\n" + "y" * 100 + "\n\n### Expected output\n\n" + "x" * 220
     assert gate.summary_chars(body) == 100
+
+
+# -- rule 4: required kind / area / source / priority labels ----------------------
+
+_LABELS_NEW = "2026-12-06T00:00:00Z"
+_FULL = ["kind:gap", "area:memory", "source:session", "priority:normal"]
+_FLAG = "labels-missing"
+
+
+def _labelled(action="opened", *, labels=(), body=_COMPLETE, created=_LABELS_NEW, label=None,
+              user=None, association=None):
+    ev = _event(action, body, labels=labels, label=label, created=created)
+    if user:
+        ev["issue"]["user"] = {"type": user}
+    if association:
+        ev["issue"]["author_association"] = association
+    return ev
+
+
+def test_rule4_applies_from_the_label_epoch_only() -> None:
+    assert _FLAG in gate.decide(_labelled()).add
+    before = gate.decide(_labelled(created="2026-12-04T00:00:00Z"))
+    assert _FLAG not in before.add and not set(before.add) & {"kind:defect", "source:contributor"}
+
+
+def test_rule4_a_pre_epoch_issue_only_loses_a_stray_flag() -> None:
+    plan = gate.decide(_labelled(labels=[_FLAG], created="2026-12-01T00:00:00Z"))
+    assert _FLAG in plan.remove and _FLAG not in plan.add
+
+
+def test_rule4_a_complete_issue_gets_no_flag_and_loses_one() -> None:
+    assert _FLAG not in gate.decide(_labelled(labels=_FULL)).add
+    assert _FLAG in gate.decide(_labelled("edited", labels=[*_FULL, _FLAG])).remove
+
+
+def test_rule4_a_duplicate_axis_keeps_the_flag_and_derives_nothing() -> None:
+    plan = gate.decide(_labelled(labels=[*_FULL, "kind:defect", "bug"]))
+    assert _FLAG in plan.add and "kind:defect" not in plan.add
+
+
+def test_rule4_an_invalid_value_is_flagged() -> None:
+    plan = gate.decide(_labelled(labels=["kind:bug", *_FULL[1:], "bug"]))
+    assert _FLAG in plan.add and "kind:defect" not in plan.add
+
+
+def test_rule4_the_bug_form_and_the_bug_label_derive_defect() -> None:
+    rest = ["area:memory", "source:owner", "priority:low"]
+    assert "kind:defect" in gate.decide(_labelled(labels=[*rest, "bug"])).add
+    plan = gate.decide(_labelled(labels=rest, body=_bug_form_body()))
+    assert "kind:defect" in plan.add and _FLAG not in plan.add  # derivation completes it
+
+
+def test_rule4_an_outside_user_derives_contributor_and_a_bot_never_does() -> None:
+    rest = ["kind:gap", "area:memory", "priority:low"]
+    ext = gate.decide(_labelled(labels=rest, user="User", association="NONE"))
+    assert "source:contributor" in ext.add and _FLAG not in ext.add
+    bot = gate.decide(_labelled(labels=rest, user="Bot", association="NONE"))
+    assert "source:contributor" not in bot.add and _FLAG in bot.add
+    owner = gate.decide(_labelled(labels=rest, user="User", association="OWNER"))
+    assert "source:contributor" not in owner.add and _FLAG in owner.add
+
+
+@pytest.mark.parametrize("action", ["labeled", "unlabeled"])
+@pytest.mark.parametrize("name", ["kind:gap", "Area:memory", "source:owner", "priority:high"])
+def test_rule4_an_axis_label_event_runs_the_sync(action, name) -> None:
+    plan = gate.decide(_labelled(action, labels=["kind:gap"], label=name))
+    assert _FLAG in plan.add
+
+
+def test_rule4_an_unrelated_label_event_does_nothing() -> None:
+    assert gate.decide(_labelled("labeled", labels=[], label="help wanted")) == gate.Plan()
+
+
+def test_rule4_the_guard_path_never_touches_the_flag() -> None:
+    """The guard job is not serialized with the label job; a stale read there could
+    land a wrong flag, so only the label job syncs it."""
+    plan = gate.decide(_labelled("labeled", labels=["devin-ready"], label="devin-ready"))
+    assert _FLAG not in plan.add and _FLAG not in plan.remove
+    plan = gate.decide(_labelled("labeled", labels=["devin-ready", *_FULL, _FLAG],
+                                 label="devin-ready"))
+    assert _FLAG not in plan.remove
+
+
+def test_rule4_an_unreadable_label_file_skips_only_this_rule(monkeypatch, capsys) -> None:
+    def broken(*_a, **_k):
+        raise gate._labels.LabelConfigError("config/issue_labels.yaml: gone")
+
+    monkeypatch.setattr(gate._labels, "load", broken)
+    plan = gate.decide(_labelled(labels=[_FLAG]))
+    assert _FLAG not in plan.add and _FLAG not in plan.remove  # left as it was
+    assert "required-label check skipped" in capsys.readouterr().err
+
+
+def test_rule4_apply_creates_a_derived_label_and_the_flag_before_adding() -> None:
+    gh = _FakeGh()
+    assert gate.apply(gate.Plan(add=["kind:defect", _FLAG]), 9, gh) == 0
+    creates = [c[2] for c in gh.calls if c[:2] == ["label", "create"]]
+    assert creates == ["kind:defect", _FLAG]
+    color, description = gate._labels.load().defs["kind:defect"]
+    assert gh.calls[0] == ["label", "create", "kind:defect", "--color", color,
+                           "--description", description]
+    assert gh.calls[-1] == ["issue", "edit", "9", "--add-label", "kind:defect",
+                            "--add-label", _FLAG]
+
+
+def test_rule4_the_label_job_runs_on_every_axis_prefix() -> None:
+    cond = _workflow()["jobs"]["label"]["if"]
+    for axis in gate._labels.AXES:
+        assert f"startsWith(github.event.label.name, '{axis}:')" in cond, axis
