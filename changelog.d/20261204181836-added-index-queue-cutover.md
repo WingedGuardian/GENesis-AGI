@@ -1,0 +1,1 @@
+- Add a supervised indexing queue cutover that preserves queued work and publishes readiness for the compatible runner. Provider activation and production qualification remain separate.

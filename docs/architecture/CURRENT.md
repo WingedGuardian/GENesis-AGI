@@ -2301,7 +2301,8 @@ the shared banner is not an assertion about all concurrent sessions.
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
-  This wiring preserves negative readiness and does not activate indexing.
+  This wiring defers until protocol readiness and preserves the independent
+  provider admission gates.
   Scoped code-intelligence contribution verification against main70fa89bf5
   (2026-11-15; observer implementation belongs to this contribution): the runner's
   source-only queue-health observer retains a boot-local consecutive-busy clock,
@@ -2358,12 +2359,18 @@ the shared banner is not an assertion about all concurrent sessions.
   and raw import evidence; older writers refuse it. No ordinary command converts
   an existing queue (a rollback would strand it): on an older queue `write`
   spools in the schema-2 format and other commands exit 2, and a missing queue
-  is not created while an update runs. Only the strict cutover converts, and that
-  is not built yet. New scalar settlement uses
+  is not created while an update runs. Explicit `strict-cutover` uses the
+  initialization lock and the queue publication barrier for one transaction to
+  convert to schema 5, drain evidence and publish protocol-3 completion.
+  The supervised operator keeps the freeze holding both indexing locks.
+  New scalar settlement uses
   complete provider/protocol/sequence/nonce/repository context. `import-status`
   observes receipt totals without initialization or migration; `automatic-ready`
-  fences every automatic reconciliation/claim/launch until the later protocol
-  completes. There is no readiness setter. Behind that fence, the checked
+  fences automatic reconciliation/claim/launch until it validates the complete
+  record and readiness flag. Older captured readers refuse the positive flag.
+  Strict-cutover behavior was verified against main `bfbb464e8` on 2026-12-04.
+  This verification covers the queue, captured runner and settlement path.
+  After explicit completion, the checked
   consumer validates complete NUL list/claim/escalation acknowledgements and
   transport status, dispatches one provider from its authoritative typed claim and
   settles the complete context. Entrypoint and freeze repository normalization
@@ -2396,8 +2403,8 @@ the shared banner is not an assertion about all concurrent sessions.
   original ancestor chain. Collector read failures retain the affected physical
   hold without aborting unrelated reconciliation; publication failures propagate.
   Intent callback RuntimeError refuses child creation
-  with private diagnostics. Automatic readiness stays fenced; native kernel
-  and production acceptance remain unqualified. Synthetic fixtures do not
+  with private diagnostics. Strict cutover establishes protocol readiness;
+  native kernel and production acceptance remain separate. Synthetic fixtures do not
   establish native kernel or production acceptance.
   `scripts/lib/code_intel_source.py` provides explicit captured-source diagnostics
   and a finite assembly API: Python and shell buffers match one immutable Git

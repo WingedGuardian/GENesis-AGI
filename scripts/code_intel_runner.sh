@@ -193,22 +193,15 @@ elif [ ! -f "$ENTRYPOINT" ] || [ ! -f "$MARKER_PY" ]; then
     exit 75
 fi
 
-# Partial protocol upgrades may enqueue and expose status, but never reconcile,
-# claim, or launch automatically. Only the later strict cutover can enable this.
-# An incomplete protocol (the helper's dedicated status 10) is the expected
-# steady state until then, so it exits 0 like a busy tick. Any other status,
-# including 1 from a Python import crash or a failed log redirection, is a real
-# failure and exits 76 so the unit shows failed. This protocol has no ready
-# state yet, so status 0 is an anomaly too: it stops the tick rather than
-# proceeding, until the strict cutover defines what ready means. The helper's
-# per-tick JSON goes to /dev/null so the pause adds one log line per tick, not
-# two; its errors still reach the log.
+# The strict cutover publishes the complete protocol used for typed dispatch.
+# An incomplete or busy queue defers. Any other error (including a crashed
+# helper or failed redirection) stops the tick before reconciliation or claims.
 protocol_rc=0
 TICK_OUTCOME=error
 TICK_PHASE=readiness
 _marker automatic-ready > /dev/null 2>> "$LOG_FILE" || protocol_rc=$?
 case "$protocol_rc" in
-    0) _log "readiness helper reported ready, but this protocol has no ready state — stopping tick"; exit 76 ;;
+    0) ;;
     10) TICK_OUTCOME=nonbusy; _log "automatic queue protocol incomplete — deferring"; exit 0 ;;
     75) TICK_OUTCOME=busy; _log "queue busy at readiness — deferring"; exit 0 ;;
     *) _log "automatic queue protocol observation failed — stopping tick"; exit 76 ;;
@@ -375,8 +368,15 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
     _log "indexing $repo (tools=$provider mode=$run_mode)"
     TICK_PHASE=owner
     : > "$QUEUE_OUTPUT" || exit 76
-    if ! _ci_owner "$context" "$run_mode" "$HOME/.genesis/config/codebase-managed.json" \
-            > "$QUEUE_OUTPUT" 2>> "$LOG_FILE"; then
+    owner_rc=0
+    _ci_owner "$context" "$run_mode" "$HOME/.genesis/config/codebase-managed.json" \
+            > "$QUEUE_OUTPUT" 2>> "$LOG_FILE" || owner_rc=$?
+    if [ "$owner_rc" = 75 ] && [ ! -s "$QUEUE_OUTPUT" ]; then
+        TICK_OUTCOME=busy
+        _log "contention at owner or settlement — preserving durable state, deferring"
+        exit 0
+    fi
+    if [ "$owner_rc" != 0 ]; then
         _log "owner result unavailable — preserving durable outcome and stopping tick"
         exit 76
     fi
