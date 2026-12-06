@@ -149,6 +149,44 @@ The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
 
+**Skip floor (#5025).** A test that starts skipping does not turn the run red,
+so the required `skip-floor` job, which runs after `test`, compares the ids
+skipped or xfailed in the `test` job's junit report with those of a qualified
+main run (`scripts/ci/skip_floor.py`):
+
+- The base is a previous run's report, because pytest evaluates `skipif` at
+  setup and collecting the base tree shows no skips. It is the newest
+  first-parent commit at or before the one the change lands on whose CI push run
+  has a green `test` job, a `junit-test-report` artifact and, where it has a
+  retry ledger, `missing == 0`.
+- A new skip in a test file touched since that base is explained. Any other new
+  skip fails, unless a visible line `Skip-added: <test file or id>: <reason>`
+  names its file or id, in the PR body or in the message of a commit since the
+  base. A line excuses only what it names, one line per file. A squash merge
+  carries its PR's body, so a skip another PR already explained is not charged
+  to the next one. In the PR body, a line that names no test file and no skipped
+  id is refused; in another commit's message it is ignored with a notice.
+- On main, a run whose own skip floor went red never becomes a base, so a skip
+  nobody explained keeps main red until a commit explains it, flagged at every
+  merge by the merge gate's main-CI note. A PR run may use such a base, so a PR
+  is judged only on its own change and not on another merge's skip.
+- A line naming a file excuses every new skip in it, including one a later PR
+  adds while the base still predates that line.
+  A changed `conftest.py` above the file is named as the likely cause but
+  explains nothing, since `tests/conftest.py` covers the whole suite.
+- Tests no longer skipped are listed only. If no base run qualifies, or GitHub's
+  API cannot be read, the job warns and passes, and the summary says the skip
+  axis was not compared. A missing report when the tests ran is refused.
+
+After adding a `Skip-added:` line, re-run the `skip-floor` job alone (about a
+minute), not the suite.
+
+The weekly Python 3.14 workflow runs the same comparison against its own
+previous run, because its skip set differs from 3.12's by design. That base is
+the newest earlier 3.14 run whose test step finished, passed or failed, and
+whose own `Skip floor` step did not fail; only commit messages can carry the
+escape there.
+
 **Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
 pytest-rerunfailures, pinned beside xdist). The forced count outranks any
 `@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
@@ -593,8 +631,8 @@ They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
 and a floor of 262 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
-checks its actual head/base result. Ordinary skip-budget changes require observed
-skip identities; this workflow does not raise that budget automatically.
+checks its actual head/base result. The main suite has no skip budget for this
+workflow to raise: its skip floor compares skip ids (above, #5025).
 
 For a local run, use an already qualified isolated interpreter and the same
 strict test flag, then run the workflow's report check. Changing installed

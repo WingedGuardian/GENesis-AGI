@@ -68,10 +68,25 @@ be approved by someone other than its pusher closes that window without
 recreating the self-approval deadlock, because self-authored PRs merge through
 the admin bypass rather than through this rule.
 
-## What is required, and why exactly these four
+## What is required, and why exactly these five
 
-`test`, `leak-detector`, `lint`, `collected-floor` — all contexts of the `CI`
-workflow, matched by the check-run name exactly as the rollup reports it.
+`test`, `leak-detector`, `lint`, `collected-floor`, `skip-floor` — all contexts
+of the `CI` workflow, matched by the check-run name exactly as the rollup
+reports it.
+
+`skip-floor` joined in #5025 (owner ruling 2026-12-06). It carries the skip
+check that used to live inside `test` as a hand-kept `--ceiling` number, so, as
+with `collected-floor`, it is required from the same change. It needs `test`
+and reads that job's junit report, comparing skip ids with a qualified main
+run's (`scripts/ci/skip_floor.py`). Exit 1 is a new skip nothing explains;
+exit 2 is a window it could not resolve, a report it could not read, or no
+report although the tests ran. An unreadable GitHub API, or no qualified base run,
+is a warning and a pass (owner rulings). A deliberate skip clears it with a
+`Skip-added: <test file or id>: <reason>` line per file in the PR body and a
+re-run of this job alone. Apply the ruleset after #5025 merges, not before, for the reason
+given for `collected-floor` below; an open PR whose last CI run predates the
+merge then needs one fresh run. It is skipped on `workflow_dispatch` and
+`schedule`, so the dispatch residual below applies to it too.
 
 `collected-floor` joined in #3270 (owner ruling 2026-10-12). It carries the
 collected-count check that used to live inside `test` as a hand-kept

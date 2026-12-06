@@ -597,6 +597,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # skip-floor reads it: when the tests ran, a missing report is a wiring break.
+    outputs:
+      tests_outcome: ${{ steps.tests.outcome }}
     # CI is blocking — local full-suite runs are banned. See procedure
     # test_verification and CLAUDE.md "Targeted tests during development."
     #
@@ -742,7 +745,7 @@ jobs:
           # NEITHER the -rf list nor the FAILURES block, so -rf alone leaves
           # the collection-time breakages -- the ones hardest to read off a
           # truncated log -- named nowhere.
-          # Falsifier for a claim this workflow's dormancy guard rests on:
+          # Falsifier for a claim the skip axis rests on:
           # the fleet-door behavioural test needs a TERM to attach a tmux
           # client, and is believed to have skipped on CI because runners set
           # none. That was INFERRED, never measured -- the per-step `env:`
@@ -857,9 +860,9 @@ jobs:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
           GENESIS_ACTIVE_TEST_FILE: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.active_file || 'active-test.txt' }}
       # The junit report holds every traceback in full and was previously
-      # DISCARDED with the runner — the dormancy guard parsed it, then it
-      # died with the VM while the truncated log held ~44% of the run.
-      # !cancelled() matches the dormancy guard's reasoning below: always()
+      # DISCARDED with the runner — the skip guard parsed it, then it died
+      # with the VM while the truncated log held ~44% of the run. The
+      # skip-floor job now reads this artifact. !cancelled(), not always():
       # would also fire on a re-push cancellation and archive a half-written
       # report as though it described a finished run.
       - name: Preserve the test report
@@ -898,122 +901,138 @@ jobs:
           path: ${{ runner.temp }}/rerun-ledger.json
           if-no-files-found: ignore
           retention-days: 14
-      # A test that stops running is invisible: it makes the suite SMALLER,
-      # not red. Two axes, because dormancy moves both ways: a broken skipif
-      # RAISES the skip count, while a lost marker or a dropped directory
-      # LOWERS the collected count. This step guards the SKIP axis. The
-      # collected axis is the `collected-floor` job below, which compares the
-      # collected test ids against the commit the change lands on, so no
-      # hand-maintained number sits on this line any more (#2743).
-      - name: Suite dormancy guard
-        # NOT always(): that also fires on cancellation, and this workflow
-        # sets cancel-in-progress for every non-main ref — so a re-push
-        # would kill pytest mid-suite, leave no report, and the step would
-        # refuse with a cause that is not the cause.
-        if: ${{ !cancelled() }}
-        # The CEILING is the skip+xfail count measured on these runners. Raise
-        # it only in the commit that adds the skip, and count on the RUNNER from
-        # the junit report, never on a dev box: which optional tools are
-        # installed differs, so a local "N skipped" is the wrong denominator.
-        # Each raise was counted, not padded:
-        #   95   baseline, measured on the PR that shipped this guard (job
-        #        101515129147, head bbd11ad1).
-        #   99   FalkorDB store: four engine-gated tests skip wherever no
-        #        engine is provisioned, CI included.
-        #   102  wrapper-arity lock: three parametrisations skip because `doas`
-        #        and `uvx` are absent from the runner (and `time` is excluded,
-        #        a bash keyword), found by diffing the skip SETS of two junit
-        #        reports (main 8a465c7b1 against that branch).
-        #   104  branch leak scan (#2880): two workflow tests call ripgrep,
-        #        which this job does not install (the run at 3b14708f1
-        #        skipped 104).
-        #   124  native codex harness (#3075): test_codex_native.py's 20 cases
-        #        carry a module-wide skipif on GENESIS_CODEX_NATIVE_TESTS,
-        #        which CI never sets (native binaries are a separate opt-in).
-        # Before raising it to green, read each new skip's own message:
-        # raising the ceiling can CERTIFY a dormant test, and the ceiling
-        # cannot say which test skipped. The behavioural fleet-door and
-        # slot-door tests attach a real tmux client and take a RUNTIME skip
-        # if that fails, so read those first when the count rises.
-        # The collected-count floor that shared this line until #2743, and its
-        # ledger of hand counts, are in this file's git history.
-        # Hook-output property tests (#3187): four strict xfails, ceiling 124 -> 128.
-        # Codex budget native tests (test_codex_budget_native.py): 28 opt-in cases
-        # skipped unless GENESIS_CODEX_NATIVE_TESTS=1, ceiling 128 -> 156.
-        # Native validator-shell qualification (test_codex_validator_shell_native.py):
-        # 42 opt-in cases skipped unless GENESIS_CODEX_NATIVE_TESTS=1, ceiling 156 -> 198.
-        # Native validator-guard checks (test_codex_validator_guard.py): 18 opt-in
-        # cases skipped unless GENESIS_CODEX_NATIVE_TESTS=1, ceiling 198 -> 216.
-        # Native validator-patch checks (test_codex_validator_patch.py): 128 opt-in
-        # cases skipped unless GENESIS_CODEX_NATIVE_TESTS=1, ceiling 216 -> 344.
-        # Interactive adapter (#3577): runner job 120459349900 records 70
-        # "opt-in native qualification" skips. Two added reason-delivery cases
-        # share that module flag. Four legacy-anchor refusal/no-op controls
-        # bring the module to 76 new opt-ins, ceiling 344 -> 420.
-        # Shared quote native qualification (#3614) adds twelve opt-in cases,
-        # ceiling 420 -> 432. Confirm the exact new-head set in PR CI.
-        # Scanned comments: eight filer cases and one skill-discovery opt-in.
-        # Main ceiling 432 + 9 = 441; confirm exact identities in PR CI.
-        # Card-fill keyboard selection adds one playwright importorskip browser
-        # test that skips without the browser stack, 441 -> 442.
-        # Validator role: 72 role and 24 adapter-bridge opt-in cases, 442 -> 538.
-        # Validator writers: fourteen opt-in native cases, 538 -> 552.
-        # Native MCP client qualification (#3656): eleven installed-client and
-        # mocked-turn opt-in cases, measured on the PR's runner, 552 -> 563.
-        # Launcher discovery: two opt-in native cases; Git destinations: eighteen.
-        # Inherit the current runner ceiling and add exactly twenty identities.
-        # Compatibility qualification (#4126): fifteen contained-only cases,
-        # measured in run42514975072's JUnit; all fifteen pass in native CI.
-        # Native peer containment (#3575): five real-CLI cases that skip on a
-        # runner with no Claude binary (test_peer_native x4, test_contained_native
-        # x1), measured in run 42667838123 at 603 skipped, 598 -> 603.
-        # Main measured 602 at run 43169373201's base (the old ceiling had one
-        # point of slack). Two by-design identities since, measured in main run
-        # 43298721491 (8108fc9a1) at 604: test_shared_http_admission, skipped at
-        # collection on an unqualified stack (#4058/#4095), and
-        # test_live_closure::test_the_box_lock_and_basetemp_keep_their_real_home_locations,
-        # "no lock expected here (no install)" (#3719). 602 + 2 = 604.
-        # Atomic-write checker (#4436): one strict xfail recording the
-        # conditional-raise false clean, on top of main's 604: 604 -> 605.
-        # locate content search (#4418): two rg-only cases skip because this job
-        # does not install ripgrep (test_locate.py::
-        # test_a_secret_bearing_file_with_a_line_break_in_its_name_is_skipped
-        # [\n] and [\r], "rg not on PATH"), measured in run 43313729694's JUnit,
-        # 605 -> 607.
-        # Scrapling 0.5.1 (#4683): five [browser]-gated skips here,
-        # test_scrapling_contract.py::test_installed_scrapling_fetches_real_http
-        # [plain|html|private_redirect|brotli|error] ("requires the browser extra";
-        # this job installs none). They run in dependency-audit. Within the
-        # ceiling, no raise: main measured 591 at run 44079105066, + 5 = 596.
-        # Dream centrality (#4982): one opt-in native case,
-        # test_dream_centrality_native.py::test_capped_child_to_cache ("uses an
-        # actual systemd resource scope"; needs GENESIS_DREAM_NATIVE_E2E=1, which
-        # no CI job sets). The only id new between main runs 45284169203 (607)
-        # and 45291106068 (608), 607 -> 608.
-        # Relayed buy-block (#5023): 121 real-browser cases in
-        # test_browser_relay_purchase.py skip with "no Playwright Chromium" (this
-        # job installs no browser; #4635). Measured locally with pytest -rs under
-        # the same skip: 121 skipped for the file. 608 + 121 = 729, to be re-measured
-        # on this PR's own run.
-        # Native validator writers (#4973): two more opt-in CASES, the
-        # "inconclusive" and "failed" verdicts in test_validator_writers_native.py,
-        # each run for the cli and app clients and skipped without the native
-        # Codex stack: 2 x 2 = 4 more skips (its earlier PR run measured 612 on a
-        # 608 ceiling). 729 + 4 = 733.
-        # Relayed purchase tap (#5269): one real-browser case,
-        # test_browser_relay_ask.py::test_real_browser_deny_approve_and_a_second_click,
-        # skips with "playwright is not installed" (this job does not install it).
-        # Its PR run measured 734 on the 733 ceiling, every test passing. 733 + 1 = 734.
-        # Its shadow-root follow-up adds one more real-browser case,
-        # test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits,
-        # skipped the same way. 734 + 1 = 735.
-        # Launcher payload grammar oracle (#2997): its busybox and toybox rows in
-        # test_launcher_payload_grammar_oracle.py run the real program and skip
-        # where it is not installed. Its PR run measured 734 on main's 733, every
-        # test passing (one skip, so one of the two is absent here). 735 + 1 = 736.
+
+  skip-floor:
+    # A test that stops running is invisible: it makes the suite SMALLER, not
+    # red. Two axes, because dormancy moves both ways: a broken skipif RAISES
+    # the skip count, while a lost marker or a dropped directory LOWERS the
+    # collected count. This job guards the SKIP axis; `collected-floor` below
+    # guards the collected axis.
+    #
+    # It replaces the hand-kept skip CEILING (check_skip_ceiling.py --ceiling N
+    # in the test job, which every skip-adding PR edited and two such PRs always
+    # conflicted on, #5025). The ids the test job skipped are compared with a
+    # qualified main run's report; a new skip in a file the window did not touch
+    # fails unless a `Skip-added: <test file or id>: <reason>` line names it, in
+    # the PR body or in a commit message since the base. Rule, exits and measurements:
+    # scripts/ci/skip_floor.py.
+    #
+    # Its own job so the remedy is cheap: after adding the line, re-run THIS job
+    # (about a minute), not the 30-48 min suite. It reads the test job's report
+    # through the API (actions: read), newest artifact first.
+    #
+    # !cancelled(), not always(): a re-push cancels in-progress non-main runs.
+    # pull_request and push only: a scheduled or manual run has no change to judge.
+    needs: test
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the window
+        id: window
         env:
-          GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 736
+          # Passed via env, not interpolated into `run`.
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            # The checkout is GitHub's merge commit: parent 1 is the base tip,
+            # parent 2 the PR head (the collected-floor job's same check).
+            words="$(git rev-list --parents -n 1 HEAD | wc -w)"
+            if [[ "$words" != 3 ]]; then
+              echo "::error::skip-floor: expected a 2-parent merge commit, got $((words - 1)) parent(s)"
+              exit 2
+            fi
+            start="$(git rev-parse 'HEAD^1')"
+            # The PR's own commits are not squash messages; its body is read below.
+            last="$start"
+          else
+            if [[ -z "${PUSH_BEFORE_SHA:-}" || "$PUSH_BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
+               || ! git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "::error::skip-floor: the push's previous tip '${PUSH_BEFORE_SHA:-}' is not a readable commit"
+              exit 2
+            fi
+            start="$PUSH_BEFORE_SHA"
+            # A push's own squash message carries its PR's body.
+            last="$(git rev-parse HEAD)"
+          fi
+          echo "start=$start" >> "$GITHUB_OUTPUT"
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+      - name: Fetch this run's test report
+        id: head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          TESTS_OUTCOME: ${{ needs.test.outputs.tests_outcome }}
+        run: python3 scripts/ci/skip_floor.py run-report --repo "$REPO" --run-id "$RUN_ID" --tests-outcome "$TESTS_OUTCOME" --out "$RUNNER_TEMP/skip-floor-head.xml"
+      - name: Find the base report
+        id: base
+        if: ${{ steps.head.outputs.junit != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          START: ${{ steps.window.outputs.start }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # On main, a run whose own floor went red never seeds the base, so an
+          # unexplained skip keeps main red until a commit explains it. A PR is
+          # judged only on its own change, so it may use such a base.
+          green=()
+          if [[ "$EVENT_NAME" == "push" ]]; then green=(--require-green-floor); fi
+          python3 scripts/ci/skip_floor.py find-base --repo "$REPO" --start "$START" --out "$RUNNER_TEMP/skip-floor-base.xml" "${green[@]}"
+      - name: Read the PR body for a Skip-added line
+        id: body
+        if: ${{ github.event_name == 'pull_request' && steps.base.outputs.base != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Read live, not from the event: the remedy edits the body, then re-runs.
+          if gh pr view "$PR_NUMBER" --repo "$REPO" --json body -q .body > "$RUNNER_TEMP/skip-floor-body.txt"; then
+            echo "mode=file" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=unreadable" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Skip floor
+        env:
+          HEAD_JUNIT: ${{ steps.head.outputs.junit }}
+          NO_HEAD: ${{ steps.head.outputs.none }}
+          BASE_SHA: ${{ steps.base.outputs.base }}
+          BASE_JUNIT: ${{ steps.base.outputs.junit }}
+          NO_BASE: ${{ steps.base.outputs.none }}
+          LAST: ${{ steps.window.outputs.last }}
+          MODE: ${{ steps.body.outputs.mode }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HEAD_JUNIT" ]]; then
+            printf '## Skipped tests: NOT COMPARED\n\n%s.\n' "${NO_HEAD:-no report from the test job}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$BASE_SHA" ]]; then
+            exec python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --no-base "${NO_BASE:-no base report was found}"
+          fi
+          # -z: a non-ASCII path is otherwise C-quoted and matches no file.
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
+          git log -z --format='%H%n%B' "$BASE_SHA..$LAST" > "$RUNNER_TEMP/skip-floor-window.txt"
+          case "$MODE" in
+            file) body=(--body-file "$RUNNER_TEMP/skip-floor-body.txt") ;;
+            *)
+              # A push carries its PR body in its own squash message (the window);
+              # a PR run that did not read its body cannot say it has none.
+              if [[ "$EVENT_NAME" == "pull_request" ]]; then body=(--body-unreadable); else body=(--no-body); fi
+              ;;
+          esac
+          python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" "${body[@]}"
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

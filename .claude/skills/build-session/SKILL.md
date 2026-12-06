@@ -2588,10 +2588,14 @@ Standard open-source workflow: PRs go directly to the public repo.
   change makes: a failure you inherited from another PR or from main gets the
   owner's yes before you add it (#4471). A branch cut before #2743 that still edits the old
   `--min-collected` line resolves that conflict by taking main's side and
-  deleting its own floor paragraph. The `--ceiling` (skip count) still lives on
-  the dormancy-guard line: raise it only in the commit that adds the skip,
-  counted on the CI runner from the junit report, never locally (installed
-  tools differ, so local skip counts are the wrong denominator).
+  deleting its own floor paragraph. The skip axis has no number either (#5025):
+  the `skip-floor` job compares the ids skipped in your run with a qualified main
+  run's, and a new skip in a file your change did not touch fails. Make the skip
+  in the test's own file, or add a line `Skip-added: <test file or id>: <reason>`
+  per file to the PR body and re-run the `skip-floor` job alone (about a minute).
+  A changed `conftest.py` above it is named as the
+  likely cause but does not explain it. A branch cut before #5025 that edits the
+  old `--ceiling` line resolves that conflict by taking main's side.
 - **README is public-authoritative** — the public repo's `README.md` is
   hand-crafted and must NEVER be overwritten.
 - **Never edit `CHANGELOG.md` in an ordinary PR — add a `changelog.d/`

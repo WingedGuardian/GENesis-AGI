@@ -25,6 +25,10 @@ jobs:
     # so this job takes about two hours; 180 leaves room for its slowest
     # healthy run on 26.04.
     timeout-minutes: 180
+    # actions: read lets the skip floor download the previous run's report.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,12 +66,33 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
-      # A package that fails to import on 3.14 skips rather than fails, so a green run
-      # with its tests gone would read as clean. The ceiling is read from ci.yml, which
-      # raises it in the commit that adds a skip.
-      - name: Suite dormancy guard
-        if: ${{ !cancelled() }}
+      # A package that fails to import on 3.14 skips rather than fails, so a run with its
+      # tests gone would read as clean. This compares the ids skipped here with the
+      # previous run of THIS workflow (#5025): 3.14's skip set differs from 3.12's by
+      # design, so ci.yml's skip-floor base would flag every 3.14-only skip. The base is
+      # the newest earlier run whose test step finished, passed or failed: a failing test
+      # does not change what skipped. A new skip in a file no commit since then touched
+      # fails unless one of those commit messages names it: `Skip-added: <file or id>: <reason>`. It
+      # replaces a guard that read ci.yml's hand-kept skip ceiling, which is gone.
+      - name: Find the previous 3.14 run's report
+        id: skip_base
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 scripts/ci/skip_floor.py find-base --repo "$REPO" --workflow-file test-python-314.yml --exclude-run "$RUN_ID" --job test-python-314 --step "Run tests" --out "$RUNNER_TEMP/skip-floor-base.xml"
+      - name: Skip floor
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          BASE_SHA: ${{ steps.skip_base.outputs.base }}
+          BASE_JUNIT: ${{ steps.skip_base.outputs.junit }}
+          NO_BASE: ${{ steps.skip_base.outputs.none }}
         run: |
-          ceiling="$(sed -n 's/.*check_skip_ceiling\.py junit\.xml --ceiling \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml)"
-          [ -n "$ceiling" ] || { echo "could not read the skip ceiling from ci.yml"; exit 1; }
-          python scripts/check_skip_ceiling.py junit.xml --ceiling "$ceiling"
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" ]]; then
+            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}"
+          fi
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
+          git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
+          python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --no-body
