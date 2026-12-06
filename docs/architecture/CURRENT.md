@@ -2695,11 +2695,16 @@ modules: [ego, identity, deliberation]
 verified: 6b33f10fa 2026-12-05
 ```
 
-- **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
-  and Genesis ego (COO, Sonnet, profile `reflection`), sharing `EgoSession`
+- There are two Egos. The User Ego (CEO, Opus) uses the `ego_cycle_user`
+  MCP profile and the Genesis Ego (COO, Sonnet) uses `ego_cycle_genesis`.
+  Both share `EgoSession`
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- The two Ego cycle profiles expose `ego_cycle_recall` through a per-session
+  stdio server. The tool defaults to that Ego's journal and can explicitly
+  search both journals. It returns bounded results and includes cycle output
+  on request. The FTS5 index refers to the existing journal.
 - Continuous-window settings and storage are groundwork. Both Egos default to
   classic cycles. The window and turn tables hold lifecycle and usage, and
   continuous journal entries can point back to a window and turn. Existing

@@ -28,7 +28,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot"}
+_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot", "ego"}
 
 _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     "health": frozenset(
@@ -197,6 +197,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.host = "127.0.0.1"
     if args.external_client and args.server not in {"health", "memory"}:
         parser.error("External client profiles support only health and memory servers")
+    if args.server == "ego" and args.transport != "stdio":
+        parser.error("The Ego recall server supports stdio only")
     return args
 
 
@@ -716,6 +718,15 @@ def main(argv: list[str] | None = None) -> None:
         format="%(name)s %(levelname)s: %(message)s",
         stream=sys.stderr,  # MCP uses stdout for protocol; logs go to stderr
     )
+
+    if args.server == "ego":
+        if not is_genesis_enabled():
+            _run_disabled_stub({"transport": "stdio"})
+            return
+        from genesis.mcp.ego_recall import mcp
+
+        mcp.run(transport="stdio")
+        return
 
     # Load infrastructure URLs and provider API keys from secrets.env.
     # MCP servers need these to reach Ollama, Qdrant, and embedding APIs.

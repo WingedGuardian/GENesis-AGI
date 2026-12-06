@@ -104,7 +104,9 @@ class TestEgoInitWiring:
             mock_session_cls.assert_called_once()
             mcp_path = Path(mock_session_cls.call_args.kwargs["mcp_config_path"])
             assert mcp_path.is_relative_to(tmp_path)
-            assert set(json.loads(mcp_path.read_text())["mcpServers"]) == {"genesis-memory"}
+            servers = json.loads(mcp_path.read_text())["mcpServers"]
+            assert set(servers) == {"genesis-memory", "genesis-ego"}
+            assert servers["genesis-ego"]["env"]["GENESIS_EGO_SOURCE"] == "user_ego_cycle"
 
             # Cadence created and started
             mock_cadence_cls.assert_called_once()
