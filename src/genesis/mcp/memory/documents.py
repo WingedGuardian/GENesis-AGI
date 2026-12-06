@@ -6,8 +6,13 @@ on the genesis-memory FastMCP server.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from functools import partial
 from pathlib import Path
+
+from genesis.knowledge.file_sources import FileSourceError, check_file_origin
+from genesis.knowledge.manifest import ManifestManager
 
 from ..memory import mcp
 
@@ -29,6 +34,29 @@ def _get_tree_client():
     return _tree_client_cache
 
 
+def _cached_document(origin: Path) -> dict | None:
+    from genesis.knowledge.tree_index import load_tree_index
+
+    source = str(origin)
+    cached = load_tree_index(source)
+    if cached:
+        check_file_origin(ManifestManager(), source, origin, legacy_read=True)
+    return cached
+
+
+async def _index_document(client, origin: Path) -> tuple[str, dict]:
+    from genesis.knowledge.tree_index import VerifiedTreeInput, save_tree_index
+
+    source = str(origin)
+    manifest = ManifestManager()
+    await asyncio.to_thread(check_file_origin, manifest, source, origin)
+    claim = partial(check_file_origin, manifest, source, origin, reserve=True)
+    doc_id = await client.upload_document(source, verified=VerifiedTreeInput(origin, reserve=claim))
+    tree = await client.get_tree(doc_id)
+    save_tree_index(source, doc_id, tree)
+    return doc_id, tree
+
+
 @mcp.tool()
 async def document_index(path: str) -> dict:
     """Index a large document via PageIndex for tree-based querying.
@@ -48,8 +76,6 @@ async def document_index(path: str) -> dict:
     Args:
         path: Path to the PDF file.
     """
-    from genesis.knowledge.tree_index import load_tree_index, save_tree_index
-
     resolved = Path(path).expanduser().resolve()
     if not resolved.exists():
         return {"error": f"File not found: {path}"}
@@ -57,7 +83,10 @@ async def document_index(path: str) -> dict:
         return {"error": "Only PDF files are supported for tree indexing"}
 
     # Check cache first
-    cached = load_tree_index(str(resolved))
+    try:
+        cached = await asyncio.to_thread(_cached_document, resolved)
+    except FileSourceError as exc:
+        return {"error": str(exc)}
     if cached:
         return {
             "doc_id": cached["doc_id"],
@@ -72,15 +101,15 @@ async def document_index(path: str) -> dict:
         return {"error": "PageIndex not configured — set API_KEY_PAGEINDEX"}
 
     try:
-        doc_id = await client.upload_document(str(resolved))
-        tree = await client.get_tree(doc_id)
-        save_tree_index(str(resolved), doc_id, tree)
+        doc_id, tree = await _index_document(client, resolved)
         return {
             "doc_id": doc_id,
             "source": str(resolved),
             "tree_summary": _summarize_tree(tree),
             "status": "indexed",
         }
+    except FileSourceError as exc:
+        return {"error": str(exc)}
     except Exception as exc:
         logger.error("document_index failed for %s: %s", path, exc)
         return {"error": str(exc)}
@@ -102,8 +131,6 @@ async def document_query(
         question: The question to ask about the document.
         path_or_doc_id: A file path or a PageIndex doc_id (starts with 'pi-').
     """
-    from genesis.knowledge.tree_index import load_tree_index, save_tree_index
-
     client = _get_tree_client()
     if client is None:
         return {"error": "PageIndex not configured — set API_KEY_PAGEINDEX"}
@@ -114,7 +141,10 @@ async def document_query(
         doc_id = path_or_doc_id
     else:
         resolved = Path(path_or_doc_id).expanduser().resolve()
-        cached = load_tree_index(str(resolved))
+        try:
+            cached = await asyncio.to_thread(_cached_document, resolved)
+        except FileSourceError as exc:
+            return {"error": str(exc)}
         if cached:
             doc_id = cached["doc_id"]
         elif resolved.exists():
@@ -122,9 +152,9 @@ async def document_query(
                 return {"error": "Only PDF files are supported for tree indexing"}
             # Auto-index
             try:
-                doc_id = await client.upload_document(str(resolved))
-                tree = await client.get_tree(doc_id)
-                save_tree_index(str(resolved), doc_id, tree)
+                doc_id, _ = await _index_document(client, resolved)
+            except FileSourceError as exc:
+                return {"error": str(exc)}
             except Exception as exc:
                 return {"error": f"Auto-indexing failed: {exc}"}
         else:

@@ -13,13 +13,15 @@ import hashlib
 import json
 import logging
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
+from genesis.knowledge.file_sources import FileSourceError, check_file_origin
 from genesis.knowledge.manifest import ManifestManager
-from genesis.knowledge.processors.base import ProcessedContent
+from genesis.knowledge.processors.base import ContentProcessor, ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
+from genesis.knowledge.tree_index import TreeIndexInputUnavailable, VerifiedTreeInput
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,37 @@ class _CommittedBatchCloseError(Exception):
         self.unit_ids = list(unit_ids)
 
 
+def _restore_file_presentation(content: ProcessedContent, read_source: str, origin: Path) -> ProcessedContent:
+    read_path = Path(read_source)
+    metadata = dict(content.metadata)
+    for key, actual, supplied in [
+        ("filename", origin.name, read_path.name), ("extension", origin.suffix, read_path.suffix),
+    ]:
+        if metadata.get(key) == actual:
+            metadata[key] = supplied
+    source_path = read_source if content.source_path == str(origin) else content.source_path
+    return replace(content, source_path=source_path, metadata=metadata)
+
+
+def _resolve_file_input(path: Path) -> tuple[Path, OSError | None]:
+    try:
+        return path.resolve(strict=True), None
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # A missing path can match an established origin for cache fallback.
+        # The approximate resolution is never used as a processor input.
+        return path.resolve(), exc
+
+
+def _claim_extracted_file(manifest: ManifestManager, source: str, origin: Path) -> None:
+    try:
+        current = origin.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise FileSourceError("File origin could not be resolved.") from None
+    if current != origin:
+        raise FileSourceError("File origin changed while reading the source.")
+    check_file_origin(manifest, source, origin, reserve=True)
+
+
 class KnowledgeOrchestrator:
     """Orchestrate the full knowledge ingestion pipeline."""
 
@@ -85,8 +118,10 @@ class KnowledgeOrchestrator:
         purpose: list[str] | None = None,
         user_context: str | None = None,
         on_chunk_done: typing.Callable | None = None,
+        read_path: str | None = None,
     ) -> IngestResult:
-        """Ingest a single source (file path or URL) into the knowledge base."""
+        """Ingest source identity, optionally reading its file from read_path."""
+        read_source = source if read_path is None else read_path
         # NB: dedup is content-hash based and runs AFTER extraction (the
         # "content-hash dedup gate" below). The old source-identity gate that lived
         # here was removed so a re-ingest with CHANGED content re-distills instead
@@ -102,33 +137,12 @@ class KnowledgeOrchestrator:
                 error=f"No processor found for source: {source}",
             )
 
-        # 3. Process
         try:
-            content = await processor.process(source)
-        except Exception as exc:
-            # Regression guard for the content-hash gate move: every re-ingest now
-            # runs the processor BEFORE any dedup check. If a previously-cached
-            # source is now unreachable, serve its cached units instead of failing
-            # (strictly better than pre-move, which also served cache in this case).
-            if self._manifest.has_source(source):
-                logger.warning(
-                    "Re-ingest of %s failed extraction (%s) — serving cached units",
-                    source,
-                    exc,
-                )
-                return IngestResult(
-                    source=source,
-                    source_type="cached",
-                    units_created=0,
-                    unit_ids=self._manifest.get_units_for_source(source),
-                    quality_flags=["duplicate_source", "source_unreachable_served_cache"],
-                )
-            return IngestResult(
-                source=source,
-                source_type="error",
-                units_created=0,
-                error=f"Processing failed: {exc}",
-            )
+            content, origin = await self._prepare_ingest_input(source, read_path, processor)
+        except FileSourceError as exc:
+            return IngestResult(source, "error", 0, error=str(exc))
+        if isinstance(content, IngestResult):
+            return content
 
         if not content.text.strip():
             return IngestResult(
@@ -174,19 +188,11 @@ class KnowledgeOrchestrator:
 
         # 3b. Kick off tree indexing in parallel (if applicable)
         tree_task: asyncio.Task | None = None
-        source_resolved = None
-        if not source.startswith(("http://", "https://")):
-            candidate = Path(source).resolve()
-            # Path traversal guard: only allow files under $HOME
-            home = Path.home().resolve()
-            if candidate.is_relative_to(home):
-                source_resolved = candidate
         should_tree_index = (
             self._tree_index is not None
+            and not source.startswith(("http://", "https://"))
             and content.source_type == "pdf"
             and content.metadata.get("page_count", 0) >= self._tree_index_threshold
-            and source_resolved is not None
-            and source_resolved.exists()
         )
         if should_tree_index:
             # Bare create_task BY DESIGN (reflex A4 sweep, 2026-07-21): this
@@ -194,7 +200,7 @@ class KnowledgeOrchestrator:
             # cancelled+awaited on every error path, so exceptions propagate
             # to the caller — tracked_task would double-report them.
             tree_task = asyncio.create_task(
-                self._tree_index_source(source),
+                self._tree_index_source(source, read_path=read_source, origin=origin),
                 name=f"tree-index-{Path(source).name}",
             )
 
@@ -210,9 +216,8 @@ class KnowledgeOrchestrator:
 
             # 5. Optionally save original
             original_path = None
-            source_path = Path(source)
-            if source_path.exists():
-                original_path = self._manifest.save_original(source, source_path)
+            if origin is not None:
+                original_path = self._manifest.save_original(source, origin, suffix=Path(read_source).suffix)
 
             # 6. Distill
             units = await self._distillation.distill(
@@ -241,10 +246,8 @@ class KnowledgeOrchestrator:
                 content_hash=content_hash,
             )
             # Still collect tree result if started
-            tree_doc_id = await self._collect_tree_result(tree_task, source)
             flags = ["no_units_extracted"]
-            if tree_task is not None and tree_doc_id is None:
-                flags.append("tree_index_failed")
+            tree_doc_id = await self._collect_tree_result(tree_task, source, flags)
             return IngestResult(
                 source=source,
                 source_type=content.source_type,
@@ -320,9 +323,7 @@ class KnowledgeOrchestrator:
             quality_flags.append("thin_extraction")
 
         # 9. Collect tree indexing result (if started)
-        tree_doc_id = await self._collect_tree_result(tree_task, source)
-        if tree_task is not None and tree_doc_id is None:
-            quality_flags.append("tree_index_failed")
+        tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)
 
         return IngestResult(
             source=source,
@@ -333,6 +334,44 @@ class KnowledgeOrchestrator:
             tree_index_doc_id=tree_doc_id,
         )
 
+    async def _prepare_ingest_input(
+        self, source: str, read_path: str | None, processor: ContentProcessor,
+    ) -> tuple[ProcessedContent | IngestResult, Path | None]:
+        read_source = source if read_path is None else read_path
+        origin = None
+        unavailable = None
+        if read_path is not None or self._registry.get_url_processor(source) is None:
+            try:
+                origin, unavailable = await asyncio.to_thread(_resolve_file_input, Path(read_source))
+            except (OSError, RuntimeError, ValueError):
+                raise FileSourceError("File origin could not be resolved.") from None
+            await asyncio.to_thread(check_file_origin, self._manifest, source, origin)
+        try:
+            if unavailable is not None:
+                raise unavailable
+            content = await processor.process(str(origin) if origin is not None else read_source)
+        except Exception as exc:
+            return await self._failed_extraction(source, origin, exc), origin
+        if origin is not None:
+            content = _restore_file_presentation(content, read_source, origin)
+            if content.text.strip():
+                await asyncio.to_thread(_claim_extracted_file, self._manifest, source, origin)
+        if read_path is not None:
+            content = replace(content, source_path=source)
+        return content, origin
+
+    async def _failed_extraction(self, source: str, origin: Path | None, exc: Exception) -> IngestResult:
+        if not self._manifest.has_source(source):
+            return IngestResult(source, "error", 0, error=f"Processing failed: {exc}")
+        if origin is not None:
+            # A contender may have claimed the key while extraction was active.
+            await asyncio.to_thread(check_file_origin, self._manifest, source, origin)
+        logger.warning("Re-ingest of %s failed extraction (%s) — serving cached units", source, exc)
+        return IngestResult(
+            source, "cached", 0, unit_ids=self._manifest.get_units_for_source(source),
+            quality_flags=["duplicate_source", "source_unreachable_served_cache"],
+        )
+
     async def ingest_batch(
         self,
         directory: str,
@@ -341,9 +380,10 @@ class KnowledgeOrchestrator:
         domain: str = "auto",
         purpose: list[str] | None = None,
         extensions: list[str] | None = None,
+        read_directory: str | None = None,
     ) -> list[IngestResult]:
-        """Batch-ingest all supported files from a directory."""
-        dir_path = Path(directory)
+        """Ingest directory identities, optionally reading a separate location."""
+        dir_path = Path(directory if read_directory is None else read_directory)
         if not dir_path.is_dir():
             return [
                 IngestResult(
@@ -367,10 +407,11 @@ class KnowledgeOrchestrator:
                 continue
 
             result = await self.ingest_source(
-                str(file_path),
+                str(file_path) if read_directory is None else str(Path(directory) / file_path.relative_to(dir_path)),
                 project_type=project_type,
                 domain=domain,
                 purpose=purpose,
+                **({"read_path": str(file_path)} if read_directory is not None else {}),
             )
             results.append(result)
 
@@ -380,6 +421,7 @@ class KnowledgeOrchestrator:
         self,
         tree_task: asyncio.Task | None,
         source: str,
+        flags: list[str],
     ) -> str | None:
         """Await a tree indexing task and update manifest on success.
 
@@ -391,23 +433,30 @@ class KnowledgeOrchestrator:
             doc_id = await tree_task
             if doc_id:
                 self._manifest.add_tree_index(source, doc_id=doc_id)
-            return doc_id
+        except TreeIndexInputUnavailable:
+            return None
         except Exception as exc:
             logger.warning(
                 "Tree indexing failed for %s (non-blocking): %s",
                 source,
                 exc,
             )
-            return None
+        else:
+            if doc_id is not None:
+                return doc_id
+        flags.append("tree_index_failed")
+        return None
 
-    async def _tree_index_source(self, source: str) -> str | None:
+    async def _tree_index_source(self, source: str, *, read_path: str, origin: Path | None) -> str | None:
         """Upload a document to PageIndex and save the tree index.
 
         Returns the doc_id on success, None on failure.
         """
         from genesis.knowledge.tree_index import save_tree_index
 
-        doc_id = await self._tree_index.upload_document(source)
+        doc_id = await self._tree_index.upload_document(
+            read_path, verified=VerifiedTreeInput(origin, require_home=True),
+        )
         tree = await self._tree_index.get_tree(doc_id)
         save_tree_index(source, doc_id, tree)
         logger.info("Tree index built for %s (doc_id=%s)", source, doc_id)
