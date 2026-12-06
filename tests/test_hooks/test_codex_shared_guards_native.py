@@ -1,16 +1,21 @@
 """Exercise the ordinary project hook through a native Codex session."""
 
+import asyncio
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from tests.conftest import private_module
 from tests.test_hooks.native_codex import (
     configure,
     fixture_provider,
@@ -20,7 +25,6 @@ from tests.test_hooks.native_codex import (
 from tests.test_hooks.test_codex_native import native_binaries as shared_binaries  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.skipif(os.getenv("GENESIS_CODEX_NATIVE_TESTS") != "1", reason="native integration")
 
 
 def fixture_action(root, case):
@@ -112,6 +116,8 @@ def configure_project(root, env, case):
     if case == "outer-timeout":
         declaration["timeout"] = 1
         (primary / "scripts/codex_shared_guards.py").write_text("import time\ntime.sleep(3)\n")
+    elif case == "import-failure":
+        (primary / "scripts/review_state.py").write_text("raise ImportError('fixture dependency failure')\n")
     project = primary / ".codex"
     project.mkdir()
     (project / "config.toml").write_text(
@@ -131,13 +137,14 @@ def configure_project(root, env, case):
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
+@pytest.mark.skipif(os.getenv("GENESIS_CODEX_NATIVE_TESTS") != "1", reason="native integration")
 @pytest.mark.parametrize("case,reason", [
     ("ordinary", None), ("destructive", "reset --hard"), ("secret", "GENESIS CREDENTIALS"),
     ("secret-opt-out", None), ("secret-dispatched", "Genesis-dispatched"),
     ("secret-linked", "GENESIS CREDENTIALS"), ("secret-external-metadata", "GENESIS CREDENTIALS"),
     ("git-override", "Git selection overrides"), ("force-origin", "Force push to origin"),
     ("tracked-patch", "BLOCKED"), ("scratch-patch", None), ("mixed-move", "BLOCKED"),
-    ("outer-timeout", "timed out"),
+    ("outer-timeout", "timed out"), ("import-failure", "Shared Genesis guard could not load its dependencies"),
 ])
 def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
     binaries, versions = request.getfixturevalue("shared_binaries")
@@ -159,3 +166,20 @@ def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
         assert (tmp_path / "workspace/tracked.txt").read_text() == "original\n"
     if reason is not None:
         assert reason in json.dumps(events)
+
+
+@pytest.mark.parametrize("pid", [1, 12345])
+def test_guard_cleanup_only_signals_a_valid_process_group(tmp_path, monkeypatch, pid):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    guards = private_module("shared_guard_cleanup", ROOT / "scripts/codex_shared_guards.py")
+    child = SimpleNamespace(pid=pid, returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+    monkeypatch.setattr(guards.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+    kill_group = Mock()
+    monkeypatch.setattr(guards, "os", SimpleNamespace(environ={}, killpg=kill_group))
+
+    asyncio.run(guards.run_guard(["fixture"], {"cwd": str(tmp_path)}, timeout=1))
+
+    if pid > 1:
+        kill_group.assert_called_once_with(pid, signal.SIGKILL)
+    else:
+        kill_group.assert_not_called()

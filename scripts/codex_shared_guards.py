@@ -15,11 +15,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts/hooks"))
-from codex_validator_adapter import INLINE_BASH_SAFETY, child_result, load_json  # noqa: E402
-from codex_validator_guard import MAX_PAYLOAD_BYTES, Refused  # noqa: E402
-from codex_validator_patch import patch_targets  # noqa: E402
-from review_state import GIT_ENV_UNSET  # noqa: E402
-from shell_parse import mentions  # noqa: E402
+try:
+    from codex_validator_adapter import INLINE_BASH_SAFETY, child_result, load_json
+    from codex_validator_guard import MAX_PAYLOAD_BYTES, Refused
+    from codex_validator_patch import patch_targets
+    from review_state import GIT_ENV_UNSET
+    from shell_parse import mentions
+except Exception as exc:
+    print(f"BLOCKED: Shared Genesis guard could not load its dependencies ({type(exc).__name__}).", file=sys.stderr)
+    raise SystemExit(2) from None
 
 # Use the shared Claude hook budgets with additional startup time for the
 # secrets guard's unattended observation write. Leave time for cleanup before
@@ -103,8 +107,10 @@ async def run_guard(argv: list[str], payload: dict, timeout: int) -> str:
         raise Refused(f"Shared Genesis guard {name} timed out. Stop and raise this with the owner.") from None
     finally:
         if child is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGKILL)
+            pgid = child.pid
+            if pgid > 1:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(pgid, signal.SIGKILL)
             if communication is None:
                 await child.wait()
             else:
