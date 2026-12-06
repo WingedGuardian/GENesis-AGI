@@ -125,7 +125,9 @@ some other place; a
 worktree or branch that no longer exists
 reads as named by nothing, except a reaped worktree under the main tree, which with a
 checkout unties even when it was this branch's own earlier worktree. A word-like branch or
-worktree name (`follow-up`) is tied by the word in a prompt.
+worktree name (`follow-up`) is tied by the word in a prompt. An unknown base branch turns
+the other-branch half off, so only a worktree path unties. Another worktree's bare name (no
+`/`) is not read as naming it.
 """
 
 from __future__ import annotations
@@ -170,8 +172,10 @@ try:
         _branch_is_distinctive,
         _branch_named,
         _is_inside,
+        _path_words,
         _prompt_words,
         _worktree_named,
+        names_this_worktree,
         others_from,
         parse_refs,
         parse_worktrees,
@@ -662,7 +666,13 @@ def spec_check_state(
             try:
                 here = bool(
                     (head and _branch_is_distinctive(head) and _branch_named(words, head, remotes))
-                    or (checkout and worktree and _worktree_named(words, checkout, worktree))
+                    or (
+                        checkout
+                        and worktree
+                        and names_this_worktree(
+                            words, _path_words(prompt), checkout, worktree, others
+                        )
+                    )
                 )
             except (ValueError, TypeError, OSError, LookupError, AttributeError):
                 # As `tie`: an error reads as not naming this branch, so the record is still

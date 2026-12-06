@@ -217,3 +217,79 @@ def test_the_moved_helpers_keep_their_contract():
     assert not t._branch_named({"archive/feat/x"}, "feat/x", REMOTES)
     assert t._worktree_named({"worktrees/this-work/a.py"}, THIS, "this-work")
     assert t._is_inside(f"{THIS}/a", THIS) and not t._is_inside(f"{THIS}-2", THIS)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "/repo//.claude/worktrees/this-work/a.py",
+        "/repo/.claude/worktrees/./this-work/a.py",
+        f"{OTHER}/../this-work/a.py",
+        "./.claude/worktrees/./this-work/a.py",
+    ],
+)
+def test_this_checkout_spelled_any_way_ties_a_third_branch_run(spelling):
+    """CodeRabbit 4814018579/4814018603 (AM-3): today's tie reads a path naming this
+    worktree normalised, as `_owner` does, so a run recorded on a third branch counts."""
+    assert _tie(f"Review {spelling} please.", recorded="feat/third") == (True, True)
+
+
+def test_a_dot_dot_path_out_of_this_checkout_still_does_not_clear():
+    assert _tie(f"Review {THIS}/../other-work/a.py please.")[1] is False
+
+
+TEAM = frozenset({"origin", "team/upstream"})
+
+
+def test_a_remote_whose_name_has_a_slash_lists_its_branches():
+    """CodeRabbit 4814018589: `team/upstream` is one remote, not `team`."""
+    refs = "refs/remotes/team/upstream/release/fix\nrefs/remotes/team/other\n"
+    assert t.parse_refs(refs, TEAM) == {"release/fix"}
+    assert t.parse_refs("refs/remotes/origin/release/fix", TEAM) == {"release/fix"}
+
+
+def test_a_branch_under_a_slashed_remote_is_another_branch():
+    first = {"gitBranch": "feat/x", "cwd": "/elsewhere"}
+    main, linked = t.parse_worktrees(LISTING)
+    for refs in ("refs/remotes/team/upstream/release/fix", "refs/remotes/origin/release/fix"):
+        others = t.Others(main, linked, t.parse_refs(refs, TEAM))
+        for prompt in ("Review team/upstream/release/fix.", "Review origin/release/fix."):
+            got = t.tie(first, prompt, "feat/x", THIS, "this-work", TEAM, "main", others)
+            assert got == (True, False), (refs, prompt)
+
+
+def _spaced(prompt, checkout=THIS, recorded="feat/x"):
+    main, linked = t.parse_worktrees(LISTING)
+    linked = {**linked, "/srv/wt/other work": False, checkout: False}
+    others = t.Others(main, linked, t.parse_refs(REFS, REMOTES))
+    first = {"gitBranch": recorded, "cwd": "/elsewhere"}
+    worktree = checkout.rsplit("/", 1)[-1]
+    return t.tie(first, prompt, "feat/x", checkout, worktree, REMOTES, "main", others)
+
+
+def test_a_backticked_path_with_a_space_is_read_whole():
+    """CodeRabbit 4814018592: a backtick span is one candidate path, in prompt order."""
+    assert _spaced(f"Review `/srv/wt/other work/a.py`, then `{THIS}/b.py`.") == (True, False)
+    assert _spaced(f"Review `{THIS}/b.py`, then `/srv/wt/other work/a.py`.") == (True, True)
+
+
+def test_a_backtick_span_of_two_paths_is_not_read_as_one():
+    """A span holding a space and then a second path is two paths, not one: read whole,
+    its `/..` would walk another worktree's path into this checkout."""
+    prompt = f"Review `{OTHER}/a.py /../../this-work/b.py` please."
+    assert _tie(prompt, recorded="feat/third") == _tie(
+        prompt.replace("`", ""), recorded="feat/third"
+    )
+    assert _tie(prompt, recorded="feat/third") == (False, False)
+
+
+def test_this_checkout_with_a_space_in_backticks_ties():
+    spaced = "/repo/.claude/worktrees/this work"
+    prompt = f"Review `{spaced}/a.py` please."
+    assert _spaced(prompt, checkout=spaced, recorded="feat/third") == (True, True)
+
+
+def test_a_reaped_worktree_named_like_a_checkout_outside_the_root_is_another():
+    """CodeRabbit 4814018595 (AM-4): the full path decides, not the directory name."""
+    prompt = "Review /repo/.claude/worktrees/gate-work/a.py please."
+    assert _tie(prompt, checkout="/tmp/worktrees/gate-work") == (True, False)

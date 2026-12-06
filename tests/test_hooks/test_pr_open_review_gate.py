@@ -2580,6 +2580,28 @@ class TestUntiedRunsHoldButNeverClear:
         assert done.returncode == 2 and "could not read the PR body" in done.stderr, done.stderr
 
 
+def test_a_clean_naming_this_worktree_with_a_double_slash_clears_a_contradiction(box):
+    """CodeRabbit 4814018579 (AM-3): `here` reads this worktree's path normalised."""
+    spelled = str(box.wt).replace("/worktrees/", "//worktrees/")
+    _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+    _agent(box, prompt=f"Review {spelled}/a.py. " + NAMED, text=CLEAN_X, name="agent-a2")
+    _ended(box, "agent-a1", 1_000_000)
+    _ended(box, "agent-a2", 1_000_001)
+    done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_clean_naming_this_worktree_through_dot_dot_clears_a_contradiction(box):
+    """The gate's own `here` reads a `..` path whole (`_path_words`), not split at `..`."""
+    spelled = f"{box.wt.parent}/other-x/../{box.wt.name}"
+    _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+    _agent(box, prompt=f"Review {spelled}/a.py. " + NAMED, text=CLEAN_X, name="agent-a2")
+    _ended(box, "agent-a1", 1_000_000)
+    _ended(box, "agent-a2", 1_000_001)
+    done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+    assert done.returncode == 0, done.stderr
+
+
 def test_an_error_in_the_branch_naming_check_keeps_the_runs_contradiction(box, monkeypatch):
     """The `here` reading must not raise past the record: that would drop its CONTRADICTS."""
     gate = private_module("pr_open_review_gate_here_error", HOOK)

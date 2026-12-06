@@ -26,6 +26,8 @@ from typing import NamedTuple
 _WORD_BREAK = re.compile(r"[\s`'\"(),;<>\[\]{}=|*]+")
 _RANGE = re.compile(r"\.{2,3}")
 _REV_SUFFIX = re.compile(r"[~^]")
+_BACKTICK_SPAN = re.compile(r"`([^`\n]+)`")
+_SECOND_PATH = re.compile(r"\s[/~]")
 
 
 class Others(NamedTuple):
@@ -94,6 +96,12 @@ def parse_worktrees(text: str) -> tuple[str, dict[str, bool]] | None:
     return paths[0], linked
 
 
+def _under_remotes(ref: str, remotes: frozenset[str]) -> list[str]:
+    """The rest of ``ref`` after each listed remote ``r`` it starts with as ``r/``. A
+    remote's name may hold a `/` (`team/upstream`), so every match counts, not the first."""
+    return [ref[len(r) + 1 :] for r in remotes if ref.startswith(f"{r}/") and len(ref) > len(r) + 1]
+
+
 def parse_refs(text: str, remotes: frozenset[str]) -> frozenset[str]:
     """Branch names from ``git for-each-ref`` refnames: ``refs/heads/<b>``, and
     ``refs/remotes/<r>/<b>`` for a listed remote ``r``. Other refs never name a branch."""
@@ -102,9 +110,8 @@ def parse_refs(text: str, remotes: frozenset[str]) -> frozenset[str]:
         if ref.startswith("refs/heads/"):
             names.add(ref.removeprefix("refs/heads/"))
         elif ref.startswith("refs/remotes/"):
-            remote, _, name = ref.removeprefix("refs/remotes/").partition("/")
-            if remote in remotes and name and name != "HEAD":
-                names.add(name)
+            rests = _under_remotes(ref.removeprefix("refs/remotes/"), remotes)
+            names.update(name for name in rests if name != "HEAD")
     return frozenset(names)
 
 
@@ -126,8 +133,22 @@ def _ordered_words(prompt: str) -> list[str]:
 
 def _path_words(prompt: str) -> list[str]:
     """The prompt's words in text order, each once, NOT split at a diff range: a path with
-    `..` in it is read whole, where the range split would cut it before it is read."""
-    words = (raw.rstrip(".,:;!?@") for raw in _WORD_BREAK.split(prompt))
+    `..` in it is read whole, where the range split would cut it before it is read. A
+    backtick span is also read whole, ahead of its own words, so a quoted path with a space
+    in it is one candidate; a span that is no path falls through to its words. A span with
+    a space before a `/` or `~` holds two paths and is not read whole: normalised as one, a
+    later `/..` would walk the first path somewhere else."""
+    raws: list[str] = []
+    at = 0
+    for span in _BACKTICK_SPAN.finditer(prompt):
+        raws += _WORD_BREAK.split(prompt[at : span.start()])
+        body = span.group(1).strip()
+        if not _SECOND_PATH.search(body):
+            raws.append(body)
+        raws += _WORD_BREAK.split(span.group(1))
+        at = span.end()
+    raws += _WORD_BREAK.split(prompt[at:])
+    words = (raw.rstrip(".,:;!?@") for raw in raws)
     return list(dict.fromkeys(word for word in words if word))
 
 
@@ -144,9 +165,7 @@ def _branch_spellings(word: str, remotes: frozenset[str]) -> list[str]:
     for spelling in (bare, left, right):
         ref = spelling.removeprefix("refs/heads/").removeprefix("refs/remotes/")
         names.append(ref)
-        remote, _, rest = ref.partition("/")
-        if rest and remote in remotes:
-            names.append(rest)
+        names += _under_remotes(ref, remotes)
     return names
 
 
@@ -162,11 +181,20 @@ def _branch_is_distinctive(head: str) -> bool:
     return "/" in head or "-" in head
 
 
-def _worktree_named(words: set[str], checkout: str, worktree: str) -> bool:
+def _normal(path: str) -> str:
+    """``path`` judged by where it points, not by `.`, `..` or `//`."""
+    path = os.path.normpath(path)
+    if path.startswith("//"):  # POSIX normpath keeps exactly two leading slashes
+        path = "/" + path.lstrip("/")
+    return path
+
+
+def _worktree_named(words: set[str], checkout: str, worktree: str, main: str | None = None) -> bool:
     """A path into this checkout, or its bare name when that name is not a plain word.
 
     Another directory of the same name is another worktree, and a directory called `review`
-    is not named by "please review this" or by `src/review.py`.
+    is not named by "please review this" or by `src/review.py`. A path is read normalised,
+    as `_owner` reads it, and a relative one also against the main working tree ``main``.
     """
     for word in words:
         if "/" not in word:
@@ -178,10 +206,12 @@ def _worktree_named(words: set[str], checkout: str, worktree: str) -> bool:
             continue  # another user's home: not this checkout
         path = expanded.rstrip("/")
         if path.startswith("/"):
-            if _is_inside(path, checkout):
+            if _is_inside(_normal(path), checkout):
                 return True
             continue
-        parts = path.removeprefix("./").split("/")
+        if main is not None and _is_inside(_normal(f"{main}/{path}"), checkout):
+            return True
+        parts = _normal(path).split("/")
         if worktree in parts:
             upto = parts[: parts.index(worktree) + 1]
             if len(upto) == 1 and "-" in worktree:
@@ -189,6 +219,15 @@ def _worktree_named(words: set[str], checkout: str, worktree: str) -> bool:
             if len(upto) > 1 and checkout.endswith("/" + "/".join(upto)):
                 return True
     return False
+
+
+def names_this_worktree(
+    words: set[str], paths: list[str], checkout: str, worktree: str, others: Others
+) -> bool:
+    """`_worktree_named` over the prompt's words and its whole path words (`_path_words`:
+    a `..` path and a backtick span unsplit), relative paths read from the main tree. The
+    tie and the gate's ``here`` reading both ask this, so they read a path the same way."""
+    return _worktree_named(words.union(paths), checkout, worktree, others.main)
 
 
 def _is_inside(path: object, checkout: str) -> bool:
@@ -214,9 +253,7 @@ def _owner(word: str, checkout: str | None, others: Others) -> str | None:
         if others.main is None:
             return None
         path = f"{others.main}/{path.removeprefix('./')}"
-    path = os.path.normpath(path)  # judged by where it points, not by `..` or `//`
-    if path.startswith("//"):  # POSIX normpath keeps exactly two leading slashes
-        path = "/" + path.lstrip("/")
+    path = _normal(path)
     # Only the prefixes as deep as a known worktree can be one: linear in the word, where
     # walking every ancestor was quadratic and never ended on a leading `//`.
     parts = path.split("/")
@@ -234,7 +271,7 @@ def _owner(word: str, checkout: str | None, others: Others) -> str | None:
     if checkout and others.main:
         root = f"{others.main}/.claude/worktrees/"
         name = path[len(root) :].split("/", 1)[0] if path.startswith(root) else ""
-        if name and name != os.path.basename(checkout):
+        if name and root + name != checkout:  # the full path: a namesake elsewhere is another
             return "other"
     return None
 
@@ -263,6 +300,7 @@ def tie(
 def _tie(first, prompt, head, checkout, worktree, remotes, base_branch, others):
     ordered = _ordered_words(prompt)
     words = set(ordered)
+    paths = _path_words(prompt)  # each word once, in order; a `..` path read whole
     recorded = first.get("gitBranch")
     # A directory ties only a session that was on this branch or the default one: a
     # session on another feature branch may have reviewed that work here, before this
@@ -272,11 +310,12 @@ def _tie(first, prompt, head, checkout, worktree, remotes, base_branch, others):
         recorded == head or (checkout and held_then and _is_inside(first.get("cwd"), checkout))
     )
     names_branch = _branch_is_distinctive(head) and _branch_named(words, head, remotes)
-    names_worktree = bool(checkout and worktree and _worktree_named(words, checkout, worktree))
+    names_worktree = bool(
+        checkout and worktree and names_this_worktree(words, paths, checkout, worktree, others)
+    )
     today = stands or names_branch or names_worktree
     if not today:
         return False, False
-    paths = _path_words(prompt)  # each word once, in order; a `..` path read whole
     owner = next((o for o in (_owner(w, checkout, others) for w in paths) if o), None)
     if owner == "this":
         return True, True
