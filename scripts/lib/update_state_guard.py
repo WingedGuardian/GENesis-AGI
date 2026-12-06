@@ -59,7 +59,9 @@ Verdicts, in order:
    outside the switch's paths (someone else's edit; the rebuild moved
    nothing), else SAFE. HEAD on `live` at ``to``: MIXED_TREE (forward) when the
    two-dot residue back toward the tag is non-empty, else GUARDS (moved, not
-   bootstrapped). Anywhere else, or a record of any other shape, or one under
+   bootstrapped); a hand move's own row there (``writer`` "deploy_candidates":
+   the engine moved with no calling update.sh, under its own tag) is SAFE, the
+   move finished and nothing bootstraps it. Anywhere else, or a record of any other shape, or one under
    any phase but "merging": HOLD. The MIXED_TREE remedy is the same at either
    end: scripts/deploy_candidates repair-move (live_move_repair.py) returns the
    checkout to the tag, saving what it changes (#3492 PR D1); at the target it
@@ -567,6 +569,13 @@ def _live_verdict(state: dict, repo: str, to: str, move_phase: str) -> tuple[str
             return _hold("tracked files changed that the move does not write", _NOT_MOVED)
         return SAFE, "the rebuild moved nothing"
     if head == to and _on_live(repo):
+        if state.get("writer") == "deploy_candidates":
+            # A hand move's own row (the engine's, with no calling update.sh):
+            # HEAD reached the target, so git finished writing the tree. A hand
+            # move never bootstraps (--post-merge is not its remedy) and has no
+            # rollback to finish; what is left is its record, which the repair
+            # and the next move retire.
+            return SAFE, "the hand move finished"
         return _forward(repo, tag, to, live=True) or (
             GUARDS,
             f"it moved live to {to[:12]}, which bootstrap has not run on",

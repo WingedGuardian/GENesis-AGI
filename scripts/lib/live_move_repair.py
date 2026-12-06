@@ -1342,7 +1342,12 @@ class Repair:
             # no result; readers judge "unresolved" by the guard, not by it.
             # A switch killed before it wrote anything leaves only its locks.
             self._retire_locks(self._backup_dir())
+            hand = isinstance(state, dict) and state.get("writer") == "deploy_candidates"
+            if hand:
+                self._finish_hand_move(state, to, verdict, reason, raw)
             self._clear(raw)
+            if hand and not os.path.lexists(self.state_path):
+                self._say("finished an interrupted hand move: its record is cleared")
             return 0
         if verdict != self.guard.MIXED_TREE:
             # At boot only the reason's first sentence: a HOLD reason carries its
@@ -1371,6 +1376,39 @@ class Repair:
         if self.boot and self._repeats(raw, f"{verdict}: {reason}"):
             return 1
         return self._heal(state, raw, to, index_lock)
+
+    def _finish_hand_move(self, state: dict, to: str, verdict: str, reason: str, raw: bytes) -> None:
+        """A hand move's own row (the engine's, no calling update.sh) that the
+        shared rule calls finished: when HEAD reached the target, put the git
+        hooks to what it holds, as the engine would have after its switch, then
+        drop the row's tag. A hook sync that fails or does not fit the boot
+        deadline never keeps the row; it pages, naming the command (the
+        Guardian's drop is the repair path for a hook that blocks every
+        session, so a hook left behind must not go unsaid)."""
+        tag = self.guard._tag_commit(state, self.repo)
+        head = _out(self.repo, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        if tag and head == to and not self._restore_hooks(tag, to):
+            _log("the git hooks were not synced after an interrupted hand move")
+            self._page(
+                "kept",
+                "critical",
+                verdict,
+                reason,
+                raw,
+                body=(
+                    "An interrupted live move finished, but its git hooks were not synced: run "
+                    f"scripts/deploy_candidates restore-hooks {tag} {to}"
+                ),
+            )
+        self._drop_hand_tag(state)
+
+    def _drop_hand_tag(self, state: object) -> None:
+        """Delete a hand move's rollback tag once its row is being retired."""
+        if not isinstance(state, dict) or state.get("writer") != "deploy_candidates":
+            return
+        name = state.get("rollback_tag")
+        if isinstance(name, str) and name.startswith("live-move-"):
+            _git(self.repo, "tag", "-d", name, check=False)
 
     def _live_target(self, state: object) -> str | None:
         """The move's target of a live row (rule 6's record, or 6a's own_head)."""
@@ -1755,6 +1793,7 @@ class Repair:
             if dirty or os.path.lexists(index_lock):
                 return self._finish(backup, manifest, "unresolved: the tree is not clean", 1)
             self._clear(raw)
+            self._drop_hand_tag(state)
             return self._finish(backup, manifest, "healed (the target was unreadable)", 0)
         judged = state
         move = state.get("live_move")
@@ -1766,6 +1805,7 @@ class Repair:
         verdict, reason = self.guard.state_verdict(judged, self.repo)
         if verdict == self.guard.SAFE:
             self._clear(raw)
+            self._drop_hand_tag(state)
             return self._finish(backup, manifest, "healed", 0)
         if verdict in (self.guard.GUARDS, self.guard.HOLD):
             # The tree is the tag's on the move's paths; what still guards is not

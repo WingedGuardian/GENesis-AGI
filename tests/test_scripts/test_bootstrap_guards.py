@@ -1448,6 +1448,23 @@ def test_t4j_a_finished_live_move_is_told_to_finish_with_post_merge(tmp_path):
     assert "scripts/update.sh --post-merge" in out, out
 
 
+def test_a_finished_hand_move_names_the_repair_not_post_merge(tmp_path):
+    """A hand move's own row at its target (the shared rule calls it finished):
+    bootstrap refuses with the repair as the remedy, never --post-merge, which
+    is no remedy for a move that nothing bootstraps."""
+    g = _guard_tests()
+    d = g.diverged_live(tmp_path / "repo")
+    _recovery_git(d["root"], "checkout", "-q", "-B", "live", d["new"])
+    state = {**_live_state(d, "moving"), "writer": "deploy_candidates"}
+    state.pop("deploy_head", None)
+    proc, path = _recover_with(tmp_path, d["root"], state)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1 and path.exists(), out
+    assert "a hand move of the live engine finished here" in out, out
+    assert "repair-move" in out and "--post-merge" not in out, out
+    assert "no update ran" in out and "CRASHED" not in out, out
+
+
 def _stub_scripts(tmp_path: Path, rc: int) -> Path:
     """scripts/lib as shipped, with update_state_guard.py replaced by a stub that
     prints a line and exits ``rc`` (a guard that crashed or could not run)."""
