@@ -695,8 +695,8 @@ V4 draws on **Global Workspace Theory** (Baars, 1988) and the **LIDA cognitive c
 Most of that cycle already exists in pieces. The ego loop senses, picks a focus and proposes; your approval is the select step; the learning pipeline learns. V4 makes it one cycle instead of several loops that happen to share a database:
 
 - **A shared workspace.** An explicit, capacity-limited picture of what Genesis is attending to right now, written by the ego's attention step and broadcast to every session. Reflection, surplus research and outreach stop acting on their own and feed the same propose step the egos use.
-- **Adaptation that actually learns.** Signal weights and drive weights tuned from graded outcomes, inside the bounded learned-settings registry that already exists: at most 5% per step, 20% in total, every change snapshotted and reversible. The machinery is built; what's missing is a grading lane that feeds it real outcomes.
-- **Judgment that's graded.** Each ego's confidence scored against what actually happened, using the prediction ledger Genesis already keeps, and its proposals weighted by how well-calibrated that ego has been.
+- **Adaptation that actually learns.** Signal weights tuned from graded outcomes inside the bounded learned-settings registry that already exists (at most 5% per step, 20% in total, every change snapshotted and reversible), and drive weights that settle instead of saturating, then tune on outcome quality. The registry is built; what's missing is a grading lane that feeds it real outcomes.
+- **Judgment that's graded.** Each kind of proposal scored against what actually happened, using the prediction ledger Genesis already keeps, and proposals presented to you in order of how well that kind has turned out.
 - **Six measurable workspace markers.** Computed and charted on the dashboard. They're V4's acceptance test: if we can't measure whether the architecture is working, we're building in the dark.
 
 ### V5: self-evolution
