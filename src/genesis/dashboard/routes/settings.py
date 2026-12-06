@@ -16,6 +16,7 @@ from genesis.mcp.health.settings import (
     _load_yaml_local,
     _load_yaml_merged,
     _local_filename,
+    _prepare_ego_settings_write,
     gate_disable_error,
 )
 
@@ -173,13 +174,23 @@ async def settings_update(domain_name: str):
 
     if domain_name in _CHANGED_KEYS_ONLY:
         changes = _changed_keys(domain.config_filename, changes, shown)
+    elif domain_name == "ego" and isinstance(shown, dict):
+        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
 
-    # Validate
-    validator = _DOMAIN_VALIDATORS.get(domain_name)
-    if validator:
-        errors = validator(changes)
-        if errors:
-            return jsonify({"error": "Validation failed", "details": errors}), 422
+        edited = _changed_keys(domain.config_filename, changes, shown)
+        changes = {
+            key: value for key, value in changes.items()
+            if key not in CONTINUOUS_SETTING_KEYS or key in edited
+        }
+
+    ego_base = ego_overlay = None
+    if domain_name == "ego":
+        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
+    else:
+        validator = _DOMAIN_VALIDATORS.get(domain_name)
+        errors = validator(changes) if validator else []
+    if errors:
+        return jsonify({"error": "Validation failed", "details": errors}), 422
 
     # Protected key: disabling the mandatory approval gate requires explicit
     # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
@@ -204,8 +215,9 @@ async def settings_update(domain_name: str):
 
     # Write changes to the local overlay (not the base file)
     try:
-        local = _load_yaml_local(domain.config_filename)
-        new_local = _deep_merge(local, changes)
+        new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+            _load_yaml_local(domain.config_filename), changes,
+        )
         local_file = _local_filename(domain.config_filename)
         _atomic_yaml_write(
             local_file, new_local, provenance="user via dashboard PUT",
@@ -225,7 +237,7 @@ async def settings_update(domain_name: str):
 
             await resolve_gate_disable_alert("user via dashboard PUT")
         # Return the full merged view
-        base = _load_yaml(domain.config_filename)
+        base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
         merged = _deep_merge(base, new_local)
         _strip_hidden(domain, merged)
         return jsonify({
