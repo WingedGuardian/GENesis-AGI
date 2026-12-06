@@ -346,26 +346,32 @@ def _workflow() -> dict:
     return yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text())
 
 
-def test_the_test_job_retries_once_and_arms_the_ledger_on_a_fixed_path():
+def test_the_test_job_retries_once_and_shares_the_ledger_path():
     steps = {s.get("name"): s for s in _workflow()["jobs"]["test"]["steps"]}
     run = steps["Run tests"]
     tokens = shlex.split(run["run"], comments=True)  # the flags, not a comment naming them
     assert "--force-reruns=1" in tokens
     assert not any(t.startswith("--reruns") for t in tokens)  # marker-overridable
-    # Never derived from census_prepare, which is advisory and may fail.
-    assert run["env"]["GENESIS_RERUN_LEDGER"] == "${{ runner.temp }}/rerun-ledger.json"
+    ledger = run["env"]["GENESIS_RERUN_LEDGER"]
+    assert ledger == (
+        "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger "
+        "|| format('{0}/rerun-ledger.json', runner.temp) }}"
+    )
     assert run["env"]["RERUN_EXCLUDE_LIST"] == "${{ steps.change_files.outputs.list }}"
     assert '"${excludes[@]}"' in run["run"] and "--rerun-exclude-path=$path" in run["run"]
     names = list(steps)
     assert names.index("List the change's test files") < names.index("Run tests")
     assert "if" not in steps["List the change's test files"]  # its failure must stop the tests
     account = steps["Account for retried tests"]
-    assert account["env"]["GENESIS_RERUN_LEDGER"] == run["env"]["GENESIS_RERUN_LEDGER"]
+    assert account["env"]["GENESIS_RERUN_LEDGER"] == ledger
     assert "scripts/ci/flaky_reruns.py" in account["run"]
     assert " ".join(account["if"].split()) == (
         "${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}"
     )
-    assert "github.run_attempt" in steps["Preserve the retry ledger"]["with"]["name"]
+    artifact = steps["Preserve the retry ledger"]
+    assert artifact["if"] == account["if"]
+    assert artifact["with"]["path"] == ledger
+    assert artifact["with"]["name"] == "rerun-ledger-${{ github.run_attempt }}"
 
 
 def test_only_the_report_job_can_write_issues_and_it_can_be_switched_off():
