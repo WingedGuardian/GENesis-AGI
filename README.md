@@ -730,7 +730,7 @@ Most of the cycle itself already exists in pieces. The ego loop senses, picks a 
 
 ### V5: self-evolution, the dark factory
 
-A dark factory, in manufacturing, runs with the lights off because nobody works the line. Applied to software, it usually means no human writes, reviews or inspects the code. V4's factory already takes people out of how work gets built; it still waits for you to say what to build. V5's dark factory starts its own work: Genesis decides what to change about itself, builds it, reviews it, merges it and verifies it, and you approve at the points that matter. That one human role stays on purpose. Whether Genesis can ever earn standing autonomy over a class of code changes, the way it can over email today, is an open design question, not a promise.
+A dark factory, in manufacturing, runs with the lights off because nobody works the line. Applied to software, it usually means no human writes, reviews or inspects the code. V4's factory already takes people out of how work gets built; it still waits for you to say what to build. V5's dark factory starts its own work: Genesis decides what to change about itself, builds it, reviews it, merges it and verifies it in the running system. Merges are autonomous at V5: a change that passes the review gates and its checks lands without waiting for your yes. One human role stays on purpose: the sessions that do the work still start from your approval. How code changes fit into the earned-autonomy ladder is a question V5 will settle when it gets there.
 
 **Autonomous codebase evolution.** Genesis proposes changes to its own source code, researches developments in AI, evaluates them against its own architecture, and integrates what makes it better. The route is the one its own development already uses: a scoped proposal, a build session in an isolated worktree, the same review gates every human-written change passes, and verification after merge that the change does what it claimed. The switch for it ships off.
 
@@ -744,7 +744,7 @@ A dark factory, in manufacturing, runs with the lights off because nobody works 
 | L6 | Learning modification | Changing its own review schedules and calibration targets |
 | L7 | Identity evolution | Proposing changes to its own operating principles |
 
-Every change is proposed to you first. Genesis backs itself up before modifying itself, tests in isolation, and rolls back automatically if something breaks.
+A change at any of these levels is proposed to you first. Genesis backs itself up before modifying itself, tests in isolation, and rolls back automatically if something breaks.
 
 Few people are attempting this. Giving a system a framework and the capability to upgrade itself may end up being the pinnacle of an "AGI-like" system, or the downfall of the whole thing. We're bold enough to build it and find out which.
 

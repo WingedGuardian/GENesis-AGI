@@ -44,11 +44,12 @@ or inspects the code at all. Genesis cannot take that literally: the
 autonomous-CLI approval gate is mandatory and never auto-approved. V4's
 software factory already takes people out of how work is built, but still
 waits for the owner to say what to build. V5's dark factory starts its own
-work, and keeps one human role on purpose: the owner approves at defined
-points; between those points, nothing human touches how a
-change is built, reviewed, merged, deployed or verified. Whether Genesis can
-earn standing autonomy over a class of code changes (today the earned-autonomy
-allowlist holds only email send) is an open design question for the owner.
+work and merges it autonomously: a change that passes the review gates and its
+checks lands without a per-merge owner decision (owner ruling, 2026-12-06).
+One human role stays on purpose: the sessions that do the work still start
+from the owner's approval. Whether code-change categories join the
+earned-autonomy ladder (today its allowlist holds only email send) is a V5
+question, to be decided when V5 is built.
 
 Genesis already builds much of itself through supervised Claude Code sessions.
 V5 lets it start that work on its own initiative, through the existing route
@@ -59,7 +60,8 @@ and nothing new:
 2. A build session in an isolated worktree, against a spec and an approved
    plan.
 3. The same review gates every human-written change passes.
-4. Post-merge verification that the change does what it claimed.
+4. An autonomous merge once those gates and the required checks pass.
+5. Post-merge verification that the change does what it claimed.
 
 The switch for it,
 `genesis_self_development_enabled` in `config/ego.yaml`, ships off. The A/B
