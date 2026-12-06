@@ -5,7 +5,7 @@ END OF SESSION MATERIAL
 
 Who is this session waiting on? Pick exactly one.
 
-- "self": the session still owes work it set out to do or promised to do: an unmerged PR it meant to merge, a step it said it would take later, an unresolved finding, an open/in_progress ledger row, an ending mid tool call or on an error, a wait on CI, a reviewer or a peer session.
+- "self": the session still owes work it set out to do or promised to do: an unmerged PR it meant to merge, a step it said it would take later, an unresolved finding, an open/in_progress ledger row that is the session's own (A ledger row is the session's own unless its text or the transcript names the other session, queue, follow-up id or issue number that now owns that work; when unsure, it is the session's own. An open or in_progress row that is the session's own is unfinished work, including a step the session is waiting to take once something else happens. A row whose work is owned elsewhere, or that the owner explicitly dropped in the transcript, does not count), an ending mid tool call or on an error, a wait on CI, a reviewer or a peer session.
 - "owner": the session ended on a question to the owner whose answer would decide what the session does next, and no answer came.
 - "nobody": the session's scope reached its end state: merged or live, answered, or handed off to another session / recorded as follow-ups or issues. Handing the last step to another session or queue still counts as nobody.
 - "unclear": you cannot tell which of the above holds.

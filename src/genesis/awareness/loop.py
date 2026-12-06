@@ -4768,6 +4768,16 @@ class AwarenessLoop:
                     # rows gain a trigger or close.
                     await _check_follow_up_watchdog(self._db)
                     await _check_context_injection_health(self._db)
+                    # Steering nearing its session part's room (#2862): a level
+                    # check over the resolved text, so hand edits and deploys
+                    # count too; size grows by rules, so hourly is ample.
+                    # Self-resolves under 80%; never raises into the tick.
+                    try:
+                        from genesis.identity.steering_size import check_steering_size
+
+                        await check_steering_size(self._db)
+                    except Exception:
+                        logger.warning("steering size check could not run", exc_info=True)
                     # Ego liveness: an ego completing NO real cycle well past its
                     # cadence (job_health.last_success gap), NOT the is_running /
                     # heartbeat proxies that stay green while deadlocked.

@@ -18,9 +18,11 @@ Protocol: one JSON line in (at most 4096 bytes), one JSON line out, then the
 connection closes, over a Unix socket (``env.vault_socket_path()``, in a 0700
 directory, peer uid checked with ``SO_PEERCRED``). Ops: ``status``, and the
 release ops ``release_request``, ``release_status``, ``release_claim`` and
-``release_cancel``. ``status`` needs only the peer's uid, so the owner's CLI
-works; a release op also needs a peer that ``peer_check`` verifies as the
-genesis-health MCP server. The retired ``unlock`` and ``lock`` ops are answered
+``release_cancel``, and the relayed-action approval ops ``action_request``,
+``action_status``, ``action_consume`` and ``action_cancel``
+(``payments/action.py``, which need no key). ``status`` needs only the peer's
+uid, so the owner's CLI works; a release or action op also needs a peer that
+``peer_check`` verifies as the genesis-health MCP server. The retired ``unlock`` and ``lock`` ops are answered
 with a refusal that says why. Responses never echo a request.
 
 A client keeps its write side open until the reply arrives and sends nothing
@@ -51,6 +53,7 @@ from genesis.env import vault_socket_path
 from genesis.payments import vault_migrate as vm
 from genesis.payments import vault_release_store as vrs
 from genesis.payments import vault_store as vs
+from genesis.payments.action import ActionManager
 from genesis.payments.approval import holds_long_digit_run
 from genesis.payments.peer_check import PeerPolicy, PeerRefused, accept_ticks, check_release_peer
 from genesis.payments.release import ReleaseManager
@@ -162,6 +165,8 @@ class VaultService:
             check_release_peer, policy=PeerPolicy.default(), server_pid=os.getpid()
         )
         self._release = ReleaseManager(self, approvals)
+        # Relayed-action approvals: no key, so a dropped key (_drop) leaves them alone.
+        self._actions = ActionManager(self, approvals)
 
     @property
     def unlocked(self) -> bool:
@@ -360,6 +365,10 @@ class VaultService:
             await asyncio.wait_for(
                 self._release.abort("the vault service stopped", stopping=True), _STOP_WAIT_S
             )
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._actions.abort("the vault service stopped", stopping=True), _STOP_WAIT_S
+            )
         for task in list(self._tasks):
             task.cancel()
         try:
@@ -414,19 +423,23 @@ class VaultService:
                 # is_closing() stays False; the reader sees the EOF.
                 return reader.at_eof() or writer.is_closing()
 
-            if isinstance(op, str) and op.startswith("release_"):
+            if isinstance(op, str) and op.startswith(("release_", "action_")):
+                kind = "release" if op.startswith("release_") else "action"
                 try:
                     verified = self._release_peer(peer["pid"], accept_ticks=accepted)
                 except PeerRefused as exc:
                     await self._audit(
-                        "release_refused",
+                        f"{kind}_refused",
                         {"reason": "peer not allowed", "peer": {**peer, **exc.detail}},
                     )
                     reply = {"ok": False, "error": "peer not allowed"}
                 else:
                     if op == "release_request":  # a vault migrated since start is picked up
                         await self.ensure_key()
-                    reply = await self._release.handle(op, request, verified, client_gone)
+                    if kind == "action":
+                        reply = await self._actions.handle(op, request, verified)
+                    else:
+                        reply = await self._release.handle(op, request, verified, client_gone)
             elif op == "status":
                 reply = await self.status()
             elif op in ("unlock", "lock"):

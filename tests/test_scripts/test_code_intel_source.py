@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SELF = "scripts/lib/code_intel_source.py"
 PYTHON = (
     SELF,
+    "scripts/lib/code_intel_busy.py",
     "scripts/lib/managed_units.py",
     "scripts/lib/code_intel_cbm_admission.py",
     "src/genesis/util/systemd.py",
@@ -49,8 +50,10 @@ SHELL = (
     "scripts/lib/gitnexus_version.sh",
     "scripts/lib/proc_pressure.sh",
     "scripts/lib/code_intel_scope.sh",
+    "scripts/lib/alert_queue.sh",
 )
 ALIASES = (
+    "_genesis_code_intel_busy",
     "managed_units",
     "code_intel_cbm_admission",
     "_genesis_util_systemd",
@@ -212,6 +215,27 @@ def test_captured_runner_entry_preserves_only_its_canonical_lock(
             assert result.returncode != 0 and not result.stdout
     finally:
         held.close()
+
+
+@pytest.mark.parametrize("real_contention", [False, True])
+def test_captured_owner_reports_only_real_runner_lock_contention(tmp_path, monkeypatch, real_contention):
+    _, _, captured = case(tmp_path, monkeypatch, "runner")
+    lock = tmp_path / "state/locks/code-intel-runner.lock"
+    lock.parent.mkdir(parents=True)
+    descriptor = lock if real_contention else tmp_path / "foreign.lock"
+    with lock.open("a") as holder, captured.sealed() as capsule:
+        if real_contention:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-p", "-c",
+             'exec 8>"$1"; shift; exec "$@"', "--", str(descriptor),
+             *captured.resume_command("owner", "{}", "fast", "/unused/settings")],
+            stdin=capsule, capture_output=True, text=True, timeout=15,
+        )
+    assert result.returncode == (75 if real_contention else 76), result.stderr
+    assert not result.stdout
+    if not real_contention:
+        assert "initial owner refused" in result.stderr
 
 
 def test_actual_source_capsule_survives_creator_exit_before_describe(tmp_path, monkeypatch):

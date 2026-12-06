@@ -18,7 +18,7 @@ roots in main, with dual source checks; it performs no deployment itself.
 
 ## Native commit-budget qualification
 
-`tests/test_hooks/test_codex_budget_native.py` targets Codex0.166.0 and records
+`tests/test_hooks/test_codex_budget_native.py` targets Codex0.173.0 and records
 both executable hashes. In this fixture, CLI/app-server and direct/code calls
 supply execution directory as hook `cwd`. The28-cell matrix keeps shell workdir
 in the alternate repository, including an explicit `git -C` session-repository

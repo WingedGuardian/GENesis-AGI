@@ -2,9 +2,9 @@
 
 When Genesis is up it owns approval: it reads the user's reply on its OWN bot
 with zero getUpdates contention (the main bot is the only poller). This module
-fetches host capacity via the read-only gateway verb, asks the user to
-APPROVE/DENY on their own channel, and only on APPROVE invokes the host gateway
-EXECUTE verb — which re-checks the due-diligence gate and executes host-side.
+fetches host capacity via the read-only gateway verb, asks the user to approve
+on their own channel (Approve/Reject buttons in the Approvals topic, answered
+only by a tap), and only on approval invokes the host gateway EXECUTE verb — which re-checks the due-diligence gate and executes host-side.
 
 No mutation code lives here. All hypervisor/LVM mutation is host-side in the
 guardian; the container only orchestrates approval + dispatches the verb. The
@@ -19,6 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 
+from genesis.guardian.remote import _DISK_RE
 from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,7 @@ def _disk_proposal(cap: dict, disk: str, add_gib: int) -> str:
         f"🔧 Grow VM disk {disk} by {add_gib}G ({cur_s} → {new_s}).\n"
         f"Host storage free: {_fmt_gib(cap.get('storage_free_bytes'))}. "
         "Irreversible — one attempt, no auto-retry.\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
 
 
@@ -95,7 +96,7 @@ def _chain_proposal(cap: dict, backup: dict, disk: str, add_gib: int,
         "grow executes AUTOMATICALLY after a fresh due-diligence re-check.\n"
         "3. If the backup fails or the re-check refuses, the grow does NOT "
         "run and you are notified — nothing retries on its own.\n"
-        "Reply APPROVE to run the whole chain or DENY to cancel."
+        "Tap Approve to run the whole chain or Reject to cancel."
     )
 
 
@@ -171,6 +172,10 @@ async def coordinate_grow_disk(
     re-check included). The wall bound uses the project 2h floor — a full-VM
     dump legitimately runs long; this is not a safety timeout.
     """
+    # The execute verb refuses a bad name too; refusing it here keeps it out of
+    # the proposal text the owner is shown.
+    if not isinstance(disk, str) or not _DISK_RE.fullmatch(disk):
+        return {"ok": False, "stage": "refused", "error": "invalid disk name"}
     status = await remote.provision_status()
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
@@ -238,7 +243,7 @@ async def coordinate_vzdump(
         "Reads the whole live VM disk (expect I/O load; crash-consistent "
         "without a guest agent), lands on the backup datastore, then rotates "
         "old backups per keep-last.\n"
-        "Reply APPROVE to start or DENY to cancel."
+        "Tap Approve to start or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
@@ -268,7 +273,7 @@ async def coordinate_grow_memory(remote, ask: AskFn, *, new_mib: int) -> dict:
     proposal = (
         f"🔧 Grow VM memory to {new_mib} MiB (current {cur} MiB).\n"
         "⚠️ Takes effect only after a VM reboot (~2 min downtime, scheduled).\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
@@ -336,7 +341,7 @@ async def coordinate_disk_limits(remote, ask: AskFn, *, disk: str, limits: str) 
     if any(k in current for k in disk_limits.DEPRECATED_KEYS):
         lines.append("Note: saving converts this disk's bps* byte rates to their mbps* "
                      "forms (same values).")
-    lines.append("Reply APPROVE to execute or DENY to cancel.")
+    lines.append("Tap Approve to execute or Reject to cancel.")
     reply = await ask("\n".join(lines))
     if not _approved(reply):
         return {"ok": False, "stage": "denied", "outcome": "refused", "reply": reply}
@@ -353,7 +358,7 @@ async def coordinate_grow_root(remote, ask: AskFn, *, new_gb: int) -> dict:
         f"\U0001f527 Grow the CONTAINER root volume to {new_gb}GB total.\n"
         "incus resizes the thin LV + filesystem online (no restart). Grow-only, "
         "refused if the thin pool is near-full.\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):
@@ -381,7 +386,7 @@ async def coordinate_set_container_limits(
     proposal = (
         f"\U0001f527 Raise container cgroup limits ({', '.join(parts)}) - grow-only, "
         "applied live (no restart).\n"
-        "Reply APPROVE to execute or DENY to cancel."
+        "Tap Approve to execute or Reject to cancel."
     )
     reply = await ask(proposal)
     if not _approved(reply):

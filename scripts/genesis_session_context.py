@@ -369,6 +369,81 @@ def _conversation_pointer(ipaths) -> str:
         "directly when conversation protocol matters."
     )
 
+def _steering_within(ipaths, fits) -> str | None:
+    """STEERING text that *fits*, keeping its structure and the NEWEST rules whole.
+
+    For a resolved STEERING that does not fit its part (#5175): the oldest
+    captured rules are left out first, behind one notice that names the local
+    file holding them. Only the local layer's blocks after its first separator
+    are candidates: its first block is a preamble, never a rule (the steering
+    writer puts every rule after a separator), and ``compose`` always puts those
+    blocks last, so they are counted from the tail whichever branch composed the
+    text. Everything before them stays: the shipped file, a replace layer's
+    note and preamble. Among the candidates, a block with a structure line
+    (``paths.is_structure``: a heading, a note, a comment), which the writer
+    refuses in a rule, stays too. So under a replace layer, which carries the
+    shipped sections as its own text, a heading-less shipped block after a
+    separator counts as a rule. The one notice stands where the oldest left-out rule was, so rules
+    left out under a later hand-written heading carry no mark of their own.
+    The text is composed from one read of both layers through the resolver,
+    cut where the steering writer cuts rules.
+
+    The newest rule is never left out, so a single rule (or a hand-written file
+    with no separators) is returned as None and truncates as before. When the
+    text is still too long with every older rule left out, that text is returned
+    anyway, for the caller to truncate: shipped text, the notice and the newest
+    rule's start. None also when the resolver is older than this hook: the
+    caller then degrades the whole text as before.
+
+    Leaving out one more rule always shortens the text (a block and its
+    separator go; the notice grows by at most a digit and a plural), so the
+    fewest rules to leave out is found by bisection: a few joins, not one per
+    rule, whatever the rule count.
+    """
+    name = "STEERING.md"
+    try:
+        shipped, local = ipaths.read_layers(name, _IDENTITY_DIR)
+        full = ipaths.compose(name, shipped, local)
+        split, is_structure = ipaths.split_blocks, ipaths.is_structure
+    except (AttributeError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    if local is None or not full:
+        return None
+    blocks = split(full.strip())
+    # The local layer's own blocks after its first, counted from the tail: the
+    # boundary is read from the layer, never re-derived from the shipped text.
+    body = local.lstrip("\ufeff")
+    if ipaths.is_replace(body):
+        body = body.partition("\n")[2]
+    tail = min(len(split(body.strip())) - 1, len(blocks))
+    rules = [
+        i for i in range(len(blocks) - tail, len(blocks)) if blocks[i].strip() and not is_structure(blocks[i])
+    ]
+    if len(rules) < 2:
+        return None
+    where = ipaths.local_path(name, _IDENTITY_DIR)
+
+    def without(dropped: int) -> str:
+        gone = set(rules[:dropped])
+        notice = (
+            f"\n_[{dropped} older captured steering rule{'s' if dropped != 1 else ''} "
+            f"(of {len(rules)}) not shown for size; read {where} for "
+            f"{'them' if dropped != 1 else 'it'}.]_\n"
+        )
+        kept = [notice if i == rules[0] else b for i, b in enumerate(blocks) if i not in gone or i == rules[0]]
+        return "\n---\n".join(kept).strip()
+
+    # The newest rule is never left out: with every older one gone and the text
+    # still too long, the caller's truncation keeps as much of it as fits.
+    lo, hi = 1, len(rules) - 1
+    if not fits(without(hi)):
+        return without(hi)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if fits(without(mid)) else (mid + 1, hi)
+    return without(lo)
+
+
 #: The tail a truncated identity file appends (see the truncation branch). Sized
 #: generously; only its LENGTH is used, as the reserve's floor (a notice naming a
 #: local layer as well is longer, and is reserved at its own length).
@@ -1091,6 +1166,13 @@ def _emit_body() -> tuple[str, str, str] | None:
                     pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
                     notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
+                    # Over its room, STEERING leaves out its OLDEST captured
+                    # rules, not the newest the end-cut would take (#5175).
+                    shorter=(
+                        (lambda fits, ip=_ipaths: _steering_within(ip, fits))
+                        if name == "STEERING.md"
+                        else None
+                    ),
                 )
                 first = False
 

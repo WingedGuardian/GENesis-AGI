@@ -57,6 +57,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/hooks/main_checkout_guard.py  # registered by cc/invoker.py for dispatched sessions
     scripts/hooks/hook_input.py           # imported by main_checkout_guard.py on every run
     scripts/hooks/hook_output.py          # imported by main_checkout_guard.py to emit a note
+    scripts/hooks/resume_mark_strip.py    # imported by cc/resume_marker/sweep.py in each morning sweep's child process
     scripts/lib/disk_guardian.sh          # sourced by util/disk_headroom.py on every free-space check
     scripts/tmp_watchgod.sh               # sourced by util/disk_headroom.py for the watchdog's tiers
     scripts/lib/serving_commit.py         # loaded afresh by memory/graph_census.py on every hourly census

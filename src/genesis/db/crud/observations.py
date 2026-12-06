@@ -1419,6 +1419,32 @@ async def mark_surfaced(
     return cursor.rowcount
 
 
+async def newest_open(
+    db: aiosqlite.Connection,
+    *,
+    source: str,
+    type: str,
+    exclude_id: str | None = None,
+) -> dict | None:
+    """The newest OPEN row of ``source`` and ``type``, or None.
+
+    Newest is ``created_at`` then ``rowid``, so two rows written in the same
+    instant still order by insertion. ``exclude_id`` leaves one row out (a row
+    the caller has just created). The one definition of "the row this replaces"
+    for writers that keep one open row per condition: :func:`carry_surfacing`
+    copies from it, and a writer that compares against its predecessor reads it
+    here, so both always mean the same row. Needs ``row_factory=aiosqlite.Row``,
+    as every read in this module does.
+    """
+    cursor = await db.execute(
+        "SELECT * FROM observations WHERE source = ? AND type = ? AND resolved = 0 "
+        "AND id IS NOT ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (source, type, exclude_id),
+    )
+    row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
 async def carry_surfacing(
     db: aiosqlite.Connection,
     *,
@@ -1443,19 +1469,17 @@ async def carry_surfacing(
     new row unsurfaced (a critical row must still reach the pager). Returns
     whether anything was carried.
     """
-    cursor = await db.execute(
-        "SELECT surfaced_count, surfaced_at FROM observations "
-        "WHERE source = ? AND type = ? AND id != ? AND resolved = 0 "
-        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        (source, type, to_id),
-    )
-    row = await cursor.fetchone()
-    if row is None or (not row[0] and row[1] is None):
+    row = await newest_open(db, source=source, type=type, exclude_id=to_id)
+    if row is None or (not row["surfaced_count"] and row["surfaced_at"] is None):
         return False
     await db.execute(
         "UPDATE observations SET surfaced_count = MAX(surfaced_count, ?), "
         "surfaced_at = COALESCE(surfaced_at, ?) WHERE id = ?",
-        (row[0] or 0, row[1] if carry_surfaced_at else None, to_id),
+        (
+            row["surfaced_count"] or 0,
+            row["surfaced_at"] if carry_surfaced_at else None,
+            to_id,
+        ),
     )
     await db.commit()
     return True

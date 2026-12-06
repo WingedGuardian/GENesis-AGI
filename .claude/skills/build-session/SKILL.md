@@ -306,7 +306,11 @@ affected part and goes back to a spec session. When the builder cannot tell
 which class applies, or a spec line has two readings that lead to different
 results, it asks the owner; it never defaults to the class that needs no
 approval. **A builder never infers the owner's approval from silence, a passing
-test, the code as built, or an approval given for something else.**
+test, the code as built, or an approval given for something else.** A premise
+you stated behind an owner's decision that turns out wrong is classed as a
+departure (usually a `plan-change` or `contract-discovery`) and asked at once (genesis-development, "A premise behind an
+owner's decision turns out wrong"); when a failed step is what showed it, the
+investigator in step 2 below runs first.
 
 **When a step cannot be built as written.**
 1. Stop editing and class it.
@@ -2135,7 +2139,20 @@ be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, o
 `git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
 as the first step, with nothing after the create, counts as writing nothing, so
 `git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A review whose message
+that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming
+spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
+verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
+specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be
+read), also owes everything left by reviews whose prompt names this branch or worktree,
+and only a newer such review clears it. A contradiction from a review whose prompt does not name this
+branch (or names a branch with no `/` or `-`) is set aside when the body names another
+spec with a verdict, so in a session that builds several specs, name the branch or
+worktree in every reviewer prompt (the worktree path when the branch or the worktree's
+bare name has neither, and a branch with `/` or `-` from the main checkout). A malformed
+verdict from a review whose prompt names specs holds only creates owing those specs. A body whose `Spec:` lines name several specs owes
+each: a further `.md` word is owed when it is a reviewed name, or a spec-folder file that
+is not a report of a spec already named (so a plan path on the line is not owed). A body
+naming no spec still owes every tied review. A review whose message
 mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
 run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
 ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the
@@ -2146,7 +2163,7 @@ records cannot be read in time, it needs `# departure-approved` together with
 session (it runs outside any repo, so repo hooks never load), the server-side openers
 (`autonomy/executor/pr_open.py`, `contribution/pr_opener.py`), spellings the parser cannot
 resolve to `gh` (a program in a variable, an alias, a shell function, a script, a command piped
-to `bash`, process substitution, `find -exec`, `gh api`, `hub`) and a script earlier in the
+to `bash`, process substitution, `gh api`, `hub`) and a script earlier in the
 command that changes the branch. A review counts for the branch, not a commit, so later commits do not void
 it. What the reviewer concluded is not read, and neither is what it was asked, so one asked a
 design question counts. A clone that declares no public repo is out of scope, and an unreadable
@@ -2447,6 +2464,10 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
    refused in a dispatched session. A question answered before building is cheap; the
    same question answered silently inside the build is how a rebuild drifts. No
    acknowledgement means nobody can tell whether the spec was read at all.
+   A premise you stated in that acknowledgement, or earlier in the rework, that
+   turns out wrong after the owner answered is asked again at once, scrubbed
+   like any public text (genesis-development, "A premise behind an owner's
+   decision turns out wrong").
 1. **New PRs, by default.** The rework arrives as one or more NEW PRs, with fresh
    round counts. When the LAST one opens, whoever opened it closes the old PR
    with a comment that maps every part of it, file by file, to the `file:line`

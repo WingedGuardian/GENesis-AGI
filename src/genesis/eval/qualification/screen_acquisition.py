@@ -19,7 +19,9 @@ from . import (
     screen,
     screen_history,
     screen_plan,
+    screen_prior,
     screen_probe_lineage,
+    screen_progress,
     study_report,
 )
 from .evidence import (
@@ -31,39 +33,9 @@ from .evidence import (
     load_json,
     sync_directory,
 )
+from .screen_progress import grade_prefix as grade_prefix
 
 ZERO = Decimal(0)
-TARGETS = {(screen.CONTRACTS[0], False), (screen.CONTRACTS[1], False), (screen.CONTRACTS[2], True)}
-
-
-def grade_prefix(cohort, baseline, grades):
-    counts = Counter()
-    agreements = Counter()
-    paired = Counter()
-    outcome = "pending"
-    if len(baseline) != len(cohort) or len(grades) > len(cohort):
-        raise Incomplete("invalid judge screen grade count")
-    for case, grade, prior in zip(cohort, grades, baseline, strict=False):
-        if outcome != "pending":
-            raise Incomplete("judge screen acquired past a decisive stop")
-        key = case.contract, case.label
-        counts[key] += 1
-        if type(grade) is not bool:
-            outcome = "invalid_grade"
-            continue
-        agreements[key] += grade is case.label
-        paired[key] += prior is case.label
-        if counts[key] - agreements[key] == 2:
-            outcome = "eliminated"
-    strata = [(contract, label) for contract in screen.CONTRACTS for label in (False, True)]
-    if outcome == "pending" and len(grades) == len(cohort):
-        survivor = all(agreements[k] >= 4 and agreements[k] >= paired[k] + (k in TARGETS) for k in strata)
-        outcome = "survives" if survivor else "eliminated"
-    return {"outcome": outcome, "classes": [
-        {"contract": k[0], "reference_passed": k[1], "scheduled": screen.CASES_PER_CLASS,
-         "observed": counts[k], "correct": agreements[k], "paired_baseline_correct": paired[k]}
-        for k in strata
-    ]}
 
 
 def fund(allowance, *amounts):
@@ -159,14 +131,14 @@ async def _acquire(plan, cohort, manifests, config, params, cases, baseline, gen
             raise Incomplete("judge screen already launched, never resend") from None
         sync_directory(root.parent)
         with Campaign(root) as owner:
-            owner.append("manifest", manifest={"kind": screen_plan.PROTOCOL, "plan_hash": digest(plan)})
+            owner.append("manifest", manifest={"kind": plan["protocol"], "plan_hash": digest(plan)})
             try:
                 with ExitStack() as children:
                     journals = {a: children.enter_context(accounting.Journal(path_for(root, a), m))
                                 for a, m in manifests.items()}
                     decisions = {}
                     for alias, manifest in manifests.items():
-                        predictions = []
+                        progress = screen_progress.ArmProgress(cohort, baseline, independent=plan["version"] == 2)
 
                         async def admission(_router, attempt, _info, *, alias=alias):
                             _check(inputs)
@@ -177,15 +149,14 @@ async def _acquire(plan, cohort, manifests, config, params, cases, baseline, gen
                         adapter = pinned.PinnedRouter(journals[alias], alias=alias, params=params[alias],
                                                        config=config, dispatch=True, transport=transport,
                                                        dispatch_admission=admission, credential_mode="shared_existing")
-                        for row in manifest["attempts"]:
+                        for index, row in enumerate(manifest["attempts"]):
+                            if not progress.pending(index):
+                                continue
                             case = cases[row["contract"], row["case_id"]]
-                            predictions.append(await grade_case(row, case, adapter))
+                            progress.record(index, await grade_case(row, case, adapter))
                             screen_history.claim(seen, journals[alias].attempt(row["id"]))
                             checked_states(allowance, inherited, journals)
-                            verdict = grade_prefix(cohort, baseline, predictions)
-                            if verdict["outcome"] != "pending":
-                                break
-                        decisions[alias] = verdict
+                        decisions[alias] = progress.result()
                     hashes = {a: continuation.written_hash(j) for a, j in journals.items()}
                     _check(inputs, final=True)
                 owner.append("answer", terminal={"children": hashes, "decisions": decisions})
@@ -229,22 +200,29 @@ def _measure(view, verified):
                        for field in fields}, "dispatch_to_observation_seconds": latency}
 
 
-async def _report_arm(alias, view, state, config, params, cohort, baseline, cases, conflicts):
-    # A later failed attempt must not suppress an earlier verified answer in
-    # the read-only report. Require eligibility of each row before grading it.
-    read = SimpleNamespace(state=state, attempt=state.attempts.__getitem__, ready=lambda: None)
-    adapter = pinned.PinnedRouter(read, alias=alias, params=params[alias], config=config, dispatch=False)
-    predictions, verified = [], {}
-    dispatched = sum(r["dispatched"] for r in state.attempts.values())
-    for row in state.manifest["attempts"][:dispatched]:
+async def _report_arm(view, state, adapter, progress, cases, conflicts):
+    verified = {}
+    dispatched = [event["attempt"] for event in view.lines if event["kind"] == "dispatch"]
+    cursor = iter(dispatched)
+    actual = next(cursor, None)
+    for index, row in enumerate(state.manifest["attempts"]):
+        if not progress.pending(index):
+            continue
+        if actual is None:
+            break
+        if actual != row["id"]:
+            raise Incomplete("judge screen dispatch differs from the eligible schedule")
         attempt = state.attempts[row["id"]]
         eligible = lineage.eligible_row(state, row["id"], state.manifest)
         if eligible is None or screen_history.generation_keys(attempt) & conflicts:
             break
         verified[row["id"]], = eligible["observations"]
-        predictions.append(await grade_case(row, cases[row["contract"], row["case_id"]], adapter))
-    verdict = grade_prefix(cohort, baseline, predictions)
-    return {"attempts": dispatched, "eligible_prefix": len(verified), **_measure(view, verified)}, verdict
+        progress.record(index, await grade_case(row, cases[row["contract"], row["case_id"]], adapter))
+        actual = next(cursor, None)
+    else:
+        if actual is not None:
+            raise Incomplete("judge screen dispatched after a stopping decision")
+    return {"attempts": len(dispatched), "eligible_prefix": len(verified), **_measure(view, verified)}, progress.result()
 
 
 async def report(plan, cohort, manifests, config, params, cases, baseline, generations, inherited, inputs,
@@ -266,7 +244,7 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
     except (Incomplete, OSError):
         return {**result, "closure": "unreadable"}
     if (not lines or lines[0]["kind"] != "manifest" or lines[0].get("manifest") !=
-            {"kind": screen_plan.PROTOCOL, "plan_hash": digest(plan)}):
+            {"kind": plan.get("protocol", screen_plan.PROTOCOL), "plan_hash": digest(plan)}):
         return {**result, "closure": "invalid"}
     names = {digest(a) for a in manifests}
     children = {p.name for p in root.iterdir()} - {"campaign.lock", "answers.jsonl"}
@@ -299,13 +277,16 @@ async def report(plan, cohort, manifests, config, params, cases, baseline, gener
         conflicts = generations | {key for key, count in claims.items() if count > 1}
         decisions, arms = {}, {}
         for alias, view in views.items():
-            if not any(row["dispatched"] for row in states[alias].attempts.values()):
+            state = states[alias]
+            if not any(row["dispatched"] for row in state.attempts.values()):
                 arms[alias] = {"attempts": 0, "eligible_prefix": 0}
                 continue
             try:
-                measurements, verdict = await _report_arm(
-                    alias, view, states[alias], config, params, cohort, baseline, cases, conflicts,
-                )
+                # Replay verifies individual rows so later failures cannot hide earlier answers.
+                read = SimpleNamespace(state=state, attempt=state.attempts.__getitem__, ready=lambda: None)
+                adapter = pinned.PinnedRouter(read, alias=alias, params=params[alias], config=config, dispatch=False)
+                progress = screen_progress.ArmProgress(cohort, baseline, independent=plan.get("version") == 2)
+                measurements, verdict = await _report_arm(view, state, adapter, progress, cases, conflicts)
                 arms[alias] = {**measurements, "replayed_prefix": verdict}
                 if (measurements["attempts"] == measurements["eligible_prefix"]
                         and verdict["outcome"] != "pending"):
@@ -396,6 +377,9 @@ async def process(command, plan_path, consent_path, cases, temp_root, *, options
         index = {(name, c["id"]): c for name in screen.CONTRACTS for c in cases[name]}
         baseline, generations, stamps, inherited = await screen_history.read(plan, cohort, index, stack)
         inputs.extend(stamps)
+        if plan["version"] == 2:
+            screen_progress.require_improvement_headroom(cohort, baseline)
+            inherited = accounting.total([inherited, screen_prior.read(plan, cohort, generations, stack, inputs)])
         inputs.extend(continuation.source_inputs(checked, options))
         inputs.append(SourceCensus(plan["source"], checked["production_sources"]))
         package = Path(__file__).resolve().parent

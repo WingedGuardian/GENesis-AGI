@@ -487,26 +487,78 @@ pending request. A failure charges only its claimed provider and is applied once
 
 Automatic consumption is paused while the queue protocol is incomplete. The
 runner holds its ordinary lock, then observes readiness before reconciliation,
-listing, claiming or invoking a provider. Missing, legacy and incomplete queues
-defer with exit 0, logged as a paused tick, so the unit does not read as failed
-while the pause is expected. Unsupported metadata, observation failures and a
-crashed or unreadable readiness helper stop with exit 76, as does a helper that
-reports ready (this protocol has no ready state yet); lock failures and a
-missing entrypoint or helper file still defer with exit 75. This binary never reports automatic readiness, including if
-a readiness value is manually changed. There is no setter or environment bypass.
+listing, claiming or invoking a provider. Missing queues and supported
+incomplete readiness results defer with exit 0. An existing schema-0 queue
+can be converted explicitly, and its readiness check reports an observation
+error before conversion. Observation errors, unsupported metadata and a
+crashed readiness helper stop with exit 76. Positive readiness
+requires the committed schema-5 completion record and flag from the supervised
+strict cutover. It permits the captured runner to reach typed reconciliation,
+claims and provider admission under their existing gates.
 
-`python3 scripts/lib/index_marker.py automatic-ready` is read-only and returns
-the dedicated status 10 for an incomplete protocol or status 2 for an
-observation error. Queue-operation exceptions raised from `main()` also return
-2; a busy queue makes `automatic-ready` return 75, which the runner logs as a
-busy tick and exits 0. Status 10 is reserved so that an interpreter crash (status 1) is never
-mistaken for the expected pause; the runner treats any other status as a
-failure. The runner discards the observer's JSON, so read the current state
-with `python3 scripts/lib/index_marker.py automatic-ready`. `import-status`
-lists receipts for schemas 2, 3 and 4 and refuses a newer schema. The checked
-consumer is prepared behind this fence; native evidence and durable
-resource-failure quarantine must complete before automatic work can resume.
-That readiness does not authorize lifting a freeze or disable sentinel.
+`python3 scripts/lib/index_marker.py automatic-ready` reads readiness without
+changing the queue. It returns 0 for complete, 10 for incomplete, 75 for queue
+contention, and 2 for an observation error. The runner discards the JSON and
+logs the outcome. At owner settlement, a confirmed busy response with no
+outcome frame defers the tick and preserves durable state for reconciliation.
+Other owner failures stop the tick. `import-status` lists receipts for schemas
+2 through 5 and refuses a newer schema. Provider enablement, freeze release
+and production testing require their separate operational gates.
+
+### Prolonged queue contention
+
+The runner retains a small observation clock at
+`$GENESIS_HOME/code-intel-runner-busy.json` (default `~/.genesis/`). Consecutive
+observed queue-busy ticks spanning two hours queue a warning through the existing
+guardian alert transport. This measures the span of observed ticks, not continuous
+sampling. A nonbusy/error tick ends the clock; a new boot starts timing again.
+An explicit busy return from owner-loss reconciliation counts toward the clock.
+Overlapping ticks and startup failures before queue observation leave it alone.
+An already-due notice survives failed enqueue, nonbusy ticks and reboot. Further
+due intervals coalesce under the oldest pending key with a count and first/latest
+intervals in one timing record. A grown notice has its own delivery key so an
+older queued alert can acknowledge only the version it contains. Retrying the
+same aggregate reuses its delivery key, even as the holder snapshot changes.
+
+Warnings include an enqueue-attempt timestamp and available kernel lock-holder
+PIDs/command names for the queue files. They avoid full process arguments.
+Layered filesystems can expose different devices in `stat` and `/proc/locks`;
+the fallback requires a matching descriptor identity **and** its exact kernel
+lock record. An open descriptor alone never establishes a holder. Exited,
+unreadable, namespace-hidden and unidentified open-file-description owners stay
+explicitly unknown. These are contemporaneous diagnostics, not stable process
+identities or permission to terminate anything.
+
+The source-only observer uses captured helper bytes and the existing runner lock.
+Its worker/notification process group has a five-second observation budget;
+timeouts and uncertain completion preserve the original tick status and retain
+actual pending state for retry. Non-interruptible kernel I/O remains a limit;
+the observer cannot promise that a signal instantly releases such a task's locks.
+The bound also assumes its coordinator remains alive and scheduled: killing only
+that process can leave its child running. The rendered service retains systemd's
+default control-group stop behavior; effective native unit behavior is separately
+qualified. This is not a supervisor-death or SIGKILL recovery guarantee.
+The notifier inherits neither the runner lock nor the source capsule. Its queue
+root follows the actual runtime's `GENESIS_HOME` resolver; an unrelated ambient
+`GENESIS_ALERT_QUEUE_ROOT` does not redirect it. Custom locations outside HOME
+still require the operator-owned systemd allowlist described above.
+
+The timing record uses file and directory synchronization. Canonical alert enqueue
+is atomic and best-effort; it does not prove delivery or power-loss survival.
+Unknown future/nonregular or oversized timing records are left untouched and
+diagnosed. Malformed current timing starts a fresh clock with an error notice;
+valid pending debt is retained where readable. A failed state write can leave
+older timing, so continuity across that write is uncertain. Only this observer's
+owned regular temporary files are pruned by its next publication. None of this
+changes provider evidence, attempts, quarantine, retry grants or readiness.
+The current opaque owner/apply error remains an error; the later cutover needs
+its separate typed busy distinction before enabling consumption.
+
+When timing cannot be read or written, its fallback diagnostic uses one stable
+identity per health root and boot. Queued repeats coalesce and the existing
+outreach window controls redelivery. Separate failure episodes cannot be proved
+without a usable timing record, so faults in that scope/window can coalesce;
+the notice still labels its actual enqueue-attempt snapshot.
 
 No ordinary command converts an existing queue. Converting on connect is unsafe
 across code rollbacks: a failed update restores older code but not the queue,
@@ -607,14 +659,58 @@ clear the sentinel, release the freeze or retry unattended after resource failur
 Follow the supervised production acceptance and resource gates in
 `../architecture/codebase-managed-runtime.md`.
 
+### Supervised strict queue cutover
+
+The cutover is an explicit metadata operation. Before running it on an install,
+deploy compatible code through the approved deployment path, stop the indexing
+timer, and confirm there is no active writer before arming the freeze. Verify
+that its **current invocation** owns both the runner and physical repository
+locks. Preserve a consistent SQLite backup and the owned spool files, and
+verify restoration in disposable storage. Keep the freeze and provider
+disablement in place during this operation.
+
+```bash
+python3 scripts/lib/index_marker.py strict-cutover
+python3 scripts/lib/index_marker.py automatic-ready
+```
+
+`strict-cutover` takes the queue initialization and publication locks. It uses
+one SQLite write transaction to prepare older schemas, convert to schema 5,
+drain retained evidence, and commit the protocol-3 completion record with the
+readiness flag. It never takes the indexing locks held by the freeze. The
+operator verifies and maintains those locks. A prior schema-5 conversion can
+publish readiness without rerunning the initial legacy projection.
+
+The command reports `converted` or `already_converted` on success. If artifact
+retirement fails after commit, it reports the committed conversion and exits 2.
+Rerun under the freeze to retry remaining cleanup. On refusal or an interrupted
+reply, keep the timer stopped and the freeze held. Inspect the read-only readiness
+and import status before retrying. Replay uses retained identities. Preserve the
+backup and do not overwrite a queue that accepted newer writes.
+
+`automatic-ready` checks the required queue columns on the same read-only
+snapshot as the completion record. It exits 0 for validated completion,
+10 for an incomplete protocol, 75 for queue contention, and 2 for an
+observation error. Older
+captured readers refuse the positive flag. A ready result permits the
+compatible captured runner to proceed to its existing queue gates. Provider
+enablement, retry authority, resource preflight, native qualification and
+supervised production acceptance have their own requirements.
+
 ### Legacy queue import evidence
 
-Only explicit conversion, reserved for strict cutover, upgrades existing schemas
-0 through 3 atomically to schema 4. Ordinary commands leave older queues unchanged:
+Strict cutover converts existing schemas 0 through 4 to schema 5.
+Ordinary commands leave older queues unchanged:
 request writers spool the plain rollback-readable request; other mutations defer.
 Fresh queues initialize at schema 4 unless an update is in progress.
 Schema 3's
 provider-leg conversion and schema 4's execution rebuild retain old evidence.
+When converting old rows, a path that neither matches its stored hash nor
+resolves to that hash is skipped with a diagnostic. Preserve the pre-cutover
+backup for those rows. Legacy files with a mismatched identity are retained
+as quarantined import receipts. Incompatible identities already stored as
+legacy pending work remain visible in JSON listings and are skipped by the
+automatic runner's machine listing so unrelated valid work can proceed.
 Each legacy
 artifact is isolated by a savepoint: malformed content produces a retained
 receipt containing its exact raw bytes and a reason, while unrelated valid
@@ -701,7 +797,7 @@ real descriptor/subprocess fixtures do not establish native kernel OOM behavior
 or production capacity. Keep existing disablement and supervised acceptance
 requirements in force.
 
-### Explicit native journal (automatic indexing remains fenced)
+### Explicit native journal
 
 Schema 4 retains launch permission, scope registration, native intent, the first
 typed terminal and conflict, stop observations and independent cleanup evidence
@@ -809,9 +905,9 @@ a changed boot provides a distinct lifetime proof. The typed manager helper
 reads existing unit identities and actual stop policy with a remaining overall
 deadline. These helpers do not create or stop scopes or authorize recovery.
 The queued native producer, actual scope-lifetime barrier and final readiness
-cutover still require their separate implementation and disposable native tests.
-`automatic-ready` remains never-positive. Existing production disablement stays
-in force; isolated CLI/report fixtures are not native or production acceptance.
+cutover were tracked separately from this evidence primitive. Existing
+production disablement stays in force until supervised acceptance. Isolated
+CLI/report fixtures exercise source behavior and leave native qualification open.
 
 ### Provider safety and control completion
 
@@ -821,8 +917,8 @@ witnesses; startup and enqueue do not invoke that converter. Compatible enqueue
 and read-only diagnostics recognize complete schema 5. A busy supported schema-4
 or schema-5 queue retains a modern enqueue envelope, so transport contention does
 not turn a new request into legacy uncertainty. Missing schema-5 fields
-refuse. Native claim, reservation, registration and intent require schema 5;
-there is no live cutover command or readiness setter in this contribution.
+refuse. Native claim, reservation, registration and intent require schema 5.
+Follow the supervised strict cutover procedure before automatic consumption.
 
 A reserved execution with no control-completion witness retains repository-wide
 ownership independently of cancellation, native completion and kernel cleanup,
@@ -915,12 +1011,11 @@ startup files, shell functions and shell options. The runner-to-entry handoff
 preserves only its canonical runner-lock descriptor; missing, foreign or
 competing lock identity refuses. Scope/watchdog definitions are included in the
 source closure. Typed queue dispatch uses the original owner before that owner
-takes the repository lock. Positive automatic readiness remains separate work;
-this startup path preserves the readiness
-fence and does not activate either provider.
+takes the repository lock. This startup path observes the strict-cutover
+readiness record and preserves provider admission checks.
 
 Existing units that invoke `scripts/code_intel_runner.sh` remain supported.
-If readiness later permits consumption, that shell restarts through captured
+When readiness permits consumption, that shell restarts through captured
 startup before reconciliation or claiming, releasing its raw runner lock so
 the captured child acquires the canonical lock itself. Incomplete readiness
 still defers before that handoff.
@@ -1203,8 +1298,8 @@ Changes to retained retry code participate in the existing server restart and
 deployment-validation inventory.
 
 Strict cutover and native/production qualification remain separate gates.
-Automatic readiness stays negative; issuing, consuming or accepting consent does not
-enable automatic retries. Metadata and selected-CLI scratch tests exercise real
+Issuing, consuming or accepting consent leaves automatic readiness as recorded by
+the cutover. Metadata and selected-CLI scratch tests exercise real
 locks, SQL, commit refusal and lost replies with substituted manager/kernel
 observations and an inert owner. Separate sealed GitNexus tests exercise harmless
 provider-child success/failure and late-origin refusal. Retained-row compatibility

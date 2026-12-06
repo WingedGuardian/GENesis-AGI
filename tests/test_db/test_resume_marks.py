@@ -15,10 +15,11 @@ from genesis.db.crud import resume_marks
 from genesis.db.schema._tables import TABLES
 
 MIGRATION = "20261202192656_resume_marks"
+JUDGE_KEYS_MIGRATION = "20261202200205_resume_marks_judge_keys"
 
 
-def _migration():
-    return importlib.import_module(f"genesis.db.migrations.{MIGRATION}")
+def _migration(name=MIGRATION):
+    return importlib.import_module(f"genesis.db.migrations.{name}")
 
 
 def _normalize(sql: str) -> str:
@@ -33,8 +34,9 @@ def test_table_ddl_matches_between_build_paths():
 async def conn(tmp_path):
     db = await aiosqlite.connect(str(tmp_path / "marks.db"))
     try:
-        await _migration().up(db)
-        await _migration().up(db)  # idempotent
+        for _ in range(2):  # idempotent
+            await _migration().up(db)
+            await _migration(JUDGE_KEYS_MIGRATION).up(db)
         await db.commit()
         yield db
     finally:
@@ -117,3 +119,28 @@ async def test_delete_missing(conn):
     assert await resume_marks.get(conn, "keep") is not None
     assert await resume_marks.get(conn, "gone1") is None
     assert await resume_marks.delete_missing(conn, ["keep"]) == 0
+
+
+async def test_judge_keys_on_both_build_paths(tmp_path):
+    """The base path adds the columns after creating the table; the migration skips a missing table."""
+    from genesis.db.schema import create_all_tables
+
+    async with aiosqlite.connect(str(tmp_path / "base.db")) as db:
+        await create_all_tables(db)
+        cols = [
+            r[1] for r in await (await db.execute("PRAGMA table_info(resume_marks)")).fetchall()
+        ]
+        assert cols[-2:] == ["prompt_hash", "context_hash"]
+    async with aiosqlite.connect(str(tmp_path / "empty.db")) as db:
+        await _migration(JUDGE_KEYS_MIGRATION).up(db)  # no table: a no-op
+
+
+async def test_record_stripped_only_after_a_mark_and_once(conn):
+    await _upsert(conn, prompt_hash="abc", context_hash="def")
+    row = await resume_marks.get(conn, "s1")
+    assert (row["prompt_hash"], row["context_hash"]) == ("abc", "def")
+    assert not await resume_marks.record_stripped(conn, "s1")  # never marked
+    await resume_marks.mark(conn, "s1")
+    assert await resume_marks.record_stripped(conn, "s1", seen_at="t1")
+    assert not await resume_marks.record_stripped(conn, "s1", seen_at="t2")
+    assert (await resume_marks.get(conn, "s1"))["stripped_seen_at"] == "t1"

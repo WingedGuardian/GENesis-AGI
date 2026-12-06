@@ -36,6 +36,7 @@ Stated residuals. Content that passes is not proven clean:
 
 from __future__ import annotations
 
+import bisect
 import html
 import logging
 import re
@@ -100,7 +101,8 @@ _OUTPUT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "credential_assignment",
         re.compile(
-            r"(?i)(password|token|secret|api[_\s]?key)\s*[:=]\s*['\"]?"
+            # "is" and its ":"/"=" stay on one line (from #5330).
+            r"(?i)(password|token|secret|api[_\s]?key)\s*(?:is[^\S\r\n]*)?[:=]\s*['\"]?"
             r"[a-zA-Z0-9/+=_\-]{8,}",
         ),
     ),
@@ -481,14 +483,70 @@ def scan_leaving(content: str) -> set[str]:
     return found
 
 
+def _cut_pattern(name: str, open_end: str, floor: str) -> re.Pattern[str]:
+    pattern = _DETECTORS[name].pattern
+    if pattern.count(open_end) != 1 or not pattern.endswith(open_end):
+        raise RuntimeError(f"cut pattern for {name} no longer ends in {open_end!r}")
+    return re.compile(pattern[: -len(open_end)] + floor)
+
+
+# The cut reads every match START, so it searches with the value held at its
+# minimum length: the cut runs to the end of the line anyway, and an open-ended
+# value re-scanned from every overlapping start would make a long line quadratic.
+_CUT_DETECTORS: dict[str, re.Pattern[str]] = {
+    "credential_assignment": _cut_pattern("credential_assignment", "{8,}", "{8}"),
+    "env_variable_secret": _cut_pattern("env_variable_secret", r"\S+", r"\S"),
+}
+
+
+def _whole_keys(content: str, spans: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    """Cuts with any start moved back to the start of a key it falls inside.
+
+    A label has no left anchor, so a label glued to the end of a key
+    (``ghp_...token is: x``) starts its cut inside the key; the key redactors run
+    after the cut and the short remainder no longer matches them, so most of the
+    key would stay. Moving the start to the key's start cuts the key whole.
+
+    Keys can overlap (one key shape inside another), and the start moved into an
+    inner key may still sit inside an outer one. Overlapping keys are merged
+    first, so the start moves to the earliest key of the chain in one step."""
+    keys = [m.span() for p in _REDACTORS.values() for m in p.finditer(content)]
+    if _shared_shape_present(content):
+        keys += [m.span() for p in _SHARED_REDACTORS.values() for m in p.finditer(content)]
+    if not keys:
+        return spans
+    keys.sort()
+    merged: list[list[int]] = []
+    for key_start, key_end in keys:
+        if merged and key_start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], key_end)
+        else:
+            merged.append([key_start, key_end])
+    starts = [m[0] for m in merged]
+    out = []
+    for start, end, name in spans:
+        i = bisect.bisect_left(starts, start) - 1  # the merged run starting strictly before
+        if i >= 0 and merged[i][1] > start:
+            start = merged[i][0]
+        out.append((start, end, name))
+    return out
+
+
 def _cut_assignments(content: str) -> tuple[str, list[str]]:
     """Cut each flagged assignment from its match to the end of its last line."""
     spans: list[tuple[int, int, str]] = []
     for name in _ASSIGNMENTS:
-        newline = -1  # matches arrive in order: find each line's end once, not per match
-        for match in _DETECTORS[name].finditer(content):
-            if newline < match.end():
-                newline = content.find("\n", match.end())
+        # Every match START is searched again, so an assignment whose label sits
+        # inside another one's value ("token is: password:\nvalue") is cut to the
+        # end of ITS last line too; finditer would skip it.
+        # [scanned_from, newline] holds no "\n" before ``newline``: any match ending
+        # inside it shares that line end, so a long line is scanned once.
+        pos, scanned_from, newline = 0, -1, -1
+        while (match := _CUT_DETECTORS[name].search(content, pos)) is not None:
+            pos = match.start() + 1
+            if not scanned_from <= match.end() <= newline:
+                scanned_from = match.end()
+                newline = content.find("\n", scanned_from)
                 newline = len(content) if newline < 0 else newline
             end = newline
             if end > match.start() and content[end - 1] == "\r":
@@ -496,6 +554,7 @@ def _cut_assignments(content: str) -> tuple[str, list[str]]:
             spans.append((match.start(), max(end, match.end()), name))
     if not spans:
         return content, []
+    spans = _whole_keys(content, spans)
     spans.sort()
     merged = [list(spans[0])]
     for start, end, name in spans[1:]:

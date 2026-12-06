@@ -1147,7 +1147,63 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             output_size     INTEGER,                 -- byte count of output_text
             ego_source      TEXT,                    -- 'user_ego_cycle' or 'genesis_ego_cycle'
             previous_hash   TEXT,                    -- chain link: previous record's chain_hash
-            chain_hash      TEXT                     -- SHA-256(previous_hash:output_hash)
+            chain_hash      TEXT,                    -- SHA-256(previous_hash:output_hash)
+            mode            TEXT,
+            window_id       TEXT,
+            turn_index      INTEGER
+        )
+    """,
+    "ego_continuous_windows": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_windows (
+            id TEXT PRIMARY KEY,
+            ego_source TEXT NOT NULL,
+            action_label TEXT NOT NULL,
+            approval_request_id TEXT UNIQUE,
+            cc_session_id TEXT,
+            pid INTEGER,
+            process_started_at INTEGER,
+            model TEXT NOT NULL,
+            window_minutes INTEGER NOT NULL CHECK (window_minutes BETWEEN 5 AND 1440),
+            requested_at TEXT NOT NULL,
+            started_at TEXT,
+            ends_at TEXT,
+            ended_at TEXT,
+            end_reason TEXT CHECK (end_reason IN (
+                'expired', 'owner_stopped', 'mode_switched', 'paused', 'crashed',
+                'turn_timeout', 'usage_limited', 'start_failed', 'server_shutdown',
+                'approval_rejected', 'request_cancelled'
+            )),
+            turns INTEGER NOT NULL DEFAULT 0,
+            idle_turns INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0
+        )
+    """,
+    "ego_continuous_turns": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_turns (
+            window_id TEXT NOT NULL REFERENCES ego_continuous_windows(id),
+            turn_index INTEGER NOT NULL CHECK (turn_index >= 1),
+            wake_kind TEXT NOT NULL CHECK (wake_kind IN ('initial', 'reactive', 'timer', 'injected')),
+            turn_class TEXT NOT NULL CHECK (
+                turn_class IN ('work', 'idle', 'thought_only', 'unparseable', 'error')
+            ),
+            model TEXT NOT NULL,
+            effort TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            gap_since_previous_s REAL,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_creation_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_ttl_bucket TEXT CHECK (cache_ttl_bucket IN ('5m', '1h')),
+            cost_usd REAL,
+            compacted INTEGER NOT NULL DEFAULT 0 CHECK (compacted IN (0, 1)),
+            PRIMARY KEY (window_id, turn_index)
         )
     """,
     "ego_proposals": """
@@ -2668,6 +2724,48 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         stripped_seen_at        TEXT
     )
     """,
+    # Rules learned from the owner's corrections, their evidence and history.
+    # New-Store justification + retention in migration 20261205035335_learned_rules;
+    # DDL byte-identical to it.
+    "learned_rules": """
+    CREATE TABLE IF NOT EXISTS learned_rules (
+        id              TEXT PRIMARY KEY,
+        scope           TEXT NOT NULL CHECK (scope IN ('global','dev')),
+        rule            TEXT NOT NULL,
+        status          TEXT NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active','retired')),
+        retired_reason  TEXT,
+        retired_by      TEXT,
+        version         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    )
+    """,
+    "learned_rule_evidence": """
+    CREATE TABLE IF NOT EXISTS learned_rule_evidence (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL REFERENCES learned_rules(id),
+        source      TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        locator     TEXT NOT NULL,
+        words       TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        UNIQUE (source, session_id, locator)
+    )
+    """,
+    "learned_rules_history": """
+    CREATE TABLE IF NOT EXISTS learned_rules_history (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL,
+        op          TEXT NOT NULL,
+        before      TEXT,
+        after       TEXT,
+        cause       TEXT NOT NULL,
+        run_id      TEXT,
+        created_at  TEXT NOT NULL
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
@@ -3062,6 +3160,12 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_board_events_created ON board_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payment_vault_events_created "
     "ON payment_vault_events(created_at)",
+    # Learned rules: identical to migration 20261205035335.
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rule_evidence_rule "
+    "ON learned_rule_evidence(rule_id, kind, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_history_rule "
+    "ON learned_rules_history(rule_id, id)",
 ]
 
 # ─── Seed Data ────────────────────────────────────────────────────────────────

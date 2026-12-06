@@ -81,11 +81,27 @@ _USER = re.compile(rb'"type"\s*:\s*"user"')
 _TOOL_RESULT = re.compile(rb'"type"\s*:\s*"tool_result"')
 
 
-def _last_title_marked(data) -> bool:
+# How far back from the end the SessionEnd hook looks for a title line. A
+# resumed session re-writes its title every turn, so a marked session that was
+# used has one within its last turn. Measured on a live install (2026-12-03,
+# the last 16 MB of each transcript, 21 with a title line there): the last title
+# sat at most 30 KB from the end, and 342 gaps between consecutive title lines
+# had a median of 42 KB, p99 2.3 MB and a maximum of 5.5 MB. Without a bound,
+# an unmarked transcript (nearly every exit) was read whole: a cold 22.6 MB one
+# took 12 s, and Claude Code holds the exit until SessionEnd hooks finish (up
+# to the largest hook `timeout`, 30 s in this repo's settings). A caller with no
+# exit to hold (the morning sweep's backstop) calls strip() without a window and
+# reads it all.
+_TITLE_WINDOW = 8 * 1024 * 1024
+
+
+def _last_title_marked(data, window: int | None = None) -> bool:
     """Whether the file's last custom-title entry starts with the mark: a byte
-    search from the end, so an unmarked session (nearly every exit) costs no parse."""
+    search from the end, so an unmarked session costs no parse. ``window`` bounds
+    the search to that many bytes from the end; None searches the whole file."""
     end = len(data)
-    while (at := data.rfind(_TITLE, 0, end)) >= 0:
+    floor = 0 if window is None else max(0, end - window)
+    while (at := data.rfind(_TITLE, floor, end)) >= 0:
         start, stop = data.rfind(b"\n", 0, at) + 1, data.find(b"\n", at)
         end = start  # next search: the lines before this one
         # A title entry is a short line that opens with its type; a message that
@@ -152,13 +168,16 @@ def _entries_newest_first(data):
             yield entry
 
 
-def strip(path: Path, session_id: str) -> bool:
-    """Append the unmarked title when the rule holds. True when it wrote."""
+def strip(path: Path, session_id: str, window: int | None = None) -> bool:
+    """Append the unmarked title when the rule holds. True when it wrote.
+
+    ``window`` bounds the search for the last title (see :data:`_TITLE_WINDOW`);
+    the SessionEnd hook passes it, a caller with no time budget does not."""
     with path.open("rb") as handle:
         if path.stat().st_size == 0:
             return False
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            if not _last_title_marked(data):
+            if not _last_title_marked(data, window):
                 return False
             title = stripped_title_backward(_entries_newest_first(data))
     if title is None:
@@ -181,7 +200,7 @@ def main() -> None:
         return
     path = Path(transcript)
     if path.is_file():
-        strip(path, session_id)
+        strip(path, session_id, _TITLE_WINDOW)
 
 
 if __name__ == "__main__":

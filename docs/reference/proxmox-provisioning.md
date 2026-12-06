@@ -34,7 +34,7 @@ Any other driver (e.g. `dir`) is refused without touching anything.
   every capacity read; a **provision** token (write, scoped to *this VM's*
   disk + memory config only) does the two mutating calls. Reads can never
   write; the provision token can't touch any other VM or power state.
-- **Every mutation is approval-gated** (Telegram/own-channel APPROVE/DENY) and
+- **Every mutation is approval-gated** (while Genesis is up: Approve/Reject buttons in the Telegram Approvals topic, answered only by a tap; while it is down: the guardian's own Approve/Deny buttons, or a typed APPROVE/DENY reply to its message) and
   **rate-capped** (`max_actions_per_week`, counting executed mutations).
 - **Never-raise contract.** Adapter methods return typed failure forms, never
   raise — a provisioning bug cannot crash the guardian tick.
@@ -220,7 +220,7 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names in the server's
   environment) and the alert stops at the next posture run.
 - **Grow disk (online):** the `provision_grow` MCP tool (`kind="disk"`) — asks
-  you to APPROVE, then grows the disk and runs `storage-expand` to absorb it
+  you to tap Approve, then grows the disk and runs `storage-expand` to absorb it
   per substrate (LVM-thin: pvresize → autoextend profile threshold 80 /
   percent 20 → verify `vg_free>0` + dmeventd monitoring; btrfs-on-LVM:
   pvresize → lvextend by the approved amount → `btrfs filesystem resize max` →
@@ -277,7 +277,7 @@ the ceilings without the GUI:
   burst rate needs its base rate and may not be lower than it, no rate above
   10^15, burst length times burst rate at most 10^15; a set QEMU refuses could
   sit pending and stop the drive at the next VM start), and the change is not
-  already in force. The APPROVE
+  already in force. The approval
   message shows the limits before and after, and whether the result is a real
   ceiling.
 - **Privilege:** the provision token's `VM.Config.Disk` on `/vms/<VMID>`

@@ -60,6 +60,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -741,6 +742,9 @@ async def check_pool_relief(
     from genesis.guardian.pool import measure_storage_pool
 
     now = now or datetime.now(UTC)
+    # The pass's clock advances by real elapsed time, so a recheck minutes later
+    # judges the window at its own moment, and an injected ``now`` stays exact.
+    started = time.monotonic()
     cfg = config.storage_pool
     if not cfg.enabled:
         return "disabled"
@@ -944,6 +948,26 @@ async def check_pool_relief(
             )
         return "early_deferred_to_window"
 
+    def early_waits_now(fp: Pressure, fresh: StoragePoolStatus) -> bool:
+        """Whether early relief must wait, judged at this moment: it waits when
+        the pass's window OR the window as it resolves now says so. The host
+        clock's zone can move mid-pass (set-timezone), and the pass's copy alone
+        would judge the old zone; a re-resolve that fails means wait."""
+        if fp.level != LEVEL_EARLY:
+            return False
+        at = now + timedelta(seconds=time.monotonic() - started)
+        if early_waits_for_window(fp, fresh, cfg, window, at):
+            return True
+        try:
+            current = resolve_window(config)
+        except Exception:
+            logger.warning(
+                "pool relief: could not re-resolve the deletion window — early relief waits",
+                exc_info=True,
+            )
+            return True
+        return early_waits_for_window(fp, fresh, cfg, current, at)
+
     async def recheck(target: str) -> tuple[str | None, str, str, bool]:
         """Re-measure; stop unless ``target`` is still allowed at the fresh level."""
         stop, fresh, fp = await _recheck_before_delete(
@@ -951,7 +975,7 @@ async def check_pool_relief(
         )
         if stop is not None:
             return stop, "", "", False
-        if target not in allowed(fp.level) or early_waits_for_window(fp, fresh, cfg, window, now):
+        if target not in allowed(fp.level) or early_waits_now(fp, fresh):
             # Eased from the reserve to early pressure, and this target (a young
             # lifeline) is not early relief's to take — or early relief now
             # waits for the deletion window.

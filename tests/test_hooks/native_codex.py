@@ -178,6 +178,7 @@ enabled = false
 [features]
 plugins = false
 remote_plugin = false
+mcp_connection_sharing = false
 [model_providers.fixture]
 name = "fixture"
 base_url = {json.dumps(url)}
