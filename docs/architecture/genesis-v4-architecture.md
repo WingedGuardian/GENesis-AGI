@@ -213,10 +213,25 @@ cognitive-state block for dispatched ones. The subsystems that act (surplus,
 reflection, outreach) read the workspace before acting. Needs W1.
 
 **W4. One propose path.** Surplus, reflection and outreach stop initiating
-actions and submit proposals to the ego's propose step. Expanded outreach lands
-here: finding, insight and opportunity producers that propose instead of send.
-The `outreach_history` category set already includes `finding`, `insight` and
-`opportunity`. Needs W1.
+actions and submit proposals to the ego's propose step. Needs W1.
+
+What gets retired: reflections and surplus delivering findings directly, and
+any subsystem deciding on its own to reach the owner. What gets reframed: deep
+reflection and surplus become PROPOSE sources.
+
+Expanded outreach lands here, as proposal producers rather than senders:
+
+| Category | Source | Example |
+|----------|--------|---------|
+| **Finding** | Recon plus a salience threshold | "A new framework relevant to your project" |
+| **Insight** | Pattern detection in reflection | "You have built three similar pipelines; template?" |
+| **Opportunity** | User model plus new information plus capabilities | "Given your skills and goals, an idea worth your time" |
+
+The `outreach_history` category set already accepts `finding`, `insight` and
+`opportunity`; the outreach code's own category list does not yet. Volume grows
+only on evidence: before a category sends more, its engagement data has to
+support it, and a sustained drop in engagement steps it back down, with the
+reason announced.
 
 **W5. Calibrated select.** Owner approval stays the select step. The
 arbitration discount (`config/ws2_ledger.yaml`, `arbitration: shadow`) moves to
@@ -228,24 +243,49 @@ never suppresses one.
 ### Adaptation
 
 **A1. A grading lane for attention decisions.** Grade whether a
-signal-triggered reflection or focus was worth it. This is the data source the
-learned-settings trigger waits for. Needs F1.
+signal-triggered reflection or focus was worth it: after each deep or strategic
+reflection, classify its output as actionable (its observations were later
+used) or noise, and credit or debit each signal that contributed. The same
+question applies to a workspace focus item: was it acted on, and did the action
+turn out well? This is the data source the learned-settings trigger waits for.
+Needs F1.
 
 **A2. Signal weights adapt.** The deferred trigger of the learned-settings
 registry (`ledger/learned_knobs.py`, #1595) fires on A1's grades. The registry
 already bounds every change to at most 5% of baseline per step and 20% in
 total, and writes through a ledger that can roll it back.
 
-**A3. Drives adapt on outcome quality.** Needs F2 and A1. Whether this runs
-through the learned-settings registry is the design question for its issue:
-the registry would mean adding a fourth knob group, narrowing drives to 20% of
-baseline instead of today's 0.10-0.50 bounds, and routing each change through
-an owner-approved proposal (#1595) instead of per-outcome updates.
+**A3. Drives adapt on outcome quality.** Needs F2 and A1. The design intent
+(the earlier "Loop 9"): periodically compute, per drive, what fraction of
+drive-aligned actions turned out well, and move the weight accordingly, more
+slowly than signal weights because drives are more fundamental, with one
+writer only. Whether this runs through the learned-settings registry is the
+design question for its issue: the registry would mean adding a fourth knob
+group, narrowing drives to 20% of a baseline instead of today's 0.10-0.50
+bounds (with a decision on what the baseline is, since live weights may already
+sit far from their initial values), and routing each change through an
+owner-approved proposal (#1595) instead of per-outcome updates.
 
-**A4. Procedural confidence decay.** A time term on procedure confidence,
-computed at query time: a procedure that stops being used fades toward a floor,
-and any successful use resets the clock. Maturity-gated, so a young install
-does not forget what it has barely learned.
+**A4. Procedural confidence decay.** Procedure confidence today is
+Laplace-smoothed success and failure counts with no time dimension, so a
+procedure that worked six months ago and has not been used since keeps its
+confidence forever. A4 adds exponential time decay, computed at query time as a
+pure function of base confidence, last use and now (no batch job):
+
+```
+decayed_confidence = max(floor, base_confidence * decay_rate ^ weeks_since_use)
+```
+
+With a decay rate of 0.95 a week and a floor of 0.1, a procedure starting at
+0.80 is at about 0.65 after 4 weeks unused, 0.43 after 12, 0.21 after 26 and at
+the floor after a year. Use resets the clock; a failed use still lowers base
+confidence through the counts. The floor keeps every procedure revivable.
+
+Decay is maturity-gated: on a young install (under roughly 50 procedures) it is
+off or very slow, because a system has to accumulate knowledge before it can
+afford to forget. What counts as "use" is a decision for its issue: today
+`last_used` moves on every retrieval, not only on an outcome (#3925), which
+would make decay rarely bite.
 
 ### Measurement: the acceptance test
 
