@@ -96,7 +96,7 @@ def parameters(alias, configured, plan, *, config=None):
     profile = transports.select(alias, config=config)
     configured = load_json(canonical(profile.validate_params(configured)))
     provider = profile.resolve(alias, config)
-    if provider.params:
+    if not pinned.qualification_defaults_compatible(provider, configured["upstream"]):
         raise Incomplete("alias has implicit routing parameters forbidden in qualification")
     for name, rows in plan.items():
         body = configured[corpus.route(name)]

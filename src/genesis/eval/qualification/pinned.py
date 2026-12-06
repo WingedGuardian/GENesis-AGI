@@ -977,6 +977,19 @@ def resolve(alias: str, config=None):
     return cfg
 
 
+def qualification_defaults_compatible(cfg, upstream: str) -> bool:
+    if not cfg.params:
+        return True
+    # The exact qualification provider.only replaces the production provider
+    # defaults on the wire. It must already enforce the production exclusion.
+    return (
+        cfg.name == "openrouter-deepseek-flash"
+        and cfg.provider_type == "openrouter"
+        and cfg.params == {"extra_body": {"provider": {"ignore": ["deepinfra"]}}}
+        and upstream.partition("/")[0].strip().casefold() != "deepinfra"
+    )
+
+
 def _number(value, low, high=None) -> bool:
     try:
         return (
@@ -1124,7 +1137,7 @@ class PinnedRouter:
         self.profile = select(alias, binding, config=self.config)
         self.cfg = self.profile.resolve(alias, self.config)
         self.params = load_json(canonical(self.profile.validate_params(params)))
-        if self.cfg.params:
+        if not qualification_defaults_compatible(self.cfg, self.params["upstream"]):
             raise LocalFailure("implicit routing parameters are forbidden in qualification")
         self.profile.validate_binding(binding, self.cfg, self.params)
         mode = frozen_credential_mode(binding)

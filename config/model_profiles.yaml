@@ -1603,20 +1603,22 @@ profiles:
     review_source: manual
 
   deepseek-v4.1-flash:
-    display_name: "DeepSeek V4.1 Flash"
+    display_name: "DeepSeek V4.1 Flash 1017"
     provider: deepseek
-    api_id: "deepseek/deepseek-v4.1-flash"
+    api_id: "deepseek/deepseek-v4.1-flash-1017"
     intelligence_tier: B
     reasoning: B
     instruction_following: B
     anti_sycophancy: B
     context_window: 1048576
     cost_tier: cheap
-    cost_per_mtok_in: 0.035
-    cost_per_mtok_out: 0.29
+    # Fallback estimate from DeepSeek's OpenRouter endpoint on 2026-12-01.
+    # Other upstreams may charge different rates.
+    cost_per_mtok_in: 0.15
+    cost_per_mtok_out: 0.60
     latency: low
     strengths:
-      - price (cheapest capable tier in this config)
+      - low token prices on standard endpoints
       - long context at 1M tokens
       - high-volume classification and extraction
     weaknesses:
@@ -1626,7 +1628,7 @@ profiles:
     avoid_for: [strategic_reflection, quality_calibration, foreground_conversation]
     free_tier:
       available: false
-    last_reviewed: "2026-09-21"
+    last_reviewed: "2026-12-01"
     review_source: manual
 
   # The same model on DeepSeek's own API, priced at DeepSeek's rate (pricing
@@ -1634,7 +1636,7 @@ profiles:
   # separate from deepseek-v4.1-flash, whose cost is OpenRouter's, so a cost
   # fallback never under-records the direct route.
   deepseek-flash-direct:
-    display_name: "DeepSeek V4.1 Flash (DeepSeek API)"
+    display_name: "DeepSeek V4.1 Flash 1017 (DeepSeek API)"
     provider: deepseek
     api_id: "deepseek/deepseek-flash"
     intelligence_tier: B
