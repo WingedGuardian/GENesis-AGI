@@ -9,6 +9,8 @@
 #   2. This install's EXACT non-classable identifiers (private repo/host names,
 #      hardware, tokens) read from the local release-fingerprint file when
 #      present — zero private bytes are tracked in this file.
+#   2b. A Co-authored-by trailer (blocks): it carries an email address into a
+#      message that cannot be rewritten once pushed.
 #   3. ADVISORY (never blocks): security-INCIDENT framing — a past-tense claim
 #      that this system leaked/exposed/stored credentials. Layers 1-2 are about
 #      PRIVACY (who/where); this one is a different axis that those miss.
@@ -195,6 +197,27 @@ PY
     fi
 fi
 
+# Layer 2b — a Co-authored-by trailer. It carries an email address, the
+# branch leak scan reads every commit message on a push, and a pushed message
+# cannot be rewritten (no force-push), so one trailer leaves a branch red for
+# good. A block, not an advisory (owner ruling 2026-12-05): before the push the
+# fix is free, and a contributor is credited by GitHub handle in the text
+# instead. Line numbers only: the matched line holds the address. The key
+# must start its line, as git requires of a trailer, and the text below a
+# `git commit -v` scissors line (the diff git strips) is not read. Scope is
+# this trailer only (the owner's ruling): other address lines, and commits
+# made by cherry-pick or rebase (which never run commit-msg), are not covered.
+CO_AUTHOR_RE='^co-authored-by[[:space:]]*:'
+co_author_lines=$(awk '/^# -+ >8 -+$/ { exit } { print }' "$MSG_FILE" | grep -naiE "$CO_AUTHOR_RE" | cut -d: -f1 | paste -sd, -)
+co_author_blocked=0
+if [ -n "$co_author_lines" ]; then
+    echo ""
+    echo "BLOCKED: Commit message contains a Co-authored-by line (line $co_author_lines)."
+    echo "  Delete that line and commit again. Credit a contributor by GitHub handle"
+    echo "  and PR number in the message text instead."
+    co_author_blocked=1
+fi
+
 # Layer 3 — ADVISORY, subject line only.
 #
 # SCOPE, decided by measurement rather than by what the regex happened to do.
@@ -338,6 +361,13 @@ if [ "$blocked" -eq 1 ]; then
     # sat directly on top of the "--no-verify" escape hatch, which disarms every
     # hook including the privacy gates — an advisory should not read as
     # instructions for getting past a block it has nothing to do with.
+    _emit_framing_advisory
+    exit 1
+fi
+
+if [ "$co_author_blocked" -eq 1 ]; then
+    # Its own remedy is printed above; the privacy tail and its --no-verify
+    # escape do not apply to a trailer the author can simply delete.
     _emit_framing_advisory
     exit 1
 fi
