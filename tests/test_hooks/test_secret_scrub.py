@@ -1303,6 +1303,57 @@ def test_a_long_run_of_labels_stays_linear():
     assert time.perf_counter() - start < 5
 
 
+def test_a_long_run_of_bare_labels_stays_linear():
+    start = time.perf_counter()
+    s.scrub("secret: abcdefgh12345678 " * 25_000)
+    s.scrub("the secret is abcdefgh12345678 " * 20_000)
+    assert time.perf_counter() - start < 5
+
+
+# A bare "secret" or "token" label (issue #5395). The two label groups above keep
+# their vocabulary; these carry their own grammar, so prose survives.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the secret is: hunter2here",
+        "secret: hunter2here",
+        "token is: abcdefgh12345678wxyz",
+        "secret = hunter2here",
+        "token: hunter2here123456",
+        "the secret is: hunter2here and then some",
+    ],
+)
+def test_a_bare_secret_or_token_label_redacts_its_value(text):
+    out = s.scrub(text)
+    assert "[REDACTED]" in out
+    assert "hunter2here" not in out and "abcdefgh12345678wxyz" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the secret is consistency",
+        "a token of thanks",
+        "the token is generated automatically",
+        "secret sauce recipe",
+        "the token expiry is 86400s",
+        "this is: fine",
+    ],
+)
+def test_a_bare_secret_or_token_label_leaves_prose_alone(text):
+    assert s.scrub(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["GH_TOKEN: opaquevalue123456789", "__TOKEN: opaquevalue123456789"],
+)
+def test_a_longer_name_ending_in_token_keeps_its_colon_form(text):
+    # The bare-label anchor rejects a preceding underscore: these are env labels,
+    # whose colon form is prose by the label fixtures, and must stay that way.
+    assert s.scrub(text) == text
+
+
 
 @pytest.mark.parametrize(
     "text",

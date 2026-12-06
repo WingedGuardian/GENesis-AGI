@@ -23,6 +23,22 @@ def test_label_api_and_plaintext_differential():
     assert helper("somePassword") is None
 
 
+def test_bare_secret_and_token_are_structured_labels():
+    """A bare member name is a credential label (issue #5395); longer names are not."""
+    path = Path(__file__).resolve().parents[2] / "scripts/hooks/secret_scrub.py"
+    namespace = {}
+    exec(compile(path.read_bytes(), str(path), "exec"), namespace)  # noqa: S102 - trusted source
+    helper = namespace["credential_label_kind"]
+    assert helper("secret") == "token"
+    assert helper("token") == "token"
+    assert helper("token  ") == "token"
+    assert helper("SECRET") == "env"
+    assert helper("secrets") is None
+    assert helper("tokens") is None
+    assert helper("my_token") is None
+    assert helper("secret_count") is None
+
+
 def test_classifier_boundary_classes():
     """Pin inherited grammar and precedence, independently of value scrubbing."""
     path = Path(__file__).resolve().parents[2] / "scripts/hooks/secret_scrub.py"

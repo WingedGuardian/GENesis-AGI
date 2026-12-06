@@ -344,9 +344,33 @@ _PASSWORD_FLOOR_PATTERN = re.compile(
     _PASSWORD_LABEL + _LABEL_SEPARATOR + r"(?P<value>(?P<quoted>\"[^\"]*\"|'[^']*')|[^\s,;]{4})",
     re.IGNORECASE,
 )
+# A BARE ``secret`` or ``token`` label (issue #5395). Neither label group above
+# carries these two words alone, so "the secret is: hunter2here" and "token: ..."
+# kept their values. Adding them to either group would redact ordinary prose
+# ("the secret is consistency", "a token of thanks"), so this arm has its own
+# grammar. The explicit separator must end in ":" or "=" and the value must be 8
+# or more credential characters, the same boundary the outbound detector draws
+# for the same words (``credential_assignment`` in
+# ``genesis/security/output_scanner.py``). The bare "is " form the known labels
+# accept needs no colon, so it keeps their 16-character floor and leaves short
+# prose words alone. The left anchor rejects a preceding letter, digit or
+# underscore, so this is the BARE label only: ``GH_TOKEN: ...`` and
+# ``__TOKEN: ...`` are longer names whose colon form stays prose, as the label
+# fixtures pin.
+_BARE_LABEL = r"(?<![A-Za-z0-9_])(?:secret|token)"
+_BARE_LABEL_EXPLICIT_PATTERN = re.compile(
+    _BARE_LABEL + r"\s*(?:is[^\S\r\n]*[:=]|[:=])\s*(?P<value>[A-Za-z0-9_\-\./+=]{8,})",
+    re.IGNORECASE,
+)
+_BARE_LABEL_IS_PATTERN = re.compile(
+    _BARE_LABEL + r"\s+is\s+(?P<value>[A-Za-z0-9_\-\./+=]{16,})",
+    re.IGNORECASE,
+)
 _LABEL_VALUE_RULES = (
     (_TOKEN_FLOOR_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+]*")),
     (_PASSWORD_FLOOR_PATTERN, re.compile(r"[^\s,;]*")),
+    (_BARE_LABEL_EXPLICIT_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
+    (_BARE_LABEL_IS_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
 )
 
 
@@ -589,6 +613,12 @@ def credential_label_kind(label: str) -> str | None:
     match = re.search(_ENV_LABEL + r"\s*\Z", label)
     if match and _SECRET_KEY_HINT.search(match.group("key")):
         return "env"
+    # A bare "secret" or "token" member (issue #5395). The plain-text quoted-key
+    # arm already treats both as credential labels and redacts their value
+    # whatever it holds; structured readers must agree, or a decoded JSON member
+    # named "secret" keeps a value the prose pass would have withheld.
+    if re.search(_BARE_LABEL + r"\s*\Z", label, re.IGNORECASE):
+        return "token"
     return None
 
 
