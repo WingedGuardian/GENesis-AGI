@@ -9,9 +9,13 @@ Versioning follows Genesis release stages (v3.0a → v3.0b → v3.1 → v4.0a…
 
 ## [Unreleased]
 
-## [v3.0b21] - 2026-12-05
+## [v3.0b21] - 2026-12-06
 
 ### Added
+
+- Add a supervised indexing queue cutover that preserves queued work and publishes readiness for the compatible runner. Provider activation and production qualification remain separate.
+
+- Added the configuration and database foundation for continuous Ego windows. Both Egos still run classic cycles by default. The settings editor preserves a newer mode selection when an older form saves unrelated settings.
 
 - Explicitly enrolled cross-owner agents can converse and propose through the native asynchronous front door after a separate shared-conversation grant. Shared turns use public context without tools or private enrichment, queue an informational owner notice, and cannot promote themselves into trusted action or proactive outbox authority. Existing same-owner conversations retain their permissions.
 
@@ -146,6 +150,8 @@ Versioning follows Genesis release stages (v3.0a → v3.0b → v3.1 → v4.0a…
 
 
 ### Changed
+
+- Rewrite the README against the current code: describe the FalkorDB graph store, cross-store repair and the A2A peer layer; scope claims about self-edits, self-healing and outbound gating to what ships; correct stale counts; and restate the roadmap (coordination between instances moves to V3.x on top of A2A; V4 is one coherent, measured mind on a single install).
 
 - **Task creation refuses retained or occupied worktree state rather than resetting it.**
   Live saved-path recovery is unchanged; missing-path recovery may refuse rather
