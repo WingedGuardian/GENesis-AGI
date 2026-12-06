@@ -39,6 +39,10 @@ async def create_all_tables(db: aiosqlite.Connection) -> None:
 
     await install_ego_window_schema(db)
 
+    from genesis.db.ego_cycle_search_schema import install_ego_cycle_search_schema
+
+    await install_ego_cycle_search_schema(db)
+
     from genesis.db.peer_status import install_base
 
     await install_base(db)

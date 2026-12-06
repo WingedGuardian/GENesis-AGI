@@ -12,6 +12,10 @@
       "command": "{{GENESIS_ROOT}}/.claude/mcp/run-mcp-server",
       "args": ["--server", "memory"]
     },
+    "genesis-ego": {
+      "command": "{{GENESIS_ROOT}}/.claude/mcp/run-mcp-server",
+      "args": ["--server", "ego"]
+    },
     "genesis-outreach": {
       "command": "{{GENESIS_ROOT}}/.claude/mcp/run-mcp-server",
       "args": ["--server", "outreach"]

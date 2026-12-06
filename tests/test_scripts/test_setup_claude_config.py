@@ -54,13 +54,22 @@ def test_every_excluded_server_still_reaches_the_profiles_that_need_it():
     """Leaving a server out of .mcp.json is only safe while the template still
     carries it AND a dispatch profile still names it: the profile render is the
     only way left to reach it, and it can only remove servers, never add them."""
+    import ast
+
     from genesis.cc.direct_session import _PROFILE_TO_MCP
     from genesis.cc.session_config import _MCP_PROFILES
 
     mod = _module()
-    # Only MCP profiles a DirectSession profile actually maps to are reachable:
-    # a server named by an orphaned _MCP_PROFILES entry is still unreachable.
-    reachable = {s for p in set(_PROFILE_TO_MCP.values()) for s in _MCP_PROFILES.get(p, ())}
+    # The two Egos build their cycle profiles directly at runtime.
+    ego_init = TEMPLATE.parent.parent / "src/genesis/runtime/init/ego.py"
+    ego_profiles = {
+        node.args[0].value for node in ast.walk(ast.parse(ego_init.read_text()))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "build_mcp_config" and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    profiles = set(_PROFILE_TO_MCP.values()) | ego_profiles
+    reachable = {s for p in profiles for s in _MCP_PROFILES.get(p, ())}
     template = _template_servers()
     for server in mod.INTERACTIVE_EXCLUDED_SERVERS:
         assert server in template, f"{server!r} left the template: dispatch loses it too"
