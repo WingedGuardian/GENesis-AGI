@@ -1,0 +1,214 @@
+"""Exercise verified-generation commissioning through the operator command."""
+
+import fcntl
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+from contextlib import suppress
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts/transcript_pool_migration.sh"
+
+
+@pytest.fixture
+def migration(tmp_path):
+    home = tmp_path / "home"
+    genesis = home / "genesis"
+    state = home / ".genesis"
+    target = tmp_path / "share"
+    for directory in (genesis, target, home / ".gnupg"):
+        directory.mkdir(parents=True, mode=0o700)
+    secrets = tmp_path / "secrets"
+    secrets.write_text("GENESIS_BACKUP_PASSPHRASE=synthetic-fixture-key\n")
+    environment = {
+        "HOME": str(home), "GENESIS_HOME": str(state), "GENESIS_DIR": str(genesis),
+        "PATH": os.environ["PATH"], "SECRETS_PATH": str(secrets),
+        "GENESIS_BACKUP_TIER2_BACKEND": "local", "GENESIS_BACKUP_LOCAL_PATH": str(target),
+        "GENESIS_BACKUP_NAS_HOST": "unit-host",
+    }
+
+    def command(action, *, background=False, **overrides):
+        argv = ["bash", str(SCRIPT), action]
+        env = environment | overrides
+        if background:
+            return subprocess.Popen(
+                argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True,
+            )
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=45)
+
+    return command, target, state, secrets
+
+
+def test_commission_is_idempotent_and_bound_to_its_backend(migration, tmp_path):
+    command, target, _, _ = migration
+    assert command("status").returncode == 3
+    first = command("commission")
+    assert first.returncode == 0, first.stderr
+    generation = first.stdout.strip()
+    assert re.fullmatch(r"[a-f0-9]{32}", generation)
+    family = target / "Genesis/unit-host/transcript-verified"
+    locator_before = (family / "active.json.gpg").read_bytes()
+    assert (family / generation / "generation.json.gpg").is_file()
+    assert list((family / generation / "objects").iterdir()) == []
+    assert sorted(path.name for path in family.iterdir()) == sorted((generation, "active.json.gpg"))
+    assert list(target.rglob("COMPLETE")) == []
+    assert command("status").stdout.strip() == generation
+    assert command("commission").stdout.strip() == generation
+    assert (family / "active.json.gpg").read_bytes() == locator_before
+
+    copied = target.with_name(target.name + "\n")
+    shutil.copytree(target, copied)
+    wrong = command("status", GENESIS_BACKUP_LOCAL_PATH=str(copied))
+    assert wrong.returncode == 1
+    assert (copied / "Genesis/unit-host/transcript-verified/active.json.gpg").read_bytes() == locator_before
+
+
+def test_commission_preserves_restore_host_selection(migration):
+    command, target, _, _ = migration
+    earlier = target / "Genesis/earlier-host/20261205T005000Z"
+    earlier.mkdir(parents=True)
+    marker = earlier / "COMPLETE"
+    marker.write_bytes(b"genesis-snapshot 1\n")
+    result = command("commission")
+    assert result.returncode == 1
+    assert list((target / "Genesis").iterdir()) == [earlier.parent]
+    assert marker.read_bytes() == b"genesis-snapshot 1\n"
+
+
+def test_commission_uses_the_entry_lock_even_with_a_dotenv_override(migration, tmp_path):
+    command, target, state, secrets = migration
+    alternate = tmp_path / "alternate"
+    secrets.write_text(secrets.read_text() + f"GENESIS_HOME={alternate}\n")
+    lock = state / "locks/backup-restore.lock"
+    lock.parent.mkdir(parents=True)
+    with lock.open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = command("commission")
+    assert result.returncode == 73
+    assert not alternate.exists()
+    assert list(target.iterdir()) == []
+
+
+def test_missing_passphrase_refuses_before_creating_remote_paths(migration):
+    command, target, _, secrets = migration
+    secrets.write_text("GENESIS_BACKUP_PASSPHRASE=\n")
+    result = command("commission")
+    assert result.returncode == 1
+    assert list(target.iterdir()) == []
+    assert "backup passphrase is missing" in result.stderr
+
+
+def test_bad_encryption_output_cannot_publish_authority(migration, tmp_path):
+    command, target, _, _ = migration
+    executable = tmp_path / "gpg"
+    executable.write_text(
+        '#!/usr/bin/env bash\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '    case "$1" in\n'
+        '        --output) output="$2"; shift ;;\n'
+        '        --symmetric) printf "invalid fixture ciphertext" >"$output"; exit 0 ;;\n'
+        '    esac\n'
+        '    shift\n'
+        'done\n'
+        'exit 1\n'
+    )
+    executable.chmod(0o700)
+    result = command("commission", PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert result.returncode == 1
+    assert list(target.iterdir()) == []
+
+
+def test_relative_backend_path_refuses_without_mutation(migration):
+    command, target, _, _ = migration
+    result = command("commission", GENESIS_BACKUP_LOCAL_PATH="relative-target")
+    assert result.returncode == 1
+    assert "local backup root must be absolute" in result.stderr
+    assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["smbclient", "realpath"])
+def test_cancel_directed_at_the_launcher_releases_the_lock(migration, tmp_path, operation):
+    command, _, state, _ = migration
+    executable = tmp_path / operation
+    started = tmp_path / "transfer-started"
+    completed = tmp_path / "transfer-completed"
+    startup = (
+        'if [ "${1:-}" != -e ] || [ "${2:-}" != -z ]; then exec /usr/bin/realpath "$@"; fi\n'
+        if operation == "realpath" else ""
+    )
+    executable.write_text(
+        '#!/usr/bin/env bash\n' + startup +
+        'printf "%s" "$$" >"$FIXTURE_STARTED"\n'
+        'sleep 30\n'
+        'touch "$FIXTURE_COMPLETED"\n'
+    )
+    executable.chmod(0o700)
+    process = command(
+        "status", background=True, PATH=f"{tmp_path}:{os.environ['PATH']}",
+        GENESIS_BACKUP_TIER2_BACKEND="smb" if operation == "smbclient" else "local",
+        GENESIS_BACKUP_NAS="//unused.invalid/fixture",
+        FIXTURE_STARTED=str(started), FIXTURE_COMPLETED=str(completed),
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not started.is_file() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.is_file()
+        process.terminate()
+        _, stderr = process.communicate(timeout=6)
+        assert process.returncode == 143, stderr
+        lock = state / "locks/backup-restore.lock"
+        with lock.open("a") as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not completed.exists()
+    finally:
+        if process.poll() is None:
+            if started.is_file() and started.read_text().isdigit():
+                with suppress(ProcessLookupError):
+                    os.kill(int(started.read_text()), signal.SIGKILL)
+            process.kill()
+            process.communicate(timeout=35)
+
+
+def test_corrupt_locator_blocks_commission_and_preserves_existing_record(migration):
+    command, target, _, _ = migration
+    first = command("commission")
+    assert first.returncode == 0, first.stderr
+    family = target / "Genesis/unit-host/transcript-verified"
+    locator = family / "active.json.gpg"
+    locator.write_bytes(b"synthetic invalid record")
+    assert command("status").returncode == 1
+    assert command("commission").returncode == 1
+    assert locator.read_bytes() == b"synthetic invalid record"
+    assert len(list(family.iterdir())) == 2
+
+
+def test_missing_record_under_present_locator_blocks_commission(migration):
+    command, target, _, _ = migration
+    first = command("commission")
+    assert first.returncode == 0, first.stderr
+    family = target / "Genesis/unit-host/transcript-verified"
+    generation = first.stdout.strip()
+    (family / generation / "generation.json.gpg").unlink()
+    assert command("commission").returncode == 1
+    assert {path.name for path in family.iterdir()} == {generation, "active.json.gpg"}
+
+
+def test_unpublished_generation_is_preserved_on_a_new_commission(migration):
+    command, target, _, _ = migration
+    family = target / "Genesis/unit-host/transcript-verified"
+    orphan = family / ("8" * 32)
+    (orphan / "objects").mkdir(parents=True)
+    orphan_bytes = orphan / "objects/fixture-stage"
+    orphan_bytes.write_bytes(b"earlier unrecognized data")
+    assert command("status").returncode == 3
+    result = command("commission")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() != orphan.name
+    assert orphan_bytes.read_bytes() == b"earlier unrecognized data"

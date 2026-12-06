@@ -78,8 +78,8 @@ The selected workspace stores its verified-format cache by generation.
 An unsupported declaration or mismatched manifest reports transcript recovery
 incomplete. Other selected components continue through their normal recovery.
 
-This reader delivery keeps capture on the existing format. New-format capture
-and persistent analytics settings recovery arrive in dependent changes.
+The scheduled backup continues to publish its current format during generation
+commissioning. Seed and writer activation are separate steps.
 The standalone transcript capture helper accepts an absent directory for an
 explicitly selected project as an empty input. Other project inspection errors,
 symlinks, and non-directory entries report an incomplete capture. The required
@@ -89,6 +89,31 @@ Reserved analytics dataset archives are reported unavailable until their
 settings-aware decoder is installed. For recovery runtime requirements and
 credential handling, see
 [recovery and portability](recovery-and-portability-workflow.md).
+
+## Commission a verified generation
+
+Run these commands from the installation using its normal backup credentials.
+Commissioning prepares the encrypted authority records and an empty object
+directory under the configured backup host on an approved backend.
+
+```sh
+bash scripts/transcript_pool_migration.sh status
+bash scripts/transcript_pool_migration.sh commission
+```
+
+Both commands print the active generation ID on success. `status` exits 3
+when the backend confirms that the active locator is absent. An unreadable
+record, a binding mismatch, or an unavailable backend produces an error.
+`commission` verifies a published generation and returns its existing ID on a
+repeat request. If the previous attempt stopped before publishing its locator,
+a new commissioning request can reserve a fresh generation while preserving
+the earlier directory.
+
+Commissioning uses the backup/restore lock and exits 73 when that lock is
+busy. It can create the configured host on an empty share. On a populated
+backup namespace it requires the configured host to exist, preserving the
+normal restore's host discovery. For a local backup backend, use an absolute
+directory in `GENESIS_BACKUP_LOCAL_PATH`.
 
 ## Historical snapshot retention
 
