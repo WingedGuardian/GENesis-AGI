@@ -84,6 +84,8 @@ EXPECTED_TABLES = [
     "ego_proposal_revisions",  # ego lifecycle PR-4: prior-value audit trail for versioned revision (dark)
     "ego_continuous_windows",
     "ego_continuous_turns",
+    "ego_window_digests",
+    "ego_window_digest_deliveries",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
 ]
 

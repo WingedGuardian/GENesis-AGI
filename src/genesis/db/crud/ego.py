@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import aiosqlite
 
+if TYPE_CHECKING:
+    from genesis.db.crud.ego_window_digests import WindowDigestReceipt
+
 logger = logging.getLogger(__name__)
 
+_DIGEST_RECEIPT_GUARD = """
+    AND EXISTS (
+        SELECT 1 FROM ego_window_digest_deliveries receipt
+        JOIN ego_window_digests digest ON digest.id = receipt.digest_id,
+             json_each(digest.proposal_revisions) item
+        WHERE receipt.digest_id = ? AND receipt.chat_id = ? AND receipt.delivery_id = ?
+          AND digest.delivered_at IS NOT NULL
+          AND json_extract(item.value, '$[0]') = ego_proposals.id
+          AND json_extract(item.value, '$[1]') = ego_proposals.revision_num
+    )
+"""
 
 # ---------------------------------------------------------------------------
 # ego_cycles
@@ -505,6 +520,7 @@ async def create_proposal(
     last_validated_at: str | None = None,
     scope: str | None = None,
     scope_revision: int | None = None,
+    window_digest_eligible: bool = False,
 ) -> str:
     """Insert a new ego proposal. Returns the id."""
     if created_at is None:
@@ -517,9 +533,9 @@ async def create_proposal(
             recurring, memory_basis, realist_verdict, realist_reasoning,
             ego_source, goal_id, content_hash, content_size,
             original_content, expected_outputs, revalidate_at, last_validated_at,
-            scope, scope_revision)
+            scope, scope_revision, window_digest_revision)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                   ?, ?, ?, ?, ?, ?)""",
+                   ?, ?, ?, ?, ?, ?, ?)""",
         (
             id,
             action_type,
@@ -550,6 +566,7 @@ async def create_proposal(
             last_validated_at,
             scope,
             scope_revision,
+            1 if window_digest_eligible else None,
         ),
     )
     await db.commit()
@@ -639,6 +656,7 @@ async def resolve_proposal(
     user_response: str | None = None,
     resolved_at: str | None = None,
     expected_revision: int | None = None,
+    expected_receipt: WindowDigestReceipt | None = None,
 ) -> bool:
     """Update a proposal's status. Returns True if a row was updated.
 
@@ -659,6 +677,9 @@ async def resolve_proposal(
     if expected_revision is not None:
         sql += " AND revision_num = ?"
         params.append(expected_revision)
+    if expected_receipt is not None:
+        sql += _DIGEST_RECEIPT_GUARD
+        params.extend((expected_receipt.digest_id, expected_receipt.chat_id, expected_receipt.delivery_id))
     cursor = await db.execute(sql, params)
     await db.commit()
     return cursor.rowcount > 0
@@ -1046,6 +1067,8 @@ async def withdraw_proposal(
 async def unboard_proposal(
     db: aiosqlite.Connection,
     id: str,
+    *,
+    require_rank: bool = False,
 ) -> bool:
     """Remove a pending proposal from the board without changing status.
 
@@ -1054,8 +1077,8 @@ async def unboard_proposal(
     Returns True if a row was updated.
     """
     cursor = await db.execute(
-        "UPDATE ego_proposals SET rank = NULL WHERE id = ? AND status = 'pending'",
-        (id,),
+        "UPDATE ego_proposals SET rank = NULL WHERE id = ? AND status = 'pending' AND (NOT ? OR rank IS NOT NULL)",
+        (id, require_rank),
     )
     await db.commit()
     return cursor.rowcount > 0
@@ -1225,17 +1248,25 @@ async def revoke_proposal(
     id: str,
     *,
     user_response: str | None = None,
+    expected_revision: int | None = None,
+    expected_receipt: WindowDigestReceipt | None = None,
 ) -> bool:
     """Revoke an approved proposal (approved → rejected).
 
     Used during the grace period between approval and dispatch.
     Returns True if a row was updated.
     """
-    cursor = await db.execute(
+    sql = (
         "UPDATE ego_proposals SET status = 'rejected', user_response = ?, "
-        "resolved_at = ? WHERE id = ? AND status = 'approved'",
-        (user_response or "revoked by user", datetime.now(UTC).isoformat(), id),
+        "resolved_at = ? WHERE id = ? AND status = 'approved' AND (? IS NULL OR revision_num = ?)"
     )
+    params: list = [
+        user_response or "revoked by user", datetime.now(UTC).isoformat(), id, expected_revision, expected_revision,
+    ]
+    if expected_receipt is not None:
+        sql += _DIGEST_RECEIPT_GUARD
+        params.extend((expected_receipt.digest_id, expected_receipt.chat_id, expected_receipt.delivery_id))
+    cursor = await db.execute(sql, params)
     await db.commit()
     return cursor.rowcount > 0
 

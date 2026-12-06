@@ -2715,6 +2715,11 @@ verified: 6b33f10fa 2026-12-05
   mid-wait orphans the question (accepted; late reply falls to triage).
   Sequential delivery is load-bearing: two concurrent waiters in one chat
   make standalone replies unresolvable (`resolve_scoped_pending`).
+- The proposal workflow can freeze continuous-window Telegram digests for
+  delivery retries. A durable reservation allows one fresh final digest.
+  Delivery eligibility applies to the selected revision. A confirming chat
+  and message receipt binds the displayed order, and the proposal update
+  rechecks the receipt and revision together.
 - **`capability_aggregator.py` → `capability_map` table** = per-domain
   self-confidence from up to 6 sources (inverse-confidence weighted; the
   Outcome-Bus feed is flag-gated, default OFF). Reads split by intent: `get_all` and

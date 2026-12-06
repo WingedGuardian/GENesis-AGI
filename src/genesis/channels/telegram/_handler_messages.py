@@ -1118,6 +1118,30 @@ async def _try_proposal_resolution(ctx: HandlerContext, msg, reply_to_id: str) -
         return False
 
 
+async def _resolve_window_digest_reply(ctx: HandlerContext, msg, digest) -> bool:
+    from genesis.db.crud.ego_window_digests import WindowDigestReceipt
+    from genesis.ego.proposals import parse_proposal_decisions
+
+    decisions = parse_proposal_decisions(msg.text)
+    if not decisions:
+        return False
+    if -1 in decisions:
+        await msg.reply_text("Send “approve all pending” or “reject all pending” as a separate message.")
+        return True
+    receipt = WindowDigestReceipt(digest.id, msg.chat.id, str(msg.reply_to_message.message_id))
+    results = await ctx.proposal_workflow.resolve_window_digest(digest, decisions, receipt=receipt)
+    statuses = list(results.values())
+    summary = ", ".join(
+        f"{count} {status}" for status in ("approved", "rejected", "cancelled")
+        if (count := statuses.count(status))
+    ) or "no changes. The proposal may have changed or already been resolved."
+    with contextlib.suppress(Exception):
+        await msg.reply_text(f"✅ Resolved: {summary}")
+    if "approved" in statuses:
+        _trigger_immediate_sweep()
+    return True
+
+
 async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
     """Resolve the most recent pending proposal batch from a bare message.
 
@@ -1161,6 +1185,7 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
     if has_cancel:
         try:
             from genesis.db.crud import ego as ego_crud
+            from genesis.db.crud import ego_window_digests
 
             approved = await ego_crud.list_proposals(ctx.db, status="approved", limit=10)
             if not approved:
@@ -1169,6 +1194,10 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
                 return True
 
             batch_id = approved[0].get("batch_id")
+            if batch_id and await ego_window_digests.is_window_batch(ctx.db, batch_id):
+                with contextlib.suppress(Exception):
+                    await msg.reply_text("Reply to the window digest or use the dashboard to cancel a proposal.")
+                return True
             if 0 in decisions:
                 # "cancel all" — revoke all approved in this batch
                 revoked = await ctx.proposal_workflow.revoke_approved_proposals(batch_id)
@@ -1191,6 +1220,7 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
     # Resolve proposals
     try:
         from genesis.db.crud import ego as ego_crud
+        from genesis.db.crud import ego_window_digests
 
         # Cross-batch resolution: sentinel -1 resolves ALL pending
         if -1 in decisions:
@@ -1263,6 +1293,11 @@ async def _try_bare_proposal_resolution(ctx: HandlerContext, msg) -> bool:
                         "Try 'approve all pending' or reply to a specific proposal."
                     )
                 return True  # Consumed — gave feedback
+
+            if await ego_window_digests.is_window_batch(ctx.db, batch_id):
+                with contextlib.suppress(Exception):
+                    await msg.reply_text("Reply to the window digest or use the dashboard to resolve a proposal.")
+                return True
 
             # Handle "approve all" / "reject all" (sentinel key 0)
             if 0 in decisions:
@@ -1445,10 +1480,35 @@ async def handle_text(ctx: HandlerContext, update: Update, context: ContextTypes
         reply_to=msg.reply_to_message.message_id if msg.reply_to_message else None,
     )
 
+    window_digest = None
+    if msg.reply_to_message:
+        from genesis.db.crud import ego_window_digests
+        from genesis.ego.proposals import WINDOW_DIGEST_CHUNK_PREFIX
+
+        quoted_text = getattr(msg.reply_to_message, "text", None)
+        has_quoted_text = isinstance(quoted_text, str) and bool(quoted_text)
+        marked_digest = has_quoted_text and quoted_text.startswith(WINDOW_DIGEST_CHUNK_PREFIX)
+        try:
+            if ctx.db is not None and ctx.proposal_workflow is not None:
+                window_digest = await ego_window_digests.get_by_delivery(
+                    ctx.db, msg.chat.id, str(msg.reply_to_message.message_id),
+                )
+                if window_digest is not None and await _resolve_window_digest_reply(ctx, msg, window_digest):
+                    return
+            if window_digest is None and marked_digest:
+                await msg.reply_text("That digest delivery is unconfirmed. Reply to its confirmed copy or use the dashboard.")
+                return
+        except Exception:
+            log.warning("Could not verify or resolve continuous Ego proposal reply", exc_info=True)
+            if window_digest is not None or marked_digest or not has_quoted_text:
+                with contextlib.suppress(Exception):
+                    await msg.reply_text("I couldn’t verify that proposal reply. Please check the dashboard.")
+                return
+
     # Bare "approve"/"reject" typed into the Approvals topic — resolve
     # the most recent pending autonomous CLI approval without requiring
     # a formal Telegram quote-reply.  No-op for anything else.
-    if await _try_bare_approval_resolution(ctx, msg, user):
+    if window_digest is None and await _try_bare_approval_resolution(ctx, msg, user):
         return
 
     # Bare proposal decisions in the ego_proposals topic (no quote-reply needed)
@@ -1461,7 +1521,7 @@ async def handle_text(ctx: HandlerContext, update: Update, context: ContextTypes
     # instructions). The CC session can discuss and resolve proposals
     # conversationally.
 
-    if msg.reply_to_message:
+    if msg.reply_to_message and window_digest is None:
         reply_to_id = str(msg.reply_to_message.message_id)
 
         if await _try_button_only_reply_nudge(ctx, msg, reply_to_id):
@@ -1507,7 +1567,7 @@ async def handle_text(ctx: HandlerContext, update: Update, context: ContextTypes
     # variant only matches a waiter whose prompt was DELIVERED to this exact
     # chat+thread, so cross-chat conflation is structurally impossible. A
     # waiter without recorded delivery context is never eligible.
-    if ctx.reply_waiter and msg.text:
+    if window_digest is None and ctx.reply_waiter and msg.text:
         thread_key = f"{msg.chat.id}:{getattr(msg, 'message_thread_id', None) or 'dm'}"
         try:
             resolved_keys = ctx.reply_waiter.resolve_scoped_pending(
