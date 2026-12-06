@@ -2719,7 +2719,8 @@ verified: 6b33f10fa 2026-12-05
   delivery retries. A durable reservation allows one fresh final digest.
   Delivery eligibility applies to the selected revision. A confirming chat
   and message receipt binds the displayed order, and the proposal update
-  rechecks the receipt and revision together.
+  rechecks the receipt and revision together. A decision covering a split
+  digest requires an explicit whole-digest command.
 - **`capability_aggregator.py` → `capability_map` table** = per-domain
   self-confidence from up to 6 sources (inverse-confidence weighted; the
   Outcome-Bus feed is flag-gated, default OFF). Reads split by intent: `get_all` and

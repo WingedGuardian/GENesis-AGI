@@ -1,6 +1,8 @@
 """Exact digest selection and receipt recovery on disposable databases."""
 
+import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -137,6 +139,95 @@ async def test_final_digest_reserves_one_fresh_delivery_across_recovery(monkeypa
         assert send.await_count == 2
         queued = await ego_window_digests.get_undelivered(db, "W")
         assert queued.proposal_revisions == (("recovered", 1),)
+
+
+async def test_normal_flush_discards_a_stale_never_attempted_reservation(monkeypatch):
+    async with aiosqlite.connect(":memory:") as db:
+        db.row_factory = aiosqlite.Row
+        await create_all_tables(db)
+        assert await ego_windows.create_window(
+            db, window_id="W", ego_source=_SOURCE, action_label="fixture",
+            model="opus", window_minutes=60, requested_at=_AT,
+        )
+        await CompactionEngine(db=db).store_cycle(EgoCycle(
+            id="C", output_text="fixture", created_at=_AT, ego_source=_SOURCE,
+            mode="continuous", window_id="W", turn_index=1,
+        ))
+        workflow = ProposalWorkflow(db=db)
+        topic = TopicManager(bot=Mock(), forum_chat_id=_CHAT)
+        topic._persistent_topics[TOPIC_CATEGORY] = 5
+        workflow.set_topic_manager(topic)
+        send = AsyncMock(side_effect=map(str, range(10, 20)))
+        monkeypatch.setattr(topic, "_send_single", send)
+        await _proposal(db, "normal")
+        assert await workflow.flush_window_digest("W")
+        await _proposal(db, "stale")
+        assert not await workflow.flush_window_digest("W")
+        assert await ego.revise_proposal(db, "stale", expected_revision=1, content="Changed after reservation") == 2
+        await db.execute(
+            "UPDATE ego_window_digests SET last_attempt_at = ? WHERE delivered_at IS NOT NULL",
+            ((datetime.now(UTC) - timedelta(minutes=16)).isoformat(),),
+        )
+        await db.commit()
+
+        assert not await workflow.flush_window_digest("W")
+        assert send.await_count == 1
+        assert await ego_window_digests.get_undelivered(db, "W") is None
+
+
+async def test_normal_and_final_flush_share_one_delivery_lock(monkeypatch):
+    async with aiosqlite.connect(":memory:") as db:
+        db.row_factory = aiosqlite.Row
+        await create_all_tables(db)
+        assert await ego_windows.create_window(
+            db, window_id="W", ego_source=_SOURCE, action_label="fixture",
+            model="opus", window_minutes=60, requested_at=_AT,
+        )
+        await CompactionEngine(db=db).store_cycle(EgoCycle(
+            id="C", output_text="fixture", created_at=_AT, ego_source=_SOURCE,
+            mode="continuous", window_id="W", turn_index=1,
+        ))
+        workflow = ProposalWorkflow(db=db)
+        topic = TopicManager(bot=Mock(), forum_chat_id=_CHAT)
+        topic._persistent_topics[TOPIC_CATEGORY] = 5
+        workflow.set_topic_manager(topic)
+        normal_sending, final_read, allow_send = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delivered = []
+
+        async def send(text, **_kwargs):
+            delivered.append(text)
+            if len(delivered) == 1:
+                normal_sending.set()
+                async with asyncio.timeout(5):
+                    await allow_send.wait()
+            return str(10 + len(delivered))
+
+        read_pending = ego_window_digests.get_undelivered
+
+        async def observe_read(*args, **kwargs):
+            pending = await read_pending(*args, **kwargs)
+            if asyncio.current_task().get_name() == "final-digest-fixture":
+                final_read.set()
+            return pending
+
+        monkeypatch.setattr(topic, "_send_single", send)
+        monkeypatch.setattr(ego_window_digests, "get_undelivered", observe_read)
+        await _proposal(db, "normal")
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            normal = tasks.create_task(workflow.flush_window_digest("W"))
+            await normal_sending.wait()
+            await _proposal(db, "later")
+            final = tasks.create_task(workflow.flush_window_digest("W", final=True), name="final-digest-fixture")
+            try:
+                async with asyncio.timeout(0.25):
+                    await final_read.wait()
+            except TimeoutError:
+                pass
+            allow_send.set()
+        assert normal.result() and final.result()
+        assert len(delivered) == 2
+        last = await ego_window_digests.get_by_delivery(db, _CHAT, "12")
+        assert last.proposal_revisions == (("later", 1),)
 
 
 @pytest.mark.parametrize(
@@ -327,6 +418,12 @@ async def test_frozen_telegram_digest_retries_partial_delivery_and_resolves_only
         assert (await ego.get_proposal(db, second[-1]))["status"] == "pending"
         assert "unconfirmed" in message.reply_text.await_args.args[0]
         message.reply_to_message.message_id = 21
+        for ambiguous in ("yes", "go ahead", "no"):
+            message.text = ambiguous
+            await _handler_messages.handle_text(ctx, update, None)
+            assert (await ego.get_proposal(db, second[-1]))["status"] == "pending"
+            assert "approve N" in message.reply_text.await_args.args[0]
+        sweep.assert_not_called()
         message.text = "approve 1"
         await _handler_messages.handle_text(ctx, update, None)
         assert (await ego.get_proposal(db, second[-1]))["status"] == "approved"
@@ -348,3 +445,8 @@ async def test_frozen_telegram_digest_retries_partial_delivery_and_resolves_only
         message.text = "cancel 1"
         await _handler_messages.handle_text(ctx, update, None)
         assert (await ego.get_proposal(db, second[-1]))["status"] == "rejected"
+        message.text = "approve all"
+        await _handler_messages.handle_text(ctx, update, None)
+        assert (await ego.get_proposal(db, first[1]))["status"] == "approved"
+        assert (await ego.get_proposal(db, first[0]))["status"] == "pending"
+        assert (await ego.get_proposal(db, quiet[0]))["status"] == "pending"

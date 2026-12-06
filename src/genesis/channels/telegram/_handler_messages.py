@@ -1128,6 +1128,11 @@ async def _resolve_window_digest_reply(ctx: HandlerContext, msg, digest) -> bool
     if -1 in decisions:
         await msg.reply_text("Send “approve all pending” or “reject all pending” as a separate message.")
         return True
+    if 0 in decisions and digest.delivery_count != 1 and "all" not in msg.text.lower().split():
+        await msg.reply_text(
+            "Reply with “approve N” or “reject N” for one proposal, or say “approve all” or “reject all” for the digest.",
+        )
+        return True
     receipt = WindowDigestReceipt(digest.id, msg.chat.id, str(msg.reply_to_message.message_id))
     results = await ctx.proposal_workflow.resolve_window_digest(digest, decisions, receipt=receipt)
     statuses = list(results.values())

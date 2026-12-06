@@ -5,16 +5,32 @@ from dataclasses import dataclass, field
 
 import aiosqlite
 
-_AVAILABLE_PROPOSALS = """
+_ELIGIBLE_PROPOSALS = """
     FROM ego_proposals p
     JOIN ego_cycles c ON c.id = p.cycle_id
     JOIN ego_continuous_windows w ON w.id = c.window_id AND w.ego_source = p.ego_source
     WHERE p.status = 'pending' AND p.window_digest_revision = p.revision_num
+"""
+
+_AVAILABLE_PROPOSALS = f"""
+    {_ELIGIBLE_PROPOSALS}
       AND NOT EXISTS (
           SELECT 1 FROM ego_window_digests d, json_each(d.proposal_revisions) item
           WHERE d.window_id = c.window_id AND json_extract(item.value, '$[0]') = p.id
             AND json_extract(item.value, '$[1]') = p.revision_num
       )
+"""
+
+_STALE_RESERVATION = f"""
+    EXISTS (
+        SELECT 1 FROM json_each(digest.proposal_revisions) item
+        WHERE NOT EXISTS (
+            SELECT 1 {_ELIGIBLE_PROPOSALS}
+            AND c.window_id = digest.window_id
+            AND p.id = json_extract(item.value, '$[0]')
+            AND p.revision_num = json_extract(item.value, '$[1]')
+        )
+    )
 """
 
 
@@ -26,6 +42,7 @@ class FrozenWindowDigest:
     proposal_revisions: tuple[tuple[str, int], ...]
     created_at: str
     last_attempt_at: str | None = field(default=None, compare=False)
+    delivery_count: int = field(default=0, compare=False)
 
 
 @dataclass(frozen=True)
@@ -86,8 +103,10 @@ async def freeze(db: aiosqlite.Connection, digest: FrozenWindowDigest) -> bool:
 
 def _from_row(row: aiosqlite.Row) -> FrozenWindowDigest:
     revisions = tuple(tuple(pair) for pair in json.loads(row["proposal_revisions"]))
+    receipts = json.loads(row["delivery_ids"] or "null")
     return FrozenWindowDigest(
         row["id"], row["window_id"], row["body"], revisions, row["created_at"], row["last_attempt_at"],
+        len(receipts) if isinstance(receipts, list) else 0,
     )
 
 
@@ -99,14 +118,16 @@ async def get_undelivered(db: aiosqlite.Connection, window_id: str) -> FrozenWin
     return _from_row(row) if row is not None else None
 
 
-async def discard_unattempted(db: aiosqlite.Connection, digest_id: str) -> None:
-    """Release an unsent reservation so the final snapshot can include later drafts."""
-    await db.execute(
-        """DELETE FROM ego_window_digests
-           WHERE id = ? AND delivered_at IS NULL AND last_attempt_at IS NULL""",
-        (digest_id,),
+async def discard_unattempted(db: aiosqlite.Connection, digest_id: str, *, final: bool) -> bool:
+    """Release stale unsent reservations, or include all drafts in the final snapshot."""
+    cursor = await db.execute(
+        f"""DELETE FROM ego_window_digests AS digest
+            WHERE id = ? AND delivered_at IS NULL AND last_attempt_at IS NULL
+              AND (? OR {_STALE_RESERVATION})""",
+        (digest_id, final),
     )
     await db.commit()
+    return cursor.rowcount == 1
 
 
 async def record_delivery(
@@ -132,11 +153,13 @@ async def claim_delivery_attempt(
 ) -> bool:
     """Apply the 15-minute limit or reserve the single fresh final attempt."""
     cursor = await db.execute(
-        """UPDATE ego_window_digests
+        f"""UPDATE ego_window_digests AS digest
            SET final_attempt = CASE
                     WHEN :final AND last_attempt_at IS NULL THEN 1 ELSE final_attempt END,
                last_attempt_at = :attempted_at
-           WHERE id = :digest_id AND window_id = :window_id AND delivered_at IS NULL AND (
+           WHERE id = :digest_id AND window_id = :window_id AND delivered_at IS NULL
+             AND (last_attempt_at IS NOT NULL OR NOT {_STALE_RESERVATION})
+             AND (
                (:final AND (last_attempt_at IS NOT NULL OR NOT EXISTS (
                    SELECT 1 FROM ego_window_digests prior
                    WHERE prior.window_id = :window_id AND prior.final_attempt = 1

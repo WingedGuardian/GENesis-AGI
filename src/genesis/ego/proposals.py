@@ -638,36 +638,46 @@ class ProposalWorkflow:
         if self._topic_manager is None:
             return False
         async with self._topic_manager.delivery_lock(TOPIC_CATEGORY):
-            if await window_digests.get_undelivered(self._db, digest.window_id) != digest:
-                return False
-            if not await window_digests.claim_delivery_attempt(
-                self._db, digest, now=datetime.now(UTC).isoformat(), final=final,
-            ):
-                return False
-            receipt = await self._topic_manager.send_complete_to_category(
-                TOPIC_CATEGORY, digest.body, chunk_prefix=WINDOW_DIGEST_CHUNK_PREFIX,
-            )
-            if receipt is None:
-                return False
-            chat_id, delivery_ids = receipt
-            return await window_digests.record_delivery(
-                self._db, digest.id, delivery_ids, chat_id=chat_id, delivered_at=datetime.now(UTC).isoformat(),
-            )
+            return await self._deliver_frozen_window_digest_locked(digest, final=final)
+
+    async def _deliver_frozen_window_digest_locked(
+        self, digest: window_digests.FrozenWindowDigest, *, final: bool,
+    ) -> bool:
+        if await window_digests.get_undelivered(self._db, digest.window_id) != digest:
+            return False
+        if not await window_digests.claim_delivery_attempt(
+            self._db, digest, now=datetime.now(UTC).isoformat(), final=final,
+        ):
+            return False
+        receipt = await self._topic_manager.send_complete_to_category(
+            TOPIC_CATEGORY, digest.body, chunk_prefix=WINDOW_DIGEST_CHUNK_PREFIX,
+        )
+        if receipt is None:
+            return False
+        chat_id, delivery_ids = receipt
+        return await window_digests.record_delivery(
+            self._db, digest.id, delivery_ids, chat_id=chat_id, delivered_at=datetime.now(UTC).isoformat(),
+        )
 
     async def flush_window_digest(self, window_id: str, *, final: bool = False) -> bool:
         """Try the frozen delivery first and allow one new digest at window end."""
-        pending = await window_digests.get_undelivered(self._db, window_id)
-        if final and pending is not None and pending.last_attempt_at is None:
-            await window_digests.discard_unattempted(self._db, pending.id)
-            pending = await window_digests.get_undelivered(self._db, window_id)
-        digest = pending or await self.freeze_window_digest(window_id)
-        if digest is None or not await self.deliver_frozen_window_digest(digest, final=final):
+        if self._topic_manager is None:
             return False
-        if final and pending is not None and pending.last_attempt_at is not None:
-            last = await self.freeze_window_digest(window_id)
-            if last is not None:
-                await self.deliver_frozen_window_digest(last, final=True)
-        return True
+        async with self._topic_manager.delivery_lock(TOPIC_CATEGORY):
+            pending = await window_digests.get_undelivered(self._db, window_id)
+            if (
+                pending is not None and pending.last_attempt_at is None
+                and await window_digests.discard_unattempted(self._db, pending.id, final=final)
+            ):
+                pending = None
+            digest = pending or await self.freeze_window_digest(window_id)
+            if digest is None or not await self._deliver_frozen_window_digest_locked(digest, final=final):
+                return False
+            if final and digest.last_attempt_at is not None:
+                last = await self.freeze_window_digest(window_id)
+                if last is not None:
+                    await self._deliver_frozen_window_digest_locked(last, final=True)
+            return True
 
     async def _annotate_digest_proposals(self, proposals: list[dict]) -> None:
         try:
