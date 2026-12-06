@@ -2712,6 +2712,10 @@ verified: 6b33f10fa 2026-12-05
   continuous journal entries can point back to a window and turn. Existing
   classic journal rows have no window attribution. The dashboard settings
   editor and owner-attended settings calls can change window settings.
+  The context builders also expose keyed sections for window wakes. The
+  structured history reads the latest assessment plus outcome and proposal
+  counts for the same Ego. Observation receipts can be deferred until the
+  corresponding section is sent.
 - **Questions channel (`questions[]` in both output contracts)**: the ego can
   ASK the user directly — no approval gate (asking is NOTIFY_USER-class).
   `_process_questions` → ONE sequential background task → outreach
