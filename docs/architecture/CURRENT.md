@@ -6811,6 +6811,11 @@ verified: 81bbdb0a9 2026-11-08
   confirmation consumption, findings, reflection keys, marks and reviewer
   attribution participate; real policy changes still return unknown, and an
   exhausted budget still requires approval. Head/review/ancestry checks remain.
+  Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
+  for the shared shell safety decisions and file guards on patch targets.
+  Native hook errors and approval-required decisions stop the tool. The
+  project loads guard code from the primary checkout and passes the native
+  tool's working directory into the shared guards.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator

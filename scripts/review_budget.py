@@ -124,6 +124,8 @@ HOOK_SURFACE_FILES = frozenset(
         # imports them, so a change to either changes what that row reports.
         "scripts/delivery_marker.py",
         ".claude/settings.json",
+        ".codex/config.toml",
+        "scripts/codex_shared_guards.py",
         "scripts/behavioral_linter.py",
         "scripts/check_stale_pending.py",
         "scripts/content_safety_hook.py",
