@@ -36,7 +36,19 @@ Three capabilities define V5:
 The Hybrid Agent Protocol, listed here in earlier versions, has been overtaken:
 see section 3.
 
-### Source-code self-evolution
+### Source-code self-evolution: the dark factory
+
+A dark factory, in manufacturing, runs with the lights off because nobody
+works the line. Applied to software, it usually means no human writes, reviews
+or inspects the code at all. Genesis cannot take that literally: the
+autonomous-CLI approval gate is mandatory and never auto-approved. V4's
+software factory already takes people out of how work is built, but still
+waits for the owner to say what to build. V5's dark factory starts its own
+work, and keeps one human role on purpose: the owner approves at defined
+points; between those points, nothing human touches how a
+change is built, reviewed, merged, deployed or verified. Whether Genesis can
+earn standing autonomy over a class of code changes (today the earned-autonomy
+allowlist holds only email send) is an open design question for the owner.
 
 Genesis already builds much of itself through supervised Claude Code sessions.
 V5 lets it start that work on its own initiative, through the existing route
@@ -49,7 +61,7 @@ and nothing new:
 3. The same review gates every human-written change passes.
 4. Post-merge verification that the change does what it claimed.
 
-It unlocks per category through earned autonomy. The switch for it,
+The switch for it,
 `genesis_self_development_enabled` in `config/ego.yaml`, ships off. The A/B
 harness and the rollback ledger, which today are tools Genesis can use, become
 mandatory steps on this route.

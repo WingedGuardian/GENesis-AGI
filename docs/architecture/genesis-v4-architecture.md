@@ -33,6 +33,10 @@ V4 is **one coherent mind, measured, on a single install**:
    that kind of proposal has actually turned out.
 4. **Six measurable markers** that say whether the architecture is working.
 
+And one prerequisite: **a software factory by a strict definition** (section
+3, "Prerequisite"). V4's own items are built by that factory, so it has to
+work as a standing process first.
+
 V4 does not add new principles. It makes the existing ones work together.
 
 ### What V4 is not
@@ -183,6 +187,47 @@ item. Every workspace (W) and adaptation (A) item ships in shadow
 first, on a validation install, with shadows running in parallel; each goes
 live only on the owner's approval.
 
+### Prerequisite: a software factory, by a strict definition
+
+A software factory is a repeatable production system that turns incoming work
+into deployed, verified software, with agents doing the work at each stage and
+humans keeping intent and the approval gates. The definition used here is drawn
+from how vendors and practitioners used the term in 2026, and is distinct from
+the earlier process sense (the Japanese software factories of the 1970s and
+1980s) and the 2000s tooling sense. It has twelve parts:
+
+1. **Intake:** work arrives from the owner and from the system itself (defects,
+   stranded work), each item with a stated problem and acceptance.
+2. **Spec:** each change is shaped into a document a build is checked against.
+3. **Plan:** each build has an approved plan.
+4. **Build:** agents build in isolation from the main line.
+5. **Verification the builder cannot game:** tests plus checks the builder never
+   sees (holdout scenarios).
+6. **Independent review:** a reviewer that is not the builder, and not the same
+   model.
+7. **Gated merge:** a merge only when every check and review passes.
+8. **Deploy:** the merged change reaches the running system through a locked,
+   reversible path.
+9. **Post-deploy verification:** the change is checked in the running system,
+   not only in CI.
+10. **Defect feedback:** what escapes becomes new intake automatically.
+11. **Records and metrics:** every stage leaves a record, and the factory
+    measures itself (lead time, the rate of defects that escape).
+12. **A defined human role:** the owner sets intent and approves at stated
+    points, and nowhere else is a person required to move work along.
+
+Genesis has most stages in some form (spec, build and review sessions, a
+cross-model review gate, a merge gate, holdout scenarios, post-merge
+verification obligations); defect intake ships off and no factory metric is
+computed yet. What it lacks above all is the standing process: a person
+still starts most sessions and walks work between stages. The gaps, each
+tracked: a defect detector that feeds intake (#1741, with #4731, #4732 and
+#1988), the work board with write-back and plan approval (#4400, #5033, #5124,
+#5125), standing sessions with keepalive for building, closing and validating
+(#3618), holdout scenarios bound to the spec a change was built from (#5034),
+a deny on merges started by background sessions (#1672), deploy after merge
+(#5414), and factory metrics (#5415).
+
 ### Foundations
 
 **F1. Learning from Claude Code sessions.** The triage, outcome and attribution
@@ -308,8 +353,9 @@ architecture is working.
 
 ### Definition of done
 
-V4 is done when W1-W5 and A1-A4 are live and all six markers hold their target
-bands on the validation install.
+V4 is done when the software factory meets the twelve-part definition above,
+W1-W5 and A1-A4 are live, and all six markers hold their target bands on the
+validation install.
 
 ---
 
