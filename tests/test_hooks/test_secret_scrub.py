@@ -1310,6 +1310,20 @@ def test_a_long_run_of_bare_labels_stays_linear():
     assert time.perf_counter() - start < 5
 
 
+def test_assignments_that_share_one_value_run_stay_linear():
+    # Two or more assignments in ONE contiguous run: "=" and "/" are in the
+    # value alphabet, so the joined record is a single run and every label
+    # inside it starts another match. A greedy value floor re-scans the rest
+    # of that run per label, which is quadratic (measured 10.6 s on an 80 KB
+    # record before the floor was pinned to its exact count).
+    shape = "token=abcdefgh/" * 10_000
+    start = time.perf_counter()
+    out = s.scrub(shape)
+    assert time.perf_counter() - start < 5
+    assert "abcdefgh" not in out
+    assert out.count("[REDACTED]") == 1
+
+
 # A bare "secret" or "token" label (issue #5395). The two label groups above keep
 # their vocabulary; these carry their own grammar, so prose survives.
 @pytest.mark.parametrize(

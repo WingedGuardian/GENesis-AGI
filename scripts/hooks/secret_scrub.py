@@ -357,13 +357,18 @@ _PASSWORD_FLOOR_PATTERN = re.compile(
 # underscore, so this is the BARE label only: ``GH_TOKEN: ...`` and
 # ``__TOKEN: ...`` are longer names whose colon form stays prose, as the label
 # fixtures pin.
+# The value floors are EXACT counts, like the two rules above, not "8 or more":
+# a greedy floor re-scans the whole remaining run at every label inside that
+# run, which is quadratic (measured 10.6 s on an 80 KB joined record, against
+# 0.03 s on main). ``_label_value_spans`` extends the matched floor to the end
+# of the run from its cached run scan, so the withheld text is the same.
 _BARE_LABEL = r"(?<![A-Za-z0-9_])(?:secret|token)"
 _BARE_LABEL_EXPLICIT_PATTERN = re.compile(
-    _BARE_LABEL + r"\s*(?:is[^\S\r\n]*[:=]|[:=])\s*(?P<value>[A-Za-z0-9_\-\./+=]{8,})",
+    _BARE_LABEL + r"\s*(?:is[^\S\r\n]*[:=]|[:=])\s*(?P<value>[A-Za-z0-9_\-\./+=]{8})",
     re.IGNORECASE,
 )
 _BARE_LABEL_IS_PATTERN = re.compile(
-    _BARE_LABEL + r"\s+is\s+(?P<value>[A-Za-z0-9_\-\./+=]{16,})",
+    _BARE_LABEL + r"\s+is\s+(?P<value>[A-Za-z0-9_\-\./+=]{16})",
     re.IGNORECASE,
 )
 _LABEL_VALUE_RULES = (
