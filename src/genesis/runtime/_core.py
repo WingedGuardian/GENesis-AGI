@@ -256,6 +256,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._reflex_ingestor: object | None = None
         self._direct_session_runner: object | None = None
         self._direct_session_poll: asyncio.Task | None = None
+        self._direct_session_resend: asyncio.Task | None = None
         self._ego_session: object | None = None  # User ego (primary)
         self._ego_cadence_manager: object | None = None  # User ego cadence
         self._ego_proposal_workflow: object | None = None

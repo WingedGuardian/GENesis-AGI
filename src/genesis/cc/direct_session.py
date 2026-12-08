@@ -93,7 +93,10 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
         out_dir = Path.home() / ".genesis" / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"bg-session-{session_id}.md"
-        path.write_text(raw, encoding="utf-8")
+        # A resend after a restart rebuilds from the stored (20,000-character)
+        # output; the file an earlier send wrote holds the full text, so keep it.
+        if not path.exists():
+            path.write_text(raw, encoding="utf-8")
         return str(path)
     except Exception:
         logger.error(
@@ -2438,6 +2441,31 @@ class DirectSessionRunner:
             if num.lstrip("-").isdigit():
                 return num, None
         return None, None
+
+    async def redeliver_result(
+        self, request: DirectSessionRequest, session_id: str, row: dict,
+    ) -> None:
+        """Send a completed session's stored result to its origin again.
+
+        For a send a restart cut off: *row* is the session's cc_sessions row
+        (metadata, outcome, outcome_reason), as recorded when it completed.
+        """
+        meta: dict = {}
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            loaded = json.loads(row.get("metadata") or "{}")
+            if isinstance(loaded, dict):
+                meta = loaded
+        outcome = row.get("outcome")
+        result = DirectSessionResult(
+            session_id=session_id,
+            success=not meta.get("error"),
+            output_text=str(meta.get("output_text") or ""),
+            error=meta.get("error"),
+            partial=outcome == "partial",
+            outcome=outcome,
+            outcome_reason=row.get("outcome_reason"),
+        )
+        await self._deliver_result_to_origin(request, result)
 
     async def _deliver_result_to_origin(
         self,

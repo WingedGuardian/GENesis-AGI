@@ -151,3 +151,129 @@ async def test_a_session_that_never_started_is_still_marked_failed(db, monkeypat
     await _spin(_SpawningRunner(fail=True), db, qid, ("failed",))
     row = await dsq.get_by_id(db, qid)
     assert row["status"] == "failed"
+
+
+async def _completed(
+    db,
+    *,
+    mode: str | None,
+    paged: bool = False,
+    sent: bool = False,
+    status: str = "completed",
+    hours_ago: float = 1.0,
+) -> str:
+    """A queued session that ran and completed, with its result send in a given state."""
+    import json as _json
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from genesis.db.crud import cc_sessions
+
+    sid = f"s-{uuid.uuid4().hex[:8]}"
+    when = (datetime.now(UTC) - timedelta(hours=hours_ago)).isoformat()
+    await cc_sessions.create(
+        db,
+        id=sid,
+        session_type="background_task",
+        model="sonnet",
+        started_at=when,
+        last_activity_at=when,
+        status=status,
+        source_tag="direct_session",
+    )
+    await db.execute(
+        "UPDATE cc_sessions SET completed_at=?, outcome='completed', metadata=?, "
+        "outcome_paged_at=? WHERE id=?",
+        (
+            when,
+            _json.dumps({"output_text": "the answer", "error": None}),
+            when if paged else None,
+            sid,
+        ),
+    )
+    qid = await dsq.enqueue(db, prompt="p", delivery_mode=mode)
+    await dsq.mark_dispatched(db, qid, sid)
+    if sent:
+        await db.execute(
+            "INSERT INTO outreach_history (id, signal_type, topic, category, salience_score,"
+            " channel, message_content, delivered_at, created_at) VALUES"
+            " (?, 'alert', ?, 'alert', 0.9, 'telegram', 'x', ?, ?)",
+            (f"o-{sid}", f"bg_result:{sid}", when, when),
+        )
+    await db.commit()
+    return sid
+
+
+@pytest.mark.asyncio
+async def test_only_results_never_sent_are_listed(db):
+    cut_off = await _completed(db, mode="result")
+    await _completed(db, mode="result", paged=True)
+    await _completed(db, mode="result", sent=True)
+    await _completed(db, mode="result", hours_ago=30)
+    await _completed(db, mode="result", status="failed")
+    rows = await dsq.list_unsent_results(db, since="2000-01-01T00:00:00+00:00")
+    assert [r["id"] for r in rows if r["id"] == cut_off] == [cut_off]
+    from datetime import UTC, datetime, timedelta
+
+    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+    recent = await dsq.list_unsent_results(db, since=since)
+    assert [r["id"] for r in recent] == [cut_off]
+
+
+class _ResendRunner:
+    def __init__(self, live: frozenset[str] = frozenset(), pipeline: object = True) -> None:
+        from types import SimpleNamespace
+
+        self.sent: list[tuple[str, str]] = []
+        self._live = live
+        self._rt = SimpleNamespace(_outreach_pipeline=object() if pipeline else None)
+
+    def active_session_ids(self) -> frozenset[str]:
+        return self._live
+
+    async def redeliver_result(self, request, session_id, row) -> None:
+        self.sent.append((session_id, row["metadata"]))
+
+
+@pytest.mark.asyncio
+async def test_startup_resends_a_cut_off_result_once_mode_and_liveness_respected(db, monkeypatch):
+    cut_off = await _completed(db, mode="result")
+    await _completed(db, mode="failure_only")  # its result was never meant to be sent
+    still_delivering = await _completed(db, mode="result")
+    runner = _ResendRunner(live=frozenset({still_delivering}))
+
+    await ds_init._resend_cut_off_results(runner, db)
+
+    assert [sid for sid, _ in runner.sent] == [cut_off]
+    assert "the answer" in runner.sent[0][1]
+
+
+@pytest.mark.asyncio
+async def test_a_result_with_an_open_delivery_retry_is_left_to_that_retry(db):
+    import json as _json
+
+    from genesis.db.crud import deferred_work
+
+    sid = await _completed(db, mode="result")
+    when = "2026-12-08T00:00:00+00:00"
+    await deferred_work.create(
+        db,
+        id="dw-1",
+        work_type="outreach_delivery",
+        priority=50,
+        payload_json=_json.dumps({"topic": f"bg_result:{sid}", "category": "alert"}),
+        deferred_at=when,
+        deferred_reason="send failed",
+        created_at=when,
+    )
+    assert await dsq.list_unsent_results(db, since="2000-01-01T00:00:00+00:00") == []
+
+
+@pytest.mark.asyncio
+async def test_the_resend_waits_for_the_outreach_pipeline_and_gives_up_bounded(db, monkeypatch):
+    monkeypatch.setattr(ds_init, "_RESEND_POLL_S", 0.001)
+    monkeypatch.setattr(ds_init, "_RESEND_WAIT_S", 0.005)
+    await _completed(db, mode="result")
+    runner = _ResendRunner(pipeline=False)
+    await ds_init._resend_cut_off_results(runner, db)
+    assert runner.sent == []

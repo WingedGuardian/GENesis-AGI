@@ -177,6 +177,62 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
             logger.error("Direct session poll loop error", exc_info=True)
 
 
+# A session completed less than this long ago whose result never went out is
+# sent at startup; older results are left to the transcript and dashboard.
+_RESEND_LOOKBACK_S = 24 * 3600
+# The outreach pipeline is wired later in startup than this module: the re-send
+# waits for it, checking every _RESEND_POLL_S, for at most _RESEND_WAIT_S.
+_RESEND_POLL_S = 10.0
+_RESEND_WAIT_S = 1800.0
+
+
+async def _resend_cut_off_results(runner: DirectSessionRunner, db) -> None:
+    """Send the results a restart cut off mid-delivery (once, after startup).
+
+    A restart during a finished session's result send leaves the session
+    completed with nothing delivered, and nothing else retries it: re-running
+    the work could repeat it, so the stored result is sent instead. Only RESULT
+    mode sessions that came through the queue are covered (the payload is the
+    original request); one still running in this process is skipped.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from genesis.cc.types import DeliveryMode
+    from genesis.db.crud import direct_session_queue as dsq
+
+    try:
+        rt = getattr(runner, "_rt", None)
+        waited = 0.0
+        while getattr(rt, "_outreach_pipeline", None) is None:
+            if waited >= _RESEND_WAIT_S:
+                logger.warning("Cut-off results not re-sent: no outreach pipeline after startup")
+                return
+            await asyncio.sleep(_RESEND_POLL_S)
+            waited += _RESEND_POLL_S
+        since = (datetime.now(UTC) - timedelta(seconds=_RESEND_LOOKBACK_S)).isoformat()
+        rows = await dsq.list_unsent_results(db, since=since)
+        live = runner.active_session_ids()
+        sent = 0
+        for row in rows:
+            if row["id"] in live:
+                continue
+            try:
+                request = request_from_payload(json.loads(row["payload_json"]))
+            except Exception:
+                logger.warning("Unsent result %s: unreadable payload", row["id"], exc_info=True)
+                continue
+            if request.delivery_mode != DeliveryMode.RESULT:
+                continue
+            await runner.redeliver_result(request, row["id"], row)
+            sent += 1
+        if sent:
+            logger.warning("Re-sent %d result(s) a restart had cut off", sent)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.error("Re-sending cut-off results failed", exc_info=True)
+
+
 async def init(rt: GenesisRuntime) -> None:
     """Initialize the direct session spawner and queue poll loop."""
     if rt._session_manager is None:
@@ -232,6 +288,11 @@ async def init(rt: GenesisRuntime) -> None:
         rt._direct_session_poll = tracked_task(
             _direct_session_poll(runner, rt._db),
             name="direct-session-poll",
+        )
+
+        rt._direct_session_resend = tracked_task(
+            _resend_cut_off_results(runner, rt._db),
+            name="direct-session-resend",
         )
 
         logger.info("Direct session spawner initialized (with queue poll loop)")

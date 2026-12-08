@@ -1231,3 +1231,52 @@ async def test_a_cancel_after_the_run_completed_keeps_it_completed(db, monkeypat
 
     row = await cc_sessions.get_by_id(db, sess["id"])
     assert row["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_redeliver_result_sends_the_stored_outcome(db):
+    import json as _json
+    from types import SimpleNamespace
+
+    from genesis.cc.types import DeliveryMode
+
+    runner = DirectSessionRunner(
+        invoker=AsyncMock(),
+        session_manager=SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0),
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    captured = []
+
+    async def _deliver(request, result):
+        captured.append(result)
+
+    runner._deliver_result_to_origin = _deliver
+    row = {
+        "metadata": _json.dumps({"output_text": "the answer", "error": None}),
+        "outcome": "partial",
+        "outcome_reason": "bg_truncated",
+    }
+    request = DirectSessionRequest(
+        prompt="t", delivery_mode=DeliveryMode.RESULT, origin_session_id="fg-1"
+    )
+    await runner.redeliver_result(request, "s-1", row)
+
+    (result,) = captured
+    assert (result.session_id, result.output_text, result.success) == ("s-1", "the answer", True)
+    assert (result.partial, result.outcome, result.outcome_reason) == (
+        True, "partial", "bg_truncated"
+    )
+
+
+
+def test_a_resend_keeps_the_full_result_an_earlier_send_wrote(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from genesis.cc.direct_session import _write_result_artifact
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    first = _write_result_artifact("s-1", "the full result")
+    again = _write_result_artifact("s-1", "the stored, cut-down result")
+    assert first == again
+    assert Path(first).read_text(encoding="utf-8") == "the full result"

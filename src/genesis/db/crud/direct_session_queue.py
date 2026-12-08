@@ -186,3 +186,35 @@ async def has_open_for_origin(db: aiosqlite.Connection, origin_session_id: str) 
         (origin_session_id,),
     )
     return await cursor.fetchone() is not None
+
+
+async def list_unsent_results(db: aiosqlite.Connection, *, since: str) -> list[dict]:
+    """Queued sessions that completed since *since* and whose result never went out.
+
+    A session's result send stamps ``outcome_paged_at`` and leaves an
+    ``outreach_history`` row (topic ``bg_result:<session id>``) once delivered;
+    a row with neither was cut off before its send (a restart during delivery).
+    A send that failed and sits in the deferred-work queue is excluded: that
+    queue retries it, and a resend beside it would deliver it twice.
+    Each row carries the session's id, metadata, outcome and outcome reason, and
+    the queue payload (the original request).
+    """
+    cursor = await db.execute(
+        """SELECT s.id, s.metadata, s.outcome, s.outcome_reason, q.payload_json
+           FROM direct_session_queue q
+           JOIN cc_sessions s ON s.id = q.session_id
+           WHERE q.status = 'dispatched' AND s.status = 'completed'
+             AND s.outcome_paged_at IS NULL AND s.completed_at >= ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM outreach_history h WHERE h.topic = 'bg_result:' || s.id)
+             AND NOT EXISTS (
+                 SELECT 1 FROM deferred_work_queue d
+                 WHERE d.work_type = 'outreach_delivery'
+                   AND d.status IN ('pending', 'processing')
+                   AND (CASE WHEN json_valid(d.payload_json)
+                             THEN json_extract(d.payload_json, '$.topic') END)
+                       = 'bg_result:' || s.id)
+           ORDER BY s.completed_at""",
+        (since,),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
