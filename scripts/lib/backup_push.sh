@@ -18,6 +18,10 @@
 # backup_push_with_retry LOG_FN
 #   Runs in the backups repo (the caller's cwd). Returns 0 once a push succeeds,
 #   1 when every attempt failed. LOG_FN is called with one message per retry.
+
+# shellcheck source=scripts/lib/gnu_timeout.sh
+. "$(dirname "${BASH_SOURCE[0]}")/gnu_timeout.sh"
+
 backup_push_with_retry() {
     local log_fn="$1"
     local attempts="${GENESIS_BACKUP_PUSH_ATTEMPTS:-3}"
