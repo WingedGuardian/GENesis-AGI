@@ -71,6 +71,16 @@ class CampaignRunner:
         self._idle_detector = idle_detector
         self._scheduler = None  # Lazy-init in start()
 
+
+    def _live_session_ids(self) -> frozenset[str] | None:
+        """The session runner's live ids (exact retry liveness for a park), or
+        None when it cannot say, which falls back to the time-bounded check."""
+        try:
+            ids = self._session_runner.active_session_ids()
+        except Exception:
+            return None
+        return ids if isinstance(ids, frozenset) else None
+
     async def start(self) -> None:
         """Load active campaigns and schedule their ticks."""
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -191,7 +201,9 @@ class CampaignRunner:
         pending_run_id = state.get("_pending_run_id")
 
         if pending_session_id:
-            session_result = await _check_session_status(self._db, pending_session_id)
+            session_result = await _check_session_status(
+                self._db, pending_session_id, live_session_ids=self._live_session_ids(),
+            )
 
             if session_result is None:
                 # Session still running — skip this tick
@@ -341,7 +353,9 @@ class CampaignRunner:
         pending_run_id = state.get("_pending_run_id")
 
         if pending_session_id:
-            result = await _check_session_status(self._db, pending_session_id)
+            result = await _check_session_status(
+                self._db, pending_session_id, live_session_ids=self._live_session_ids(),
+            )
             if result is not None:
                 # Session finished — capture now (idempotent vs. the cron tick).
                 await _capture_session_results(
@@ -411,7 +425,19 @@ def _parse_iso(raw: str) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-async def _follow_park(db: Any, park_id: str) -> dict | None | object:
+async def _parks_live_retry(db: Any, park_id: str, live_session_ids=None) -> bool:
+    """Is the park's re-dispatched retry still queued or running? A read failure
+    counts as live: the cost is one more tick of waiting, never a double run."""
+    from genesis.db.crud import cc_rate_limit_parks as _parks
+
+    try:
+        return await _parks.has_live_retry(db, park_id, live_session_ids)
+    except Exception:
+        logger.warning("Could not read retry liveness for park %s", park_id, exc_info=True)
+        return True
+
+
+async def _follow_park(db: Any, park_id: str, live_session_ids=None) -> dict | None | object:
     """Resolve a rate-limit park into a campaign-visible session verdict.
 
     Returns:
@@ -448,13 +474,12 @@ async def _follow_park(db: Any, park_id: str) -> dict | None | object:
                 # queued/live delivery session; cancelling the ROW would not
                 # cancel that session → the exact double-run this bound
                 # prevents. Hold until the attempt terminates on its own
-                # (<= the resume engine's 2h reclaim bound), then abandon on
-                # a later tick.
+                # (a fresh claim, or a retry still queued or running: a retry
+                # can outlast the claim bound), then abandon on a later tick.
                 claimed = _parse_iso(str(park_row["claimed_at"] or ""))
-                if (
-                    park_status == "resuming"
-                    and claimed is not None
-                    and (datetime.now(UTC) - claimed) <= _ACTIVE_CLAIM_BOUND
+                if park_status == "resuming" and (
+                    (claimed is not None and (datetime.now(UTC) - claimed) <= _ACTIVE_CLAIM_BOUND)
+                    or await _parks_live_retry(db, park_id, live_session_ids)
                 ):
                     return None
                 # Close the park when abandoning it: leaving it open would let
@@ -558,7 +583,9 @@ async def _follow_park(db: Any, park_id: str) -> dict | None | object:
         return _NO_PARK_VERDICT
 
 
-async def _check_session_status(db: Any, session_id: str) -> dict | None:
+async def _check_session_status(
+    db: Any, session_id: str, live_session_ids=None
+) -> dict | None:
     """Check if a DirectSession has completed.
 
     Returns:
@@ -601,7 +628,7 @@ async def _check_session_status(db: Any, session_id: str) -> dict | None:
             # follow the park.
             park_id = metadata.get("park_id")
             if status == "failed" and park_id:
-                park_result = await _follow_park(db, str(park_id))
+                park_result = await _follow_park(db, str(park_id), live_session_ids)
                 if park_result is not _NO_PARK_VERDICT:
                     return park_result
 

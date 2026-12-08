@@ -664,3 +664,68 @@ async def test_over_bound_park_with_stale_claim_abandons(db):
         "SELECT status FROM cc_rate_limit_parks WHERE id='rlp-test0001'",
     )).fetchone()
     assert str(row["status"]) == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_over_bound_park_with_old_claim_but_live_retry_holds(db):
+    """A retry can run up to 4 h, past the 2 h claim bound: an old claim whose
+    retry is still running must HOLD, not be abandoned beside the live run."""
+    from genesis.campaigns.runner import _check_session_status
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+    from genesis.db.crud import direct_session_queue as dsq
+
+    helper = TestParkAwareSessionStatus()
+    await helper._seed_failed_parked_session(db, "resuming")
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET created_at='2026-08-01T00:00:00+00:00', "
+        "claimed_at='2026-08-01T01:00:00+00:00' WHERE id='rlp-test0001'",
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}rlp-test0001")
+    now = "2026-08-01T01:00:00+00:00"
+    await cc_sessions.create(
+        db, id="retry-sess", session_type="background_task", model="sonnet",
+        started_at=now, last_activity_at=now, status="active", source_tag="direct_session",
+    )
+    await dsq.mark_dispatched(db, qid, "retry-sess")
+    await db.commit()
+
+    assert await _check_session_status(db, "camp-sess-1") is None
+    row = await (await db.execute(
+        "SELECT status FROM cc_rate_limit_parks WHERE id='rlp-test0001'",
+    )).fetchone()
+    assert str(row["status"]) == "resuming", "a park with a live retry must survive"
+
+
+@pytest.mark.asyncio
+async def test_over_bound_park_holds_while_the_runner_still_holds_its_retry(db):
+    """With the runner's live ids the hold is exact: a retry still waiting for a
+    runner slot, long past any time window, keeps the park held."""
+    from genesis.campaigns.runner import _check_session_status
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+    from genesis.db.crud import direct_session_queue as dsq
+
+    helper = TestParkAwareSessionStatus()
+    await helper._seed_failed_parked_session(db, "resuming")
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET created_at='2026-08-01T00:00:00+00:00', "
+        "claimed_at='2026-08-01T01:00:00+00:00' WHERE id='rlp-test0001'",
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}rlp-test0001")
+    then = "2026-08-01T01:00:00+00:00"
+    await cc_sessions.create(
+        db, id="waiting-sess", session_type="background_task", model="sonnet",
+        started_at=then, last_activity_at=then, status="active", source_tag="direct_session",
+    )
+    await dsq.mark_dispatched(db, qid, "waiting-sess")
+    await db.execute("UPDATE direct_session_queue SET dispatched_at=? WHERE id=?", (then, qid))
+    await db.commit()
+
+    assert await _check_session_status(
+        db, "camp-sess-1", live_session_ids=frozenset({"waiting-sess"})
+    ) is None
+    row = await (await db.execute(
+        "SELECT status FROM cc_rate_limit_parks WHERE id='rlp-test0001'",
+    )).fetchone()
+    assert str(row["status"]) == "resuming"
