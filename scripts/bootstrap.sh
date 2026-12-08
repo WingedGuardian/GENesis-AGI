@@ -733,17 +733,11 @@ done
 
 # Git identity (required for commits on fresh installs). The signed-in GitHub
 # account's noreply address when gh has one, so a squash merge gets no
-# Co-authored-by trailer and no machine name reaches a public commit.
-if ! git -C "$GENESIS_ROOT" config user.name &>/dev/null; then
-    # shellcheck source=scripts/lib/git_identity.sh
-    . "$SCRIPT_DIR/lib/git_identity.sh"
-    IFS=$'\t' read -r _git_name _git_email <<<"$(genesis_default_git_identity)"
-    git -C "$GENESIS_ROOT" config user.name "$_git_name"
-    git -C "$GENESIS_ROOT" config user.email "$_git_email"
-    echo "  Git identity set to $_git_name <$_git_email>"
-else
-    echo "  Git identity: $(git -C "$GENESIS_ROOT" config user.name) <$(git -C "$GENESIS_ROOT" config user.email)>"
-fi
+# Co-authored-by trailer and no machine name reaches a public commit. A name or
+# email already set is kept; only the missing one is filled in.
+# shellcheck source=scripts/lib/git_identity.sh
+. "$SCRIPT_DIR/lib/git_identity.sh"
+genesis_ensure_git_identity "$GENESIS_ROOT"
 
 # Node.js >= 22 (required by the pinned Claude Code release), raised to the
 # pinned GitNexus engine range (^22.18.0 || >=24.11.0) so an install does not

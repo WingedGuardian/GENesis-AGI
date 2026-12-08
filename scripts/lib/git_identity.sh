@@ -8,6 +8,9 @@
 # trailer, and no personal address or machine name reaches a public commit.
 # Without a signed-in gh (or when GitHub does not answer within 15 s) it falls
 # back to "Genesis <genesis@localhost>", which never names the host.
+#
+# genesis_ensure_git_identity <repo> fills in whichever of user.name and
+# user.email the repo does not already resolve, and leaves a set one alone.
 
 genesis_default_git_identity() {
     local account id login name
@@ -33,4 +36,18 @@ genesis_default_git_identity() {
         fi
     fi
     printf '%s\t%s\n' "Genesis" "genesis@localhost"
+}
+
+genesis_ensure_git_identity() {
+    local repo=$1 have_name have_email name email
+    have_name=$(git -C "$repo" config user.name 2>/dev/null) || have_name=""
+    have_email=$(git -C "$repo" config user.email 2>/dev/null) || have_email=""
+    if [ -n "$have_name" ] && [ -n "$have_email" ]; then
+        echo "  Git identity: $have_name <$have_email>"
+        return 0
+    fi
+    IFS=$'\t' read -r name email <<<"$(genesis_default_git_identity)"
+    [ -n "$have_name" ] || git -C "$repo" config user.name "$name"
+    [ -n "$have_email" ] || git -C "$repo" config user.email "$email"
+    echo "  Git identity set to $(git -C "$repo" config user.name) <$(git -C "$repo" config user.email)>"
 }
