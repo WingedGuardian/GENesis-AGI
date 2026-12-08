@@ -597,9 +597,12 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    # skip-floor reads it: when the tests ran, a missing report is a wiring break.
+    # skip-floor reads both: when the tests ran, a missing report is a wiring
+    # break, and the artifact id names THIS attempt's report (a rerun adds a
+    # second artifact of the same name).
     outputs:
       tests_outcome: ${{ steps.tests.outcome }}
+      report_artifact: ${{ steps.report.outputs.artifact-id }}
     # CI is blocking — local full-suite runs are banned. See procedure
     # test_verification and CLAUDE.md "Targeted tests during development."
     #
@@ -866,6 +869,7 @@ jobs:
       # would also fire on a re-push cancellation and archive a half-written
       # report as though it described a finished run.
       - name: Preserve the test report
+        id: report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
@@ -918,8 +922,9 @@ jobs:
     # scripts/ci/skip_floor.py.
     #
     # Its own job so the remedy is cheap: after adding the line, re-run THIS job
-    # (about a minute), not the 30-48 min suite. It reads the test job's report
-    # through the API (actions: read), newest artifact first.
+    # (about a minute), not the 30-48 min suite. It reads, through the API
+    # (actions: read), its own report by the artifact id the test job's upload
+    # returned, and a base run's newest report.
     #
     # !cancelled(), not always(): a re-push cancels in-progress non-main runs.
     # pull_request and push only: a scheduled or manual run has no change to judge.
@@ -972,7 +977,8 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           TESTS_OUTCOME: ${{ needs.test.outputs.tests_outcome }}
-        run: python3 scripts/ci/skip_floor.py run-report --repo "$REPO" --run-id "$RUN_ID" --tests-outcome "$TESTS_OUTCOME" --out "$RUNNER_TEMP/skip-floor-head.xml"
+          REPORT_ID: ${{ needs.test.outputs.report_artifact }}
+        run: python3 scripts/ci/skip_floor.py run-report --repo "$REPO" --run-id "$RUN_ID" --artifact-id "$REPORT_ID" --tests-outcome "$TESTS_OUTCOME" --out "$RUNNER_TEMP/skip-floor-head.xml"
       - name: Find the base report
         id: base
         if: ${{ steps.head.outputs.junit != '' }}
@@ -1003,12 +1009,14 @@ jobs:
             echo "mode=unreadable" >> "$GITHUB_OUTPUT"
           fi
       - name: Skip floor
+        id: floor
         env:
           HEAD_JUNIT: ${{ steps.head.outputs.junit }}
           NO_HEAD: ${{ steps.head.outputs.none }}
           BASE_SHA: ${{ steps.base.outputs.base }}
           BASE_JUNIT: ${{ steps.base.outputs.junit }}
           NO_BASE: ${{ steps.base.outputs.none }}
+          NO_BASE_API: ${{ steps.base.outputs.api }}
           LAST: ${{ steps.window.outputs.last }}
           MODE: ${{ steps.body.outputs.mode }}
           EVENT_NAME: ${{ github.event_name }}
@@ -1019,7 +1027,9 @@ jobs:
             exit 0
           fi
           if [[ -z "$BASE_SHA" ]]; then
-            exec python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --no-base "${NO_BASE:-no base report was found}"
+            api=()
+            if [[ "${NO_BASE_API:-}" == "true" ]]; then api=(--base-unreadable); fi
+            exec python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --no-base "${NO_BASE:-no base report was found}" "${api[@]}"
           fi
           # -z: a non-ASCII path is otherwise C-quoted and matches no file.
           git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
@@ -1033,6 +1043,12 @@ jobs:
               ;;
           esac
           python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" "${body[@]}"
+      # A later run takes this run's report as its base only when this step
+      # succeeded: the floor compared and passed, or found no base at all. A red,
+      # cancelled or API-failed floor leaves it skipped (skip_floor._unseeded).
+      - name: Skip floor seeds a base
+        if: ${{ steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
+        run: echo "this run's skip set may seed a later comparison"
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

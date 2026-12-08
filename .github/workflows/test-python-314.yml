@@ -83,16 +83,27 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: python3 scripts/ci/skip_floor.py find-base --repo "$REPO" --workflow-file test-python-314.yml --exclude-run "$RUN_ID" --job test-python-314 --step "Run tests" --out "$RUNNER_TEMP/skip-floor-base.xml"
       - name: Skip floor
+        id: floor
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         env:
           BASE_SHA: ${{ steps.skip_base.outputs.base }}
           BASE_JUNIT: ${{ steps.skip_base.outputs.junit }}
           NO_BASE: ${{ steps.skip_base.outputs.none }}
+          NO_BASE_API: ${{ steps.skip_base.outputs.api }}
         run: |
           set -euo pipefail
           if [[ -z "$BASE_SHA" ]]; then
-            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}"
+            api=()
+            if [[ "${NO_BASE_API:-}" == "true" ]]; then api=(--base-unreadable); fi
+            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" "${api[@]}"
           fi
           git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
           git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
           python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --no-body
+      # The next weekly run takes this report as its base only when this step
+      # succeeded (skip_floor._unseeded): the floor compared and passed, or found
+      # no base at all. The tests step fails weekly for other reasons, so this
+      # cannot rely on the default success() condition.
+      - name: Skip floor seeds a base
+        if: ${{ !cancelled() && steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
+        run: echo "this run's skip set may seed the next weekly comparison"

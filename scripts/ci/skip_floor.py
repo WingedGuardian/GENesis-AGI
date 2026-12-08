@@ -23,19 +23,24 @@ measured and keeps). Ids no longer skipped are reported only.
 
 BASE. The base must be a PREVIOUS RUN's report: pytest evaluates skipif and xfail
 marks at setup, so collecting the base tree yields no skip ids.
-``find-base --start`` walks first-parent ancestors of the commit the change lands
-on, newest first, up to 50, and takes the first ``CI`` push run on main whose
-``test`` job concluded ``success`` and which uploaded ``junit-test-report``. The
+``find-base --start`` lists main's ``CI`` push runs back past the 14-day report
+retention, walks the first-parent ancestors of the commit the change lands on,
+newest first, and takes the first run whose ``test`` job concluded ``success``
+and which uploaded a usable ``junit-test-report`` (parsed, no collection error). The
 floor runs in its own job, so a base's ``test`` verdict never includes the floor's
 own. When that run also uploaded a retry ledger (every run since #5024), its
 ``missing`` must be 0: a run that lost a test result cannot seed the comparison.
 With ``--require-green-floor`` (main push runs) and for ``--workflow-file``, a run
-whose own skip floor did not pass is not a base either.
+with a skip floor is a base only when its ``Skip floor seeds a base`` step
+succeeded: the floor compared and passed, or found no base at all. A red,
+cancelled or API-failed floor seeds nothing.
 ``find-base --workflow-file`` instead takes the newest earlier run of that workflow
 on main whose ``--step`` finished (passed or failed: a failing test does not change
 what skipped) and whose head is an ancestor of this one; the weekly 3.14 run uses
 it. Finding no base, or failing to read GitHub's API, is a warning and a pass, said
-in the summary: the skip axis was not compared (owner ruling, 2026-12-06).
+in the summary: the skip axis was not compared (owner ruling, 2026-12-06). Only
+"no base in reach" seeds the next base (the bootstrap after every report expired);
+an API failure or a search cut short by its page cap does not.
 
 IDS. ``classname::name``, or ``name`` alone for a collection skip, whose classname
 is empty and whose name is the dotted module. The file is the dotted path with
@@ -59,6 +64,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,7 +74,13 @@ TAG = "SKIP-FLOOR"
 OK, FAIL, REFUSED = 0, 1, 2
 # A leading list marker is allowed: PR bodies are often written as bullets.
 _SKIP_ADDED_RE = re.compile(r"^\s*(?:[-*+]\s+)?skip-added\s*:\s*(\S.*)$", re.IGNORECASE)
-MAX_ANCESTORS = 50
+#: ci.yml keeps `junit-test-report` for 14 days. The base search reaches back
+#: that far (plus a day), so "no base" means every report really expired.
+REPORT_RETENTION_DAYS = 14
+#: Pages of 100 main push runs the base search may list before it calls itself
+#: incomplete. MEASURED: 169 completed main push runs over 15 days
+#: (2026-11-23 to 12-07), so 2 pages cover the horizon.
+MAX_RUN_PAGES = 10
 MAX_PREVIOUS_RUNS = 30
 REPORT = "junit-test-report"
 _GH_TIMEOUT_S = 60
@@ -107,13 +119,19 @@ def skip_ids(junit: str) -> dict[str, str] | str:
 
 
 def resolve_file(dotted: str, root: Path) -> str | None:
-    """The repo-relative test file a dotted junit path names, or None."""
+    """The repo-relative test file a dotted junit path names, or None.
+
+    None also when two files fit (``tests/a.py`` holding ``TestX``, beside a
+    helper ``tests/a/TestX.py``): the report carries no file, and editing the
+    wrong one must not explain the skip. MEASURED 2026-12-07: 0 of 736 skip ids
+    on a real run fit two files."""
     parts = dotted.split(".")
-    for n in range(len(parts), 0, -1):
-        rel = "/".join(parts[:n]) + ".py"
-        if (root / rel).is_file():
-            return rel
-    return None
+    fits = [
+        rel
+        for n in range(len(parts), 0, -1)
+        if os.path.isfile(root / (rel := "/".join(parts[:n]) + ".py"))
+    ]
+    return fits[0] if len(fits) == 1 else None
 
 
 def skip_added_lines(body: str) -> list[str] | bool:
@@ -126,9 +144,12 @@ def skip_added_lines(body: str) -> list[str] | bool:
 
 def junit_id(target: str) -> str:
     """A pytest node id (``tests/x.py::TestX::test_y``) in the junit form the
-    reports use (``tests.x.TestX::test_y``); anything else unchanged."""
-    path, sep, rest = target.partition(".py::")
-    if not sep or not rest:
+    reports use (``tests.x.TestX::test_y``); anything else unchanged, including
+    a junit id whose parameter holds ``.py::`` (``tests.x::t[a.py::f]``)."""
+    if ".py::" not in target.partition("[")[0]:
+        return target
+    path, _sep, rest = target.partition(".py::")
+    if not rest:
         return target
     # A parametrize value may itself hold "::"; split only before its "[".
     name, bracket, params = rest.partition("[")
@@ -197,6 +218,12 @@ class Refusal(str):
     base", the two the owner ruled warn-and-pass."""
 
 
+class ApiMiss(str):
+    """No base because a GitHub API read failed. It warns and passes like "no
+    qualified base" (owner ruling), but such a run never seeds a later base: its
+    skip set was not compared."""
+
+
 class _Unreadable(Exception):
     """A GitHub API read failed: said as such, never as "not qualified"."""
 
@@ -250,11 +277,22 @@ def _artifacts(repo: str, run_id: int, gh) -> list[dict]:
     return _read(gh, path, f"the artifacts of run {run_id}").get("artifacts", [])
 
 
-def run_report(repo: str, run_id: int, out: Path, gh=_gh) -> tuple[str, bool] | None:
-    """This run's own report, uploaded by its test job: None, or (why not, whether
-    the cause was an API read that failed)."""
+def run_report(
+    repo: str, run_id: int, artifact_id: str, out: Path, gh=_gh
+) -> tuple[str, bool] | None:
+    """This run's own report: None, or (why not, whether an API read failed).
+
+    The test job passes the id of the artifact it uploaded, so the report is the
+    one from the attempt whose outcome this run judges. A rerun of the test job
+    adds a second artifact of the same name; picking by name could read the
+    earlier attempt's skips when the rerun wrote none."""
+    if not artifact_id:
+        return f"no {REPORT} uploaded by the test job on this attempt", False
     try:
-        why = _download_report(repo, _artifacts(repo, run_id, gh), out, gh)
+        meta = _read(gh, f"repos/{repo}/actions/artifacts/{artifact_id}", f"artifact {artifact_id}")
+        if meta.get("name") != REPORT or (meta.get("workflow_run") or {}).get("id") != run_id:
+            return f"artifact {artifact_id} is not this run's {REPORT}", False
+        why = _download_report(repo, [meta], out, gh)
     except _Unreadable as exc:
         return str(exc), True
     return (why, False) if why else None
@@ -276,26 +314,52 @@ def _qualifies(jobs: list[dict], job: str, step: str | None) -> bool:
 #: Where a run records its own floor verdict: CI's job, the 3.14 job's step.
 FLOOR_JOB = "skip-floor"
 FLOOR_STEP = "Skip floor"
+#: The step after the floor that runs only when the floor compared and passed,
+#: or found no base at all (the bootstrap). Its success is the run's own record
+#: that its skip set may seed the next comparison.
+SEED_STEP = "Skip floor seeds a base"
 
 
-def _floor_failed(jobs: list[dict], job: str, step: str | None) -> bool:
-    """True when the run's own skip floor ran and did not pass. A run whose floor
-    went red never seeds the next comparison: its new skip would sit in the base
-    and stop counting as new, so the red would clear itself one run later with
-    nobody having explained it. A run with no floor (before #5025) qualifies.
-    Main push runs and the weekly 3.14 run apply this; a PR run does not (owner
-    ruling, 2026-12-06): the red stays on main, flagged at every merge, and
-    a PR is judged only on its own change rather than on another merge's skip."""
+def _step_ok(job: dict, name: str) -> bool:
+    return any(
+        s.get("name") == name and s.get("conclusion") == "success" for s in job.get("steps", [])
+    )
+
+
+def _unseeded(jobs: list[dict], job: str, step: str | None) -> bool:
+    """True when the run has a skip floor that did not record it may seed a base.
+
+    A run whose floor went red, was cancelled before it judged, or warned and
+    passed because the API failed has a skip set nobody compared: as a base, its
+    new skip would stop counting as new and clear itself one run later with
+    nobody having explained it. A run with no floor (before #5025) qualifies, and
+    so does one that found no base at all, or the floor could never restart once
+    every older report had expired. Main push runs and the weekly 3.14 run apply
+    this; a PR run does not (owner ruling, 2026-12-06): the red stays on main,
+    flagged at every merge, and a PR is judged only on its own change."""
     if step is None:
         floor = next((j for j in jobs if j.get("name") == FLOOR_JOB), None)
-        return floor is not None and floor.get("conclusion") != "success"
+        return floor is not None and not _step_ok(floor, SEED_STEP)
     for j in jobs:
         if j.get("name") == job:
-            return any(
-                s.get("name") == FLOOR_STEP and s.get("conclusion") not in ("success", "skipped")
-                for s in j.get("steps", [])
-            )
+            has_floor = any(s.get("name") == FLOOR_STEP for s in j.get("steps", []))
+            return has_floor and not _step_ok(j, SEED_STEP)
     return False
+
+
+def report_problem(junit: Path) -> str | None:
+    """Why a downloaded base report is no usable skip census, or None.
+
+    A report with a collection error (pytest's testcase with no classname and an
+    ``<error>``) stopped before it ran the suite, so its skip set is partial."""
+    ids = skip_ids(str(junit))
+    if isinstance(ids, str):
+        return ids
+    root = ET.parse(junit).getroot()  # noqa: S314 - parsed above already, same file
+    errors = sum(
+        1 for c in root.iter("testcase") if not c.get("classname") and c.find("error") is not None
+    )
+    return f"records {errors} collection error(s), so its skip set is partial" if errors else None
 
 
 def _jobs(repo: str, run_id: int, gh) -> list[dict]:
@@ -310,13 +374,19 @@ def _take(
     jobs = _jobs(repo, run["id"], gh)
     if not _qualifies(jobs, job, step):
         return f"{job} job not green" if step is None else f"{job}'s '{step}' step did not finish"
-    if green_floor and _floor_failed(jobs, job, step):
-        return "its own skip floor did not pass"
+    if green_floor and _unseeded(jobs, job, step):
+        return "its own skip floor did not compare and pass"
     arts = _artifacts(repo, run["id"], gh)
     missing = _ledger_missing(repo, arts, gh)
     if missing not in (None, 0):
         return f"retry ledger missing={missing}"
-    return _download_report(repo, arts, out, gh)
+    why = _download_report(repo, arts, out, gh)
+    if why:
+        return why
+    # A bad report is skipped like any other unqualified run, so an older good
+    # one can still be the base; only this run's own report is refused outright.
+    problem = report_problem(out)
+    return f"its report: {problem}" if problem else None
 
 
 def _say_skipped(skipped: list[str]) -> None:
@@ -324,26 +394,59 @@ def _say_skipped(skipped: list[str]) -> None:
         _say(f"skipped base candidate {line}")
 
 
+def _main_push_runs(repo: str, gh, horizon: str) -> tuple[dict[str, list[dict]], bool]:
+    """Completed CI push runs on main created since ``horizon``, by head sha, and
+    whether the listing stopped at its page cap before reaching ``horizon``."""
+    by_sha: dict[str, list[dict]] = {}
+    for page in range(1, MAX_RUN_PAGES + 1):
+        path = (
+            f"repos/{repo}/actions/workflows/ci.yml/runs"
+            f"?branch=main&event=push&status=completed&per_page=100&page={page}"
+        )
+        runs = _read(gh, path, f"page {page} of main's CI push runs").get("workflow_runs", [])
+        for run in runs:
+            by_sha.setdefault(str(run.get("head_sha", "")), []).append(run)
+        oldest = min((str(r.get("created_at") or "") for r in runs), default="")
+        if len(runs) < 100 or oldest < horizon:
+            return by_sha, False
+    return by_sha, True
+
+
 def find_base(
-    repo: str, start: str, out: Path, gh=_gh, *, job: str = "test", green_floor: bool = False
+    repo: str,
+    start: str,
+    out: Path,
+    gh=_gh,
+    *,
+    job: str = "test",
+    green_floor: bool = False,
+    now: datetime | None = None,
 ) -> tuple[str, str] | str:
-    """(sha, junit path) of the newest qualified CI push run at or before ``start``."""
+    """(sha, junit path) of the newest qualified CI push run at or before ``start``.
+
+    Bounded by report retention, not by a commit count: main's CI push runs are
+    listed once, back past the retention window, and the first-parent ancestors
+    of ``start`` are walked newest first against that list. So "no qualified
+    base" means every report in reach really expired, the one case that may seed
+    the next base. A count bound was reached first: 50 commits is about 3.5 days
+    of merges, after which a red floor's skip would have seeded uncharged (review
+    round 1). A listing cut off by its page cap is an incomplete search: it warns
+    and passes like an API failure, and seeds nothing."""
     log = subprocess.run(
-        ["git", "rev-list", "--first-parent", f"--max-count={MAX_ANCESTORS}", start],
+        ["git", "rev-list", "--first-parent", start],
         capture_output=True,
         text=True,
         check=False,
     )
     if log.returncode != 0:
         return Refusal(f"cannot list ancestors of {start}")
+    when = now or datetime.now(UTC)
+    horizon = (when - timedelta(days=REPORT_RETENTION_DAYS + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     skipped: list[str] = []
     try:
+        by_sha, truncated = _main_push_runs(repo, gh, horizon)
         for sha in log.stdout.split():
-            path = f"repos/{repo}/actions/runs?head_sha={sha}&event=push&branch=main&per_page=100"
-            runs = _read(gh, path, f"the run list for {sha[:12]}").get("workflow_runs", [])
-            for run in sorted(runs, key=lambda r: r.get("id", 0), reverse=True):
-                if run.get("name") != "CI" or run.get("status") != "completed":
-                    continue
+            for run in sorted(by_sha.get(sha, []), key=lambda r: r.get("id", 0), reverse=True):
                 why = _take(repo, run, out, gh, job, None, green_floor=green_floor)
                 if why:
                     skipped.append(f"{sha[:12]}: {why}")
@@ -352,9 +455,17 @@ def find_base(
                 return sha, str(out)
     except _Unreadable as exc:
         _say_skipped(skipped)
-        return f"{exc} (GitHub API)"
+        return ApiMiss(f"{exc} (GitHub API)")
     _say_skipped(skipped)
-    return f"no qualified main run in the {MAX_ANCESTORS} first-parent commits at or before {start[:12]}"
+    if truncated:
+        return ApiMiss(
+            f"the search for a base stopped after {MAX_RUN_PAGES} pages of main's CI runs, "
+            f"short of the {REPORT_RETENTION_DAYS}-day report retention"
+        )
+    return (
+        f"no qualified main run at or before {start[:12]} within the "
+        f"{REPORT_RETENTION_DAYS}-day report retention"
+    )
 
 
 def _is_ancestor(sha: str, head: str) -> bool:
@@ -382,10 +493,21 @@ def find_previous(
     )
     skipped: list[str] = []
     try:
+        # Only a run created before this one: a later run at the same commit (a
+        # dispatch overlapping the schedule) would hand this run its own skips.
+        mine = ""
+        if exclude_run:
+            me = _read(gh, f"repos/{repo}/actions/runs/{exclude_run}", f"run {exclude_run}")
+            mine = str(me.get("created_at") or "")
+            if not mine:
+                raise _Unreadable(f"run {exclude_run} has no creation time")
         runs = _read(gh, path, f"the runs of {workflow_file}").get("workflow_runs", [])
         for run in sorted(runs, key=lambda r: r.get("id", 0), reverse=True):
             sha = str(run.get("head_sha", ""))
             if run.get("id") == exclude_run:
+                continue
+            if mine and not str(run.get("created_at") or "") < mine:
+                skipped.append(f"run {run.get('id')}: not created before this run")
                 continue
             if not _is_ancestor(sha, head):
                 skipped.append(f"run {run.get('id')}: {sha[:12]} is not an ancestor of this run")
@@ -398,7 +520,7 @@ def find_previous(
             return sha, str(out)
     except _Unreadable as exc:
         _say_skipped(skipped)
-        return f"{exc} (GitHub API)"
+        return ApiMiss(f"{exc} (GitHub API)")
     _say_skipped(skipped)
     return f"no qualified earlier run among the last {MAX_PREVIOUS_RUNS} of {workflow_file}"
 
@@ -418,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
     rr = sub.add_parser("run-report", help="download this run's own junit report")
     rr.add_argument("--repo", required=True)
     rr.add_argument("--run-id", type=int, required=True)
+    rr.add_argument("--artifact-id", default="", help="the test job's uploaded report id")
     rr.add_argument("--out", required=True)
     rr.add_argument("--tests-outcome", default="", help="the test job's test step outcome")
     rr.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
@@ -441,6 +564,12 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("head", help="the junit report of this run")
     cp.add_argument("--base", help="the qualified base junit report")
     cp.add_argument("--no-base", metavar="REASON", help="no base could be found; warn and pass")
+    cp.add_argument(
+        "--base-unreadable",
+        action="store_true",
+        help="with --no-base: the cause was a failed API read, so this run seeds no base",
+    )
+    cp.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
     cp.add_argument("--changed", help="file: `git diff -z --name-only <base> HEAD`")
     cp.add_argument(
         "--window-messages", help="file: `git log -z --format=%%H%%n%%B` over the window"
@@ -457,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="backslashreplace")
 
     if args.cmd == "run-report":
-        got = run_report(args.repo, args.run_id, Path(args.out), gh=_gh)
+        got = run_report(args.repo, args.run_id, args.artifact_id, Path(args.out), gh=_gh)
         if got is None:
             _emit(args.github_output, f"junit={args.out}\n")
             return OK
@@ -498,6 +627,8 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(got, str):
             print(f"::warning::{TAG}: {got}; the skip axis is not compared on this run")
             _emit(args.github_output, f"none={got}\n")
+            if isinstance(got, ApiMiss):
+                _emit(args.github_output, "api=true\n")
         else:
             _say(f"base run report at {got[0][:12]}")
             _emit(args.github_output, f"base={got[0]}\njunit={got[1]}\n")
@@ -553,7 +684,8 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
                 continue
             why = (
                 f"Skip-added line in {where} names no test file or skipped id: {line!r}; "
-                "write 'Skip-added: <test file or id>: <reason>', one line per file"
+                "write 'Skip-added: <test file or id>: <reason>', one line per file "
+                "(name the id when the summary says the file was not resolved)"
             )
             if strict:
                 return why
@@ -571,6 +703,10 @@ def compare(args) -> int:
         _write(
             args.summary, f"## Skipped tests: NOT COMPARED\n\n{reason}. {len(head)} skipped here.\n"
         )
+        if not args.base_unreadable:
+            # No base anywhere: this run is the bootstrap. Not after an API
+            # failure, or one blip would launder a skip into every later base.
+            _emit(args.github_output, "seeds=true\n")
         return OK
     base = skip_ids(args.base)
     if isinstance(base, str):
@@ -641,6 +777,8 @@ def compare(args) -> int:
     summary.id_block("Explained: new skips in files this change touched", explained)
     summary.id_block("No longer skipped", gone)
     _write(args.summary, "".join(summary.parts))
+    if verdict == OK:
+        _emit(args.github_output, "seeds=true\n")
     return verdict
 
 

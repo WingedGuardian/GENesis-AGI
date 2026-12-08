@@ -321,10 +321,12 @@ def _report(marker: str) -> bytes:
 
 class _FakeGh:
     """Answers the gh api reads. Run i (0-based, in ``runs`` order) has id i + 1,
-    its junit artifact 1000 + i and its ledger 2000 + i. Each run spec:
-    {"sha", "test": job conclusion, "step": step conclusion, "ledger", "expired",
-    "member": file name in the zip}. A path containing any ``fail`` string reads
-    as an API failure."""
+    its junit artifact 1000 + i, its ledger 2000 + i, and was created on day i + 1.
+    Each run spec: {"sha", "test": job conclusion, "step": step conclusion,
+    "ledger", "expired", "member": file name in the zip, "report": zip bytes,
+    "floor"/"floor_step": the floor's conclusion, "seed": the seed step's
+    (default: success when the floor succeeded, else skipped)}. A path containing
+    any ``fail`` string reads as an API failure."""
 
     def __init__(self, runs: list[dict], *, job="test", fail=()):
         self.runs, self.job, self.fail = runs, job, fail
@@ -333,19 +335,16 @@ class _FakeGh:
         path = args[1]
         if any(f in path for f in self.fail):
             return None
-        if "actions/runs?head_sha=" in path:
-            sha = path.split("head_sha=")[1].split("&")[0]
-            hits = [
-                {"id": i + 1, "name": "CI", "status": "completed", "head_sha": sha}
-                for i, r in enumerate(self.runs)
-                if r["sha"] == sha
-            ]
-            return json.dumps({"workflow_runs": hits}).encode()
         if "/actions/workflows/" in path:
             return json.dumps(
                 {
                     "workflow_runs": [
-                        {"id": i + 1, "head_sha": r["sha"], "status": "completed"}
+                        {
+                            "id": i + 1,
+                            "head_sha": r["sha"],
+                            "status": "completed",
+                            "created_at": _day(i),
+                        }
                         for i, r in enumerate(self.runs)
                     ]
                 }
@@ -353,13 +352,24 @@ class _FakeGh:
         if "/actions/runs/" in path:
             i = int(path.split("/actions/runs/")[1].split("/")[0]) - 1
             run = self.runs[i]
+            if path.endswith(f"/actions/runs/{i + 1}"):
+                return json.dumps({"id": i + 1, "created_at": _day(i)}).encode()
             if "/jobs?" in path:
                 steps = [{"name": "Run tests", "conclusion": run.get("step", "success")}]
                 if "floor_step" in run:
                     steps.append({"name": "Skip floor", "conclusion": run["floor_step"]})
+                    steps.append(
+                        {"name": skip_floor.SEED_STEP, "conclusion": _seed(run, "floor_step")}
+                    )
                 jobs = [{"name": self.job, "conclusion": run.get("test"), "steps": steps}]
                 if "floor" in run:
-                    jobs.append({"name": "skip-floor", "conclusion": run["floor"], "steps": []})
+                    floor_steps = [
+                        {"name": "Skip floor", "conclusion": run["floor"]},
+                        {"name": skip_floor.SEED_STEP, "conclusion": _seed(run, "floor")},
+                    ]
+                    jobs.append(
+                        {"name": "skip-floor", "conclusion": run["floor"], "steps": floor_steps}
+                    )
                 return json.dumps({"jobs": jobs}).encode()
             arts = [
                 {"id": 1000 + i, "name": "junit-test-report", "expired": run.get("expired", False)}
@@ -369,9 +379,28 @@ class _FakeGh:
             return json.dumps({"artifacts": arts}).encode()
         art = int(path.split("/artifacts/")[1].split("/")[0])
         run = self.runs[art % 1000]
+        if not path.endswith("/zip"):
+            return json.dumps(
+                {
+                    "id": art,
+                    "name": run.get("name", "junit-test-report"),
+                    "expired": run.get("expired", False),
+                    "workflow_run": {"id": run.get("run_id", art % 1000 + 1)},
+                }
+            ).encode()
         if art >= 2000:
             return _zip("rerun-ledger.json", json.dumps({"missing": run["ledger"]}).encode())
+        if "report" in run:
+            return run["report"]
         return _zip(run.get("member", "junit.xml"), _report(run["sha"]))
+
+
+def _day(i: int) -> str:
+    return f"2026-01-{i + 1:02d}T00:00:00Z"
+
+
+def _seed(run: dict, key: str) -> str:
+    return run.get("seed", "success" if run[key] == "success" else "skipped")
 
 
 @pytest.fixture
@@ -438,7 +467,7 @@ def test_no_qualified_run_is_a_reason_not_a_base(chain, tmp_path):
 @pytest.mark.parametrize(
     "fail, said",
     [
-        (("head_sha=",), "could not read the run list"),
+        (("workflows/ci.yml",), "could not read page 1 of main's CI push runs"),
         (("/jobs?",), "could not read the jobs of run 1"),
         (("/runs/1/artifacts",), "could not read the artifacts of run 1"),
         (("artifacts/1000/zip",), "could not download junit-test-report 1000"),
@@ -453,17 +482,34 @@ def test_an_api_failure_is_said_as_one_never_as_not_qualified(chain, tmp_path, f
     assert "not green" not in got
 
 
-def test_run_report_takes_this_run_s_newest_report(tmp_path):
+def test_run_report_reads_the_artifact_this_attempt_uploaded(tmp_path):
     gh = _FakeGh([{"sha": "e" * 40}])
     out = tmp_path / "head.xml"
-    assert skip_floor.run_report("o/r", 1, out, gh=gh) is None
+    assert skip_floor.run_report("o/r", 1, "1000", out, gh=gh) is None
     assert "e" * 40 in out.read_text()
     why = skip_floor.run_report(
-        "o/r", 1, out, gh=_FakeGh([{"sha": "e" * 40}], fail=("/artifacts",))
+        "o/r", 1, "1000", out, gh=_FakeGh([{"sha": "e" * 40}], fail=("/artifacts",))
     )
-    assert why == ("could not read the artifacts of run 1", True)
-    why = skip_floor.run_report("o/r", 1, out, gh=_FakeGh([{"sha": "e" * 40, "expired": True}]))
+    assert why == ("could not read artifact 1000", True)
+    why = skip_floor.run_report(
+        "o/r", 1, "1000", out, gh=_FakeGh([{"sha": "e" * 40, "expired": True}])
+    )
     assert why == ("no junit-test-report", False)
+
+
+def test_run_report_takes_no_other_run_s_artifact_and_needs_an_id(tmp_path):
+    """Review round 1: a rerun adds a second artifact of the same name, so the
+    report is the one the test job's own upload step named, never a name match."""
+    out = tmp_path / "head.xml"
+    gh = _FakeGh([{"sha": "e" * 40, "run_id": 7}])
+    assert skip_floor.run_report("o/r", 1, "1000", out, gh=gh) == (
+        "artifact 1000 is not this run's junit-test-report",
+        False,
+    )
+    gh = _FakeGh([{"sha": "e" * 40, "name": "rerun-ledger-1"}])
+    assert "is not this run's" in skip_floor.run_report("o/r", 1, "1000", out, gh=gh)[0]
+    got = skip_floor.run_report("o/r", 1, "", out, gh=_FakeGh([{"sha": "e" * 40}]))
+    assert got == ("no junit-test-report uploaded by the test job on this attempt", False)
 
 
 @pytest.mark.parametrize(
@@ -473,6 +519,7 @@ def test_run_report_takes_this_run_s_newest_report(tmp_path):
         ("failure", True, (), 2, "the test step finished (failure) but"),
         ("skipped", True, (), 0, "none=this run's junit-test-report: no junit-test-report"),
         ("success", False, ("/artifacts",), 0, "none=this run's junit-test-report: could not read"),
+        ("success", None, (), 2, "the test step finished (success) but"),
     ],
 )
 def test_a_missing_report_after_the_tests_ran_is_a_wiring_break(
@@ -483,9 +530,11 @@ def test_a_missing_report_after_the_tests_ran_is_a_wiring_break(
     API failure still warns and passes (owner ruling)."""
     out = tmp_path / "gh-output"
     monkeypatch.setattr(
-        skip_floor, "_gh", _FakeGh([{"sha": "e" * 40, "expired": expired}], fail=fail)
+        skip_floor, "_gh", _FakeGh([{"sha": "e" * 40, "expired": bool(expired)}], fail=fail)
     )
-    argv = ["run-report", "--repo", "o/r", "--run-id", "1", "--out", str(tmp_path / "h.xml")]
+    # expired None: the test job named no artifact at all.
+    art = [] if expired is None else ["--artifact-id", "1000"]
+    argv = ["run-report", "--repo", "o/r", "--run-id", "1", *art, "--out", str(tmp_path / "h.xml")]
     got = skip_floor.main([*argv, "--tests-outcome", outcome, "--github-output", str(out)])
     assert got == rc
     text = out.read_text() if out.exists() else ""
@@ -562,7 +611,7 @@ def test_find_base_writes_its_outputs_for_the_next_step(chain, tmp_path, monkeyp
             str(out),
         ]
     )
-    assert out.read_text().startswith("none=could not read the run list")
+    assert out.read_text().startswith("none=could not read page 1 of main's CI push runs")
 
 
 # ── end to end: real pytest reports ──────────────────────────────────────────
@@ -647,11 +696,12 @@ def test_the_floor_is_its_own_job_after_test_with_actions_read():
         "Find the base report",
         "Read the PR body for a Skip-added line",
         "Skip floor",
+        skip_floor.SEED_STEP,
     ]
     window = job["steps"][1]["run"]
     assert "wc -w" in window and "exit 2" in window  # the two-parent check
     assert "is not a readable commit" in window  # an unreadable push tip refuses
-    floor = job["steps"][-1]["run"]
+    floor = job["steps"][-2]["run"]
     assert "--window-messages" in floor and '"$BASE_SHA..$LAST"' in floor
     base = job["steps"][3]["run"]
     assert '"$EVENT_NAME" == "push"' in base and "--require-green-floor" in base
@@ -664,7 +714,10 @@ def test_the_test_job_no_longer_runs_a_skip_check():
     text = yaml.safe_dump(job)
     assert "skip_floor" not in text and "check_skip_ceiling" not in text
     assert "permissions" not in job
-    assert job["outputs"] == {"tests_outcome": "${{ steps.tests.outcome }}"}
+    assert job["outputs"] == {
+        "tests_outcome": "${{ steps.tests.outcome }}",
+        "report_artifact": "${{ steps.report.outputs.artifact-id }}",
+    }
     floor = _jobs("ci.yml")["skip-floor"]
     fetch = next(s for s in floor["steps"] if s.get("name") == "Fetch this run's test report")
     assert '--tests-outcome "$TESTS_OUTCOME"' in fetch["run"]
@@ -784,7 +837,7 @@ def test_on_main_a_run_whose_own_floor_went_red_is_not_a_base(chain, tmp_path, c
     ]
     got = skip_floor.find_base("o/r", s[3], tmp_path / "b.xml", gh=_FakeGh(runs), green_floor=True)
     assert got[0] == s[2]
-    assert "its own skip floor did not pass" in capsys.readouterr().out
+    assert "its own skip floor did not compare and pass" in capsys.readouterr().out
 
 
 def test_a_pr_run_may_use_a_base_whose_floor_went_red(chain, tmp_path):
@@ -865,3 +918,249 @@ def test_a_long_reason_is_refused_not_a_crash(tmp_path, pair, capsys):
 
 def test_a_pytest_id_whose_parameter_holds_double_colons():
     assert skip_floor.junit_id("tests/test_x.py::C::t[p::q]") == "tests.test_x.C::t[p::q]"
+
+
+# ── review round 1: what may seed a base ────────────────────────────────────
+
+
+def test_on_main_a_floor_that_did_not_compare_seeds_no_base(chain, tmp_path, capsys):
+    """A floor that warned and passed because the API failed, or was cancelled
+    before it judged, ran no comparison: its skips must not become the base."""
+    s = chain
+    runs = [
+        {"sha": s[3], "test": "success", "floor": "success", "seed": "skipped"},
+        {"sha": s[2], "test": "success", "floor": "cancelled"},
+        {"sha": s[1], "test": "success", "floor": "success"},
+    ]
+    got = skip_floor.find_base("o/r", s[3], tmp_path / "b.xml", gh=_FakeGh(runs), green_floor=True)
+    assert got[0] == s[1]
+    assert capsys.readouterr().out.count("did not compare and pass") == 2
+
+
+def test_a_314_run_cancelled_before_its_floor_seeds_no_base(chain, tmp_path):
+    s = chain
+    got = _previous(
+        chain,
+        tmp_path,
+        [
+            {"sha": s[1], "step": "failure", "floor_step": "success"},
+            {"sha": s[2], "step": "success", "floor_step": "skipped"},
+        ],
+    )
+    assert got[0] == s[1]
+
+
+def test_a_bad_historical_report_is_passed_over_for_an_older_good_one(chain, tmp_path, capsys):
+    s = chain
+    collection_error = (
+        b"<testsuites><testsuite><testcase classname='' name='tests.test_x'>"
+        b"<error message='collection failure'/></testcase></testsuite></testsuites>"
+    )
+    runs = [
+        {"sha": s[3], "test": "success", "report": _zip("junit.xml", b"<not xml")},
+        {"sha": s[2], "test": "success", "report": _zip("junit.xml", collection_error)},
+        {"sha": s[1], "test": "success"},
+    ]
+    got = _find(chain, tmp_path, runs)
+    assert got[0] == s[1]
+    out = capsys.readouterr().out
+    assert "unreadable" in out and "1 collection error(s)" in out
+
+
+def test_only_a_run_created_before_this_one_can_be_its_314_base(chain, tmp_path, capsys):
+    """A dispatch overlapping the schedule at the same commit must not hand this
+    run its own skips: run 2 was created after run 1, the run asking."""
+    s = chain
+    runs = [
+        {"sha": s[3], "step": "success"},
+        {"sha": s[3], "step": "success"},
+    ]
+    got = _previous(chain, tmp_path, runs, exclude=1)
+    assert isinstance(got, str) and "no qualified earlier run" in got
+    assert "not created before this run" in capsys.readouterr().out
+
+
+def test_an_api_miss_is_flagged_so_the_floor_seeds_nothing(chain, tmp_path, monkeypatch):
+    out = tmp_path / "gh-output"
+    monkeypatch.setattr(skip_floor, "_gh", lambda args: None)
+    argv = ["find-base", "--repo", "o/r", "--start", chain[3], "--out", str(tmp_path / "b.xml")]
+    assert skip_floor.main([*argv, "--github-output", str(out)]) == 0
+    assert "api=true" in out.read_text()
+    monkeypatch.setattr(skip_floor, "_gh", _FakeGh([]))
+    out.write_text("")
+    assert skip_floor.main([*argv, "--github-output", str(out)]) == 0
+    assert "none=" in out.read_text() and "api=" not in out.read_text()
+
+
+@pytest.mark.parametrize(
+    "extra, seeds",
+    [((), True), (("--base-unreadable",), False)],
+)
+def test_no_base_seeds_only_when_none_exists(tmp_path, extra, seeds):
+    """No base anywhere is the bootstrap; an API failure is not."""
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
+    out = tmp_path / "gh-output"
+    rc = _compare(str(head), "--no-base", "none found", *extra, "--github-output", str(out))
+    assert rc == 0
+    assert ("seeds=true" in (out.read_text() if out.exists() else "")) is seeds
+
+
+@pytest.mark.parametrize("touched, rc, seeds", [("tests/test_a.py", 0, True), ("x.py", 1, False)])
+def test_a_compared_floor_seeds_only_when_it_passes(tmp_path, touched, rc, seeds):
+    root = _tree(tmp_path, "tests/test_a.py")
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
+    out = tmp_path / "gh-output"
+    got = _compare(
+        str(head),
+        "--base",
+        str(base),
+        "--changed",
+        str(_changed(tmp_path, touched)),
+        "--root",
+        str(root),
+        "--no-body",
+        "--github-output",
+        str(out),
+    )
+    assert got == rc
+    assert ("seeds=true" in (out.read_text() if out.exists() else "")) is seeds
+
+
+def test_a_dotted_path_two_files_fit_explains_nothing(tmp_path):
+    """tests/test_a.py holds TestX; tests/test_a/TestX.py is a helper. Editing the
+    helper must not explain a skip in the test file."""
+    root = _tree(tmp_path, "tests/test_a.py", "tests/test_a/TestX.py")
+    assert skip_floor.resolve_file("tests.test_a.TestX", root) is None
+    base = _junit(tmp_path, "base.xml", [("tests.test_a.TestX", "test_y", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a.TestX", "test_y", "skip")])
+    rc = _compare(
+        str(head),
+        "--base",
+        str(base),
+        "--changed",
+        str(_changed(tmp_path, "tests/test_a/TestX.py")),
+        "--root",
+        str(root),
+        "--no-body",
+    )
+    assert rc == 1
+
+
+def test_a_junit_id_whose_parameter_holds_dot_py_colons_is_kept_whole():
+    assert (
+        skip_floor.junit_id("tests.test_a::test_x[demo.py::f]")
+        == "tests.test_a::test_x[demo.py::f]"
+    )
+    assert (
+        skip_floor.junit_id("tests/test_a.py::test_x[demo.py::f]")
+        == "tests.test_a::test_x[demo.py::f]"
+    )
+
+
+def test_the_seed_step_follows_each_floor_and_the_report_id_is_wired():
+    floor = _jobs("ci.yml")["skip-floor"]
+    names = [s.get("name") for s in floor["steps"]]
+    assert names[-1] == skip_floor.SEED_STEP and names[-2] == "Skip floor"
+    seed = floor["steps"][-1]
+    assert "steps.floor.outputs.seeds == 'true'" in seed["if"]
+    assert "steps.floor.outcome == 'success'" in seed["if"]
+    floor_run = floor["steps"][-2]
+    assert floor_run["id"] == "floor" and "--base-unreadable" in floor_run["run"]
+    assert floor_run["env"]["NO_BASE_API"] == "${{ steps.base.outputs.api }}"
+    test = _jobs("ci.yml")["test"]
+    assert test["outputs"]["report_artifact"] == "${{ steps.report.outputs.artifact-id }}"
+    assert any(
+        s.get("id") == "report" and s.get("name") == "Preserve the test report"
+        for s in test["steps"]
+    )
+    fetch = next(s for s in floor["steps"] if s.get("name") == "Fetch this run's test report")
+    assert '--artifact-id "$REPORT_ID"' in fetch["run"]
+    assert fetch["env"]["REPORT_ID"] == "${{ needs.test.outputs.report_artifact }}"
+    job = _jobs("test-python-314.yml")["test-python-314"]
+    names = [s.get("name") for s in job["steps"]]
+    assert names.index("Skip floor") + 1 == names.index(skip_floor.SEED_STEP)
+    seed = job["steps"][names.index(skip_floor.SEED_STEP)]
+    assert seed["if"].startswith("${{ !cancelled() &&") and "outputs.seeds" in seed["if"]
+
+
+# ── review round 1 (again): the base search is bounded by report retention ───
+
+
+@pytest.fixture
+def long_chain(tmp_path, monkeypatch):
+    """A repo of 60 commits, newest last, as cwd; returns their shas oldest first."""
+    repo = tmp_path / "long"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    for i in range(60):
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", f"c{i}"], check=True)
+    out = subprocess.run(
+        [*git, "rev-list", "--reverse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.split()
+    monkeypatch.chdir(repo)
+    return out
+
+
+def test_a_red_floor_more_than_50_commits_back_is_not_laundered(long_chain, tmp_path):
+    """The old walk stopped at 50 commits (about 3.5 days of merges), found no
+    base, and seeded: a red floor's skip then entered the base uncharged. The
+    oldest seeded run is still found while its report is in retention."""
+    s = long_chain
+    runs = [{"sha": sha, "test": "success", "floor": "failure"} for sha in reversed(s[1:])]
+    runs.append({"sha": s[0], "test": "success", "floor": "success"})
+    got = skip_floor.find_base("o/r", s[-1], tmp_path / "b.xml", gh=_FakeGh(runs), green_floor=True)
+    assert got[0] == s[0]
+
+
+def test_a_listing_cut_short_by_its_page_cap_seeds_nothing(chain, tmp_path):
+    """Every page full and newer than the horizon: the search is incomplete, so
+    it warns like an API failure (ApiMiss), never like "no base exists"."""
+    fresh = [
+        {
+            "id": 10_000 - i,
+            "head_sha": "0" * 40,
+            "status": "completed",
+            "created_at": "2099-01-01T00:00:00Z",
+        }
+        for i in range(100)
+    ]
+
+    def gh(args):
+        return json.dumps({"workflow_runs": fresh}).encode()
+
+    got = skip_floor.find_base("o/r", chain[3], tmp_path / "b.xml", gh=gh)
+    assert isinstance(got, skip_floor.ApiMiss) and "stopped after" in got
+
+
+def test_no_base_within_retention_is_a_plain_no_base(chain, tmp_path):
+    got = _find(chain, tmp_path, [])
+    assert isinstance(got, str) and not isinstance(got, skip_floor.ApiMiss)
+    assert "report retention" in got
+
+
+def test_a_full_page_reaching_past_the_horizon_ends_the_listing(chain, tmp_path):
+    """A full page whose oldest run predates the horizon is the end of the search,
+    not a cut-off one: "no base" then seeds. Without this stop the search would hit
+    its page cap on main's history and never restart the floor."""
+    now = skip_floor.datetime(2026, 12, 1, tzinfo=skip_floor.UTC)
+    page = [
+        {
+            "id": 10_000 - i,
+            "head_sha": "0" * 40,
+            "status": "completed",
+            "created_at": "2026-11-30T00:00:00Z" if i < 99 else "2026-11-01T00:00:00Z",
+        }
+        for i in range(100)
+    ]
+    asked = []
+
+    def gh(args):
+        asked.append(args[1])
+        return json.dumps({"workflow_runs": page}).encode()
+
+    got = skip_floor.find_base("o/r", chain[3], tmp_path / "b.xml", gh=gh, now=now)
+    assert isinstance(got, str) and not isinstance(got, skip_floor.ApiMiss)
+    assert "report retention" in got
+    assert len(asked) == 1 and "page=1" in asked[0]

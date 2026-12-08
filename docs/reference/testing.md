@@ -158,7 +158,8 @@ main run (`scripts/ci/skip_floor.py`):
   setup and collecting the base tree shows no skips. It is the newest
   first-parent commit at or before the one the change lands on whose CI push run
   has a green `test` job, a `junit-test-report` artifact and, where it has a
-  retry ledger, `missing == 0`.
+  retry ledger, `missing == 0`. The search reaches back through the 14-day report
+  retention, not a fixed number of commits.
 - A new skip in a test file touched since that base is explained. Any other new
   skip fails, unless a visible line `Skip-added: <test file or id>: <reason>`
   names its file or id, in the PR body or in the message of a commit since the
@@ -166,10 +167,19 @@ main run (`scripts/ci/skip_floor.py`):
   carries its PR's body, so a skip another PR already explained is not charged
   to the next one. In the PR body, a line that names no test file and no skipped
   id is refused; in another commit's message it is ignored with a notice.
-- On main, a run whose own skip floor went red never becomes a base, so a skip
-  nobody explained keeps main red until a commit explains it, flagged at every
-  merge by the merge gate's main-CI note. A PR run may use such a base, so a PR
-  is judged only on its own change and not on another merge's skip.
+- On main, a run becomes a base only when its own floor compared and passed,
+  or found no base at all within the 14-day report retention (the bootstrap). The
+  step `Skip floor seeds a base` records that. A red floor, one cancelled before
+  it judged, or one that warned because GitHub's API failed seeds nothing, so a
+  skip nobody explained keeps main red until a commit explains it, flagged at
+  every merge by the merge gate's main-CI note. A PR run may use any green-test
+  base, so a PR is judged only on its own change and not on another merge's skip.
+- A base report that does not parse, or records a collection error (a partial
+  skip set), is passed over for an older one. The job reads its own report by
+  the artifact id the `test` job's upload returned, so a rerun of the test job
+  never reads an earlier attempt's report. A test file is resolved from its
+  junit class path; when two files fit, neither explains the skip, and only a
+  `Skip-added:` line naming the id excuses it.
 - A line naming a file excuses every new skip in it, including one a later PR
   adds while the base still predates that line.
   A changed `conftest.py` above the file is named as the likely cause but
