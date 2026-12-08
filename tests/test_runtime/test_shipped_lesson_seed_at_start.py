@@ -88,7 +88,37 @@ async def test_the_learning_init_starts_the_seed_even_without_a_router(monkeypat
         _router = None  # a router-degraded start returns early from the step
 
     await learning.init(_RT())
-    assert started == ["shipped_lesson_seed"]
+    assert started == ["shipped_lesson_seed", "learned_rules_render"]
+
+
+async def test_the_start_render_writes_the_learned_files_and_never_raises(
+    db, tmp_path, monkeypatch, caplog
+):
+    from genesis.identity import learned
+    from genesis.learning import learned_rules_config
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    monkeypatch.setattr(learned_rules_config, "mode", lambda *a, **k: "shadow")
+    await learning._render_learned_rules(_JobRT(db))
+    assert learned.path_for("global").read_text() == ""  # rendered: no rules yet
+
+    async def broken(_db):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(learned, "render_all", broken)
+    with caplog.at_level(logging.ERROR):
+        await learning._render_learned_rules(_JobRT(db))
+    assert "learned rules not rendered at start" in caplog.text
+
+
+async def test_the_start_render_skips_when_the_lever_is_off(db, tmp_path, monkeypatch):
+    from genesis.identity import learned
+    from genesis.learning import learned_rules_config
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    monkeypatch.setattr(learned_rules_config, "mode", lambda *a, **k: "off")
+    await learning._render_learned_rules(_JobRT(db))
+    assert not learned.path_for("global").exists()
 
 
 def test_the_seed_script_and_the_server_share_one_implementation_and_its_ids():

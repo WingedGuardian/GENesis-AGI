@@ -22,8 +22,9 @@ and wording; code then checks every result before anything is written:
   Genesis memory (tag ``owner_correction`` plus the reason).
 
 Writes go through an owned connection (``get_raw_db``), closed during the model
-call, one transaction per result. :func:`capture` never raises: it logs and
-returns its counts.
+call, one transaction per result. A batch that wrote to the store (a rule or
+a restatement) re-renders the learned files (``identity.learned.render_all``).
+:func:`capture` never raises: it logs and returns its counts.
 """
 
 from __future__ import annotations
@@ -207,6 +208,7 @@ def _valid(item: Any, n: int) -> dict | None:
         or not isinstance(item.get("rule"), str)
         # the store's own limit, so a rule never reaches it only to raise
         or not 1 <= len(_norm(item["rule"]).split()) <= lr.MAX_RULE_WORDS
+        or lr.looks_like_structure(item["rule"])
         or not isinstance(item.get("quote"), str)
         or not item["quote"].strip()
         or len(item["quote"]) > lr.MAX_WORDS_CHARS
@@ -435,6 +437,10 @@ async def _capture(db_path, router, memory, turns, source, counts: Counter[str])
             counts[reason] += 1
             if reason != "added":
                 logger.info("Correction %s:%s: %s", turn.session_id, turn.locator, reason)
+        if counts["added"] or counts["restated"]:  # anything this batch wrote
+            from genesis.identity.learned import render_all
+
+            await render_all(conn)
 
 
 def messages_before(

@@ -90,6 +90,8 @@ def memory():
 @pytest.fixture(autouse=True)
 def lever_cfg(monkeypatch, tmp_path):
     cfg = {"mode": "shadow", "max_new_per_day": 10}
+    # A capture that adds a rule renders the learned files under GENESIS_HOME.
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(lever, "load_config", lambda: dict(cfg))
     # An empty identity dir: no owner steering unless a test writes one.
     identity = tmp_path / "identity"
@@ -156,11 +158,13 @@ async def test_a_reply_off_the_contract_writes_nothing(db_path, memory, content)
         {"restates": 3},
         {"rule": ""},
         {"rule": " ".join(["word"] * 31)},  # over the store's 30-word limit
+        {"rule": "## Ask before pushing"},  # imitates a heading
+        {"rule": "Ask before pushing [chat; 2026-01-01; r1]"},  # imitates an entry
     ],
 )
 async def test_a_malformed_result_is_skipped(db_path, memory, bad):
     counts = await cx.capture(db_path, _router(_result(**bad)), memory, [_turn()])
-    assert "added" not in counts
+    assert "added" not in counts and "failed" not in counts
     assert await _rules(db_path) == []
 
 
@@ -493,6 +497,40 @@ async def test_lever_off_makes_no_call(db_path, memory, lever_cfg):
     router = _router(_result())
     assert await cx.capture(db_path, router, memory, [_turn()]) == {}
     router.route_call.assert_not_called()
+
+
+async def test_a_batch_that_adds_a_rule_renders_the_files(db_path, memory, tmp_path):
+    from genesis.identity import learned
+
+    await cx.capture(db_path, _router(_result(is_correction=False)), memory, [_turn()])
+    assert not learned.path_for("dev").exists()  # nothing added, nothing rendered
+    assert await cx.capture(db_path, _router(_result()), memory, [_turn()]) == {"added": 1}
+    text = learned.path_for("dev").read_text()
+    assert text.startswith(learned.HEADER) and "Run the linter before every commit." in text
+    assert learned.path_for("global").read_text() == ""  # every scope is rendered
+
+
+async def test_a_batch_that_only_restates_renders_too(db_path, memory):
+    from genesis.identity import learned
+
+    await cx.capture(db_path, _router(_result()), memory, [_turn()])
+    (rule,) = await _rules(db_path)
+    learned.path_for("dev").unlink()
+    again = "I said it before: run the linter before every commit"
+    router = _router(_result(quote=again, restates=rule["id"]))
+    assert await cx.capture(db_path, router, memory, [_turn(text=again, line="40")]) == {
+        "restated": 1
+    }
+    assert "Run the linter before every commit." in learned.path_for("dev").read_text()
+
+
+async def test_a_render_failure_never_fails_the_capture(db_path, memory, caplog):
+    from genesis.identity import learned
+
+    with patch.object(learned, "render", AsyncMock(side_effect=OSError("disk"))):
+        assert await cx.capture(db_path, _router(_result()), memory, [_turn()]) == {"added": 1}
+    assert "not rendered" in caplog.text
+    assert len(await _rules(db_path)) == 1  # the store keeps the rule
 
 
 async def test_capture_never_raises(db_path, memory):
