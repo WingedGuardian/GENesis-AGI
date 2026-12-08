@@ -46,6 +46,7 @@ from typing import Any
 from genesis.db.crud import learned_rules as lr
 from genesis.learning import learned_rules_config as lever
 from genesis.security.card_shapes import REDACTED as _CARD_REDACTED
+from genesis.security.credential_shapes import KEY_PREFIX_SHAPES
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,15 @@ def _own_lines(text: str) -> str:
 _UNSETTLED = "[redacted:withheld]"
 
 
+# Every vendor credential shape, unanchored: the scanner wants a word boundary
+# before a key, which a key glued to the word before it (by a deleted invisible
+# character, or a decoded look-alike) does not have. Built from the shared table
+# so a new shape is covered here too.
+_GLUED_KEY = re.compile("|".join(fragment for _, fragment in KEY_PREFIX_SHAPES))
+# A digit run glued to a word ("host10.1.2.3", "card4111..."): split for the scan.
+_WORD_DIGITS = re.compile(r"(?<=[^\W\d])(?=\d)")
+
+
 def _canonical(text: str) -> str:
     """*text* as a reader sees it (escapes decoded, invisible characters removed,
     NFKC), so no escaped spelling hides a value from redaction. Text that still
@@ -220,8 +230,18 @@ def _redacted(text: str) -> str:
     # The raw text first: canonicalising deletes invisible characters, which can
     # glue a secret to the word before it so its pattern no longer matches.
     out = scrub(_canonical(scrub(text)))
-    # Anything a scanner still finds after the scrub withholds the text.
-    return _UNSETTLED if scan_outbound_normalised(out) or scan_leaving(out) else out
+    # Anything a scanner still finds after the scrub withholds the text, also
+    # in a key or a digit run glued to the word before it.
+    split = _WORD_DIGITS.sub(" ", out)
+    if (
+        scan_outbound_normalised(out)
+        or scan_leaving(out)
+        or _GLUED_KEY.search(out)
+        or scan_outbound_normalised(split)
+        or scan_leaving(split)
+    ):
+        return _UNSETTLED
+    return out
 
 
 @functools.lru_cache(maxsize=1024)

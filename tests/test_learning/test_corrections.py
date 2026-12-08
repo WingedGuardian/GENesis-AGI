@@ -952,6 +952,45 @@ async def test_a_rule_whose_escapes_never_settle_is_a_credential(db_path, memory
     assert counts == {"credential": 1}
 
 
+_FULLWIDTH_GHP = "".join(chr(ord(c) + 0xFEE0) for c in "ghp_")
+
+
+@pytest.mark.parametrize(
+    "glued",
+    [
+        "token" + chr(0x200B) + _FULLWIDTH_GHP + "A" * 36,
+        "token" + _FULLWIDTH_GHP + "A" * 36,
+        "tokenghp_" + "A" * 36,
+        "keyAKIAIOSFODNN7EXAMPLE",
+        "keysk-proj-" + "A" * 40,
+        "tokengsk_" + "A" * 36,
+        "keyxai-" + "A" * 36,
+        "keypypi-" + "A" * 40,
+    ],
+)
+def test_a_credential_glued_to_a_word_is_withheld(glued):
+    out = cx._redacted(f"use {glued} now")
+    assert "A" * 36 not in out and "IOSFODNN7EXAMPLE" not in out
+
+
+@pytest.mark.parametrize("glued", ["ssh host10.1.2.3", "pay card4111111111111111"])
+def test_an_address_or_card_glued_to_a_word_is_withheld(glued):
+    out = cx._redacted(f"{glued} now")
+    assert "10.1.2.3" not in out and "4111111111111111" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the self_test passed before every commit",
+        "run the AKIA check on the main branch",
+        "bump python3.12 to sha256 on PR 5432 at 10:15",
+    ],
+)
+def test_ordinary_words_near_a_prefix_are_not_withheld(text):
+    assert cx._redacted(text) == text
+
+
 def test_a_control_split_secret_withholds_the_whole_text():
     text = "never paste ghp_" + "a" * 18 + chr(8) + "a" * 18 + " here"
     assert cx._redacted(text) == cx._UNSETTLED
