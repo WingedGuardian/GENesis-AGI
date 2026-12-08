@@ -33,6 +33,10 @@ from typing import TYPE_CHECKING
 import aiosqlite
 
 from genesis.env import cc_project_dir, voice_transcript_dir
+from genesis.learning.corrections import messages_before as correction_lookback
+from genesis.learning.corrections import owner_turns
+from genesis.learning.corrections import spawn_capture as spawn_correction_capture
+from genesis.learning.learned_rules_config import mode as learned_rules_mode
 from genesis.learning.procedural.judge import ProcedureBuilderUnavailable
 from genesis.learning.procedural.lesson_builder_config import (
     CAP_WINDOW as _LESSON_CAP_WINDOW,
@@ -348,6 +352,7 @@ async def run_extraction_cycle(
     session_filter: set[str] | None = None,
     max_extractions_per_session: int = 30,
     max_procedures_per_session: int = 7,
+    capture_corrections: bool = True,
 ) -> dict:
     """Run one extraction cycle across all eligible sessions.
 
@@ -367,6 +372,9 @@ async def run_extraction_cycle(
 
     ``session_filter`` (default None): when set, only process sessions whose
     id is in this set. Used to scope history mining to specific sessions.
+
+    ``capture_corrections`` (default True): hand the owner's new typed turns to
+    learned-rules capture. One-shot scripts (backfill, history mining) pass False.
     """
     summary = {
         "sessions_processed": 0,
@@ -404,6 +412,17 @@ async def run_extraction_cycle(
             )
         except Exception:
             logger.error("Procedure rebuild drain failed", exc_info=True)
+
+    # Owner corrections for learned rules: owner-typed turns from the NEW content of
+    # foreground sessions only; never a history-mining or filtered re-read.
+    correction_turns: list = []
+    capture_corrections = (
+        capture_corrections
+        and not reference_only_mode
+        and start_line_override is None
+        and session_filter is None
+        and learned_rules_mode() != "off"
+    )
 
     # Find sessions with unextracted content (includes filesystem discovery)
     sessions = await _find_extractable_sessions(db, transcript_dir=transcript_dir)
@@ -787,6 +806,26 @@ async def run_extraction_cycle(
                     db, session_id,
                     keywords=all_keywords, topic=latest_topic,
                 )
+            # Only lines the saved watermark covers (a cap break leaves the rest
+            # for the next cycle), and never a truncation reset's re-read.
+            if (
+                capture_corrections
+                and session.get("source_tag") == "foreground"
+                and not delta.truncated_reset
+            ):
+                try:
+                    earlier = []
+                    if start_byte and any(m.owner_typed for m in messages):
+                        earlier = await asyncio.to_thread(
+                            correction_lookback, transcript_path, start_byte
+                        )
+                    correction_turns += owner_turns(
+                        messages, cc_session_id, before_line=max_line, earlier=earlier
+                    )
+                except Exception:
+                    logger.warning(
+                        "Owner turns not read for %s", session_id, exc_info=True
+                    )
 
             shadow = False  # set from the lever below; read by the except
             # Stream 1: the whole-session procedure BUILDER (runs once per
@@ -939,6 +978,11 @@ async def run_extraction_cycle(
                 )
 
         summary["sessions_processed"] += 1
+
+    if correction_turns:
+        # One background call per cycle, after every watermark is saved; it can
+        # neither fail nor slow the cycle.
+        await spawn_correction_capture(db, router, store, correction_turns)
 
     # Cross-session connection discovery (vector-based, no LLM)
     if _newly_stored and not reference_only_mode:

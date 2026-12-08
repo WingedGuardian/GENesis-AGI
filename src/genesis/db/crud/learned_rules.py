@@ -190,6 +190,12 @@ async def count_restatements(db: aiosqlite.Connection, rule_id: str, since: str)
     return (await cursor.fetchone())[0]
 
 
+async def count_created_since(db: aiosqlite.Connection, since: str) -> int:
+    """Rules of any scope or status created at or after *since* (ISO UTC): the daily cap."""
+    cursor = await db.execute("SELECT COUNT(*) FROM learned_rules WHERE created_at >= ?", (since,))
+    return (await cursor.fetchone())[0]
+
+
 async def _history(
     db: aiosqlite.Connection,
     rule_id: str,

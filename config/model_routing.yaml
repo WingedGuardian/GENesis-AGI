@@ -857,6 +857,24 @@ call_sites:
     - gemini-free
     default_paid: true
     description: Post-execution retrospective learning extraction
+  # Learned-rules capture (learning/corrections.py): one batched call per memory
+  # extraction cycle judges the owner's typed turns for corrections (scope, rule,
+  # verbatim quote). It sends owner turns from the same transcripts that
+  # 9_fact_extraction sends to API providers. Workhorse tier first (quality over
+  # cost): a wrong rule costs more than the call.
+  correction_classify:
+    chain:
+    - glm
+    - openrouter-sonnet
+    - deepseek-flash
+    - openrouter-deepseek-flash
+    - mistral-large-free
+    - gemini-free
+    default_paid: true
+    retry_profile: background
+    dispatch: api
+    description: Classify the owner's typed turns as corrections and draft scoped
+      learned rules (validated in code before storing)
   44_task_premortem:
     chain:
     - deepseek-flash

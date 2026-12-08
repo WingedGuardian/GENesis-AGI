@@ -33,6 +33,9 @@ class ConversationMessage:
     # turn: a task notification, a peer message, a compaction summary, hook or
     # slash-command output.
     owner_typed: bool = False
+    # True for a compaction summary (``isCompactSummary``): Claude Code's recap of
+    # earlier turns, which repeats the owner's words without being Genesis's own.
+    compact_summary: bool = False
 
 
 @dataclass
@@ -126,6 +129,7 @@ def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage 
     if entry_type == "user" and not _speaks_as_user(obj):
         role = "context"
     typed = owner_typed(obj)
+    compact = bool(obj.get("isCompactSummary"))
 
     if isinstance(content, str) and content.strip():
         # User text message
@@ -135,6 +139,7 @@ def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage 
             line_number=line_num,
             timestamp=timestamp,
             owner_typed=typed,
+            compact_summary=compact,
         )
 
     if isinstance(content, list):
@@ -161,6 +166,7 @@ def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage 
                 timestamp=timestamp,
                 tool_names=tool_names,
                 owner_typed=typed,
+                compact_summary=compact,
             )
 
     return None
