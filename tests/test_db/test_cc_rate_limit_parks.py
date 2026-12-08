@@ -561,3 +561,32 @@ async def test_in_process_a_queued_retry_still_holds(db):
     pid = await _resuming_park(db)
     await _retry_for(db, pid, queue_status="pending", session_status=None)
     assert await parks.has_live_retry(db, pid, live_session_ids=set()) is True
+
+
+async def test_the_runner_ids_may_be_passed_as_a_callable(db):
+    """Read at query time; a callable that raises falls back to the time-bounded check."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="active")
+    sid = (await (await db.execute("SELECT session_id FROM direct_session_queue")).fetchone())[0]
+    assert await parks.has_live_retry(db, pid, lambda: frozenset({sid})) is True
+    assert await parks.has_live_retry(db, pid, lambda: frozenset()) is False
+
+    def broken():
+        raise RuntimeError("runner gone")
+
+    assert await parks.has_live_retry(db, pid, broken) is True  # active, within its timeout
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset({sid}))
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "parked"
+
+
+@pytest.mark.parametrize("fn", ["has_live_retry", "recover_stale_resuming"])
+def test_the_ids_are_read_with_no_await_before_the_query(fn):
+    """The exactness rests on no event-loop yield between reading the runner's
+    ids (_live_retry) and submitting the one statement."""
+    import inspect
+
+    src = inspect.getsource(getattr(parks, fn))
+    body = src.split("_live_retry(", 1)[1].split("await db.execute", 1)[0]
+    assert "await" not in body

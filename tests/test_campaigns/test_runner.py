@@ -729,3 +729,59 @@ async def test_over_bound_park_holds_while_the_runner_still_holds_its_retry(db):
         "SELECT status FROM cc_rate_limit_parks WHERE id='rlp-test0001'",
     )).fetchone()
     assert str(row["status"]) == "resuming"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lazy", [True, False])
+async def test_a_retry_dispatched_mid_check_keeps_its_park(db, monkeypatch, lazy):
+    """The runner's ids are read when the liveness query runs, not when the
+    tick starts: a retry the poller dispatches in between (id held by the
+    runner, then the queue row marked 'dispatched') still holds the park. The
+    eager snapshot is the control: it misses the id and abandons the park."""
+    import genesis.campaigns.runner as runner_mod
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+    from genesis.db.crud import direct_session_queue as dsq
+
+    helper = TestParkAwareSessionStatus()
+    await helper._seed_failed_parked_session(db, "resuming")
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET created_at='2026-08-01T00:00:00+00:00', "
+        "claimed_at='2026-08-01T01:00:00+00:00' WHERE id='rlp-test0001'",
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}rlp-test0001")
+    await db.execute("UPDATE direct_session_queue SET status='claimed' WHERE id=?", (qid,))
+    await db.commit()
+
+    active: set[str] = set()
+    original = runner_mod._follow_park
+
+    async def dispatch_then_follow(*args, **kwargs):
+        active.add("retry-sess")  # runner.spawn holds the id first
+        now = "2026-08-01T05:00:00+00:00"
+        await cc_sessions.create(
+            db, id="retry-sess", session_type="background_task", model="sonnet",
+            started_at=now, last_activity_at=now, status="active", source_tag="direct_session",
+        )
+        await dsq.mark_dispatched(db, qid, "retry-sess")
+        await db.execute("UPDATE direct_session_queue SET dispatched_at=? WHERE id=?", (now, qid))
+        await db.commit()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "_follow_park", dispatch_then_follow)
+    ids = (lambda: frozenset(active)) if lazy else frozenset(active)
+    await runner_mod._check_session_status(db, "camp-sess-1", live_session_ids=ids)
+    row = await (await db.execute(
+        "SELECT status FROM cc_rate_limit_parks WHERE id='rlp-test0001'",
+    )).fetchone()
+    assert (str(row["status"]) == "resuming") is lazy
+
+
+def test_the_campaign_runner_passes_its_ids_unread():
+    import inspect
+
+    import genesis.campaigns.runner as runner_mod
+
+    src = inspect.getsource(runner_mod.CampaignRunner)
+    assert src.count("live_session_ids=self._live_session_ids,") == 2
+    assert "live_session_ids=self._live_session_ids()" not in src

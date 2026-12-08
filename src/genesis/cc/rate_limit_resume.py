@@ -161,7 +161,7 @@ async def run_resume_tick(rt, *, now: datetime | None = None) -> None:
         # Always reclaim stale claims first — even in off/propose_only, a park
         # stranded 'resuming' by a restart must return to 'parked'.
         await parks.recover_stale_resuming(
-            db, max_age_s=_STALE_RESUMING_S, live_session_ids=_runner_session_ids(rt),
+            db, max_age_s=_STALE_RESUMING_S, live_session_ids=lambda: _runner_session_ids(rt),
         )
 
         mode = cfg_mod.effective_mode()

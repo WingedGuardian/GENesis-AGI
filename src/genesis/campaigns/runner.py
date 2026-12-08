@@ -202,7 +202,7 @@ class CampaignRunner:
 
         if pending_session_id:
             session_result = await _check_session_status(
-                self._db, pending_session_id, live_session_ids=self._live_session_ids(),
+                self._db, pending_session_id, live_session_ids=self._live_session_ids,
             )
 
             if session_result is None:
@@ -354,7 +354,7 @@ class CampaignRunner:
 
         if pending_session_id:
             result = await _check_session_status(
-                self._db, pending_session_id, live_session_ids=self._live_session_ids(),
+                self._db, pending_session_id, live_session_ids=self._live_session_ids,
             )
             if result is not None:
                 # Session finished — capture now (idempotent vs. the cron tick).

@@ -65,7 +65,20 @@ _DISPATCHED_BY_TIME = """(
 
 
 def _live_retry(park: str, live_session_ids) -> tuple[str, tuple]:
-    """(EXISTS clause, its parameters) for a park's live retry."""
+    """(EXISTS clause, its parameters) for a park's live retry.
+
+    *live_session_ids* may be a zero-argument callable; it is read here, with no
+    await before the caller's one statement. Read earlier, a retry dispatched in
+    between would show 'dispatched' with an id the snapshot lacks and read as
+    dead. Read here it cannot: every caller shares one aiosqlite connection,
+    which runs statements in order, and the runner holds a session's id before
+    mark_dispatched is submitted.
+    """
+    if callable(live_session_ids):
+        try:
+            live_session_ids = live_session_ids()
+        except Exception:
+            live_session_ids = None
     if live_session_ids is None:
         return f"EXISTS ({_RETRY_ROW.format(park=park, dispatched=_DISPATCHED_BY_TIME)})", ()
     clause = _RETRY_ROW.format(park=park, dispatched=_DISPATCHED_IN_PROCESS)
@@ -243,7 +256,8 @@ async def recover_stale_resuming(
     A park whose retry is still live (see _live_retry) is never reclaimed,
     however old its claim: a retry can run up to 4 h, and reclaiming it would
     queue a second copy of the same work beside the running one. Pass the
-    runner's ``live_session_ids`` for an exact answer.
+    runner's ``live_session_ids`` (or a callable returning them) for an exact
+    answer.
     """
     live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cutoff = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()

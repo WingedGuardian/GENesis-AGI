@@ -215,7 +215,7 @@ async def test_the_tick_reclaims_with_the_runners_live_sessions(db, monkeypatch)
 
     await run_resume_tick(rt, now=NOW)
 
-    assert recover.await_args.kwargs["live_session_ids"] == frozenset({"s-1"})
+    assert recover.await_args.kwargs["live_session_ids"]() == frozenset({"s-1"})
 
 
 async def test_the_tick_falls_back_when_there_is_no_runner(db, monkeypatch):
@@ -229,4 +229,4 @@ async def test_the_tick_falls_back_when_there_is_no_runner(db, monkeypatch):
 
     await run_resume_tick(rt, now=NOW)
 
-    assert recover.await_args.kwargs["live_session_ids"] is None
+    assert recover.await_args.kwargs["live_session_ids"]() is None
