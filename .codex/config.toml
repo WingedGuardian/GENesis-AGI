@@ -43,7 +43,8 @@ else
         case $first in
             "worktree "/*) printf "%s/" "${first#worktree }" ;;
             *) exit 1 ;;
-        esac') || exit 1
+        esac
+        cat >/dev/null') || exit 1
     root=${root%/}
     primary=$(git_checkout -C "$root" rev-parse --show-toplevel && printf /) || exit 1
     [ "${primary%??}" = "$root" ] || exit 1

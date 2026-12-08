@@ -183,3 +183,39 @@ def test_guard_cleanup_only_signals_a_valid_process_group(tmp_path, monkeypatch,
         kill_group.assert_called_once_with(pid, signal.SIGKILL)
     else:
         kill_group.assert_not_called()
+
+
+def test_linked_worktree_root_survives_pipefail_and_a_long_listing(tmp_path):
+    """The root lookup reads one worktree record; the rest must be drained, or a
+    pipefail login shell sees the lister's SIGPIPE and the hook blocks every action."""
+    git = shutil.which("git")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    primary, linked = tmp_path / "primary", tmp_path / "linked"
+    subprocess.run([git, "init", "-q", "-b", "main", str(primary)], env=env, check=True)
+    subprocess.run([git, "-C", str(primary), "-c", "user.name=Fixture", "-c", "user.email=x@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "fixture"], env=env, check=True)
+    subprocess.run([git, "-C", str(primary), "worktree", "add", "-q", "--detach", str(linked)],
+                   env=env, check=True)
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    # Writes far more than a pipe buffer after the real listing, as many linked worktrees do.
+    (shim / "git").write_text(
+        f'#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = list ]; then\n  : > {shlex.quote(str(tmp_path / "listed"))}\n'
+        f'  {shlex.quote(git)} "$@" || exit\n'
+        '  i=0; while [ $i -lt 3000 ]; do printf "worktree /x/%0100d\\0HEAD 0\\0\\0" $i; i=$((i+1)); done\n'
+        f'  exit 0\nfi\nexec {shlex.quote(git)} "$@"\n')
+    (shim / "git").chmod(0o755)
+    stub = primary / ".venv/bin/python"
+    stub.parent.mkdir(parents=True)
+    stub.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$OUT"\n')
+    stub.chmod(0o755)
+    hooks = tomllib.loads((ROOT / ".codex/config.toml").read_text())["hooks"]["PreToolUse"]
+    command = next(h["command"] for g in hooks for h in g["hooks"] if "codex_shared_guards.py" in h["command"])
+    env.update(PATH=f"{shim}:{env['PATH']}", OUT=str(tmp_path / "out"))
+
+    result = subprocess.run(["bash", "-c", "set -o pipefail\n" + command], cwd=linked, env=env,
+                            capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "listed").exists()
+    assert (tmp_path / "out").read_text() == f"{primary.resolve()}/scripts/codex_shared_guards.py\n"
