@@ -23,32 +23,36 @@ def provider():
 
 
 @pytest.fixture
-def provider_with_l2(tmp_path):
+async def provider_with_l2(tmp_path):
     """Provider with L2 diskcache enabled via tmp directory."""
-    return _make_provider(cache_dir=tmp_path / "embed_cache")
+    provider = _make_provider(cache_dir=tmp_path / "embed_cache")
+    try:
+        yield provider
+    finally:
+        await provider.close_cache()
 
 
 class TestL1Cache:
-    def test_cache_miss_returns_none(self, provider: EmbeddingProvider):
-        assert provider._cache_get("hello") is None
+    async def test_cache_miss_returns_none(self, provider: EmbeddingProvider):
+        assert await provider._cache_get("hello") is None
 
-    def test_cache_put_and_get(self, provider: EmbeddingProvider):
+    async def test_cache_put_and_get(self, provider: EmbeddingProvider):
         vec = [1.0, 2.0, 3.0]
-        provider._cache_put("hello", vec)
-        assert provider._cache_get("hello") == vec
+        await provider._cache_put("hello", vec)
+        assert await provider._cache_get("hello") == vec
 
-    def test_cache_ttl_expiry(self, provider: EmbeddingProvider):
+    async def test_cache_ttl_expiry(self, provider: EmbeddingProvider):
         vec = [1.0, 2.0]
-        provider._cache_put("hello", vec)
+        await provider._cache_put("hello", vec)
         # Manually expire (TTL is now 24h = 86400s)
         key = provider._cache_key("hello")
         provider._cache[key] = (vec, time.monotonic() - 90000)
-        assert provider._cache_get("hello") is None
+        assert await provider._cache_get("hello") is None
 
-    def test_cache_size_eviction(self, provider: EmbeddingProvider):
+    async def test_cache_size_eviction(self, provider: EmbeddingProvider):
         provider._cache_max = 3
         for i in range(4):
-            provider._cache_put(f"text_{i}", [float(i)])
+            await provider._cache_put(f"text_{i}", [float(i)])
         # Should have evicted the oldest, keeping 3
         assert len(provider._cache) == 3
 
@@ -84,26 +88,26 @@ class TestL2DiskCache:
     def test_l2_enabled_when_cache_dir_set(self, provider_with_l2: EmbeddingProvider):
         assert provider_with_l2._disk_cache is not None
 
-    def test_l1_miss_l2_hit(self, provider_with_l2: EmbeddingProvider):
+    async def test_l1_miss_l2_hit(self, provider_with_l2: EmbeddingProvider):
         vec = [1.0, 2.0, 3.0]
         # Write directly to L2 only
         key = provider_with_l2._cache_key("hello")
-        provider_with_l2._disk_cache.set(key, vec, expire=3600)
+        await provider_with_l2._disk_cache.call("set", key, vec, 3600)
         # L1 is empty, but _cache_get should find it in L2
-        result = provider_with_l2._cache_get("hello")
+        result = await provider_with_l2._cache_get("hello")
         assert result == vec
         assert provider_with_l2._l2_hits == 1
         # Should also be promoted to L1
         assert key in provider_with_l2._cache
 
-    def test_cache_put_writes_both_levels(self, provider_with_l2: EmbeddingProvider):
+    async def test_cache_put_writes_both_levels(self, provider_with_l2: EmbeddingProvider):
         vec = [4.0, 5.0, 6.0]
-        provider_with_l2._cache_put("world", vec)
+        await provider_with_l2._cache_put("world", vec)
         key = provider_with_l2._cache_key("world")
         # L1
         assert key in provider_with_l2._cache
         # L2
-        assert provider_with_l2._disk_cache.get(key) == vec
+        assert await provider_with_l2._disk_cache.call("get", key) == vec
 
     @pytest.mark.asyncio
     async def test_full_flow_l1_miss_l2_miss_remote(self, provider_with_l2: EmbeddingProvider):
@@ -117,17 +121,17 @@ class TestL2DiskCache:
             # Both L1 and L2 should now have it
             key = provider_with_l2._cache_key("new text")
             assert key in provider_with_l2._cache
-            assert provider_with_l2._disk_cache.get(key) == fake_vec
+            assert await provider_with_l2._disk_cache.call("get", key) == fake_vec
 
-    def test_l2_stores_as_json_not_pickle(self, provider_with_l2: EmbeddingProvider):
+    async def test_l2_stores_as_json_not_pickle(self, tmp_path, provider_with_l2: EmbeddingProvider):
         """CVE-2025-69872: verify embedding cache never uses pickle serialization."""
         import sqlite3
 
         vec = [1.0, 2.0, 3.0]
-        provider_with_l2._cache_put("pickle_test", vec)
+        await provider_with_l2._cache_put("pickle_test", vec)
         key = provider_with_l2._cache_key("pickle_test")
         # Inspect the raw mode in diskcache's SQLite DB
-        cache_dir = str(provider_with_l2._disk_cache.directory)
+        cache_dir = str(tmp_path / "embed_cache")
         conn = sqlite3.connect(cache_dir + "/cache.db")
         row = conn.execute("SELECT mode FROM Cache WHERE key = ?", (key,)).fetchone()
         conn.close()
@@ -135,7 +139,7 @@ class TestL2DiskCache:
         # MODE_PICKLE = 4; should be MODE_RAW (1) instead
         assert row[0] != 4, "Value stored as MODE_PICKLE (4), expected non-pickle mode"
 
-    def test_l2_rejects_pickle_entries(self, tmp_path):
+    async def test_l2_rejects_pickle_entries(self, tmp_path):
         """CVE-2025-69872: pickle-serialized entries must be rejected as cache misses."""
         import diskcache
 
@@ -148,22 +152,25 @@ class TestL2DiskCache:
         plain_cache.close()
         # Read through a provider whose Cache should reject pickle
         p = _make_provider(cache_dir=cache_dir)
-        result = p._disk_cache.get(key)
+        result = await p._disk_cache.call("get", key)
+        await p.close_cache()
         assert result is None, "Pickle entry was deserialized — CVE-2025-69872 not mitigated"
 
     @pytest.mark.asyncio
-    async def test_cross_process_sharing(self, tmp_path):
+    async def test_shared_directory_reuses_vectors(self, tmp_path):
         """Two EmbeddingProvider instances sharing the same cache_dir see each other's entries."""
         cache_dir = tmp_path / "shared"
         p1 = _make_provider(cache_dir=cache_dir)
         p2 = _make_provider(cache_dir=cache_dir)
         vec = [9.0, 8.0, 7.0]
         # p1 writes
-        p1._cache_put("shared_text", vec)
+        await p1._cache_put("shared_text", vec)
         # p2 reads (L1 miss, L2 hit)
-        result = p2._cache_get("shared_text")
+        result = await p2._cache_get("shared_text")
         assert result == vec
         assert p2._l2_hits == 1
+        await p1.close_cache()
+        await p2.close_cache()
 
 
 class TestCacheStats:
@@ -178,10 +185,10 @@ class TestCacheStats:
             "remote_calls": 0,
         }
 
-    def test_stats_after_operations(self, provider: EmbeddingProvider):
-        provider._cache_put("a", [1.0])
-        provider._cache_get("a")  # L1 hit
-        provider._cache_get("nonexistent")  # miss
+    async def test_stats_after_operations(self, provider: EmbeddingProvider):
+        await provider._cache_put("a", [1.0])
+        await provider._cache_get("a")  # L1 hit
+        await provider._cache_get("nonexistent")  # miss
         stats = provider.cache_stats()
         assert stats["l1_size"] == 1
         assert stats["l1_hits"] == 1

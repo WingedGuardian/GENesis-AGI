@@ -737,6 +737,14 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.exception("Failed to unload modules")
 
+        for attr in ("_storage_embedder", "_recall_embedder"):
+            embedder = getattr(self, attr, None)
+            if embedder is not None:
+                try:
+                    await embedder.close_cache()
+                except Exception:
+                    logger.exception("Embedding cache close failed for %s", attr)
+
         if self._hybrid_retriever is not None:
             reranker = getattr(self._hybrid_retriever, "_reranker", None)
             if reranker is not None:

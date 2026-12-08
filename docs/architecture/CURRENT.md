@@ -66,6 +66,14 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
+One worker thread per process opens the disk cache on first use and owns one
+connection per cache directory. It also handles reads, writes, eviction, and
+sampling the entry count. The disk tier expires entries after seven days and
+defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
+every cache-opening process after a deployment or size change. Older processes
+can continue evicting using their previous limit until they exit.
+
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance
 side.

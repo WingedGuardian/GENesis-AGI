@@ -105,6 +105,49 @@ async def test_recall_surfaces_evidence_turn():
         assert result.evidence_memory_ids & ids
 
 
+async def test_owned_embedding_cache_handles_reload_and_closes_before_cleanup(tmp_path, monkeypatch):
+    import diskcache
+
+    from genesis.memory.embeddings import EmbeddingProvider
+
+    class Backend(_HashingEmbedder):
+        name = "synthetic"
+        vector_space = "synthetic"
+        calls = 0
+
+        async def embed(self, text):
+            self.calls += 1
+            return await super().embed(text)
+
+    backend = Backend()
+    monkeypatch.setattr(EmbeddingProvider, "build_chain", lambda **_: [backend])
+    query = "degree graduate"
+    closed = []
+    original_close = diskcache.Cache.close
+
+    def observe_close(cache):
+        if Path(cache.directory).exists():
+            closed.append(cache.directory)
+        original_close(cache)
+
+    monkeypatch.setattr(diskcache.Cache, "close", observe_close)
+    async with ephemeral_store(tmp_root=tmp_path) as es:
+        workdir = es.workdir
+        result = await ingest_haystack(es.store, _instance())
+        initial = await es.retriever.recall(query, source="episodic", limit=5, rerank=False)
+        embedder = es.retriever._embeddings
+        embedder._cache.clear()
+        calls = backend.calls
+        hits = await es.retriever.recall(query, source="episodic", limit=5, rerank=False)
+        assert [h.memory_id for h in initial] == [h.memory_id for h in hits]
+        assert result.evidence_memory_ids & {h.memory_id for h in hits}
+        assert backend.calls == calls
+        assert embedder.cache_stats()["l2_hits"] == 1
+        closes_before_exit = len(closed)
+    assert len(closed) == closes_before_exit + 1
+    assert not workdir.exists()
+
+
 @pytest.mark.asyncio
 async def test_with_linker_ingest_creates_memory_links():
     """with_linker + auto_link wires the real MemoryLinker: near-identical

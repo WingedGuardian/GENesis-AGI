@@ -399,6 +399,7 @@ def _bootstrap_memory(
                 )
                 read_pool = None
 
+        storage_embedding = recall_embedding = None
         try:
 
             # Bootstrap standalone router for LLM-dependent tools
@@ -444,15 +445,22 @@ def _bootstrap_memory(
             clear_mcp_crash("memory")
             yield
         finally:
-            # Pool FIRST, then db: an in-flight read that loses the close race
-            # gets ReadPoolClosed from acquire() and falls back to the shared
-            # connection, which must therefore still be open. Nested so a pool
-            # close failure can never leak the db handle.
             try:
-                if read_pool is not None:
-                    await read_pool.close()
+                for embedder in (storage_embedding, recall_embedding):
+                    if embedder is not None:
+                        try:
+                            await embedder.close_cache()
+                        except Exception:
+                            logger.exception("Embedding cache close failed")
             finally:
-                await db.close()
+                # An in-flight read may fall back to the shared connection
+                # when the pool closes. Keep the shared connection open until
+                # pool shutdown finishes, even if cache cleanup was interrupted.
+                try:
+                    if read_pool is not None:
+                        await read_pool.close()
+                finally:
+                    await db.close()
 
     if not _DEFAULT_DB.exists():
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)

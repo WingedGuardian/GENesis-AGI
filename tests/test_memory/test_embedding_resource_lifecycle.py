@@ -1,8 +1,10 @@
 """Real client/cache cleanup, without remote requests or embedding inference."""
 
 import asyncio
-import sqlite3
+import threading
+import weakref
 
+import diskcache
 import httpx
 import pytest
 
@@ -99,53 +101,83 @@ class CacheBackend:
         return False
 
 
-def test_cache_cleanup_retires_original_connection_without_closing_peer(tmp_path):
+async def test_cache_cleanup_shares_a_connection_until_the_last_close(tmp_path, monkeypatch):
+    opened = []
+    closed = []
+    initialize = diskcache.Cache.__init__
+    close = diskcache.Cache.close
+
+    def capture_open(cache, *args, **kwargs):
+        initialize(cache, *args, **kwargs)
+        opened.append((cache, threading.get_ident()))
+
+    def capture_close(cache):
+        close(cache)
+        if opened:
+            closed.append((cache, threading.get_ident()))
+
+    monkeypatch.setattr(diskcache.Cache, "__init__", capture_open)
+    monkeypatch.setattr(diskcache.Cache, "close", capture_close)
     first = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path)
     second = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path)
-    first_cache, second_cache = first._disk_cache, second._disk_cache
-    first_connection, second_connection = first_cache._con, second_cache._con
     try:
-        first.close_cache()
-        first.close_cache()
-        with pytest.raises(sqlite3.ProgrammingError):
-            first_connection.execute("SELECT 1")
-        assert second_connection.execute("SELECT 1").fetchone() == (1,)
-        assert first._disk_cache is None
+        await first._cache_put("key", [1.0])
+        assert await second.embed("key") == [1.0]
+        await first.close_cache()
+        await first.close_cache()
+        assert not closed
+        second._cache.clear()
+        assert await second.embed("key") == [1.0]
     finally:
-        first_cache.close()
-        second_cache.close()
+        await first.close_cache()
+        await second.close_cache()
+    assert len(opened) == 1
+    assert opened == closed
+    assert opened[0][1] != threading.get_ident()
 
 
-def test_no_disk_cache_cleanup_is_idempotent():
+async def test_no_disk_cache_cleanup_is_idempotent():
     provider = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=None)
-    provider.close_cache()
-    provider.close_cache()
+    await provider.close_cache()
+    await provider.close_cache()
 
 
-def test_constructor_tail_failure_closes_completed_cache_prefix(tmp_path, monkeypatch):
-    import diskcache
+async def test_collected_cache_lease_is_released_on_the_next_worker_turn(tmp_path, monkeypatch):
+    from genesis.memory import embedding_disk_cache
 
-    created = []
-    initialize = diskcache.Cache.__init__
+    first = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path / "first")
+    await first._cache_put("key", [1.0])
+    await embedding_disk_cache._disk_call(lambda: None)
+    cache_ref = weakref.ref(first._disk_cache)
+    submits = []
+    submit = embedding_disk_cache._worker.submit
 
-    def capture(cache, *args, **kwargs):
-        initialize(cache, *args, **kwargs)
-        created.append((cache, cache._con))
+    def observe_submit(*args, **kwargs):
+        submits.append(threading.get_ident())
+        return submit(*args, **kwargs)
 
+    monkeypatch.setattr(embedding_disk_cache._worker, "submit", observe_submit)
+    del first
+    assert cache_ref() is None
+    assert not submits
+
+    second = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path / "second")
+    try:
+        await second._cache_put("key", [2.0])
+        assert tmp_path / "first" not in embedding_disk_cache._connections
+        assert tmp_path / "second" in embedding_disk_cache._connections
+    finally:
+        await second.close_cache()
+
+
+def test_constructor_tail_failure_never_opens_a_disk_cache(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ValueError("synthetic constructor tail failure")
 
-    monkeypatch.setattr(diskcache.Cache, "__init__", capture)
     monkeypatch.setattr(embeddings.logger, "info", fail)
-    try:
-        with pytest.raises(ValueError, match="constructor tail failure"):
-            embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path)
-        assert len(created) == 1
-        with pytest.raises(sqlite3.ProgrammingError):
-            created[0][1].execute("SELECT 1")
-    finally:
-        for cache, _connection in created:
-            cache.close()
+    with pytest.raises(ValueError, match="constructor tail failure"):
+        embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path)
+    assert not (tmp_path / "cache.db").exists()
 
 
 @pytest.mark.parametrize("fail_second,different_space", [(False, False), (False, True), (True, False)])
