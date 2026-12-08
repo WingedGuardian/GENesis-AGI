@@ -235,7 +235,13 @@ Public issues and issue/PR timeline comments go through
 --body-file. Use body files and the canonical shell restrictions, never raw gh
 or API writes. For a new issue, lead with a plain-language summary of the
 finding or remaining acceptance and its impact, then the `## What happens` and
-`## Expected` sections, then the numbered premise section. Every validator
+`## Expected` sections, then the `## Evidence` section (where it was seen, or `no`
+with its reason; `.claude/docs/premise-check.md`), then the numbered premise
+section. A validator's paperwork is not an issue: an acceptance re-run, a
+correction to the PR's text or a note goes on the PR's verification record
+(`pr_verification_close`). A finding below the filing bar (`CLAUDE.md`) is not
+filed either; a validator records it as a tabled private follow-up
+(`work_state="deferred_cold"`) keyed by `request_key`. Every validator
 client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
 attribution and `source:validation` label. Use `needs-genesis-instance` when acceptance

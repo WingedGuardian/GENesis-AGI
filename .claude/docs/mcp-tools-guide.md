@@ -42,6 +42,28 @@ done, frequently in the same session. Settle the in-scope question with
 `CLAUDE.md`'s fix-now bias BEFORE reaching for any of the mechanics below —
 reading this section is not how you decide to defer something.
 
+**Below the filing bar → a tabled item, keyed.** `CLAUDE.md`'s filing bar restated:
+an agent files an issue when the finding was seen in real operation, or shows how
+normal use reaches the trigger, or the owner asked for it (a security hole an
+attacker can reach is exempt). Every agent-filed issue says which in its
+`## Evidence` section (format: `.claude/docs/premise-check.md`). A finding that
+meets none of these is tabled instead:
+
+```python
+follow_up_create(content="<the finding>", reason="below the filing bar: not seen in operation",
+                 strategy="user_input_needed", work_state="deferred_cold",
+                 dedup_key="<repo path or component>::<defect-in-up-to-eight-lowercase-words>")
+```
+
+The defect words are lowercase and joined by hyphens. The same key twice creates
+nothing and returns the first row, and its issue once it was filed. When the
+finding is later seen in real operation, file it with `Tabled: <the first 7
+characters of that id>` in its Evidence section: the after-filing hook (or
+`scripts/file_tracker_issue.py`, for its own filings) completes the tabled row with
+the issue's link. A pinned row, or a prefix shared by several tabled rows, is left
+as it is, and the note gives the `follow_up_update` call; a prefix that matches
+nothing is reported for you to correct.
+
 ### Filing it — use the script, not a hand-typed command
 
 ```bash
@@ -206,7 +228,9 @@ retro-post). So it cannot serve "file this now".
 
 These capability limits do not reclassify a safely describable task as private.
 A local handoff awaiting authorized public filing is incomplete routing, and the
-foreground receiver must file/reuse the public issue and verify its receipt.
+foreground receiver must file/reuse the public issue and verify its receipt, or
+table the finding with a `dedup_key` when it is below the filing bar (the section
+above).
 
 A dispatched session must NOT file issues — nothing gates the path and there is no one
 to approve. No shipped profile grants a shell, so for a shipped profile this is a

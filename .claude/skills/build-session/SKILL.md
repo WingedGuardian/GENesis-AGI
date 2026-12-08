@@ -251,6 +251,20 @@ ENUMERABLE, which makes the check mechanical rather than a mood.
 `.claude/skills/genesis-development/references/high-stakes-verification.md` §11 carries the canonical surface list
 and the walk; do not keep a second copy of that list here.
 
+### Building from an issue: re-observe it first
+
+Before building an issue, see its problem happen on a fresh current main: the
+command, its output and the commit go in the plan's `Observed:` answer. An issue
+describes the tree on the day it was filed. One was already fixed while it sat
+open, and the line references in others drifted by 31 to about 230 lines within
+days. When the problem no longer reproduces, the build stops there: report that,
+with the command and the commit, and close or update the issue instead.
+
+A fix the issue names is a suggestion, not the scope. The plan's premise check
+derives the fix again from what you observed: of 24 sampled issues that were not
+worth building, 15 named a fix, so naming one says nothing about whether it is
+right. Issues and plans cite symbols (`module.function`), not line numbers.
+
 ### Building from a spec: the departure rules
 
 The spec is the contract a build is checked against, and it is not the
