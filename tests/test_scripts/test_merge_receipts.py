@@ -131,12 +131,45 @@ def test_the_tables_count_verdicts_sigils_stand_ins_and_rows(repo):
     assert summary["incomplete"] == {"Gate-session": 1, "Gate-verdict": 1, "Gate-rows": 1}
 
 
-def test_the_window_is_git_s_date_window(repo):
+def test_the_window_is_the_committer_date_window(repo):
     repo(_message("old (#1)", _receipt()), "2026-11-01T12:00:00+00:00")
     repo(_message("mid (#2)", _receipt()), "2026-11-15T12:00:00+00:00")
     repo(_message("new (#3)", _receipt()), "2026-12-01T12:00:00+00:00")
-    got = merge_receipts.read_log("HEAD", "2026-11-10T00:00:00Z", "2026-11-20T00:00:00Z")
+    iso = merge_receipts._iso
+    got = merge_receipts.read_log("HEAD", iso("2026-11-10"), iso("2026-11-20"))
     assert [m["pr"] for m in got] == [2]
+
+
+def test_an_older_date_does_not_hide_newer_merges_behind_it(repo):
+    """git's --since stops the walk at the first older commit (review round 1:
+    15 Nov -> 1 Nov -> 20 Nov lost 15 Nov); the reader walks it all."""
+    repo(_message("a (#1)", _receipt()), "2026-11-15T12:00:00+00:00")
+    repo(_message("skewed (#2)", _receipt()), "2026-11-01T12:00:00+00:00")
+    repo(_message("c (#3)", _receipt()), "2026-11-20T12:00:00+00:00")
+    got = merge_receipts.read_log("HEAD", merge_receipts._iso("2026-11-10"), None)
+    assert sorted(m["pr"] for m in got) == [1, 3]
+
+
+def test_a_shallow_clone_is_refused_not_read_as_the_whole_window(repo, tmp_path, monkeypatch):
+    repo(_message("a (#1)", _receipt()))
+    repo(_message("b (#2)", _receipt()))
+    shallow = tmp_path / "shallow"
+    src = (tmp_path / "repo").as_uri()
+    subprocess.run(["git", "clone", "-q", "--depth", "1", src, str(shallow)], check=True)
+    monkeypatch.chdir(shallow)
+    got = merge_receipts.read_log("HEAD", None, None)
+    assert isinstance(got, str) and "shallow" in got
+    assert merge_receipts.main(["--ref", "HEAD"]) == 2
+
+
+def test_a_configured_log_encoding_cannot_break_the_framing(repo, monkeypatch, tmp_path):
+    """Review round 1: i18n.logOutputEncoding=UTF-16 put extra NULs in the stream."""
+    repo(_message("x (#15)", _receipt()))
+    cfg = tmp_path / "gitconfig-enc"
+    cfg.write_text("[i18n]\n\tlogOutputEncoding = UTF-16\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    (m,) = merge_receipts.read_log("HEAD", None, None)
+    assert m["cls"] == merge_receipts.RECEIPT, m["problems"]
 
 
 def test_an_unreadable_ref_is_an_error_not_an_empty_window(repo):
@@ -282,11 +315,13 @@ def test_signature_output_is_switched_off_on_the_command_line(monkeypatch):
     assert merge_receipts.read_log("HEAD", None, None) == []
     argv = seen["argv"]
     assert argv[:5] == ["git", "-c", "log.showSignature=false", "log", "--no-show-signature"]
+    assert "--encoding=UTF-8" in argv
+    assert not any(a.startswith(("--since", "--until")) for a in argv)
 
 
 def test_a_bare_date_is_midnight_utc_not_the_current_clock(repo):
-    """git reads a bare date at the current clock time and drops that day's
-    earlier merges (measured: 5 of 25); the reader passes midnight UTC instead."""
+    """git read a bare date at the current clock time and dropped that day's
+    earlier merges (measured: 5 of 25); the reader takes midnight UTC."""
     repo(_message("early (#1)", _receipt()), "2026-12-04T01:00:00+00:00")
     repo(_message("next (#2)", _receipt()), "2026-12-05T01:00:00+00:00")
     rc_since = merge_receipts._iso("2026-12-04")
@@ -335,12 +370,39 @@ def test_the_receipt_paragraph_holds_only_what_the_writer_puts_there(repo, mutat
     [
         ({"Gate-verdict": "PASSED-UNVERIFIED"}, "PASSED-UNVERIFIED does not match its rows"),
         ({"Gate-verdict": None}, "verdict and rows not both known"),
+        ({"Gate-verdict": "OVERRIDDEN"}, "OVERRIDDEN with no waived or unverified row"),
+        ({"Gate-rows": "mergeable=ok ci=ok ci=ok"}, "Gate-rows names a row twice"),
+        (
+            {"Gate-verdict": "OVERRIDDEN", "Gate-rows": "mergeable=ok ci=unverified"},
+            "OVERRIDDEN with no sigil",
+        ),
+        (
+            {
+                "Gate-verdict": "OVERRIDDEN",
+                "Gate-rows": "ci=waived",
+                "Gate-sigils": "ci-override=waived,ci-override=waived",
+            },
+            "Gate-sigils names a sigil twice",
+        ),
     ],
 )
 def test_combinations_the_writer_cannot_produce_are_malformed(repo, fields, problem):
     repo(_message("x (#21)", _receipt(**fields)))
     (m,) = merge_receipts.read_log("HEAD", None, None)
     assert any(problem in p for p in m["problems"]), m["problems"]
+
+
+def test_an_override_whose_only_support_is_a_sigil_skipped_row_is_a_receipt(repo):
+    """_receipt_skip records the skipped row as unverified, and the verdict is
+    OVERRIDDEN: the control for the rule that OVERRIDDEN needs such a row."""
+    fields = {
+        "Gate-verdict": "OVERRIDDEN",
+        "Gate-rows": "mergeable=ok review-body=unverified",
+        "Gate-sigils": "review-override=review-body+inline-findings",
+    }
+    repo(_message("x (#24)", _receipt(**fields)))
+    (m,) = merge_receipts.read_log("HEAD", None, None)
+    assert m["cls"] == merge_receipts.RECEIPT and m["verdict"] == "OVERRIDDEN", m["problems"]
 
 
 def test_an_unknown_name_in_gate_incomplete_is_malformed(repo):
@@ -356,14 +418,10 @@ def test_prose_that_starts_with_gate_is_not_gate_shaped(repo):
 
 
 def test_until_is_exclusive_so_tiled_days_count_a_midnight_merge_once(repo):
-    """git includes its --until second; the reader moves the bound one second back."""
     repo(_message("midnight (#30)", _receipt()), "2026-12-05T00:00:00+00:00")
-    day4 = merge_receipts.read_log(
-        "HEAD", merge_receipts._iso("2026-12-04"), merge_receipts._iso("2026-12-05", until=True)
-    )
-    day5 = merge_receipts.read_log(
-        "HEAD", merge_receipts._iso("2026-12-05"), merge_receipts._iso("2026-12-06", until=True)
-    )
+    iso = merge_receipts._iso
+    day4 = merge_receipts.read_log("HEAD", iso("2026-12-04"), iso("2026-12-05"))
+    day5 = merge_receipts.read_log("HEAD", iso("2026-12-05"), iso("2026-12-06"))
     assert [m["pr"] for m in day4] == [] and [m["pr"] for m in day5] == [30]
 
 

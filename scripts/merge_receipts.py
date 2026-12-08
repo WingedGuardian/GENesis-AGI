@@ -11,8 +11,9 @@ that one is lenient (it folds continuation lines, accepts ``Key:value`` and
 ``Key : value``, and lets ``trailer.separators`` in any config change what
 counts), while the writer emits a closed grammar. So the reader takes the last
 paragraph itself and holds every line to the writer's exact form, with git's
-signature output switched off. Anything gate-shaped it cannot hold to that form
-is MALFORMED, never absent.
+signature output switched off and its output encoding pinned. The date window
+is applied to each commit after a full first-parent walk. Anything gate-shaped
+it cannot hold to that form is MALFORMED, never absent.
 
 WHAT A MERGE IS. Each first-parent commit in the window falls in one class:
 
@@ -41,7 +42,8 @@ WHAT A MERGE IS. Each first-parent commit in the window falls in one class:
 GitHub App reviewer, so ``0`` on a reviewed PR means a clean review, not none.
 The PR number is the subject's trailing ``(#N)``. Stdlib only.
 
-EXITS. 0 table printed / 2 the log could not be read or a date is not ISO.
+EXITS. 0 table printed / 2 the log could not be read (a shallow clone included)
+or a date is not ISO.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 _SCRIPTS = Path(__file__).resolve().parent
@@ -79,13 +81,23 @@ _ISO = re.compile(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:\d{2}
 _GIT = ["git", "-c", "log.showSignature=false", "log", "--no-show-signature"]
 
 
-def read_log(ref: str, since: str | None, until: str | None, cwd: str = ".") -> list[dict] | str:
-    """One dict per first-parent commit on ``ref`` in the window, or why not."""
-    argv = [*_GIT, "--first-parent", "-z", "--format=%H%x00%cI%x00%B", ref]
-    if since:
-        argv.append(f"--since={since}")
-    if until:
-        argv.append(f"--until={until}")
+def read_log(
+    ref: str, since: datetime | None, until: datetime | None, cwd: str = "."
+) -> list[dict] | str:
+    """One dict per first-parent commit on ``ref`` in ``[since, until)``, or why not.
+
+    The whole first-parent history is walked and the window applied here, on each
+    commit's committer date. git's ``--since`` stops the walk at the first older
+    commit, so a skewed or hand-set date would hide newer merges behind it. A
+    shallow clone is refused: its walk ends at the cut with a clean exit, which
+    would read as the whole window. ``--encoding=UTF-8`` keeps a configured
+    ``i18n.logOutputEncoding`` from changing the bytes the NUL framing splits."""
+    shallow = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"], capture_output=True, cwd=cwd, check=False
+    )
+    if shallow.stdout.strip() == b"true":
+        return "shallow clone: history past the cut is missing (git fetch --unshallow)"
+    argv = [*_GIT, "--encoding=UTF-8", "--first-parent", "-z", "--format=%H%x00%cI%x00%B", ref]
     done = subprocess.run(argv, capture_output=True, cwd=cwd, check=False)
     if done.returncode != 0:
         return f"git log failed: {done.stderr.decode(errors='replace').strip()[:300]}"
@@ -99,6 +111,12 @@ def read_log(ref: str, since: str | None, until: str | None, cwd: str = ".") -> 
         sha, when, message = fields[i].strip("\n"), fields[i + 1], fields[i + 2]
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
             return f"unparseable git log record: {sha[:60]!r}"
+        try:
+            at = datetime.fromisoformat(when)
+        except ValueError:
+            return f"unparseable committer date on {sha[:12]}: {when[:40]!r}"
+        if (since and at < since) or (until and at >= until):
+            continue
         merges.append(classify(sha, when, message))
     return merges
 
@@ -180,11 +198,28 @@ def classify(sha: str, when: str, message: str) -> dict:
         if key not in gate and key not in incomplete:
             problems.append(f"{key} missing and not named in Gate-incomplete")
     verdict = gate.get("Gate-verdict", "unknown" if "Gate-verdict" in incomplete else None)
-    outcomes = {p.partition("=")[2] for p in gate.get("Gate-rows", "").split()}
+    pairs = [p.partition("=") for p in gate.get("Gate-rows", "").split()]
+    outcomes = {o for _, _, o in pairs}
+    # The writer emits each row once and notes each sigil once (a fixed tuple in
+    # the merge arm), so a repeated name would count one merge twice.
+    names = [n for n, _, _ in pairs]
+    if len(names) != len(set(names)):
+        problems.append("Gate-rows names a row twice")
+    sigils = _sigils(gate.get("Gate-sigils", "none"))
+    if len(sigils) != len(set(sigils)):
+        problems.append("Gate-sigils names a sigil twice")
     if verdict == "PASSED" and outcomes & {"waived", "unverified"}:
         problems.append("PASSED with a waived or unverified row")
     if verdict == "PASSED-UNVERIFIED" and ("waived" in outcomes or "unverified" not in outcomes):
         problems.append("PASSED-UNVERIFIED does not match its rows")
+    # OVERRIDDEN comes from a waived row or a sigil-skipped one, and _receipt_skip
+    # records the skipped row as unverified: one of the two is always there.
+    if verdict == "OVERRIDDEN" and pairs and not outcomes & {"waived", "unverified"}:
+        problems.append("OVERRIDDEN with no waived or unverified row")
+    # Both of those come only from a sigil, and the merge arm notes every sigil
+    # it acts on, so an override never reads "none".
+    if verdict == "OVERRIDDEN" and gate.get("Gate-sigils") == "none":
+        problems.append("OVERRIDDEN with no sigil")
     stand_in = gate.get("Gate-stand-in")
     # A stand-in waives codex-at-head, so the writer never pairs one with a pass.
     if stand_in and verdict in ("PASSED", "PASSED-UNVERIFIED"):
@@ -291,17 +326,14 @@ def render(merges: list[dict], summary: dict, rounds: dict[int, object] | None, 
     return "\n".join(out) + "\n"
 
 
-def _iso(value: str | None, *, until: bool = False) -> str | None:
-    """``value`` as an exact ISO datetime for git, or None; ValueError otherwise.
+def _iso(value: str | None) -> datetime | None:
+    """``value`` as an aware datetime, or None; ValueError otherwise.
 
-    git's date parser reads a typo as some date, a compact or week form as
-    something else, a bare date as that date at the CURRENT clock time, a year
-    from 2100 on as nothing sensible, and drops fractional seconds: each a
-    silently wrong window. So only ``YYYY-MM-DD[THH:MM[:SS][offset]]`` with a year
-    in 1970-2099 is taken, and a value with no offset is UTC. git's ``--until``
-    includes its own second (MEASURED), so an until bound moves one second
-    earlier: the window is [since, until), and windows tiled by day never count
-    a merge at exactly midnight twice."""
+    Only ``YYYY-MM-DD[THH:MM[:SS][offset]]`` with a year in 1970-2099 is taken, so
+    a typo, a compact or week form, or fractional seconds is refused rather than
+    read as some other date. A bare date is midnight, and a value with no offset
+    is UTC. :func:`read_log` applies the window as ``[since, until)``, so windows
+    tiled by day never count a merge at exactly midnight twice."""
     if value is None:
         return None
     if not _ISO.fullmatch(value):
@@ -309,11 +341,7 @@ def _iso(value: str | None, *, until: bool = False) -> str | None:
     when = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if not 1970 <= when.year <= 2099:
         raise ValueError(f"{value!r}: the year must be 1970-2099")
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    if until:
-        when -= timedelta(seconds=1)
-    return when.isoformat()
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -332,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.rounds and not args.repo:
         parser.error("--rounds needs --repo")
     try:
-        since, until = _iso(args.since), _iso(args.until, until=True)
+        since, until = _iso(args.since), _iso(args.until)
     except ValueError as exc:
         print(f"merge_receipts: not an ISO date: {exc}", file=sys.stderr)
         return 2
@@ -353,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         _rounds(args.repo, sorted({m["pr"] for m in merges if m["pr"]})) if args.rounds else None
     )
     summary = tabulate(merges, rounds)
-    header = f"{args.ref} at {tip[:12]}, window {since or 'start'} .. {until or 'now'}"
+    header = f"{args.ref} at {tip[:12]}, window {since.isoformat() if since else 'start'} .. {until.isoformat() if until else 'now'}"
     if args.json:
         print(
             json.dumps(
