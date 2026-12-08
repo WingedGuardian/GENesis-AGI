@@ -24,11 +24,23 @@ _FINDING_KEY_RE = re.compile(r"[A-Za-z0-9_./-]{1,120}::[a-z0-9]+(?:-[a-z0-9]+){0
 _ISSUE_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+")
 
 
-def _exists_result(held: dict, dedup_key: str) -> dict:
-    """What a create returns when ``dedup_key`` is already held: nothing new."""
+async def _exists_result(db, held: dict, dedup_key: str) -> dict:
+    """What a create returns when ``dedup_key`` is already held: nothing new.
+
+    The row's issue lives in one of two places: ``escalated_to`` (a tabled
+    finding promoted by a ``Tabled:`` filing) or the posted-issue hold the
+    contributor tool records, read through the same authoritative link
+    ``follow_up_list`` shows (``pending_issue_posts.issue_by_follow_up``)."""
     issue = held.get("escalated_to") or ""
     if not _ISSUE_URL_RE.fullmatch(issue):
         issue = ""
+        try:
+            from genesis.db.crud import pending_issue_posts
+
+            linked = (await pending_issue_posts.issue_by_follow_up(db)).get(held["id"])
+            issue = (linked or {}).get("url") or ""
+        except Exception:  # noqa: BLE001 - the link is informative; the answer stands
+            logger.warning("follow_up_create: posted-issue link unavailable", exc_info=True)
     return {
         "id": held["id"],
         "status": "exists",
@@ -169,7 +181,7 @@ async def _impl_follow_up_create(
         # finding was filed). Checked before the dispatched re-route below, so a
         # dispatched session is told the same.
         if dedup_key and (held := await follow_ups.find_by_dedup_key(db, dedup_key)):
-            return _exists_result(held, dedup_key)
+            return await _exists_result(db, held, dedup_key)
 
         autonomous_routed = False
         if source == "ego_dispatch" and kind != "tabled":
@@ -232,7 +244,7 @@ async def _impl_follow_up_create(
             held = await follow_ups.find_by_dedup_key(db, dedup_key) if dedup_key else None
             if held is None:
                 raise
-            return _exists_result(held, dedup_key)
+            return await _exists_result(db, held, dedup_key)
         cond = revisit_condition.strip() or None
         if autonomous_routed:
             lane_msg = (
@@ -683,23 +695,22 @@ async def follow_up_create(
 ) -> dict:
     """Create a follow-up in the accountability ledger.
 
-    RIGHT HOME? Genesis-repo work → a GitHub ISSUE, not here — but NOT from a
-    dispatched session, and never an unfixed security defect: those stay here.
-    Consciously not pursuing → deferred_cold (tabled), never an issue. This
-    ledger is for USER-OWNED work and state LOCAL to this box. Full routing:
-    CLAUDE.md "Where deferred work goes". Dispatched rows are FORCED to the COLD
-    `tabled` lane (hidden by default; list with include_tabled=True) — say in
-    `reason` that it awaits a foreground session.
+    RIGHT HOME? Genesis-repo work → a GitHub ISSUE (never from a dispatched
+    session; an unfixed security defect stays here). Not pursuing, or below the
+    filing bar → deferred_cold (tabled). For USER-OWNED and box-LOCAL work.
+    Routing: CLAUDE.md "Where deferred work goes". Dispatched rows are FORCED to
+    `tabled` (list with include_tabled=True); say in `reason` it awaits a
+    foreground session.
 
     Args:
         content: What needs to happen.
         reason: Why it exists.
-        work_state: DERIVES the lane; an intent axis, NOT priority:
+        work_state: DERIVES the lane (an intent, NOT priority):
             - "ready": actionable now → HOT (follow_up).
-            - "blocked_on_trigger": waiting on a time/event/precondition → HOT.
-              REQUIRES revisit_condition. Invalid with strategy="surplus_task"
-              (dispatches at once, ignoring the trigger).
-            - "deferred_cold": consciously not pursuing near-term → COLD (tabled).
+            - "blocked_on_trigger": waiting on a time/event/precondition → HOT;
+              REQUIRES revisit_condition; invalid with strategy="surplus_task"
+              (that dispatches at once).
+            - "deferred_cold": not pursuing near-term → COLD (tabled).
         strategy: How to execute (orthogonal to work_state):
             - user_input_needed: park for an interactive CC session.
             - surplus_task: free-model surplus queue; analysis only, never edits.
@@ -707,22 +718,17 @@ async def follow_up_create(
             - ego_judgment: ego evaluates it next cycle.
         revisit_condition: REQUIRED when work_state="blocked_on_trigger"; for
             deferred_cold, what would revive it.
-        scheduled_at: ISO datetime; required for strategy="scheduled_task".
-        priority: low | medium | high | critical. Does NOT affect the lane.
+        scheduled_at: ISO datetime (for scheduled_task).
+        priority: low | medium | high | critical; not the lane.
         pinned: If true, automation never auto-resolves it.
-        domain: "internal" (LOCAL operational work) or "user_world" (the user's
-            life/career/content). Empty = auto (internal or NULL, never
-            user_world).
-        source_session: your session id — the per-turn Session tag prefix
-            (foreground) or the "## This Session" block (dispatched). An
-            unresolvable prefix is stored NULL. Empty only if not from CC.
-        dedup_key: a finding's key, ``<repo path or component>::<defect in 1
-            to 8 lowercase words joined by hyphens>``. When a row already holds
-            it, in any status, nothing is created and the result has
-            ``status: "exists"`` (a result, not that row's status, which is
-            ``row_status``), its ``id``, and ``issue``: the issue it was filed
-            as, once it was. The filing hook prints this call for a finding
-            below the filing bar.
+        domain: "internal" (local operations) or "user_world" (the user's
+            life/career/content); empty = auto, never user_world.
+        source_session: your session id: the per-turn Session tag prefix, or
+            the "## This Session" block when dispatched; an unresolvable
+            prefix is stored NULL. Empty only if not from CC.
+        dedup_key: ``<repo path or component>::<1-8 lowercase words joined by
+            hyphens>``. Already held (any status): creates nothing; returns
+            status="exists" with id, row_status and issue (URL once filed).
     """
     if current_external_profile.get() == ExternalProfile.VALIDATOR:
         if dedup_key:

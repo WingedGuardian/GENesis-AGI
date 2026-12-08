@@ -1627,7 +1627,7 @@
     {
       "name": "follow_up_create",
       "title": "Follow Up Create",
-      "description": "Create a follow-up in the accountability ledger.\n\nRIGHT HOME? Genesis-repo work → a GitHub ISSUE, not here — but NOT from a\ndispatched session, and never an unfixed security defect: those stay here.\nConsciously not pursuing → deferred_cold (tabled), never an issue. This\nledger is for USER-OWNED work and state LOCAL to this box. Full routing:\nCLAUDE.md \"Where deferred work goes\". Dispatched rows are FORCED to the COLD\n`tabled` lane (hidden by default; list with include_tabled=True) — say in\n`reason` that it awaits a foreground session.",
+      "description": "Create a follow-up in the accountability ledger.\n\nRIGHT HOME? Genesis-repo work → a GitHub ISSUE (never from a dispatched\nsession; an unfixed security defect stays here). Not pursuing, or below the\nfiling bar → deferred_cold (tabled). For USER-OWNED and box-LOCAL work.\nRouting: CLAUDE.md \"Where deferred work goes\". Dispatched rows are FORCED to\n`tabled` (list with include_tabled=True); say in `reason` it awaits a\nforeground session.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1646,17 +1646,17 @@
           },
           "work_state": {
             "type": "string",
-            "description": "DERIVES the lane; an intent axis, NOT priority:\n- \"ready\": actionable now → HOT (follow_up).\n- \"blocked_on_trigger\": waiting on a time/event/precondition → HOT.\n  REQUIRES revisit_condition. Invalid with strategy=\"surplus_task\"\n  (dispatches at once, ignoring the trigger).\n- \"deferred_cold\": consciously not pursuing near-term → COLD (tabled)."
+            "description": "DERIVES the lane (an intent, NOT priority):\n- \"ready\": actionable now → HOT (follow_up).\n- \"blocked_on_trigger\": waiting on a time/event/precondition → HOT;\n  REQUIRES revisit_condition; invalid with strategy=\"surplus_task\"\n  (that dispatches at once).\n- \"deferred_cold\": not pursuing near-term → COLD (tabled)."
           },
           "scheduled_at": {
             "default": "",
             "type": "string",
-            "description": "ISO datetime; required for strategy=\"scheduled_task\"."
+            "description": "ISO datetime (for scheduled_task)."
           },
           "priority": {
             "default": "medium",
             "type": "string",
-            "description": "low | medium | high | critical. Does NOT affect the lane."
+            "description": "low | medium | high | critical; not the lane."
           },
           "pinned": {
             "default": false,
@@ -1666,7 +1666,7 @@
           "domain": {
             "default": "",
             "type": "string",
-            "description": "\"internal\" (LOCAL operational work) or \"user_world\" (the user's\nlife/career/content). Empty = auto (internal or NULL, never\nuser_world)."
+            "description": "\"internal\" (local operations) or \"user_world\" (the user's\nlife/career/content); empty = auto, never user_world."
           },
           "revisit_condition": {
             "default": "",
@@ -1676,7 +1676,7 @@
           "source_session": {
             "default": "",
             "type": "string",
-            "description": "your session id — the per-turn Session tag prefix\n(foreground) or the \"## This Session\" block (dispatched). An\nunresolvable prefix is stored NULL. Empty only if not from CC."
+            "description": "your session id: the per-turn Session tag prefix, or\nthe \"## This Session\" block when dispatched; an unresolvable\nprefix is stored NULL. Empty only if not from CC."
           },
           "request_key": {
             "default": "",
@@ -1685,7 +1685,7 @@
           "dedup_key": {
             "default": "",
             "type": "string",
-            "description": "a finding's key, ``<repo path or component>::<defect in 1\nto 8 lowercase words joined by hyphens>``. When a row already holds\nit, in any status, nothing is created and the result has\n``status: \"exists\"`` (a result, not that row's status, which is\n``row_status``), its ``id``, and ``issue``: the issue it was filed\nas, once it was. The filing hook prints this call for a finding\nbelow the filing bar."
+            "description": "``<repo path or component>::<1-8 lowercase words joined by\nhyphens>``. Already held (any status): creates nothing; returns\nstatus=\"exists\" with id, row_status and issue (URL once filed)."
           }
         },
         "required": [

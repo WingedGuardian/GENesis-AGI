@@ -1281,3 +1281,26 @@ async def test_validators_cannot_pass_a_dedup_key(db):
             )
     finally:
         current_external_profile.reset(token)
+
+
+async def test_a_held_key_returns_the_issue_the_contributor_tool_posted(db):
+    """The posted-issue hold (``pending_issue_posts``) is the other place a
+    follow-up's issue lives; ``follow_up_list`` reads it, so the exists result
+    does too, with nothing in ``escalated_to``."""
+    from genesis.db.crud import pending_issue_posts as pip
+
+    first = await _table(db)
+    await pip.create(
+        db, id="p1", request_id="req-1", repo="o/r", title="t", body="b",
+        source="follow_up", source_ref=first["id"], labels="[]",
+        cell_domain="github", cell_verb="issue_create", cell_risk_class="bulk",
+        held_at="2026-08-07T00:00:00", mode="propose_only",
+    )
+    await pip.mark_posted(
+        db, "p1", issue_number=42, issue_url="https://github.com/o/r/issues/42",
+        posted_at="2026-08-07T01:00:00",
+    )
+    again = await _table(db)
+    assert again["status"] == "exists" and again["id"] == first["id"]
+    assert again["issue"] == "https://github.com/o/r/issues/42"
+    assert (await follow_ups.get_by_id(db, first["id"]))["escalated_to"] is None
