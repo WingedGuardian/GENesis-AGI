@@ -144,24 +144,32 @@ def _plain(text: str) -> str:
     return _norm(text.replace("**", "").replace("__", "").replace("`", ""))
 
 
-_FENCES = ("```", "~~~")
+# Blocks whose lines are someone else's text, not the owner's own words.
+_PASTED_BLOCKS = frozenset({"blockquote_open", "fence", "code_block", "html_block"})
+_md = None
 
 
 def _own_lines(text: str) -> str:
-    """The owner turn without its blockquote lines and fenced blocks (``` or ~~~)."""
-    own, fence = [], None  # the marker of the open block
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        marker = next((m for m in _FENCES if stripped.startswith(m)), None)
-        if marker is not None and fence in (None, marker):
-            # An odd count opens or closes a block; an even one ("```ls```") is
-            # a whole block on one line and changes nothing after it. Only the
-            # marker that opened a block closes it.
-            if stripped.count(marker) % 2 == 1:
-                fence = None if fence else marker
-        elif fence is None and marker is None and not stripped.startswith(">"):
-            own.append(line)
-    return "\n".join(own)
+    """The owner turn without its quoted, fenced, indented-code and HTML blocks.
+
+    The turn is parsed as CommonMark, the way the owner's client renders it, so
+    every fence length and character, a fence inside a list item, and a quote
+    that continues on lines without ">" are all found by one parser.
+    """
+    global _md
+    if _md is None:
+        from markdown_it import MarkdownIt
+
+        _md = MarkdownIt("commonmark")
+    # markdown-it maps blocks by "\n" lines after this same normalisation;
+    # splitlines() would also break on U+2028 and others and shift the map.
+    text = re.sub(r"\r\n?", "\n", text)
+    lines = text.split("\n")
+    pasted: set[int] = set()
+    for token in _md.parse(text):
+        if token.type in _PASTED_BLOCKS and token.map:
+            pasted.update(range(*token.map))
+    return "\n".join(line for i, line in enumerate(lines) if i not in pasted)
 
 
 def _redacted(text: str) -> str:

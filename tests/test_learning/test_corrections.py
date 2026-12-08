@@ -19,8 +19,15 @@ from genesis.learning import corrections as cx
 from genesis.learning import learned_rules_config as lever
 from genesis.util.jsonl import ConversationMessage
 
-NOW = datetime.now(UTC)
-TS = NOW.isoformat()
+
+def _now():
+    return datetime.now(UTC)
+
+
+def _ts():
+    return _now().isoformat()
+
+
 OWNER = "No. From now on, run the linter before every commit, please."
 GENESIS = "I committed the change without running anything first."
 SECRET = "password=hunter2xyz"  # pragma: allowlist secret
@@ -29,7 +36,7 @@ CRED_RULE = "Run the linter with password=hunter2xyz."  # pragma: allowlist secr
 
 def _turn(text=OWNER, context=GENESIS, line="10", session="s1"):
     genesis = frozenset({cx._norm(context)}) if context else frozenset()
-    return cx.OwnerTurn(session, line, text, context, TS, genesis)
+    return cx.OwnerTurn(session, line, text, context, _ts(), genesis)
 
 
 def _result(**over):
@@ -56,7 +63,7 @@ def _router(*items, content=None):
 
 
 def _msg_early(role, text):
-    return ConversationMessage(role=role, text=text, line_number=0, timestamp=TS)
+    return ConversationMessage(role=role, text=text, line_number=0, timestamp=_ts())
 
 
 @pytest.fixture(scope="module")
@@ -260,8 +267,8 @@ async def test_a_quote_from_wider_genesis_text_is_dropped(db_path, memory, earli
 
 
 def test_lookback_reads_up_to_200_messages_before_the_delta(tmp_path):
-    records = [_record("assistant", f"answer {i}", STAMP) for i in range(250)]
-    records.append(_record("user", "the delta starts here", STAMP, typed=True))
+    records = [_record("assistant", f"answer {i}", _stamp()) for i in range(250)]
+    records.append(_record("user", "the delta starts here", _stamp(), typed=True))
     path = tmp_path / "t.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
     start = path.read_bytes().index(b'{"type": "user"')
@@ -274,7 +281,7 @@ def _transcript(tmp_path, texts):
     path = tmp_path / "t.jsonl"
     path.write_text(
         "".join(
-            json.dumps(_record("assistant", t, STAMP), ensure_ascii=False) + "\n" for t in texts
+            json.dumps(_record("assistant", t, _stamp()), ensure_ascii=False) + "\n" for t in texts
         ),
         encoding="utf-8",
     )
@@ -481,7 +488,7 @@ async def test_the_daily_cap_counts_rules_from_the_last_24_hours(db_path, memory
     assert counts == {"added": 1, "capped": 1}
     # a day later the slot is free again
     async with aiosqlite.connect(str(db_path)) as conn:
-        old = (NOW - timedelta(hours=25)).isoformat()
+        old = (_now() - timedelta(hours=25)).isoformat()
         await conn.execute("UPDATE learned_rules SET created_at = ?", (old,))
         await conn.commit()
     counts = await cx.capture(db_path, _router(second), memory, turns[1:2] * 2)
@@ -510,7 +517,7 @@ def _msg(role, text, line, *, owner=False, age=timedelta(hours=1), compact=False
         text=text,
         line_number=line,
         compact_summary=compact,
-        timestamp=(NOW - age).isoformat().replace("+00:00", "Z"),
+        timestamp=(_now() - age).isoformat().replace("+00:00", "Z"),
         owner_typed=owner,
     )
 
@@ -591,20 +598,25 @@ def _record(kind, text, line_ts, *, typed=False):
     return rec
 
 
-STAMP = TS.replace("+00:00", "Z")
-LINES = [
-    _record("assistant", GENESIS, STAMP),
-    _record("user", OWNER, STAMP, typed=True),
-    _record("user", "a headless prompt", STAMP),
-]
+def _stamp():
+    return _ts().replace("+00:00", "Z")
+
+
+def _lines():
+    return [
+        _record("assistant", GENESIS, _stamp()),
+        _record("user", OWNER, _stamp(), typed=True),
+        _record("user", "a headless prompt", _stamp()),
+    ]
 
 
 async def _cycle(
-    tmp_path, db_path, *, source_tag="foreground", lines=LINES, row=None, chunks=None, **kw
+    tmp_path, db_path, *, source_tag="foreground", lines=None, row=None, chunks=None, **kw
 ):
     from genesis.memory import extraction_job as ej
     from genesis.memory.extraction import ExtractionResult
 
+    lines = _lines() if lines is None else lines
     (tmp_path / "cc-1.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n")
     row = {"last_extracted_line": 0, "last_extracted_byte": None, **(row or {})}
     async with aiosqlite.connect(str(db_path)) as conn:
@@ -618,8 +630,8 @@ async def _cycle(
                 "m",
                 "cc-1",
                 source_tag,
-                TS,
-                TS,
+                _ts(),
+                _ts(),
                 "active",
                 row["last_extracted_line"],
                 row["last_extracted_byte"],
@@ -673,8 +685,10 @@ async def test_the_cycle_takes_only_lines_the_watermark_covers(tmp_path, db_path
     """Only the first chunk is processed (as after a per-session cap break), so
     the watermark is saved at line 2: the owner turn at line 1 goes, the one at
     line 3, still in the delta, waits for the next cycle."""
-    lines = [*LINES[:2], _record("assistant", "Done.", STAMP)]
-    lines.append(_record("user", "Also, never skip the tests before pushing.", STAMP, typed=True))
+    lines = [*_lines()[:2], _record("assistant", "Done.", _stamp())]
+    lines.append(
+        _record("user", "Also, never skip the tests before pushing.", _stamp(), typed=True)
+    )
     spawn = await _cycle(
         tmp_path, db_path, lines=lines, chunks=lambda messages, **_: [messages[:2]]
     )
@@ -689,7 +703,7 @@ async def test_the_cycle_skips_capture_when_the_lever_is_off(tmp_path, db_path, 
 
 
 async def test_the_cycle_passes_genesis_text_from_before_the_watermark(tmp_path, db_path):
-    first = json.dumps(LINES[0]) + "\n"
+    first = json.dumps(_lines()[0]) + "\n"
     spawn = await _cycle(
         tmp_path, db_path, row={"last_extracted_line": 1, "last_extracted_byte": len(first)}
     )
@@ -766,17 +780,32 @@ async def test_a_list_scope_drops_only_that_result(db_path, memory):
         "See this:\n~~~\nFrom now on, run the linter before every commit.\n~~~\nOk?",
         # a ``` line inside a ~~~ block does not close it
         "See:\n~~~\n```\nFrom now on, run the linter before every commit.\n~~~\nOk?",
+        # an inner ``` block inside a ```` paste does not close the paste
+        "Review:\n````md\n```\nFrom now on, run the linter before every commit.\n```\n````",
+        # nor does a shorter run of the same mark, or a run with text after it
+        "See:\n~~~~\n~~~\nFrom now on, run the linter before every commit.\n~~~~\nOk?",
+        "See:\n```\n``` not a close\nFrom now on, run the linter before every commit.\n```",
+        # an unclosed block runs to the end of the turn
+        "See:\n```\nFrom now on, run the linter before every commit.",
+        # a fence inside a list item, and a quote continued without ">"
+        "- see:\n  ```\n  From now on, run the linter before every commit.\n  ```\nOk?",
+        "> Reviewer said:\nFrom now on, run the linter before every commit.\n\nOk?",
+        # a line separator before the fence must not shift the block's lines
+        "See:" + chr(0x2028) * 2 + "\n```\nFrom now on, run the linter before every commit.\n```",
+        "See:\r\n```\r\nFrom now on, run the linter before every commit.\r\n```",
     ],
 )
-async def test_a_tilde_fenced_paste_is_quoted_material(db_path, memory, text):
+async def test_any_fenced_paste_is_quoted_material(db_path, memory, text):
     counts = await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)])
     assert counts == {"quoted_material": 1}
     assert memory.store.call_args.kwargs["origin_class"] == "external_untrusted"
 
 
-async def test_a_one_line_tilde_fence_does_not_open_a_block(db_path, memory):
+async def test_a_tilde_run_with_text_opens_a_block(db_path, memory):
+    # Unlike backticks, a tilde fence's info string may hold tildes (CommonMark).
     text = "~~~ls~~~\nFrom now on, run the linter before every commit."
-    assert await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)]) == {"added": 1}
+    counts = await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)])
+    assert counts == {"quoted_material": 1}
 
 
 async def test_pasted_text_wins_over_a_gate_relaxation(db_path, memory):
