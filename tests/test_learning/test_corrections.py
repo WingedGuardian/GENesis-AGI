@@ -35,7 +35,7 @@ CRED_RULE = "Run the linter with password=hunter2xyz."  # pragma: allowlist secr
 
 
 def _turn(text=OWNER, context=GENESIS, line="10", session="s1"):
-    genesis = frozenset({cx._norm(context)}) if context else frozenset()
+    genesis = frozenset({context}) if context else frozenset()
     return cx.OwnerTurn(session, line, text, context, _ts(), genesis)
 
 
@@ -569,7 +569,7 @@ def test_owner_turns_selects_owner_typed_new_recent_turns():
     ]
     # only what Genesis wrote before each turn
     assert turns[0].genesis_texts == {"first answer"}
-    assert turns[1].genesis_texts == {"first answer", "a task notification", "second answer"}
+    assert turns[1].genesis_texts == {"first answer", "a task notification", "second  answer"}
 
 
 async def test_spawn_keeps_the_newest_turns(db_path):
@@ -709,7 +709,7 @@ async def test_the_cycle_passes_genesis_text_from_before_the_watermark(tmp_path,
     )
     (turn,) = spawn.call_args.args[3]
     assert turn.locator == "1" and turn.context == GENESIS  # seeded from before the delta
-    assert cx._plain(GENESIS) in turn.genesis_texts
+    assert GENESIS in turn.genesis_texts
 
 
 # ── review round: redaction, parsing, field types, fences, routing order ─────
@@ -904,6 +904,106 @@ async def test_a_redacted_quote_of_genesis_text_is_still_genesis_text(db_path, m
         db_path, _router(_result(quote=quote)), memory, [_turn(text, context)]
     )
     assert counts == {"quote_in_genesis_turn": 1}
+
+
+async def test_no_escaped_email_reaches_the_prompt(db_path, memory):
+    text = "From now on, run the linter before every commit; mail ops&#64;example.org."
+    context = "Mail ops%40example.org when done."
+    router = _router(_result())
+    await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "example.org" not in prompt and "[location:" in prompt
+
+
+async def test_a_rule_carrying_an_escaped_email_is_a_credential(db_path, memory):
+    item = _result(rule="Mail ops&#64;example.org before committing.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"credential": 1}
+
+
+def test_an_ordinary_rule_is_not_a_credential_after_canonicalising():
+    rule = "Write &lt;b&gt; tags sparingly in commit messages."
+    assert cx._canonical(rule) != rule  # the entity decodes
+    assert cx._redacted(rule) == cx._canonical(rule)
+
+
+@pytest.mark.parametrize(
+    ("word", "secret"),
+    [
+        ("key", "AKIAIOSFODNN7EXAMPLE"),
+        ("token", "ghp_" + "a" * 36),
+        ("host", "192.168.1.5"),
+        ("card", "4111111111111111"),
+    ],
+)
+def test_a_secret_glued_by_an_invisible_character_is_redacted(word, secret):
+    # Deleting the zero-width space glues the secret to the word before it.
+    text = f"see {word}{chr(0x200B)}{secret} now"
+    assert secret not in cx._redacted(text)
+
+
+async def test_a_rule_whose_escapes_never_settle_is_a_credential(db_path, memory):
+    email = "ops@example.org"
+    for _ in range(9):
+        email = email.replace("&", "&amp;").replace("@", "&#64;")
+    counts = await cx.capture(
+        db_path, _router(_result(rule=f"Mail {email} first.")), memory, [_turn()]
+    )
+    assert counts == {"credential": 1}
+
+
+def test_a_control_split_secret_withholds_the_whole_text():
+    text = "never paste ghp_" + "a" * 18 + chr(8) + "a" * 18 + " here"
+    assert cx._redacted(text) == cx._UNSETTLED
+
+
+def test_a_finding_left_after_the_scrub_withholds_the_whole_text(monkeypatch):
+    from genesis.security import output_scanner
+
+    # A redactor that misses a shape the scanner knows: the scan still withholds.
+    monkeypatch.setattr(output_scanner, "redact_credentials", lambda t: (t, []))
+    assert cx._redacted("never paste ghp_" + "a" * 36 + " here") == cx._UNSETTLED
+
+
+async def test_a_rule_that_only_decodes_is_stored(db_path, memory):
+    item = _result(rule="Never use &lt;b&gt; tags before every commit.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"added": 1}
+
+
+def test_genesis_views_are_built_only_when_a_result_is_checked(monkeypatch):
+    calls = []
+    real = cx._redacted
+    monkeypatch.setattr(cx, "_redacted", lambda t: calls.append(t) or real(t))
+    msgs = [_msg("assistant", f"answer {i}", i) for i in range(50)]
+    msgs.append(_msg("user", "owner, recent", 50, owner=True))
+    cx.owner_turns(msgs, "s1", before_line=100)
+    assert calls == []
+
+
+def test_text_whose_escapes_never_settle_is_replaced_whole():
+    deep = "ops@example.org"
+    for _ in range(12):
+        deep = deep.replace("%", "%25").replace("@", "%40")
+    assert cx._canonical(deep) == cx._UNSETTLED
+
+
+async def test_a_redacted_quote_of_a_multi_line_genesis_message_is_found(db_path, memory):
+    said = "Always contact ops@example.org before commits"
+    context = f"See /home/alice\n{said}."
+    quote = cx._plain(cx._redacted(said))
+    assert "example.org" not in quote
+    counts = await cx.capture(
+        db_path, _router(_result(quote=quote)), memory, [_turn(f"{said}.", context)]
+    )
+    assert counts == {"quote_in_genesis_turn": 1}
+
+
+async def test_an_escaped_blockquote_is_pasted_text(db_path, memory):
+    said = "From now on, run the linter before every commit"
+    text = f"&gt; {said}.\n\nsee above"
+    counts = await cx.capture(db_path, _router(_result(quote=said)), memory, [_turn(text)])
+    assert counts == {"quoted_material": 1}
 
 
 def test_a_redaction_placeholder_never_anchors_a_rule():

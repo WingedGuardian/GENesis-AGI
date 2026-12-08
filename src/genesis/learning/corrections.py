@@ -86,8 +86,8 @@ class OwnerTurn:
     context: str  # the Genesis turn just before, or ""
     timestamp: str
     # The Genesis and context messages before this turn (in the delta and the 200
-    # messages before it), as :func:`_plain`, without compaction summaries: a
-    # quote found in any of them is not the owner's own.
+    # messages before it), as written, without compaction
+    # summaries: a quote found in any of them is not the owner's own.
     genesis_texts: frozenset[str] = frozenset()
 
 
@@ -174,20 +174,63 @@ def _own_lines(text: str) -> str:
     return "\n".join(line for i, line in enumerate(lines) if i not in pasted)
 
 
+# The whole text, when it cannot be checked: escapes that never settle, a
+# control-split secret, or a finding left after redaction.
+_UNSETTLED = "[redacted:withheld]"
+
+
+def _canonical(text: str) -> str:
+    """*text* as a reader sees it (escapes decoded, invisible characters removed,
+    NFKC), so no escaped spelling hides a value from redaction. Text that still
+    changes after three passes is replaced whole."""
+    from genesis.security.output_scanner import canonical_text
+
+    for _ in range(3):
+        once = canonical_text(text)
+        if once == text:
+            return text
+        text = once
+    return _UNSETTLED
+
+
 def _redacted(text: str) -> str:
     """*text* without credentials, payment card numbers, private locations or
-    email addresses: what may leave the host for the classifier, or be stored."""
+    email addresses, in any escaped spelling: what may leave the host for the
+    classifier, or be stored."""
     from genesis.security.card_redaction import redact_text
-    from genesis.security.output_scanner import redact_credentials, redact_locations
+    from genesis.security.output_scanner import (
+        LOCATION_FINDINGS,
+        decoded_text,
+        redact_credentials,
+        redact_locations,
+        scan_diagnostic_controls,
+        scan_leaving,
+        scan_outbound_normalised,
+    )
 
-    return redact_locations(redact_text(redact_credentials(text)[0]))
+    def scrub(t: str) -> str:
+        return redact_locations(redact_text(redact_credentials(t)[0]))
+
+    # A secret split by a control character, as written or once decoded, can lose
+    # the prefix redaction keys on: withhold the text (as the ruling judge does).
+    if (scan_diagnostic_controls(text) | scan_diagnostic_controls(decoded_text(text))) - (
+        LOCATION_FINDINGS
+    ):
+        return _UNSETTLED
+    # The raw text first: canonicalising deletes invisible characters, which can
+    # glue a secret to the word before it so its pattern no longer matches.
+    out = scrub(_canonical(scrub(text)))
+    # Anything a scanner still finds after the scrub withholds the text.
+    return _UNSETTLED if scan_outbound_normalised(out) or scan_leaving(out) else out
 
 
 @functools.lru_cache(maxsize=1024)
-def _plain_redacted(text: str) -> str:
-    """``_plain(_redacted(text))``, once per text: Genesis turns are checked
-    against every result in a batch."""
-    return _plain(_redacted(text))
+def _genesis_views(text: str) -> tuple[str, str]:
+    """A Genesis message as written and as the model is shown it (redacted line
+    by line, before the lines are collapsed), for the quote check. Built only
+    when a result is checked, once per message: redaction is too slow to run on
+    every message of every window."""
+    return _plain(text), _plain(_redacted(text))
 
 
 def _holds(text: str, quote: str) -> bool:
@@ -323,11 +366,11 @@ def _check(item: dict, turn: OwnerTurn) -> tuple[str | None, str]:
     if not _holds(turn.text, quote):
         return "quote_not_verbatim", ""
     plain = _plain(quote)
-    # Genesis text is kept unredacted; the quote may be of the redacted form.
-    if any(plain in g or plain in _plain_redacted(g) for g in turn.genesis_texts):
+    # Genesis texts hold both views, so a quote of the redacted form is found.
+    if any(plain in v for g in turn.genesis_texts for v in _genesis_views(g)):
         return "quote_in_genesis_turn", ""
     rule = item["rule"]
-    if _PLACEHOLDER.search(rule) or _redacted(rule) != rule:
+    if _PLACEHOLDER.search(rule) or _PLACEHOLDER.search(_redacted(rule)):
         return "credential", ""
     words = _redacted(quote)
     return (None, words) if len(words) <= lr.MAX_WORDS_CHARS else ("malformed", "")
@@ -354,7 +397,9 @@ async def _apply(
     where = {"source": source, "session_id": turn.session_id, "locator": turn.locator}
     # A quote from a blockquote or fenced block is pasted text, whatever the model
     # said. Pasted text wins over a gate relaxation: it is not the owner's own.
-    if item["quoted_material"] or not _holds(_own_lines(turn.text), item["quote"]):
+    # Read the blocks as the model saw the turn: an escaped ">" is a quote too.
+    own = _own_lines(_canonical(turn.text))
+    if item["quoted_material"] or not _holds(own, item["quote"]):
         return "quoted_material"
     if item["relaxes_gate"]:
         return "relaxes_gate"
@@ -566,7 +611,7 @@ def owner_turns(
     def genesis_text(m) -> bool:
         return m.role in ("assistant", "context") and not m.compact_summary
 
-    seen = {_plain(m.text) for m in earlier if genesis_text(m)}
+    seen = {m.text for m in earlier if genesis_text(m)}
     # The first owner turn of a delta answers the last Genesis turn before it.
     context = next(
         (m.text for m in reversed(earlier) if m.role == "assistant" and not m.compact_summary),
@@ -575,7 +620,7 @@ def owner_turns(
     out = []
     for m in messages:
         if genesis_text(m):
-            seen.add(_plain(m.text))
+            seen.add(m.text)
         if m.role == "assistant":
             context = m.text
         if not m.owner_typed or m.line_number >= before_line or not m.timestamp:
