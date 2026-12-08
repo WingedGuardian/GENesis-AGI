@@ -1180,3 +1180,54 @@ async def test_a_tool_after_text_on_one_line_reaches_the_audit_inventory(db):
     }
     kwargs = await _run_ego_session_with(db, dropped=0, raw=raw)
     assert kwargs["tools_summary"] == {"Read": 1, "Write": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_after_the_run_completed_keeps_it_completed(db, monkeypatch):
+    """A restart that lands after complete() (during delivery or the park close)
+    must not rewrite the finished run as failed: a rate-limit park would then
+    read its retry as lost and send the work again."""
+    from types import SimpleNamespace
+
+    from genesis.cc import rate_limit_park
+    from genesis.cc.types import CCInvocation, CCModel, CCOutput, EffortLevel, SessionType
+
+    async def _ok(inv, on_event=None):
+        return CCOutput(
+            session_id="cc-bg",
+            text="done",
+            model_used="sonnet",
+            cost_usd=0.0,
+            input_tokens=1,
+            output_tokens=1,
+            duration_ms=1,
+            exit_code=0,
+            is_error=False,
+            roster_model=None,
+        )
+
+    async def _cancelled(*_a, **_k):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(rate_limit_park, "mark_resumed_if_lineage", _cancelled)
+    sm = SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0)
+    invoker = AsyncMock()
+    invoker.run_streaming = _ok
+    runner = DirectSessionRunner(
+        invoker=invoker,
+        session_manager=sm,
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    runner._build_invocation = lambda _req, _sid: CCInvocation(prompt="x")
+    sess = await sm.create_background(
+        session_type=SessionType.BACKGROUND_TASK,
+        model=CCModel.SONNET,
+        effort=EffortLevel.MEDIUM,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner._run_session(DirectSessionRequest(prompt="t"), sess["id"])
+
+    row = await cc_sessions.get_by_id(db, sess["id"])
+    assert row["status"] == "completed"

@@ -427,8 +427,13 @@ async def _retry_for(db, pid: str, *, queue_status: str, session_status: str | N
         sid = f"sess-{uuid.uuid4().hex[:8]}"
         now = "2026-12-07T10:00:00+00:00"
         await cc_sessions.create(
-            db, id=sid, session_type="background_task", model="sonnet",
-            started_at=now, last_activity_at=now, status=session_status or "active",
+            db,
+            id=sid,
+            session_type="background_task",
+            model="sonnet",
+            started_at=now,
+            last_activity_at=now,
+            status=session_status or "active",
             source_tag="direct_session",
         )
         await dsq.mark_dispatched(db, qid, sid)
@@ -473,7 +478,9 @@ async def _age(db, *, dispatched_s_ago: int | None = None, completed_s_ago: int 
         return (datetime.now(UTC) - timedelta(seconds=n)).isoformat()
 
     if dispatched_s_ago is not None:
-        await db.execute("UPDATE direct_session_queue SET dispatched_at=?", (ago(dispatched_s_ago),))
+        await db.execute(
+            "UPDATE direct_session_queue SET dispatched_at=?", (ago(dispatched_s_ago),)
+        )
     if completed_s_ago is not None:
         await db.execute("UPDATE cc_sessions SET completed_at=?", (ago(completed_s_ago),))
     await db.commit()
@@ -529,9 +536,9 @@ def test_the_live_retry_check_uses_the_resume_prefix():
 
 
 async def _dispatched_session_id(db) -> str:
-    row = await (await db.execute(
-        "SELECT session_id FROM direct_session_queue WHERE status='dispatched'"
-    )).fetchone()
+    row = await (
+        await db.execute("SELECT session_id FROM direct_session_queue WHERE status='dispatched'")
+    ).fetchone()
     return row[0]
 
 
@@ -590,3 +597,22 @@ def test_the_ids_are_read_with_no_await_before_the_query(fn):
     src = inspect.getsource(getattr(parks, fn))
     body = src.split("_live_retry(", 1)[1].split("await db.execute", 1)[0]
     assert "await" not in body
+
+
+async def test_a_park_whose_retry_completed_is_closed_not_reclaimed(db):
+    """Its close after delivery was lost: reclaiming it would send the work again."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="completed")
+    await _age(db, completed_s_ago=1800 + 60)  # past the fallback delivery window
+    assert await parks.close_delivered_resuming(db) == 1
+    assert (await parks.get_by_id(db, pid))["status"] == "resumed"
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "resumed"
+
+
+@pytest.mark.parametrize("session_status", ["active", "failed", "expired"])
+async def test_a_park_whose_retry_did_not_complete_stays_open(db, session_status):
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status=session_status)
+    assert await parks.close_delivered_resuming(db) == 0
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"

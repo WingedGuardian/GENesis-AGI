@@ -30,16 +30,20 @@ _OPEN = ("parked", "resuming")
 # cc.rate_limit_park._RESUME_PREFIX). A retry may run as long as
 # direct_session_run allows (4 h), so a claim's age alone cannot tell a live
 # retry from one lost to a crash. It is LIVE while its queue row waits
-# (pending/claimed), or, once dispatched:
-# - with the runner's in-process session ids (the resume engine passes them):
-#   while its session is among them. That set holds a run from spawn, through
-#   any wait for a runner slot, to after delivery and the park's close, and is
-#   empty after a restart, so it is exact both ways.
-# - without them (a caller with no runner, the campaign runner): while its
-#   session is 'active' within its timeout plus 30 min of dispatch, or
-#   completed under 30 min ago (delivery runs before the park is closed). A run
-#   still waiting for a slot past that window can read as dead here, so this
-#   form only ever decides to wait or abandon, never to re-run work.
+# (pending/claimed; a started session whose dispatched write failed stays
+# claimed), or, once dispatched:
+# - with the runner's in-process session ids (the resume engine and the
+#   campaign runner pass them): while its session is among them. That set holds
+#   a run from spawn, through any wait for a runner slot, to after delivery and
+#   the park's close. A restart cancels those runs (the child is killed with its
+#   process group on a graceful stop; after a hard kill it is unproven that the
+#   child dies at once), and the set is then empty.
+# - without them (no runner in this process, so nothing here can be running
+#   it): while its session is 'active' within its timeout plus 30 min of
+#   dispatch, or completed under 30 min ago (delivery runs before the park is
+#   closed). A run still waiting for a slot past that window can read as dead.
+# A retry that completed closes its park (close_delivered_resuming), so the
+# park of a completed retry is never reclaimed even when its close was lost.
 # A payload that is not valid JSON never matches (CASE guards json_extract,
 # which would otherwise fail the whole statement).
 _RETRY_ROW = """
@@ -242,6 +246,33 @@ async def relimit(
     row = await cursor.fetchone()
     await db.commit()
     return row[0] if row else ""
+
+
+async def close_delivered_resuming(db: aiosqlite.Connection) -> int:
+    """Close as resumed any 'resuming' park whose retry has completed.
+
+    A retry's session is marked completed (after its result is stored) only on
+    the run's normal end, which then closes the park (mark_resumed_if_lineage).
+    If that close was lost (a failed write, or a restart between the two), the
+    park would stay 'resuming' and the stale-claim reclaim would send the same
+    work again. Runs before ``recover_stale_resuming`` on every resume tick.
+    """
+    now = _now()
+    cursor = await db.execute(
+        """UPDATE cc_rate_limit_parks
+           SET status = 'resumed', claimed_at = NULL, updated_at = ?
+           WHERE status = 'resuming'
+             AND EXISTS (
+                 SELECT 1 FROM direct_session_queue q
+                 JOIN cc_sessions s ON s.id = q.session_id
+                 WHERE CASE WHEN json_valid(q.payload_json)
+                            THEN json_extract(q.payload_json, '$.caller_context') END
+                       = 'rate_limit_resume:' || cc_rate_limit_parks.id
+                   AND q.status = 'dispatched' AND s.status = 'completed')""",
+        (now,),
+    )
+    await db.commit()
+    return cursor.rowcount
 
 
 async def recover_stale_resuming(

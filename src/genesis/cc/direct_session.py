@@ -1435,6 +1435,9 @@ class DirectSessionRunner:
         # telemetry's preview is an unscrubbed 200-char cut, not this record.
         inventory: list[dict] = []
         start = time.monotonic()
+        # Set once complete() has recorded the run's result: a cancel after it
+        # (a restart during delivery) must not rewrite that record.
+        completed = False
 
         async def on_event(event: StreamEvent) -> None:
             nonlocal inventory
@@ -1560,6 +1563,7 @@ class DirectSessionRunner:
                 outcome=result.outcome,
                 outcome_reason=result.outcome_reason,
             )
+            completed = True
 
             # RESULT-mode: deliver the finished outcome back to the origin
             # conversation. Best-effort (own try/except) — never fails the run.
@@ -1600,6 +1604,16 @@ class DirectSessionRunner:
             # normally complete; a closed DB is caught and logged, while a
             # genuinely re-delivered second cancel propagates immediately
             # (skipping the log — same terminal task state either way).
+            if completed:
+                # The run finished and its result is stored: keep it 'completed'.
+                # Rewriting it 'failed' would hide that, so a rate-limit park it
+                # was closing would be reclaimed and its work sent again;
+                # close_delivered_resuming closes that park on the next tick.
+                logger.warning(
+                    "Direct session %s cancelled after it completed; its result stands",
+                    session_id[:8],
+                )
+                raise
             elapsed = time.monotonic() - start
             cancel_result = DirectSessionResult(
                 session_id=session_id,

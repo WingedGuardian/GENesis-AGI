@@ -30,7 +30,7 @@ _POLL_INTERVAL_S = 5
 _RECOVERY_EVERY_N_POLLS = max(1, 60 // _POLL_INTERVAL_S)
 
 
-async def _recover_stale_claims(db) -> None:
+async def _recover_stale_claims(db, held: dict[str, str] | None = None) -> None:
     """Reset items stuck in 'claimed' (claimed but never dispatched) back to pending.
 
     Items in 'dispatched' status are intentionally excluded — they track a running
@@ -42,7 +42,7 @@ async def _recover_stale_claims(db) -> None:
     from genesis.db.crud import direct_session_queue as dsq
 
     try:
-        recovered = await dsq.recover_stale_claims(db)
+        recovered = await dsq.recover_stale_claims(db, exclude_ids=frozenset(held or ()))
         if recovered:
             logger.info("Recovered %d stale direct session queue claims", recovered)
     except Exception:
@@ -86,6 +86,32 @@ def request_from_payload(payload: dict):
     )
 
 
+async def _record_dispatch(db, queue_id: str, session_id: str, held: dict[str, str]) -> bool:
+    """Mark a started session's queue row dispatched; True once it is written.
+
+    The session is already running, so a failed write must never mark the row
+    failed, or leave it for stale-claim recovery to re-pend: either would let it
+    run a second time. It is held instead and retried on every poll; a held row
+    stays 'claimed', which a rate-limit park also counts as a live retry.
+    """
+    from genesis.db.crud import direct_session_queue as dsq
+
+    try:
+        await dsq.mark_dispatched(db, queue_id, session_id)
+    except Exception:
+        held[queue_id] = session_id
+        logger.error(
+            "Could not record direct session %s as dispatched (%s); its session "
+            "is running, retrying the write next poll",
+            queue_id,
+            session_id,
+            exc_info=True,
+        )
+        return False
+    held.pop(queue_id, None)
+    return True
+
+
 async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
     """Poll direct_session_queue for pending items, dispatch to runner."""
     from genesis.db.crud import direct_session_queue as dsq
@@ -93,17 +119,25 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
     # Crash recovery on boot: reset claims orphaned before a crash/restart.
     await _recover_stale_claims(db)
 
+    # Claims whose session started but whose dispatched write failed (queue id
+    # -> session id). In memory only: if the write is still failing when the
+    # server restarts, the restart cancels the session and boot recovery
+    # re-pends its claim, so that one item runs again from the start.
+    held: dict[str, str] = {}
     poll_count = 0
     while True:
         try:
             await asyncio.sleep(_POLL_INTERVAL_S)
+
+            for queue_id, session_id in list(held.items()):
+                await _record_dispatch(db, queue_id, session_id, held)
 
             # Periodic re-run so a claim younger than the 120s floor at a fast
             # restart doesn't stay stuck. Runs BEFORE the capacity check so a
             # saturated runner can't starve recovery.
             poll_count += 1
             if poll_count % _RECOVERY_EVERY_N_POLLS == 0:
-                await _recover_stale_claims(db)
+                await _recover_stale_claims(db, held)
 
             # Don't over-claim: if runner is at capacity, wait for a slot.
             # spawn() returns immediately but sessions queue behind the
@@ -120,13 +154,6 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
                 payload = json.loads(row["payload_json"])
                 request = request_from_payload(payload)
                 session_id = await runner.spawn(request)
-                await dsq.mark_dispatched(db, queue_id, session_id)
-                logger.info(
-                    "Dispatched direct session %s → %s (profile=%s)",
-                    queue_id,
-                    session_id,
-                    request.profile,
-                )
             except Exception as exc:
                 await dsq.mark_failed(db, queue_id, str(exc))
                 logger.error(
@@ -134,6 +161,14 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
                     queue_id,
                     exc,
                     exc_info=True,
+                )
+                continue
+            if await _record_dispatch(db, queue_id, session_id, held):
+                logger.info(
+                    "Dispatched direct session %s → %s (profile=%s)",
+                    queue_id,
+                    session_id,
+                    request.profile,
                 )
 
         except asyncio.CancelledError:

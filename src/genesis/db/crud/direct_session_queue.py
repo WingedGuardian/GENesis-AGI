@@ -139,17 +139,21 @@ async def get_by_id(db: aiosqlite.Connection, queue_id: str) -> dict | None:
 async def recover_stale_claims(
     db: aiosqlite.Connection,
     max_age_s: int = 120,
+    exclude_ids: frozenset[str] = frozenset(),
 ) -> int:
     """Reset claimed items older than max_age_s back to pending.
 
     Called on server startup to handle items claimed before a crash.
+    ``exclude_ids`` are claims whose session has already started (the poller
+    is still retrying their dispatched write): re-pending one would run it twice.
     """
     cutoff_iso = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
     cursor = await db.execute(
         """UPDATE direct_session_queue
            SET status = 'pending', claimed_at = NULL
-           WHERE status = 'claimed' AND claimed_at < ?""",
-        (cutoff_iso,),
+           WHERE status = 'claimed' AND claimed_at < ?
+             AND id NOT IN (SELECT value FROM json_each(?))""",
+        (cutoff_iso, json.dumps(sorted(exclude_ids))),
     )
     await db.commit()
     return cursor.rowcount
