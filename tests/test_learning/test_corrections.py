@@ -660,6 +660,8 @@ async def test_the_cycle_hands_new_foreground_owner_turns_to_capture(tmp_path, d
         {"capture_corrections": False},
         # a stored offset past the end of the file: a truncation reset re-reads from 0
         {"row": {"last_extracted_line": 50, "last_extracted_byte": 999_999}},
+        # a line-only watermark: nothing before the delta can be read to check quotes
+        {"row": {"last_extracted_line": 1, "last_extracted_byte": None}},
     ],
 )
 async def test_the_cycle_skips_re_reads_and_other_sessions(tmp_path, db_path, kw):
