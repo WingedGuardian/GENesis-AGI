@@ -32,13 +32,8 @@ Measurement-integrity notes (why the numbers are honest):
   FTS5-only recall branch the base ranking is weaker, which inflates the
   lane's apparent marginal effect.
 
-Merge-following: resolution matches against the ACTIVE norm_name set
-(``list_norm_names``, post-merge survivors) UNIONED with the merged-away
-surface forms redirected to their survivors (``merged_norm_redirects``). A
-query naming a merged-away form therefore resolves to the survivor rather than
-missing — the active-set shortcut this module shipped with is gone, and the
-paragraph describing that shortcut as a "safe-direction undercount" described
-behaviour this module no longer has.
+Resolution uses the name index for query n-grams and follows any matching
+merged-away names to active survivors by entity ID.
 
 Note the redirect rides ALONGSIDE any active row owning the same norm rather
 than replacing it: ``UNIQUE(norm_name, entity_type)`` makes a shared norm legal
@@ -127,10 +122,7 @@ def entity_lane_mode() -> str:
     ``enabled: false`` master kill switch forces ``off`` (parity with
     ``graph_expansion._mode_from``). Otherwise recognizes ``off``/``shadow``
     only; anything else — including ``live`` (reserved for PR-2) and typos —
-    degrades to ``off``. This is deliberately MORE conservative than
-    ``graph_expansion`` (which degrades unknown→shadow): an unshipped lane must
-    never start running the resolver's active-norm_name scan on a hot recall
-    path because of a hand-edit.
+    degrades to ``off``, so a hand-edited unknown mode cannot enable the probe.
     """
     cfg = graph_expansion.load_recall_config()
     if not cfg.get("enabled", True):
@@ -155,11 +147,9 @@ async def resolve_query_entities(
     """Resolve a free-text query to seed entity ids (weight 1.0 each).
 
     ``normalize_content`` (alias-expand) → lowercase → whitespace n-grams
-    (1..``_MAX_NGRAM``) → O(1) membership against the ACTIVE norm_name set
-    (``list_norm_names``) unioned with merged-away forms redirected to their
-    survivors (``merged_norm_redirects``), so a query naming a merged-away name
-    resolves rather than missing. Whitespace splitting preserves single tokens like
-    ``pr#1089``; multi-word norm_names (``concurrent workstream``) resolve via
+    (1..``_MAX_NGRAM``) → indexed exact-name lookup for active names and
+    merged-away forms redirected to their survivors. Whitespace splitting
+    preserves single tokens like ``pr#1089``; multi-word norm_names resolve via
     the bi/tri-gram. Read-only: no writes, no entity creation, no LLM.
     Returns ``{entity_id: 1.0}`` capped at *max_entities*.
     """
@@ -182,21 +172,7 @@ async def resolve_query_entities(
     if not ngrams:
         return {}
 
-    # norm_name → [entity_id]; active norms plus merged-away surface forms
-    # redirected to their survivors. One scan each; the entity count is small
-    # enough to hold in-process (ranking.py precedent).
-    name_to_ids: dict[str, list[str]] = {}
-    for norm_name, entity_id, _etype in await entities_crud.list_norm_names(db):
-        name_to_ids.setdefault(norm_name, []).append(entity_id)
-    # Merge-following (MW-3 PR-2b): the moment a merge applies, the loser's
-    # surface form vanishes from the active map — a query naming the OLD form
-    # went dark. Redirects map each merged-away norm to its active survivor.
-    for loser_norm, survivor_ids in (await entities_crud.merged_norm_redirects(db)).items():
-        ids = name_to_ids.setdefault(loser_norm, [])
-        for survivor_id in survivor_ids:
-            if survivor_id not in ids:
-                ids.append(survivor_id)
-
+    name_to_ids = await entities_crud.resolve_candidate_names(db, ngrams)
     weights: dict[str, float] = {}
     for gram in ngrams:
         for entity_id in name_to_ids.get(gram, ()):

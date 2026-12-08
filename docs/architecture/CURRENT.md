@@ -653,6 +653,11 @@ rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
 
+**Shadow entity lane.** The shadow recall probe resolves query n-grams using
+the entity name index. It follows matching merged names by entity ID and puts
+active name matches ahead of redirects for the same n-gram. Fuzzy extraction
+uses its similarity scorer and candidates from the same type or concept cluster.
+
 **Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
 `memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
 `similar`, an untyped FalkorDB edge as `linked`, a typed edge as its type;
