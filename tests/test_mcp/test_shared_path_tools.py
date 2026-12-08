@@ -182,6 +182,7 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 for index, case in enumerate(cases):
                     if case["label"].startswith("claimed-"):
                         assert "file origin" in oracle[index]["error"]
+                        assert "reconcile_source --source" in oracle[index]["error"]
                         assert expected_events[case["label"]] == []
             (tmp_path / "tool-path-receipts.json").write_text(json.dumps(receipts, indent=2))
             frontend.stdin.close()

@@ -23,6 +23,22 @@ class FileSourceError(ValueError):
 
 
 ORIGIN_CONFLICT = "Stored source key has an unverified or different file origin."
+MANIFEST_UNREADABLE = "Stored file origins could not be checked: the knowledge manifest is not a readable record."
+
+
+def describe_file_source_error(exc: FileSourceError, source: str) -> str:
+    """The error a caller sees, naming how to proceed after an origin conflict."""
+    error = str(exc)
+    if error == MANIFEST_UNREADABLE:
+        return error + (" File sources stay refused, so no record is overwritten, until"
+                        " knowledge/manifest.json is restored from the latest backup.")
+    if error != ORIGIN_CONFLICT:
+        return error
+    if not Path(source).is_absolute():
+        # The source string is the key, so a relative name from another directory collides.
+        error += " To ingest a different file under this name, pass its absolute path."
+    return error + (" A record stored before file origins were tracked is bound with"
+                    " `python -m genesis.knowledge.reconcile_source --source <source> --file <path> --apply`.")
 
 
 def _present(path: Path) -> bool:
@@ -56,7 +72,7 @@ def _manifest_records(manifest: ManifestManager, *, strict: bool = False) -> dic
         return {}
     records = json.loads(manifest.manifest_path.read_text(), object_pairs_hook=_unique_json_object if strict else None)
     if not isinstance(records, dict):
-        raise FileSourceError(ORIGIN_CONFLICT)
+        raise FileSourceError(MANIFEST_UNREADABLE)
     return records
 
 
@@ -67,7 +83,6 @@ def _has_legacy_artifacts(manifest: ManifestManager, key: str) -> bool:
         return True
     if any(_present(path) for path in (
         manifest.sources_dir / f"{key}.md", _INDICES_DIR / f"{key}.json",
-        _INDICES_DIR / f"{key}.tmp",
     )):
         return True
     try:
@@ -108,14 +123,23 @@ def check_file_origin(
         expected = _claim_token(source, origin)
         if _matching_claim(path, expected):
             return
-        if (reserve or not legacy_read) and _has_legacy_artifacts(manifest, key):
+        # A key spelled as its file's own canonical path already names that file,
+        # so a record stored under it before origins were tracked binds itself.
+        self_named = Path(source).is_absolute() and source == str(origin) == os.path.realpath(source)
+        if self_named and reserve:
+            # A writer must not publish over a manifest it cannot read: the
+            # manifest would be rewritten from empty, dropping every record.
+            _manifest_records(manifest)
+        if (reserve or not legacy_read) and not self_named and _has_legacy_artifacts(manifest, key):
             # An admitted writer may publish artifacts after the first read.
             if not _matching_claim(path, expected):
                 raise FileSourceError(ORIGIN_CONFLICT)
             return
         if reserve:
             _publish_claim(path, expected)
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except json.JSONDecodeError:
+        raise FileSourceError(MANIFEST_UNREADABLE) from None
+    except (OSError, UnicodeError):
         raise FileSourceError("Stored file origin could not be verified.") from None
 
 

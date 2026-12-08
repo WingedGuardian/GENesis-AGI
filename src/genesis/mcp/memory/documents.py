@@ -11,7 +11,11 @@ import logging
 from functools import partial
 from pathlib import Path
 
-from genesis.knowledge.file_sources import FileSourceError, check_file_origin
+from genesis.knowledge.file_sources import (
+    FileSourceError,
+    check_file_origin,
+    describe_file_source_error,
+)
 from genesis.knowledge.manifest import ManifestManager
 
 from ..memory import mcp
@@ -86,7 +90,7 @@ async def document_index(path: str) -> dict:
     try:
         cached = await asyncio.to_thread(_cached_document, resolved)
     except FileSourceError as exc:
-        return {"error": str(exc)}
+        return {"error": describe_file_source_error(exc, str(resolved))}
     if cached:
         return {
             "doc_id": cached["doc_id"],
@@ -109,7 +113,7 @@ async def document_index(path: str) -> dict:
             "status": "indexed",
         }
     except FileSourceError as exc:
-        return {"error": str(exc)}
+        return {"error": describe_file_source_error(exc, str(resolved))}
     except Exception as exc:
         logger.error("document_index failed for %s: %s", path, exc)
         return {"error": str(exc)}
@@ -144,7 +148,7 @@ async def document_query(
         try:
             cached = await asyncio.to_thread(_cached_document, resolved)
         except FileSourceError as exc:
-            return {"error": str(exc)}
+            return {"error": describe_file_source_error(exc, str(resolved))}
         if cached:
             doc_id = cached["doc_id"]
         elif resolved.exists():
@@ -154,7 +158,7 @@ async def document_query(
             try:
                 doc_id, _ = await _index_document(client, resolved)
             except FileSourceError as exc:
-                return {"error": str(exc)}
+                return {"error": describe_file_source_error(exc, str(resolved))}
             except Exception as exc:
                 return {"error": f"Auto-indexing failed: {exc}"}
         else:

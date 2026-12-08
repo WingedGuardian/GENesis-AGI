@@ -107,6 +107,7 @@ class ManifestManager:
 
         Returns the copied path, or None if skipped.
         """
+        source_path = source_path.absolute()
         if suffix is None:
             suffix = source_path.suffix
         if suffix.lower() not in _TEXT_EXTENSIONS:

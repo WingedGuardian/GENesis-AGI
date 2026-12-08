@@ -17,11 +17,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
-from genesis.knowledge.file_sources import ORIGIN_CONFLICT, FileSourceError, check_file_origin
+from genesis.knowledge.file_sources import (
+    FileSourceError,
+    check_file_origin,
+    describe_file_source_error,
+)
 from genesis.knowledge.manifest import ManifestManager
 from genesis.knowledge.processors.base import ContentProcessor, ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
-from genesis.knowledge.tree_index import TreeIndexInputUnavailable, VerifiedTreeInput
+from genesis.knowledge.tree_index import TreeIndexOutsideHome, VerifiedTreeInput
 from genesis.security.sanitizer import ContentSanitizer, ContentSource
 
 logger = logging.getLogger(__name__)
@@ -140,14 +144,7 @@ class KnowledgeOrchestrator:
         try:
             content, origin = await self._prepare_ingest_input(source, read_path, processor)
         except FileSourceError as exc:
-            error = str(exc)
-            if error == ORIGIN_CONFLICT:
-                if not Path(source).is_absolute():
-                    # The source string is the key, so a relative name from another directory collides.
-                    error += " To ingest a different file under this name, pass its absolute path."
-                error += (" A record stored before file origins were tracked is bound with"
-                          " `python -m genesis.knowledge.reconcile_source --source <source> --file <path> --apply`.")
-            return IngestResult(source, "error", 0, error=error)
+            return IngestResult(source, "error", 0, error=describe_file_source_error(exc, source))
         if isinstance(content, IngestResult):
             return content
 
@@ -352,13 +349,17 @@ class KnowledgeOrchestrator:
                 origin, unavailable = await asyncio.to_thread(_resolve_file_input, Path(read_source))
             except (OSError, RuntimeError, ValueError):
                 raise FileSourceError("File origin could not be resolved.") from None
-            await asyncio.to_thread(check_file_origin, self._manifest, source, origin)
+            # A missing file can only be served from its cache, which writes
+            # nothing, so an unclaimed record is read as it was before origins.
+            await asyncio.to_thread(
+                check_file_origin, self._manifest, source, origin, legacy_read=unavailable is not None,
+            )
         try:
             if unavailable is not None:
                 raise unavailable
             content = await processor.process(str(origin) if origin is not None else read_source)
         except Exception as exc:
-            return await self._failed_extraction(source, origin, exc), origin
+            return await self._failed_extraction(source, origin, exc, missing=unavailable is not None), origin
         if origin is not None:
             content = _restore_file_presentation(content, read_source, origin)
             if content.text.strip():
@@ -367,12 +368,14 @@ class KnowledgeOrchestrator:
             content = replace(content, source_path=source)
         return content, origin
 
-    async def _failed_extraction(self, source: str, origin: Path | None, exc: Exception) -> IngestResult:
+    async def _failed_extraction(
+        self, source: str, origin: Path | None, exc: Exception, *, missing: bool = False,
+    ) -> IngestResult:
         if not self._manifest.has_source(source):
             return IngestResult(source, "error", 0, error=f"Processing failed: {exc}")
         if origin is not None:
             # A contender may have claimed the key while extraction was active.
-            await asyncio.to_thread(check_file_origin, self._manifest, source, origin)
+            await asyncio.to_thread(check_file_origin, self._manifest, source, origin, legacy_read=missing)
         logger.warning("Re-ingest of %s failed extraction (%s) — serving cached units", source, exc)
         return IngestResult(
             source, "cached", 0, unit_ids=self._manifest.get_units_for_source(source),
@@ -440,7 +443,7 @@ class KnowledgeOrchestrator:
             doc_id = await tree_task
             if doc_id:
                 self._manifest.add_tree_index(source, doc_id=doc_id)
-        except TreeIndexInputUnavailable:
+        except TreeIndexOutsideHome:
             return None
         except Exception as exc:
             logger.warning(

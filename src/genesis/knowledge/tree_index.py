@@ -43,6 +43,10 @@ class TreeIndexInputUnavailable(ValueError):
     """The optional ingest index has no verified local PDF to upload."""
 
 
+class TreeIndexOutsideHome(TreeIndexInputUnavailable):
+    """The PDF is outside HOME, where ingest deliberately builds no tree."""
+
+
 @dataclass(frozen=True)
 class VerifiedTreeInput:
     """File location and optional ownership claim for a staged upload."""
@@ -65,7 +69,7 @@ def _open_ingest_pdf(path: str, verified: VerifiedTreeInput) -> Iterator[tuple[B
         raise TreeIndexInputUnavailable("Tree indexing file origin changed")
     root = Path.home().resolve(strict=True) if verified.require_home else Path(resolved.anchor)
     if not resolved.is_relative_to(root):
-        raise TreeIndexInputUnavailable("Tree indexing requires a file under HOME")
+        raise TreeIndexOutsideHome("Tree indexing requires a file under HOME")
     with ExitStack() as opened:
         try:
             source = opened.enter_context(open_verified_file(resolved, root=root))

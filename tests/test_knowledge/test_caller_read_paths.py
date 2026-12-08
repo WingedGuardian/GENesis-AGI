@@ -28,9 +28,12 @@ def orchestrator(tmp_path, processor=None, *, extension=".txt", tree=None):
                                  tree_index_client=tree), manifest, distill
 
 
-async def test_unverified_legacy_source_stays_readable_without_serving_ingest_cache(tmp_path):
-    missing = tmp_path / "retired.txt"
-    source = str(missing)
+@pytest.mark.parametrize("spelling", ["absolute", "relative"])
+async def test_a_legacy_key_whose_file_is_gone_serves_its_cache(tmp_path, monkeypatch, spelling):
+    # As before origins were tracked: nothing is read or written, so no claim is needed.
+    monkeypatch.chdir(tmp_path)
+    missing = tmp_path.resolve() / "retired.txt"
+    source = str(missing) if spelling == "absolute" else missing.name
     orch, manifest, distill = orchestrator(tmp_path)
     extracted = manifest.save_extracted_text(source, "retained fixture", "text")
     manifest.add_source(source, source_type="text", extracted_path=extracted, unit_ids=["prior-unit"])
@@ -38,12 +41,45 @@ async def test_unverified_legacy_source_stays_readable_without_serving_ingest_ca
 
     result = await orch.ingest_source(source, project_type="synthetic")
 
-    assert result.error and "file origin" in result.error
-    assert "absolute path" not in result.error and "reconcile_source" in result.error
-    assert result.unit_ids == []
+    assert result.error is None and result.source_type == "cached"
+    assert result.unit_ids == ["prior-unit"]
+    assert not (manifest.root / "file-origins").exists()
     assert manifest.manifest_path.read_bytes() == before
     assert extracted.read_text() == "retained fixture"
     assert manifest.get_units_for_source(source) == ["prior-unit"]
+    distill.assert_not_awaited()
+
+
+async def test_a_legacy_key_that_names_its_own_file_binds_itself(tmp_path):
+    actual = tmp_path.resolve() / "kept.txt"
+    actual.write_text("current note")
+    source = str(actual)
+    orch, manifest, distill = orchestrator(tmp_path)
+    extracted = manifest.save_extracted_text(source, "older note", "text")
+    manifest.add_source(source, source_type="text", extracted_path=extracted, unit_ids=["prior-unit"])
+
+    result = await orch.ingest_source(source, project_type="synthetic")
+
+    assert result.error is None
+    assert distill.await_args.args[0].text == "current note"
+    check_file_origin(manifest, source, actual)  # the key now carries its own claim
+    assert len(list((manifest.root / "file-origins").iterdir())) == 1
+
+
+async def test_a_legacy_key_spelled_through_a_link_still_needs_its_binding(tmp_path):
+    actual = tmp_path.resolve() / "real.txt"
+    actual.write_text("linked note")
+    link = tmp_path.resolve() / "link.txt"
+    link.symlink_to(actual)
+    source = str(link)
+    orch, manifest, distill = orchestrator(tmp_path)
+    extracted = manifest.save_extracted_text(source, "older note", "text")
+    manifest.add_source(source, source_type="text", extracted_path=extracted, unit_ids=["prior-unit"])
+
+    result = await orch.ingest_source(source, project_type="synthetic")
+
+    assert result.error.startswith(file_sources.ORIGIN_CONFLICT)
+    assert "reconcile_source --source" in result.error
     distill.assert_not_awaited()
 
 
@@ -190,7 +226,8 @@ async def test_alias_keeps_presented_filename_but_reads_the_bound_origin(tmp_pat
 
 
 @pytest.mark.parametrize("location", [
-    "inside", "inside-link", "inside-search-only", "inside-verification-error", "outside", "escaping-link",
+    "inside", "inside-link", "inside-search-only", "inside-verification-error", "inside-origin-refused",
+    "outside", "escaping-link",
 ])
 @pytest.mark.parametrize("explicit", [False, True], ids=["ordinary", "split-read"])
 async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeypatch, explicit, location):
@@ -215,6 +252,9 @@ async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeyp
     server = tmp_path / "server"
     server.mkdir()
     (server / "read.pdf").write_text("SERVER PDF collision")
+    if location == "inside-origin-refused":
+        refuse = Mock(side_effect=file_sources.FileSourceError("synthetic refused origin"))
+        monkeypatch.setattr(tree_index, "open_verified_file", refuse)
     if location == "inside-verification-error":
         missing_proc_entry = Mock(side_effect=FileNotFoundError(2, "synthetic descriptor verification error"))
         worker_os = SimpleNamespace(**{**vars(file_sources.os), "readlink": missing_proc_entry})
@@ -267,7 +307,8 @@ async def test_tree_keys_and_home_guard_use_the_correct_values(tmp_path, monkeyp
             assert tree_index.load_tree_index(str(actual)) is None
     else:
         assert result.tree_index_doc_id is None
-        assert ("tree_index_failed" in result.quality_flags) == (location == "inside-verification-error")
+        # Only a file outside HOME is skipped on purpose; any refusal inside it is a failure.
+        assert ("tree_index_failed" in result.quality_flags) == location.startswith("inside")
         sdk.submit_document.assert_not_called()
 
 

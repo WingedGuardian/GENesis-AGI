@@ -89,7 +89,7 @@ def test_file_origin_is_exclusive_across_independent_managers(tmp_path, monkeypa
     assert claim_file.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("artifact", ["extracted", "original", "tree", "tree-tmp", "corrupt-manifest"])
+@pytest.mark.parametrize("artifact", ["extracted", "original", "tree", "corrupt-manifest"])
 def test_orphan_file_artifacts_are_legacy_and_cannot_get_a_claim(tmp_path, monkeypatch, artifact):
     indices = tmp_path / "indices"
     monkeypatch.setattr(tree_index, "_INDICES_DIR", indices)
@@ -100,7 +100,6 @@ def test_orphan_file_artifacts_are_legacy_and_cannot_get_a_claim(tmp_path, monke
         "extracted": manager.sources_dir / f"{key}.md",
         "original": manager.originals_dir / f"{key}.TXT",
         "tree": indices / f"{key}.json",
-        "tree-tmp": indices / f"{key}.tmp",
         "corrupt-manifest": manager.manifest_path,
     }
     path = paths[artifact]
@@ -112,6 +111,45 @@ def test_orphan_file_artifacts_are_legacy_and_cannot_get_a_claim(tmp_path, monke
 
     assert not (manager.root / "file-origins").exists()
     assert path.read_text() == "retained fixture"
+
+
+def test_a_lone_tree_index_tmp_does_not_block_a_claim(tmp_path, monkeypatch):
+    # A crash between writing the .tmp and replacing the .json leaves only the .tmp,
+    # which nothing reads, so it is not a stored record and must not lock the key.
+    indices = tmp_path / "indices"
+    monkeypatch.setattr(tree_index, "_INDICES_DIR", indices)
+    manager = _mgr(tmp_path)
+    source = tmp_path / "retained.txt"
+    source.write_text("fixture")
+    leftover = indices / f"{manager.source_hash(str(source))}.tmp"
+    leftover.parent.mkdir(parents=True)
+    leftover.write_text("torn")
+
+    check_file_origin(manager, str(source), source, reserve=True)
+
+    assert len(list((manager.root / "file-origins").iterdir())) == 1
+    assert leftover.read_text() == "torn"
+
+
+@pytest.mark.parametrize("spelling", ["relative", "self-named"])
+def test_an_unreadable_manifest_refusal_names_how_to_recover(tmp_path, monkeypatch, spelling):
+    monkeypatch.setattr(tree_index, "_INDICES_DIR", tmp_path / "indices")
+    manager = _mgr(tmp_path)
+    manager.manifest_path.parent.mkdir(parents=True)
+    manager.manifest_path.write_text("[]")
+    with pytest.raises(FileSourceError) as refused:
+        origin = tmp_path.resolve() / "note.txt"
+        check_file_origin(manager, "note.txt" if spelling == "relative" else str(origin), origin, reserve=True)
+    assert str(refused.value) == file_sources.MANIFEST_UNREADABLE
+    assert "knowledge/manifest.json is restored" in file_sources.describe_file_source_error(refused.value, "note.txt")
+    assert not (manager.root / "file-origins").exists()
+
+
+def test_original_copy_accepts_a_relative_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("note.txt").write_text("fixture text")
+    copied = _mgr(tmp_path).save_original("note.txt", Path("note.txt"))
+    assert copied is not None and copied.read_text() == "fixture text"
 
 
 def _add(mgr: ManifestManager, source: str, unit_ids: list[str]) -> None:
