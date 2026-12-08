@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -49,6 +51,11 @@ def _setup(tmp_path, monkeypatch, body: str, code: int, **cc):
     for k, v in cc.items():
         setattr(config.cc, k, v)
     config.state_path.mkdir(parents=True, exist_ok=True)
+    # The canary also watches guardian.yaml's ctime; point it at a missing file
+    # so the repo's own copy never counts as a change. (These tests use a fixed
+    # 2026-11-18 clock, so a real file's ctime would be "in the future" and
+    # ignored anyway; this keeps them from depending on that filter.)
+    monkeypatch.setenv("GUARDIAN_CONFIG", str(tmp_path / "no-such-guardian.yaml"))
     monkeypatch.setattr(
         "genesis.guardian.diagnosis.DiagnosisEngine._resolve_cc_env",
         AsyncMock(return_value=None),
@@ -388,6 +395,152 @@ async def test_a_result_that_could_not_be_saved_is_retried_hourly_not_every_tick
     assert len(calls.read_text().splitlines()) == 2
 
 
+# --- re-run when something the canary tests changed (#4930, PR 2) ---------------
+#
+# These use the real clock, because the change times are real file ctimes: a stub
+# binary or token file created now has ctime ~now. "base" is a last run well before
+# that; a second tick at least _ATTEMPT_SPACING later but inside the interval is
+# due ONLY because of a change.
+
+
+def _two_ticks(tmp_path, monkeypatch, **cc):
+    config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _OK, 0, **cc)
+    monkeypatch.setenv("GUARDIAN_CONFIG", str(tmp_path / "no-such-guardian.yaml"))
+    real_now = datetime.now(UTC)
+    return config, engine, dispatcher, calls, real_now
+
+
+async def _run_twice(config, engine, dispatcher, first, second):
+    await maybe_run_cc_canary(config, engine, dispatcher, now=first)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=second)
+
+
+@pytest.mark.asyncio
+async def test_a_guardian_deploy_after_the_last_run_makes_it_due(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)  # after the stub was created
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    (config.state_path / "deploy_state.json").write_text(
+        json.dumps({"deployed_commit": "abc", "deployed_at": (base + timedelta(minutes=30)).isoformat()})
+    )
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_nothing_changed_keeps_the_interval(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)
+    (config.state_path / "deploy_state.json").write_text(
+        json.dumps({"deployed_at": (base - timedelta(hours=1)).isoformat()})
+    )
+    await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cc_binary_changed_after_the_last_run_makes_it_due(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now - timedelta(hours=3)  # the stub's ctime (~now) is after this
+    await _run_twice(config, engine, dispatcher, base, real_now + timedelta(minutes=1))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_bare_command_name_is_resolved_through_path(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{__import__('os').environ['PATH']}")
+    config.cc.path = "claude"  # the stub lives in tmp_path
+    base = real_now - timedelta(hours=3)
+    await _run_twice(config, engine, dispatcher, base, real_now + timedelta(minutes=1))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_token_resync_after_the_last_run_makes_it_due(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    # ctime cannot be set; a file created now has ctime ~now, so move the clock
+    # back instead: the first run happened before the token was written.
+    state = config.state_path / "cc_canary.json"
+    data = json.loads(state.read_text())
+    data["last_run_at"] = data["attempt_at"] = (real_now - timedelta(hours=3)).isoformat()
+    state.write_text(json.dumps(data))
+    tok = config.state_path / "shared" / "guardian"
+    tok.mkdir(parents=True)
+    (tok / "cc_oauth_token.env").write_text("X=1\n")
+    # The stub binary is older than the token but also after the rewritten last
+    # run, so pin it: recreate nothing, and check the token alone by making the
+    # binary unresolvable for this tick.
+    config.cc.path = str(tmp_path / "gone")
+    await maybe_run_cc_canary(config, engine, dispatcher, now=real_now + timedelta(minutes=1))
+    assert json.loads(state.read_text())["last_run_at"] == (real_now + timedelta(minutes=1)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_a_config_change_after_the_last_run_makes_it_due(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    state = config.state_path / "cc_canary.json"
+    state.write_text(json.dumps({"last_run_at": (real_now - timedelta(hours=3)).isoformat(), "ok": True}))
+    yaml_path = tmp_path / "guardian.yaml"
+    yaml_path.write_text("cc:\n  model: other\n")
+    monkeypatch.setenv("GUARDIAN_CONFIG", str(yaml_path))
+    config.cc.path = str(tmp_path / "gone")
+    await maybe_run_cc_canary(config, engine, dispatcher, now=real_now + timedelta(minutes=1))
+    assert json.loads(state.read_text())["last_run_at"] == (real_now + timedelta(minutes=1)).isoformat()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ['{"deployed_at": ', '{"deployed_at": "not a time"}', "[]"])
+async def test_an_unreadable_deploy_time_is_not_a_change(tmp_path, monkeypatch, body):
+    # A torn read while a deploy writes the file must not start a paid run.
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)
+    (config.state_path / "deploy_state.json").write_text(body)
+    await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_time_in_the_future_is_ignored(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)
+    (config.state_path / "deploy_state.json").write_text(
+        json.dumps({"deployed_at": (base + timedelta(days=30)).isoformat()})
+    )
+    await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_change_still_respects_the_attempt_spacing(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    base = real_now + timedelta(hours=1)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    (config.state_path / "deploy_state.json").write_text(
+        json.dumps({"deployed_at": (base + timedelta(minutes=5)).isoformat()})
+    )
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(minutes=30))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_change_triggered_run_does_not_page_a_still_failing_brain_again(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls = _setup(tmp_path, monkeypatch, _FAIL, 1)
+    monkeypatch.setenv("GUARDIAN_CONFIG", str(tmp_path / "no-such-guardian.yaml"))
+    base = datetime.now(UTC) + timedelta(hours=1)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    assert dispatcher.send_or_queue.await_count == 1
+    (config.state_path / "deploy_state.json").write_text(
+        json.dumps({"deployed_at": (base + timedelta(minutes=30)).isoformat()})
+    )
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+    assert dispatcher.send_or_queue.await_count == 1
+    assert _state(config)["alerted"] is True
+
+
 @pytest.mark.asyncio
 async def test_a_run_records_the_binary_it_ran_and_whether_the_token_existed(tmp_path, monkeypatch):
     # canary-status measures what the canary actually used, not the gateway's own
@@ -434,3 +587,85 @@ async def test_a_timed_out_run_records_its_reason_and_binary(tmp_path, monkeypat
     state = _state(config)
     assert state["ok"] is False and state["reason"].startswith("timed out after")
     assert state["cc_binary"] == str(stub)
+
+
+@pytest.mark.asyncio
+async def test_relinking_the_recorded_binary_makes_it_due(tmp_path, monkeypatch):
+    # The re-run measures the binary the last run recorded, as canary-status does:
+    # a link switched to an already-installed version reaches another file, which
+    # counts as a change even though no ctime moved after the last run (#5278).
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    stub = Path(config.cc.path)
+    other = tmp_path / "versions" / "1.0"
+    other.parent.mkdir()
+    other.write_text(stub.read_text())
+    other.chmod(0o755)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    link.symlink_to(stub)
+    config.cc.path = str(link)
+    base = real_now + timedelta(hours=1)  # after every file above was made
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    assert _state(config)["cc_binary"] == str(link)
+    link.unlink()
+    link.symlink_to(other)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+    # The re-run recorded the new identity, so the change is spent: no hourly loop.
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=4))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_recorded_binary_keeps_the_interval(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    link.symlink_to(Path(config.cc.path))
+    config.cc.path = str(link)
+    base = real_now + timedelta(hours=1)
+    await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_removing_the_token_the_last_run_had_makes_it_due(tmp_path, monkeypatch):
+    # canary-status reads a token present at the run and gone now as stale; the
+    # re-run must start for the same change, and only once (#5281 review).
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    tok = config.state_path / "shared" / "guardian"
+    tok.mkdir(parents=True)
+    (tok / "cc_oauth_token.env").write_text("X=1\n")
+    base = real_now + timedelta(hours=1)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    assert _state(config)["cc_token_present"] is True
+    (tok / "cc_oauth_token.env").unlink()
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=4))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_with_no_recorded_binary_a_relink_still_counts(tmp_path, monkeypatch):
+    # The fallback (no cc_binary recorded) walks every hop too: a new link to an
+    # older installed file moves the time even though the target's ctime is old.
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    stub = Path(config.cc.path)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    config.cc.path = str(link)
+    base = real_now - timedelta(hours=3)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)  # link missing: fails
+    assert _state(config)["cc_binary"] is None
+    # The last run is after the stub was made; the link is made after the run.
+    time.sleep(1.1)
+    last = datetime.now(UTC)
+    state = config.state_path / "cc_canary.json"
+    data = json.loads(state.read_text())
+    data["last_run_at"] = data["attempt_at"] = last.isoformat()
+    state.write_text(json.dumps(data))
+    time.sleep(1.1)
+    link.symlink_to(stub)  # repaired: only the link is newer than the last run
+    await maybe_run_cc_canary(config, engine, dispatcher, now=last + timedelta(hours=1, minutes=5))
+    assert len(calls.read_text().splitlines()) == 1
