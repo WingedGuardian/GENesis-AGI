@@ -235,7 +235,7 @@ async def test_two_concurrent_taps_grant_once(make, db):
     results = await asyncio.gather(
         registry.handle_tap(nonce, OWNER, message), registry.handle_tap(nonce, OWNER, message)
     )
-    assert sorted(results) == [False, True]
+    assert sorted(results) == [ap.GRANTED, ap.REFUSED]
     assert await task == ap.GRANTED
     assert (await _events(db)).count("approval_granted") == 1
 
@@ -445,7 +445,7 @@ async def test_a_grant_row_then_expiry_records_the_refusal(make, db):
     await asyncio.wait_for(entered.wait(), 2)
     assert await asyncio.wait_for(task, 2) == ap.EXPIRED
     release.set()
-    assert await tap is False
+    assert await tap == ap.REFUSED
     rows = list(reversed(await audit.list_recent(db, 100)))
     assert [r["event"] for r in rows] == [
         "approval_requested",
@@ -468,7 +468,7 @@ async def test_a_cancelled_requester_gets_no_grant(make, db):
     with pytest.raises(asyncio.CancelledError):
         await task
     release.set()
-    assert await tap is False
+    assert await tap == ap.REFUSED
     assert (await _events(db))[-1] == "approval_refused"
 
 
@@ -863,7 +863,7 @@ async def test_adapter_start_hands_the_registry_to_the_callback_handler(monkeypa
     monkeypatch.setattr(adapter_v2, "make_handlers_v2", capture)
     adapter = adapter_v2.TelegramAdapterV2(token="t", conversation_loop=MagicMock())
     registry = MagicMock(spec=PaymentApprovalRegistry)
-    registry.handle_tap = AsyncMock(return_value=False)
+    registry.handle_tap = AsyncMock(return_value=ap.REFUSED)
     adapter.payment_approvals = registry
     with pytest.raises(Stop):
         await adapter.start()
@@ -876,7 +876,7 @@ async def test_adapter_start_hands_the_registry_to_the_callback_handler(monkeypa
     )
     query.set_bot(bot)
     await captured["handlers"]["callback_query"](Update(update_id=1, callback_query=query), None)
-    registry.handle_tap.assert_awaited_once_with("n", OWNER, None)
+    registry.handle_tap.assert_awaited_once_with("n", OWNER, None, deny=False)
 
 
 async def test_start_telegram_attaches_the_bot_and_owner_after_start(monkeypatch):
@@ -978,3 +978,150 @@ def test_both_dashboard_filters_withhold_it(client, route):
         body = client.get(route).get_json()
     rows = body if isinstance(body, list) else body["pending_approvals"]
     assert [r["id"] for r in rows] == ["c"]
+
+
+# -- the relayed-action kind (payments/action.py): Deny, its text, its rows -------
+
+ACTION_FIELDS = {"Site": "shop.example (as the page shows it)", "Action": "click"}
+
+
+async def _action_request(registry, **kw):
+    return asyncio.create_task(registry.request(ACTION_FIELDS, kind=ap.ACTION, **kw))
+
+
+def test_the_card_text_and_button_are_unchanged():
+    """Golden: the card tap's text is byte-identical to before the action kind."""
+    assert ap.build_text(FIELDS) == (
+        "Payment approval\n"
+        "Merchant: example.test\n"
+        "Amount: 12.00 USD\n"
+        "Tap Approve to release the card for this payment, once."
+    )
+
+
+async def test_a_card_request_still_shows_only_approve(make, db):
+    registry, bot, _ctx = make()
+    task = asyncio.create_task(registry.request(FIELDS))
+    await _wait_recorded(registry)
+    assert [[b.text for b in row] for row in bot.sent[0].reply_markup.inline_keyboard] == [
+        ["Approve"]
+    ]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_the_action_text_has_its_own_header_and_footer():
+    assert ap.build_action_text(ACTION_FIELDS).splitlines() == [
+        "Purchase approval (relayed)",
+        "Site: shop.example (as the page shows it)",
+        "Action: click",
+        "Approve lets this one action go through, once. Deny refuses.",
+    ]
+
+
+async def test_an_action_approve_grants_with_action_rows_only(make, db):
+    registry, bot, ctx = make()
+    task = await _action_request(registry)
+    nonce = await _wait_recorded(registry)
+    sent = bot.sent[0]
+    assert sent.text.startswith("Purchase approval (relayed)\n")
+    buttons = sent.reply_markup.inline_keyboard[0]
+    assert [(b.text, b.callback_data) for b in buttons] == [
+        ("Approve", f"payapprove:{nonce}"),
+        ("Deny", f"paydeny:{nonce}"),
+    ]
+    answer = await _tap(ctx, bot, data=f"payapprove:{nonce}", message=_msg(sent, bot))
+    assert answer["text"] == "Approved"
+    assert await task == ap.GRANTED
+    assert await _events(db) == ["action_requested", "action_granted"]
+
+
+async def test_an_action_deny_declines_and_removes_the_buttons(make, db):
+    registry, bot, ctx = make()
+    task = await _action_request(registry)
+    nonce = await _wait_recorded(registry)
+    answer = await _tap(ctx, bot, data=f"paydeny:{nonce}", message=_msg(bot.sent[0], bot))
+    assert answer["text"] == "Declined"
+    assert answer.get("show_alert") is False
+    assert await task == ap.DENIED
+    assert bot.markup_edits, "the buttons are removed after a Deny"
+    rows = list(reversed(await audit.list_recent(db, 100)))
+    assert [r["event"] for r in rows] == ["action_requested", "action_denied"]
+    assert rows[-1]["detail"]["tapper"] == OWNER
+    # A nonce answers one tap of either kind.
+    second = await _tap(ctx, bot, data=f"payapprove:{nonce}", message=_msg(bot.sent[0], bot))
+    assert second["text"] == "Refused"
+
+
+@pytest.mark.parametrize(
+    "case", ["other_user", "other_chat", "other_message", "edited", "no_message"]
+)
+async def test_a_deny_that_fails_a_check_refuses(make, db, case):
+    """Deny passes the same _mismatch checks as Approve."""
+    registry, bot, ctx = make()
+    task = await _action_request(registry)
+    nonce = await _wait_recorded(registry)
+    sent = bot.sent[0]
+    user, message = OWNER, _msg(sent, bot)
+    if case == "other_user":
+        user = OTHER
+    elif case == "other_chat":
+        message = _msg(sent, bot, chat=Chat(id=OTHER, type=Chat.PRIVATE))
+    elif case == "other_message":
+        message = _msg(sent, bot, message_id=sent.message_id + 1)
+    elif case == "edited":
+        message = _msg(sent, bot, edit_date=datetime.now(UTC))
+    else:
+        message = None
+    answer = await _tap(ctx, bot, data=f"paydeny:{nonce}", user_id=user, message=message)
+    assert answer["text"] == "Refused"
+    assert await task == ap.REFUSED
+    assert not bot.markup_edits
+    assert await _events(db) == ["action_requested", "action_refused"]
+
+
+async def test_a_deny_on_a_card_nonce_refuses_the_release(make, db):
+    registry, bot, ctx = make()
+    task = asyncio.create_task(registry.request(FIELDS))
+    nonce = await _wait_recorded(registry)
+    answer = await _tap(ctx, bot, data=f"paydeny:{nonce}", message=_msg(bot.sent[0], bot))
+    assert answer["text"] == "Refused"
+    assert await task == ap.REFUSED
+    rows = list(reversed(await audit.list_recent(db, 100)))
+    assert [r["event"] for r in rows] == ["approval_requested", "approval_refused"]
+    assert rows[-1]["detail"]["reason"] == "deny on a card release"
+
+
+async def test_an_action_expiry_and_a_refused_send_write_action_rows(make, db):
+    registry, _bot, _ctx = make(timeout_s=0.05)
+    assert await registry.request(ACTION_FIELDS, kind=ap.ACTION) == ap.EXPIRED
+    failing, _b, _c = make(bot=FakeBot(fail=True))
+    assert await failing.request(ACTION_FIELDS, kind=ap.ACTION) == ap.REFUSED
+    assert await _events(db) == [
+        "action_requested",
+        "action_expired",
+        "action_requested",
+        "action_refused",
+    ]
+
+
+async def test_a_cancelled_action_request_leaves_its_closing_row_to_the_caller(make, db):
+    """The action manager cancelled it and writes the row with its own reason."""
+    registry, _bot, _ctx = make()
+    task = await _action_request(registry)
+    await _wait_recorded(registry)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _drained(registry)
+    assert await _events(db) == ["action_requested"]
+
+
+def test_ready_needs_an_audit_and_a_bot():
+    registry = PaymentApprovalRegistry()
+    assert not registry.ready()
+    registry.attach_audit(AsyncMock(return_value=True))
+    assert not registry.ready()
+    registry.attach_bot(FakeBot(), OWNER)
+    assert registry.ready()

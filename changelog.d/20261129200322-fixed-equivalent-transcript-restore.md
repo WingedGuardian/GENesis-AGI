@@ -1,1 +1,0 @@
-- Restore matching legacy and v2 transcript copies automatically when they contain identical bytes and target the same path.

@@ -82,6 +82,8 @@ EXPECTED_TABLES = [
     "reflex_diagnoses",  # reflex arc P0: Tier-0 diagnose session artifacts (PR2 writes)
     "reflex_verdicts",  # reflex arc P0: taste corpus — every human verdict, never pruned
     "ego_proposal_revisions",  # ego lifecycle PR-4: prior-value audit trail for versioned revision (dark)
+    "ego_continuous_windows",
+    "ego_continuous_turns",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
 ]
 
@@ -149,6 +151,7 @@ async def test_no_unexpected_tables(db):
         "user_contacts",
         "ego_directives",
         "ruling_candidates",
+        "ruling_verdicts",
         "tool_call_outcomes",
         "user_jobs",
         "user_job_runs",
@@ -183,6 +186,10 @@ async def test_no_unexpected_tables(db):
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
         "peer_outbox",  # retained collection and reply anchors
+        "resume_marks",  # /resume done-marker verdicts, one row per judged session
+        "learned_rules",  # rules learned from the owner's corrections
+        "learned_rule_evidence",  # the owner words each learned rule rests on
+        "learned_rules_history",  # one row per change to a learned rule
     }
     for table in tables:
         assert table in known, f"Unexpected table: {table}"

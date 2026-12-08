@@ -284,3 +284,65 @@ decisions:
       typed: argmax_advisory
       legacy: existing_llm_path
     owner: ego.session.realist
+
+  # --- owner rulings (memory spec Amendment A, PR 3a) --------------------
+  # The ruling judge reads one captured owner answer at a time: the question
+  # a session asked, its options, the option the owner chose and any typed
+  # text (secret-scrubbed). It decides what KIND of answer it was and what it
+  # is about. In 3a every answer is advisory (shadow): nothing binds until a
+  # hand-checked sample shows these questions answer well on real captures.
+  # A hosted model resolves to Typed mode, so none of these may threshold.
+  # Binding in 3b needs a cut on these scores; that happens only after a
+  # per-site calibration is fitted on owner-marked samples, when each site is
+  # promoted to `threshold` with its dead_band and tie_rule (never on raw
+  # Typed scores). If the provider call fails, the row simply waits for the
+  # next run; that is the caller's policy, not a fallback arm here.
+  ruling_kind:
+    type: choice
+    instructions: >-
+      The owner answered a question a coding session asked. What kind of
+      answer is it?
+    options:
+      standing: >-
+        a lasting rule or preference that should guide future work beyond
+        this task (how things are done, what is allowed, a design decision)
+      scoped: >-
+        a decision that holds for one piece of work: a particular pull
+        request, issue or plan, and lapses when that work is finished
+      approval: >-
+        a yes or no to one action right now, such as pushing, merging,
+        deploying, applying or spending; nothing beyond that action
+      procedural: >-
+        a choice with no lasting effect: picking what to do next, answering
+        a filler question, or stating which option to see
+    consumes: argmax
+    fallback:
+      typed: argmax_advisory
+      legacy: unjudged_row_waits
+    owner: memory.ruling_judge
+
+  # Asked once per PR or issue the answer names; `{work}` is filled in at call
+  # time (for example "pull request #123"), so an overlay may reword the
+  # question but must keep the placeholder. Only PRs and issues get the question: they are the scopes
+  # that close and lapse a ruling. 29% of anchored captures name two or more.
+  ruling_anchor:
+    type: noul
+    instructions: >-
+      Is the owner's answer about {work}, so that it stops mattering once
+      that work is closed?
+    consumes: ordering
+    fallback:
+      typed: rank_advisory
+      legacy: unjudged_row_waits
+    owner: memory.ruling_judge
+
+  ruling_session_only:
+    type: noul
+    instructions: >-
+      Does the owner's answer apply only within the current working session
+      and conversation, rather than to any later work?
+    consumes: ordering
+    fallback:
+      typed: rank_advisory
+      legacy: unjudged_row_waits
+    owner: memory.ruling_judge

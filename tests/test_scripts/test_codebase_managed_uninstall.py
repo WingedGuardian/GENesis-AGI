@@ -467,7 +467,18 @@ def owned_install(tmp_path):
     tools.mkdir()
     calls = home / "calls"
     systemctl = tools / "systemctl"
-    systemctl.write_text("""#!/usr/bin/python3
+    # This fixture has no ordinary active or enabled units. A shell fast path
+    # keeps their repeated queries cheap under the local test resource cap.
+    systemctl.write_text("""#!/bin/sh
+case "$1:$2" in
+    --user:is-active|--user:is-enabled)
+        printf '%s\\n' "$*" >> "$CALLS"
+        exit 1
+        ;;
+esac
+exec /usr/bin/python3 -S "$0.py" "$@"
+""")
+    systemctl.with_suffix(".py").write_text("""
 import os,sys
 from pathlib import Path
 args=sys.argv[1:]
@@ -477,15 +488,17 @@ if not action or action[0] not in actions:sys.exit("unadmitted systemctl action"
 with Path(os.environ["CALLS"]).open("a") as out:out.write(" ".join(args)+"\\n")
 if "list-units" in args:
  if os.environ.get("MANAGER_FAIL"):sys.exit(1)
- if os.environ.get("ORPHAN"):print("code-intel-012345abcdef-cbm-123.scope loaded active running worker")
+ if os.environ.get("ORPHAN") and any(a.startswith("code-intel-") for a in args):
+  print("code-intel-012345abcdef-cbm-123.scope loaded active running worker")
 elif "show" in args:
  values=dict(LoadState="not-found",ActiveState="inactive",MainPID="0",ControlGroup="",UnitFileState="")
  if os.environ.get("STOP_FAIL"):values["LoadState"]="loaded"
  if any(a.endswith((".slice",".scope")) for a in args):values.pop("MainPID")
  if any(a.endswith(".scope") for a in args):values["ActiveState"]=os.environ.get("ORPHAN_STATE","active")
- if "--value" not in args:
-  for i,a in enumerate(args):
-   if (a=="--property" or a=="-p") and args[i+1] in values:print(args[i+1]+"="+values[args[i+1]])
+ for i,a in enumerate(args):
+  if (a=="--property" or a=="-p") and args[i+1] in values:
+   name=args[i+1]
+   print(values[name] if "--value" in args else name+"="+values[name])
 elif "stop" in args and os.environ.get("STOP_FAIL"):sys.exit(1)
 """)
     systemctl.chmod(0o755)
@@ -755,6 +768,15 @@ def test_dry_run_does_not_enter_guard(owned_install):
             link = root / "default.target.wants" / unit
             link.symlink_to(path)
             artifacts.extend((path, link))
+    user_units = home / ".config/systemd/user"
+    timer = user_units / "genesis-transcript-analytics.timer"
+    service = user_units / "genesis-transcript-analytics.service"
+    for path in (timer, service):
+        path.write_text("preserved")
+    timer_link = user_units / "timers.target.wants" / timer.name
+    timer_link.parent.mkdir()
+    timer_link.symlink_to(timer)
+    artifacts.extend((timer, service, timer_link))
     identities = [(path.lstat().st_ino, path.read_bytes()) for path in artifacts]
     result = subprocess.run(
         ["/bin/bash", str(scripts / "uninstall.sh"), "--dry-run"],
@@ -765,7 +787,13 @@ def test_dry_run_does_not_enter_guard(owned_install):
     )
     assert result.returncode == 0
     assert (home / "genesis").is_dir()
-    assert "disable genesis-cbm" not in (home / "calls").read_text()
+    calls = (home / "calls").read_text()
+    assert "disable genesis-cbm" not in calls
+    assert not any(
+        "genesis-transcript-analytics." in line
+        and any(action in line.split() for action in ("stop", "disable"))
+        for line in calls.splitlines()
+    )
     assert [(path.lstat().st_ino, path.read_bytes()) for path in artifacts] == identities
     assert "LOCKS_HELD rm" not in (home / "calls").read_text()
     assert Path(env["FIXTURE_CRON"]).read_text().count("\n") == 3

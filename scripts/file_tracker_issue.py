@@ -47,6 +47,7 @@ a useful redacted description necessarily enables concrete disclosure harm.
 Usage:
     file_tracker_issue.py --title-file T --body-file B --area area:memory \\
         --difficulty "help wanted" [--dry-run]
+        [--validation-pr N --validation-client codex|claude-code]
     file_tracker_issue.py --comment-on 123 --body-file B [--dry-run]
 
 The certainty history above describes issue creation. Comment mode performs one
@@ -79,6 +80,9 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+
+VALIDATION_LABEL = "source:validation"
+VALIDATION_CLIENTS = {"codex": "Codex", "claude-code": "Claude Code"}
 
 # Mirrors of the fail-closed sets enforced server-side by
 # ``src/genesis/mcp/health/contributor_issue.py``. Duplicated deliberately —
@@ -459,6 +463,53 @@ def validate_labels(area: str, difficulty: str) -> list[str]:
     return [area, difficulty]
 
 
+def _with_attribution(draft: str, source: str) -> str:
+    """``draft`` with ``source`` inserted as its own paragraph after the summary.
+
+    The summary ends where ``premise_gate.summary_chars`` stops counting: the
+    first top-level heading ``premise_gate._heading_kind`` calls a form or
+    required section. Using that classifier, not a pattern of our own, keeps the
+    publisher and the shared gate agreeing on where the summary ends (formatted
+    headings, list or quote summaries, several paragraphs). Whether the draft
+    HAS a summary is ``premise_refusal``'s call, made on the draft before this
+    runs. With no such heading the attribution goes at the end. The separators
+    use the draft's own newline, so a CRLF or CR draft stays uniform.
+
+    Refuses when the parser is unavailable: the insertion point needs it, so
+    only a validator filing (the one caller) depends on it.
+    """
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import premise_gate  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 - reported as a refusal below
+        raise Refused(
+            f"cannot place the validator attribution ({type(exc).__name__}); run with the repository venv"
+        ) from exc
+    parsed = premise_gate._plan_doc._blocks(draft)
+    if parsed is None:
+        raise Refused(
+            "cannot place the validator attribution without markdown-it; run with the repository venv"
+        )
+    _, offset, tokens = parsed
+    newline = next((nl for nl in ("\r\n", "\r", "\n") if nl in draft), "\n")
+    # Same line split as plan_doc._blocks, with each line keeping its ending.
+    lines = re.split(r"(?<=\n)|(?<=\r)(?!\n)", draft)
+    at = len(lines)
+    for i, tok in enumerate(tokens):
+        kind = premise_gate._heading_kind(tokens, i)
+        if kind and kind[1] in ("form", "required") and tok.map:
+            at = offset + tok.map[0]
+            break
+    seam = f"{newline}{newline}{source}{newline}{newline}"
+    prepared = "".join(lines[:at]) + seam + "".join(lines[at:])
+    # The posted body is the scanned draft plus one fixed sentence, nothing else.
+    if prepared.replace(seam, "", 1) != draft:
+        raise Refused("internal error: the validator attribution changed the draft")
+    return prepared
+
+
 def _lock_path(slug: str) -> Path:
     """Per-tracker lock file, at a path that is STABLE across sessions.
 
@@ -548,7 +599,7 @@ def _reconcile_uncertain_create(slug: str, title: str, cause: str, run: Runner) 
     )
 
 
-def privacy_scan(title: str, body: str) -> list[str]:
+def privacy_scan(title: str, body: str, *, attribution: str = "") -> list[str]:
     """Scan the issue text for things that must never reach a public tracker.
 
     Returns the WARN-level messages (for display) and raises :class:`Refused`
@@ -613,7 +664,10 @@ def privacy_scan(title: str, body: str) -> list[str]:
     # rather than answering it.
     blocking: list[tuple[str, object]] = []
     surfaced: list[tuple[str, object]] = []
-    for where, text in (("title", title), ("body", body)):
+    fields = [("title", title), ("body", body)]
+    if attribution:
+        fields.append(("attribution", attribution))
+    for where, text in fields:
         result = scan_prose(text)
         blocking += [(where, f) for f in result.blocking()]
         surfaced += [(where, f) for f in result.findings]
@@ -1048,14 +1102,23 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         "--difficulty", help=f"one of: {', '.join(sorted(DIFFICULTY_LABELS))}"
     )
     ap.add_argument("--comment-on", type=int, help="positive issue or PR number for a scanned timeline comment")
+    ap.add_argument("--validation-pr", type=int, help="merged PR that the filing verifies")
+    ap.add_argument("--validation-client", choices=VALIDATION_CLIENTS, help="client that measured the finding")
     ap.add_argument("--dry-run", action="store_true", help="run every check, post nothing")
     args = ap.parse_args(argv)
+    validation = (args.validation_pr, args.validation_client)
     if args.comment_on is not None:
-        if args.comment_on <= 0 or any(value is not None for value in (args.title_file, args.area, args.difficulty)):
-            ap.error("--comment-on requires a positive number and cannot use --title-file, --area or --difficulty")
+        if args.comment_on <= 0 or any(
+            value is not None for value in (args.title_file, args.area, args.difficulty, *validation)
+        ):
+            ap.error("--comment-on requires a positive number and accepts only comment options")
         return _comment_main(args, run)
     if any(value is None for value in (args.title_file, args.area, args.difficulty)):
         ap.error("issue creation requires --title-file, --area and --difficulty")
+    if (None in validation and validation != (None, None)) or (
+        args.validation_pr is not None and args.validation_pr <= 0
+    ):
+        ap.error("validator filing requires a positive --validation-pr and --validation-client")
 
     posted: str | None = None
     snapshot_dir: str | None = None
@@ -1071,7 +1134,7 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
             # ONE read of the body, kept as bytes. These exact bytes are what
             # gets scanned AND what gets posted — see the snapshot below.
             body_bytes = Path(args.body_file).read_bytes()
-            body = body_bytes.decode("utf-8").strip()
+            body = body_bytes.decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             # Unreadable or non-UTF-8 drafts are a "nothing was posted" outcome,
             # so they belong on exit 2 with everything else that refused — not on
@@ -1089,7 +1152,7 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
             ) from exc
         if not title:
             raise Refused("title file is empty")
-        if not body:
+        if not body.strip():
             raise Refused("body file is empty")
         if len(title) > 256:
             raise Refused(
@@ -1099,15 +1162,30 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         if "\n" in title or "\r" in title:
             raise Refused("title contains a newline — GitHub's handling of that is unverified")
 
+        labels = validate_labels(args.area, args.difficulty)
+        source = ""
+        if args.validation_pr is not None:
+            client = VALIDATION_CLIENTS[args.validation_client]
+            source = f"Found by {client} during post-merge validation of #{args.validation_pr}."
+
         # BEFORE the lock and before any network call. A refusal here must cost
         # nothing and leave no trace on the tracker; running it after
         # resolve_tracker would spend API calls to learn where not to post.
-        for warning in privacy_scan(title, body):
+        # The draft and the attribution are scanned as separate fields, so a
+        # finding's line number is native to the text the author wrote.
+        for warning in privacy_scan(title, body, attribution=source):
             _warn(f"privacy scan: {warning}")
         # After the privacy scan, so a leak is still the refusal reported first.
+        # The DRAFT is judged, before the attribution is inserted: it sits ahead
+        # of the first section heading, so judging the prepared body would count
+        # it toward the summary floor (#5275: the summary must stand alone).
         refusal = premise_refusal(body)
         if refusal:
             raise Refused("the body is not ready to file:\n" + refusal)
+        if source:
+            body = _with_attribution(body, source)
+            body_bytes = body.encode("utf-8")
+            labels.append(VALIDATION_LABEL)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.
@@ -1129,7 +1207,6 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
                 "Check that ~/tmp is writable."
             ) from exc
 
-        labels = validate_labels(args.area, args.difficulty)
         slug = resolve_tracker(run)
         perm = check_permission(slug, run)
 

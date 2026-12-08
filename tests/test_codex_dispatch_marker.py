@@ -52,6 +52,8 @@ ALLOWED = {
     "sentinel/codex_mcp_stop.py": 6,
     # The infra:codex_mcp_held alert text names the app-server it measures.
     "mcp/health/errors.py": 1,
+    # The done-marker's veto regex recognises a session waiting on a Codex review.
+    "cc/resume_marker/vetoes.py": 1,
 }
 # The event shape includes its positional metadata. Keyword details remain
 # subject to the scanner and may evolve independently.

@@ -6,6 +6,8 @@
 #   pause          — pause guardian checks
 #   resume         — resume guardian checks
 #   status         — get current guardian state
+#   canary-status  — read-only: the CC auth canary's last result plus the times
+#                    of the guardian deploy, CC binary and token (never runs it)
 #   reset-state    — reset stuck state machine to healthy
 #   version        — report CC, code, and Node versions
 #   update         — pull latest code + self-update gateway script
@@ -37,6 +39,8 @@
 #   provision-grow-disk <disk> <GiB> — EXECUTE a pre-approved VM disk grow +
 #                     absorb (execute-only: NO Telegram gate; caller approves)
 #   provision-grow-memory <MiB>      — EXECUTE a pre-approved VM memory grow
+#   provision-disk-limits <disk> <k=v,...> — EXECUTE a pre-approved IO limit
+#                     change on one VM disk (only the named keys change)
 #   provision-vzdump          — EXECUTE a pre-approved backup START (two-phase:
 #                     launches vzdump, ledgers at start, returns the UPID)
 #   provision-vzdump-status [UPID]   — verify probe for a started backup (no
@@ -154,6 +158,78 @@ case "${SSH_ORIGINAL_COMMAND:-}" in
         ;;
     status)
         cat "$STATE_DIR/state.json" 2>/dev/null || echo '{"current_state": "unknown"}'
+        ;;
+    canary-status)
+        # Read-only: the recovery brain's CC auth canary (cc_canary.json, written by
+        # the guardian's check tick) and the times of the changes that can break CC
+        # auth: the guardian's own deployed_at; the newest ctime over every symlink
+        # hop of the binary the canary recorded running, and its resolved target (so
+        # a relinked or upgraded binary counts, and an unrecorded or vanished one is
+        # null, never this PATH's `claude`) and that path's file identity now (so a
+        # symlinked directory or a renamed version directory counts); and the
+        # synced token file's ctime and
+        # presence (stat only, never read). A caller judges the canary fresh only if
+        # it ran after all of them. Never runs the canary.
+        # System python3 in isolated mode (-I: no cwd or PYTHON* on sys.path), like
+        # `version`, so no venv and no source-skew guard; regular files under 64 KiB
+        # only, so a FIFO or a huge file cannot hang or bloat it; a missing,
+        # malformed or non-finite file reads as null and the output is always one
+        # strict JSON object. STATE_DIR comes in through the environment.
+        GENESIS_SD="$STATE_DIR" timeout 10 python3 -I -c 'import datetime,json,os,stat
+sd=os.environ["GENESIS_SD"]
+def load(n):
+    p=os.path.join(sd,n)
+    try:
+        st=os.stat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size>65536:
+            return None
+        with open(p) as f:
+            d=json.load(f)
+        return d if isinstance(d,dict) else None
+    except Exception:
+        return None
+def iso(t):
+    return datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat()
+def ctime(p):
+    try:
+        return iso(os.stat(p).st_ctime) if p else None
+    except Exception:
+        return None
+def chain(p):
+    try:
+        if not isinstance(p,str) or not os.path.isabs(p):
+            return None
+        ts=[os.stat(p).st_ctime]
+        for _ in range(40):
+            st=os.lstat(p); ts.append(st.st_ctime)
+            if not stat.S_ISLNK(st.st_mode):
+                return iso(max(ts))
+            p=os.path.join(os.path.dirname(p),os.readlink(p))
+        return None
+    except Exception:
+        return None
+def ident(p):
+    try:
+        if not isinstance(p,str) or not os.path.isabs(p):
+            return None
+        st=os.stat(p)
+        return [os.path.realpath(p),st.st_dev,st.st_ino]
+    except Exception:
+        return None
+c=load("cc_canary.json"); d=load("deploy_state.json") or {}
+at=d.get("deployed_at")
+tok=os.path.join(sd,"shared","guardian","cc_oauth_token.env")
+out={"ok":True,"action":"canary-status","canary":c,
+ "guardian_deployed_at":at if isinstance(at,str) else None,
+ "cc_binary_changed_at":chain(c.get("cc_binary") if c else None),
+ "cc_binary_id":ident(c.get("cc_binary") if c else None),
+ "cc_token_changed_at":ctime(tok),
+ "cc_token_present":os.path.isfile(tok)}
+try:
+    print(json.dumps(out,allow_nan=False))
+except ValueError:
+    out["canary"]=None
+    print(json.dumps(out))'
         ;;
     paused)
         # Read-only: report whether an UNEXPIRED gateway pause is currently active,
@@ -1233,6 +1309,40 @@ PYEOF
         GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
         GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
             timeout 600 "$VENV_PY" -m genesis.guardian --provision-grow-disk "$DISK" "$GIB"
+        ;;
+    provision-disk-limits\ *)
+        # EXECUTE-ONLY (see provision-grow-disk). Sets the named IO limit keys on
+        # one VM disk (#5161): fresh re-check + rate cap + ledger row + ONE
+        # config PUT bound to the read's digest + re-read. Whole-string bash
+        # regex over the untrusted SSH_ORIGINAL_COMMAND: "<disk> <key=value,...>"
+        # with only the settable keys (no bps/bps_rd/bps_wr). The value pattern
+        # is disk_limits.VALUE_RE verbatim; a test holds the two equal.
+        ARGS="${SSH_ORIGINAL_COMMAND#provision-disk-limits }"
+        LIMIT_KEY='(iops|iops_max|iops_max_length|iops_rd|iops_rd_max|iops_rd_max_length|iops_wr|iops_wr_max|iops_wr_max_length|mbps|mbps_max|mbps_rd|mbps_rd_max|mbps_wr|mbps_wr_max|bps_max_length|bps_rd_max_length|bps_wr_max_length)'
+        LIMIT_VALUE='[0-9]{1,9}(\.[0-9]{1,3})?'
+        PROV_LIMITS_RE="^(scsi|virtio|sata|ide)[0-9]{1,2} ${LIMIT_KEY}=${LIMIT_VALUE}(,${LIMIT_KEY}=${LIMIT_VALUE}){0,17}\$"
+        if [[ ! "$ARGS" =~ $PROV_LIMITS_RE ]]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "invalid args (expected <disk> <key=value,...>)"}' >&2
+            exit 1
+        fi
+        DISK="${ARGS%% *}"
+        LIMITS="${ARGS#* }"
+        INSTALL_DIR="${HOME}/.local/share/genesis-guardian"
+        VENV_PY="$INSTALL_DIR/.venv/bin/python"
+        if [ ! -x "$VENV_PY" ]; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian venv not found"}' >&2
+            exit 1
+        fi
+        # Skew guard (see test-alert): an old src tree has no --provision-disk-limits
+        # branch, and the flag would fall through main()'s if-chain into run_check().
+        if ! grep -q -- '--provision-disk-limits' "$INSTALL_DIR/src/genesis/guardian/__main__.py" 2>/dev/null; then
+            echo '{"ok": false, "action": "set_disk_limits", "outcome": "refused", "error": "guardian src predates provision-disk-limits; run update to redeploy"}' >&2
+            exit 1
+        fi
+        PYTHONPATH="$INSTALL_DIR/src" \
+        GUARDIAN_CONFIG="$INSTALL_DIR/config/guardian.yaml" \
+        GUARDIAN_SECRETS="$INSTALL_DIR/secrets.env" \
+            timeout 600 "$VENV_PY" -m genesis.guardian --provision-disk-limits "$DISK" "$LIMITS"
         ;;
     provision-grow-memory\ *)
         # EXECUTE-ONLY (see provision-grow-disk). Grows configured VM memory;

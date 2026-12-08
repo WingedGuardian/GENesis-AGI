@@ -237,3 +237,24 @@ def resolve_window(config) -> DeletionWindow:
         return DeletionWindow(None, None, UTC, "UTC")
     tz, tz_name, source = _resolve_tz(getattr(snaps, "deletion_window_timezone", ""))
     return DeletionWindow(bounds[0], bounds[1], tz, tz_name, source)
+
+
+def still_open(config, window: DeletionWindow, now: datetime) -> bool:
+    """Whether a routine delete may start at ``now``: the pass's ``window``
+    AND the window as it resolves at this moment both contain it.
+
+    A pass resolves its window once, but the host clock's zone can move under
+    it (the gateway's set-timezone verb), so the pass's copy alone can judge
+    an old zone. Requiring both means a move can only withhold a delete, never
+    grant one. Never raises: a re-resolve that fails withholds the delete,
+    toward LESS deletion authority, as resolve_window does.
+    """
+    if not window.contains(now):
+        return False
+    try:
+        return resolve_window(config).contains(now)
+    except Exception:
+        logger.warning(
+            "could not re-resolve the deletion window — withholding the delete", exc_info=True
+        )
+        return False

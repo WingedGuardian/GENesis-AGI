@@ -143,8 +143,12 @@ class OutreachRecoveryWorker:
                 email_subject=payload.get("email_subject"),
                 context="",  # Original context not stored — delivery is pre-formatted
                 salience_score=0.9,
+                # Signals whose delivery depends on them survive the retry: the
+                # morning report's date dedup, and a skill proposal's Activity
+                # topic (#5287). Every other retry reads as deferred_retry.
                 signal_type=(
-                    "morning_report" if payload.get("signal_type") == "morning_report"
+                    payload.get("signal_type")
+                    if payload.get("signal_type") in ("morning_report", "skill_proposal")
                     else "deferred_retry"
                 ),
                 channel=payload.get("channel"),
@@ -154,9 +158,10 @@ class OutreachRecoveryWorker:
                 target_thread_id=payload.get("target_thread_id"),
                 # A failed RETRY must not defer a fresh row: this row is still
                 # open (reset_to_pending on failure), so a second row would be
-                # its own shadow — different signal_type ("deferred_retry" vs
-                # the original), so _defer's has_open dedup cannot see the
-                # original and BOTH deliver on recovery (issue #1781's class).
+                # its own shadow — for most signals the retry's signal_type
+                # ("deferred_retry") differs from the original, so _defer's
+                # has_open dedup cannot see the original and BOTH deliver on
+                # recovery (issue #1781's class).
                 defer_retry=False,
             )
             content = payload.get("content", "")

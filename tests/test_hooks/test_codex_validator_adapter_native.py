@@ -48,7 +48,7 @@ def test_native_adapter_controls_sink(tmp_path, monkeypatch, native_binaries, cl
     monkeypatch.syspath_prepend(str(ROOT / "scripts/hooks"))
     definition = private_module("native_adapter_definition", ROOT / "scripts/hooks/codex_validator_adapter.py")
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.166.0"}
+    assert set(versions.values()) == {"codex-cli 0.173.0"}
     binary, app = binaries[client], binaries["app"]
     version = versions[client]
     runtime = source_copy(tmp_path)

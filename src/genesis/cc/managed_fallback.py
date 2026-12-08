@@ -107,6 +107,11 @@ async def select_provider(runner, request, sid, invocation):
             if not peer_availability.is_provider_refusal(exc):
                 raise
             attempt["outcome"] = "refused"
+            if name == home:
+                # The exception is gone by the time record_managed_outcome reports
+                # the fallback, so keep why home refused on its receipt (#5286).
+                detail = fallback_recovery.refusal_detail(exc)
+                attempt.update({key: value for key, value in detail.items() if value})
             await _observe_home(runner, home, name, exc)
             if name != home:
                 await asyncio.to_thread(peer_availability.note_failure, name, exc)
@@ -247,19 +252,27 @@ async def record_managed_outcome(runner, sid, result):
         last = meta["provider_attempts"][-1]
         await record_fallback(db, selected, result.model_used or last["model"], success=success)
         # Keep this transition on the runtime loop, as recovery does.
-        if (
-            success
-            and selected != meta["home_provider"]
-            and fallback_state.enter(meta["home_provider"], selected, "rate_limit")
-        ):
-            await fallback_recovery.fire_fallback_alert(
-                topic="cc_fallback_switch",
-                context=(
-                    "<b>Fallback</b>\n\nA managed task completed using "
-                    f"<b>{escape(selected)}</b> while "
-                    f"<b>{escape(meta['home_provider'])}</b> was unavailable. "
-                    "Genesis checks the home provider again for each new task."
-                ),
-            )
+        home = meta["home_provider"]
+        if success and selected != home:
+            # The home attempt's stored cause; a receipt written before #5286
+            # carries none and reads as "unknown".
+            refused = next((a for a in meta["provider_attempts"] if a.get("provider") == home), {})
+            detail = {
+                "cause": refused.get("cause") or "unknown",
+                "limit_kind": refused.get("limit_kind") or "unknown",
+                "reset_at": refused.get("reset_at"),
+            }
+            if fallback_state.enter(home, selected, detail["cause"]):
+                await fallback_recovery.note_fallback_entered(home, selected, detail)
+                await fallback_recovery.fire_fallback_alert(
+                    topic="cc_fallback_switch",
+                    context=(
+                        "<b>Fallback</b>\n\nA managed task completed using "
+                        f"<b>{escape(selected)}</b> because "
+                        f"<b>{escape(home)}</b> {fallback_recovery.cause_phrase(detail['cause'])}"
+                        f"{escape(fallback_recovery.reset_suffix(detail['reset_at']))}. "
+                        "Genesis checks the home provider again for each new task."
+                    ),
+                )
     except Exception:
         pass  # Classified, committed receipts do not depend on diagnostics.

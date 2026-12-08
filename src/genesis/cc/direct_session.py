@@ -31,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from genesis.caller_context import OWNER_RELAY_ENV
+from genesis.caller_context import OWNER_RELAY_ENV, RELAY_PEER_ENV
 from genesis.cc import final_status, rate_limit_park, roster
 from genesis.cc.exceptions import CCMemoryPressureError, CCQuotaExhaustedError, CCRateLimitError
 from genesis.cc.session_config import _USER_SCOPED_MCP_WILDCARDS
@@ -337,6 +337,7 @@ _NO_OUTREACH_QUEUE_CONTROL = [
 _NO_PROVISIONING = [
     "mcp__genesis-outreach__provision_grow",
     "mcp__genesis-outreach__provision_vzdump",
+    "mcp__genesis-outreach__provision_disk_io_limits",
 ]
 
 # Cold-marketing tools. marketing_send resolves its recipient in-code from the
@@ -903,12 +904,21 @@ class DirectSessionRequest:
     # Answers a same-owner peer holding owner_relay: the browser tools refuse
     # purchase-like controls. Managed and same-owner only.
     owner_relay: bool = False
+    # The relaying peer's id (peers.registry.identifier), shown on the purchase
+    # tap. Only with owner_relay.
+    relay_peer: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.owner_relay) is not bool or self.owner_relay and (
             not self.managed or self.contained_peer
         ):
             raise ValueError("Invalid owner relay request")
+        if self.relay_peer is not None:
+            from genesis.peers.registry import identifier
+
+            if not self.owner_relay:
+                raise ValueError("Invalid owner relay request")
+            identifier(self.relay_peer)
         if type(self.contained_peer) is not bool or self.contained_peer and (
             not self.managed or self.profile != "observe" or self.skills
             or self.planning_instruction or not isinstance(self.system_prompt, str)
@@ -1041,7 +1051,8 @@ class DirectSessionRunner:
         # and drains them before cancelling sessions, while the DB is open.
         self._admissions: set[asyncio.Task] = set()
         # Peer identity work shares this runner-wide budget across HTTP services.
-        self._peer_admissions: dict[str, tuple[str, str, asyncio.Task]] = {}
+        # receipt id -> (peer_id, trust mode:digest, admission task, inReplyTo or None)
+        self._peer_admissions: dict[str, tuple[str, str, asyncio.Task, str | None]] = {}
         self._closing = False
         # Managed sessions whose runner slot is held through finalization.
         self._managed_slots: set[str] = set()
@@ -2184,7 +2195,12 @@ class DirectSessionRunner:
             caller_tag=f"direct_session.{request.profile}",
             # Read by the browser tools through caller_context; stdio MCP
             # servers inherit the session's environment.
-            env_overrides={OWNER_RELAY_ENV: "1"} if request.owner_relay else None,
+            env_overrides=(
+                {OWNER_RELAY_ENV: "1"}
+                | ({RELAY_PEER_ENV: request.relay_peer} if request.relay_peer else {})
+                if request.owner_relay
+                else None
+            ),
             **routing,
         )
 

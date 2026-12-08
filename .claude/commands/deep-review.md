@@ -43,10 +43,12 @@ this command does not tell you to wait for a review it never triggers.
 Use the Agent tool. Do NOT self-review — a self-review is anchored to your own blind spots,
 which is exactly what lets Round-1 bugs through.
 
-**Name the branch or worktree in each reviewer's prompt.** `gh pr create` is refused until a
-finished reviewer is tied to the branch, and when this session runs from another directory the
-prompt is the only thing that ties it (build-session, "a PR opens only after an independent
-review"). Naming them anchors nothing: it says where the diff is, not what to think of it.
+**Name this branch's worktree path FIRST in each reviewer's prompt.** `gh pr create` is refused
+until a finished reviewer is tied to the branch, and the prompt is read before the session's
+branch: a review whose first worktree path is another worktree, or whose prompt names no path
+and only another branch, does not count for this one (build-session, "a PR opens only after an
+independent review"). Naming them anchors nothing: it says where the diff is, not what to
+think of it.
 
 - **`genesis-architect`** over the full diff — follow its protocol
   (`.claude/agents/genesis-architect.md`): scope-drift check first, then the **premise check**

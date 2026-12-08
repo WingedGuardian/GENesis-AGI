@@ -31,6 +31,10 @@ class RepositoryBusy(BlockingIOError):
     """The canonical repository lock is held by another writer."""
 
 
+class SettlementBusy(RuntimeError):
+    """The launched owner's reconciliation or apply met queue contention."""
+
+
 @contextmanager
 def repository_lock(modules, context):
     """Take the existing freeze namespace on fd9; never replace or fall back."""
@@ -267,8 +271,13 @@ def execute_runtime(bound, modules, *, actual_owner):
     owner = modules['owner'].PhysicalOwner(modules, context, reserved, probe, manager)
     if owner.run(bound) is None:
         return None  # Retained native completion can coexist with open control.
-    queue.reconcile_native()
-    state = queue.apply_native(context)
+    try:
+        queue.reconcile_native()
+        state = queue.apply_native(context)
+    except (OSError, sqlite3.Error) as error:
+        if queue._queue_busy(error):
+            raise SettlementBusy("native settlement deferred by queue contention") from error
+        raise
     return state if state in ('consumed', 'pending', 'failed') else None
 
 
@@ -297,6 +306,8 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
                 return 76
             queue._write_machine([('1', 'native-outcome', context['hash'], context['provider'], raw_context, state)])
             return 0
+    except (RepositoryBusy, SettlementBusy):
+        return queue.BUSY_STATUS
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print('code-intel: initial owner failed: ' + type(error).__name__, file=sys.stderr)
         return 76

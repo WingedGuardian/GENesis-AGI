@@ -2120,7 +2120,14 @@ def test_a_subagent_command_off_the_read_list_is_denied(
     rc, out, err = _run_at(monkeypatch, capsys, command, repo, _SUBAGENT)
     assert rc == 2, (command, rc, out, err)
     assert not out.strip(), out
-    assert "only the main session publishes" in err, (command, err)
+    # A gated operation a launcher carries (`submodule foreach`, `rebase -x`, a git
+    # alias) is refused first by the carried-launcher rule (#2997), in every
+    # session; anything else reaches the subagent rule.
+    segs, _ = gpg.analyze_checked(command)
+    if any(s.carried_by and s.exe in ("git", "gh") for s in segs):
+        assert "where the push and merge gates cannot check it" in err, (command, err)
+    else:
+        assert "only the main session publishes" in err, (command, err)
 
 
 @pytest.mark.parametrize("command", _PROGRAM_IS_AN_EXPANSION)

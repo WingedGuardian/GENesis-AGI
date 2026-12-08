@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
@@ -38,7 +39,7 @@ from genesis.guardian.alert.telegram import (
 )
 from genesis.guardian.collector import collect_diagnostics
 from genesis.guardian.config import GuardianConfig, load_config, load_secrets
-from genesis.guardian.deletion_window import resolve_window
+from genesis.guardian.deletion_window import resolve_window, still_open
 from genesis.guardian.diagnosis import DiagnosisEngine
 from genesis.guardian.diagnosis_writer import write_diagnosis_result
 from genesis.guardian.dialogue import DialogueStatus, build_request, send_dialogue
@@ -940,7 +941,10 @@ def _routine_delete_guard(config, snapshots, window):
         failed = isinstance(getattr(snapshots, "last_delete_error", None), str)
         stopped = stopped or (failed and not stuck)
         now = datetime.now(UTC)
-        if stopped or (not pressure and not window.contains(now)):
+        # Each boundary re-resolves the window too (still_open): the host
+        # clock's zone can move mid-pass, and the pass's copy would judge the
+        # old one.
+        if stopped or (not pressure and not still_open(config, window, now)):
             return False
         if (pressure or not stuck) and not settled(config, now):
             return False
@@ -949,7 +953,7 @@ def _routine_delete_guard(config, snapshots, window):
             return False
         started = True
         # The stamp itself can block on storage. Do not reuse its start time.
-        return pressure or window.contains(datetime.now(UTC))
+        return pressure or still_open(config, window, datetime.now(UTC))
 
     return allowed
 
@@ -2139,14 +2143,17 @@ class _LastMoment:
     stands reads its failed probes again first: a fast failure is as old as
     the slowest probe and the pause check after it (#5182)."""
 
-    def __init__(self, config, since: str | None = None) -> None:
+    def __init__(
+        self, config, since: str | None = None, clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._config, self._since = config, since
+        self._clock = clock or (lambda: datetime.now(UTC))
         self.verdict, self.snapshot = "stands", None
 
     def _expired(self) -> bool:
         if self._since is None:
             return False
-        now = datetime.now(UTC)
+        now = self._clock()
         given = _usable(self._since, now)
         return given is None or (now - given).total_seconds() > _KEPT_APPROVAL_MAX_S
 
@@ -2156,13 +2163,20 @@ class _LastMoment:
             return self.verdict
         self.verdict, self.snapshot = await _approval_verdict(self._config)
         if self.verdict == "stands":
-            self.snapshot = await reread_failed(self._config, self.snapshot)
-            if self.snapshot.all_alive:
+            # The re-read and the pause read together, so the verdict rests on
+            # observations from one window: read one after the other, health
+            # could return during the second, or a pause start during the first.
+            # What remains is the gap between the faster read ending and the
+            # slower one. Both reads catch Exception themselves, so gather never
+            # leaves one running after the other raises.
+            self.snapshot, pause = await asyncio.gather(
+                reread_failed(self._config, self.snapshot), check_pause_state(self._config),
+            )
+            self.snapshot.pause_state = pause
+            if _stood_down(self._config, self.snapshot):  # _approval_verdict's order
+                self.verdict = "stood_down"
+            elif self.snapshot.all_alive:
                 self.verdict = "recovered"
-            else:  # the re-read took time: the stand-downs again, as fresh as before it
-                self.snapshot.pause_state = await check_pause_state(self._config)
-                if _stood_down(self._config, self.snapshot):
-                    self.verdict = "stood_down"
         if self.verdict == "stands" and self._expired():  # the health read takes time
             self.verdict = "expired"
         return self.verdict
@@ -2192,16 +2206,18 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
         )
         return False
     channel = _find_telegram_channel(dispatcher)
-    body = (
+    base = (
         f"incus reports the container {status or 'in an unknown state'} (not stopped), and "
         "update.lock cannot be read: the Guardian cannot tell whether a deploy is running. "
         + (f"{hint} " if hint else "")
         + "A restart during a deploy is healed by the boot repair, where one is installed "
-        "(#3492). Reply APPROVE "
-        "(within about 1 h) to restart the container; DENY, or no reply, keeps waiting, "
-        "and the Guardian asks again in 2 h."
+        "(#3492)."
     )
-    plain = body.split(" Reply APPROVE")[0] + (
+    body = base + (
+        " Tap Approve (or reply APPROVE) within about 1 h to restart the container; "
+        "Deny, or no answer, keeps waiting, and the Guardian asks again in 2 h."
+    )
+    plain = base + (
         " The approval prompt could not be sent; the Guardian keeps waiting and tries again."
         if channel is not None
         else " No Telegram channel can read an approval reply; the Guardian keeps waiting."
@@ -2309,7 +2325,7 @@ def _find_telegram_channel(
     """Locate the TelegramAlertChannel held by the dispatcher, if any.
 
     The dispatcher owns its channel list (`_channels`). The keyword-approval
-    gate needs the Telegram channel directly to send a reply-target prompt and
+    gate needs the Telegram channel directly to send a button prompt and
     long-poll getUpdates for the reply. Returns None when no Telegram channel
     is configured (alerts-only / journal-only mode).
     """
@@ -2341,17 +2357,38 @@ async def _wait_for_gate_keyword(
     gate_label: str,
     deadline_s: float | None = None,
 ) -> str | None:
-    """Block until the user replies APPROVE/DENY to the gate message.
+    """Block until the user taps Approve/Deny on the gate message (or replies
+    APPROVE/DENY to it), then remove its buttons.
 
     Self-cancels (returns "__RECOVERED__") if health returns on its own while
     waiting — no fixed timeout. Returns "APPROVE", "DENY", or "__RECOVERED__".
 
     On each loop iteration:
       1. Re-check health — if recovered, the caller stands down (no action).
-      2. Long-poll getUpdates for an APPROVE/DENY reply to gate_msg_id.
+      2. Long-poll getUpdates for a tap on, or a reply to, gate_msg_id.
       3. On 409 Conflict, count it; after N consecutive, alert that the main
          bot appears alive (can't confirm Genesis is down), then back off.
     """
+    try:
+        return await _gate_wait_loop(
+            config, sm, dispatcher, telegram_channel, gate_msg_id, gate_label, deadline_s,
+        )
+    finally:
+        # The buttons go once the wait ends, however it ends (an answer, the
+        # deadline, Genesis recovering on its own), so no tap is left that
+        # nothing will read.
+        await telegram_channel.close_gate(gate_msg_id)
+
+
+async def _gate_wait_loop(
+    config: GuardianConfig,
+    sm: ConfirmationStateMachine,
+    dispatcher: AlertDispatcher,
+    telegram_channel: TelegramAlertChannel,
+    gate_msg_id: int,
+    gate_label: str,
+    deadline_s: float | None,
+) -> str | None:
     keywords = frozenset({"APPROVE", "DENY"})
     end = asyncio.get_running_loop().time() + (deadline_s or 0.0)
     consecutive_conflicts = 0
@@ -2383,7 +2420,7 @@ async def _wait_for_gate_keyword(
                     severity=AlertSeverity.WARNING,
                     title="Cannot confirm main bot is down (getUpdates conflict)",
                     body=(
-                        "Guardian is trying to read your APPROVE/DENY reply, but "
+                        "Guardian is trying to read your Approve/Deny answer, but "
                         "the main Genesis Telegram bot is actively polling the "
                         "same token — which means it may still be alive. Manual "
                         "check needed: verify whether Genesis is actually down "
@@ -2419,7 +2456,7 @@ async def _wait_for_gate_keyword(
 _GATE2_LIMIT = 4096
 _SNAPSHOT_WARNING = (
     "Snapshot rollback also restores saved peer permissions, jobs and consent. "
-    "APPROVE explicitly reauthorizes those saved peers."
+    "Approving explicitly reauthorizes those saved peers."
 )
 
 
@@ -2432,7 +2469,7 @@ def _gate2_text(diagnosis: object, snapshot: bool) -> str:
     warning = f"{_SNAPSHOT_WARNING}\n\n" if snapshot else ""
     rest = (
         f" ({diagnosis.confidence_pct}%).\nProposed: {action}.\n\n{identity}{warning}"
-        "Reply APPROVE to execute, or DENY."
+        "Tap Approve to execute, or Deny (or reply APPROVE or DENY)."
     )
     room = _GATE2_LIMIT - _utf16_units("Diagnosed: " + rest + " … (cut)")
     cause = _cut(diagnosis.likely_cause, max(room, 0))
@@ -2440,7 +2477,7 @@ def _gate2_text(diagnosis: object, snapshot: bool) -> str:
         f"Diagnosed: {html_escape(cause)} ({diagnosis.confidence_pct}%).\n"
         f"Proposed: <b>{html_escape(action)}</b>.\n\n{html_escape(identity)}"
         + (f"<b>{_SNAPSHOT_WARNING}</b>\n\n" if snapshot else "")
-        + "<b>Reply</b> APPROVE to execute, or DENY."
+        + "<b>Tap Approve</b> to execute, or Deny (or reply APPROVE or DENY)."
     )
 
 
@@ -2451,7 +2488,7 @@ async def _execute_recovery_with_approval(
     recovery_engine: RecoveryEngine,
     diagnosis: object,
 ) -> None:
-    """Two-gate, blocking, keyword-reply Telegram approval, then recover.
+    """Two-gate, blocking Telegram approval (Approve/Deny buttons, typed reply as backup), then recover.
 
     Gate everything: nothing recovers before approval. No fixed timeout —
     the wait self-cancels only when health returns on its own.
@@ -2508,10 +2545,10 @@ async def _execute_recovery_with_approval(
         "\U0001f6a8 <b>Genesis down</b> — failed signals: "
         f"{html_escape(failed_desc)}.\n"
         f"Likely: {html_escape(diagnosis.likely_cause)}.\n\n"
-        "<b>Reply to this message</b> with APPROVE to authorize recovery, "
-        "or DENY."
+        "<b>Tap Approve</b> to authorize recovery, or Deny "
+        "(or reply APPROVE or DENY to this message)."
     )
-    gate1_msg_id = await telegram_channel.send_text(gate1_text)
+    gate1_msg_id = await telegram_channel.send_gate(gate1_text)
     if gate1_msg_id is None:
         logger.error("Failed to send Gate 1 prompt — cannot run approval gate")
         await dispatcher.send(Alert(
@@ -2663,7 +2700,7 @@ async def _execute_recovery_with_approval(
     gate2_text = _gate2_text(
         diagnosis, diagnosis.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK,
     )
-    gate2_msg_id = await telegram_channel.send_text(gate2_text)
+    gate2_msg_id = await telegram_channel.send_gate(gate2_text)
     if gate2_msg_id is None:
         logger.error("Failed to send Gate 2 prompt — no recovery executed")
         await dispatcher.send(Alert(
