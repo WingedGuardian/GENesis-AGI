@@ -1011,9 +1011,12 @@ jobs:
         # test_launcher_payload_grammar_oracle.py run the real program and skip
         # where it is not installed. Its PR run measured 734 on main's 733, every
         # test passing (one skip, so one of the two is absent here). 735 + 1 = 736.
+        # Ordinary Codex shared guards (#5388): run 47591515241 measured fourteen
+        # native integration skips in test_codex_shared_guards_native.py without
+        # GENESIS_CODEX_NATIVE_TESTS=1. All 736 other skip identities stayed the same.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 736
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 750
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on
