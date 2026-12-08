@@ -733,6 +733,12 @@ _NOT_WIRED = {
     "delivery_marker.py": "a CLI a session runs by hand, not a hook: wired nowhere in .claude/settings.json;"
     " git_push_guard imports it inside the --check-pr delivery row's try, where a failed import is a"
     " 'could not check' row",
+    # Not a hook: the merge-gate findings reference tells a session to run this
+    # read-only receipt reader by hand. Its `return 2` is a bad date, a ref that names no
+    # commit, or a failed git read, and a failed import exiting 1 is the right CLI answer. MEASURED
+    # 2026-12-07: 0 references in .claude/settings.json, scripts/hooks/ or .github/;
+    # its only .claude/ mention is merge-gate-findings.md's instruction to run it.
+    "merge_receipts.py": "a read-only CLI run by hand, not a hook: wired nowhere in .claude/settings.json",
 }
 
 
