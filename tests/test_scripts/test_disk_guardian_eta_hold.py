@@ -67,6 +67,14 @@ def test_the_hold_survives_a_restart_and_a_bad_state_file_restarts_it(tmp_path):
     assert _hold(tmp_path, "yellow", "orange", 3000) == "yellow"
 
 
+def test_a_hold_that_cannot_be_saved_does_not_hold(tmp_path):
+    # A full or read-only state disk: an unrecorded start would restart on every
+    # poll and the ORANGE would never page, so it acts at once instead.
+    (tmp_path / "state").write_text("not a directory\n")
+    assert _hold(tmp_path, "yellow", "orange", 1000) == "orange"
+    assert _hold(tmp_path, "yellow", "orange", 1005) == "orange"
+
+
 def test_the_hold_is_configurable_and_zero_turns_it_off(tmp_path):
     assert _hold(tmp_path, "yellow", "orange", 1000, hold_s="0") == "orange"
 
