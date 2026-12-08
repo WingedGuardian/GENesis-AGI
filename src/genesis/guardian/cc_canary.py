@@ -139,10 +139,18 @@ def _changed_at(config: GuardianConfig, now: datetime, state: dict | None = None
         if isinstance(ran, list) and _binary_id(recorded) != ran:
             times.append(now)  # the path now reaches another file
     else:
-        # An older result with no recorded binary: the lookup the exec does.
+        # No recorded binary (an older result, or a run whose binary did not
+        # resolve): the lookup the exec does, walked hop by hop like a recorded
+        # one, so repairing it with a link to an installed version counts too.
         binary = shutil.which(os.path.expanduser(config.cc.path))
         if binary:
-            paths.append(Path(os.path.realpath(binary)))
+            for ctime in _binary_ctimes(os.path.abspath(binary)):
+                with contextlib.suppress(ValueError, OverflowError, OSError):
+                    times.append(datetime.fromtimestamp(ctime, UTC))
+    # A removed file leaves no ctime to compare, so a token present at the last
+    # run and gone now is a change now, as canary-status already reads it.
+    if (state or {}).get("cc_token_present") is True and not (config.state_path / _TOKEN_FILE).is_file():
+        times.append(now)
     for path in paths:
         with contextlib.suppress(OSError, ValueError, OverflowError):
             times.append(datetime.fromtimestamp(path.stat().st_ctime, UTC))

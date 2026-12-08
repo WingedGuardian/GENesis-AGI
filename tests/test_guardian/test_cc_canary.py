@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -624,4 +625,47 @@ async def test_an_unchanged_recorded_binary_keeps_the_interval(tmp_path, monkeyp
     config.cc.path = str(link)
     base = real_now + timedelta(hours=1)
     await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_removing_the_token_the_last_run_had_makes_it_due(tmp_path, monkeypatch):
+    # canary-status reads a token present at the run and gone now as stale; the
+    # re-run must start for the same change, and only once (#5281 review).
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    tok = config.state_path / "shared" / "guardian"
+    tok.mkdir(parents=True)
+    (tok / "cc_oauth_token.env").write_text("X=1\n")
+    base = real_now + timedelta(hours=1)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    assert _state(config)["cc_token_present"] is True
+    (tok / "cc_oauth_token.env").unlink()
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=4))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_with_no_recorded_binary_a_relink_still_counts(tmp_path, monkeypatch):
+    # The fallback (no cc_binary recorded) walks every hop too: a new link to an
+    # older installed file moves the time even though the target's ctime is old.
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    stub = Path(config.cc.path)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    config.cc.path = str(link)
+    base = real_now - timedelta(hours=3)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)  # link missing: fails
+    assert _state(config)["cc_binary"] is None
+    # The last run is after the stub was made; the link is made after the run.
+    time.sleep(1.1)
+    last = datetime.now(UTC)
+    state = config.state_path / "cc_canary.json"
+    data = json.loads(state.read_text())
+    data["last_run_at"] = data["attempt_at"] = last.isoformat()
+    state.write_text(json.dumps(data))
+    time.sleep(1.1)
+    link.symlink_to(stub)  # repaired: only the link is newer than the last run
+    await maybe_run_cc_canary(config, engine, dispatcher, now=last + timedelta(hours=1, minutes=5))
     assert len(calls.read_text().splitlines()) == 1
