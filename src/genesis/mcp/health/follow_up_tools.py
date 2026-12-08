@@ -7,6 +7,8 @@ foreground sessions to create, inspect, and update follow-up items.
 from __future__ import annotations
 
 import logging
+import re
+import sqlite3
 
 from fastmcp.exceptions import ToolError
 
@@ -14,6 +16,31 @@ from genesis.mcp.external_profiles import ExternalProfile, current_external_prof
 from genesis.mcp.health import mcp, validator_writes
 
 logger = logging.getLogger(__name__)
+
+#: A finding's dedup key: ``<repo path or component>::<defect>``, the defect in
+#: one to eight lowercase words joined by hyphens.
+_FINDING_KEY_RE = re.compile(r"[A-Za-z0-9_./-]{1,120}::[a-z0-9]+(?:-[a-z0-9]+){0,7}")
+#: An issue URL, as a promoted finding's ``escalated_to`` holds it.
+_ISSUE_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+")
+
+
+def _exists_result(held: dict, dedup_key: str) -> dict:
+    """What a create returns when ``dedup_key`` is already held: nothing new."""
+    issue = held.get("escalated_to") or ""
+    if not _ISSUE_URL_RE.fullmatch(issue):
+        issue = ""
+    return {
+        "id": held["id"],
+        "status": "exists",
+        "row_status": held["status"],
+        "kind": held["kind"],
+        "issue": issue,
+        "message": (
+            f"Nothing created: follow-up {held['id']} already holds dedup_key "
+            f"{dedup_key!r} ({held['kind']}, {held['status']})"
+            + (f"; it was filed as {issue}." if issue else ".")
+        ),
+    }
 
 
 def _get_db():
@@ -43,11 +70,21 @@ async def _impl_follow_up_create(
     domain: str | None = None,
     revisit_condition: str = "",
     source_session: str | None = None,
+    dedup_key: str = "",
 ) -> dict:
     """Create a follow-up item in the accountability ledger."""
     db = _get_db()
     if db is None:
         return {"error": "Database not available"}
+
+    if dedup_key and not _FINDING_KEY_RE.fullmatch(dedup_key):
+        return {
+            "error": (
+                f"Invalid dedup_key {dedup_key!r}: the form is "
+                "'<repo path or component>::<defect in 1 to 8 lowercase words joined by "
+                "hyphens>', e.g. 'scripts/hooks/issue_premise_gate.py::heredoc-body-skips-label-check'"
+            )
+        }
 
     valid_strategies = {"scheduled_task", "surplus_task", "ego_judgment", "user_input_needed"}
     if strategy not in valid_strategies:
@@ -127,6 +164,13 @@ async def _impl_follow_up_create(
         # fabricated-follow-up incident: an autonomous session minted a board item.
         # (Templated pipelines that call crud.follow_ups.create() directly bypass
         # this tool and are governed at their own call sites.)
+        # One finding, one row: a key already held, in ANY status, creates
+        # nothing and names the row that holds it (and its issue, once the
+        # finding was filed). Checked before the dispatched re-route below, so a
+        # dispatched session is told the same.
+        if dedup_key and (held := await follow_ups.find_by_dedup_key(db, dedup_key)):
+            return _exists_result(held, dedup_key)
+
         autonomous_routed = False
         if source == "ego_dispatch" and kind != "tabled":
             kind = "tabled"
@@ -166,20 +210,29 @@ async def _impl_follow_up_create(
                 )
                 source_session = None
 
-        fid = await follow_ups.create(
-            db,
-            content=content,
-            source=source,
-            source_session=source_session,
-            reason=reason,
-            strategy=strategy,
-            scheduled_at=scheduled_at,
-            priority=priority,
-            pinned=pinned,
-            domain=domain,
-            kind=kind,
-            revisit_condition=revisit_condition or None,
-        )
+        try:
+            fid = await follow_ups.create(
+                db,
+                content=content,
+                source=source,
+                source_session=source_session,
+                reason=reason,
+                strategy=strategy,
+                scheduled_at=scheduled_at,
+                priority=priority,
+                pinned=pinned,
+                domain=domain,
+                kind=kind,
+                revisit_condition=revisit_condition or None,
+                dedup_key=dedup_key or None,
+            )
+        except sqlite3.IntegrityError:
+            # Another create took the key between the lookup and the insert
+            # (the partial unique index on dedup_key): report that row.
+            held = await follow_ups.find_by_dedup_key(db, dedup_key) if dedup_key else None
+            if held is None:
+                raise
+            return _exists_result(held, dedup_key)
         cond = revisit_condition.strip() or None
         if autonomous_routed:
             lane_msg = (
@@ -626,6 +679,7 @@ async def follow_up_create(
     revisit_condition: str = "",
     source_session: str = "",
     request_key: str = "",
+    dedup_key: str = "",
 ) -> dict:
     """Create a follow-up in the accountability ledger.
 
@@ -662,8 +716,17 @@ async def follow_up_create(
         source_session: your session id — the per-turn Session tag prefix
             (foreground) or the "## This Session" block (dispatched). An
             unresolvable prefix is stored NULL. Empty only if not from CC.
+        dedup_key: a finding's key, ``<repo path or component>::<defect in 1
+            to 8 lowercase words joined by hyphens>``. When a row already holds
+            it, in any status, nothing is created and the result has
+            ``status: "exists"`` (a result, not that row's status, which is
+            ``row_status``), its ``id``, and ``issue``: the issue it was filed
+            as, once it was. The filing hook prints this call for a finding
+            below the filing bar.
     """
     if current_external_profile.get() == ExternalProfile.VALIDATOR:
+        if dedup_key:
+            raise ToolError("Validators key private records with request_key, not dedup_key")
         if strategy != "user_input_needed" or scheduled_at or pinned or source_session:
             raise ToolError("Validators create private user_input_needed records without schedule, pin or session")
         return await validator_writes.private_create(
@@ -682,6 +745,7 @@ async def follow_up_create(
         domain=domain or None,
         revisit_condition=revisit_condition,
         source_session=source_session or None,
+        dedup_key=dedup_key,
     )
 
 

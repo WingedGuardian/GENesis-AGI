@@ -1681,6 +1681,11 @@
           "request_key": {
             "default": "",
             "type": "string"
+          },
+          "dedup_key": {
+            "default": "",
+            "type": "string",
+            "description": "a finding's key, ``<repo path or component>::<defect in 1\nto 8 lowercase words joined by hyphens>``. When a row already holds\nit, in any status, nothing is created and the result has\n``status: \"exists\"`` (a result, not that row's status, which is\n``row_status``), its ``id``, and ``issue``: the issue it was filed\nas, once it was. The filing hook prints this call for a finding\nbelow the filing bar."
           }
         },
         "required": [

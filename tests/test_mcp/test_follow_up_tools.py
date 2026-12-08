@@ -1172,3 +1172,112 @@ async def test_a_busy_row_cannot_hide_another_rows_proposal(db):
     )
     assert "pulse_proposal" in rows[busy]
     assert res["external_state"]["proposals"] == "ok"
+
+
+# ─── dedup_key: one finding, one row (spec R-44) ─────────────────────────────
+
+_KEY = "scripts/hooks/issue_premise_gate.py::heredoc-body-skips-label-check"
+
+
+async def _table(db, key=_KEY, **extra):
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        return await follow_up_tools._impl_follow_up_create(
+            content="a finding below the filing bar",
+            reason="below the filing bar: not seen in operation",
+            strategy="user_input_needed",
+            work_state="deferred_cold",
+            dedup_key=key,
+            **extra,
+        )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "no-separator-here",
+        "scripts/x.py::Upper-Case",
+        "scripts/x.py::one-two-three-four-five-six-seven-eight-nine",
+        "::missing-component",
+        "scripts/x.py::",
+        "scripts/x.py::trailing-",
+        "has space::defect",
+    ],
+)
+async def test_dedup_key_in_the_wrong_form_is_refused(db, key):
+    res = await _table(db, key)
+    assert "Invalid dedup_key" in res["error"]
+    assert await follow_ups.find_by_dedup_key(db, key) is None
+
+
+async def test_dedup_key_eight_words_is_the_limit(db):
+    res = await _table(db, "scripts/x.py::one-two-three-four-five-six-seven-eight")
+    assert res["status"] == "pending", res
+
+
+async def test_a_held_key_creates_nothing_and_returns_the_holder(db):
+    first = await _table(db)
+    assert first["status"] == "pending" and first["kind"] == "tabled"
+    second = await _table(db)
+    assert second["status"] == "exists"
+    assert second["id"] == first["id"]
+    assert second["row_status"] == "pending" and second["kind"] == "tabled"
+    assert second["issue"] == ""
+    cursor = await db.execute("SELECT COUNT(*) FROM follow_ups WHERE dedup_key = ?", (_KEY,))
+    assert (await cursor.fetchone())[0] == 1
+
+
+async def test_a_held_key_in_any_status_returns_its_issue_once_filed(db):
+    first = await _table(db)
+    await follow_ups.update_status(db, first["id"], status="completed", resolution_notes="filed")
+    await follow_ups.escalate(db, first["id"], "https://github.com/o/r/issues/42")
+    again = await _table(db)
+    assert again["status"] == "exists" and again["row_status"] == "completed"
+    assert again["issue"] == "https://github.com/o/r/issues/42"
+    assert "issues/42" in again["message"]
+
+
+async def test_a_non_issue_escalation_is_not_reported_as_an_issue(db):
+    first = await _table(db)
+    await follow_ups.escalate(db, first["id"], "ego")
+    assert (await _table(db))["issue"] == ""
+
+
+async def test_a_dispatched_session_is_told_the_holder_too(db, monkeypatch):
+    first = await _table(db)
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    again = await _table(db)
+    assert again["status"] == "exists" and again["id"] == first["id"]
+
+
+async def test_the_insert_race_reports_the_row_that_won(db):
+    """A create that loses the race to the partial unique index reports the
+    winner instead of failing."""
+    first = await _table(db)
+    with patch.object(follow_ups, "find_by_dedup_key", side_effect=[None, {
+        "id": first["id"], "status": "pending", "kind": "tabled", "escalated_to": None,
+    }]):
+        res = await _table(db)
+    assert res["status"] == "exists" and res["id"] == first["id"]
+
+
+async def test_no_dedup_key_creates_as_before(db):
+    a = await _table(db, "")
+    b = await _table(db, "")
+    assert a["status"] == b["status"] == "pending" and a["id"] != b["id"]
+    assert (await follow_ups.get_by_id(db, a["id"]))["dedup_key"] is None
+
+
+async def test_validators_cannot_pass_a_dedup_key(db):
+    from fastmcp.exceptions import ToolError
+
+    from genesis.mcp.external_profiles import ExternalProfile, current_external_profile
+
+    token = current_external_profile.set(ExternalProfile.VALIDATOR)
+    try:
+        with pytest.raises(ToolError, match="request_key"):
+            await follow_up_tools.follow_up_create(
+                content="c", reason="r", strategy="user_input_needed",
+                work_state="deferred_cold", dedup_key=_KEY,
+            )
+    finally:
+        current_external_profile.reset(token)
