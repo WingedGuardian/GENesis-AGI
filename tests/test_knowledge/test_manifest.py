@@ -131,18 +131,24 @@ def test_a_lone_tree_index_tmp_does_not_block_a_claim(tmp_path, monkeypatch):
     assert leftover.read_text() == "torn"
 
 
-@pytest.mark.parametrize("spelling", ["relative", "self-named"])
-def test_an_unreadable_manifest_refusal_names_how_to_recover(tmp_path, monkeypatch, spelling):
+@pytest.mark.parametrize("damage", ["[]", '{"truncated": '])
+@pytest.mark.parametrize("spelling", ["relative", "self-named", "already-claimed"])
+def test_an_unreadable_manifest_refusal_names_how_to_recover(tmp_path, monkeypatch, spelling, damage):
     monkeypatch.setattr(tree_index, "_INDICES_DIR", tmp_path / "indices")
     manager = _mgr(tmp_path)
-    manager.manifest_path.parent.mkdir(parents=True)
-    manager.manifest_path.write_text("[]")
+    origin = tmp_path.resolve() / "note.txt"
+    source = "note.txt" if spelling == "relative" else str(origin)
+    if spelling == "already-claimed":
+        # The key was claimed while the manifest was readable; a writer must still refuse.
+        check_file_origin(manager, source, origin, reserve=True)
+    claims = sorted((manager.root / "file-origins").glob("*"))
+    manager.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manager.manifest_path.write_text(damage)
     with pytest.raises(FileSourceError) as refused:
-        origin = tmp_path.resolve() / "note.txt"
-        check_file_origin(manager, "note.txt" if spelling == "relative" else str(origin), origin, reserve=True)
+        check_file_origin(manager, source, origin, reserve=True)
     assert str(refused.value) == file_sources.MANIFEST_UNREADABLE
     assert "knowledge/manifest.json is restored" in file_sources.describe_file_source_error(refused.value, "note.txt")
-    assert not (manager.root / "file-origins").exists()
+    assert sorted((manager.root / "file-origins").glob("*")) == claims
 
 
 def test_original_copy_accepts_a_relative_path(tmp_path, monkeypatch):

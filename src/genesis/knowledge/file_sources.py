@@ -121,15 +121,16 @@ def check_file_origin(
         key = manifest.source_hash(source)
         path = manifest.root / "file-origins" / key
         expected = _claim_token(source, origin)
+        if reserve:
+            # A writer must not publish over a manifest it cannot read, even for a
+            # key it already owns: the manifest would be rewritten from empty,
+            # dropping every record.
+            _manifest_records(manifest)
         if _matching_claim(path, expected):
             return
         # A key spelled as its file's own canonical path already names that file,
         # so a record stored under it before origins were tracked binds itself.
         self_named = Path(source).is_absolute() and source == str(origin) == os.path.realpath(source)
-        if self_named and reserve:
-            # A writer must not publish over a manifest it cannot read: the
-            # manifest would be rewritten from empty, dropping every record.
-            _manifest_records(manifest)
         if (reserve or not legacy_read) and not self_named and _has_legacy_artifacts(manifest, key):
             # An admitted writer may publish artifacts after the first read.
             if not _matching_claim(path, expected):
