@@ -57,8 +57,13 @@ async def _disk_call[T](operation: Callable[[], T]) -> T:
         if not work.set_running_or_notify_cancel():
             return
         try:
-            _close_abandoned_leases()
-            work.set_result(operation())
+            try:
+                result = operation()
+            finally:
+                # A submitted first use can establish a lease after its owner
+                # was cancelled and queued for cleanup. Retire it afterwards.
+                _close_abandoned_leases()
+            work.set_result(result)
         except BaseException as exc:
             work.set_exception(exc)
         finally:

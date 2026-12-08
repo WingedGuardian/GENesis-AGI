@@ -170,6 +170,42 @@ async def test_collected_cache_lease_is_released_on_the_next_worker_turn(tmp_pat
         await second.close_cache()
 
 
+async def test_abandoned_first_call_closes_the_lease_it_opens(tmp_path, monkeypatch):
+    from genesis.memory import embedding_disk_cache
+
+    provider = embeddings.EmbeddingProvider(backends=[CacheBackend()], cache_dir=tmp_path)
+    loop = asyncio.get_running_loop()
+    submitted = asyncio.Event()
+    release = threading.Event()
+    submit = embedding_disk_cache._worker.submit
+
+    def pause_first_submission(operation):
+        def paused():
+            loop.call_soon_threadsafe(submitted.set)
+            assert release.wait(5)
+            operation()
+
+        return submit(paused)
+
+    monkeypatch.setattr(embedding_disk_cache._worker, "submit", pause_first_submission)
+    write = asyncio.create_task(provider._cache_put("key", [1.0]))
+    try:
+        await asyncio.wait_for(submitted.wait(), timeout=3)
+        write.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await write
+        # Run the registered finalizer at the exact interleaving. The separate
+        # collection test covers GC calling it without a surviving owner.
+        provider._disk_cache._finalizer()
+    finally:
+        release.set()
+        monkeypatch.setattr(embedding_disk_cache._worker, "submit", submit)
+
+    await embedding_disk_cache._disk_call(lambda: None)
+    assert (tmp_path / "cache.db").is_file()
+    assert tmp_path.resolve() not in embedding_disk_cache._connections
+
+
 def test_constructor_tail_failure_never_opens_a_disk_cache(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ValueError("synthetic constructor tail failure")
