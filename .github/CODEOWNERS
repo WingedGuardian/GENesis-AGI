@@ -86,6 +86,7 @@
 /scripts/external_review.py             @WingedGuardian
 /scripts/premise_gate.py                @WingedGuardian
 /scripts/issue_labels.py                @WingedGuardian
+/scripts/issue_evidence.py              @WingedGuardian
 /config/issue_labels.yaml               @WingedGuardian
 /scripts/delivery_marker.py             @WingedGuardian
 /scripts/review_budget.py               @WingedGuardian

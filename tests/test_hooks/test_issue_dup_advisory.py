@@ -51,7 +51,10 @@ class _Gh:
         fail=None,
         fail_on="all",
         missing=(),
+        body="",
+        labels=(),
     ):
+        self.body, self.labels = body, list(labels)
         self.calls = []
         self.search, self.title, self.created = search, title, created or {}
         self.fail, self.fail_on, self.missing = fail, fail_on, set(missing)
@@ -69,9 +72,13 @@ class _Gh:
                     argv, 1, "", "GraphQL: Could not resolve to an issue"
                 )
             when = self.created.get(argv[3], JUST_NOW)
-            return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"title": self.title, "createdAt": when}), ""
-            )
+            view = {
+                "title": self.title,
+                "createdAt": when,
+                "body": self.body,
+                "labels": [{"name": n} for n in self.labels],
+            }
+            return subprocess.CompletedProcess(argv, 0, json.dumps(view), "")
         return subprocess.CompletedProcess(argv, 0, self.search, "")
 
     def of(self, kind):
@@ -622,3 +629,78 @@ def test_the_hook_is_wired_after_bash_on_both_events(event):
         for entry in settings["hooks"].get("PreToolUse", [])
         for h in entry.get("hooks", [])
     )
+
+
+
+# -- the Evidence section after filing (#5345; spec R-45 and the backstop) -----
+
+_EVIDENT = (
+    "Summary.\n\n## What happens\n\nx\n\n## Expected\n\ny\n\n"
+    "## Evidence\nSeen in operation: a CI run on main\n"
+)
+
+
+def _filed(monkeypatch, capsys, body, *, repo="acme/widgets", canonical="acme/widgets",
+           labels=(), promote=None):
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", canonical)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import issue_evidence
+
+    seen = []
+    monkeypatch.setattr(
+        issue_evidence, "promote",
+        promote or (lambda prefix, url, timeout: seen.append((prefix, url, timeout)) or "promoted"),
+    )
+    url = f"https://github.com/{repo}/issues/77"
+    note, _gh = _note(
+        monkeypatch, capsys, f"gh issue create -R {repo} -t t -F b.md", stdout=url,
+        gh=_Gh(body=body, labels=labels),
+    )
+    return note, seen, url
+
+
+def test_evidence_a_tabled_line_promotes_the_finding(monkeypatch, capsys):
+    note, seen, url = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n")
+    assert [(p, u) for p, u, _ in seen] == [("0123abc", url)]
+    assert 0 < seen[0][2] <= 2.0
+    assert "promoted" in note
+
+
+def test_evidence_another_repo_is_left_alone(monkeypatch, capsys):
+    note, seen, _ = _filed(
+        monkeypatch, capsys, "no evidence at all\nTabled: 0123abc\n", repo="someone/fork"
+    )
+    assert seen == []
+    assert note is None or "Evidence section" not in note
+
+
+def test_evidence_a_body_without_it_gets_the_backstop_note(monkeypatch, capsys):
+    note, seen, _ = _filed(monkeypatch, capsys, "Summary only.\n\n## Expected\n\ny\n")
+    assert seen == []
+    assert "was filed without a valid Evidence section" in note
+    assert "gh issue edit 77" in note
+
+
+def test_evidence_a_valid_body_gets_no_backstop_note(monkeypatch, capsys):
+    note, _, _ = _filed(monkeypatch, capsys, _EVIDENT)
+    assert note is None or "Evidence section" not in note
+
+
+def test_evidence_a_defect_label_owes_the_cause_after_filing_too(monkeypatch, capsys):
+    note, _, _ = _filed(monkeypatch, capsys, _EVIDENT, labels=["kind:defect"])
+    assert "needs a `Cause:` line" in note
+
+
+def test_evidence_a_failing_promotion_never_breaks_the_hook(monkeypatch, capsys):
+    def boom(*_a, **_k):
+        raise RuntimeError("x")
+
+    note, _, _ = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n", promote=boom)
+    assert "the Evidence check after filing hit an internal error (RuntimeError)" in note
+
+
+def test_evidence_an_invalid_body_does_not_complete_its_tabled_row(monkeypatch, capsys):
+    body = "Summary.\n\n## Expected\n\ny\n\n## Evidence\nSeen in operation: no\nTabled: 0123abc\n"
+    note, seen, _ = _filed(monkeypatch, capsys, body)
+    assert seen == []
+    assert "not completed, because the Evidence section" in note

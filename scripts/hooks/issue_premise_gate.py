@@ -30,8 +30,19 @@ it BLOCKS a create whose ``-l`` labels miss a required axis: exactly one
 ``kind:``, ``area:``, ``source:`` and ``priority:`` label from
 ``config/issue_labels.yaml`` (``issue_labels.gaps``; ``bug`` or a bug-form body
 supplies ``kind:defect``). The labels need no body, so they are judged even when
-the body is not read; the server labels the rest ``labels-missing``. It
-asks for work, never for approval, so the agent can satisfy it alone.
+the body is not read; the server labels the rest ``labels-missing``. And it
+BLOCKS a readable body without a valid ``## Evidence`` section after ``## Expected``
+(``issue_evidence.problems``; spec R-40 to R-43, owner 2026-11-20 and 2026-12-08):
+``Seen in operation:`` says where the problem happened, or ``no`` with exactly one of
+``Reachable because:``, ``Exempt: owner`` or ``Exempt: security``; a defect
+(``kind:defect`` or ``bug``, or a Verification section) adds a ``Cause:`` line,
+``confirmed: <evidence>`` or ``suspected, <NN>%: <falsifier>``. A bare ``no`` is a
+finding below the filing bar, and the block prints the ``follow_up_create`` call
+that tables it under a ``dedup_key``. The lines are checked for form, never truth.
+Only this hook and ``file_tracker_issue.py`` apply it: the server cannot tell an
+agent filing from the owner or a contributor, whom the bar exempts, so there is no
+server label behind it. It asks for work, never for approval, so the agent can
+satisfy it alone.
 
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
 ``needs_user.is_dispatched`` reads) exits 0 before anything else runs, a broken
@@ -115,8 +126,12 @@ parity test proves agreement at one commit.
 
 NOT COVERED: ``gh issue edit`` and ``gh api`` filings, creates in a dispatched
 session, and every shape above that passes unread (a ``-l`` value with ``$`` or a
-backtick included). The planned after-call read-back in ``issue_dup_advisory``
-reports on those, and the server's ``labels-missing`` covers their labels.
+backtick included). The after-call read-back in ``issue_dup_advisory`` reports
+an Evidence section missing from those, and the server's ``labels-missing`` covers
+their labels. MEASURED 2026-12-08 over 644 ``gh issue create`` calls in 14 days of
+this install's sessions: 561 passed the body as a file (read here), 17 inline with
+no backtick (read), 28 inline with a backtick and 20 as a heredoc (unread unless the
+parser excises the heredoc), 18 other spellings.
 
 KNOWN RESIDUALS (round-1 class audit; each is rare, and most err toward passing):
 
@@ -268,9 +283,11 @@ def _sections_text(issue: dict, body: str) -> str:
     return pg.sections_message(missing, body) if missing else ""
 
 
-def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | None:
+def _bounded_owed_message(
+    issue: dict,
+) -> tuple[str, bool, int | None, str, list[str] | None] | None:
     """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body),
-    the sections message or "")``, parsing each text once and
+    the sections message or "", the Evidence problems)``, parsing each text once and
     within what is left of ``_PARSE_LIMIT_S``; None when the clock ran out (could not
     check).
 
@@ -293,6 +310,7 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | No
                     pg.summary_short(issue),
                     pg.summary_chars(body),
                     _sections_text(issue, body),
+                    _evidence_problems(issue, body),
                 )
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -304,7 +322,7 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | No
 
 
 def _load() -> None:
-    global sp, pg, plan_doc, discarded_write, pr_body_reader, issue_labels  # noqa: PLW0603
+    global sp, pg, plan_doc, discarded_write, pr_body_reader, issue_labels, issue_evidence  # noqa: PLW0603
     import plan_doc as _plan_doc  # noqa: PLC0415
     import pr_body_reader as _pr_body_reader  # noqa: PLC0415
     import shell_parse as _sp  # noqa: PLC0415
@@ -312,11 +330,12 @@ def _load() -> None:
     scripts = os.path.dirname(_HOOKS)
     if scripts not in sys.path:
         sys.path.append(scripts)  # after the hooks dir, so sibling names stay hooks'
+    import issue_evidence as _issue_evidence  # noqa: PLC0415
     import issue_labels as _issue_labels  # noqa: PLC0415
     import premise_gate as _pg  # noqa: PLC0415
 
     sp, pg, plan_doc, pr_body_reader = _sp, _pg, _plan_doc, _pr_body_reader
-    issue_labels = _issue_labels
+    issue_labels, issue_evidence = _issue_labels, _issue_evidence
     try:  # binds the module global (declared above)
         import discarded_write  # noqa: PLC0415
     except Exception:  # noqa: BLE001 — the note is cosmetic; the block must still land
@@ -498,8 +517,9 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             "answers it reads."
         )
         return label_reason
-    message, short, chars, sections = read
-    if not message and not short and not sections:
+    message, short, chars, sections, evidence = read
+    evidence_reason = _evidence_reason(evidence, where, found[1])
+    if not message and not short and not sections and not evidence_reason:
         return label_reason
     parts = []
     if message:
@@ -523,9 +543,31 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             f"narrative sections; the server labels such an issue `{pg.SECTIONS_LABEL}` "
             f"(body read from {found[1]}).\n" + sections
         )
+    if evidence_reason:
+        parts.append(evidence_reason)
     if label_reason:
         parts.append(label_reason)
     return "\n\n".join(parts)
+
+
+def _evidence_problems(issue: dict, body: str) -> list[str] | None:
+    """``issue_evidence.problems`` for the body. A defect (``kind:defect`` or
+    ``bug``, or a Verification section) also owes a Cause line."""
+    labels = {x.casefold() for x in issue.get("labels") or []}
+    return issue_evidence.problems(body, defect=bool(labels & {"kind:defect", pg.BUG_LABEL}))
+
+
+def _evidence_reason(found: list[str] | None, where: str, source: str) -> str | None:
+    """The block for a body whose Evidence section is missing or malformed, or
+    None. The server never applies this rule (it cannot tell an agent filing from
+    the owner or a contributor), so there is no server label to name."""
+    if not found:
+        return None
+    return (
+        f"BLOCKED (issue evidence): {where} would publish an issue that does not say "
+        f"whether its problem was seen in real operation (body read from {source}):\n"
+        + issue_evidence.message(found)
+    )
 
 
 def _label_reason(labels: list[str], body: str | None, where: str) -> str | None:

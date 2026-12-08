@@ -53,8 +53,18 @@ it reads everything it needs from what actually happened:
 - a create that never ran (refused by another guard or by the user) sends nothing
   anywhere.
 
-ADOPTED, NOT BUILT. The ranking is GitHub's. The hook adds no model, no index and
-no store. MEASURED replay: for 12 known duplicate pairs, the closed duplicate's
+ADOPTED, NOT BUILT. The ranking is GitHub's. The hook adds no model and no index.
+Its one store write is the Evidence step below, not the duplicate search.
+
+THE EVIDENCE SECTION AFTER FILING (#5345). For an issue on the configured public
+repo, the same read-back also carries the body and labels: a ``Tabled: <7 hex>``
+line completes that tabled follow-up with the issue's URL (``issue_evidence.promote``:
+one guarded statement, never a pinned or non-tabled row, timeout capped to this
+hook's deadline, nothing when the database is missing or fenced), and a body without
+a valid Evidence section gets an advisory note: it reached GitHub by a shape the
+pre-filing hook could not read. Both run before the semantic search and never block.
+
+The ranking, MEASURED by replay: for 12 known duplicate pairs, the closed duplicate's
 title surfaced the kept issue in the top 3 every time (11 at rank 1; one kept issue
 that had itself been closed appeared at rank 3 through the 30-day window). Those
 were easy pairs, and recall on harder paraphrases is unmeasured. The search returns
@@ -233,10 +243,10 @@ def _parse_time(value: object) -> datetime | None:
     return stamp if stamp.tzinfo is not None else None
 
 
-def _read_back(url: str, deadline: float) -> tuple[datetime, str]:
-    """When the issue at `url` was created, and its title as posted."""
+def _read_back(url: str, deadline: float) -> tuple[datetime, str, str, list[str]]:
+    """When the issue at `url` was created, and its title, body and labels as posted."""
     out = _gh(
-        ["gh", "issue", "view", url, "--json", "title,createdAt"],
+        ["gh", "issue", "view", url, "--json", "title,createdAt,body,labels"],
         deadline,
         "reading the issue with `gh issue view`",
     )
@@ -247,7 +257,50 @@ def _read_back(url: str, deadline: float) -> tuple[datetime, str]:
     created = _parse_time(data.get("createdAt")) if isinstance(data, dict) else None
     if created is None:
         raise _Unchecked("GitHub did not say when the issue was created", systemic=False)
-    return created, str(data.get("title", ""))
+    labels = [
+        str(item.get("name", "")) for item in data.get("labels") or [] if isinstance(item, dict)
+    ]
+    return created, str(data.get("title", "")), str(data.get("body") or ""), labels
+
+
+def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
+                    deadline: float) -> list[str]:
+    """For a new issue on the configured public repo: complete the tabled finding
+    its ``Tabled:`` line names (spec R-45), and say so when its body lacks a valid
+    Evidence section, which a filing shape the pre-filing hook could not read
+    (a heredoc, a ``$`` or a backtick in an inline body, ``gh api``) reaches
+    unchecked. Advisory: never blocks, never raises."""
+    try:
+        import issue_premise_gate  # noqa: PLC0415
+
+        if (repo or "").casefold() != (issue_premise_gate._canonical() or ""):
+            return []
+        scripts = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import issue_evidence  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - advisory; the dup check still runs
+        return []
+    notes = []
+    defect = bool({x.casefold() for x in labels} & {"kind:defect", "bug"})
+    found = issue_evidence.problems(body, defect=defect)
+    tabled = issue_evidence.tabled_id(body)
+    if tabled and not found:
+        left = deadline - time.monotonic() - _SEARCH_RESERVE_S
+        notes.append(issue_evidence.promote(tabled, url, timeout=min(2.0, max(0.05, left))))
+    elif tabled:
+        notes.append(
+            f"Tabled {tabled}: not completed, because the Evidence section below is not "
+            "valid yet; fix the body, then complete it with follow_up_update."
+        )
+    if found:
+        notes.append(
+            f"{repo}#{num} was filed without a valid Evidence section (the pre-filing "
+            "check could not read this body). Add it with `gh issue edit "
+            f"{num} --body-file <file>`, or close the issue and table the finding:\n"
+            + issue_evidence.message(found)
+        )
+    return notes
 
 
 def _matches(stdout: str, new_num: int, now: datetime) -> list[dict]:
@@ -421,7 +474,7 @@ def _process(payload: dict, now: datetime | None = None) -> None:
     # this call's filings: an issue another step printed was created earlier.
     # Each hit carries its output line position too: issues filed in one second
     # share a createdAt, and the position is what keeps their order stable.
-    hits: list[tuple[datetime, int, str, str, int, str]] = []
+    hits: list[tuple[datetime, int, str, str, int, str, str, list[str]]] = []
     notes: list[str] = []
     unread: str | None = None
     candidates = list(reversed(list(enumerate(urls.items()))))
@@ -429,7 +482,7 @@ def _process(payload: dict, now: datetime | None = None) -> None:
         if hits and deadline - time.monotonic() < _SEARCH_RESERVE_S:
             break  # keep time for the search on what was found
         try:
-            created, title = _read_back(url, deadline)
+            created, title, body, labels = _read_back(url, deadline)
         except _Unchecked as why:
             if why.systemic:
                 notes.append(_manual(f"{repo}#{num} (if this command filed it)", str(why)))
@@ -437,7 +490,7 @@ def _process(payload: dict, now: datetime | None = None) -> None:
             unread = unread or f"{repo}#{num}: {why}"
             continue
         if now - window <= created <= now + _FUTURE_SLACK:
-            hits.append((created, position, url, repo, num, title))
+            hits.append((created, position, url, repo, num, title, body, labels))
     filed = sorted(hits, key=lambda h: (h[0], h[1]), reverse=True)[:creates]
     if not filed and not notes and (event == "PostToolUse" or unread):
         # A successful overall call can skip a conditional create. Without a
@@ -456,9 +509,18 @@ def _process(payload: dict, now: datetime | None = None) -> None:
             )
         notes.append(_manual("this `gh issue create`", reason))
     # Report in output order (oldest first), checking at most _MAX_CHECKS.
-    for _created, _pos, url, repo, num, title in sorted(
+    for _created, _pos, url, repo, num, title, body, labels in sorted(
         filed[:_MAX_CHECKS], key=lambda h: (h[0], h[1])
     ):
+        # Before the semantic search, so the promotion's write fits the deadline.
+        try:
+            notes.extend(_evidence_notes(url, repo, num, body, labels, deadline))
+        except Exception as exc:  # noqa: BLE001 - say it, never lose the dup check
+            notes.append(
+                f"{repo}#{num}: the Evidence check after filing hit an internal error "
+                f"({type(exc).__name__}); check its Evidence section and any `Tabled:` "
+                "line by hand."
+            )
         try:
             notes.append(_check(url, repo, num, title, deadline, now))
         except _Unchecked as why:
