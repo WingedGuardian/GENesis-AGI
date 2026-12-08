@@ -154,3 +154,23 @@ def test_a_leading_zero_backoff_is_not_read_as_octal(repo, tmp_path):
     )
     assert "rc=1" in res.stdout, res.stdout + res.stderr
     assert "retrying in 30s" in res.stdout  # an invalid value falls back to the default
+
+
+def test_attempts_and_waits_are_capped_whatever_is_configured(repo, tmp_path):
+    """The run holds the backup-restore lock: no configured value may stretch
+    the retry past 5 tries or a single wait past 120 s."""
+    bin_dir = _shim(tmp_path, fail_pushes=99)
+    res = _run(
+        repo, bin_dir,
+        'sleep() { echo "SLEPT $1"; }; backup_push_with_retry log; echo rc=$?',
+        GENESIS_BACKUP_PUSH_ATTEMPTS="10", GENESIS_BACKUP_PUSH_BACKOFF_S="100",
+    )
+    assert "rc=1" in res.stdout
+    assert _pushes(tmp_path) == 3  # 10 is out of range: back to the default
+    res = _run(
+        repo, bin_dir,
+        'sleep() { echo "SLEPT $1"; }; backup_push_with_retry log; echo rc=$?',
+        GENESIS_BACKUP_PUSH_ATTEMPTS="5", GENESIS_BACKUP_PUSH_BACKOFF_S="100",
+    )
+    sleeps = [int(line.split()[1]) for line in res.stdout.splitlines() if line.startswith("SLEPT")]
+    assert sleeps == [100, 120, 120, 120]

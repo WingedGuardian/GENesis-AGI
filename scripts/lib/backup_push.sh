@@ -7,8 +7,13 @@
 # script's other network git (`timeout -k 10`, GENESIS_BACKUP_GIT_TIMEOUT,
 # default 300 s), because the run holds the backup-restore lock throughout.
 #
-#   GENESIS_BACKUP_PUSH_ATTEMPTS   tries in all (default 3)
-#   GENESIS_BACKUP_PUSH_BACKOFF_S  wait before the 2nd try, doubled after (default 30)
+#   GENESIS_BACKUP_PUSH_ATTEMPTS   tries in all (default 3, at most 5)
+#   GENESIS_BACKUP_PUSH_BACKOFF_S  wait before the 2nd try, doubled after (default 30);
+#                                  no single wait is longer than 120 s
+#
+# Both are capped because the run holds the backup-restore lock throughout: at
+# most 5 tries and 4 waits of up to 120 s, so a misconfigured value cannot keep
+# a restore waiting for hours.
 #
 # backup_push_with_retry LOG_FN
 #   Runs in the backups repo (the caller's cwd). Returns 0 once a push succeeds,
@@ -19,8 +24,9 @@ backup_push_with_retry() {
     local delay="${GENESIS_BACKUP_PUSH_BACKOFF_S:-30}"
     local timeout_s="${GENESIS_BACKUP_GIT_TIMEOUT:-300}"
     # Positive decimal only: a leading zero would read as octal in $(( )).
-    [[ "$attempts" =~ ^[1-9][0-9]{0,2}$ ]] || attempts=3
-    [[ "$delay" =~ ^(0|[1-9][0-9]{0,4})$ ]] || delay=30
+    [[ "$attempts" =~ ^[1-5]$ ]] || attempts=3
+    [[ "$delay" =~ ^(0|[1-9][0-9]{0,2})$ ]] || delay=30
+    [ "$delay" -le 120 ] || delay=120
     local i=1
     while :; do
         if timeout -k 10 "$timeout_s" git push --quiet 2>&1; then
@@ -31,7 +37,7 @@ backup_push_with_retry() {
         fi
         "$log_fn" "WARNING: git push attempt $i of $attempts failed; retrying in ${delay}s"
         sleep "$delay"
-        delay=$(( delay * 2 ))
+        delay=$(( delay * 2 > 120 ? 120 : delay * 2 ))
         i=$(( i + 1 ))
     done
 }
