@@ -2849,9 +2849,9 @@ verified: 6b33f10fa 2026-12-05
   (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
   through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. Captured steering rules are
-  appended to the per-install `STEERING.local.md`, never to the tracked
-  STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
+  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  owner's own layer (dashboard editor); the triage pipeline no longer appends
+  captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
@@ -4618,6 +4618,21 @@ verified: 242ea4a32 2026-11-30
   rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
   cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
   the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules capture, Genesis chat** (`cc/conversation.py`
+  `_capture_owner_turn`, `corrections.spawn_chat_capture`): each owner turn on an
+  owner-attended channel goes to the same capture as `genesis_chat`, in a
+  background task started before the Claude Code call, so a timeout or error
+  still captures. Telegram: only the owner's own messages (the first
+  `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
+  context is the Genesis message replied to, else the last Genesis reply, and
+  the quote check covers the 200 `telegram_messages` rows before it in the same
+  thread. Terminal: keyed by the Genesis session and a clock reading; context
+  and quote check come from the session's last 200 replies, which the loop keeps
+  in memory for its 50 most recently active terminal sessions (moved with a
+  stale-resume recovery, lost on restart). A terminal turn with no kept reply (a
+  session's first turn, or after a restart or reset) is not captured.
+  Memories name the Genesis session, no line. The triage pipeline no
+  longer writes `STEERING.local.md`; BIS still logs approach-failure corrections.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus

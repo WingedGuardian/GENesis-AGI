@@ -600,7 +600,6 @@ async def init(rt: GenesisRuntime) -> None:
             event_bus=rt._event_bus,
             router=rt._router,
             runtime=rt,
-            identity_loader=getattr(rt, "_identity_loader", None),
         )
         logger.info("Genesis triage pipeline created")
 

@@ -306,6 +306,7 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
                 # owner reply); the quoted text can relay external content, so scan
                 # slash intents (/task, /model, …) from the OWNER's reply only.
                 intent_text=msg.text if composite else None,
+                message_id=ctx.owner_message_id(msg, user),
             )
         finally:
             if progress is not None:
@@ -517,6 +518,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
                 thread_id=tid,
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
+                message_id=ctx.owner_message_id(msg, user),
             )
         finally:
             if progress is not None:
@@ -705,6 +707,8 @@ async def _handle_media_inner(
                 thread_id=tid,
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
+                message_id=ctx.owner_message_id(msg, user),
+                owner_text=caption or "",  # the prompt around it is Genesis's wording
             )
         finally:
             if progress is not None:

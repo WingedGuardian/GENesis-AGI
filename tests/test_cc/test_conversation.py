@@ -267,6 +267,163 @@ async def test_triage_pipeline_fires_on_response(db, mock_invoker, assembler):
     assert args[2] == "terminal"  # channel
 
 
+@pytest.fixture
+def chat_capture(monkeypatch):
+    """The runtime services capture uses, and a spy where the background task starts."""
+    from unittest.mock import MagicMock
+
+    from genesis.learning import corrections
+    from genesis.runtime import GenesisRuntime
+
+    rt = SimpleNamespace(router=object(), memory_store=object(), idle_detector=None)
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: rt))
+    spy = MagicMock()
+    monkeypatch.setattr(corrections, "spawn_chat_capture", spy)
+    return rt, spy
+
+
+@pytest.mark.asyncio
+async def test_an_owner_chat_message_is_captured_with_the_owners_words(
+    db, mock_invoker, assembler, chat_capture
+):
+    """A quote-reply hands capture the OWNER's words (never the composite), keyed
+    by chat, thread and message; the triage call is unchanged."""
+    rt, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    composite = "[User replied to this message:]\nquoted\n\n[User's reply:]\nstop that"
+    await loop.handle_message_streaming(
+        composite, user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        thread_id="7", intent_text="stop that", message_id=99,
+    )
+    conn, router, memory, turn = spy.call_args.args
+    assert (conn, router, memory) == (db, rt.router, rt.memory_store)
+    assert (turn.chat_id, turn.thread_id, turn.message_id, turn.text) == (42, 7, 99, "stop that")
+    session = await cc_sessions.get_active_foreground(
+        db, user_id="tg-1", channel="telegram", thread_id="7"
+    )
+    assert turn.session_id == session["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [CCTimeoutError("slow"), CCProcessError("boom")])
+async def test_a_turn_whose_call_fails_is_still_captured(
+    db, mock_invoker, assembler, chat_capture, error
+):
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(side_effect=error)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "never do that", user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        message_id=5,
+    )
+    assert spy.call_args.args[3].message_id == 5
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_turn_is_keyed_by_session_and_clock(
+    db, mock_invoker, assembler, chat_capture
+):
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for reply in ("First reply", "Second reply", "Third reply"):
+        mock_invoker.run_streaming.return_value = _make_output(text=reply)
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    # The first turn has no kept reply to check quotes against, so it is skipped.
+    second, third = (c.args[3] for c in spy.call_args_list)
+    assert second.chat_id is None and second.text == "stop that"
+    assert second.earlier == ("First reply",)
+    assert second.session_id == third.session_id and second.message_id < third.message_id
+    assert third.earlier == ("First reply", "Second reply")  # the replies before it
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_turn_with_no_kept_reply_is_not_captured(
+    db, mock_invoker, assembler, chat_capture, caplog
+):
+    """After a restart or reset the loop holds no reply for the session: no quote
+    check (spec S2) is possible, so the turn is skipped rather than risked."""
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    with caplog.at_level("INFO", logger="genesis.cc.conversation"):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    spy.assert_not_called()
+    assert "no earlier reply kept" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_stale_resume_moves_the_kept_replies_to_the_new_session(
+    db, mock_invoker, assembler, chat_capture
+):
+    _, spy = chat_capture
+    await _setup_session_with_cc_sid(db)
+    calls = 0
+
+    async def _stream(inv, on_event=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CCSessionError("session expired")
+        return _make_output(text=f"Reply {calls}", session_id=f"cc-new-{calls}")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    loop._remember_reply("resume-sess", "Earlier reply")
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    after = spy.call_args.args[3]
+    assert after.session_id != "resume-sess"
+    assert after.earlier == ("Earlier reply", "Reply 2")  # from before and during the recovery
+    assert "resume-sess" not in loop._replies
+
+
+@pytest.mark.asyncio
+async def test_no_capture_without_a_running_runtime(
+    db, mock_invoker, assembler, chat_capture, monkeypatch
+):
+    """peek(), never instance(): capture does not build a blank runtime."""
+    from genesis.runtime import GenesisRuntime
+
+    _, spy = chat_capture
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: None))
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):  # the second turn has a kept reply; only the runtime is missing
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    spy.assert_not_called()
+
+
+def test_reply_memory_is_bounded(loop, monkeypatch):
+    from genesis.cc import conversation
+
+    monkeypatch.setattr(conversation, "_REPLY_SESSIONS", 2)
+    monkeypatch.setattr(conversation, "_REPLY_MEMORY", 2)
+    for session, reply in [("a", "1"), ("a", "2"), ("a", "3"), ("b", "x"), ("c", "y")]:
+        loop._remember_reply(session, reply)
+    assert list(loop._replies) == ["b", "c"]  # the least recently active went first
+    loop._remember_reply("b", "z")
+    assert list(loop._replies) == ["c", "b"]
+    assert list(loop._replies["b"]) == ["x", "z"]
+
+
+@pytest.mark.asyncio
+async def test_no_capture_without_an_owner_message(db, mock_invoker, assembler, chat_capture):
+    """Telegram with no owner message id (another user, a forward) and a gateway
+    channel hand nothing to capture."""
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "stop that", user_id="tg-2", channel=ChannelType.TELEGRAM, chat_id="42"
+    )
+    await loop.handle_message_streaming(
+        "stop that", user_id="w1", channel=ChannelType.WEB, chat_id="42", message_id=5
+    )
+    spy.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_should_reset_handles_naive_timestamp(loop, mock_invoker, db):
     """Morning reset should handle naive (no timezone) ISO timestamps."""

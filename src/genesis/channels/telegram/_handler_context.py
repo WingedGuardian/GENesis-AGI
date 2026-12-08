@@ -68,6 +68,8 @@ class HandlerContext:
     proposal_workflow: object | None = None
     # Card-release approval (payments/approval.py); None on the legacy bridge.
     payment_approvals: object | None = None
+    # The owner: the first TELEGRAM_ALLOWED_USERS id as written (bridge_config).
+    owner_id: int | None = None
 
     draft_streaming_enabled: bool = True
     typing_breaker_instance: TypingCircuitBreaker = field(init=False)
@@ -99,6 +101,15 @@ class HandlerContext:
         if not self.allowed_users:
             return True
         return user_id in self.allowed_users
+
+    def owner_message_id(self, msg, user) -> int | None:
+        """*msg*'s id when the OWNER wrote it (not another allowed user, not a
+        forward): the key learned-rules capture reads it by. Else None."""
+        if self.owner_id is None or getattr(user, "id", None) != self.owner_id:
+            return None
+        if getattr(msg, "forward_origin", None) is not None:
+            return None
+        return msg.message_id
 
     def thread_id(self, update: Update) -> str | None:
         msg = update.message or update.effective_message

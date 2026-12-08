@@ -83,6 +83,9 @@ class OwnerTurn:
     # messages before it), as :func:`_plain`, without compaction summaries: a
     # quote found in any of them is not the owner's own.
     genesis_texts: frozenset[str] = frozenset()
+    # Genesis chat only: the Genesis session (cc_sessions.id) a memory is attributed
+    # to, since session_id there is the chat (Telegram) and the locator no line.
+    origin_session: str | None = None
 
 
 _PROMPT = """\
@@ -334,6 +337,7 @@ async def _remember(memory, item: dict, turn: OwnerTurn, words: str, source: str
     gate relaxation as not adopted; neither carries the drafted rule.
     """
     extra = {}
+    chat = source == "genesis_chat"
     if reason == "quoted_material":
         content = f'Owner pasted (not adopted as a rule): "{words}"'
         extra["origin_class"] = "external_untrusted"
@@ -350,8 +354,8 @@ async def _remember(memory, item: dict, turn: OwnerTurn, words: str, source: str
         memory_type="episodic",
         tags=["owner_correction", reason],
         confidence=float(item["confidence"]),
-        source_session_id=turn.session_id,
-        source_line_range=(int(turn.locator), int(turn.locator)),
+        source_session_id=turn.origin_session if chat else turn.session_id,
+        source_line_range=None if chat else (int(turn.locator), int(turn.locator)),
         source_pipeline=source,
         force_fts5_only=True,
         **extra,
@@ -535,13 +539,127 @@ async def spawn_capture(db, router, memory, turns: list[OwnerTurn]) -> None:
                 MAX_TURNS,
             )
             turns = turns[-MAX_TURNS:]
-        rows = await (await db.execute("PRAGMA database_list")).fetchall()
-        path = next((row[2] for row in rows if row[1] == "main"), "")
-        if not path:
-            logger.info("Correction capture skipped: the database has no file")
-            return
-        task = tracked_task(capture(path, router, memory, turns), name="correction-capture")
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+        path = await _db_file(db)
+        if path:
+            _hold(tracked_task(capture(path, router, memory, turns), name="correction-capture"))
     except Exception:
         logger.error("Correction capture not started", exc_info=True)
+
+
+def _hold(task: asyncio.Task) -> None:
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+
+
+async def _db_file(db) -> str:
+    """The file the connection *db* has open, or "" (logged) for an in-memory one."""
+    rows = await (await db.execute("PRAGMA database_list")).fetchall()
+    path = next((row[2] for row in rows if row[1] == "main"), "")
+    if not path:
+        logger.info("Correction capture skipped: the database has no file")
+    return path
+
+
+@dataclass(frozen=True)
+class ChatTurn:
+    """One owner message on Genesis chat, as the conversation loop received it."""
+
+    session_id: str  # the Genesis session (cc_sessions.id)
+    chat_id: int | None  # the Telegram chat; None on the terminal, which stores none
+    thread_id: int | None
+    message_id: int  # the Telegram message, or a per-turn clock reading on the terminal
+    text: str  # the owner's own words: never a quote-reply composite
+    # Terminal only: the session's earlier Genesis replies, oldest first, as the loop
+    # kept them (Telegram reads its own from telegram_messages).
+    earlier: tuple[str, ...] = ()
+
+
+# Interim progress rows (channels/telegram/_progress.py): Genesis text, never a reply.
+_PROGRESS_SENDER = "genesis-progress"
+
+
+async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
+    """*turn* as an :class:`OwnerTurn`.
+
+    A Telegram turn is keyed by its chat, because message ids are unique per chat
+    and a chat outlives its Genesis sessions. Its context is the Genesis message it
+    replies to, else the last Genesis reply stored before it; the quote check
+    covers every Genesis message among the :data:`_LOOKBACK` messages before it in
+    the same thread (a forum topic, or the chat's unthreaded messages). None when
+    the message was never stored. A terminal turn has no stored messages: it is
+    keyed by its Genesis session, and its context and quote check come from the
+    replies the loop kept (``turn.earlier``).
+    """
+    if turn.chat_id is None:
+        now = datetime.now(UTC).isoformat()
+        context = turn.earlier[-1] if turn.earlier else ""
+        seen = frozenset(_plain(text) for text in turn.earlier)
+        return OwnerTurn(
+            turn.session_id,
+            str(turn.message_id),
+            turn.text,
+            context,
+            now,
+            seen,
+            origin_session=turn.session_id,
+        )
+    cursor = await db.execute(
+        "SELECT id, timestamp, reply_to_message_id FROM telegram_messages "
+        "WHERE chat_id = ? AND message_id = ? AND direction = 'inbound'",
+        (turn.chat_id, turn.message_id),
+    )
+    own = await cursor.fetchone()
+    if own is None:
+        logger.info("Correction capture skipped: message %d not stored", turn.message_id)
+        return None
+    cursor = await db.execute(
+        "SELECT direction, sender, content FROM telegram_messages WHERE chat_id = ? "
+        "AND id < ? AND thread_id IS ? ORDER BY id DESC LIMIT ?",
+        (turn.chat_id, own[0], turn.thread_id, _LOOKBACK),
+    )
+    replies = [  # newest first
+        (row[1], row[2] or "") for row in await cursor.fetchall() if row[0] == "outbound"
+    ]
+    cursor = await db.execute(
+        "SELECT content FROM telegram_messages "
+        "WHERE chat_id = ? AND message_id = ? AND direction = 'outbound'",
+        (turn.chat_id, own[2]),
+    )
+    replied = await cursor.fetchone() if own[2] is not None else None
+    if replied is not None:
+        context = replied[0] or ""
+        replies.append(("genesis", context))
+    else:
+        context = next((text for sender, text in replies if sender != _PROGRESS_SENDER), "")
+    seen = frozenset(_plain(text) for _, text in replies)
+    return OwnerTurn(
+        str(turn.chat_id),
+        str(turn.message_id),
+        turn.text,
+        context,
+        own[1],
+        seen,
+        origin_session=turn.session_id,
+    )
+
+
+async def _capture_chat_turn(db, router, memory, turn: ChatTurn) -> None:
+    try:
+        if not turn.text.strip() or lever.mode() == "off":
+            return
+        owner = await chat_owner_turn(db, turn)
+        path = await _db_file(db) if owner is not None else ""
+        if path:
+            await capture(path, router, memory, [owner], source="genesis_chat")
+    except Exception:
+        logger.error("Genesis-chat correction capture failed", exc_info=True)
+
+
+def spawn_chat_capture(db, router, memory, turn: ChatTurn) -> None:
+    """Capture one owner chat message in the background; never raises or waits."""
+    from genesis.util.tasks import tracked_task
+
+    try:
+        _hold(tracked_task(_capture_chat_turn(db, router, memory, turn), name="chat-capture"))
+    except Exception:
+        logger.error("Genesis-chat correction capture not started", exc_info=True)

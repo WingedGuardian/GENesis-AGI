@@ -694,3 +694,149 @@ async def test_the_cycle_passes_genesis_text_from_before_the_watermark(tmp_path,
     (turn,) = spawn.call_args.args[3]
     assert turn.locator == "1" and turn.context == GENESIS  # seeded from before the delta
     assert cx._plain(GENESIS) in turn.genesis_texts
+
+
+# ── Genesis-chat source ─────────────────────────────────────────────────────
+
+
+async def _chat(db_path):
+    """A Telegram chat: Genesis, a progress note, the owner's message 5, and rows
+    after it, in another thread and in another chat."""
+    from genesis.db.crud.telegram_messages import store
+
+    conn = await aiosqlite.connect(str(db_path))
+    rows = [
+        (42, 1, None, "user", "hello there", "inbound"),
+        (42, 2, None, "genesis", GENESIS, "outbound"),
+        (42, 3, None, "genesis-progress", "Still working on it", "outbound"),
+        (42, 4, 9, "genesis", "A reply in another thread", "outbound"),
+        (7, 2, None, "genesis", "A reply in another chat", "outbound"),
+        (42, 5, None, "user", OWNER, "inbound"),
+        (42, 6, None, "genesis", "Understood, the linter runs first now.", "outbound"),
+    ]
+    for chat, mid, thread, sender, content, direction in rows:
+        await store(
+            conn,
+            chat_id=chat,
+            message_id=mid,
+            thread_id=thread,
+            sender=sender,
+            content=content,
+            direction=direction,
+        )
+    return conn
+
+
+async def test_a_chat_turn_reads_its_context_from_the_chat_before_it(db_path):
+    conn = await _chat(db_path)
+    try:
+        turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 42, None, 5, OWNER))
+        assert (turn.session_id, turn.locator, turn.text) == ("42", "5", OWNER)
+        assert turn.context == GENESIS  # the last reply, not the progress note
+        assert cx._plain("Still working on it") in turn.genesis_texts
+        assert cx._plain(GENESIS) in turn.genesis_texts
+        assert not any("Understood" in g or "another chat" in g for g in turn.genesis_texts)
+        threaded = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 42, 9, 5, OWNER))
+        assert threaded.context == "A reply in another thread"
+        assert await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 42, None, 404, OWNER)) is None
+    finally:
+        await conn.close()
+
+
+async def _spawn_chat(conn, router, memory, text=OWNER):
+    cx.spawn_chat_capture(conn, router, memory, cx.ChatTurn("gs-1", 42, None, 5, text))
+    await asyncio.gather(*cx._TASKS)
+
+
+async def test_a_chat_correction_is_captured_as_genesis_chat(db_path, memory):
+    conn = await _chat(db_path)
+    try:
+        await _spawn_chat(conn, _router(_result()), memory)
+    finally:
+        await conn.close()
+    (ev,) = await _evidence(db_path)
+    assert ev[1:3] == ("42", "5")
+    async with aiosqlite.connect(str(db_path)) as c:
+        cursor = await c.execute("SELECT source FROM learned_rule_evidence")
+        assert (await cursor.fetchone())[0] == "genesis_chat"
+
+
+async def test_a_quote_from_an_earlier_genesis_reply_is_not_learned(db_path, memory):
+    conn = await _chat(db_path)
+    try:
+        router = _router(_result(quote="I committed the change without running anything"))
+        await _spawn_chat(conn, router, memory, text=f"{OWNER} {GENESIS}")
+    finally:
+        await conn.close()
+    assert await _rules(db_path) == []
+
+
+@pytest.mark.parametrize("off, text", [(True, OWNER), (False, "   ")])
+async def test_no_chat_call_when_off_or_empty(db_path, memory, lever_cfg, off, text):
+    lever_cfg["mode"] = "off" if off else "shadow"
+    router = _router(_result())
+    conn = await _chat(db_path)
+    try:
+        await _spawn_chat(conn, router, memory, text=text)
+    finally:
+        await conn.close()
+    router.route_call.assert_not_called()
+
+
+async def test_a_quote_reply_takes_the_replied_genesis_message_as_context(db_path):
+    from genesis.db.crud.telegram_messages import store
+
+    conn = await _chat(db_path)
+    try:
+        await store(
+            conn,
+            chat_id=42,
+            message_id=8,
+            sender="user",
+            content="No, not like that",
+            reply_to_message_id=2,
+        )
+        turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 42, None, 8, "No"))
+        assert turn.context == GENESIS  # the message replied to, not the newest reply
+        assert turn.origin_session == "gs-1"
+    finally:
+        await conn.close()
+
+
+async def test_a_terminal_turn_is_keyed_by_its_session(db_path):
+    async with aiosqlite.connect(str(db_path)) as conn:
+        turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", None, None, 123, OWNER))
+    assert (turn.session_id, turn.locator, turn.context) == ("gs-1", "123", "")
+    assert turn.genesis_texts == frozenset() and turn.origin_session == "gs-1"
+
+
+async def test_a_chat_memory_names_the_genesis_session_and_no_line(db_path, memory):
+    conn = await _chat(db_path)
+    try:
+        await _spawn_chat(conn, _router(_result(scope="project")), memory)
+    finally:
+        await conn.close()
+    kwargs = memory.store.call_args.kwargs
+    assert kwargs["source_session_id"] == "gs-1" and kwargs["source_line_range"] is None
+    assert kwargs["source_pipeline"] == "genesis_chat"
+
+
+async def test_a_chat_capture_failure_is_logged_not_raised(db_path, memory, caplog):
+    with patch.object(cx, "chat_owner_turn", AsyncMock(side_effect=RuntimeError("db gone"))):
+        async with aiosqlite.connect(str(db_path)) as conn:
+            await _spawn_chat(conn, _router(_result()), memory)
+    assert "Genesis-chat correction capture failed" in caplog.text
+
+
+async def test_a_terminal_quote_of_an_earlier_reply_is_dropped(db_path, memory):
+    """Spec S2 on the terminal: the loop's kept replies are the Genesis text."""
+    earlier = ("Something else entirely.", GENESIS)
+    async with aiosqlite.connect(str(db_path)) as conn:
+        turn = await cx.chat_owner_turn(
+            conn, cx.ChatTurn("gs-1", None, None, 123, f"{OWNER} {GENESIS}", earlier)
+        )
+    assert turn.context == GENESIS  # the previous reply
+    router = _router(_result(quote="I committed the change without running anything"))
+    counts = await cx.capture(db_path, router, memory, [turn], source="genesis_chat")
+    assert counts == {"quote_in_genesis_turn": 1}
+    assert await _rules(db_path) == []

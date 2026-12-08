@@ -45,6 +45,7 @@ def _make_update(user_id=123, text="hello", chat_id=456, message_id=789):
     msg.reply_markdown_v2 = AsyncMock()
     msg.reply_html = AsyncMock()
     msg.message_thread_id = None
+    msg.forward_origin = None
 
     update.message = msg
     update.effective_message = msg
@@ -89,6 +90,7 @@ def handlers(mock_loop, mock_adapter, dedupe):
         adapter=mock_adapter,
         db=mock_loop._db,
         dedupe=dedupe,
+        owner_id=123,
     )
 
 
@@ -125,6 +127,7 @@ async def test_text_handler_calls_streaming(handlers, mock_loop):
     assert args[0] == "test message"
     assert kwargs["user_id"] == "tg-123"
     assert kwargs["channel"] == ChannelType.TELEGRAM
+    assert kwargs["message_id"] == 789  # the stored inbound message: learned-rules capture
 
 
 # ── /stop interrupt keying ───────────────────────────────────────────────
@@ -431,6 +434,7 @@ async def test_voice_transcription_success_calls_cc(handlers, mock_loop):
     mock_loop.handle_message_streaming.assert_called_once()
     call_args = mock_loop.handle_message_streaming.call_args
     assert call_args.args[0] == "hello from voice"
+    assert call_args.kwargs["message_id"] == 789
 
 
 @pytest.mark.asyncio
@@ -764,6 +768,8 @@ async def test_photo_downloads_and_processes(handlers, mock_loop):
     mock_loop.handle_message_streaming.assert_called_once()
     call_args = mock_loop.handle_message_streaming.call_args
     assert "What's this?" in call_args.args[0]
+    assert call_args.kwargs["message_id"] == 789
+    assert call_args.kwargs["owner_text"] == "What's this?"  # the caption, not the prompt
 
 
 @pytest.mark.asyncio
@@ -1451,3 +1457,38 @@ async def test_a_rescued_answer_carries_the_header_it_still_owes(
         "[Opus 5.5 / High]\nHalf of the answer"
     ), sent
     assert streamer.owed_header == ""
+
+
+# ── Learned-rules capture: only the owner's own messages carry an id ──────
+
+
+@pytest.mark.asyncio
+async def test_another_allowed_user_or_a_forward_carries_no_message_id(
+    mock_loop, mock_adapter, dedupe
+):
+    handlers = make_handlers_v2(
+        mock_loop,
+        allowed_users={123, 321},
+        whisper_model="base",
+        adapter=mock_adapter,
+        db=mock_loop._db,
+        dedupe=dedupe,
+        owner_id=123,
+    )
+    forwarded = _make_update(message_id=790)
+    forwarded.message.forward_origin = MagicMock()  # forwarded text is not the owner's
+    for update in (_make_update(user_id=321), forwarded):
+        mock_loop.handle_message_streaming.reset_mock()
+        await handlers["text"](update, _make_context())
+        mock_loop.handle_message_streaming.assert_called_once()
+        assert mock_loop.handle_message_streaming.call_args.kwargs["message_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_photo_caption_carries_no_message_id(handlers, mock_loop):
+    update = _make_photo_update(caption="Never do this")
+    update.message.forward_origin = MagicMock()
+    with patch("genesis.channels.telegram._handler_messages._MEDIA_DIR") as mock_dir:
+        mock_dir.__truediv__ = MagicMock(return_value=MagicMock())
+        await handlers["photo"](update, _make_media_context())
+    assert mock_loop.handle_message_streaming.call_args.kwargs["message_id"] is None

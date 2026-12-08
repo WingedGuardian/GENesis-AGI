@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -83,9 +84,16 @@ _BG_TRUNCATION_NOTICE = (
 )
 
 
+# Terminal sessions store no messages, so the loop keeps each one's recent replies
+# for learned-rules capture: the quote check (spec S2) and the turn's context.
+_REPLY_MEMORY = 200  # replies kept per session
+_REPLY_SESSIONS = 50  # sessions kept; the least recently active is dropped first
+
+
 def _bg_notice(output) -> str:
     """The truncation notice when a reply's background work was cut off, else ''."""
     return _BG_TRUNCATION_NOTICE if getattr(output, "bg_truncated", False) else ""
+
 
 
 # What a turn says when an over-limit stream line ate its answer. A SENTENCE,
@@ -567,6 +575,7 @@ class ConversationLoop:
         self._default_model = default_model
         self._default_effort = default_effort
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._replies: dict[str, deque[str]] = {}  # terminal session id -> its replies
 
     async def interrupt(self, key: str | None = None) -> None:
         """Send interrupt (SIGINT) to a session's CC subprocess, if any.
@@ -919,10 +928,28 @@ class ConversationLoop:
 
             return "\n".join(parts)
 
-    async def handle_message_streaming(
+    async def handle_message_streaming(self, text: str, **kwargs: Any) -> str:
+        """Like handle_message but uses streaming for live progress; keyword
+        arguments as :meth:`_stream_turn`. A terminal reply is kept for the
+        session's next learned-rules capture."""
+        turn: dict[str, str] = {}
+        reply = await self._stream_turn(text, turn=turn, **kwargs)
+        if turn.get("terminal_session") and reply:
+            self._remember_reply(turn["terminal_session"], reply)
+        return reply
+
+    def _remember_reply(self, session_id: str, reply: str) -> None:
+        replies = self._replies.pop(session_id, None) or deque(maxlen=_REPLY_MEMORY)
+        replies.append(reply)
+        self._replies[session_id] = replies  # re-inserted: the most recent is last
+        while len(self._replies) > _REPLY_SESSIONS:
+            self._replies.pop(next(iter(self._replies)))
+
+    async def _stream_turn(
         self,
         text: str,
         *,
+        turn: dict[str, str],
         user_id: str,
         channel: ChannelType,
         on_event: Callable[[StreamEvent], Awaitable[None]] | None = None,
@@ -930,13 +957,20 @@ class ConversationLoop:
         session_key: str | None = None,
         chat_id: str | None = None,
         intent_text: str | None = None,
+        message_id: int | None = None,
+        owner_text: str | None = None,
     ) -> str:
         """Like handle_message but uses streaming for live progress.
 
-        ``session_key`` (opaque) is stamped on the CC invocation so a caller's
+        ``turn`` receives ``terminal_session``, the session a terminal reply
+        belongs to. ``session_key`` (opaque) is stamped on the CC invocation so a caller's
         interrupt (Telegram /stop) targets this session's subprocess (cc-loop-01).
         ``intent_text`` (WS-3): owner-authored text to scan for slash intents when
         *text* is a composite (quote-reply) — see :meth:`handle_message`.
+        ``message_id``: the stored inbound Telegram message of the OWNER (the
+        caller passes None for anyone else and for forwarded text), so learned-rules
+        capture can read it; ``owner_text`` is the owner's own words in it
+        (default: the intent text, else *text*).
         """
         try:
             from genesis.runtime import GenesisRuntime
@@ -989,6 +1023,7 @@ class ConversationLoop:
         )
         if session and self._should_reset(session):
             self._session_locks.pop(session["id"], None)
+            self._replies.pop(session["id"], None)
             await self._session_mgr.complete(session["id"])
             session = None
 
@@ -1001,10 +1036,16 @@ class ConversationLoop:
             user_id=user_id, channel=channel, model=model, effort=effort,
             thread_id=thread_id, chat_id=chat_id,
         )
+        if str(channel) == ChannelType.TERMINAL.value:
+            turn["terminal_session"] = session["id"]
 
         # Set session context for eval attribution (same as handle_message).
         from genesis.observability.session_context import set_session_id as _set_sid
         _set_sid(session["id"])
+        self._capture_owner_turn(
+            session["id"], channel, chat_id, thread_id, message_id,
+            scan_text if owner_text is None else owner_text,
+        )
 
         # The real chat id (negative in groups); the DM convention otherwise.
         # Used for the recovery recap and the contingency history block.
@@ -1191,7 +1232,7 @@ class ConversationLoop:
                     invocation, session=session, was_resume=bool(cc_sid),
                     prompt_text=prompt_text, model=model, effort=effort,
                     user_id=user_id, channel=channel, thread_id=thread_id,
-                    on_event=_failover_tracked,
+                    on_event=_failover_tracked, turn=turn,
                 )
             except CCTimeoutError:
                 self._fire_failure_detection("timeout")
@@ -1478,6 +1519,7 @@ class ConversationLoop:
         channel: ChannelType,
         thread_id: str | None,
         on_event: Callable[[StreamEvent], Awaitable[None]] | None,
+        turn: dict[str, str] | None = None,
     ) -> tuple[Any, dict]:
         """Streaming variant of _try_invoke with resume-failure recovery."""
         if not was_resume:
@@ -1510,7 +1552,7 @@ class ConversationLoop:
                 raise
             session = await self._recover_stale_resume(
                 session, user_id=user_id, channel=channel,
-                thread_id=thread_id, model=model, effort=effort,
+                thread_id=thread_id, model=model, effort=effort, turn=turn,
             )
             fresh_inv = await self._build_fresh_invocation(
                 prompt_text, model=model, effort=effort,
@@ -2117,10 +2159,16 @@ class ConversationLoop:
         thread_id: str | None,
         model: CCModel,
         effort: EffortLevel,
+        turn: dict[str, str] | None = None,
     ) -> dict:
-        """Clear stale cc_session_id, fail old session, create fresh one."""
+        """Clear stale cc_session_id, fail old session, create fresh one.
+
+        A terminal session's kept replies move to the new session, and *turn*
+        (the streaming turn record) is pointed at it, so this turn's reply lands
+        there too, even when the fresh retry fails."""
         old_id = old_session["id"]
         self._session_locks.pop(old_id, None)
+        replies = self._replies.pop(old_id, None)
         old_cc_sid = old_session.get("cc_session_id", "?")
         logger.warning(
             "CC resume failed for session %s (cc_session_id=%s), retrying fresh",
@@ -2132,6 +2180,10 @@ class ConversationLoop:
             user_id=user_id, channel=channel, model=model, effort=effort,
             thread_id=thread_id,
         )
+        if replies is not None:
+            self._replies[new_session["id"]] = replies
+        if turn is not None and turn.get("terminal_session") == old_id:
+            turn["terminal_session"] = new_session["id"]
         return new_session
 
     def _resolve_effort(self, intent, model: CCModel, session, channel) -> EffortLevel:
@@ -2754,6 +2806,43 @@ class ConversationLoop:
             (session_id or "-")[:8],
         )
         return f"{CONTINGENCY_HEADER_PREFIX}{model_note} — CC limits reached]\n\n{response}"
+
+    def _capture_owner_turn(
+        self, session_id: str, channel: ChannelType, chat_id: str | None,
+        thread_id: str | None, message_id: int | None, text: str,
+    ) -> None:
+        """Hand an owner turn to learned-rules capture in the background (spec §3,
+        Genesis chat). Telegram needs the stored message id the handler passes for
+        the owner only; the terminal stores none, so a clock reading keys the turn
+        and the loop's own record of the session's replies is its history.
+        Never raises, never waits."""
+        if not is_owner_attended_channel(channel):
+            return
+        try:
+            import time
+
+            from genesis.learning.corrections import ChatTurn, spawn_chat_capture
+            from genesis.runtime import GenesisRuntime
+
+            if str(channel) == ChannelType.TERMINAL.value:
+                earlier = tuple(self._replies.get(session_id, ()))
+                if not earlier:
+                    # No reply kept (a new session, a restart, a reset): the quote
+                    # check (spec S2) has nothing to compare, and a missed rule
+                    # costs less than a wrong one.
+                    logger.info("Terminal turn not captured: no earlier reply kept")
+                    return
+                turn = ChatTurn(session_id, None, None, time.time_ns(), text, earlier)
+            elif message_id is None or not chat_id:
+                return
+            else:
+                thread = int(thread_id) if thread_id else None
+                turn = ChatTurn(session_id, int(chat_id), thread, message_id, text)
+            rt = GenesisRuntime.peek()  # never builds a blank runtime
+            if rt is not None and rt.router is not None:
+                spawn_chat_capture(self._db, rt.router, rt.memory_store, turn)
+        except Exception:
+            logger.error("Owner turn not handed to correction capture", exc_info=True)
 
     async def _fire_triage(self, output: Any, user_text: str, channel: str) -> None:
         """Fire-and-forget triage pipeline. Never crashes the main flow."""
