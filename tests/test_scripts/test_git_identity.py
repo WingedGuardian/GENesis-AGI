@@ -56,6 +56,21 @@ def test_an_account_with_no_display_name_uses_its_login(tmp_path):
     )
 
 
+def test_a_name_of_only_punctuation_uses_the_login(tmp_path):
+    # git refuses "<>" outright ("name consists only of disallowed characters").
+    for i, bad in enumerate(["<>", " . ", '".,"', "\x01"]):
+        assert _identity(tmp_path / str(i), _answer("12345", "octocat", bad))[0] == "octocat"
+    assert _identity(tmp_path / "ok", _answer("12345", "octocat", "<J.>"))[0] == "<J.>"
+
+
+def test_the_account_is_read_from_github_com(tmp_path):
+    # GH_HOST may point gh at an Enterprise server; the noreply address is GitHub.com's.
+    body = 'case " $* " in *" --hostname github.com "*) ;; *) exit 1;; esac\n' + _answer(
+        "12345", "octocat", "Mona"
+    )
+    assert _identity(tmp_path, body) == ("Mona", "12345+octocat@users.noreply.github.com")
+
+
 def test_a_backslash_in_the_name_is_kept_as_written(tmp_path):
     assert _identity(tmp_path, _answer("12345", "octocat", "A\\B"))[0] == "A\\B"
 
