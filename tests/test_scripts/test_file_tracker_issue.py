@@ -242,7 +242,8 @@ def test_a_validator_filing_is_source_validation():
 
 
 def test_an_unreadable_label_file_refuses(monkeypatch):
-    import issue_labels  # noqa: PLC0415 - validate_labels put scripts/ on the path
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    import issue_labels  # noqa: PLC0415 - the same module validate_labels imports
 
     def broken(*_a, **_k):
         raise issue_labels.LabelConfigError("gone")
@@ -261,7 +262,7 @@ def test_issue_creation_requires_every_axis_but_source_with_a_validator(tmp_path
     assert "--kind" in capsys.readouterr().err
 
 
-def test_label_sets_match_the_canonical_server_side_sets():
+def test_label_sets_match_the_canonical_server_side_sets(monkeypatch):
     """Drift-lock: these mirror contributor_issue.py, which enforces them fail-closed.
 
     A mirror that silently drifts is worse than no mirror — this asserts the WHOLE
@@ -275,6 +276,7 @@ def test_label_sets_match_the_canonical_server_side_sets():
         start = src.index(f"{name} = frozenset")
         end = src.index(")", src.index("}", start)) + 1
         exec(compile(src[start:end], "<canonical>", "exec"), ns)  # noqa: S102
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
     import issue_labels  # noqa: PLC0415
 
     assert ns["_AREA_LABELS"] == set(issue_labels.load().values["area"])

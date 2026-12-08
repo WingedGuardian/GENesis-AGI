@@ -93,7 +93,8 @@ def test_a_failed_create_is_reported_and_the_rest_still_run(capsys):
 
 
 def test_an_unreadable_label_file_exits_2(monkeypatch):
-    import issue_labels  # noqa: PLC0415 - sync put scripts/ on the path
+    monkeypatch.syspath_prepend(str(_ROOT / "scripts"))
+    import issue_labels  # noqa: PLC0415 - the same module sync imports
 
     def broken(*_a, **_k):
         raise issue_labels.LabelConfigError("gone")

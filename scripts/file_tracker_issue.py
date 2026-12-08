@@ -48,7 +48,10 @@ Usage:
     file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
         --area area:memory --source source:session --priority priority:normal \\
         --difficulty "help wanted" [--dry-run]
-        [--validation-pr N --validation-client codex|claude-code]
+    file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
+        --area area:memory --priority priority:normal --difficulty "help wanted" \\
+        --validation-pr N --validation-client codex|claude-code [--dry-run]
+        (a validator filing is source:validation; --source may be omitted)
     file_tracker_issue.py --comment-on 123 --body-file B [--dry-run]
 
 The certainty history above describes issue creation. Comment mode performs one

@@ -283,7 +283,9 @@ def test_main_acts_on_the_issue_as_it_is_now(tmp_path: Path) -> None:
 
 def test_live_falls_back_to_the_snapshot_when_the_read_fails() -> None:
     ev = _event("edited", "snapshot body")
-    assert gate.live(ev, _no_view) == ev
+    got = gate.live(ev, _no_view)
+    assert got["issue"].pop(gate.STALE) is True  # marked, so rule 4 adds nothing
+    assert got == ev
 
 
 def test_main_without_an_event_file_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1000,6 +1002,25 @@ def test_rule4_the_guard_path_never_touches_the_flag() -> None:
     plan = gate.decide(_labelled("labeled", labels=["devin-ready", *_FULL, _FLAG],
                                  label="devin-ready"))
     assert _FLAG not in plan.remove
+
+
+def test_rule4_a_failed_live_read_derives_nothing_but_still_flags(capsys) -> None:
+    """A queued run whose re-read failed holds the event's snapshot: a ``kind:``
+    added since is not in it, and ``--add-label`` never replaces, so deriving
+    ``kind:defect`` there would leave two kinds. The flag still follows the
+    snapshot: a label change since fired its own event, which judges it again."""
+    rest = ["area:memory", "source:owner", "priority:low", "bug"]
+    plan = gate.decide(gate.live(_labelled(labels=rest), _no_view))
+    assert "kind:defect" not in plan.add and _FLAG in plan.add
+    assert "could not be read" in capsys.readouterr().err
+    complete = gate.decide(gate.live(_labelled("edited", labels=[*_FULL, _FLAG]), _no_view))
+    assert _FLAG in complete.remove
+    # The same event read live still derives, and the derivation completes it.
+    live_plan = gate.decide(_labelled(labels=rest))
+    assert "kind:defect" in live_plan.add and _FLAG not in live_plan.add
+    # A read that returns no label list keeps the snapshot's labels: stale too.
+    partial = gate.live(_labelled(labels=["bug"]), lambda n: {"body": "b"})
+    assert partial["issue"][gate.STALE] is True
 
 
 def test_rule4_an_unreadable_label_file_skips_only_this_rule(monkeypatch, capsys) -> None:

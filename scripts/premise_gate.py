@@ -154,6 +154,9 @@ _LABEL_DEFS = {
     ),
 }
 LABELS_FLAG = "labels-missing"
+#: Set by ``live`` on an issue whose current labels could not be read; rule 4
+#: then derives no label, and syncs only the flag.
+STALE = "_labels_stale"
 _LABEL_DEFS[LABELS_FLAG] = (
     "D93F0B",
     "Needs exactly one kind:, area:, source: and priority: label; see config/issue_labels.yaml",
@@ -502,12 +505,23 @@ def _sync_labels_flag(plan: Plan, issue: dict, labels: set[str]) -> None:
     except _labels.LabelConfigError as exc:
         print(f"premise_gate: required-label check skipped: {exc}", file=sys.stderr)
         return
-    add = _labels.derived(
-        labels,
-        axes,
-        bug_form=is_bug_form(issue.get("body") or ""),
-        external=_labels.external_author(issue),
-    )
+    if issue.get(STALE):
+        # A derived label cannot be taken back (``--add-label`` never replaces),
+        # so none is derived from a stale snapshot. The flag still follows it: any
+        # label change since fired its own event, queued behind this run, which
+        # judges the flag again.
+        print(
+            "premise_gate: no labels derived: the issue's current labels could not be read",
+            file=sys.stderr,
+        )
+        add: list[str] = []
+    else:
+        add = _labels.derived(
+            labels,
+            axes,
+            bug_form=is_bug_form(issue.get("body") or ""),
+            external=_labels.external_author(issue),
+        )
     plan.add.extend(add)
     owed = _labels.gaps([*labels, *add], axes)
     if owed and LABELS_FLAG not in labels:
@@ -579,8 +593,9 @@ def owed_answers(issue: dict) -> tuple[str, list[int]]:
     after it. A test pins that agreement cell by cell, at one commit: the hook runs
     the local copy, the Action the default branch's.
 
-    It adds no module, deliberately: the Action sparse-checks out exactly five
-    files, so a new module here would fail every run there. ``issue`` needs
+    It adds no module, deliberately: the Action sparse-checks out a fixed file
+    list (``.github/workflows/premise-gate.yml``), so a new module here fails every
+    run there until it joins that list. ``issue`` needs
     ``body``, ``labels`` and ``created_at``; a caller filing a new issue passes the
     current UTC time.
     """
@@ -837,13 +852,19 @@ def live(event: dict, view: Viewer = _view) -> dict:
     number = issue.get("number")
     current = view(number) if isinstance(number, int) else None
     if not isinstance(current, dict):
-        return event
+        # Rule 4 adds labels: ``--add-label`` never replaces, so a label derived
+        # from a stale snapshot would land beside one added since (``STALE``).
+        return {**event, "issue": {**issue, STALE: True}}
     merged = dict(issue)
     merged["body"] = current.get("body") or ""
     # A read with no label LIST tells us nothing about the labels: keep the
     # event's, so the guard never mistakes "unknown" for "devin-ready is gone".
     live_labels = current.get("labels")
-    merged["labels"] = live_labels if isinstance(live_labels, list) else issue.get("labels") or []
+    if isinstance(live_labels, list):
+        merged["labels"] = live_labels
+    else:
+        merged["labels"] = issue.get("labels") or []
+        merged[STALE] = True
     merged["created_at"] = current.get("createdAt") or issue.get("created_at")
     return {**event, "issue": merged}
 
