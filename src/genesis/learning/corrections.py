@@ -33,6 +33,7 @@ returns its counts.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -44,6 +45,7 @@ from typing import Any
 
 from genesis.db.crud import learned_rules as lr
 from genesis.learning import learned_rules_config as lever
+from genesis.security.card_shapes import REDACTED as _CARD_REDACTED
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +137,7 @@ def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
-_MARKERS = re.compile(r"^(?:\s*(?:#{1,6}|[-*>]|\d+\.)\s+)+", re.MULTILINE)
+_MARKERS = re.compile(r"^(?:[ \t]*(?:#{1,6}|[-*>]|\d+\.)[ \t]+)+", re.MULTILINE)
 
 
 def _plain(text: str) -> str:
@@ -173,9 +175,19 @@ def _own_lines(text: str) -> str:
 
 
 def _redacted(text: str) -> str:
-    from genesis.security.output_scanner import redact_credentials
+    """*text* without credentials, payment card numbers, private locations or
+    email addresses: what may leave the host for the classifier, or be stored."""
+    from genesis.security.card_redaction import redact_text
+    from genesis.security.output_scanner import redact_credentials, redact_locations
 
-    return redact_credentials(text)[0]
+    return redact_locations(redact_text(redact_credentials(text)[0]))
+
+
+@functools.lru_cache(maxsize=1024)
+def _plain_redacted(text: str) -> str:
+    """``_plain(_redacted(text))``, once per text: Genesis turns are checked
+    against every result in a batch."""
+    return _plain(_redacted(text))
 
 
 def _holds(text: str, quote: str) -> bool:
@@ -283,7 +295,8 @@ def parse_results(content: str, n: int) -> list[dict] | None:
     return results
 
 
-_PLACEHOLDER = re.compile(r"\[redacted:[^\]]*\]")
+# Every placeholder _redacted writes.
+_PLACEHOLDER = re.compile(r"\[(?:redacted:[^\]]*|location:[^\]]*)\]|" + re.escape(_CARD_REDACTED))
 
 
 def _prefixes(text: str) -> set[str]:
@@ -305,20 +318,18 @@ def _anchored(quote: str, rule: str) -> bool:
 
 def _check(item: dict, turn: OwnerTurn) -> tuple[str | None, str]:
     """(drop reason or None, the redacted words) for one correction result."""
-    from genesis.security.output_scanner import redact_credentials
-
     quote = _norm(item["quote"])
     # The model saw the redacted turn, so a quote of that is the owner's too.
     if not _holds(turn.text, quote):
         return "quote_not_verbatim", ""
     plain = _plain(quote)
     # Genesis text is kept unredacted; the quote may be of the redacted form.
-    if any(plain in g or plain in _plain(_redacted(g)) for g in turn.genesis_texts):
+    if any(plain in g or plain in _plain_redacted(g) for g in turn.genesis_texts):
         return "quote_in_genesis_turn", ""
     rule = item["rule"]
-    if _PLACEHOLDER.search(rule) or redact_credentials(rule)[0] != rule:
+    if _PLACEHOLDER.search(rule) or _redacted(rule) != rule:
         return "credential", ""
-    words = redact_credentials(quote)[0]
+    words = _redacted(quote)
     return (None, words) if len(words) <= lr.MAX_WORDS_CHARS else ("malformed", "")
 
 

@@ -104,6 +104,15 @@ def _speaks_as_user(obj: dict) -> bool:
     return not (obj.get("isMeta") or obj.get("isCompactSummary"))
 
 
+def _trimmed(text: str) -> str:
+    """*text* without leading blank lines or trailing whitespace. A first line's
+    indentation is kept: it can make the line Markdown code, not prose."""
+    lines = text.rstrip().split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines)
+
+
 def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage | None:
     """Parse one JSONL entry into a ConversationMessage, or None.
 
@@ -135,7 +144,7 @@ def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage 
         # User text message
         return ConversationMessage(
             role=role,
-            text=content.strip(),
+            text=_trimmed(content),
             line_number=line_num,
             timestamp=timestamp,
             owner_typed=typed,
@@ -151,7 +160,7 @@ def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage 
                 continue
             block_type = block.get("type")
             if block_type == "text":
-                text = block.get("text", "").strip()
+                text = _trimmed(block.get("text", ""))
                 if text:
                     text_parts.append(text)
             elif block_type == "tool_use":

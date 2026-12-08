@@ -740,6 +740,51 @@ async def test_no_credential_reaches_the_prompt(db_path, memory):
     assert redacted in words
 
 
+CARD = "4111 1111 1111 1111"  # the standard Visa test number
+
+
+async def test_no_card_number_reaches_the_prompt_or_the_store(db_path, memory):
+    text = f"From now on, run the linter before every commit. Card {CARD} is fine."
+    context = f"I charged card {CARD} and committed."
+    redacted = cx._redacted(f"run the linter before every commit. Card {CARD} is fine")
+    assert "1111" not in redacted
+    router = _router(_result(quote=redacted))
+    counts = await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "4111" not in prompt
+    assert counts == {"added": 1}
+    assert {e[3] for e in await _evidence(db_path)} == {redacted}
+
+
+async def test_a_rule_carrying_a_card_number_is_a_credential(db_path, memory):
+    text = f"From now on, charge card {CARD} for the runners."
+    item = _result(rule=f"Charge card {CARD} for the runners.", quote=text)
+    counts = await cx.capture(db_path, _router(item), memory, [_turn(text=text)])
+    assert counts == {"credential": 1}
+    assert await _rules(db_path) == []
+
+
+async def test_no_private_location_reaches_the_prompt(db_path, memory):
+    where = "build.example.ts.net, mail ops@example.org"
+    text = f"From now on, run the linter before every commit on {where}."
+    router = _router(_result())
+    await cx.capture(db_path, router, memory, [_turn(text=text, context=f"Deployed to {where}.")])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "ts.net" not in prompt and "example.org" not in prompt
+    assert "[location:" in prompt
+
+
+@pytest.mark.parametrize("mark", ["[card redacted]", "[location:email]"])
+async def test_any_redaction_placeholder_in_a_rule_is_a_credential(db_path, memory, mark):
+    item = _result(rule=f"Run the linter with {mark} before committing.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"credential": 1}
+
+
+def test_a_placeholder_word_never_anchors():
+    assert not cx._anchored("use [card redacted] for all purchases", "Never mention the card")
+
+
 async def test_a_bare_reply_whose_quote_holds_a_fence_is_read(db_path, memory):
     text = "From now on, run the linter before every commit, like ```python lint()``` does"
     turns = [
@@ -793,6 +838,8 @@ async def test_a_list_scope_drops_only_that_result(db_path, memory):
         # a line separator before the fence must not shift the block's lines
         "See:" + chr(0x2028) * 2 + "\n```\nFrom now on, run the linter before every commit.\n```",
         "See:\r\n```\r\nFrom now on, run the linter before every commit.\r\n```",
+        # an indented code block, first in the turn
+        "    From now on, run the linter before every commit.\n\nOk?",
     ],
 )
 async def test_any_fenced_paste_is_quoted_material(db_path, memory, text):
