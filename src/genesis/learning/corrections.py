@@ -8,13 +8,17 @@ and wording; code then checks every result before anything is written:
   must not appear in a Genesis or context message before it (in the delta or
   the 200 messages before; compaction summaries excluded), since Genesis's
   output never becomes a rule;
-- a rule the credential redactor would change is dropped, and the stored words
+- every text sent to the model (owner turns, their context, existing rules) is
+  redacted first, so a quote may match the owner text as written or as redacted;
+  a rule the credential redactor would change is dropped, and the stored words
   are redacted;
 - a rule that would relax an approval, review, safety or confirmation step, or
   that rests on forwarded third-party text (a blockquote or fenced block counts),
   or whose quote is under 3 words or shares no content word with the rule, is
   never learned: it goes to memory;
-- a restatement of an active learned rule adds evidence to it;
+- a ``global`` or ``dev`` restatement of an active learned rule (named by the
+  model, or a rule of the same scope with the same text, earlier in the batch)
+  adds evidence to it;
 - only ``global`` and ``dev`` rules at or above :data:`CONFIDENCE_FLOOR` that the
   owner's steering does not already state are added, up to ``max_new_per_day``
   new rules in any 24 hours. Project rulings, low-confidence rules, those over
@@ -140,17 +144,36 @@ def _plain(text: str) -> str:
     return _norm(text.replace("**", "").replace("__", "").replace("`", ""))
 
 
+_FENCES = ("```", "~~~")
+
+
 def _own_lines(text: str) -> str:
-    """The owner turn without its blockquote lines and fenced blocks."""
-    own, fenced = [], False
+    """The owner turn without its blockquote lines and fenced blocks (``` or ~~~)."""
+    own, fence = [], None  # the marker of the open block
     for line in text.splitlines():
-        if line.lstrip().startswith("```"):
+        stripped = line.lstrip()
+        marker = next((m for m in _FENCES if stripped.startswith(m)), None)
+        if marker is not None and fence in (None, marker):
             # An odd count opens or closes a block; an even one ("```ls```") is
-            # a whole block on one line and changes nothing after it.
-            fenced ^= line.count("```") % 2 == 1
-        elif not fenced and not line.lstrip().startswith(">"):
+            # a whole block on one line and changes nothing after it. Only the
+            # marker that opened a block closes it.
+            if stripped.count(marker) % 2 == 1:
+                fence = None if fence else marker
+        elif fence is None and marker is None and not stripped.startswith(">"):
             own.append(line)
     return "\n".join(own)
+
+
+def _redacted(text: str) -> str:
+    from genesis.security.output_scanner import redact_credentials
+
+    return redact_credentials(text)[0]
+
+
+def _holds(text: str, quote: str) -> bool:
+    """*quote* is in *text* as written, or as the model saw it (redacted)."""
+    quote = _norm(quote)
+    return quote in _norm(text) or quote in _norm(_redacted(text))
 
 
 def _words(text: str) -> set[str]:
@@ -165,9 +188,15 @@ def _closest(rules: list[dict], batch_words: set[str]) -> list[dict]:
 
 
 def build_prompt(turns: list[OwnerTurn], rules: list[dict]) -> str:
-    shown = [{"id": r["id"], "scope": r["scope"], "rule": r["rule"]} for r in rules]
+    """The classifier prompt. Every text in it is redacted before it is clipped,
+    so no credential reaches the provider, whole or in part."""
+    shown = [{"id": r["id"], "scope": r["scope"], "rule": _redacted(r["rule"])} for r in rules]
     items = [
-        {"turn": i, "genesis_before": t.context[-_CONTEXT_CHARS:], "owner": t.text[:_OWNER_CHARS]}
+        {
+            "turn": i,
+            "genesis_before": _redacted(t.context)[-_CONTEXT_CHARS:],
+            "owner": _redacted(t.text)[:_OWNER_CHARS],
+        }
         for i, t in enumerate(turns)
     ]
     return _PROMPT.format(
@@ -177,10 +206,17 @@ def build_prompt(turns: list[OwnerTurn], rules: list[dict]) -> str:
 
 
 def _json_object(text: str) -> Any:
+    """The reply as JSON: whole, else inside a fence that encloses the whole
+    reply, else from its first "{" to its last "}". A fence inside a string (a
+    quoted code block) is never taken for the reply's own."""
     text = (text or "").strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    fenced = re.fullmatch(r"```[\w-]*\s*(.*?)\s*```", text, re.DOTALL)
     if fenced:
-        text = fenced.group(1).strip()
+        text = fenced.group(1)
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         return None
@@ -203,7 +239,8 @@ def _valid(item: Any, n: int) -> dict | None:
         return item
     confidence = item.get("confidence")
     if (
-        item.get("scope") not in _SCOPES
+        not isinstance(item.get("scope"), str)
+        or item["scope"] not in _SCOPES
         or not isinstance(item.get("rule"), str)
         # the store's own limit, so a rule never reaches it only to raise
         or not 1 <= len(_norm(item["rule"]).split()) <= lr.MAX_RULE_WORDS
@@ -238,8 +275,12 @@ def parse_results(content: str, n: int) -> list[dict] | None:
     return results
 
 
+_PLACEHOLDER = re.compile(r"\[redacted:[^\]]*\]")
+
+
 def _prefixes(text: str) -> set[str]:
-    return {w[:4] for w in _words(text)}
+    # A redaction placeholder's own words ("token") never anchor a rule.
+    return {w[:4] for w in _words(_PLACEHOLDER.sub(" ", text))}
 
 
 def _anchored(quote: str, rule: str) -> bool:
@@ -259,12 +300,15 @@ def _check(item: dict, turn: OwnerTurn) -> tuple[str | None, str]:
     from genesis.security.output_scanner import redact_credentials
 
     quote = _norm(item["quote"])
-    if quote not in _norm(turn.text):
+    # The model saw the redacted turn, so a quote of that is the owner's too.
+    if not _holds(turn.text, quote):
         return "quote_not_verbatim", ""
     plain = _plain(quote)
-    if any(plain in g for g in turn.genesis_texts):
+    # Genesis text is kept unredacted; the quote may be of the redacted form.
+    if any(plain in g or plain in _plain(_redacted(g)) for g in turn.genesis_texts):
         return "quote_in_genesis_turn", ""
-    if redact_credentials(item["rule"])[0] != item["rule"]:
+    rule = item["rule"]
+    if _PLACEHOLDER.search(rule) or redact_credentials(rule)[0] != rule:
         return "credential", ""
     words = redact_credentials(quote)[0]
     return (None, words) if len(words) <= lr.MAX_WORDS_CHARS else ("malformed", "")
@@ -289,24 +333,19 @@ async def _apply(
     from genesis.identity.loader import _rule_key
 
     where = {"source": source, "session_id": turn.session_id, "locator": turn.locator}
+    # A quote from a blockquote or fenced block is pasted text, whatever the model
+    # said. Pasted text wins over a gate relaxation: it is not the owner's own.
+    if item["quoted_material"] or not _holds(_own_lines(turn.text), item["quote"]):
+        return "quoted_material"
     if item["relaxes_gate"]:
         return "relaxes_gate"
-    # A quote from a blockquote or fenced block is pasted text, whatever the model said.
-    if item["quoted_material"] or _norm(item["quote"]) not in _norm(_own_lines(turn.text)):
-        return "quoted_material"
     # A rule the owner's words do not carry (a bare "yes", a word the rule never
     # uses) may come from Genesis's question: memory, never the rule store.
     if not _anchored(_norm(item["quote"]), item["rule"]):
         return "unanchored"
+    # Every class that never touches the store is routed before a restatement,
+    # so only a global or dev result adds evidence to an active rule.
     restates = item["restates"]
-    if restates and restates != "owner-file":
-        async with lr.transaction(conn):
-            row = await lr.get(conn, restates)
-            if row is not None and row["status"] == "active":
-                added = await lr.apply_evidence(
-                    conn, restates, words=words, kind="restatement", **where
-                )
-                return "restated" if added else "duplicate_evidence"
     if item["scope"] == "none":
         return "not_correction"
     if item["scope"] == "project":
@@ -315,10 +354,30 @@ async def _apply(
         return "owner_file"
     if item["confidence"] < CONFIDENCE_FLOOR:
         return "low_confidence"
-    if _rule_key(item["rule"]) in steering:
+    if restates:
+        async with lr.transaction(conn):
+            row = await lr.get(conn, restates)
+            if row is not None and row["status"] == "active":
+                added = await lr.apply_evidence(
+                    conn, restates, words=words, kind="restatement", **where
+                )
+                return "restated" if added else "duplicate_evidence"
+    key = _rule_key(item["rule"])
+    if key in steering:
         return "owner_steering"
     since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
     async with lr.transaction(conn):
+        # An active rule of the scope already says it (an earlier turn of this
+        # batch, say): this turn restates it rather than adding nothing.
+        same = next(
+            (r for r in await lr.list_active(conn, item["scope"]) if _rule_key(r["rule"]) == key),
+            None,
+        )
+        if same is not None:
+            added = await lr.apply_evidence(
+                conn, same["id"], words=words, kind="restatement", **where
+            )
+            return "restated" if added else "duplicate_evidence"
         if await lr.count_created_since(conn, since) >= cap:
             return "capped"
         added = await lr.apply_add_rule(

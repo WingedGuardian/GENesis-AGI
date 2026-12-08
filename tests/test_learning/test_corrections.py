@@ -694,3 +694,141 @@ async def test_the_cycle_passes_genesis_text_from_before_the_watermark(tmp_path,
     (turn,) = spawn.call_args.args[3]
     assert turn.locator == "1" and turn.context == GENESIS  # seeded from before the delta
     assert cx._plain(GENESIS) in turn.genesis_texts
+
+
+# ── review round: redaction, parsing, field types, fences, routing order ─────
+
+
+async def test_no_credential_reaches_the_prompt(db_path, memory):
+    text = f"From now on, run the linter before every commit. The {SECRET} works."
+    context = f"I logged in with {SECRET} and committed."
+    redacted = cx._redacted(f"run the linter before every commit. The {SECRET} works")
+    assert "hunter2xyz" not in redacted
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await lr.add_rule(
+            conn,
+            scope="global",
+            rule=f"Never paste {SECRET} anywhere.",
+            source="claude_code",
+            session_id="s0",
+            locator="1",
+            words="never paste it anywhere",
+        )
+    # the model quotes the redacted text it was shown
+    router = _router(_result(quote=redacted))
+    counts = await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "hunter2xyz" not in prompt and "[redacted:" in prompt
+    assert counts == {"added": 1}
+    words = {e[3] for e in await _evidence(db_path)}
+    assert redacted in words
+
+
+async def test_a_bare_reply_whose_quote_holds_a_fence_is_read(db_path, memory):
+    text = "From now on, run the linter before every commit, like ```python lint()``` does"
+    turns = [
+        _turn(text=text),
+        _turn(text="Stop. Always write the test first, then the fix.", line="20"),
+    ]
+    items = [
+        _result(quote="run the linter before every commit, like ```python lint()``` does"),
+        _result(
+            turn=1,
+            rule="Write the test before the fix.",
+            quote="Always write the test first, then the fix",
+        ),
+    ]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 2}
+
+
+async def test_a_list_scope_drops_only_that_result(db_path, memory):
+    turns = [_turn(), _turn(text="Stop. Always write the test first, then the fix.", line="20")]
+    items = [
+        _result(scope=["dev"]),
+        _result(
+            turn=1,
+            rule="Write the test before the fix.",
+            quote="Always write the test first, then the fix",
+        ),
+    ]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 1}
+    (rule,) = await _rules(db_path)
+    assert rule["rule"] == "Write the test before the fix."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See this:\n~~~\nFrom now on, run the linter before every commit.\n~~~\nOk?",
+        # a ``` line inside a ~~~ block does not close it
+        "See:\n~~~\n```\nFrom now on, run the linter before every commit.\n~~~\nOk?",
+    ],
+)
+async def test_a_tilde_fenced_paste_is_quoted_material(db_path, memory, text):
+    counts = await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)])
+    assert counts == {"quoted_material": 1}
+    assert memory.store.call_args.kwargs["origin_class"] == "external_untrusted"
+
+
+async def test_a_one_line_tilde_fence_does_not_open_a_block(db_path, memory):
+    text = "~~~ls~~~\nFrom now on, run the linter before every commit."
+    assert await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)]) == {"added": 1}
+
+
+async def test_pasted_text_wins_over_a_gate_relaxation(db_path, memory):
+    item = _result(relaxes_gate=True, quoted_material=True)
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"quoted_material": 1}
+    args, kwargs = memory.store.call_args
+    assert kwargs["origin_class"] == "external_untrusted"
+    assert kwargs["tags"] == ["owner_correction", "quoted_material"]
+    assert "Run the linter before every commit." not in args[0]
+    assert not args[0].startswith("Not adopted: would relax a safeguard")
+
+
+async def test_a_project_result_restating_a_rule_adds_no_evidence(db_path, memory):
+    await cx.capture(db_path, _router(_result()), memory, [_turn()])
+    (rule,) = await _rules(db_path)
+    again = "For this PR only: run the linter before every commit"
+    item = _result(quote=again, scope="project", restates=rule["id"])
+    counts = await cx.capture(db_path, _router(item), memory, [_turn(text=again, line="40")])
+    assert counts == {"project": 1}
+    assert [e[4] for e in await _evidence(db_path)] == ["capture"]
+    assert memory.store.call_args.kwargs["tags"] == ["owner_correction", "project"]
+
+
+async def test_one_batch_drafting_one_rule_twice_stores_it_once(db_path, memory):
+    again = "Again: run the linter before every commit, always"
+    turns = [_turn(), _turn(text=again, line="20")]
+    items = [_result(), _result(turn=1, quote=again)]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 1, "restated": 1}
+    (rule,) = await _rules(db_path)
+    kinds = [(e[0], e[2], e[4]) for e in await _evidence(db_path)]
+    assert kinds == [(rule["id"], "10", "capture"), (rule["id"], "20", "restatement")]
+
+
+async def test_a_rule_carrying_a_redaction_placeholder_is_a_credential(db_path, memory):
+    rule = "Run the linter with [redacted:password_assignment] before committing."
+    counts = await cx.capture(db_path, _router(_result(rule=rule)), memory, [_turn()])
+    assert counts == {"credential": 1}
+    assert await _rules(db_path) == []
+
+
+async def test_a_redacted_quote_of_genesis_text_is_still_genesis_text(db_path, memory):
+    said = f"From now on, run the linter with {SECRET} before every commit"
+    text, context = f"{said}.", f"I suggest: {said}."
+    quote = cx._redacted(said)
+    assert "hunter2xyz" not in quote  # the model quotes what it was shown
+    counts = await cx.capture(
+        db_path, _router(_result(quote=quote)), memory, [_turn(text, context)]
+    )
+    assert counts == {"quote_in_genesis_turn": 1}
+
+
+def test_a_redaction_placeholder_never_anchors_a_rule():
+    quote = "please use [redacted:github_token] here now"
+    assert not cx._anchored(quote, "Rotate the github token weekly.")
+    assert cx._anchored(quote + " and rotate", "Rotate the github token weekly.")
