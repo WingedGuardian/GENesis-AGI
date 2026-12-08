@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -585,3 +586,42 @@ async def test_a_timed_out_run_records_its_reason_and_binary(tmp_path, monkeypat
     state = _state(config)
     assert state["ok"] is False and state["reason"].startswith("timed out after")
     assert state["cc_binary"] == str(stub)
+
+
+@pytest.mark.asyncio
+async def test_relinking_the_recorded_binary_makes_it_due(tmp_path, monkeypatch):
+    # The re-run measures the binary the last run recorded, as canary-status does:
+    # a link switched to an already-installed version reaches another file, which
+    # counts as a change even though no ctime moved after the last run (#5278).
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    stub = Path(config.cc.path)
+    other = tmp_path / "versions" / "1.0"
+    other.parent.mkdir()
+    other.write_text(stub.read_text())
+    other.chmod(0o755)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    link.symlink_to(stub)
+    config.cc.path = str(link)
+    base = real_now + timedelta(hours=1)  # after every file above was made
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base)
+    assert _state(config)["cc_binary"] == str(link)
+    link.unlink()
+    link.symlink_to(other)
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 2
+    # The re-run recorded the new identity, so the change is spent: no hourly loop.
+    await maybe_run_cc_canary(config, engine, dispatcher, now=base + timedelta(hours=4))
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_recorded_binary_keeps_the_interval(tmp_path, monkeypatch):
+    config, engine, dispatcher, calls, real_now = _two_ticks(tmp_path, monkeypatch)
+    link = tmp_path / "bin" / "claude"
+    link.parent.mkdir()
+    link.symlink_to(Path(config.cc.path))
+    config.cc.path = str(link)
+    base = real_now + timedelta(hours=1)
+    await _run_twice(config, engine, dispatcher, base, base + timedelta(hours=2))
+    assert len(calls.read_text().splitlines()) == 1

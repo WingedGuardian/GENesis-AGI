@@ -16,8 +16,9 @@ fixed reason, pages like a failure and never clears one.
 
 It also runs early, still at most once per ``_ATTEMPT_SPACING``, when something
 it tests changed after its last run: the guardian's own deploy
-(``deploy_state.json`` ``deployed_at``), the resolved CC binary, the synced
-token file, or guardian.yaml (the model). Those are the moments auth breaks, so
+(``deploy_state.json`` ``deployed_at``), the CC binary its last run recorded
+(any symlink hop or the file it reaches, as canary-status measures it), the
+synced token file, or guardian.yaml (the model). Those are the moments auth breaks, so
 a post-deploy read does not wait a day for a fresh result. A time that cannot
 be read, or lies in the future, counts as no change. Not watched: a host Node
 upgrade, and a model or CC path set through a systemd drop-in environment
@@ -66,8 +67,6 @@ _PROMPT = "Reply with the single word ok."
 # being killed, or a result that keeps failing to save, cannot start a real
 # call on every 30 s tick.
 _ATTEMPT_SPACING = timedelta(hours=1)
-# The synced CC token, relative to the state dir (credential_bridge writes it).
-_TOKEN_FILE = Path("shared") / "guardian" / "cc_oauth_token.env"
 
 
 def _load(path: Path) -> dict:
@@ -88,12 +87,39 @@ def _age(state: dict, key: str, now: datetime) -> timedelta | None:
         return None
 
 
-def _changed_at(config: GuardianConfig, now: datetime) -> datetime | None:
+def _binary_ctimes(binary: str) -> list[float]:
+    """ctimes of every symlink hop of ``binary`` and of the file it reaches.
+
+    The same walk canary-status makes in the gateway, so a relink to an
+    already-installed version counts as a change here too. Empty when the path
+    cannot be read or the chain does not end within 40 hops.
+    """
+    try:
+        times = [os.stat(binary).st_ctime]
+        path = binary
+        for _ in range(40):
+            st = os.lstat(path)
+            times.append(st.st_ctime)
+            if not os.path.islink(path):
+                return times
+            path = os.path.join(os.path.dirname(path), os.readlink(path))
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _changed_at(config: GuardianConfig, now: datetime, state: dict | None = None) -> datetime | None:
     """The newest time something the canary tests changed, or None.
 
     Reads timestamps that already exist; nothing is stored. Each source is
     skipped when unreadable (a deploy_state.json torn by a deploy in progress
     included) or in the future, so a bad read never starts a paid run.
+
+    The binary is the one the last run recorded running (``cc_binary``), so the
+    re-run and canary-status measure the same file: every symlink hop and its
+    target, and a recorded identity that no longer matches counts as a change
+    now. A result from before the canary recorded its binary falls back to
+    resolving ``cc.path`` on this process's PATH.
     """
     times: list[datetime] = []
     try:
@@ -104,10 +130,19 @@ def _changed_at(config: GuardianConfig, now: datetime) -> datetime | None:
     except (OSError, ValueError, TypeError, KeyError):
         pass
     paths = [config.state_path / _TOKEN_FILE, config_file_path()]
-    # The same lookup the canary's exec does: a bare "claude" is found on PATH.
-    binary = shutil.which(os.path.expanduser(config.cc.path))
-    if binary:
-        paths.append(Path(os.path.realpath(binary)))
+    recorded = (state or {}).get("cc_binary")
+    if isinstance(recorded, str) and os.path.isabs(recorded):
+        for ctime in _binary_ctimes(recorded):
+            with contextlib.suppress(ValueError, OverflowError, OSError):
+                times.append(datetime.fromtimestamp(ctime, UTC))
+        ran = (state or {}).get("cc_binary_id")
+        if isinstance(ran, list) and _binary_id(recorded) != ran:
+            times.append(now)  # the path now reaches another file
+    else:
+        # An older result with no recorded binary: the lookup the exec does.
+        binary = shutil.which(os.path.expanduser(config.cc.path))
+        if binary:
+            paths.append(Path(os.path.realpath(binary)))
     for path in paths:
         with contextlib.suppress(OSError, ValueError, OverflowError):
             times.append(datetime.fromtimestamp(path.stat().st_ctime, UTC))
@@ -233,7 +268,7 @@ async def maybe_run_cc_canary(
     now = now or datetime.now(UTC)
     path = config.state_path / _STATE_FILE
     state = _load(path)
-    if not _due(state, config.cc.canary_interval_h, now, _changed_at(config, now)):
+    if not _due(state, config.cc.canary_interval_h, now, _changed_at(config, now, state)):
         return
     # The state file is what rate-limits the canary. If it cannot be written,
     # every 30 s tick would be "due" and run (and page) again, so do not run.
