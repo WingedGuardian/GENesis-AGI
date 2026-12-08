@@ -22,7 +22,7 @@ class FileSourceError(ValueError):
     """Publication cannot safely use this file origin."""
 
 
-_ORIGIN_CONFLICT = "Stored source key has an unverified or different file origin."
+ORIGIN_CONFLICT = "Stored source key has an unverified or different file origin."
 
 
 def _present(path: Path) -> bool:
@@ -39,7 +39,7 @@ def _read_claim(path: Path, expected_length: int) -> str | None:
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(mode):
-        raise FileSourceError(_ORIGIN_CONFLICT)
+        raise FileSourceError(ORIGIN_CONFLICT)
     with path.open(encoding="ascii") as claim:
         return claim.read(expected_length + 1)
 
@@ -56,7 +56,7 @@ def _manifest_records(manifest: ManifestManager, *, strict: bool = False) -> dic
         return {}
     records = json.loads(manifest.manifest_path.read_text(), object_pairs_hook=_unique_json_object if strict else None)
     if not isinstance(records, dict):
-        raise FileSourceError(_ORIGIN_CONFLICT)
+        raise FileSourceError(ORIGIN_CONFLICT)
     return records
 
 
@@ -84,7 +84,7 @@ def _claim_token(source: str, origin: Path) -> str:
 def _matching_claim(path: Path, expected: str) -> bool:
     current = _read_claim(path, len(expected))
     if current is not None and current != expected:
-        raise FileSourceError(_ORIGIN_CONFLICT)
+        raise FileSourceError(ORIGIN_CONFLICT)
     return current is not None
 
 
@@ -93,7 +93,7 @@ def _publish_claim(path: Path, expected: str) -> bool:
         atomic_write_text(path, expected, encoding="ascii", overwrite=False)
     except FileExistsError:
         if not _matching_claim(path, expected):
-            raise FileSourceError(_ORIGIN_CONFLICT) from None
+            raise FileSourceError(ORIGIN_CONFLICT) from None
         return False
     return True
 
@@ -111,7 +111,7 @@ def check_file_origin(
         if (reserve or not legacy_read) and _has_legacy_artifacts(manifest, key):
             # An admitted writer may publish artifacts after the first read.
             if not _matching_claim(path, expected):
-                raise FileSourceError(_ORIGIN_CONFLICT)
+                raise FileSourceError(ORIGIN_CONFLICT)
             return
         if reserve:
             _publish_claim(path, expected)

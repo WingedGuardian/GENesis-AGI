@@ -39,6 +39,7 @@ async def test_unverified_legacy_source_stays_readable_without_serving_ingest_ca
     result = await orch.ingest_source(source, project_type="synthetic")
 
     assert result.error and "file origin" in result.error
+    assert "absolute path" not in result.error and "reconcile_source" in result.error
     assert result.unit_ids == []
     assert manifest.manifest_path.read_bytes() == before
     assert extracted.read_text() == "retained fixture"
@@ -301,3 +302,25 @@ async def test_actual_pdf_extraction_keeps_original_identity_and_settles_pool(tm
     finally:
         await pdf_extract.shutdown_pdf_pool()
     assert pdf_extract._pool is None
+
+
+async def test_same_relative_name_from_a_second_directory_names_the_cure(tmp_path, monkeypatch):
+    orch, manifest, distill = orchestrator(tmp_path)
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "notes.txt").write_text(f"{name} directory note")
+    monkeypatch.chdir(tmp_path / "first")
+    first = await orch.ingest_source("notes.txt", project_type="synthetic")
+    monkeypatch.chdir(tmp_path / "second")
+
+    collided = await orch.ingest_source("notes.txt", project_type="synthetic")
+    absolute = await orch.ingest_source(str(tmp_path / "second" / "notes.txt"), project_type="synthetic")
+
+    assert first.error is None
+    assert collided.error.startswith(file_sources.ORIGIN_CONFLICT) and "absolute path" in collided.error
+    assert "reconcile_source --source" in collided.error
+    assert absolute.error is None
+    assert [call.args[0].text for call in distill.await_args_list] == [
+        "first directory note", "second directory note"]
+    assert {record["source"] for record in manifest.list_sources()} == {
+        "notes.txt", str(tmp_path / "second" / "notes.txt")}

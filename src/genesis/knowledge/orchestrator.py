@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
-from genesis.knowledge.file_sources import FileSourceError, check_file_origin
+from genesis.knowledge.file_sources import ORIGIN_CONFLICT, FileSourceError, check_file_origin
 from genesis.knowledge.manifest import ManifestManager
 from genesis.knowledge.processors.base import ContentProcessor, ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
@@ -140,7 +140,14 @@ class KnowledgeOrchestrator:
         try:
             content, origin = await self._prepare_ingest_input(source, read_path, processor)
         except FileSourceError as exc:
-            return IngestResult(source, "error", 0, error=str(exc))
+            error = str(exc)
+            if error == ORIGIN_CONFLICT:
+                if not Path(source).is_absolute():
+                    # The source string is the key, so a relative name from another directory collides.
+                    error += " To ingest a different file under this name, pass its absolute path."
+                error += (" A record stored before file origins were tracked is bound with"
+                          " `python -m genesis.knowledge.reconcile_source --source <source> --file <path> --apply`.")
+            return IngestResult(source, "error", 0, error=error)
         if isinstance(content, IngestResult):
             return content
 
