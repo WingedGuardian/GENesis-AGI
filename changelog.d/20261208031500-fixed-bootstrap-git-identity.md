@@ -1,0 +1,1 @@
+- A fresh install now commits under the signed-in GitHub account's own name and noreply address, not "Genesis <genesis@<hostname>>". GitHub then adds no Co-authored-by trailer when it squash-merges the install's pull requests, and no machine name reaches a public commit. Without a signed-in gh the fallback is "Genesis <genesis@localhost>".

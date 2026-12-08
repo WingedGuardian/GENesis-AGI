@@ -731,11 +731,16 @@ for tool in unzip htop tmux tree; do
     fi
 done
 
-# Git identity (required for commits on fresh installs)
+# Git identity (required for commits on fresh installs). The signed-in GitHub
+# account's noreply address when gh has one, so a squash merge gets no
+# Co-authored-by trailer and no machine name reaches a public commit.
 if ! git -C "$GENESIS_ROOT" config user.name &>/dev/null; then
-    git -C "$GENESIS_ROOT" config user.name "Genesis"
-    git -C "$GENESIS_ROOT" config user.email "genesis@$(hostname)"
-    echo "  Git identity set to Genesis <genesis@$(hostname)>"
+    # shellcheck source=scripts/lib/git_identity.sh
+    . "$SCRIPT_DIR/lib/git_identity.sh"
+    IFS=$'\t' read -r _git_name _git_email <<<"$(genesis_default_git_identity)"
+    git -C "$GENESIS_ROOT" config user.name "$_git_name"
+    git -C "$GENESIS_ROOT" config user.email "$_git_email"
+    echo "  Git identity set to $_git_name <$_git_email>"
 else
     echo "  Git identity: $(git -C "$GENESIS_ROOT" config user.name) <$(git -C "$GENESIS_ROOT" config user.email)>"
 fi
