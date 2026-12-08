@@ -500,6 +500,9 @@ It also reports reads of the real credential files (the deployed `secrets.env`,
   box lock file, `/dev`, and `__pycache__` / `.pytest_cache` directories.
 - Each write is classed by where it lands (the deployed checkout, this checkout,
   `~/.genesis`, `~/.claude`, elsewhere in the home) and attributed to the test.
+  The audit resolves `~/.genesis` and `~/.claude` at startup, including when a
+  symlink places the directory outside the home. Test-owned roots still take
+  precedence.
 - The run summary counts tests per class under "audit observations";
   `GENESIS_LIVE_WRITES_REPORT=<file>` writes one escaped tab-separated line per
   (test, class, operation, path), on every run.
