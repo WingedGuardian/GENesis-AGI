@@ -1175,11 +1175,14 @@ def _mock_gate_channel(poll_returns: object) -> MagicMock:
     """Mock TelegramAlertChannel for the approval gate.
 
     `send_text` returns a truthy message_id (the poll target is mocked, so the
-    exact id is irrelevant). `poll_for_keyword` yields `poll_returns` — a single
-    str (every gate gets it) or a list (one value consumed per gate).
+    exact id is irrelevant); `send_gate`, the prompt with buttons, records into
+    the same mock so the messages read in order. `poll_for_keyword` yields
+    `poll_returns` — a single str (every gate gets it) or a list (one value
+    consumed per gate).
     """
     channel = MagicMock()
-    channel.send_text = AsyncMock(return_value=1)
+    channel.send_text = channel.send_gate = AsyncMock(return_value=1)
+    channel.close_gate = AsyncMock()
     if isinstance(poll_returns, (list, tuple)):
         channel.poll_for_keyword = AsyncMock(side_effect=list(poll_returns))
     else:
@@ -1286,11 +1289,11 @@ class TestTwoGateApproval:
         all_sent = " ".join(str(c.args[0]) for c in channel.send_text.await_args_list)
         assert "SNAPSHOT_ROLLBACK" in all_sent
         assert "REVERT_CODE" not in all_sent
-        assert "APPROVE explicitly reauthorizes those saved peers" in all_sent
+        assert "Approving explicitly reauthorizes those saved peers" in all_sent
         gate2 = next(
             c.args[0] for c in channel.send_text.await_args_list if "Proposed:" in c.args[0]
         )
-        assert gate2.index("saved peer permissions") < gate2.index("APPROVE to execute")
+        assert gate2.index("saved peer permissions") < gate2.index("Tap Approve</b> to execute")
 
     @pytest.mark.asyncio
     async def test_revert_preserved_when_git_healthy(
@@ -1607,8 +1610,9 @@ class TestTwoGateApproval:
         the next cycle retries (recovers from a transient Telegram failure)."""
         sm = self._sm(config)
         channel = MagicMock()
-        channel.send_text = AsyncMock(return_value=None)  # send fails
+        channel.send_text = channel.send_gate = AsyncMock(return_value=None)  # send fails
         channel.poll_for_keyword = AsyncMock()
+        channel.close_gate = AsyncMock()
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
         recovery_engine = MagicMock()
@@ -1643,8 +1647,9 @@ class TestTwoGateApproval:
         sm = self._sm(config)
         channel = MagicMock()
         # gate1 prompt ok, "Diagnosing…" ok, gate2 prompt FAILS (None)
-        channel.send_text = AsyncMock(side_effect=[1, 111, None])
+        channel.send_text = channel.send_gate = AsyncMock(side_effect=[1, 111, None])
         channel.poll_for_keyword = AsyncMock(return_value="APPROVE")
+        channel.close_gate = AsyncMock()
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock()
         recovery_engine = MagicMock()
@@ -1672,6 +1677,46 @@ class TestTwoGateApproval:
 
         recovery_engine.execute.assert_not_called()
         assert sm.state.down_alert_sent is False
+
+    @pytest.mark.asyncio
+    async def test_both_gates_carry_buttons_and_lose_them_when_answered(
+        self,
+        config: GuardianConfig,
+    ) -> None:
+        """Gate 1 and Gate 2 go out through send_gate (Approve/Deny buttons), and
+        each gate's buttons are removed once its wait ends."""
+        sm = self._sm(config)
+        channel = MagicMock()
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(side_effect=[10, 20])
+        channel.close_gate = AsyncMock()
+        channel.poll_for_keyword = AsyncMock(side_effect=["APPROVE", "DENY"])
+        dispatcher = MagicMock()
+        dispatcher.send = AsyncMock()
+        recovery_engine = MagicMock()
+        recovery_engine.execute = AsyncMock()
+
+        with (
+            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
+            patch(
+                "genesis.guardian.check.collect_all_signals",
+                AsyncMock(return_value=_dead_snapshot()),
+            ),
+            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
+            patch("genesis.guardian.check.write_diagnosis_result"),
+            patch.object(
+                DiagnosisEngine, "diagnose", AsyncMock(return_value=_proposed_diagnosis())
+            ),
+        ):
+            await _execute_recovery_with_approval(
+                config, sm, dispatcher, recovery_engine, _proposed_diagnosis(),
+            )
+
+        gate1, gate2 = (c.args[0] for c in channel.send_gate.await_args_list)
+        assert "Tap Approve" in gate1 and "Tap Approve" in gate2
+        assert not any("Tap Approve" in c.args[0] for c in channel.send_text.await_args_list)
+        assert [c.args[0] for c in channel.close_gate.await_args_list] == [10, 20]
+        recovery_engine.execute.assert_not_called()  # Gate 2 denied
 
 
 class TestHealthySnapshotWiring:

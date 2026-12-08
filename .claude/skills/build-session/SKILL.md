@@ -306,7 +306,11 @@ affected part and goes back to a spec session. When the builder cannot tell
 which class applies, or a spec line has two readings that lead to different
 results, it asks the owner; it never defaults to the class that needs no
 approval. **A builder never infers the owner's approval from silence, a passing
-test, the code as built, or an approval given for something else.**
+test, the code as built, or an approval given for something else.** A premise
+you stated behind an owner's decision that turns out wrong is classed as a
+departure (usually a `plan-change` or `contract-discovery`) and asked at once (genesis-development, "A premise behind an
+owner's decision turns out wrong"); when a failed step is what showed it, the
+investigator in step 2 below runs first.
 
 **When a step cannot be built as written.**
 1. Stop editing and class it.
@@ -2104,7 +2108,12 @@ closed list), or the built-in `/code-review`, tied to the branch. Tied means the
 in the branch's linked worktree, the session itself was on the branch when it started (Claude
 Code records the session's branch, not the reviewer's), or its prompt names the branch or
 worktree as a whole word or a path into it, so **a reviewer dispatched from another directory
-must name them**. A reviewer that ran in a reused worktree while the session was on another
+must name them**. The prompt is read first (#5240): when it names a worktree path, the first
+one decides, and a review whose first worktree path is another worktree does not count;
+when it names none, a prompt naming only another branch does not count. So **put this
+worktree's path first in every reviewer prompt**; each refusal prints the path to use. Such
+a review still holds what it found (a CONTRADICTS, an unverified spec) and clears nothing. A
+reviewer that ran in a reused worktree while the session was on another
 feature branch does not carry over to the next branch; one run while the session was on the
 default branch does, since its record cannot say which branch the worktree held. A reviewer still running, one
 stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a review
@@ -2135,7 +2144,8 @@ be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, o
 `git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
 as the first step, with nothing after the create, counts as writing nothing, so
 `git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming
+that clears a CONTRADICTS must name the branch or worktree in its prompt, with no other
+worktree's path before it. A body naming
 spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
 verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
 specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be
@@ -2460,6 +2470,10 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
    refused in a dispatched session. A question answered before building is cheap; the
    same question answered silently inside the build is how a rebuild drifts. No
    acknowledgement means nobody can tell whether the spec was read at all.
+   A premise you stated in that acknowledgement, or earlier in the rework, that
+   turns out wrong after the owner answered is asked again at once, scrubbed
+   like any public text (genesis-development, "A premise behind an owner's
+   decision turns out wrong").
 1. **New PRs, by default.** The rework arrives as one or more NEW PRs, with fresh
    round counts. When the LAST one opens, whoever opened it closes the old PR
    with a comment that maps every part of it, file by file, to the `file:line`

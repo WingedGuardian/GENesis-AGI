@@ -88,8 +88,10 @@ _TOOL_RESULT = re.compile(rb'"type"\s*:\s*"tool_result"')
 # sat at most 30 KB from the end, and 342 gaps between consecutive title lines
 # had a median of 42 KB, p99 2.3 MB and a maximum of 5.5 MB. Without a bound,
 # an unmarked transcript (nearly every exit) was read whole: a cold 22.6 MB one
-# took 12 s against the 1.5 s exit budget. A caller with no such budget (the
-# morning sweep's backstop) calls strip() without a window and reads it all.
+# took 12 s, and Claude Code holds the exit until SessionEnd hooks finish (up
+# to the largest hook `timeout`, 30 s in this repo's settings). A caller with no
+# exit to hold (the morning sweep's backstop) calls strip() without a window and
+# reads it all.
 _TITLE_WINDOW = 8 * 1024 * 1024
 
 

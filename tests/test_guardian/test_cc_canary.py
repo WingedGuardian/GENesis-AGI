@@ -8,6 +8,7 @@ own reason, page an all-clear on recovery, and run at most once per interval.
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -385,3 +386,51 @@ async def test_a_result_that_could_not_be_saved_is_retried_hourly_not_every_tick
     assert len(calls.read_text().splitlines()) == 1
     await maybe_run_cc_canary(config, engine, dispatcher, now=now + timedelta(minutes=61))
     assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_run_records_the_binary_it_ran_and_whether_the_token_existed(tmp_path, monkeypatch):
+    # canary-status measures what the canary actually used, not the gateway's own
+    # PATH (#5278): the resolved executable and the synced token's presence.
+    config, engine, dispatcher, _ = _setup(tmp_path, monkeypatch, _OK, 0)
+    tok = config.state_path / "shared" / "guardian"
+    tok.mkdir(parents=True)
+    (tok / "cc_oauth_token.env").write_text("X=never-read\n")
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    state = _state(config)
+    assert state["cc_binary"] == config.cc.path
+    st = os.stat(config.cc.path)
+    assert state["cc_binary_id"] == [os.path.realpath(config.cc.path), st.st_dev, st.st_ino]
+    assert state["cc_token_present"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_bare_name_resolves_through_the_runs_own_path(tmp_path, monkeypatch):
+    config, engine, dispatcher, _ = _setup(tmp_path, monkeypatch, _OK, 0)
+    stub = config.cc.path
+    config.cc.path = "claude"
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    state = _state(config)
+    assert state["cc_binary"] == stub and state["cc_token_present"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_binary_that_does_not_resolve_is_recorded_as_none(tmp_path, monkeypatch):
+    config, engine, dispatcher, _ = _setup(tmp_path, monkeypatch, _OK, 0)
+    config.cc.path = str(tmp_path / "missing" / "claude")
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    state = _state(config)
+    assert state["ok"] is False and state["cc_binary"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_run_records_its_reason_and_binary(tmp_path, monkeypatch):
+    config, engine, dispatcher, _ = _setup(tmp_path, monkeypatch, _OK, 0)
+    stub = tmp_path / "claude"
+    stub.write_text("#!/bin/sh\nsleep 5\n")
+    monkeypatch.setattr("genesis.guardian.cc_canary._CANARY_TIMEOUT_S", 0.5)
+    await maybe_run_cc_canary(config, engine, dispatcher)
+    state = _state(config)
+    assert state["ok"] is False and state["reason"].startswith("timed out after")
+    assert state["cc_binary"] == str(stub)

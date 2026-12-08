@@ -337,7 +337,7 @@ async def run(
         }
     except Exception as exc:
         incomplete_worklist = shield_failed = True
-        report["errors"].append({"phase": "shield", "error": str(exc)})
+        report["errors"].append({"phase": "shield", "error": error_summary(exc)})
         report["shield"] = {"enabled": False, "error": str(exc)}
         logger.warning(
             "Dream cycle %s: importance shield failed: %s",
@@ -393,7 +393,7 @@ async def run(
                 )
         except Exception as exc:
             report["worklist_enqueued"] = None
-            report["errors"].append({"phase": "worklist_persist", "error": str(exc)})
+            report["errors"].append({"phase": "worklist_persist", "error": error_summary(exc)})
             logger.warning(
                 "Dream cycle %s: worklist persist failed: %s",
                 run_id[:8], exc, exc_info=True,
@@ -412,7 +412,7 @@ async def run(
 
         report["link_repair"] = await run_link_repair(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "link_repair", "error": str(exc)})
+        report["errors"].append({"phase": "link_repair", "error": error_summary(exc)})
         logger.warning("Dream phase link_repair failed: %s", exc, exc_info=True)
 
     # Phase 6 — Entity resolution (dedup + contradiction detection).
@@ -437,7 +437,7 @@ async def run(
 
         report["orphan_detection"] = await run_orphan_detection(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "orphan_detection", "error": str(exc)})
+        report["errors"].append({"phase": "orphan_detection", "error": error_summary(exc)})
         logger.warning("Dream phase orphan_detection failed: %s", exc, exc_info=True)
 
     # Phase 8 — Centrality recomputation (runs even in dry_run)
@@ -446,7 +446,7 @@ async def run(
 
         report["centrality"] = await run_centrality_recompute(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "centrality", "error": str(exc)})
+        report["errors"].append({"phase": "centrality", "error": error_summary(exc)})
         logger.warning("Dream phase centrality failed: %s", exc, exc_info=True)
 
     return report

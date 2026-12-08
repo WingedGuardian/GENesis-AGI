@@ -658,7 +658,7 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as destination:
               destination.write(f"GENESIS_LIVE_WRITES_REPORT={directory}/rows.tsv\nGENESIS_LIVE_WRITES_RUN_ID={run_id}\n")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as destination:
-              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\n")
+              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\nrerun_ledger={runtime}/rerun-ledger.json\n")
           PY
       # #5024: the change's own test files get no retry. This lists the .py files
       # the change touches, from the base collected-floor uses (merge parent 1 on
@@ -794,9 +794,9 @@ jobs:
           # It is the ONLY channel that survives a hard crash inside a test --
           # no report is written and, without -v, the log names nothing either.
           GENESIS_ACTIVE_TEST_FILE: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.active_file || 'active-test.txt' }}
-          # Fixed path, independent of census_prepare (which may fail and is
-          # advisory): the retry accounting must never lose its input.
-          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
+          # Successful preparation keeps the ledger in the test-owned runtime.
+          # The producer, accounting and upload all fall back to runner.temp.
+          GENESIS_RERUN_LEDGER: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
           RERUN_EXCLUDE_LIST: ${{ steps.change_files.outputs.list }}
       - name: Read the write census (measurement only)
         id: census_readback
@@ -881,7 +881,7 @@ jobs:
       - name: Account for retried tests
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         env:
-          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
+          GENESIS_RERUN_LEDGER: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
         run: |
           rc=0
           python scripts/ci/flaky_reruns.py "$GENESIS_RERUN_LEDGER" > "$RUNNER_TEMP/rerun-summary.md" || rc=$?
@@ -895,7 +895,7 @@ jobs:
           # The attempt is in the name so flaky-report reads this attempt's
           # ledger, never an earlier attempt's.
           name: rerun-ledger-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rerun-ledger.json
+          path: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
           if-no-files-found: ignore
           retention-days: 14
       # A test that stops running is invisible: it makes the suite SMALLER,

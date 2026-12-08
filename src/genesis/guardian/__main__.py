@@ -4,7 +4,7 @@ Usage:
     python -m genesis.guardian               # run a single check cycle
     python -m genesis.guardian --test        # test alert channels
     python -m genesis.guardian --check-only  # one-shot health check (no recovery)
-    python -m genesis.guardian --test-approval  # E2E test the keyword-reply gate
+    python -m genesis.guardian --test-approval  # E2E test the approval gate (buttons + typed reply)
     python -m genesis.guardian --test-alert     # send one test alert, print one JSON line
     python -m genesis.guardian --disk-status  # print storage-pool JSON (read-only)
     python -m genesis.guardian --ram-status   # print RAM tier JSON (read-only)
@@ -175,16 +175,15 @@ async def _test_alert_json() -> int:
 
 
 async def _test_approval() -> None:
-    """E2E self-test of the keyword-reply approval gate (no recovery).
+    """E2E self-test of the approval gate (no recovery).
 
-    Sends a test gate prompt, then long-polls getUpdates for an APPROVE/DENY
-    reply for ~120s. Lets a host operator verify the full
-    send-prompt → reply → read-reply loop via the gateway without faking an
-    outage. Prints what keyword it read, or a timeout notice.
+    Sends a test gate prompt with Approve/Deny buttons, then long-polls
+    getUpdates for a tap (or a typed APPROVE/DENY reply) for ~120s. Lets a
+    host operator verify the full send-prompt → tap → read loop via the
+    gateway without faking an outage. Prints what keyword it read, or a
+    timeout notice.
     """
-    import time
-
-    from genesis.guardian.alert.telegram import CONFLICT_SENTINEL, TelegramAlertChannel
+    from genesis.guardian.alert.telegram import TelegramAlertChannel
     from genesis.guardian.check import _build_dispatcher, _find_telegram_channel
     from genesis.guardian.config import load_config
 
@@ -196,16 +195,31 @@ async def _test_approval() -> None:
         print("  No Telegram channel configured — cannot test the approval gate")
         return
 
-    gate_msg_id = await channel.send_text(
-        "Guardian approval self-test — reply APPROVE or DENY"
+    gate_msg_id = await channel.send_gate(
+        "Guardian approval self-test — tap Approve or Deny (or reply APPROVE or DENY)"
     )
     if gate_msg_id is None:
         print("  Failed to send the test gate prompt")
         return
     print(f"  Sent test gate prompt (message_id={gate_msg_id}). "
-          "Reply APPROVE or DENY within ~120s…")
+          "Tap Approve or Deny (or reply) within ~120s…")
 
     keywords = frozenset({"APPROVE", "DENY"})
+    try:
+        kw = await _await_test_answer(channel, gate_msg_id, keywords)
+    finally:
+        await channel.close_gate(gate_msg_id)  # no buttons left, however it ended
+    if kw is None:
+        print("  Timeout — no Approve/Deny answer read within ~120s")
+    else:
+        print(f"  Read keyword: {kw}")
+
+
+async def _await_test_answer(channel, gate_msg_id: int, keywords: frozenset[str]) -> str | None:
+    import time
+
+    from genesis.guardian.alert.telegram import CONFLICT_SENTINEL
+
     deadline = time.monotonic() + 120.0
     while time.monotonic() < deadline:
         kw = await channel.poll_for_keyword(gate_msg_id, keywords, timeout_s=25)
@@ -214,10 +228,9 @@ async def _test_approval() -> None:
                   "token (it is alive). Retrying…")
             await asyncio.sleep(5)
             continue
-        if kw in ("APPROVE", "DENY"):
-            print(f"  Read keyword: {kw}")
-            return
-    print("  Timeout — no APPROVE/DENY reply read within ~120s")
+        if kw in keywords:
+            return kw
+    return None
 
 
 async def _disk_status() -> None:

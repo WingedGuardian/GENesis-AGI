@@ -681,7 +681,8 @@ agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
 **Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
-once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+in Claude Code sessions started after the deploy, since Claude Code reads its hooks
+at session start, and once the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
 dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
 runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
@@ -702,6 +703,30 @@ from past transcripts (dry run by default; `--apply` refused unless the known
 values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
 questions in 14 days on a live install), so no prune: the rows are the history a
 judge and a lapse job read.
+
+**Ruling judge, SHADOW (2026-12-03, memory spec PR 3a-2)** — wired (live in
+sessions started after the deploy, once the server has created
+`ruling_verdicts`). After its capture, `structured_answer_capture.py` starts
+`scripts/ruling_judge_worker.py` detached, rate-limited across the machine by a
+stamp under `~/.genesis/session_awareness/`; the worker runs
+`genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
+dispatched sessions. Each run scrubs every candidate through one fail-closed
+egress function (known secret values, then the text in canonical form with
+invisible characters removed and look-alikes folded, the shared credential
+scrubber, whole-component location and email placeholders backed by a final scan
+of the same table plus anchors it must always consume, and a credential scan; a
+location shape the table lacks entirely is not caught; a change to any egress
+source file re-checks withheld rows; nothing is sent when the known values or the scrubber fail to load, a row
+with any other finding is stored `skipped_secret`, and text that cannot be encoded
+is never sent), asks
+the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the
+shared headless runner) for a one-sentence restatement that must not copy the
+owner's free text. Verdicts go to `ruling_verdicts` (one row per source item,
+per-stage state, attempts, `judge_version`; SQL in `db/crud/ruling_verdicts.py`); answers are stored as they land, and a provider-wide fault never uses an
+attempt. Batch sizes and limits live in the module docstring. Nothing reads
+verdicts as rulings; per-anchor scope stays `not_run` until PR 3a-3. Levers:
+`config/ruling_judge.yaml` (`mode: off | shadow`) and
+`GENESIS_RULING_JUDGE_DISABLED=1`.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis
@@ -1072,6 +1097,15 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   branch as its own change with its own review, together with the effects
   tracking it needs and the provider-refusal classification redesign (a closed
   allowlist rather than per-case exclusions).
+- **A fallback records WHY home was unavailable, durably** (#5286). The refusing
+  exception maps to a cause word (`rate_limit`, `overloaded`, `quota`, `credit`,
+  `unknown`; `cc/fallback_recovery.refusal_cause`), which `fallback_state` stores
+  as its `reason`. Entering a fallback emits `cc.fallback_entered` (home, peer,
+  cause, limit kind, reset time) and recovery emits `cc.fallback_recovered` (home,
+  peer, cause, duration), both persisted to `events`; the switch notices name the
+  cause and the reset in the user's timezone. On the managed path the exception is
+  gone by the time the fallback is reported, so the home attempt in the receipt's
+  `provider_attempts` carries the cause; an older receipt reads `unknown`.
 - **`StreamEvent.from_raw` is lossless on the live stream surface** — CC's
   `stream-json` emits ONE content block per `assistant` line, so the
   first-recognized-block parse drops nothing. MEASURED 2026-09-04 against CC
@@ -2292,7 +2326,8 @@ the shared banner is not an assertion about all concurrent sessions.
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
-  This wiring preserves negative readiness and does not activate indexing.
+  This wiring defers until protocol readiness and preserves the independent
+  provider admission gates.
   Scoped code-intelligence contribution verification against main70fa89bf5
   (2026-11-15; observer implementation belongs to this contribution): the runner's
   source-only queue-health observer retains a boot-local consecutive-busy clock,
@@ -2349,12 +2384,18 @@ the shared banner is not an assertion about all concurrent sessions.
   and raw import evidence; older writers refuse it. No ordinary command converts
   an existing queue (a rollback would strand it): on an older queue `write`
   spools in the schema-2 format and other commands exit 2, and a missing queue
-  is not created while an update runs. Only the strict cutover converts, and that
-  is not built yet. New scalar settlement uses
+  is not created while an update runs. Explicit `strict-cutover` uses the
+  initialization lock and the queue publication barrier for one transaction to
+  convert to schema 5, drain evidence and publish protocol-3 completion.
+  The supervised operator keeps the freeze holding both indexing locks.
+  New scalar settlement uses
   complete provider/protocol/sequence/nonce/repository context. `import-status`
   observes receipt totals without initialization or migration; `automatic-ready`
-  fences every automatic reconciliation/claim/launch until the later protocol
-  completes. There is no readiness setter. Behind that fence, the checked
+  fences automatic reconciliation/claim/launch until it validates the complete
+  record and readiness flag. Older captured readers refuse the positive flag.
+  Strict-cutover behavior was verified against main `bfbb464e8` on 2026-12-04.
+  This verification covers the queue, captured runner and settlement path.
+  After explicit completion, the checked
   consumer validates complete NUL list/claim/escalation acknowledgements and
   transport status, dispatches one provider from its authoritative typed claim and
   settles the complete context. Entrypoint and freeze repository normalization
@@ -2387,8 +2428,8 @@ the shared banner is not an assertion about all concurrent sessions.
   original ancestor chain. Collector read failures retain the affected physical
   hold without aborting unrelated reconciliation; publication failures propagate.
   Intent callback RuntimeError refuses child creation
-  with private diagnostics. Automatic readiness stays fenced; native kernel
-  and production acceptance remain unqualified. Synthetic fixtures do not
+  with private diagnostics. Strict cutover establishes protocol readiness;
+  native kernel and production acceptance remain separate. Synthetic fixtures do not
   establish native kernel or production acceptance.
   `scripts/lib/code_intel_source.py` provides explicit captured-source diagnostics
   and a finite assembly API: Python and shell buffers match one immutable Git
@@ -2683,7 +2724,7 @@ them.
 ```yaml subsystem-map
 entry: ego-self-model
 modules: [ego, identity, deliberation]
-verified: 975d3944 2026-08-31
+verified: 6b33f10fa 2026-12-05
 ```
 
 - **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
@@ -2691,6 +2732,11 @@ verified: 975d3944 2026-08-31
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- Continuous-window settings and storage are groundwork. Both Egos default to
+  classic cycles. The window and turn tables hold lifecycle and usage, and
+  continuous journal entries can point back to a window and turn. Existing
+  classic journal rows have no window attribution. The dashboard settings
+  editor and owner-attended settings calls can change window settings.
 - **Questions channel (`questions[]` in both output contracts)**: the ego can
   ASK the user directly — no approval gate (asking is NOTIFY_USER-class).
   `_process_questions` → ONE sequential background task → outreach

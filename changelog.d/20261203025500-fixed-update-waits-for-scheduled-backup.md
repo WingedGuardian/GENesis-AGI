@@ -1,1 +1,0 @@
-- An update started while the scheduled backup is running no longer aborts with a false "backup failed" alert: its pre-update backup now waits for the running backup to finish (up to an hour, `GENESIS_BACKUP_UPDATE_LOCK_WAIT_S`), then takes its own verified backup. A restore holding the lock, or a wait that runs out, still aborts the update and says why.
