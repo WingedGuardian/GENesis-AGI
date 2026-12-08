@@ -66,7 +66,9 @@ logger = logging.getLogger(__name__)
 # ``reason`` enumerates the valid labels, so an LLM curator that loops on error
 # self-corrects. ``area:other`` is the escape hatch for a genuinely cross-cutting
 # issue, so a valid proposal is never wrongly rejected. Keep in sync with the
-# GitHub label set (created via ``gh label create``).
+# GitHub label set (created via ``gh label create``). The area set mirrors the
+# area axis of ``config/issue_labels.yaml``; tests/test_scripts/test_file_tracker_issue.py
+# pins the two equal.
 _AREA_LABELS = frozenset(
     {
         "area:memory",
@@ -77,6 +79,7 @@ _AREA_LABELS = frozenset(
         "area:channels",
         "area:knowledge",
         "area:eval",
+        "area:tooling",
         "area:other",
     }
 )

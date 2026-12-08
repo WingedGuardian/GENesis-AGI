@@ -500,3 +500,23 @@ def test_a_write_that_times_out_does_not_drop_the_rest(tmp_path, monkeypatch):
     assert any(
         "tests/test_a.py::t2" in " ".join(c) for c in calls if c[:3] == ["gh", "issue", "create"]
     )
+
+
+def test_a_flaky_issue_carries_one_label_per_required_axis(tmp_path):
+    """The workflow token's own issue starts no premise-gate run, so the filer
+    passes the required labels itself: one valid value per axis, flaky first."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    import issue_labels  # noqa: PLC0415
+
+    sys.path.insert(0, str(FILER.parent))
+    import file_flaky_issues as ffi  # noqa: PLC0415
+
+    assert issue_labels.gaps(ffi.AXIS_LABELS, issue_labels.load()) == {}
+    env, log = _fake_gh(tmp_path, [])
+    out = _file(tmp_path, _ledger(tmp_path, rerun_passed=["tests/test_a.py::t"]), env)
+    assert out.returncode == 0, out.stdout + out.stderr
+    create = next(c for c in _calls(log) if c[:2] == ["issue", "create"])
+    got = [create[i + 1] for i, a in enumerate(create) if a == "--label"]
+    assert got == ["flaky", *ffi.AXIS_LABELS]
+    probes = [c[1] for c in _all_calls(log) if c[0] == "api"]
+    assert probes == [f"repos/o/r/labels/{n}".replace(":", "%3A") for n in ffi.LABELS]
