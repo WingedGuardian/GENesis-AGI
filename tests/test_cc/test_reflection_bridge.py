@@ -1231,11 +1231,11 @@ def _quota_error():
 
     return CCQuotaExhaustedError(
         '{"stop_reason":"stop_sequence"}',
-        raw_text="You've hit your weekly limit · resets 4pm (America/New_York)",
+        raw_text="You've hit your weekly limit · resets 4pm (UTC)",
     )
 
 
-_QUOTA_REASON = "CCQuotaExhaustedError: You've hit your weekly limit · resets 4pm (America/New_York)"
+_QUOTA_REASON = "CCQuotaExhaustedError: You've hit your weekly limit · resets 4pm (UTC)"
 
 
 async def _open_row(db, session_id: str, status: str = "active") -> str:
