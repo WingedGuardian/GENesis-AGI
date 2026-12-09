@@ -73,6 +73,8 @@
           loadedName: "",
           syntax: "markdown",
           version: null,
+          path: "",
+          warning: "",
           editable: true,
           deletable: false,
           dirty: false,
@@ -3919,6 +3921,8 @@
           this.configModal.open = true;
           this.configModal.name = file.name;
           this.configModal.editable = file.editable !== false;
+          this.configModal.path = "";
+          this.configModal.warning = "";
           this.configModal.deletable = !!file.deletable;
           this.configModal.dirty = false;
           this.configModal.saveMessage = null;
@@ -3935,7 +3939,10 @@
             if (resp?.ok) {
               const data = await resp.json();
               if (seq !== this._configOpenSeq) return;
-              this.configModal.content = data.content || "(empty file)";
+              this.configModal.content = data.content ?? "";
+              this.configModal.editable = data.editable ?? this.configModal.editable;
+              this.configModal.path = data.syntax === "yaml" ? (data.path || "") : "";
+              this.configModal.warning = data.reason || data.warning || "";
               // A layered identity file (CONVERSATION/STEERING) carries a version
               // that a save sends back, so a stale save is refused, not merged.
               this.configModal.version = data.version || null;
@@ -3944,7 +3951,10 @@
               this.finishModalFetch("configModal");
               requestAnimationFrame(() => this._initConfigEditor());
             } else {
-              this.failModalFetch("configModal", "Config file unavailable");
+              const error = await resp?.json().catch(() => ({}));
+              if (seq !== this._configOpenSeq) return;
+              this.configModal.editable = false;
+              this.failModalFetch("configModal", error?.error || "Config file unavailable");
             }
           } catch (e) {
             if (seq === this._configOpenSeq) this.failModalFetch("configModal", "Config file unavailable");
@@ -3973,7 +3983,7 @@
         },
 
         async saveConfigFile() {
-          if (!this._configEditor || this.configModal.saving) return;
+          if (!this._configEditor || this.configModal.editable === false || this.configModal.saving) return;
           // The editor this save came from: a response that arrives after the
           // modal was closed or reopened (even on the same file) must not touch
           // the new editor's text, version or state.
@@ -3982,17 +3992,35 @@
           this.configModal.saveMessage = null;
           this.configModal.saveError = null;
           const content = this._configEditor.getValue();
+          const payload = {content, version: this.configModal.version};
+          const url = `/api/genesis/config-files/${this.configModal.name.split('/').map(encodeURIComponent).join('/')}`;
+          const send = () => fetchApi(url, {
+            method: "PUT", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(payload),
+          });
           try {
-            const resp = await fetchApi(
-              `/api/genesis/config-files/${this.configModal.name.split('/').map(encodeURIComponent).join('/')}`,
-              { method: "PUT", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({content, version: this.configModal.version}) }
-            );
+            let resp = await send();
+            if (this._configEditor !== editor) return;
+            let responseError;
+            if (resp?.status === 409) {
+              responseError = await resp.json().catch(() => ({}));
+              if (this._configEditor !== editor) return;
+              if (responseError.error === "confirmation required") {
+                if (!window.confirm(responseError.details + "\n\nProceed?")) return;
+                payload.confirm_disable_approval_gate = true;
+                resp = await send();
+                responseError = undefined;
+              }
+            }
             if (this._configEditor !== editor) return;
             if (resp?.ok) {
               const saved = await resp.json().catch(() => ({}));
               if (this._configEditor !== editor) return;
               this.configModal.version = saved.version || null;
+              if (this.configModal.syntax === "yaml") {
+                this.configModal.path = saved.path || this.configModal.path;
+                this.configModal.warning = saved.warning || "";
+              }
               const resolved = typeof saved.content === "string" ? saved.content : content;
               this.configModal.content = resolved;
               if (editor.getValue() === content) {
@@ -4010,9 +4038,11 @@
                 ? "Saved to this install's local file (it now replaces the shipped text)"
                 : "Saved";
             } else {
-              const data = await resp.json().catch(() => ({}));
+              const data = responseError || await resp?.json().catch(() => ({})) || {};
               if (this._configEditor !== editor) return;
-              this.configModal.saveError = data.error || "Save failed";
+              this.configModal.saveError = Array.isArray(data.details)
+                ? data.details.join(" ")
+                : data.details || data.error || "Save failed";
             }
           } catch (e) {
             if (this._configEditor === editor) this.configModal.saveError = "Save failed";

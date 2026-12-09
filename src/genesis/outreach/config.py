@@ -274,7 +274,11 @@ def load_outreach_config(path: Path | None = None) -> OutreachConfig:
 
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
-    raw = merge_local_overlay(raw, path)
+    return parse_outreach_config(merge_local_overlay(raw, path))
+
+
+def parse_outreach_config(raw: dict) -> OutreachConfig:
+    """Build the runtime settings from an effective YAML mapping."""
     qh = raw.get("quiet_hours", {})
     return OutreachConfig(
         # Per-key fallbacks, used when a config file EXISTS but carries no

@@ -39,6 +39,14 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def manual_approval_required(raw: dict) -> bool:
+    """Resolve the approval setting exactly as the runtime applies it."""
+    return bool(raw.get(
+        "manual_approval_required",
+        _env_bool("GENESIS_AUTONOMOUS_CLI_APPROVAL_ENABLED", True),
+    ))
+
+
 @dataclass(frozen=True)
 class AutonomousCliPolicy:
     # ══════════════════════════════════════════════════════════════════════
@@ -99,9 +107,7 @@ def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
         autonomous_cli_fallback_enabled=_env_bool(
             "GENESIS_AUTONOMOUS_CLI_FALLBACK_ENABLED", True,
         ),
-        manual_approval_required=_env_bool(
-            "GENESIS_AUTONOMOUS_CLI_APPROVAL_ENABLED", True,
-        ),
+        manual_approval_required=manual_approval_required({}),
         # 0 is a legal value (= never re-ask); clamp only negatives.
         reask_interval_hours=max(
             0, _env_int("GENESIS_AUTONOMOUS_CLI_REASK_INTERVAL_HOURS", 24),
@@ -169,9 +175,7 @@ def load_autonomous_cli_policy(path: Path | None = None) -> AutonomousCliPolicy:
                 defaults.autonomous_cli_fallback_enabled,
             ),
         ),
-        manual_approval_required=bool(
-            raw.get("manual_approval_required", defaults.manual_approval_required),
-        ),
+        manual_approval_required=manual_approval_required(raw),
         reask_interval_hours=_reask,
         reask_overrides=_overrides,
         approval_channel=str(
