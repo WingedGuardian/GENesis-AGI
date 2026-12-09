@@ -52,6 +52,76 @@ def client(app):
     return app.test_client()
 
 
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_git_metadata_mutations_are_refused(client, tmp_path, via_alias):
+    metadata = tmp_path / "nested" / ".git"
+    metadata.mkdir(parents=True)
+    existing = metadata / "config"
+    existing.write_text("fixture")
+    parent = metadata
+    if via_alias:
+        parent = tmp_path / "alias"
+        parent.symlink_to(metadata, target_is_directory=True)
+    path = str(parent / "config")
+    base = "/api/genesis/files"
+    for response in (
+        client.put(f"{base}/write", json={"path": path, "content": "changed"}),
+        client.post(f"{base}/create", json={"path": str(parent / "new"), "content": "new"}),
+        client.post(f"{base}/create", json={"path": str(parent / "folder"), "is_dir": True}),
+        client.post(f"{base}/rename", json={"path": path, "new_name": "different"}),
+        client.delete(f"{base}/delete", query_string={"path": path}),
+    ):
+        assert response.status_code == 403
+        assert "git metadata" in response.get_json()["error"].lower()
+    assert existing.read_text() == "fixture"
+    assert list(metadata.iterdir()) == [existing]
+
+
+def test_file_browser_refuses_worktree_marker_and_ancestor_rename(client, tmp_path):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    marker = worktree / ".git"
+    marker.write_text("fixture")
+    ordinary = tmp_path / "note"
+    ordinary.write_text("fixture")
+    path = "/api/genesis/files/rename"
+    for source, name in (
+        (worktree, "moved"), (marker, "moved"), (ordinary, ".git"), (ordinary, ".gitattributes"),
+    ):
+        assert client.post(path, json={"path": str(source), "new_name": name}).status_code == 403
+    assert marker.read_text() == "fixture"
+    assert client.post(path, json={"path": str(ordinary), "new_name": "other.git"}).status_code == 200
+
+
+def test_folder_upload_cannot_follow_alias_into_git_metadata(client, tmp_path):
+    root = files_mod._UPLOAD_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    metadata = root / ".git"
+    metadata.mkdir()
+    (root / "alias").symlink_to(metadata, target_is_directory=True)
+    response = client.post("/api/genesis/files/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"),
+        "relpath": "alias/new/note.txt",
+    })
+    assert response.status_code == 403
+    assert list(metadata.iterdir()) == []
+
+
+def test_folder_upload_keeps_lexical_path_for_allowed_alias(client):
+    root = files_mod._UPLOAD_DIR
+    actual = root / "content-directory"
+    actual.mkdir(parents=True)
+    (root / "alias").symlink_to(actual, target_is_directory=True)
+    response = client.post("/api/genesis/files/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"),
+        "relpath": "alias/note.txt",
+    })
+    assert response.status_code == 200
+    assert response.get_json()["path"] == str(root / "alias" / "note.txt")
+    assert response.get_json()["filename"] == "alias/note.txt"
+    assert (actual / "note.txt").read_bytes() == b"fixture"
+
+
 def test_download_valid_file(client, tmp_path):
     """Download a file that exists within allowed roots."""
     test_file = tmp_path / "hello.txt"
@@ -860,7 +930,7 @@ def test_the_rename_scan_bound_stops_before_materialising_the_directory(
 
     monkeypatch.setattr(files_mod.os, "scandir", lambda p: _CountingScandir(p))
 
-    assert files_mod._contains_live_database(big) is True  # refused on the bound
+    assert files_mod._directory_rename_refusal(big)  # refused on the bound
     assert pulled <= 10, (
         f"the walk pulled {pulled} of 40 entries against a bound of 5 — it is "
         "materialising the directory before the bound can stop it"

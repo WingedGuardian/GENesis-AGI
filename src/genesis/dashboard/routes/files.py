@@ -72,12 +72,12 @@ def _sanitize_filename(name: str) -> str:
 def _deduplicate_filename(directory: Path, name: str) -> str:
     """If *name* already exists in *directory*, append -1, -2, etc."""
     dest = directory / name
-    if not dest.exists():
+    if not os.path.lexists(dest):
         return name
     stem = Path(name).stem
     suffix = Path(name).suffix
     counter = 1
-    while (directory / f"{stem}-{counter}{suffix}").exists():
+    while os.path.lexists(directory / f"{stem}-{counter}{suffix}"):
         counter += 1
     return f"{stem}-{counter}{suffix}"
 
@@ -311,8 +311,8 @@ def _in_configured_database_area(
     )
 
 
-def _contains_live_database(directory: Path) -> bool:
-    """Does *directory* hold a database, directly or in a subdirectory?
+def _directory_rename_refusal(directory: Path) -> str | None:
+    """Return the reason a directory with protected descendants cannot move.
 
     Used by the rename guard: moving a directory relocates its contents without
     ever opening them, so the leaf-name checks in :func:`_is_allowed` cannot see
@@ -361,7 +361,9 @@ def _contains_live_database(directory: Path) -> bool:
                 for entry in it:
                     seen += 1
                     if seen > _RENAME_SCAN_MAX_ENTRIES:
-                        return True  # too big to clear — refuse rather than guess
+                        return "Directory is too large to inspect safely"
+                    if _is_git_metadata(Path(entry.name)):
+                        return "Directory contains Git metadata"
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
@@ -369,15 +371,15 @@ def _contains_live_database(directory: Path) -> bool:
                         if not entry.is_file(follow_symlinks=False):
                             continue
                     except OSError:
-                        return True  # same reasoning: unknown means refused
+                        return "Directory could not be inspected safely"
                     if _is_sqlite_artifact(entry.name) or _in_configured_database_area(
                         Path(entry.path), identity
                     ):
-                        return True
+                        return "Directory contains a live database"
         except OSError:
             # Cannot inspect it, so cannot clear it. Refuse.
-            return True
-    return False
+            return "Directory could not be inspected safely"
+    return None
 
 
 def _auth_or_403():
@@ -494,7 +496,7 @@ def _is_allowed(path: Path) -> bool:
     # What a directory can still reach is bounded by the callers, not by trust:
     # `file_delete` refuses directories outright, `file_read` and `file_download`
     # require `is_file()`, and `file_rename` has the recursive
-    # `_contains_live_database` guard. So exempting one grants listing and
+    # rename guard. So exempting one grants listing and
     # renaming-when-empty-of-databases, and nothing that opens a file.
     #
     # Stated limit: a not-yet-existing path cannot be told apart from a file
@@ -550,7 +552,11 @@ def _resolve_or_none(path: Path) -> Path | None:
         return None
 
 
-def _sanitize_path(raw: str | None) -> tuple[Path | None, tuple | None]:
+def _is_git_metadata(path: Path) -> bool:
+    return any(part.lower() in {".git", ".gitattributes"} for part in path.parts)
+
+
+def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | None, tuple | None]:
     """Resolve and validate a user-supplied path.
 
     Returns ``(resolved_path, None)`` on success, or
@@ -560,11 +566,14 @@ def _sanitize_path(raw: str | None) -> tuple[Path | None, tuple | None]:
     """
     if not raw:
         return None, ({"error": "path required"}, 400)
-    resolved = _resolve_or_none(Path(raw))
+    path = Path(raw)
+    resolved = _resolve_or_none(path)
     if resolved is None:
         return None, ({"error": "Path cannot be resolved"}, 400)
     if not _is_allowed(resolved):
         return None, ({"error": "Path not allowed"}, 403)
+    if mutation and (_is_git_metadata(path) or _is_git_metadata(resolved)):
+        return None, ({"error": "Git metadata cannot be changed through the file browser"}, 403)
     return resolved, None
 
 
@@ -718,7 +727,7 @@ def file_write():
     data = request.get_json(silent=True) or {}
     content = data.get("content")
 
-    target, err = _sanitize_path(data.get("path"))
+    target, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
@@ -762,7 +771,7 @@ def file_create():
     data = request.get_json(silent=True) or {}
     is_dir = data.get("is_dir", False)
 
-    target, err = _sanitize_path(data.get("path"))
+    target, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if target.exists():
@@ -797,7 +806,7 @@ def file_rename():
     data = request.get_json(silent=True) or {}
     new_name = data.get("new_name")
 
-    source, err = _sanitize_path(data.get("path"))
+    source, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not new_name:
@@ -814,16 +823,17 @@ def file_rename():
     # the same loss: the server keeps writing through descriptors whose
     # directory entry has moved, and the next connection creates a fresh empty
     # database at the original path. MEASURED reachable (200) before this guard.
-    if source.is_dir() and _contains_live_database(source):
-        return jsonify({"error": "Directory contains a live database"}), 403
+    if source.is_dir() and (reason := _directory_rename_refusal(source)):
+        return jsonify({"error": reason}), 403
 
     dest = source.parent / new_name
     if identity_layer.holds_identity_dir(source) or any(
         identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
     ):
         return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
-    if not _is_allowed(dest):
-        return jsonify({"error": "Destination path not allowed"}), 403
+    _, err = _sanitize_path(str(dest), mutation=True)
+    if err:
+        return jsonify(err[0]), err[1]
     if dest.exists():
         return jsonify({"error": "Destination already exists"}), 409
 
@@ -844,7 +854,7 @@ def file_delete():
     """
     if (resp := _auth_or_403()) is not None:
         return resp
-    target, err = _sanitize_path(request.args.get("path"))
+    target, err = _sanitize_path(request.args.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not target.exists():
@@ -951,10 +961,11 @@ def file_upload():
     # and avoids creating directories for a request we're about to reject.
     candidate = dest_dir / base_name
     resolved_dir = _resolve_or_none(dest_dir)
+    _, blocked = _sanitize_path(str(candidate), mutation=True)
     if (
         resolved_dir is None
         or not resolved_dir.is_relative_to(_UPLOAD_DIR.resolve())
-        or not _is_allowed(candidate)
+        or blocked is not None
     ):
         return jsonify({"error": "Path not allowed"}), 403
 
@@ -963,11 +974,15 @@ def file_upload():
     # writes can fail (disk full, permissions) — return a clean error, not a
     # 500 stack trace.
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = _deduplicate_filename(dest_dir, base_name)
-        dest = dest_dir / safe_name
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = _deduplicate_filename(resolved_dir, base_name)
+        dest = resolved_dir / safe_name
+        _, blocked = _sanitize_path(str(dest), mutation=True)
+        if blocked is not None:
+            return jsonify(blocked[0]), blocked[1]
         # Save and verify size (content_length can be spoofed, so double-check)
-        file.save(str(dest))
+        with dest.open("xb") as output:
+            file.save(output)
         file_size = dest.stat().st_size
     except OSError as exc:
         logger.warning(
@@ -984,7 +999,7 @@ def file_upload():
 
     return jsonify(
         {
-            "path": str(dest),
+            "path": str(dest_dir / safe_name),
             "filename": rel_display,
             "size": file_size,
         }
