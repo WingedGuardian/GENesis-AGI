@@ -48,6 +48,7 @@ from genesis.cc.types import (
     origin_delivery_supported,
 )
 from genesis.observability.session_context import set_session_id as _set_obs_session
+from genesis.util.atomic import atomic_write_text
 from genesis.util.inflight import close_unit, open_unit, within
 from genesis.util.proc_kill import ProcessCleanupUncertain
 from genesis.util.tasks import tracked_task
@@ -108,8 +109,13 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # A resend after a restart rebuilds from the stored (20,000-character)
         # output; the file an earlier send wrote holds the full text, so keep it.
-        if not path.exists():
-            path.write_text(raw, encoding="utf-8")
+        # Text under the cap is the whole result, so it replaces any file (one
+        # an older, non-atomic writer may have cut off). Written atomically: a
+        # file at this path is always a complete result.
+        with contextlib.suppress(FileExistsError):
+            atomic_write_text(
+                path, raw, encoding="utf-8", overwrite=len(raw) < _STORED_OUTPUT_CAP
+            )
         return str(path)
     except Exception:
         logger.error(

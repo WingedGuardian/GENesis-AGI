@@ -1276,10 +1276,41 @@ def test_a_resend_keeps_the_full_result_an_earlier_send_wrote(tmp_path, monkeypa
     from genesis.cc.direct_session import _write_result_artifact
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    first = _write_result_artifact("s-1", "the full result")
-    again = _write_result_artifact("s-1", "the stored, cut-down result")
+    full = "f" * 30_000
+    first = _write_result_artifact("s-1", full)
+    again = _write_result_artifact("s-1", "s" * 20_000)  # the stored, capped copy
     assert first == again
-    assert Path(first).read_text(encoding="utf-8") == "the full result"
+    assert Path(first).read_text(encoding="utf-8") == full
+
+
+def test_a_result_under_the_cap_replaces_a_cut_off_file(tmp_path, monkeypatch):
+    """Stored text under the cap is the whole result, so it replaces a file an
+    older, non-atomic writer left part-written."""
+    from genesis.cc import direct_session as ds
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    path = ds._result_artifact_path("s-old")
+    path.parent.mkdir(parents=True)
+    path.write_text("partial", encoding="utf-8")
+    ds._write_result_artifact("s-old", "the whole result")
+    assert path.read_text(encoding="utf-8") == "the whole result"
+
+
+def test_a_result_file_cut_off_mid_write_is_never_left_in_place(tmp_path, monkeypatch):
+    """A file at the artifact path counts as the full result, so a write that
+    fails part-way must leave nothing there."""
+    import os
+
+    from genesis.cc import direct_session as ds
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def _crash(_fd):
+        raise OSError("killed mid-write")
+
+    monkeypatch.setattr(os, "fsync", _crash)
+    assert ds._write_result_artifact("s-cut", "x" * 50_000) is None
+    assert not ds._result_artifact_path("s-cut").exists()
 
 
 @pytest.mark.asyncio
