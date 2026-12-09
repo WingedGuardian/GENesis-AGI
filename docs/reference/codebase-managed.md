@@ -688,6 +688,27 @@ reply, keep the timer stopped and the freeze held. Inspect the read-only readine
 and import status before retrying. Replay uses retained identities. Preserve the
 backup and do not overwrite a queue that accepted newer writes.
 
+#### Queue backup and restore rehearsal
+
+Keep the runner, index writers and enqueue producers quiescent for the entire
+capture. This includes scheduled jobs, hooks and manual enqueues. The freeze
+alone does not stop enqueue producers. Use a private storage parent and new
+absolute paths for the bundle and rehearsal directory.
+
+```bash
+python3 scripts/index_queue_restore.py capture "${GENESIS_HOME:-$HOME/.genesis}/index-requests" "$bundle"
+python3 scripts/index_queue_restore.py restore "$bundle" "$scratch"
+```
+
+Keep the captured bundle intact. Its manifest records the exact filenames,
+nanosecond timestamps and digests, including the matching rollback journal when
+present. Use the same bundle for restore so a missing sidecar is detectable.
+Restore recovers and checks SQLite only on the disposable copy. A successful
+rehearsal returns the recovered schema version and leaves `restore-verified`
+next to the restored `index-requests` directory. A failure leaves any partial
+copy for diagnosis. Keep the complete bundle and treat both locations as private
+queue data. Production replacement requires its own recovery decision.
+
 `automatic-ready` checks the required queue columns on the same read-only
 snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an

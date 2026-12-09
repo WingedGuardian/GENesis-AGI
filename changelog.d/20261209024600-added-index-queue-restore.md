@@ -1,0 +1,1 @@
+- Add a disposable restore rehearsal for the indexing queue, including retained work files and SQLite rollback recovery.
