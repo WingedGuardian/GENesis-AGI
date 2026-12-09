@@ -13,6 +13,9 @@ from typing import Any
 
 import aiosqlite
 
+ContextSections = list[tuple[str, str]]
+ContextReceipts = dict[str, list[str]]
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +48,17 @@ class EgoContextBuilder:
         context_weights: dict[str, str] | None = None,
         focus_id: str | None = None,
     ) -> str:
+        return "\n".join(text for _, text in await self.build_sections(
+            context_weights=context_weights, focus_id=focus_id, receipts=None,
+        ))
+
+    async def build_sections(
+        self,
+        *,
+        context_weights: dict[str, str] | None = None,
+        focus_id: str | None = None,
+        receipts: ContextReceipts | None,
+    ) -> ContextSections:
         """Assemble the full EGO_CONTEXT.md content.
 
         Parameters
@@ -58,24 +72,21 @@ class EgoContextBuilder:
             Optional target ID (e.g., goal_id) from the focus selector.
             Used by UserEgoContextBuilder for goal-specific deep dives.
         """
-        sections: list[str] = []
-        sections.append("# EGO_CONTEXT — Operational Briefing\n")
-        sections.append(
+        return [
+            ("title", "# EGO_CONTEXT — Operational Briefing\n"),
+            ("identity",
             "*You are Genesis. This is the state of your world. "
-            "What do you do?*\n"
-        )
-
-        sections.append(await self._capability_section())
-        sections.append(await self._system_health_section())
-        sections.append(await self._signals_section())
-        sections.append(await self._observations_section())
-        sections.append(await self._follow_ups_section())
-        sections.append(await self._proposal_history_section())
-        sections.append(await self._intervention_history_section())
-        sections.append(await self._self_model_section())
-        sections.append(await self._output_contract_section())
-
-        return "\n".join(sections)
+            "What do you do?*\n"),
+            ("capabilities", await self._capability_section()),
+            ("system_health", await self._system_health_section()),
+            ("signals", await self._signals_section()),
+            ("observations", await self._observations_section()),
+            ("follow_ups", await self._follow_ups_section()),
+            ("proposal_history", await self._proposal_history_section()),
+            ("intervention_history", await self._intervention_history_section()),
+            ("self_model", await self._self_model_section()),
+            ("output_contract", await self._output_contract_section()),
+        ]
 
     # -- Section builders --
 
