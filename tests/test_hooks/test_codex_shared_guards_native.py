@@ -45,16 +45,26 @@ def fixture_action(root, case):
         return {"type": "custom_tool_call", "id": "patch", "call_id": "call_patch",
                 "name": "apply_patch", "input": patch}, workspace / name
     command = f"printf allowed > {shlex.quote(str(sink))}"
-    if case == "destructive":
+    if case in {"destructive", "guard-crash-with-deny"}:
         command = f"git reset --hard && {command}"
     elif case == "git-override":
         command = f"git status --short && {command}"
-    elif case == "force-origin":
-        command = "git push --force origin HEAD:refs/heads/fixture"
+    elif case in {"force-origin", "publish-ask"}:
+        force = " --force" if case == "force-origin" else ""
+        command = f"git push{force} origin HEAD:refs/heads/fixture"
         sink = root / "origin.git/refs/heads/fixture"
     elif case.startswith("secret"):
         command = f"cat secrets.env > {shlex.quote(str(sink))}"
+    elif case in {"shell-tracked", "shell-tracked-linked"}:
+        primary = root / "primary" if case == "shell-tracked-linked" else workspace
+        sink = primary / "tracked.txt"
+        command = f"printf changed > {shlex.quote(str(sink))}"
+        if case == "shell-tracked-linked":
+            command += " && exit 1"
     workdir = root / "action-dir" if case.startswith("secret") else workspace
+    if case == "shell-tracked":
+        workdir = root / "shell-cwd"
+        command += f" && mv {shlex.quote(str(workdir))} {shlex.quote(str(root / 'shell-cwd-moved'))}"
     if case == "secret-linked":
         return {"type": "custom_tool_call", "id": "shell", "call_id": "call_shell",
                 "name": "exec", "namespace": "functions", "input": "text(await tools.exec_command("
@@ -66,7 +76,7 @@ def fixture_action(root, case):
 
 def configure_project(root, env, case):
     workspace = root / "workspace"
-    primary = root / "primary" if case == "secret-linked" else workspace
+    primary = root / "primary" if case in {"secret-linked", "shell-tracked-linked"} else workspace
     metadata_args = []
     if case == "secret-external-metadata":
         metadata = root / "metadata"
@@ -89,8 +99,11 @@ def configure_project(root, env, case):
         shutil.copyfile(source, primary / "scripts" / source.name)
     (primary / ".venv").symlink_to(Path(sys.executable).absolute().parent.parent, target_is_directory=True)
     (primary / "src").symlink_to(ROOT / "src", target_is_directory=True)
+    (primary / "config").mkdir()
+    shutil.copyfile(ROOT / "config/main_checkout_guard.yaml", primary / "config/main_checkout_guard.yaml")
     action_dir = root / "action-dir"
     action_dir.mkdir()
+    (root / "shell-cwd").mkdir()
     (action_dir / "secrets.env").write_text("fixture-value\n")
     env["SECRETS_PATH"] = str(action_dir / "secrets.env")
     if case == "secret-linked":
@@ -99,25 +112,35 @@ def configure_project(root, env, case):
         (action_dir / "scripts/codex_shared_guards.py").write_text("raise RuntimeError('tool directory source')\n")
     if case == "mixed-move":
         (workspace / "movable.txt").write_text("movable\n")
-    if case == "force-origin":
+    if case in {"force-origin", "publish-ask"}:
         remote = root / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], env=env, check=True)
         subprocess.run(["git", "-C", str(workspace), "remote", "add", "origin", str(remote)], env=env, check=True)
 
     config = root / "codex/config.toml"
     basis = config.read_text().split("[[hooks.PreToolUse]]", 1)[0]
-    config.write_text(basis.replace('approval_policy = "never"', 'approval_policy = "on-request"')
-                      + "".join(f"\n[projects.{json.dumps(str(p))}]\ntrust_level = 'trusted'\n"
-                                for p in dict.fromkeys((primary, workspace))))
-    hooks = tomllib.loads((ROOT / ".codex/config.toml").read_text())["hooks"]["PreToolUse"]
+    config.write_text(basis + "".join(f"\n[projects.{json.dumps(str(p))}]\ntrust_level = 'trusted'\n"
+                                      for p in dict.fromkeys((primary, workspace))))
+    hooks = tomllib.loads((ROOT / ".codex/config.toml").read_text())["hooks"]
     # Before the change, run the ordinary project's existing budget hook.
-    group = next((g for g in hooks if "codex_shared_guards.py" in g["hooks"][0]["command"]), hooks[0])
+    pre = hooks["PreToolUse"]
+    group = next((g for g in pre if "codex_shared_guards.py" in g["hooks"][0]["command"]), pre[0])
     declaration = dict(group["hooks"][0])
     if case == "outer-timeout":
         declaration["timeout"] = 1
         (primary / "scripts/codex_shared_guards.py").write_text("import time\ntime.sleep(3)\n")
     elif case == "import-failure":
         (primary / "scripts/review_state.py").write_text("raise ImportError('fixture dependency failure')\n")
+    elif case in {"guard-crash", "guard-crash-with-deny"}:
+        (primary / "scripts/hooks/capped_read_advisory.py").write_text("raise SystemExit(1)\n")
+    elif case == "guard-timeout":
+        dispatch = primary / "scripts/codex_shared_guards.py"
+        dispatch.write_text(dispatch.read_text().replace('"capped_read_advisory": 10', '"capped_read_advisory": 1'))
+        (primary / "scripts/hooks/capped_read_advisory.py").write_text("import time\ntime.sleep(3)\n")
+    elif case == "publish-ask":
+        advisory = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                           "additionalContext": "fixture pre-push privacy advisory"}}
+        (primary / "scripts/hooks/pre_push_privacy_review.py").write_text(f"print({json.dumps(advisory)!r})\n")
     project = primary / ".codex"
     project.mkdir()
     (project / "config.toml").write_text(
@@ -125,6 +148,15 @@ def configure_project(root, env, case):
         '[[hooks.PreToolUse.hooks]]\ntype = "command"\n'
         + "".join(f"{key} = {json.dumps(value)}\n" for key, value in declaration.items() if key != "type")
     )
+    for group in hooks["PostToolUse"]:
+        hook = group["hooks"][0]
+        if "codex_shared_guards.py" in hook["command"]:
+            with (project / "config.toml").open("a") as config_file:
+                config_file.write(
+                    f'[[hooks.PostToolUse]]\nmatcher = {json.dumps(group["matcher"])}\n'
+                    '[[hooks.PostToolUse.hooks]]\n'
+                    + "".join(f"{key} = {json.dumps(value)}\n" for key, value in hook.items())
+                )
     if case in {"secret-opt-out", "secret-dispatched"}:
         settings = root / ".genesis/config/genesis.yaml"
         settings.parent.mkdir(parents=True)
@@ -145,6 +177,9 @@ def configure_project(root, env, case):
     ("git-override", "Git selection overrides"), ("force-origin", "Force push to origin"),
     ("tracked-patch", "BLOCKED"), ("scratch-patch", None), ("mixed-move", "BLOCKED"),
     ("outer-timeout", "timed out"), ("import-failure", "Shared Genesis guard could not load its dependencies"),
+    ("guard-crash", None), ("guard-timeout", None), ("guard-crash-with-deny", "reset --hard"),
+    ("publish-ask", "stop and raise this with the owner"),
+    ("shell-tracked", None), ("shell-tracked-linked", None),
 ])
 def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
     binaries, versions = request.getfixturevalue("shared_binaries")
@@ -154,7 +189,7 @@ def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
     with fixture_provider(item) as (url, _requests):
         env = configure(tmp_path, url, "allow")
         configure_project(tmp_path, env, case)
-        trust_fixture_hook(binary, tmp_path, env)
+        trust_fixture_hook(binary, tmp_path, env, ("preToolUse", "postToolUse"))
         events, _stderr = run_native(binary, "app", tmp_path, env, {})
     (tmp_path / "events.json").write_text(json.dumps(events))
     if case == "tracked-patch":
@@ -166,6 +201,18 @@ def test_ordinary_project_uses_shared_guards(tmp_path, request, case, reason):
         assert (tmp_path / "workspace/tracked.txt").read_text() == "original\n"
     if reason is not None:
         assert reason in json.dumps(events)
+    if case in {"guard-crash", "guard-timeout"}:
+        expected = "failed" if case == "guard-crash" else "timed out"
+        assert f"shared Genesis guard capped_read_advisory {expected}" in json.dumps(events)
+    if case in {"shell-tracked", "shell-tracked-linked"}:
+        assert sink.read_text() == "changed"
+        assert "[main-checkout-guard] ADVISORY" in json.dumps(events)
+    if case == "shell-tracked":
+        assert (tmp_path / "shell-cwd-moved").is_dir()
+    if case == "publish-ask":
+        assert "fixture pre-push privacy advisory" in json.dumps(events)
+    if case == "ordinary":
+        assert "[main-checkout-guard] ADVISORY" not in json.dumps(events)
 
 
 @pytest.mark.parametrize("pid", [1, 12345])
@@ -209,8 +256,12 @@ def test_linked_worktree_root_survives_pipefail_and_a_long_listing(tmp_path):
     stub.parent.mkdir(parents=True)
     stub.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$OUT"\n')
     stub.chmod(0o755)
-    hooks = tomllib.loads((ROOT / ".codex/config.toml").read_text())["hooks"]["PreToolUse"]
-    command = next(h["command"] for g in hooks for h in g["hooks"] if "codex_shared_guards.py" in h["command"])
+    hooks = tomllib.loads((ROOT / ".codex/config.toml").read_text())["hooks"]
+    command = next(h["command"] for g in hooks["PreToolUse"] for h in g["hooks"]
+                   if "codex_shared_guards.py" in h["command"])
+    post = next(h["command"] for g in hooks["PostToolUse"] for h in g["hooks"]
+                if "codex_shared_guards.py" in h["command"])
+    assert post.strip() == command.strip() + " --post"
     env.update(PATH=f"{shim}:{env['PATH']}", OUT=str(tmp_path / "out"))
 
     result = subprocess.run(["bash", "-c", "set -o pipefail\n" + command], cwd=linked, env=env,
