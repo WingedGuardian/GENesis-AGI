@@ -26,7 +26,9 @@ def prepare_window_launcher(
 ) -> tuple[Path, dict[str, str]]:
     launcher = directory / "launch"
     script = Path(__file__).with_name("window_launcher.py")
-    command = shlex.join([sys.executable, str(script), claude, str(directory), str(os.getpid())])
+    # -P: the script's own directory is not put on the import path, where this
+    # package's types.py would shadow the standard library's.
+    command = shlex.join([sys.executable, "-P", str(script), claude, str(directory), str(os.getpid())])
     launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
     launcher.chmod(0o700)
     return launcher, {**env, ENV_KEYS: json.dumps(sorted(env)), SCOPE: json.dumps(scope)}

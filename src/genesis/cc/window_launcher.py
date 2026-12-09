@@ -37,8 +37,12 @@ def main() -> None:
     pid = os.getpid()
     start_ticks = process_start_ticks(pid)
     receipt = directory / "process.tmp"
-    receipt.write_text(json.dumps({"pid": pid, "start_ticks": start_ticks}))
-    receipt.replace(directory / "process.json")
+    try:
+        receipt.write_text(json.dumps({"pid": pid, "start_ticks": start_ticks}))
+        receipt.replace(directory / "process.json")
+    except BaseException:
+        receipt.unlink(missing_ok=True)
+        raise
 
     # An SDK process start alone is not authority to begin thinking. The
     # parent must persist this receipt and acknowledge it before the exec.
