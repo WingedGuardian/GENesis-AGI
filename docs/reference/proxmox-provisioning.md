@@ -250,6 +250,20 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   The file is kept for recovery. Restore a known-good copy and reconcile any
   intervening provider actions before resuming provisioning. A missing ledger
   is treated as a first run.
+  Before issuing a provider request, Guardian persists an operation ID and its
+  target. A lost response or process interruption may leave the operation
+  unresolved. `provision-status` lists unresolved operations by action class.
+  That class refuses further changes until the outcome is established, even
+  after the weekly cap window. Other action classes can still run.
+
+  To resolve an unknown operation, inspect current/pending VM configuration or
+  the Proxmox task and backup datastore as appropriate. On the Guardian host,
+  using its installed environment and configuration, run
+  `python -m genesis.guardian --provision-reconcile <operation-id> <applied|failed> "<provider evidence>"`.
+  This records the operator's conclusion in the existing row and issues no
+  provider request. If the evidence is ambiguous, keep the operation unresolved.
+  A subsequent change requires fresh approval.
+
   Autonomous pool-crit re-proposals are
   damped by `min_repropose_hours` (`proposal_state.json`).
 - **`require_recent_backup`:** the backup-age query IS implemented
@@ -370,7 +384,8 @@ creates a real VM-level restore point and unblocks the grow gate's
 - **Two-phase.** `provision-vzdump` only STARTS the task and returns the PVE
   UPID (a full-VM dump runs for tens of minutes+); `provision-vzdump-status
   [UPID]` is a single verify probe (no arg = resume the latest in-flight
-  backup — restart-safe). The start is ledgered immediately: the row is the
+  backup — restart-safe). The intent is ledgered before the start and updated
+  with the task handle once available. The row is the
   rate-cap entry (`max_backups_per_week`, separate from the grow budget), the
   in-flight latch, and the resume handle.
   Backup verification must update the matching ledger row before rotation.

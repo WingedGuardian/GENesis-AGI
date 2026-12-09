@@ -3327,6 +3327,9 @@ verified: 204c69c1f 2026-11-22
 - The provisioning ledger serializes changes across host processes and
   preserves unreadable history. Its failure disables capped provisioning
   while read-only host capacity remains available to the container.
+  A per-action-class execution lock covers fresh admission and provider
+  dispatch. A durable intent holds its class until provider evidence or an
+  operator resolves the outcome.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body

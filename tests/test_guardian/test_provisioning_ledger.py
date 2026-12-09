@@ -123,6 +123,39 @@ def test_independent_processes_serialize_ledger_updates(tmp_path):
     assert ProvisioningLedger(tmp_path).actions_in_window() == 2
 
 
+def _leave_intent_on_process_exit(path, recorded):
+    ledger = ProvisioningLedger(path)
+    with ledger.execution_lock("grow_"):
+        assert ledger.record_action(
+            "grow_vm_disk", "scsi0 +10G", False, False, target_bytes=20,
+            row_id="interrupted", dispatch_pending=True,
+        )
+        recorded.set()
+        os._exit(0)
+
+
+def test_process_exit_releases_execution_lock_but_keeps_the_intent(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    recorded = ctx.Event()
+    child = ctx.Process(target=_leave_intent_on_process_exit, args=(tmp_path, recorded))
+    child.start()
+    try:
+        assert recorded.wait(10)
+        child.join(10)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+    ledger = ProvisioningLedger(tmp_path)
+    with ledger.execution_lock("grow_"):
+        assert ledger.pending_dispatch("grow_")["row_id"] == "interrupted"
+    assert ledger.pending_dispatch("vzdump") is None
+    assert ledger.reconcile_dispatch("interrupted", "applied", "Disk size confirmed.")
+    assert ledger.pending_dispatch("grow_") is None
+    assert ledger.actions_in_window(action_prefix="grow_") == 1
+
+
 def test_proposal_damper(tmp_path):
     led = ProvisioningLedger(tmp_path)
     assert led.hours_since_last_proposal() is None

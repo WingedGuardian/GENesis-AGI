@@ -3,6 +3,8 @@ post-approval re-check, ledger honesty, CONFLICT tolerance, propose damper."""
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 import genesis.guardian.provisioning.flow as flow_mod
@@ -72,11 +74,15 @@ class FakeAdapter:
         self._cap_calls += 1
         return self._cap if self._cap_calls == 1 else self._cap2
 
-    async def grow_vm_disk(self, disk, add_gib):
+    async def grow_vm_disk(self, disk, add_gib, before_put=None, on_task=None):
+        if before_put is not None:
+            before_put(f"{disk} +{add_gib}G", self._disk_result.target_bytes)
         self.grow_disk_calls += 1
         return self._disk_result
 
-    async def grow_vm_memory(self, new_mib):
+    async def grow_vm_memory(self, new_mib, before_put=None, on_task=None):
+        if before_put is not None:
+            before_put(f"{new_mib}MiB", None)
         self.grow_mem_calls += 1
         return self._mem_result
 
@@ -91,7 +97,9 @@ class FakeAdapter:
     status_results = None    # list of BackupStatus, popped per probe
     prune_result = (True, "pruned to keep-last=2")
 
-    async def vzdump_start(self):
+    async def vzdump_start(self, before_post=None):
+        if before_post is not None and self.start_result.attempted:
+            before_post(self.start_result.requested)
         self.vzdump_start_calls = getattr(self, "vzdump_start_calls", 0) + 1
         return self.start_result
 
@@ -121,6 +129,41 @@ async def test_unreadable_ledger_refuses_to_dispatch_grow_and_backup(tmp_path):
     assert grow["stage"] == backup["stage"] == "ledger_unavailable"
     assert adapter.grow_disk_calls == getattr(adapter, "vzdump_start_calls", 0) == 0
     assert path.read_text() == "{broken"
+
+
+async def test_second_backup_cannot_dispatch_while_first_has_last_slot(tmp_path):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausedBackup(FakeAdapter):
+        async def vzdump_start(self, before_post=None):
+            if before_post is not None:
+                before_post("vmid 100")
+            self.vzdump_start_calls = getattr(self, "vzdump_start_calls", 0) + 1
+            entered.set()
+            await release.wait()
+            return BackupStartResult(ok=True, attempted=True, upid=_UPID, requested="vmid 100")
+
+    adapter = PausedBackup(_backup_cap())
+    cfg = _cfg(max_backups_per_week=1)
+    first = asyncio.create_task(execute_vzdump_start(
+        cfg, adapter, FakeDispatcher(), ProvisioningLedger(tmp_path),
+    ))
+    contender = None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        contender = asyncio.create_task(execute_vzdump_start(
+            cfg, adapter, FakeDispatcher(), ProvisioningLedger(tmp_path),
+        ))
+        done, _ = await asyncio.wait({contender}, timeout=0.25)
+        assert contender in done, "a competing start must refuse immediately"
+        assert not contender.result()["ok"]
+    finally:
+        release.set()
+        await first
+        if contender is not None:
+            await contender
+    assert adapter.vzdump_start_calls == 1
 
 
 def _cfg(**prov):
@@ -243,7 +286,7 @@ async def test_unverified_still_ledgers_and_criticals(tmp_path):
     adapter = FakeAdapter(_good_cap(), disk_result=result)
     led = ProvisioningLedger(tmp_path)
     res = await run_provisioning_flow(_cfg(), _disk_req(), adapter, disp, led)
-    assert res["ok"] is False and res["stage"] == "executed"
+    assert res["ok"] is False and res["stage"] == "reconciliation_required"
     assert led.actions_in_window() == 1  # unverified mutation still counts
     assert "critical" in _sev(disp.alerts)
 
@@ -318,7 +361,7 @@ async def test_execute_core_unverified_criticals_and_ledgers(tmp_path):
     adapter = FakeAdapter(_good_cap(), disk_result=result)
     led = ProvisioningLedger(tmp_path)
     res = await execute_provisioning_action(_cfg(), _disk_req(), adapter, disp, led)
-    assert res["ok"] is False and res["stage"] == "executed"
+    assert res["ok"] is False and res["stage"] == "reconciliation_required"
     assert led.actions_in_window() == 1
     assert "critical" in _sev(disp.alerts)
 
@@ -431,13 +474,13 @@ async def test_vzdump_start_gate_refusal_writes_nothing(tmp_path):
     assert getattr(adapter, "vzdump_start_calls", 0) == 0
 
 
-async def test_vzdump_start_failed_post_is_ledgered_but_never_latches(tmp_path):
-    """A sent-but-failed POST counts against the cap (conservative) but a
-    upid-less row must not latch — there is nothing to resume."""
+async def test_definitely_refused_backup_counts_but_does_not_latch(tmp_path):
+    """An authoritative refusal consumes a slot without an unresolved outcome."""
     adapter = FakeAdapter(_backup_cap())
     adapter.start_result = BackupStartResult(
         ok=False, requested="vzdump vmid 100 -> backup", attempted=True,
         error="HTTP 403: denied",
+        definitely_refused=True,
     )
     disp = FakeDispatcher()
     ledger = ProvisioningLedger(tmp_path)
@@ -452,6 +495,28 @@ async def test_vzdump_start_failed_post_is_ledgered_but_never_latches(tmp_path):
     )
     res2 = await execute_vzdump_start(_cfg(max_backups_per_week=5), adapter2, disp, ledger)
     assert res2["ok"], f"upid-less failure must not latch: {res2}"
+
+
+async def test_ambiguous_backup_requires_explicit_reconciliation(tmp_path):
+    ledger = ProvisioningLedger(tmp_path)
+    adapter = FakeAdapter(_backup_cap())
+    adapter.start_result = BackupStartResult(
+        ok=False, requested="vmid 100", attempted=True, error="connection reset",
+    )
+    cfg = _cfg(max_backups_per_week=5)
+
+    first = await execute_vzdump_start(cfg, adapter, FakeDispatcher(), ledger)
+    blocked = await execute_vzdump_start(
+        cfg, adapter, FakeDispatcher(), ProvisioningLedger(tmp_path),
+    )
+
+    assert blocked["stage"] == "reconciliation_required"
+    assert blocked["operation_id"] == first["operation_id"]
+    assert adapter.vzdump_start_calls == 1
+    assert ledger.actions_in_window(action_prefix="vzdump") == 1
+    assert ledger.reconcile_dispatch(first["operation_id"], "failed", "Provider task list checked.")
+    assert ledger.pending_dispatch("vzdump") is None
+    assert ledger.actions_in_window(action_prefix="vzdump") == 1
 
 
 async def test_vzdump_second_start_refused_while_latched(tmp_path):

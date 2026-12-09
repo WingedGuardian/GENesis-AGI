@@ -73,6 +73,8 @@ class ProvisionResult:
     # (disk: bytes). Lets the flow detect an unverified-but-landed grow and
     # avoid stacking a second RELATIVE disk grow. None when not applicable.
     target_bytes: int | None = None
+    upid: str = ""
+    definitely_refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,7 @@ class BackupStartResult:
     requested: str = ""
     attempted: bool = False
     error: str = ""
+    definitely_refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,11 +143,17 @@ class ProvisioningAdapter(ABC):
         """Read current VM + hypervisor capacity (read-only, audit creds)."""
 
     @abstractmethod
-    async def grow_vm_disk(self, disk: str, add_gib: int) -> ProvisionResult:
+    async def grow_vm_disk(
+        self, disk: str, add_gib: int, before_put: Callable[[str, int], None] | None = None,
+        on_task: Callable[[str], None] | None = None,
+    ) -> ProvisionResult:
         """Grow ``disk`` by ``add_gib`` GiB (grow-only), then verify by re-read."""
 
     @abstractmethod
-    async def grow_vm_memory(self, new_mib: int) -> ProvisionResult:
+    async def grow_vm_memory(
+        self, new_mib: int, before_put: Callable[[str, int | None], None] | None = None,
+        on_task: Callable[[str], None] | None = None,
+    ) -> ProvisionResult:
         """Set VM memory to ``new_mib`` MiB (grow-only). May need a reboot."""
 
     @abstractmethod
@@ -163,7 +172,7 @@ class ProvisioningAdapter(ABC):
     #    adapter must support backups; the not-supported forms keep the
     #    never-raise contract and fail the gate/flow safely) ────────────────
 
-    async def vzdump_start(self) -> BackupStartResult:
+    async def vzdump_start(self, before_post: Callable[[str], None] | None = None) -> BackupStartResult:
         """START a backup task; return its handle immediately (never block).
 
         Two-phase by design: a full-VM backup runs for tens of minutes+, so the

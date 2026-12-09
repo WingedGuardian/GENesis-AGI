@@ -15,7 +15,8 @@ import fcntl
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 class LedgerUnavailable(RuntimeError):
     """An existing ledger cannot be trusted as a record of mutations."""
+
+
+class ProvisioningBusy(RuntimeError):
+    """Another approved operation holds this action class's execution lock."""
 
 
 class ProvisioningLedger:
@@ -49,6 +54,14 @@ class ProvisioningLedger:
     def _atomic_write(self, path: Path, obj: Any) -> bool:
         try:
             atomic_write_text(path, json.dumps(obj, indent=2), encoding="utf-8")
+            if path == self._ledger:
+                # A published intent must also survive power loss before a PUT.
+                for directory in (self._dir, self._dir.parent):
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
             return True
         except OSError as exc:
             logger.warning("provisioning ledger write failed (%s): %s", path, exc)
@@ -73,12 +86,14 @@ class ProvisioningLedger:
                     raise ValueError("timestamp has no offset")
                 if "resolved_ts" in entry and datetime.fromisoformat(entry["resolved_ts"]).utcoffset() is None:
                     raise ValueError("resolution timestamp has no offset")
-                for key in ("ok", "verified"):
+                for key in ("ok", "verified", "dispatch_pending"):
                     if key in entry and not isinstance(entry[key], bool):
                         raise ValueError(f"invalid {key} flag")
                 for key in ("requested", "upid", "row_id", "outcome"):
                     if key in entry and not isinstance(entry[key], str):
                         raise ValueError(f"invalid {key}")
+                if entry.get("dispatch_pending") and not entry.get("row_id"):
+                    raise ValueError("unresolved dispatch has no operation ID")
                 if entry["action"] == "grow_vm_disk" and not entry.get("requested"):
                     raise ValueError("disk grow target is missing")
                 target = entry.get("target_bytes")
@@ -87,6 +102,46 @@ class ProvisioningLedger:
             except (KeyError, TypeError, ValueError) as exc:
                 raise LedgerUnavailable("provisioning ledger contains an invalid action") from exc
         return entries
+
+    @contextmanager
+    def execution_lock(self, action_prefix: str) -> Iterator[None]:
+        """Keep fresh admission and one dispatch together across host processes."""
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            path = self._dir / f"{action_prefix}.execute.lock"
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise LedgerUnavailable("cannot open the provisioning execution lock") from exc
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ProvisioningBusy from exc
+            except OSError as exc:
+                raise LedgerUnavailable("cannot lock provisioning execution") from exc
+            yield
+        finally:
+            os.close(fd)
+
+    def pending_dispatch(self, action_prefix: str) -> dict | None:
+        for entry in reversed(self._read_entries()):
+            if entry.get("dispatch_pending") and entry["action"].startswith(action_prefix):
+                return entry
+        return None
+
+    def reconcile_dispatch(self, row_id: str, outcome: str, reason: str) -> bool:
+        """Record the operator's provider readback without issuing a mutation."""
+        if not row_id or outcome not in ("applied", "failed") or not reason.strip():
+            return False
+        for prefix in ("grow_", "set_disk_limits", "vzdump"):
+            pending = self.pending_dispatch(prefix)
+            if pending and pending["row_id"] == row_id:
+                with self.execution_lock(prefix):
+                    return self.finish_dispatch(
+                        row_id, outcome=outcome, ok=outcome == "applied",
+                        verified=outcome == "applied", reason=reason,
+                    )
+        return False
 
     def _update_entries(self, update: Callable[[list[dict[str, Any]]], bool]) -> bool:
         try:
@@ -104,7 +159,7 @@ class ProvisioningLedger:
     def record_action(
         self, action: str, requested: str, ok: bool, verified: bool,
         target_bytes: int | None = None, upid: str = "",
-        outcome: str = "", row_id: str = "",
+        outcome: str = "", row_id: str = "", *, dispatch_pending: bool = False,
     ) -> bool:
         """Append an executed mutation. Called only after a PUT/POST was issued.
 
@@ -135,11 +190,38 @@ class ProvisioningLedger:
             entry["outcome"] = outcome
         if row_id:
             entry["row_id"] = row_id
+        if dispatch_pending:
+            entry["dispatch_pending"] = True
         def append(entries: list[dict[str, Any]]) -> bool:
             entries.append(entry)
             return True
 
         return self._update_entries(append)
+
+    def finish_dispatch(
+        self, row_id: str, *, outcome: str, ok: bool, verified: bool,
+        upid: str = "", reason: str = "",
+    ) -> bool:
+        """Resolve an identified intent, or retain its hold when outcome is unknown."""
+        if not row_id:
+            return False
+
+        def mark(entries: list[dict[str, Any]]) -> bool:
+            for entry in reversed(entries):
+                if entry.get("row_id") != row_id or not entry.get("dispatch_pending"):
+                    continue
+                entry.update(outcome=outcome, ok=ok, verified=verified)
+                if upid:
+                    entry["upid"] = upid
+                if outcome not in ("unverified", "started"):
+                    entry["dispatch_pending"] = False
+                    entry["resolved_ts"] = datetime.now(UTC).isoformat()
+                if reason:
+                    entry["resolution_reason"] = reason
+                return True
+            return False
+
+        return self._update_entries(mark)
 
     def latest_unverified_disk(self, disk: str) -> dict | None:
         """The most recent disk-grow entry for ``disk`` IF it is unverified.
@@ -152,7 +234,7 @@ class ProvisioningLedger:
         for e in reversed(self._read_entries()):
             if (e.get("action") == "grow_vm_disk"
                     and str(e.get("requested", "")).startswith(prefix)):
-                return None if e.get("verified") else e
+                return None if e.get("verified") or e.get("outcome") == "failed" else e
         return None
 
     def mark_latest_disk_verified(self, disk: str, *, expected: dict) -> bool:
@@ -171,28 +253,6 @@ class ProvisioningLedger:
                     if e.get("verified") or e != expected:
                         return False
                     e["verified"] = True
-                    return True
-            return False
-
-        return self._update_entries(mark)
-
-    def mark_limits_result(self, row_id: str, outcome: str) -> bool:
-        """Write a disk-limit set's outcome onto its intent row, matched by id.
-
-        ``applied`` reads ok and verified; ``pending`` ok, not verified;
-        ``failed`` and ``unverified`` neither (spec A Decided 13). Records NO
-        new mutation. Returns True iff the row was found and written.
-        """
-        if not row_id:
-            return False
-
-        def mark(entries: list[dict[str, Any]]) -> bool:
-            for e in reversed(entries):
-                if e.get("action") == "set_disk_limits" and e.get("row_id") == row_id:
-                    e["outcome"] = outcome
-                    e["ok"] = outcome in ("applied", "pending")
-                    e["verified"] = outcome == "applied"
-                    e["resolved_ts"] = datetime.now(UTC).isoformat()
                     return True
             return False
 
@@ -241,6 +301,9 @@ class ProvisioningLedger:
                         and e.get("upid") == upid):
                     e["verified"] = bool(ok)
                     e["ok"] = bool(ok)
+                    if e.get("dispatch_pending"):
+                        e["dispatch_pending"] = False
+                        e["outcome"] = "applied" if ok else "failed"
                     e["resolved_ts"] = datetime.now(UTC).isoformat()
                     return True
             return False

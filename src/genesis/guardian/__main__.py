@@ -41,6 +41,9 @@ def main() -> None:
 
     _setup_logging()
 
+    if sys.argv[1:2] == ["--provision-reconcile"]:
+        sys.exit(_provision_reconcile(sys.argv[2:]))
+
     if "--test" in sys.argv:
         asyncio.run(_test_alerts())
         return
@@ -457,12 +460,49 @@ async def _provision_status() -> int:
         "backup_max_age_days": pc.backup_max_age_days,
     }
     ledger_status = {}
+    ledger = ProvisioningLedger(config.state_dir)
     try:
-        backup["in_flight_upid"] = _vzdump_in_flight_upid(config, ProvisioningLedger(config.state_dir))
+        backup["in_flight_upid"] = _vzdump_in_flight_upid(config, ledger)
+        unresolved = {}
+        for prefix in ("grow_", "set_disk_limits", "vzdump"):
+            if row := ledger.pending_dispatch(prefix):
+                unresolved[prefix] = {
+                    "operation_id": row["row_id"], "requested": row.get("requested", ""),
+                    "upid": row.get("upid", ""), "timestamp": row["ts"],
+                }
+        if unresolved:
+            ledger_status["unresolved_operations"] = unresolved
     except LedgerUnavailable as exc:
         ledger_status["ledger_error"] = str(exc)
     return _emit({"ok": cap.detected, "action": "provision-status",
                   "capacity": dataclasses.asdict(cap), "backup": backup, **ledger_status})
+
+
+def _provision_reconcile(args: list[str]) -> int:
+    """Host-local operation. The operator supplies evidence from the provider."""
+    import argparse
+
+    from genesis.guardian.config import load_config
+    from genesis.guardian.provisioning.ledger import (
+        LedgerUnavailable,
+        ProvisioningBusy,
+        ProvisioningLedger,
+    )
+
+    parser = argparse.ArgumentParser(prog="python -m genesis.guardian --provision-reconcile")
+    parser.add_argument("operation_id")
+    parser.add_argument("outcome", choices=("applied", "failed"))
+    parser.add_argument("reason")
+    parsed = parser.parse_args(args)
+    ledger = ProvisioningLedger(load_config().state_dir)
+    try:
+        recorded = ledger.reconcile_dispatch(parsed.operation_id, parsed.outcome, parsed.reason)
+    except ProvisioningBusy:
+        return _emit({"ok": False, "error": "The operation class is busy. Try again later."})
+    except LedgerUnavailable as exc:
+        return _emit({"ok": False, "error": str(exc)})
+    return _emit({"ok": recorded, "operation_id": parsed.operation_id,
+                  "error": "" if recorded else "No unresolved matching operation was updated."})
 
 
 async def _provision_grow_disk(argv: list[str]) -> int:
