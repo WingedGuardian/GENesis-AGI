@@ -7,10 +7,20 @@ import importlib
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from copy import deepcopy
 from types import ModuleType
 
 from genesis.routing.retry import daily_quota_reset_s
-from genesis.routing.types import CallResult, ProviderConfig, RoutingConfig
+from genesis.routing.types import (
+    BeforeAttemptAfterRedirect,
+    BeforeAttemptTimeout,
+    BeforeAttemptUnavailable,
+    CallResult,
+    ProviderConfig,
+    RoutingConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +37,39 @@ _last_failure_log: dict[str, float] = {}
 # Genesis call sites (max observed: ~1500 input / ~8K output tokens).
 # Callers can override via kwargs if a specific call site needs longer.
 _DEFAULT_TIMEOUT_S = 120
+
+# LiteLLM can choose a different client from the model name after resolving the
+# provider prefix. Verify new model pairs or SDK versions with a recording client.
+_CHECKED_SDK_VERSION = "1.100.4"
+_CHECKED_MODEL_OPTIONS = {
+    ("openrouter", "~anthropic/claude-haiku-latest"): {
+        "additional_drop_params": ["temperature", "top_p", "top_k"],
+        "extra_body": {"reasoning": {"effort": "none"}},
+    },
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1017"): {"extra_body": {"provider": {"ignore": ["deepinfra"]}}},
+    ("openrouter", "deepseek/deepseek-v4-pro"): {},
+    ("deepseek", "deepseek-flash"): {},
+    ("mistral", "mistral-small-latest"): {},
+    ("groq", "openai/gpt-oss-120b"): {"extra_body": {"reasoning_effort": "low"}},
+    ("google", "gemini-3.8-flash"): {"thinkingConfig": {"thinkingBudget": 0}},
+}
+_CHECKED_SCALAR_OPTIONS = frozenset({"max_tokens", "temperature", "timeout"})
+_CHECKED_PROVIDER_HOSTS = {
+    "openrouter": "openrouter.ai",
+    "deepseek": "api.deepseek.com",
+    "mistral": "api.mistral.ai",
+    "groq": "api.groq.com",
+    "google": "generativelanguage.googleapis.com",
+}
+_SDK_OBSERVERS = (
+    "callbacks", "input_callback", "success_callback", "failure_callback",
+    "_async_input_callback", "_async_success_callback", "_async_failure_callback",
+    "pre_call_rules", "post_call_rules",
+)
+
+
+class _RejectedRequest(Exception):
+    """Carry a local denial past LiteLLM's provider error handling."""
 
 
 def _should_log_failure(provider: str) -> bool:
@@ -230,7 +273,8 @@ class LiteLLMDelegate:
         return cost, True
 
     async def call(
-        self, provider: str, model_id: str, messages: list[dict], **kwargs
+        self, provider: str, model_id: str, messages: list[dict], *,
+        before_attempt: Callable[[], Awaitable[None]] | None = None, **kwargs,
     ) -> CallResult:
         """Call a provider via litellm. Returns CallResult."""
         try:
@@ -254,6 +298,11 @@ class LiteLLMDelegate:
         api_key = _resolve_api_key(cfg.provider_type)
 
         call_kwargs = {**kwargs}
+        if before_attempt is not None and any(
+            value is not None and not isinstance(value, dict)
+            for value in (kwargs.get("extra_body"), (cfg.params or {}).get("extra_body"))
+        ):
+            raise BeforeAttemptUnavailable("Checked SDK request body settings must be a mapping")
         # Per-provider extra litellm kwargs (e.g. Groq gpt-oss reasoning
         # controls) applied as DEFAULTS — explicit caller kwargs win.
         # extra_body is deep-merged so provider- and caller-level bodies
@@ -264,6 +313,8 @@ class LiteLLMDelegate:
                     call_kwargs["extra_body"] = {**_v, **(call_kwargs.get("extra_body") or {})}
                 else:
                     call_kwargs.setdefault(_k, _v)
+        if before_attempt is not None:
+            call_kwargs = _checked_dispatch_options(litellm, cfg, model_string, call_kwargs)
         if "timeout" not in call_kwargs:
             call_kwargs["timeout"] = _DEFAULT_TIMEOUT_S
         # Genesis's router owns retry + provider fallback. litellm must make
@@ -283,16 +334,57 @@ class LiteLLMDelegate:
         # asyncio.wait_for cap guarantees the call is cancelled even if
         # litellm/httpx ignore it. Belt-and-suspenders with num_retries=0.
         hard_timeout = call_kwargs["timeout"]
-        try:
-            response = await asyncio.wait_for(
-                litellm.acompletion(
-                    model=model_string,
-                    messages=messages,
-                    drop_params=True,
-                    **call_kwargs,
-                ),
-                timeout=hard_timeout,
+        handler = None
+        rejections: list[Exception] = []
+        checking = False
+        redirect_status = None
+        if before_attempt is not None:
+            from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_ssl_verify
+
+            if get_ssl_verify() is False:
+                raise BeforeAttemptUnavailable("Checked provider requests require TLS verification")
+
+            async def authorize_request(request) -> None:
+                nonlocal checking
+                if rejections:
+                    raise _RejectedRequest
+                try:
+                    checking = True
+                    url = request.url
+                    if (
+                        url.scheme != "https" or url.host != _CHECKED_PROVIDER_HOSTS[cfg.provider_type]
+                        or url.port not in (None, 443) or url.userinfo
+                    ):
+                        raise BeforeAttemptUnavailable("SDK selected an unverified provider endpoint")
+                    await before_attempt()
+                except Exception as exc:
+                    rejections.append(exc)
+                    raise _RejectedRequest from None
+                checking = False
+
+            async def observe_redirect(response) -> None:
+                nonlocal redirect_status
+                if response.has_redirect_location:
+                    redirect_status = response.status_code
+
+            # HTTPX calls the hook again on redirects. LiteLLM's connection
+            # retry copies the same hooks onto its replacement client.
+            handler = AsyncHTTPHandler(
+                timeout=hard_timeout, event_hooks={"request": [authorize_request], "response": [observe_redirect]},
             )
+            call_kwargs.update(client=handler, num_retries=0, caching=False, _skip_responses_api_bridge=True)
+        try:
+            try:
+                response = await asyncio.wait_for(
+                    litellm.acompletion(model=model_string, messages=messages, drop_params=True, **call_kwargs),
+                    timeout=hard_timeout,
+                )
+            except Exception:
+                if rejections:
+                    raise _RejectedRequest from None
+                raise
+            if rejections:
+                raise _RejectedRequest
             content = response.choices[0].message.content
             usage = getattr(response, "usage", None)
             # Extract provider-level prompt cache info when available
@@ -337,7 +429,15 @@ class LiteLLMDelegate:
                     response.model if isinstance(getattr(response, "model", None), str) else None
                 ),
             )
+        except _RejectedRequest:
+            if redirect_status is not None:
+                raise BeforeAttemptAfterRedirect(rejections[0], redirect_status) from None
+            raise rejections[0] from None
         except TimeoutError:
+            if checking:
+                if redirect_status is not None:
+                    raise BeforeAttemptAfterRedirect(BeforeAttemptTimeout(), redirect_status) from None
+                raise BeforeAttemptTimeout from None
             # Hard wall-clock cap fired — the provider hung past hard_timeout.
             # Returned as 408 so the router classifies it TIMEOUT and fails
             # fast to the next provider (no same-provider retry).
@@ -456,6 +556,40 @@ class LiteLLMDelegate:
                 # metered on the strength of a 500 this code invented.
                 reached_provider=raw_status is not None,
             )
+        finally:
+            if handler is not None:
+                with suppress(Exception):
+                    await handler.close()
+
+
+def _checked_dispatch_options(litellm: ModuleType, cfg: ProviderConfig, model: str, options: dict) -> dict:
+    from litellm._logging import _is_debugging_on
+    from litellm._version import version
+
+    verified = _CHECKED_MODEL_OPTIONS.get((cfg.provider_type, cfg.model_id))
+    settings = {key: value for key, value in options.items() if key not in _CHECKED_SCALAR_OPTIONS}
+    if (
+        version != _CHECKED_SDK_VERSION
+        or verified is None
+        or settings != verified
+        or litellm.model_fallbacks is not None
+        or litellm.model_alias_map
+        or any(getattr(litellm, name, None) for name in _SDK_OBSERVERS)
+        or os.environ.get("LITELLM_PRINT_STANDARD_LOGGING_PAYLOAD")
+        or litellm.set_verbose
+        or _is_debugging_on()
+    ):
+        raise BeforeAttemptUnavailable("Model or dispatch configuration has no checked HTTP transport")
+
+    try:
+        _, provider, _, _ = litellm.get_llm_provider(model=model, api_base=cfg.base_url)
+    except Exception:
+        raise BeforeAttemptUnavailable("Could not verify the SDK provider for the checked model") from None
+    if provider != _TYPE_TO_PREFIX[cfg.provider_type]:
+        raise BeforeAttemptUnavailable("SDK selected a different provider for the checked model")
+
+    # Use the verified body through dispatch, detached from mutable route config.
+    return {**{key: value for key, value in options.items() if key in _CHECKED_SCALAR_OPTIONS}, **deepcopy(verified)}
 
 
 def _build_model_string(cfg: ProviderConfig) -> str:
