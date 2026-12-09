@@ -119,7 +119,36 @@ def test_folder_upload_keeps_lexical_path_for_allowed_alias(client):
     assert response.status_code == 200
     assert response.get_json()["path"] == str(root / "alias" / "note.txt")
     assert response.get_json()["filename"] == "alias/note.txt"
+    assert response.get_json()["size"] == len(b"fixture")
     assert (actual / "note.txt").read_bytes() == b"fixture"
+
+
+def test_rename_preserves_an_existing_dangling_destination_link(client, tmp_path):
+    source = tmp_path / "original"
+    source.write_text("fixture")
+    target = tmp_path / "occupied"
+    target.symlink_to(tmp_path / "missing")
+    response = client.post("/api/genesis/files/rename", json={
+        "path": str(source), "new_name": target.name,
+    })
+    assert response.status_code == 409
+    assert source.read_text() == "fixture" and target.is_symlink()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="requires Linux directory descriptors")
+def test_upload_can_deduplicate_in_a_write_search_only_directory(client):
+    directory = files_mod._UPLOAD_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "note.txt").write_text("existing")
+    directory.chmod(0o300)
+    try:
+        response = client.post("/api/genesis/files/upload", data={"file": (BytesIO(b"new"), "note.txt")})
+    finally:
+        directory.chmod(0o700)
+    assert response.status_code == 200
+    assert response.get_json()["filename"] == "note-1.txt"
+    assert (directory / "note.txt").read_text() == "existing"
+    assert (directory / "note-1.txt").read_bytes() == b"new"
 
 
 def test_download_valid_file(client, tmp_path):

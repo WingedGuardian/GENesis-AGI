@@ -69,17 +69,25 @@ def _sanitize_filename(name: str) -> str:
     return name or "unnamed"
 
 
-def _deduplicate_filename(directory: Path, name: str) -> str:
+def _deduplicate_filename(directory_fd: int, name: str) -> str:
     """If *name* already exists in *directory*, append -1, -2, etc."""
-    dest = directory / name
-    if not os.path.lexists(dest):
+    if not _directory_entry_exists(directory_fd, name):
         return name
     stem = Path(name).stem
     suffix = Path(name).suffix
     counter = 1
-    while os.path.lexists(directory / f"{stem}-{counter}{suffix}"):
+    while _directory_entry_exists(directory_fd, f"{stem}-{counter}{suffix}"):
         counter += 1
     return f"{stem}-{counter}{suffix}"
+
+
+def _directory_entry_exists(directory_fd: int, filename: str) -> bool:
+    """Test occupancy in the open upload directory, including dangling links."""
+    try:
+        os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _sanitize_relpath(relpath: str | None) -> list[str]:
@@ -831,14 +839,16 @@ def file_rename():
         identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
     ):
         return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
-    _, err = _sanitize_path(str(dest), mutation=True)
+    checked_dest, err = _sanitize_path(str(dest), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
-    if dest.exists():
+    # Rename operates in the source directory. An existing symlink also
+    # occupies its name, regardless of whether its target exists.
+    if checked_dest != dest or checked_dest.exists():
         return jsonify({"error": "Destination already exists"}), 409
 
     try:
-        source.rename(dest)
+        source.rename(checked_dest)
     except Exception:
         logger.exception("Failed to rename %s", source)
         return jsonify({"error": "Rename failed"}), 500
@@ -975,15 +985,22 @@ def file_upload():
     # 500 stack trace.
     try:
         resolved_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = _deduplicate_filename(resolved_dir, base_name)
+        directory_fd = os.open(resolved_dir, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
+        try:
+            safe_name = _deduplicate_filename(directory_fd, base_name)
+        finally:
+            os.close(directory_fd)
         dest = resolved_dir / safe_name
-        _, blocked = _sanitize_path(str(dest), mutation=True)
+        checked_dest, blocked = _sanitize_path(str(dest), mutation=True)
         if blocked is not None:
             return jsonify(blocked[0]), blocked[1]
+        if checked_dest.parent != resolved_dir or checked_dest != dest:
+            return jsonify({"error": "Path not allowed"}), 403
         # Save and verify size (content_length can be spoofed, so double-check)
-        with dest.open("xb") as output:
+        with checked_dest.open("xb") as output:
             file.save(output)
-        file_size = dest.stat().st_size
+            output.flush()
+            file_size = os.fstat(output.fileno()).st_size
     except OSError as exc:
         logger.warning(
             "Upload failed for %r: %s", request.form.get("relpath") or file.filename, exc
@@ -991,7 +1008,7 @@ def file_upload():
         return jsonify({"error": "Could not save file"}), 400
 
     if file_size > _MAX_UPLOAD_SIZE:
-        dest.unlink()
+        checked_dest.unlink()
         return jsonify({"error": f"File too large (>{_MAX_UPLOAD_SIZE // (1024 * 1024)}MB)"}), 413
 
     rel_display = "/".join([*subdirs, safe_name])
