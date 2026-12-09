@@ -900,21 +900,30 @@ def backup_config_set():
 
     if env_updates:
         try:
-            def current_passphrase():
-                path = secrets_path()
+            requested = env_updates.get("GENESIS_BACKUP_PASSPHRASE")
+            settings_file = secrets_path()
+            if requested is not None:
                 try:
-                    configured = _backup_passphrase_value(path.read_bytes())
+                    settings_file.stat()
+                except FileNotFoundError as exc:
+                    raise SecretsFileMissingError(settings_file) from exc
+
+            def current_passphrase():
+                try:
+                    configured = _backup_passphrase_value(settings_file.read_bytes())
                 except FileNotFoundError:
                     configured = None
                 return configured or _key_value("GENESIS_BACKUP_PASSPHRASE")
 
-            requested = env_updates.get("GENESIS_BACKUP_PASSPHRASE")
             preparation = (
-                prepare_rotation(current_passphrase, requested)
+                prepare_rotation(current_passphrase, requested, settings_file=settings_file)
                 if requested is not None else nullcontext(False)
             )
             with preparation as rotating:
-                _update_secrets_file(env_updates)
+                if requested is None:
+                    _update_secrets_file(env_updates)
+                else:
+                    _update_secrets_file(env_updates, path=settings_file)
                 for k, v in env_updates.items():
                     os.environ[k] = v
             if rotating:

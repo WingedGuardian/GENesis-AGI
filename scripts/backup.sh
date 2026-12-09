@@ -332,6 +332,10 @@ source "$_SCRIPT_DIR/lib/payment_vault_backup.sh"
 # shellcheck source=lib/secrets_path.sh
 source "$_SCRIPT_DIR/lib/secrets_path.sh"
 SECRETS_FILE="$(genesis_secrets_path "$GENESIS_DIR")"
+_ROTATION_SETTINGS_FILE="$SECRETS_FILE"
+if [[ "$_ROTATION_SETTINGS_FILE" != /* ]]; then
+    _ROTATION_SETTINGS_FILE="$(pwd -P)/$_ROTATION_SETTINGS_FILE"
+fi
 QDRANT_URL="${QDRANT_URL:-http://localhost:6333}"
 LOG_PREFIX="[genesis-backup]"
 
@@ -817,7 +821,15 @@ if [ -e "$_ROTATION_ESCROW" ] || [ -L "$_ROTATION_ESCROW" ]; then
             die "pending rotation has different passphrases in live settings and recovery escrow"
         fi
     fi
-    if [ -n "$_ROTATION_PREVIOUS" ] && [ "$_ROTATION_PREVIOUS" != "$_BACKUP_PASSPHRASE" ]; then
+    if [ "$_ROTATION_PREVIOUS" = "$_BACKUP_PASSPHRASE" ]; then
+        # A process can die after staging the old key but before changing the
+        # settings. Confirm the persisted setting before releasing that stage.
+        if printf '%s' "$_BACKUP_PASSPHRASE" \
+            | _rotation_command reconcile-unchanged "$_ROTATION_ESCROW" "$_ROTATION_SETTINGS_FILE"; then
+            _ROTATION_PREVIOUS=""
+            log "Cleared the staged credential from an uncommitted backup rotation"
+        fi
+    else
         if [ "$_ROTATION_ACTIVE" != "$_BACKUP_PASSPHRASE" ]; then
             die "pending rotation requires the new passphrase in the shared recovery escrow before backup"
         fi

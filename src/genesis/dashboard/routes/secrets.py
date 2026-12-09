@@ -199,7 +199,7 @@ class SecretsFileMissingError(FileNotFoundError):
 _MISSING_FILE_MESSAGE = "secrets.env does not exist yet; run scripts/bootstrap.sh to create it"
 
 
-def _update_secrets_file(updates: dict[str, str]) -> None:
+def _update_secrets_file(updates: dict[str, str], *, path: Path | None = None) -> None:
     """Update keys in secrets.env atomically. Preserves comments and structure.
 
     An empty-string value UNSETS the key: the assignment is commented out rather
@@ -220,7 +220,7 @@ def _update_secrets_file(updates: dict[str, str]) -> None:
             f"(None would be written literally as KEY=None)"
         )
 
-    path = secrets_path()
+    path = path if path is not None else secrets_path()
     if not path.exists():
         # Edit only, never create. Bootstrap, install and restore are the only
         # creators: a writer that cannot see an existing file elsewhere would

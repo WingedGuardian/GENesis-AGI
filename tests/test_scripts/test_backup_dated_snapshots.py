@@ -2071,6 +2071,38 @@ def test_a_kept_copy_the_new_passphrase_cannot_open_is_a_gap(backup_env, tmp_pat
     assert len(list((repo / "identity" / "unopenable").iterdir())) == 1
 
 
+def test_backup_reconciles_rotation_interrupted_before_the_settings_write(backup_env, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from genesis.guardian import backup_rotation, cred_watch
+    from genesis.guardian.credential_bridge import mirror_credential_backup
+
+    home = backup_env["home"]
+    settings = backup_env["gd"] / "secrets.env"
+    settings.write_text("GENESIS_BACKUP_PASSPHRASE=testpass\n")
+    monkeypatch.setenv("SECRETS_PATH", str(settings))
+    shared = home / ".genesis/shared"
+    guardian = shared / "guardian"
+    guardian.mkdir(parents=True)
+    active = guardian / "backup_passphrase.env"
+    pending = guardian / backup_rotation._ROTATION_ESCROW
+    backup_rotation.stage_rotation_credential(active, "testpass")
+    backup_rotation.stage_rotation_credential(pending, "testpass", require_guardian=True, settings_file=settings)
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    result = _run_local(backup_env, offsite, {"SECRETS_PATH": str(settings)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Cleared the staged credential from an uncommitted backup rotation" in result.stdout
+    assert not pending.exists()
+    assert backup_rotation.read_backup_escrow(active) == b"testpass"
+    mirror = mirror_credential_backup(shared, _repo(backup_env))
+    assert mirror is not None
+    state = tmp_path / "host"
+    cred_watch._archive_mirror(SimpleNamespace(state_path=state), mirror, active)
+    payload = "secrets/secrets.env.gpg"
+    assert (state / "creds-archive" / payload).read_bytes() == (mirror / payload).read_bytes()
+
+
 def test_rotation_reencrypts_retained_payloads_before_publishing(backup_env, tmp_path, monkeypatch):
     from types import SimpleNamespace
 

@@ -99,6 +99,40 @@ def test_rotation_publication_receipt_is_bound_to_both_request_and_key(tmp_path)
     assert not rotation.published_rotation(escrow, receipt, _NEW, publish=False)
 
 
+def test_reconciliation_requires_the_bound_settings_file_and_a_matching_active_escrow(tmp_path):
+    pending = tmp_path / rotation._ROTATION_ESCROW
+    settings = tmp_path / "settings.env"
+    alternate = tmp_path / "another.env"
+    active = tmp_path / "backup_passphrase.env"
+    for path in (settings, alternate):
+        path.write_bytes(b"GENESIS_BACKUP_PASSPHRASE=" + _OLD + b"\n")
+    rotation.stage_rotation_credential(pending, _OLD.decode(), settings_file=settings)
+    assert not rotation.reconcile_uncommitted_rotation(pending, settings, _OLD)
+    rotation.stage_rotation_credential(active, _OLD.decode())
+    assert not rotation.reconcile_uncommitted_rotation(pending, alternate, _OLD)
+    assert pending.exists()
+    assert rotation.reconcile_uncommitted_rotation(pending, settings, _OLD)
+    assert not pending.exists()
+    assert rotation.read_backup_escrow(active) == _OLD
+
+
+def test_reconciliation_does_not_follow_the_settings_leaf_as_an_identity(tmp_path):
+    pending = tmp_path / rotation._ROTATION_ESCROW
+    target = tmp_path / "previous-settings.env"
+    settings = tmp_path / "dashboard-settings.env"
+    active = tmp_path / "backup_passphrase.env"
+    target.write_bytes(b"GENESIS_BACKUP_PASSPHRASE=" + _OLD + b"\n")
+    settings.symlink_to(target)
+    rotation.stage_rotation_credential(pending, _OLD.decode(), settings_file=settings)
+    rotation.stage_rotation_credential(active, _OLD.decode())
+    committed = tmp_path / "replaced-settings.env"
+    committed.write_bytes(b"GENESIS_BACKUP_PASSPHRASE=" + _NEW + b"\n")
+    committed.replace(settings)
+    assert not rotation.reconcile_uncommitted_rotation(pending, target, _OLD)
+    assert not rotation.reconcile_uncommitted_rotation(pending, settings, _OLD)
+    assert rotation.read_backup_escrow(pending) == _OLD
+
+
 @pytest.mark.skipif(not shutil.which("gpg"), reason="gpg unavailable")
 def test_guardian_restores_with_the_staged_key(tmp_path, monkeypatch):
     home = tmp_path / "home"

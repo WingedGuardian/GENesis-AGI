@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import re
 import stat
@@ -33,6 +34,8 @@ from genesis.util.atomic import atomic_write_text
 
 _ROTATION_ESCROW = "backup_rotation_passphrase.env"
 _ROTATION_VERIFIED = "backup_rotation.passphrase.verified"
+_SETTINGS_ID = "GENESIS_BACKUP_ROTATION_SETTINGS_ID="
+_SETTINGS_WITHOUT_KEY = b"GENESIS_BACKUP_ROTATION_SETTINGS_WITHOUT_KEY="
 
 
 class RotationPending(ValueError):
@@ -48,10 +51,18 @@ def _sync_directory(directory: Path) -> None:
 
 
 def stage_rotation_credential(
-    escrow: Path, password: str, *, require_guardian: bool | None = None, replace: bool = False,
+    escrow: Path, password: str, *, require_guardian: bool | None = None,
+    settings_file: Path | None = None, replace: bool = False,
 ) -> None:
     """Publish a private, durable key before its first ciphertext can replace anything."""
     _gpg_password(password)
+    identity = None
+    unconfigured = None
+    if settings_file is not None:
+        identity = _settings_identity(settings_file)
+        settings = settings_file.read_bytes()
+        if _backup_passphrase_value(settings) is None:
+            unconfigured = _settings_without_key(settings)
     if not replace and (escrow.exists() or escrow.is_symlink()):
         raise FileExistsError(escrow)
     # The caller holds the credential's writer lock. A crashed staging file
@@ -65,6 +76,10 @@ def stage_rotation_credential(
             if require_guardian is not None:
                 stream.write(f"GENESIS_BACKUP_ROTATION_ID={os.urandom(16).hex()}\n")
                 stream.write(f"GENESIS_BACKUP_ROTATION_GUARDIAN={int(require_guardian)}\n")
+            if identity is not None:
+                stream.write(identity + "\n")
+            if unconfigured is not None:
+                stream.write(unconfigured.decode("ascii") + "\n")
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(stage, escrow)
@@ -124,7 +139,7 @@ def backup_restore_lock(mode: int):
 
 
 @contextlib.contextmanager
-def prepare_rotation(obtain_current, requested: str):
+def prepare_rotation(obtain_current, requested: str, *, settings_file: Path | None = None):
     """Keep the old passphrase recoverable before changing the live setting."""
     with contextlib.ExitStack() as stack:
         try:
@@ -163,12 +178,66 @@ def prepare_rotation(obtain_current, requested: str):
             require_guardian = (escrow.parent / "creds-mirror").exists() or (
                 Path.home() / ".genesis" / "guardian_remote.yaml"
             ).is_file()
-            stage_rotation_credential(escrow, current, require_guardian=require_guardian)
-        yield rotating or repair_escrow
+            stage_rotation_credential(
+                escrow, current, require_guardian=require_guardian, settings_file=settings_file,
+            )
+        try:
+            yield rotating or repair_escrow
+        except BaseException:
+            if rotating and settings_file is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    reconcile_uncommitted_rotation(escrow, settings_file, _gpg_password(current))
+            raise
         if rotating or repair_escrow:
             # The backup lock stays held until the new key is durable in the
             # ordinary recovery escrow. The separate stage preserves the old one.
             stage_rotation_credential(active, requested, replace=True)
+
+
+def reconcile_uncommitted_rotation(escrow: Path, settings: Path, password: bytes) -> bool:
+    """Discard a redundant stage only while both writers are locked."""
+    try:
+        identity = _settings_identity(settings)
+        stage = escrow.read_bytes()
+        persisted = settings.read_bytes()
+    except FileNotFoundError:
+        return False
+    prior = _backup_passphrase_value(stage, escrow=True)
+    metadata = stage.split(b"\n")
+    if identity.encode("ascii") not in metadata or not prior or _gpg_password(prior) != password:
+        return False
+    configured = _backup_passphrase_value(persisted)
+    if configured is None and _settings_without_key(persisted) not in metadata:
+        return False
+    if configured is not None and _gpg_password(configured) != password:
+        return False
+    active = escrow.with_name("backup_passphrase.env")
+    try:
+        fd = os.open(active, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return False
+        recoverable = _backup_passphrase_value(stream.read(), escrow=True)
+        if not recoverable or _gpg_password(recoverable) != password:
+            return False
+        os.fsync(stream.fileno())
+    _sync_directory(escrow.parent)
+    escrow.unlink()
+    _sync_directory(escrow.parent)
+    return True
+
+
+def _settings_identity(settings: Path) -> str:
+    # The atomic writer replaces the directory entry even if its old value
+    # was a symlink, so the last path component must remain unresolved.
+    entry = settings.parent.resolve(strict=True) / settings.name
+    return _SETTINGS_ID + hashlib.sha256(os.fsencode(entry)).hexdigest()
+
+
+def _settings_without_key(settings: bytes) -> bytes:
+    return _SETTINGS_WITHOUT_KEY + hashlib.sha256(settings).hexdigest().encode("ascii")
 
 
 def _authenticate(source: Path, password: bytes) -> None:
@@ -379,13 +448,22 @@ def main() -> int:
     import sys
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("verify", "previous", "mirror-current", "published", "mark-published"))
+    parser.add_argument("command", choices=(
+        "verify", "previous", "mirror-current", "published", "mark-published", "reconcile-unchanged",
+    ))
     parser.add_argument("stage", type=Path)
     parser.add_argument("root", type=Path, nargs="?")
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--receipts", type=Path)
     args = parser.parse_args()
     try:
+        if args.command == "reconcile-unchanged":
+            if args.root is None:
+                return 2
+            with credential_mirror_lock(args.stage.parent):
+                return 0 if reconcile_uncommitted_rotation(
+                    args.stage, args.root, _gpg_password(sys.stdin.buffer.read()),
+                ) else 1
         if args.command in {"published", "mark-published"}:
             return 0 if args.root is not None and published_rotation(
                 args.stage, args.root, _gpg_password(sys.stdin.buffer.read()),

@@ -313,6 +313,11 @@ update. The restore script and Guardian can use the staged key when current-key
 authentication fails. Keep the previous key separately for historical dated
 snapshots.
 
+After an interrupted change, the next backup can clear a redundant stage
+when the same settings file that started the rotation and the active escrow
+both still contain the old passphrase. Genesis checks both under the backup
+and mirror locks. A stage without that evidence stays available for recovery.
+
 Encrypted backup readers share the standalone `guardian/cred_integrity.py`
 decryption boundary, which also runs under system Python during credential
 recovery. A `.gpg` suffix or successful GPG exit alone is insufficient: readers
