@@ -129,6 +129,7 @@ async def test_text_handler_calls_streaming(handlers, mock_loop):
     assert kwargs["channel"] == ChannelType.TELEGRAM
     assert kwargs["message_id"] == 789  # the stored inbound message: learned-rules capture
     assert kwargs["replied_text"] is None  # replies to no message of this bot
+    assert kwargs["owner_text"] == "test message"  # no quote entities to mark
 
 
 # ── /stop interrupt keying ───────────────────────────────────────────────
@@ -1522,3 +1523,55 @@ def test_the_reply_target_is_read_from_the_update_for_this_bot_only():
     no_bot = msg(bot, text="x")
     no_bot.get_bot = broken
     assert read(no_bot) is None  # the stored row is used instead
+
+
+def test_telegram_quote_and_code_blocks_become_pasted_markdown():
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import quoted_as_markdown
+    from genesis.learning.corrections import _own_lines
+
+    emoji = chr(0x1F600)  # two UTF-16 units, as Telegram counts offsets
+    quote = "Always run tests before committing"
+    text = f"{emoji} see this\n{quote}\nNo, never squash."
+    start = 2 + len(" see this\n")
+    marked = quoted_as_markdown(text, (MessageEntity(MessageEntity.BLOCKQUOTE, start, len(quote)),))
+    assert f"> {quote}" in marked
+    own = _own_lines(marked)
+    assert quote not in own and "No, never squash." in own and "see this" in own
+
+    code = "x ```y``` z"
+    pre = MessageEntity(MessageEntity.PRE, 0, len(code))
+    inline = MessageEntity(MessageEntity.CODE, len(code) + 1, 2)
+    marked = quoted_as_markdown(f"{code} ls", (pre, inline))
+    assert "````" in marked and code not in _own_lines(marked)
+    assert _own_lines(marked).strip() == "ls"  # inline code stays owner text
+    assert quoted_as_markdown("plain", ()) == "plain"
+
+
+def test_capture_text_reads_the_caption_and_its_entities():
+    from types import SimpleNamespace
+
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import HandlerContext
+
+    quoted = MessageEntity(MessageEntity.EXPANDABLE_BLOCKQUOTE, 0, 6)
+    msg = SimpleNamespace(text=None, entities=(), caption="quoted bit", caption_entities=(quoted,))
+    assert HandlerContext.capture_text(msg, caption=True).strip().startswith("> quoted")
+    assert HandlerContext.capture_text(SimpleNamespace(text=None, entities=None)) == ""
+
+
+def test_a_span_nested_at_the_start_of_a_quote_keeps_the_whole_quote():
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import quoted_as_markdown
+    from genesis.learning.corrections import _own_lines
+
+    text = "AAAA\nBBBB CCCC\nmine"
+    entities = (
+        MessageEntity(MessageEntity.PRE, 0, 4),  # nested at the quote start
+        MessageEntity(MessageEntity.BLOCKQUOTE, 0, 14),
+    )
+    own = _own_lines(quoted_as_markdown(text, entities))
+    assert "BBBB" not in own and "AAAA" not in own and "mine" in own

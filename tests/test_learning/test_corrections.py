@@ -1228,6 +1228,62 @@ async def test_a_reply_target_from_the_update_is_the_context(db_path):
         await conn.close()
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "From now on, [run the linter](https://example.org/lint) before every commit.",
+        "From now on, **run** ~~the linter before every commit~~.",
+        "<b>From now on</b>, run the linter before every commit &amp; push.",  # outreach
+    ],
+)
+async def test_a_quote_of_genesis_text_as_telegram_shows_it_is_rejected(db_path, memory, stored):
+    """Telegram shows a stored reply rendered; a sentence copied from the screen
+    is still Genesis text, never owner evidence."""
+    counts = await cx.capture(db_path, _router(_result()), memory, [_turn(context=stored)])
+    assert counts == {"quote_in_genesis_turn": 1}
+
+
+def test_the_html_view_never_strips_across_lines():
+    views = cx._genesis_views("If n < 3 the loop stops.\nUse the > operator in shell.")
+    assert all("If n operator" not in v for v in views)
+
+
+async def test_an_answer_stored_after_a_later_owner_message_is_still_earlier(db_path):
+    """History follows Telegram message order: a voice reply is stored once
+    speech is sent, which can be after the next owner message is stored."""
+    from genesis.db.crud.telegram_messages import store
+
+    conn = await aiosqlite.connect(str(db_path))
+    try:
+        await store(
+            conn, chat_id=50, message_id=1, sender="user", content="hi", direction="inbound"
+        )
+        await store(
+            conn, chat_id=50, message_id=3, sender="user", content=OWNER, direction="inbound"
+        )
+        await store(  # stored last, sent before message 3
+            conn,
+            chat_id=50,
+            message_id=2,
+            sender="genesis",
+            content=GENESIS,
+            direction="outbound",
+        )
+        await store(
+            conn,
+            chat_id=50,
+            message_id=4,
+            sender="genesis",
+            content="Later.",
+            direction="outbound",
+        )
+        turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 50, None, 3, OWNER))
+        assert turn.context == GENESIS and GENESIS in turn.genesis_texts
+        assert "Later." not in turn.genesis_texts
+    finally:
+        await conn.close()
+
+
 async def test_a_chat_memory_names_the_genesis_session_and_no_line(db_path, memory):
     conn = await _chat(db_path)
     try:

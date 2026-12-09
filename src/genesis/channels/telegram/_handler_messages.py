@@ -308,6 +308,7 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
                 # slash intents (/task, /model, …) from the OWNER's reply only.
                 intent_text=msg.text if composite else None,
                 message_id=ctx.owner_message_id(msg, user),
+                owner_text=ctx.capture_text(msg),  # quote and code blocks marked
                 replied_text=ctx.reply_target_text(msg),
             )
         finally:
@@ -712,7 +713,8 @@ async def _handle_media_inner(
                 chat_id=str(msg.chat.id),
                 message_id=ctx.owner_message_id(msg, user),
                 replied_text=ctx.reply_target_text(msg),
-                owner_text=caption or "",  # the prompt around it is Genesis's wording
+                # the caption, not the prompt around it (Genesis's wording)
+                owner_text=ctx.capture_text(msg, caption=True),
             )
         finally:
             if progress is not None:

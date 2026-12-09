@@ -4628,9 +4628,13 @@ verified: 242ea4a32 2026-11-30
   background task started before the Claude Code call, so a timeout or error
   still captures. Telegram: only the owner's own messages (the first
   `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
-  context is the Genesis message replied to, else the last Genesis reply, and
+  context is the Genesis message replied to (its text read from the update; the
+  voice transcript echo is not Genesis text), else the last Genesis reply, and
   the quote check covers the 200 `telegram_messages` rows before it in the same
-  thread. Terminal: keyed by the Genesis session and a clock reading; context
+  thread, in Telegram message order, each also as Telegram shows it (the
+  channel converter's output, HTML rows with tags dropped). Telegram's own
+  quote and code-block spans reach capture as Markdown quote and fence blocks,
+  so they count as pasted. Terminal: keyed by the Genesis session and a clock reading; context
   and quote check come from the session's last 200 replies, which the loop keeps
   in memory for its 50 most recently active terminal sessions (moved with a
   stale-resume recovery, lost on restart). A terminal turn with no kept reply (a

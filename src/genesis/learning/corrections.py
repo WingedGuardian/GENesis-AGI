@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import html
 import json
 import logging
 import re
@@ -249,13 +250,32 @@ def _redacted(text: str) -> str:
     return out
 
 
+_TAG = re.compile(r"<[^<>\n]+>")  # one tag, never across a line or a lone "<"
+
+
+def _displayed(html_text: str) -> str:
+    """What a chat client shows for *html_text*: tags dropped, entities decoded."""
+    return html.unescape(_TAG.sub("", html_text))
+
+
 @functools.lru_cache(maxsize=1024)
-def _genesis_views(text: str) -> tuple[str, str]:
-    """A Genesis message as written and as the model is shown it (redacted line
-    by line, before the lines are collapsed), for the quote check. Built only
-    when a result is checked, once per message: redaction is too slow to run on
-    every message of every window."""
-    return _plain(text), _plain(_redacted(text))
+def _genesis_views(text: str) -> tuple[str, ...]:
+    """A Genesis message as written, as the model is shown it (redacted line by
+    line, before the lines are collapsed), and as the owner saw it in Telegram:
+    stored Markdown through the channel's own converter, and stored HTML (outreach
+    rows) with its tags dropped. For the quote check, which only rejects, so an
+    extra view can only make it stricter. Built only when a result is checked,
+    once per message: redaction is too slow to run on every message of every
+    window."""
+    views = {_plain(text), _plain(_redacted(text)), _plain(_displayed(text))}
+    try:
+        # Imported here: the telegram package loads its whole adapter.
+        from genesis.channels.telegram.markup import md_to_telegram_html
+
+        views.add(_plain(_displayed(md_to_telegram_html(text))))
+    except Exception:
+        logger.debug("Genesis text not rendered for the quote check", exc_info=True)
+    return tuple(views)
 
 
 def _holds(text: str, quote: str) -> bool:
@@ -770,10 +790,12 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
     if own is None:
         logger.info("Correction capture skipped: message %d not stored", turn.message_id)
         return None
+    # Telegram's own message order, not insertion order: an answer can be stored
+    # after a later owner message (a voice reply is stored once speech is sent).
     cursor = await db.execute(
         "SELECT direction, sender, content FROM telegram_messages WHERE chat_id = ? "
-        "AND id < ? AND thread_id IS ? ORDER BY id DESC LIMIT ?",
-        (turn.chat_id, own[0], turn.thread_id, _LOOKBACK),
+        "AND message_id < ? AND thread_id IS ? ORDER BY message_id DESC LIMIT ?",
+        (turn.chat_id, turn.message_id, turn.thread_id, _LOOKBACK),
     )
     replies = [  # newest first
         (row[1], row[2] or "") for row in await cursor.fetchall() if row[0] == "outbound"
