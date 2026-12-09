@@ -1206,6 +1206,28 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             PRIMARY KEY (window_id, turn_index)
         )
     """,
+    "ego_window_digests": """
+        CREATE TABLE IF NOT EXISTS ego_window_digests (
+            id TEXT PRIMARY KEY,
+            window_id TEXT NOT NULL REFERENCES ego_continuous_windows(id),
+            body TEXT NOT NULL,
+            proposal_revisions TEXT NOT NULL CHECK (json_valid(proposal_revisions)),
+            created_at TEXT NOT NULL,
+            last_attempt_at TEXT,
+            final_attempt INTEGER NOT NULL DEFAULT 0 CHECK (final_attempt IN (0, 1)),
+            delivered_at TEXT,
+            delivery_chat_id INTEGER,
+            delivery_ids TEXT CHECK (delivery_ids IS NULL OR json_valid(delivery_ids))
+        )
+    """,
+    "ego_window_digest_deliveries": """
+        CREATE TABLE IF NOT EXISTS ego_window_digest_deliveries (
+            chat_id INTEGER NOT NULL,
+            delivery_id TEXT NOT NULL,
+            digest_id TEXT NOT NULL REFERENCES ego_window_digests(id),
+            PRIMARY KEY (chat_id, delivery_id)
+        )
+    """,
     "ego_proposals": """
         CREATE TABLE IF NOT EXISTS ego_proposals (
             id              TEXT PRIMARY KEY,
@@ -1239,7 +1261,8 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             revalidate_at     TEXT,                   -- PR-4 dark: when the premise is next due for re-validation (set in PR-6)
             last_validated_at TEXT,                   -- PR-4 dark: when the premise was last reaffirmed (set in PR-5)
             scope             TEXT,                   -- operate|develop (NULL=unjudged); realist/reconcile-stamped, genesis-ego only
-            scope_revision    INTEGER                 -- revision_num the scope was stamped against (staleness on re-revise)
+            scope_revision    INTEGER,                -- revision_num the scope was stamped against (staleness on re-revise)
+            window_digest_revision INTEGER CHECK (window_digest_revision >= 1)
         )
     """,
     # PR-4 (ego proposal-lifecycle redesign): prior-value audit trail for

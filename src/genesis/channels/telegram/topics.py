@@ -198,34 +198,47 @@ class TopicManager:
         Splits long messages to stay within Telegram's 4096-char limit.
         Returns the message_id of the first chunk (used for reply mapping).
         """
-        from genesis.channels.telegram._handler_helpers import _split_for_telegram
+        receipts, _complete = await self._send_category_chunks(category, text, parse_mode=parse_mode)
+        return receipts[0] if receipts else None
+
+    async def send_complete_to_category(
+        self, category: str, text: str, *, parse_mode: str | None = "HTML", chunk_prefix: str = "",
+    ) -> tuple[int, tuple[str, ...]] | None:
+        """Return the chat and all message IDs only when every chunk was sent."""
+        receipts, complete = await self._send_category_chunks(
+            category, text, parse_mode=parse_mode, must_stay_in_thread=True, chunk_prefix=chunk_prefix,
+        )
+        return (self._chat_id, receipts) if complete and receipts else None
+
+    async def _send_category_chunks(
+        self, category: str, text: str, *, parse_mode: str | None,
+        must_stay_in_thread: bool = False, chunk_prefix: str = "",
+    ) -> tuple[tuple[str, ...], bool]:
+        from genesis.channels.telegram._handler_helpers import _TG_MAX_LEN, _split_for_telegram
 
         thread_id = await self.get_or_create_persistent(category)
         if thread_id is None:
-            return None
+            return (), False
 
-        chunks = _split_for_telegram(text)
-        first_msg_id: str | None = None
+        chunks = _split_for_telegram(text, limit=_TG_MAX_LEN - len(chunk_prefix))
+        receipts: list[str] = []
 
         for i, chunk in enumerate(chunks):
             msg_id = await self._send_single(
-                chunk, thread_id=thread_id, category=category,
+                chunk_prefix + chunk, thread_id=thread_id, category=category,
                 parse_mode=parse_mode,
             )
+            if must_stay_in_thread and self.get_thread_id(category) != thread_id:
+                return tuple(receipts), False
             if msg_id is None:
-                # If the first chunk fails, abort entirely.
-                # If a later chunk fails, return what we have.
-                if first_msg_id is None:
-                    return None
-                logger.warning(
-                    "Partial delivery to '%s': %d/%d chunks sent",
-                    category, i, len(chunks),
-                )
-                break
-            if first_msg_id is None:
-                first_msg_id = msg_id
+                if receipts:
+                    logger.warning(
+                        "Partial delivery to '%s': %d/%d chunks sent", category, i, len(chunks),
+                    )
+                return tuple(receipts), False
+            receipts.append(msg_id)
 
-        return first_msg_id
+        return tuple(receipts), True
 
     async def _send_message_healed(self, **kwargs):
         """Send via the bot, self-healing a shutdown-closed httpx client once.
