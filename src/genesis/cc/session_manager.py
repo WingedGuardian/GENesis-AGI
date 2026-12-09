@@ -134,10 +134,15 @@ class SessionManager:
         dispatch_mode: str | None = None,
         profile: str | None = None,
         origin: str | None = None,
+        queue_id: str | None = None,
     ) -> dict:
         now = datetime.now(UTC).isoformat()
         sess_id = str(uuid.uuid4())
         meta: dict = {}
+        if queue_id:
+            # The direct-session queue claim this run serves: stale-claim
+            # recovery reads it to tell a started claim from one never run.
+            meta["queue_id"] = queue_id
         if skill_tags:
             meta["skill_tags"] = skill_tags
         if dispatch_mode:

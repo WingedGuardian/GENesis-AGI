@@ -83,6 +83,20 @@ _NO_RESULT_NOTICE = (
 _TG_MSG_CAP = 3500
 
 
+# metadata.output_text keeps this many characters of a session's result.
+_STORED_OUTPUT_CAP = 20000
+# Appended to a resent result that hit that cap with no full-result file left:
+# the rest of the text is gone, and the file must not pass for the whole.
+_EXCERPT_NOTICE = (
+    "\n\n(Stored copy ends here: a restart cut off this result's first send, "
+    f"and only its first {_STORED_OUTPUT_CAP:,} characters were kept.)"
+)
+
+
+def _result_artifact_path(session_id: str) -> Path:
+    return Path.home() / ".genesis" / "output" / f"bg-session-{session_id}.md"
+
+
 def _write_result_artifact(session_id: str, raw: str) -> str | None:
     """Write a background session's full result to ``~/.genesis/output`` so an
     oversized outcome can be delivered as a head + file pointer instead of a
@@ -90,9 +104,8 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
     (delivery still proceeds with just the truncated head).
     """
     try:
-        out_dir = Path.home() / ".genesis" / "output"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"bg-session-{session_id}.md"
+        path = _result_artifact_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
         # A resend after a restart rebuilds from the stored (20,000-character)
         # output; the file an earlier send wrote holds the full text, so keep it.
         if not path.exists():
@@ -1142,8 +1155,12 @@ class DirectSessionRunner:
                         exc_info=True,
                     )
 
-    async def spawn(self, request: DirectSessionRequest) -> str:
-        """Fire-and-forget. Managed requests must adopt an atomic receipt."""
+    async def spawn(self, request: DirectSessionRequest, *, queue_id: str | None = None) -> str:
+        """Fire-and-forget. Managed requests must adopt an atomic receipt.
+
+        *queue_id* (a direct-session queue claim) is written on the session row
+        before the run starts, so a restart cannot lose which claim it serves.
+        """
         if request.managed:
             raise ValueError("Managed requests require a prepared receipt")
         await self._check_background(request)
@@ -1161,6 +1178,7 @@ class DirectSessionRunner:
             # skill-evolution effectiveness analyzer has usage signal.
             # (Same resolution used for prompt injection in _build_invocation.)
             skill_tags=_resolve_skills(request),
+            **({"queue_id": queue_id} if queue_id else {}),
         )
         session_id = session["id"]
 
@@ -1607,8 +1625,10 @@ class DirectSessionRunner:
             # normally complete; a closed DB is caught and logged, while a
             # genuinely re-delivered second cancel propagates immediately
             # (skipping the log — same terminal task state either way).
-            if completed:
+            if completed or await self._stored_completed(session_id):
                 # The run finished and its result is stored: keep it 'completed'.
+                # complete() writes the status before its own later awaits (cost
+                # writes, end hooks), so a cancel there is read from the row.
                 # Rewriting it 'failed' would hide that, so a rate-limit park it
                 # was closing would be reclaimed and its work sent again;
                 # close_delivered_resuming closes that park on the next tick.
@@ -2276,7 +2296,7 @@ class DirectSessionRunner:
                 "profile": request.profile,
                 "caller_context": request.caller_context,
                 "origin_caller_context": request.origin_caller_context,
-                "output_text": result.output_text[:20000],
+                "output_text": result.output_text[:_STORED_OUTPUT_CAP],
                 "tools_summary": tool_counts,
                 "cc_session_id": result.cc_session_id,
                 "transcript_path": transcript_path,
@@ -2442,6 +2462,20 @@ class DirectSessionRunner:
                 return num, None
         return None, None
 
+    async def _stored_completed(self, session_id: str) -> bool:
+        """Is this session already recorded 'completed'?"""
+        db = getattr(self._rt, "_db", None)
+        if db is None:
+            return False
+        from genesis.db.crud import cc_sessions
+
+        try:
+            row = await cc_sessions.get_by_id(db, session_id)
+        except Exception:
+            logger.warning("Could not read status of %s", session_id[:8], exc_info=True)
+            return False
+        return bool(row and row.get("status") == "completed")
+
     async def redeliver_result(
         self, request: DirectSessionRequest, session_id: str, row: dict,
     ) -> None:
@@ -2456,10 +2490,13 @@ class DirectSessionRunner:
             if isinstance(loaded, dict):
                 meta = loaded
         outcome = row.get("outcome")
+        text = str(meta.get("output_text") or "")
+        if len(text) >= _STORED_OUTPUT_CAP and not _result_artifact_path(session_id).exists():
+            text += _EXCERPT_NOTICE
         result = DirectSessionResult(
             session_id=session_id,
             success=not meta.get("error"),
-            output_text=str(meta.get("output_text") or ""),
+            output_text=text,
             error=meta.get("error"),
             partial=outcome == "partial",
             outcome=outcome,
@@ -2547,7 +2584,8 @@ class DirectSessionRunner:
                 if "&" in head[-6:]:
                     head = head.rsplit("&", 1)[0]
                 pointer = html_mod.escape(str(path)) if path else "(disk write failed)"
-                text = header + head + f"\n\n… (truncated) — full result saved to {pointer}"
+                saved = "stored excerpt" if _EXCERPT_NOTICE in raw else "full result"
+                text = header + head + f"\n\n… (truncated) — {saved} saved to {pointer}"
 
             if not chat_id:
                 # Origin unaddressable (non-telegram, or a chat we don't persist):

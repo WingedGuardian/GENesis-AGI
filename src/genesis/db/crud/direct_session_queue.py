@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import aiosqlite
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -141,13 +144,37 @@ async def recover_stale_claims(
     max_age_s: int = 120,
     exclude_ids: frozenset[str] = frozenset(),
 ) -> int:
-    """Reset claimed items older than max_age_s back to pending.
+    """Settle claimed items older than max_age_s; returns how many were re-pended.
 
-    Called on server startup to handle items claimed before a crash.
+    A claim whose session started (spawn wrote the queue id on its session row)
+    is marked dispatched to that session; any other goes back to pending.
     ``exclude_ids`` are claims whose session has already started (the poller
     is still retrying their dispatched write): re-pending one would run it twice.
     """
     cutoff_iso = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
+    # A claim whose session started is marked dispatched to that session, never
+    # re-pended: spawn records the queue id on the session row before the run
+    # begins, so this holds across a restart that lost the dispatched write.
+    # CASE, not AND: SQLite does not promise to test json_valid first, and
+    # json_extract on invalid JSON fails the whole statement.
+    session_for_claim = (
+        "SELECT s.id FROM cc_sessions s WHERE CASE WHEN json_valid(s.metadata)"
+        " THEN json_extract(s.metadata, '$.queue_id') END = direct_session_queue.id"
+    )
+    linked = await db.execute(
+        f"""UPDATE direct_session_queue
+           SET status = 'dispatched', dispatched_at = ?,
+               session_id = ({session_for_claim} ORDER BY s.started_at LIMIT 1)
+           WHERE status = 'claimed' AND claimed_at < ?
+             AND EXISTS ({session_for_claim})""",
+        (_now(), cutoff_iso),
+    )
+    if linked.rowcount:
+        logger.warning(
+            "Linked %d stale direct-session claim(s) to the session already started "
+            "for each; not re-queued",
+            linked.rowcount,
+        )
     cursor = await db.execute(
         """UPDATE direct_session_queue
            SET status = 'pending', claimed_at = NULL

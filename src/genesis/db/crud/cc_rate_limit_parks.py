@@ -53,8 +53,13 @@ _RETRY_ROW = """
                THEN json_extract(q.payload_json, '$.caller_context') END
           = 'rate_limit_resume:' || {park}
       AND (q.status IN ('pending', 'claimed') OR {dispatched})"""
+# A completed retry counts too: its park closes (close_delivered_resuming), and
+# a reclaim must not race that close when the session left the set in between.
+# The timed fallback counts one only for 30 min; it relies on that close, which
+# every resume tick runs before its reclaim.
 _DISPATCHED_IN_PROCESS = (
-    "(q.status = 'dispatched' AND q.session_id IN (SELECT value FROM json_each(?)))"
+    "(q.status = 'dispatched' AND (q.session_id IN (SELECT value FROM json_each(?))"
+    " OR s.status = 'completed'))"
 )
 # The fallback when 7200 s is assumed for a payload with no timeout_s is the
 # conservative side: _redispatch would run such a retry with 3600 s.

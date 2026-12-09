@@ -31,13 +31,14 @@ _RECOVERY_EVERY_N_POLLS = max(1, 60 // _POLL_INTERVAL_S)
 
 
 async def _recover_stale_claims(db, held: dict[str, str] | None = None) -> None:
-    """Reset items stuck in 'claimed' (claimed but never dispatched) back to pending.
+    """Settle items stuck in 'claimed': linked to their session if one started,
+    otherwise back to pending (dsq.recover_stale_claims).
 
     Items in 'dispatched' status are intentionally excluded — they track a running
-    session in cc_sessions. Because 'claimed' is a sub-second transient between
-    claim_next() and mark_dispatched(), this is safe to run repeatedly on a live
-    server: it only frees a claim orphaned by a crash mid-dispatch, never an
-    in-flight session. Best-effort — a failure here must not kill the poll loop.
+    session in cc_sessions. 'claimed' is a sub-second transient between
+    claim_next() and mark_dispatched(), except for a started claim whose
+    dispatched write failed: the poller holds those (*held*), and they are
+    skipped. Best-effort — a failure here must not kill the poll loop.
     """
     from genesis.db.crud import direct_session_queue as dsq
 
@@ -120,9 +121,9 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
     await _recover_stale_claims(db)
 
     # Claims whose session started but whose dispatched write failed (queue id
-    # -> session id). In memory only: if the write is still failing when the
-    # server restarts, the restart cancels the session and boot recovery
-    # re-pends its claim, so that one item runs again from the start.
+    # -> session id), retried each poll. Across a restart, recovery finds the
+    # session through the queue id spawn wrote on its row, and links the claim
+    # to it instead of re-pending it.
     held: dict[str, str] = {}
     poll_count = 0
     while True:
@@ -153,7 +154,7 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
             try:
                 payload = json.loads(row["payload_json"])
                 request = request_from_payload(payload)
-                session_id = await runner.spawn(request)
+                session_id = await runner.spawn(request, queue_id=queue_id)
             except Exception as exc:
                 await dsq.mark_failed(db, queue_id, str(exc))
                 logger.error(
@@ -180,10 +181,20 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
 # A session completed less than this long ago whose result never went out is
 # sent at startup; older results are left to the transcript and dashboard.
 _RESEND_LOOKBACK_S = 24 * 3600
-# The outreach pipeline is wired later in startup than this module: the re-send
-# waits for it, checking every _RESEND_POLL_S, for at most _RESEND_WAIT_S.
+# The outreach pipeline is wired later in startup than this module, and the
+# Telegram channel later still (the host registers it after bootstrap); a send
+# before then is dropped, not retried. The re-send waits for the channel,
+# checking every _RESEND_POLL_S, for at most _RESEND_WAIT_S.
 _RESEND_POLL_S = 10.0
 _RESEND_WAIT_S = 1800.0
+
+
+def _telegram_ready(rt) -> bool:
+    pipeline = getattr(rt, "_outreach_pipeline", None)
+    try:
+        return pipeline is not None and bool(pipeline.channel_configured("telegram"))
+    except Exception:
+        return False
 
 
 async def _resend_cut_off_results(runner: DirectSessionRunner, db) -> None:
@@ -203,15 +214,22 @@ async def _resend_cut_off_results(runner: DirectSessionRunner, db) -> None:
     try:
         rt = getattr(runner, "_rt", None)
         waited = 0.0
-        while getattr(rt, "_outreach_pipeline", None) is None:
+        while not _telegram_ready(rt):
             if waited >= _RESEND_WAIT_S:
-                logger.warning("Cut-off results not re-sent: no outreach pipeline after startup")
-                return
+                if getattr(rt, "_outreach_pipeline", None) is None:
+                    logger.warning("Cut-off results not re-sent: no outreach pipeline after startup")
+                    return
+                # No Telegram channel: a result whose origin is unaddressable goes
+                # to the default surface; one addressed to a Telegram chat is
+                # dropped, and a later restart within the lookback tries again.
+                break
             await asyncio.sleep(_RESEND_POLL_S)
             waited += _RESEND_POLL_S
         since = (datetime.now(UTC) - timedelta(seconds=_RESEND_LOOKBACK_S)).isoformat()
-        rows = await dsq.list_unsent_results(db, since=since)
+        # Live ids first: a session that has left the set has finished its
+        # delivery writes, so the query below already excludes a result it sent.
         live = runner.active_session_ids()
+        rows = await dsq.list_unsent_results(db, since=since)
         sent = 0
         for row in rows:
             if row["id"] in live:

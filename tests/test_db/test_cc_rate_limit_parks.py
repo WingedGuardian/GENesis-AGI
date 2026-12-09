@@ -616,3 +616,12 @@ async def test_a_park_whose_retry_did_not_complete_stays_open(db, session_status
     await _retry_for(db, pid, queue_status="dispatched", session_status=session_status)
     assert await parks.close_delivered_resuming(db) == 0
     assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+
+
+async def test_reclaim_skips_a_completed_retry_the_close_missed(db):
+    """The retry completed after the close ran and left the live set before the
+    reclaim read it: the reclaim itself must still see the completion."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="completed")
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=lambda: frozenset())
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"

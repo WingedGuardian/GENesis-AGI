@@ -1280,3 +1280,119 @@ def test_a_resend_keeps_the_full_result_an_earlier_send_wrote(tmp_path, monkeypa
     again = _write_result_artifact("s-1", "the stored, cut-down result")
     assert first == again
     assert Path(first).read_text(encoding="utf-8") == "the full result"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_inside_complete_after_its_status_write_keeps_it_completed(db):
+    """complete() writes 'completed' and then awaits its end hooks; a cancel in
+    a hook must not rewrite the session failed."""
+    from types import SimpleNamespace
+
+    from genesis.cc.types import CCInvocation, CCModel, CCOutput, EffortLevel, SessionType
+
+    async def _ok(inv, on_event=None):
+        return CCOutput(
+            session_id="cc-bg",
+            text="done",
+            model_used="sonnet",
+            cost_usd=0.0,
+            input_tokens=1,
+            output_tokens=1,
+            duration_ms=1,
+            exit_code=0,
+            is_error=False,
+            roster_model=None,
+        )
+
+    sm = SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0)
+
+    async def _end_hook(*_a, **_k):
+        raise asyncio.CancelledError()
+
+    sm._on_end_hooks.append(_end_hook)
+    invoker = AsyncMock()
+    invoker.run_streaming = _ok
+    runner = DirectSessionRunner(
+        invoker=invoker,
+        session_manager=sm,
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    runner._build_invocation = lambda _req, _sid: CCInvocation(prompt="x")
+    sess = await sm.create_background(
+        session_type=SessionType.BACKGROUND_TASK,
+        model=CCModel.SONNET,
+        effort=EffortLevel.MEDIUM,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner._run_session(DirectSessionRequest(prompt="t"), sess["id"])
+
+    row = await cc_sessions.get_by_id(db, sess["id"])
+    assert row["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_resent_result_cut_at_the_stored_cap_says_it_is_an_excerpt(
+    db, tmp_path, monkeypatch
+):
+    import json as _json
+    from types import SimpleNamespace
+
+    from genesis.cc import direct_session as ds
+    from genesis.cc.types import DeliveryMode
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runner = DirectSessionRunner(
+        invoker=AsyncMock(),
+        session_manager=SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0),
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    captured = []
+
+    async def _deliver(request, result):
+        captured.append(result.output_text)
+
+    runner._deliver_result_to_origin = _deliver
+    request = DirectSessionRequest(
+        prompt="t", delivery_mode=DeliveryMode.RESULT, origin_session_id="fg-1"
+    )
+    capped = {"metadata": _json.dumps({"output_text": "x" * ds._STORED_OUTPUT_CAP})}
+    await runner.redeliver_result(request, "s-cut", capped)
+    short = {"metadata": _json.dumps({"output_text": "short"})}
+    await runner.redeliver_result(request, "s-short", short)
+    ds._write_result_artifact("s-kept", "the full result")
+    await runner.redeliver_result(request, "s-kept", capped)
+
+    assert captured[0].endswith(ds._EXCERPT_NOTICE)
+    assert captured[1] == "short"
+    assert ds._EXCERPT_NOTICE not in captured[2]
+
+
+@pytest.mark.asyncio
+async def test_spawn_writes_its_queue_claim_on_the_session_row(db):
+    """Stale-claim recovery finds a started claim through this after a restart."""
+    import json as _json
+    from types import SimpleNamespace
+
+    runner = DirectSessionRunner(
+        invoker=AsyncMock(),
+        session_manager=SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0),
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    runner._check_background = AsyncMock()
+
+    async def _noop(*_a, **_k):
+        return None
+
+    runner._run_session_registered = _noop
+    with_claim = await runner.spawn(DirectSessionRequest(prompt="t"), queue_id="dsq-1")
+    without = await runner.spawn(DirectSessionRequest(prompt="t"))
+    await asyncio.sleep(0)
+
+    meta = _json.loads((await cc_sessions.get_by_id(db, with_claim))["metadata"])
+    assert meta["queue_id"] == "dsq-1"
+    other = (await cc_sessions.get_by_id(db, without))["metadata"]
+    assert "queue_id" not in _json.loads(other or "{}")

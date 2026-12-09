@@ -89,7 +89,7 @@ class _SpawningRunner:
     def active_count(self) -> int:
         return 0
 
-    async def spawn(self, request) -> str:
+    async def spawn(self, request, *, queue_id=None) -> str:
         if self._fail:
             raise RuntimeError("could not start")
         sid = f"sess-{len(self.spawned) + 1}"
@@ -226,13 +226,25 @@ class _ResendRunner:
 
         self.sent: list[tuple[str, str]] = []
         self._live = live
-        self._rt = SimpleNamespace(_outreach_pipeline=object() if pipeline else None)
+        self.telegram_checks = 0
+        self.telegram_after = 0  # checks before the Telegram channel reads ready
+
+        def _configured(channel: str) -> bool:
+            self.telegram_checks += 1
+            return channel == "telegram" and self.telegram_checks > self.telegram_after
+
+        self._rt = SimpleNamespace(
+            _outreach_pipeline=(
+                SimpleNamespace(channel_configured=_configured) if pipeline else None
+            )
+        )
 
     def active_session_ids(self) -> frozenset[str]:
         return self._live
 
     async def redeliver_result(self, request, session_id, row) -> None:
         self.sent.append((session_id, row["metadata"]))
+        self.sent_at_check = self.telegram_checks
 
 
 @pytest.mark.asyncio
@@ -277,3 +289,100 @@ async def test_the_resend_waits_for_the_outreach_pipeline_and_gives_up_bounded(d
     runner = _ResendRunner(pipeline=False)
     await ds_init._resend_cut_off_results(runner, db)
     assert runner.sent == []
+
+
+@pytest.mark.asyncio
+async def test_the_resend_waits_for_the_telegram_channel(db, monkeypatch):
+    """The pipeline exists before the host registers Telegram; a send then is
+    dropped, never retried, so the resend waits for the channel."""
+    monkeypatch.setattr(ds_init, "_RESEND_POLL_S", 0.001)
+    await _completed(db, mode="result")
+    runner = _ResendRunner()
+    runner.telegram_after = 3
+    await ds_init._resend_cut_off_results(runner, db)
+    assert len(runner.sent) == 1
+    assert runner.sent_at_check == 4
+
+
+@pytest.mark.asyncio
+async def test_with_no_telegram_channel_the_resend_still_goes_after_the_wait(db, monkeypatch):
+    monkeypatch.setattr(ds_init, "_RESEND_POLL_S", 0.001)
+    monkeypatch.setattr(ds_init, "_RESEND_WAIT_S", 0.005)
+    await _completed(db, mode="result")
+    runner = _ResendRunner()
+    runner.telegram_after = 10**9
+    await ds_init._resend_cut_off_results(runner, db)
+    assert len(runner.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_lost_dispatch_write_links_the_claim(db):
+    """The dispatched write never landed and the server restarted, so nothing in
+    memory holds the claim: recovery finds its session through the queue id on
+    the session row and marks it dispatched instead of running it again."""
+    from unittest.mock import AsyncMock
+
+    from genesis.cc.session_manager import SessionManager
+    from genesis.cc.types import CCModel, SessionType
+
+    started = await dsq.enqueue(db, prompt="started")
+    never = await dsq.enqueue(db, prompt="never started")
+    await dsq.claim_next(db)
+    await dsq.claim_next(db)
+    sm = SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0)
+    sess = await sm.create_background(
+        session_type=SessionType.BACKGROUND_TASK, model=CCModel.SONNET, queue_id=started
+    )
+    await db.execute(
+        "UPDATE direct_session_queue SET claimed_at = ?", ("2000-01-01T00:00:00+00:00",)
+    )
+    await db.commit()
+
+    assert await dsq.recover_stale_claims(db) == 1
+
+    row = await dsq.get_by_id(db, started)
+    assert (row["status"], row["session_id"]) == ("dispatched", sess["id"])
+    assert (await dsq.get_by_id(db, never))["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_the_poller_passes_its_claim_to_spawn(db, monkeypatch):
+    monkeypatch.setattr(ds_init, "_POLL_INTERVAL_S", 0.001)
+    seen = []
+
+    class _Runner(_SpawningRunner):
+        async def spawn(self, request, *, queue_id=None) -> str:
+            seen.append(queue_id)
+            return await super().spawn(request)
+
+    qid = await dsq.enqueue(db, prompt="p")
+    await _spin(_Runner(), db, qid, ("dispatched",))
+    assert seen == [qid]
+
+
+@pytest.mark.asyncio
+async def test_recovery_survives_a_session_row_with_invalid_metadata(db):
+    from datetime import UTC, datetime
+
+    from genesis.db.crud import cc_sessions
+
+    now = datetime.now(UTC).isoformat()
+    await cc_sessions.create(
+        db,
+        id="s-bad",
+        session_type="background_task",
+        model="sonnet",
+        started_at=now,
+        last_activity_at=now,
+        status="active",
+        source_tag="direct_session",
+        metadata="{not json",
+    )
+    qid = await dsq.enqueue(db, prompt="p")
+    await dsq.claim_next(db)
+    await db.execute(
+        "UPDATE direct_session_queue SET claimed_at = ?", ("2000-01-01T00:00:00+00:00",)
+    )
+    await db.commit()
+    assert await dsq.recover_stale_claims(db) == 1
+    assert (await dsq.get_by_id(db, qid))["status"] == "pending"
