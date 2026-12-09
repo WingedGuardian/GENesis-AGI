@@ -36,6 +36,19 @@ def test_selection_reproduces_frozen_rank(checked_corpus):
     assert all(c.case_id not in str(report) for c in picked)
 
 
+def test_holdout_is_disjoint_and_visits_each_class_in_every_wave():
+    cases = small_corpus(per_class=20)
+    checked = {"complete": True, "corpus_hash": digest(cases), "plan": {
+        name: {case["id"]: {"prompt_hash": digest(case["id"])} for case in rows}
+        for name, rows in cases.items()
+    }}
+    original = screen.select(cases, checked)
+    holdout = screen.select(cases, checked, holdout_offset=15)
+    assert len(holdout) == 30 and set(holdout).isdisjoint(original)
+    expected = [(name, label) for name in screen.CONTRACTS for label in (False, True)]
+    assert [(c.contract, c.label) for c in holdout] == expected * 5
+
+
 def test_check_rejects_reordered_contracts(checked_corpus, monkeypatch):
     cases, checked = checked_corpus
     first, second, third = screen.CONTRACTS

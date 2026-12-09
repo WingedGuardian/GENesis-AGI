@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("mode", ["allow", "deny", "noop"])
 def test_native_adapter_checks_actual_git_destinations(tmp_path, monkeypatch, native_binaries, client, form, mode):
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.166.0"}
+    assert set(versions.values()) == {"codex-cli 0.173.0"}
     binary, app = binaries[client], binaries["app"]
     monkeypatch.syspath_prepend(str(ROOT / "scripts/hooks"))
     definition = private_module(

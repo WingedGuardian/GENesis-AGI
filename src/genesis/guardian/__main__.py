@@ -4,7 +4,7 @@ Usage:
     python -m genesis.guardian               # run a single check cycle
     python -m genesis.guardian --test        # test alert channels
     python -m genesis.guardian --check-only  # one-shot health check (no recovery)
-    python -m genesis.guardian --test-approval  # E2E test the keyword-reply gate
+    python -m genesis.guardian --test-approval  # E2E test the approval gate (buttons + typed reply)
     python -m genesis.guardian --test-alert     # send one test alert, print one JSON line
     python -m genesis.guardian --disk-status  # print storage-pool JSON (read-only)
     python -m genesis.guardian --ram-status   # print RAM tier JSON (read-only)
@@ -14,6 +14,7 @@ Usage:
     python -m genesis.guardian --provision-status              # host capacity (read-only)
     python -m genesis.guardian --provision-grow-disk <disk> <GiB>  # EXECUTE (pre-approved)
     python -m genesis.guardian --provision-grow-memory <MiB>       # EXECUTE (pre-approved)
+    python -m genesis.guardian --provision-disk-limits <disk> <k=v,...>  # EXECUTE (pre-approved) set one disk's IO limits
     python -m genesis.guardian --provision-vzdump                   # EXECUTE (pre-approved) START a backup, returns UPID
     python -m genesis.guardian --provision-vzdump-status [UPID]     # verify probe (read-only + ledger flip); no arg = latest in-flight
     python -m genesis.guardian --storage-expand               # absorb a grown disk
@@ -80,6 +81,9 @@ def main() -> None:
 
     if "--provision-grow-memory" in sys.argv:
         sys.exit(asyncio.run(_provision_grow_memory(sys.argv)))
+
+    if "--provision-disk-limits" in sys.argv:
+        sys.exit(asyncio.run(_provision_disk_limits(sys.argv)))
 
     if "--provision-vzdump-status" in sys.argv:
         sys.exit(asyncio.run(_provision_vzdump_status(sys.argv)))
@@ -171,16 +175,15 @@ async def _test_alert_json() -> int:
 
 
 async def _test_approval() -> None:
-    """E2E self-test of the keyword-reply approval gate (no recovery).
+    """E2E self-test of the approval gate (no recovery).
 
-    Sends a test gate prompt, then long-polls getUpdates for an APPROVE/DENY
-    reply for ~120s. Lets a host operator verify the full
-    send-prompt → reply → read-reply loop via the gateway without faking an
-    outage. Prints what keyword it read, or a timeout notice.
+    Sends a test gate prompt with Approve/Deny buttons, then long-polls
+    getUpdates for a tap (or a typed APPROVE/DENY reply) for ~120s. Lets a
+    host operator verify the full send-prompt → tap → read loop via the
+    gateway without faking an outage. Prints what keyword it read, or a
+    timeout notice.
     """
-    import time
-
-    from genesis.guardian.alert.telegram import CONFLICT_SENTINEL, TelegramAlertChannel
+    from genesis.guardian.alert.telegram import TelegramAlertChannel
     from genesis.guardian.check import _build_dispatcher, _find_telegram_channel
     from genesis.guardian.config import load_config
 
@@ -192,16 +195,31 @@ async def _test_approval() -> None:
         print("  No Telegram channel configured — cannot test the approval gate")
         return
 
-    gate_msg_id = await channel.send_text(
-        "Guardian approval self-test — reply APPROVE or DENY"
+    gate_msg_id = await channel.send_gate(
+        "Guardian approval self-test — tap Approve or Deny (or reply APPROVE or DENY)"
     )
     if gate_msg_id is None:
         print("  Failed to send the test gate prompt")
         return
     print(f"  Sent test gate prompt (message_id={gate_msg_id}). "
-          "Reply APPROVE or DENY within ~120s…")
+          "Tap Approve or Deny (or reply) within ~120s…")
 
     keywords = frozenset({"APPROVE", "DENY"})
+    try:
+        kw = await _await_test_answer(channel, gate_msg_id, keywords)
+    finally:
+        await channel.close_gate(gate_msg_id)  # no buttons left, however it ended
+    if kw is None:
+        print("  Timeout — no Approve/Deny answer read within ~120s")
+    else:
+        print(f"  Read keyword: {kw}")
+
+
+async def _await_test_answer(channel, gate_msg_id: int, keywords: frozenset[str]) -> str | None:
+    import time
+
+    from genesis.guardian.alert.telegram import CONFLICT_SENTINEL
+
     deadline = time.monotonic() + 120.0
     while time.monotonic() < deadline:
         kw = await channel.poll_for_keyword(gate_msg_id, keywords, timeout_s=25)
@@ -210,10 +228,9 @@ async def _test_approval() -> None:
                   "token (it is alive). Retrying…")
             await asyncio.sleep(5)
             continue
-        if kw in ("APPROVE", "DENY"):
-            print(f"  Read keyword: {kw}")
-            return
-    print("  Timeout — no APPROVE/DENY reply read within ~120s")
+        if kw in keywords:
+            return kw
+    return None
 
 
 async def _disk_status() -> None:
@@ -479,6 +496,42 @@ async def _provision_grow_disk(argv: list[str]) -> int:
                                absorb_after=True, origin="container (approved)")
     result = await execute_provisioning_action(
         config, request, adapter, _build_dispatcher(config),
+        ProvisioningLedger(config.state_dir),
+    )
+    return _emit(result)
+
+
+async def _provision_disk_limits(argv: list[str]) -> int:
+    """EXECUTE (pre-approved) one disk's IO limit change (#5161, spec A A2)."""
+    import re
+
+    from genesis.guardian.check import _build_dispatcher, _build_provisioning_adapter
+    from genesis.guardian.config import load_config
+    from genesis.guardian.provisioning import disk_limits
+    from genesis.guardian.provisioning.flow import execute_disk_limits_action
+    from genesis.guardian.provisioning.ledger import ProvisioningLedger
+
+    args = _args_after(argv, "--provision-disk-limits", 2)
+    if not args:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": "usage: --provision-disk-limits <disk> <key=value,...>"})
+    disk, request_text = args
+    if not re.fullmatch(r"(scsi|virtio|sata|ide)[0-9]{1,2}", disk):
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": f"invalid disk {disk!r}"})
+    try:
+        disk_limits.parse_request(request_text)
+    except disk_limits.RequestError as exc:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": str(exc)})
+
+    config = load_config()
+    adapter = _build_provisioning_adapter(config)
+    if adapter is None:
+        return _emit({"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                      "error": "provisioning disabled or unconfigured"})
+    result = await execute_disk_limits_action(
+        config, disk, request_text, adapter, _build_dispatcher(config),
         ProvisioningLedger(config.state_dir),
     )
     return _emit(result)

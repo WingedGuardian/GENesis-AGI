@@ -31,6 +31,23 @@ if [[ ! -f "$MCP_SCRIPT" ]]; then
     exit 1
 fi
 
+# The health server starts with no PYTHON* variable and no PYTEST_PLUGINS:
+# the payment vault refuses a caller whose environment at exec holds any
+# PYTHON* name (src/genesis/payments/peer_check.py, PYTHON_ENV), and a session
+# can inherit one (a PYTHONPATH set for pytest), which made every card tap
+# refuse. The server imports Genesis from the venv and needs neither. Only the
+# exact two-argument form (the one Claude Code registers, and the only argv
+# peer_check admits); any other spawn, Codex's --external-client among them,
+# keeps its environment. Done before the rollout branch, whose helper passes the
+# environment through.
+if [[ $# -eq 2 && "$1" == --server && "$2" == health ]]; then
+    for _var in $(compgen -e PYTHON); do
+        # This script's own $PYTHON stays set, only unexported.
+        if [[ "$_var" == PYTHON ]]; then export -n PYTHON; else unset "$_var"; fi
+    done
+    unset PYTEST_PLUGINS
+fi
+
 # Shared-MCP rollout switch (scripts/lib/mcp_rollout.py). Only the form the
 # Claude Code registrations use (`--server <name>`, nothing else) on an install
 # that has opted in (the env stage, or the user overlay file) routes through it;

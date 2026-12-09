@@ -554,3 +554,57 @@ def test_a_non_object_entry_is_judged_by_the_pid_in_its_file_name(
     res = w.resolve(SID, OTHER_SID)
     assert res[SID].status == "ok"
     assert res[OTHER_SID].status == miss_status
+
+
+# -- holders: which process runs a conversation -------------------------------
+
+
+def _holders(w: World):
+    return pa.holders(directory=w.reg, proc_root=w.proc, machine_id_path=w.machine)
+
+
+def test_holders_names_every_live_process_with_or_without_a_socket(w: World) -> None:
+    w.live(4242, sid=SID)
+    w.live(4343, sid=OTHER_SID, messagingSocketPath=None, spare=True)
+    w.entry(4444, sid="dead")  # no process: not a holder
+    w.proc_entry(4545, "2000")
+    w.entry(4545, sid="recycled", start="1000")  # the pid is another process now
+    assert _holders(w) == {4242: frozenset({SID}), 4343: frozenset({OTHER_SID})}
+
+
+def test_holders_gives_a_background_job_the_sessions_parked_into_it(w: World) -> None:
+    w.entry(4242, sid=SID, parkedJobId="job1")
+    w.live(4343, sid=OTHER_SID, jobId="job1")
+    assert _holders(w) == {4343: frozenset({OTHER_SID, SID})}
+
+
+def test_holders_answers_past_another_processes_bad_entry(w: World) -> None:
+    w.live(4242, sid=SID)
+    w.proc_entry(4343, "1000")
+    (w.reg / "4343.json").write_text('{"pid": 4343, "sessionId": 7}')
+    assert _holders(w) == {4242: frozenset({SID})}
+    (w.reg / "4343.json").write_text("{torn")
+    assert _holders(w) == {4242: frozenset({SID})}
+    assert pa.holders(directory=w.reg / "missing", proc_root=w.proc) is None
+
+
+def _holds(w: World, sid: str):
+    return pa.holders_of(sid, directory=w.reg, proc_root=w.proc, machine_id_path=w.machine)
+
+
+def test_holders_of_is_unknown_only_for_what_a_bad_entry_could_hide(w: World) -> None:
+    w.live(4242, sid=SID)
+    w.proc_entry(4343, "1000")
+    (w.reg / "4343.json").write_text(f'{{"pid": 4343, "sessionId": "{OTHER_SID}", "tmux": 7}}')
+    assert _holds(w, SID) is True
+    assert _holds(w, "unrelated") is False
+    assert _holds(w, OTHER_SID) is None
+    # An entry naming no usable session could be anyone's.
+    (w.reg / "4343.json").write_text('{"pid": 4343, "sessionId": 7}')
+    assert _holds(w, "unrelated") is None
+    # So could a file that cannot be read at all, while its process runs.
+    (w.reg / "4343.json").write_text("{torn")
+    assert _holds(w, "unrelated") is None
+    assert _holds(w, SID) is True
+    # The holders map keeps every readable entry either way.
+    assert _holders(w) == {4242: frozenset({SID})}

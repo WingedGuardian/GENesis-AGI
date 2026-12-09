@@ -7,8 +7,8 @@ RUN pip install --no-cache-dir -c /opt/test-tools.txt pytest pytest-asyncio pyte
 # Public reference package. Verify before extraction; preserve native companion layout.
 RUN python - <<'PY'
 import base64, hashlib, io, tarfile, urllib.request
-data = urllib.request.urlopen('https://registry.npmjs.org/@openai/codex/-/codex-0.166.0-linux-x64.tgz', timeout=120).read()
-assert base64.b64encode(hashlib.sha512(data).digest()).decode() == 'CxDm3+D1cpbGJeHrdzINoG+3wn9BVncP4qpZaaNYkxe8iPtRJOYyCJnnPoVjWRIBvI9vPKbRoifsMSA5xDaUpw=='  # pragma: allowlist secret (public npm package SHA-512 integrity)
+data = urllib.request.urlopen('https://registry.npmjs.org/@openai/codex/-/codex-0.173.0-linux-x64.tgz', timeout=120).read()
+assert base64.b64encode(hashlib.sha512(data).digest()).decode() == '1iXZmfXdp3fWRIAeqrExaXVubw695SpJS/HEMM7dfwTVkUdbGK1fVLkQIFT68HNwOAUkHZpvjEDargiRzNfBAg=='  # pragma: allowlist secret (public npm package SHA-512 integrity)
 with tarfile.open(fileobj=io.BytesIO(data)) as archive:
     archive.extractall('/opt/codex', filter='data')
 PY

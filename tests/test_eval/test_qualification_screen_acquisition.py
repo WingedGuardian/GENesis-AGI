@@ -33,6 +33,120 @@ def test_full_screen_requires_paired_class_gains():
     assert screen_acquisition.grade_prefix(cases, baseline, baseline)["outcome"] == "eliminated"
 
 
+def wave_cohort():
+    cases = cohort()
+    strata = [cases[i:i + 5] for i in range(0, len(cases), 5)]
+    return tuple(case for wave in zip(*strata, strict=True) for case in wave)
+
+
+@pytest.mark.parametrize("first_grade, j9_attempts, j9_outcome", [(True, 3, "eliminated"), (None, 1, "invalid_grade")])
+def test_contract_stops_leave_the_other_contracts_running(first_grade, j9_attempts, j9_outcome):
+    from genesis.eval.qualification import screen_progress
+
+    cases = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in cases]
+    progress = screen_progress.ArmProgress(cases, baseline, independent=True)
+    acquired = []
+    for i, case in enumerate(cases):
+        if progress.pending(i):
+            acquired.append(case)
+            answer = first_grade if case.contract == screen.CONTRACTS[0] and not case.label else case.label
+            progress.record(i, answer)
+    results = progress.result()["contracts"]
+    assert len(acquired) == 20 + j9_attempts
+    assert results[screen.CONTRACTS[0]]["outcome"] == j9_outcome
+    assert all(results[name]["outcome"] == "survives" for name in screen.CONTRACTS[1:])
+    if first_grade is not None:
+        assert acquired[:6] == list(cases[:6])
+        assert [c.label for c in acquired if c.contract == screen.CONTRACTS[0]] == [False, True, False]
+
+
+def test_contract_screen_rejects_a_ceiling_baseline_before_paid_admission():
+    from genesis.eval.qualification import screen_progress
+
+    cases = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in cases]
+    screen_progress.require_improvement_headroom(cases, baseline)
+    for i, c in enumerate(cases):
+        if (c.contract, c.label) == (screen.CONTRACTS[1], False):
+            baseline[i] = c.label
+    with pytest.raises(Incomplete, match="no room to improve"):
+        screen_progress.require_improvement_headroom(cases, baseline)
+
+
+@pytest.mark.asyncio
+async def test_contract_screen_dispatches_and_replays_the_same_subsequence(tmp_path, monkeypatch, probe_packet):
+    import json
+    import socket
+    from dataclasses import replace
+
+    import httpx
+
+    from genesis.eval.qualification import corpus, pinned, run, screen_plan, screen_progress
+    from genesis.eval.qualification.evidence import digest
+    from tests.test_eval.qualification_transport_fixtures import Gateway
+
+    tmp_path.chmod(0o700)
+    (tmp_path / ".genesis").mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(pinned.KEY_ENV, "synthetic-only-key")
+    for method in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, method, lambda *_: pytest.fail("network forbidden"))
+    alias = "qwen/qwen3.8-flash"
+    probe = probe_packet[0]["probes"][alias]["manifest"]
+    pin = probe["binding"]["transports"][alias]
+    settings = pin["params"]
+    schedule = wave_cohort()
+    baseline = [not c.label if (c.contract, c.label) in screen_progress.TARGETS else c.label for c in schedule]
+    prepared = {name: {} for name in screen.CONTRACTS}
+    cases, attempts, desired = {}, [], {}
+    for i, case in enumerate(schedule):
+        text = f"Synthetic case {i}"
+        messages = [{"role": "user", "content": text}]
+        prepared[case.contract][case.case_id] = {"messages": messages}
+        cases[case.contract, case.case_id] = {"messages": messages}
+        desired[text] = case.label or case.contract == screen.CONTRACTS[0]
+        attempts.append({
+            **probe["attempts"][0], "id": str(i), "case_id": case.case_id, "contract": case.contract,
+            "version": corpus.versions()[case.contract], "prompt_hash": digest(messages),
+            "request_hash": digest(pinned.request_body(alias, settings, case.contract, messages)),
+        })
+    root = tmp_path / "run"
+    plan = {"root": str(root), "combined_allowance": "5", "protocol": screen_plan.CONTRACT_PROTOCOL, "version": 2}
+    manifest = {**probe, "budget": "1", "attempts": attempts,
+                "binding": {"transports": {alias: pin}, "admission": {"plan": prepared}}}
+    base = pinned.routing()
+    config = replace(base, providers={alias: replace(base.providers["openrouter-mimo"], name=alias,
+                                                     model_id=alias, params=None)})
+    gateway = Gateway()
+
+    def respond(request):
+        if request.method == "POST":
+            message = json.loads(request.content)["messages"][0]["content"]
+            gateway.answer = json.dumps({"decision": desired[message]})
+        response = gateway(request)
+        if request.method == "POST":
+            response.headers["x-generation-id"] = response.json()["id"]
+        return response
+
+    async def grade(_contract, case, router, _sandbox):
+        result = await router.route_call("judge", case["messages"])
+        return {"prediction": json.loads(result.content)["decision"], "error": None}
+
+    monkeypatch.setattr(run, "_case", grade)
+    output = await screen_acquisition._acquire(
+        plan, schedule, {alias: manifest}, config, {alias: settings}, cases, baseline, set(),
+        Decimal(0), [pin["credential_fingerprint"]], (), transport=httpx.MockTransport(respond),
+    )
+    sent = [json.loads(request.content)["messages"][0]["content"] for request in gateway.requests]
+    assert sent == [f"Synthetic case {i}" for i in range(30)
+                    if schedule[i].contract != screen.CONTRACTS[0] or i in (0, 1, 6)]
+    assert len(sent) == gateway.receipt_reads == 23
+    assert output["closure"] == "verified" and output["status"] == "pass"
+    scores = output["models"][alias]["contracts"]
+    assert [scores[contract]["outcome"] for contract in screen.CONTRACTS] == ["eliminated", "survives", "survives"]
+
+
 def test_exact_combined_budget():
     screen_acquisition.fund(Decimal("5"), Decimal("0.10"), Decimal("3.9"), Decimal("0.99"), Decimal("0.01"))
     with pytest.raises(Incomplete, match="allowance"):
@@ -222,7 +336,7 @@ def test_exact_plan_consent_and_cli_require_spending_decision():
     with pytest.raises(SystemExit):
         parser().parse_args(args)
     assert parser().parse_args([*args, "--spending-approval", "approved.json"]).spending_approval.name == "approved.json"
-    plan = {"combined_allowance": "5"}
+    plan = {"combined_allowance": "5", "protocol": screen_plan.PROTOCOL}
     approval = {"version": 1, "protocol": screen_plan.PROTOCOL, "plan_hash": digest(plan),
                 "author": "owner", "max_new_attempts": 150, "decision_evidence": "synthetic approval"}
     screen_plan.verify_consent(plan, approval)
@@ -355,3 +469,164 @@ def test_detached_expense_is_bound_to_the_current_attempt(tmp_path):
     attempt["receipts"].append({"generation_id": "gen", "model": "mock/model", "upstream": "mock", "charge": "0.011"})
     with pytest.raises(Incomplete, match="expenses disagree"):
         screen_history.recovered_expenses([entry], states, hashes, stamps)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", [
+    None, "stale-sibling", "wrong-consent", "duplicate-generation", "changed-wire", "unresolved-receipt",
+])
+async def test_gateway_probe_continues_only_unopened_arms(probe_packet, tmp_path, monkeypatch, problem):
+    import copy
+    import json
+    import socket
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    import httpx
+
+    from genesis.eval.qualification import (
+        accounting,
+        pinned,
+        preflight,
+        screen_plan,
+        screen_probe,
+        screen_probe_lineage,
+    )
+    from genesis.eval.qualification.evidence import Campaign, canonical, digest
+    from tests.test_eval.qualification_transport_fixtures import Gateway
+
+    tmp_path.chmod(0o700)
+    home = tmp_path / "home"
+    (home / ".genesis").mkdir(parents=True, mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(pinned.KEY_ENV, "synthetic-only-key")
+    monkeypatch.setattr(pinned, "RECEIPT_WAIT_INTERVAL", 0)
+    monkeypatch.setattr(pinned, "RECEIPT_WAIT_READS", 3)
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, lambda *_: pytest.fail("network forbidden"))
+    original, original_decision = probe_packet
+
+    def write(name, data):
+        path = tmp_path / name
+        path.write_bytes(canonical(data))
+        path.chmod(0o600)
+        return path
+
+    def frozen(path):
+        return {"path": str(path), "sha256": preflight.file_hash(path)}
+
+    def evidence(alias, plan, decision):
+        directory = Path(plan["probes"][alias]["directory"])
+        manifest = screen_plan.authorized_probe_manifest(alias, plan, decision)
+        return {"directory": str(directory), "closure": None, "manifest_hash": digest(manifest),
+                "journal_sha256": preflight.file_hash(directory / "answers.jsonl")}
+
+    original_path = write("original.json", original)
+    original_decision_path = write("original-decision.json", original_decision)
+    first = min(original["probes"])
+    manifest = screen_plan.authorized_probe_manifest(first, original, original_decision)
+    first_dir = Path(original["probes"][first]["directory"])
+    original_root = first_dir.parent
+    new_root = original_root.with_name(original_root.name + "-continuation")
+    gateway = Gateway(answer='{"relevance":0.75}')
+    reads = {}
+    phase = "original"
+
+    def respond(request):
+        if request.method == "GET":
+            generation = request.url.params["id"]
+            reads[generation] = reads.get(generation, 0) + 1
+            if reads[generation] == 1 or (phase == "continuation" and problem == "unresolved-receipt"):
+                return httpx.Response(404, json={"error": {"message": "synthetic delayed receipt"}})
+            return gateway(request)
+        response = gateway(request)
+        raw = response.json()
+        if phase == "continuation" and problem == "duplicate-generation":
+            generated = raw["id"]
+            raw["id"] = "gen-1"
+            gateway.generations["gen-1"] = {**gateway.generations[generated], "id": "gen-1"}
+            response = httpx.Response(200, json=raw)
+        response.headers["x-generation-id"] = raw["id"]
+        return response
+
+    transport = httpx.MockTransport(respond)
+    with pytest.raises(pinned.LocalFailure, match="billing GET failed"):
+        await screen_probe.process(original_path, original_decision_path, transport=transport)
+    assert len(gateway.requests) == 1 and reads == {"gen-1": 1}
+    attempt = manifest["attempts"][0]["id"]
+    with accounting.Journal(first_dir, manifest) as journal:
+        await pinned.reconcile(journal, attempt, credential_mode="shared_existing", transport=transport)
+        journal.acknowledge(f"failure:{attempt}", "synthetic verified receipt")
+    first_proof = evidence(first, original, original_decision)
+    prior = {"plan": frozen(original_path), "decision": frozen(original_decision_path),
+             "owner": frozen(original_root / "answers.jsonl"), "receipt": first_proof}
+    probes = copy.deepcopy({alias: probe for alias, probe in original["probes"].items() if alias != first})
+    for alias, probe in probes.items():
+        probe["directory"] = str(new_root / digest(alias))
+        probe["manifest"]["attempts"][0]["receipt_policy"] = "wait_404"
+        probe["manifest"]["binding"]["transports"][alias]["receipt_policy"] = "wait_404"
+    protocol = screen_plan.PROBE_CONTINUATION
+    continued = {**original, "version": 2, "protocol": protocol, "max_new_attempts": 3,
+                 "probes": probes, "prior": prior}
+    if problem == "changed-wire":
+        # An otherwise admissible attempt coordinate cannot be swapped into a continuation.
+        next(iter(probes.values()))["manifest"]["attempts"][0]["id"] = "different-attempt"
+    continued_path = write("continued.json", continued)
+    continued_path.write_text(json.dumps({**continued, "probes": dict(reversed(sorted(probes.items())))}))
+    continued_decision = {**original_decision, "protocol": protocol, "plan_hash": digest(continued),
+                          "max_new_attempts": 3}
+    continued_decision_path = write("continued-decision.json", continued_decision)
+    phase = "continuation"
+    if problem in ("stale-sibling", "wrong-consent", "changed-wire"):
+        expected = {"stale-sibling": "child census", "wrong-consent": "approval",
+                    "changed-wire": "changed a planned probe"}[problem]
+        if problem == "stale-sibling":
+            missing = next(iter(probes))
+            Path(original["probes"][missing]["directory"]).mkdir(mode=0o700)
+        bad_consent = original_decision_path if problem == "wrong-consent" else continued_decision_path
+        with pytest.raises(Incomplete, match=expected):
+            await screen_probe.process(continued_path, bad_consent, transport=transport)
+        assert len(gateway.requests) == 1 and not new_root.exists()
+        return
+    admission = await screen_probe.process(continued_path, transport=transport)
+    assert admission["max_new_attempts"] == 3 and admission["carried_proofs"] == 1
+    assert len(gateway.requests) == 1
+    if problem in ("duplicate-generation", "unresolved-receipt"):
+        expected = "duplicate generation" if problem == "duplicate-generation" else "billing GET failed"
+        with pytest.raises(Incomplete, match=expected):
+            await screen_probe.process(continued_path, continued_decision_path, transport=transport)
+        assert len(gateway.requests) == 2
+        assert Campaign.read(new_root).lines[-1]["kind"] == "failure"
+        if problem == "unresolved-receipt":
+            posted_alias = json.loads(gateway.requests[-1].content)["model"]
+            directory = new_root / digest(posted_alias)
+            state = accounting.reconstruct(Campaign.read(directory).lines)
+            assert reads == {"gen-1": 2, "gen-2": 3}
+            assert state.settled == 0 and state.reserved == Decimal(probes[posted_alias]["manifest"]["budget"])
+        with pytest.raises(Incomplete, match="already launched"):
+            await screen_probe.process(continued_path, continued_decision_path, transport=transport)
+        return
+    result = await screen_probe.process(continued_path, continued_decision_path, transport=transport)
+    assert result["verified"] == 3
+    post_models = [json.loads(r.content)["model"] for r in gateway.requests]
+    assert post_models == sorted(original["probes"])
+    assert reads == {f"gen-{i}": 2 for i in range(1, 5)}
+    assert evidence(first, original, original_decision) == first_proof
+    refs = {"plan": frozen(continued_path), "decision": frozen(continued_decision_path),
+            "owner": frozen(new_root / "answers.jsonl")}
+    proofs = {first: first_proof, **{alias: evidence(alias, continued, continued_decision) for alias in probes}}
+    with ExitStack() as stack:
+        retained = screen_probe_lineage.screen_authorities(stack, refs, proofs, [])
+        assert retained[first] == (original, original_decision)
+        assert all(retained[a] == (continued, continued_decision) for a in probes)
+    changed_alias = next(iter(probes))
+    changed_proof = {**proofs, changed_alias: {**proofs[changed_alias], "journal_sha256": "0" * 64}}
+    with ExitStack() as stack, pytest.raises(Incomplete, match="verified closure"):
+        screen_probe_lineage.screen_authorities(stack, refs, changed_proof, [])
+    with pytest.raises(Incomplete, match="already launched"):
+        await screen_probe.process(continued_path, continued_decision_path, transport=transport)
+    owner_file = new_root / "answers.jsonl"
+    owner_file.write_bytes(owner_file.read_bytes().splitlines(keepends=True)[0])
+    refs["owner"] = frozen(owner_file)
+    with ExitStack() as stack, pytest.raises(Incomplete, match="verified closure"):
+        screen_probe_lineage.screen_authorities(stack, refs, proofs, [])

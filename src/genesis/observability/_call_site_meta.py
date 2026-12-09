@@ -619,6 +619,13 @@ _CALL_SITE_META: dict[str, dict] = {
         "status_reason": "WIRED",
         "see_also": ["7_task_retrospective"],
     },
+    "correction_classify": {
+        "description": "Learned-rules capture: one batched call per memory-extraction cycle judges the owner's typed turns in foreground Claude Code sessions (each with the Genesis turn before it) for corrections, with scope, rule and verbatim quote. Code checks every result before learning/corrections.py stores it.",
+        "category": "classification",
+        "frequency": "Per extraction cycle with new owner turns (every 2h at most)",
+        "model_tier": "frontier",
+        "wired": True,
+    },
     "autonomous_executor_reasoning": {
         "description": "Non-tooling reasoning for autonomous executor steps (research/analysis/synthesis). API-first via AutonomousDispatchRouter.",
         "category": "reasoning",
@@ -660,6 +667,40 @@ _CALL_SITE_META: dict[str, dict] = {
         "dispatch": "cli",
         "cc_model": "Haiku",
         "model_tier": "cc",
+    },
+    # /resume done-marker classifier (cc/resume_marker/judges.py), called by
+    # the morning sweep (cc/resume_marker/sweep.py) when its mode is not off;
+    # the sweep records each stage's run. Manual cost_policy (empty chain by
+    # design, repo_pulse twin: headless CC, never an API provider).
+    "resume_done_judge_a": {
+        "description": "/resume done-marker judge A: decides whether an idle interactive session is finished (DONE / NOT_DONE / ABSTAIN with a confidence) from its last 6 turns, mission and ledger. Headless CC (`sonnet` alias), no API fallback: session excerpts go only to Anthropic, and a failure means no mark this run.",
+        "category": "assessment",
+        "frequency": "Once each morning per unmarked idle session (after vetoes)",
+        "cost_policy": "CC subscription (Sonnet)",
+        "dispatch": "cli",
+        "cc_model": "Sonnet",
+        "model_tier": "cc",
+        "see_also": ["resume_done_judge_b", "resume_done_auditor"],
+    },
+    "resume_done_judge_b": {
+        "description": '/resume done-marker judge B: the same session framed as "who is it waiting on?" (itself / the owner / nobody). Both judges must say DONE/high before the auditor runs. Headless CC (`sonnet` alias), no API fallback.',
+        "category": "assessment",
+        "frequency": "Once each morning per unmarked idle session (after vetoes)",
+        "cost_policy": "CC subscription (Sonnet)",
+        "dispatch": "cli",
+        "cc_model": "Sonnet",
+        "model_tier": "cc",
+        "see_also": ["resume_done_judge_a", "resume_done_auditor"],
+    },
+    "resume_done_auditor": {
+        "description": "/resume done-marker auditor: refute-by-default review of a session both judges called DONE/high, on a wider 12-turn excerpt. Only CONFIRM marks the session with a leading check in /resume. Headless CC (`opus` alias), no API fallback.",
+        "category": "assessment",
+        "frequency": "Only when both judges say DONE/high",
+        "cost_policy": "CC subscription (Opus)",
+        "dispatch": "cli",
+        "cc_model": "Opus",
+        "model_tier": "cc",
+        "see_also": ["resume_done_judge_a", "resume_done_judge_b"],
     },
     "model_fusion": {
         # Non-routing, on-demand paid consult: the deliberate MCP tool POSTs

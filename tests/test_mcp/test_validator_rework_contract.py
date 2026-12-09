@@ -170,7 +170,9 @@ async def test_stdio_lookup_is_in_the_child(tmp_path, recording):
     fixture = await prepare(tmp_path, recording=recording)
     async with client(fixture, "health") as mcp:
         tool = next(t for t in await mcp.list_tools() if t.name == "pr_verification_close")
-        assert set(tool.inputSchema["properties"]) == {"evidence_json", "pr", "park", "note", "verdict", "dry_run"}
+        assert set(tool.inputSchema["properties"]) == {
+            "evidence_json", "pr", "park", "note", "verdict", "dry_run", "session_id",
+        }
         from tests.fixtures.verification_sources import simple_receipt
 
         result = (await mcp.call_tool("pr_verification_close", {

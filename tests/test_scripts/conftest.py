@@ -44,3 +44,12 @@ def _real_repair_kit_untouched():
     before = _real_kit_listing()
     yield
     assert _real_kit_listing() == before, "a test changed the real ~/.genesis/lib"
+
+
+@pytest.fixture(autouse=True)
+def _no_backup_push_backoff(monkeypatch):
+    """backup.sh retries a failed push with a 30 s, then 60 s wait
+    (scripts/lib/backup_push.sh). Sandboxed runs whose remote is unreachable on
+    purpose fail every attempt, so drop the waits here; the retry itself is
+    tested in test_backup_push_retry.py."""
+    monkeypatch.setenv("GENESIS_BACKUP_PUSH_BACKOFF_S", "0")

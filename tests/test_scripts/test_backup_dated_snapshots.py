@@ -2,8 +2,8 @@
 
 Instead of fixed filenames (overwritten every run), each backup uploads to
 ``Genesis/<host>/<UTC-stamp>/{data,qdrant,transcripts}/…`` — a consistent
-point-in-time snapshot that restore.sh can later pick the latest of, and that
-GFS retention can prune. Transcripts are uploaded too (previously local-only).
+point-in-time snapshot that restore.sh can later pick the latest of.
+Transcripts are uploaded too (previously local-only).
 
 Sandboxed (HOME + GENESIS_DIR → tmp). Real sqlite3/gpg/git; the smbclient stub
 LOGS every ``-c`` command so we can assert the upload paths.
@@ -393,7 +393,7 @@ def test_large_temp_goes_to_dedicated_dir_not_inherited_tmpdir(backup_env, tmp_p
 
 
 # --------------------------------------------------------------------------- #
-# GFS retention prune (D4) — off-site dated snapshots
+# Off-site transcript history
 # --------------------------------------------------------------------------- #
 
 
@@ -407,47 +407,54 @@ def _seed_offsite_snapshot(host_dir: Path, stamp: str, *, complete: bool) -> Non
         (snap / "COMPLETE").write_text("")
 
 
-def test_gfs_prune_keeps_buckets_never_latest_or_incomplete_or_transcripts(backup_env, tmp_path):
-    """backup.sh's GFS prune keeps daily/weekly/monthly + the run's latest COMPLETE, deletes
-    the rest, NEVER touches an incomplete (in-flight) snapshot, and every retained snapshot
-    keeps its transcripts/. Real `local` backend, real fs (the SMB path shares this dispatch;
-    it is verified manually at deploy)."""
+def test_guarded_flat_backup_preserves_older_transcript_snapshots(backup_env, tmp_path):
+    """A successful ordinary backup leaves historical transcript dates intact."""
+    import hashlib
     from datetime import UTC, datetime, timedelta
 
-    host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip()
+    host = "_historical"
     offsite = tmp_path / "offsite"
     host_dir = offsite / "Genesis" / host
-    host_dir.mkdir(parents=True)
+    day = datetime.now(UTC) - timedelta(days=15)
+    flat, pooled, newer, incomplete = (
+        day.replace(hour=hour).strftime("%Y%m%dT%H%M%SZ") for hour in (1, 2, 3, 4)
+    )
+    for stamp in (flat, pooled, newer, incomplete):
+        _seed_offsite_snapshot(host_dir, stamp, complete=stamp != incomplete)
 
-    now = datetime.now(UTC)
-    # 200 daily COMPLETE snapshots (day-1 .. day-200), all older than the run's new one.
-    seeded = []
-    for d in range(1, 201):
-        s = (now - timedelta(days=d)).strftime("%Y%m%dT%H%M%SZ")
-        _seed_offsite_snapshot(host_dir, s, complete=True)
-        seeded.append(s)
-    # An INCOMPLETE (no COMPLETE) snapshot — GFS must never consider or delete it.
-    incomplete = (now - timedelta(days=149, hours=3)).strftime("%Y%m%dT%H%M%SZ")
-    _seed_offsite_snapshot(host_dir, incomplete, complete=False)
+    home = backup_env["home"]
+    flat_payload = host_dir / flat / "transcripts/t.jsonl.gpg"
+    flat_bytes = _gpg(home, "--symmetric", data=b'{"type":"user","message":"older flat"}\n')
+    flat_payload.write_bytes(flat_bytes)
 
-    proc = _run_local(backup_env, offsite)
-    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    pool_dir = host_dir / "transcript-objects"
+    pool_dir.mkdir()
+    pool_bytes = _gpg(home, "--symmetric", data=b'{"type":"user","message":"older pooled"}\n')
+    object_id = f"1-{hashlib.sha256(pool_bytes).hexdigest()}.gpg"
+    object_path = pool_dir / object_id
+    object_path.write_bytes(pool_bytes)
+    manifest = host_dir / pooled / "transcripts/manifest-v1.json.gpg"
+    inventory = {
+        "version": 1,
+        "snapshot": f"Genesis/{host}/{pooled}",
+        "captures": [["t.jsonl.gpg", object_id, len(pool_bytes)]],
+    }
+    manifest_bytes = _gpg(home, "--symmetric", data=json.dumps(inventory).encode())
+    manifest.write_bytes(manifest_bytes)
+    (host_dir / pooled / "transcripts/t.jsonl.gpg").unlink()
+    (host_dir / pooled / "COMPLETE").write_text("genesis-snapshot 1\ntranscript-pool 1\n")
 
-    remaining = {d.name for d in host_dir.iterdir() if _STAMP_RE.fullmatch(d.name)}
-    # the run wrote a new (newest) COMPLETE snapshot — it must survive the prune.
-    new_stamps = remaining - set(seeded) - {incomplete}
-    assert len(new_stamps) == 1, f"expected exactly one new snapshot, got {new_stamps}"
-    assert (host_dir / next(iter(new_stamps)) / "COMPLETE").is_file()
-    # GFS keeps at most daily7 + weekly4 + monthly6 of the COMPLETE snapshots (overlaps -> fewer).
-    complete_remaining = {s for s in remaining if (host_dir / s / "COMPLETE").is_file()}
-    assert len(complete_remaining) <= 7 + 4 + 6
-    # a very old, non-boundary snapshot is pruned.
-    assert (now - timedelta(days=199)).strftime("%Y%m%dT%H%M%SZ") not in remaining
-    # the incomplete snapshot is NEVER pruned (no COMPLETE -> not eligible).
-    assert incomplete in remaining, "GFS must not delete an incomplete/in-flight snapshot"
-    # every retained snapshot keeps its transcripts/.
-    for s in complete_remaining:
-        assert (host_dir / s / "transcripts").is_dir(), f"{s} lost its transcripts/"
+    proc = _run_local(backup_env, offsite, {"GENESIS_BACKUP_NAS_HOST": host})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert flat_payload.is_file(), "backup pruned the only copy of the older flat transcript"
+    assert flat_payload.read_bytes() == flat_bytes
+    assert manifest.read_bytes() == manifest_bytes
+    assert object_path.read_bytes() == pool_bytes
+    assert (host_dir / incomplete).is_dir()
+    status = _status(backup_env)
+    assert status["offsite_confirmed"] is True, status
+    assert status["snapshot_count"] == 4 and status["pruned_count"] == 0, status
+    assert (host_dir / status["snapshot_id"] / "COMPLETE").is_file()
 
 
 # ── opt-in extra directories (GENESIS_BACKUP_EXTRA_DIRS) ──────────────────────
@@ -642,8 +649,7 @@ def _snaps(offsite: Path) -> list[Path]:
 
 def test_extra_dirs_unsetting_the_variable_carries_nothing_forward(backup_env, tmp_path):
     """Fresh only: unsetting the variable means the next snapshot holds no extra
-    archive, and the log says so. (Older snapshots keep theirs under GFS retention;
-    a same-day earlier snapshot is pruned by the daily bucket, so not asserted.)"""
+    archive, and the log says so. Older snapshots keep their archives."""
     _seed_extra_dir(backup_env["home"])
     offsite = tmp_path / "offsite"
     offsite.mkdir()
@@ -709,9 +715,11 @@ def test_extra_missing_dir_is_absent_from_the_snapshot_and_marks_it_partial(back
     assert [p.name for p in last.glob("extra/*.tar.gpg")] == names
     status = _status(backup_env)
     assert status["extra_dirs_skipped"] == 1 and status["tier2_status"] == "partial", status
-    # Core COMPLETE + only extras missing: retention still runs (else a listed dir that
-    # stays missing would stop it for good). The same-day earlier snapshot is pruned.
-    assert "GFS prune: removed off-site snapshot" in proc.stdout, proc.stdout[-1500:]
+    snapshots = _snaps(offsite)
+    assert len(snapshots) == 2
+    assert len(list(snapshots[0].glob("extra/*.tar.gpg"))) == 2
+    assert all((snapshot / "COMPLETE").is_file() for snapshot in snapshots)
+    assert status["snapshot_count"] == 2 and status["pruned_count"] == 0, status
 
 
 def test_extra_complete_marker_lists_the_uploaded_archives(backup_env, tmp_path):

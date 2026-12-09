@@ -21,8 +21,11 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts" / "hooks"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import git_push_guard as guard  # noqa: E402
+import review_budget  # noqa: E402
+from review_findings import CODEX_LOGIN  # noqa: E402
 
 from genesis.env import genesis_home  # noqa: E402
 from genesis.session_awareness import repo_pulse_gh  # noqa: E402
@@ -33,6 +36,10 @@ REPORT_BUDGET = 15
 REPORT_MAX_AGE = timedelta(hours=24)
 UNTOUCHED_AGE = timedelta(days=3)
 UNKNOWN_REREAD_DELAY = 5
+# How far before a head's first check suite a Codex request still counts for that
+# head: several times the measured suite lag (18 s), short of a previous head's
+# review cycle, so a request for the head before it is not counted.
+HEAD_ANCHOR_GRACE = timedelta(minutes=2)
 SUBPROCESS_TIMEOUT = 7200
 MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 STATES = {
@@ -304,12 +311,24 @@ def _api_pr(raw: dict, old: dict | None) -> dict:
     commits = raw.get("commits")
     commit_nodes = commits.get("nodes") if isinstance(commits, dict) else None
     last_commit = None
+    commit = None
     if isinstance(commit_nodes, list) and commit_nodes:
         commit = commit_nodes[0].get("commit") if isinstance(commit_nodes[0], dict) else None
         last_commit = commit.get("committedDate") if isinstance(commit, dict) else None
     if _parse_time(last_commit) is None:
         errors.append("newest commit date is missing or malformed")
         last_commit = None
+    # When the head arrived, for "a Codex request after the head": the first check
+    # suite GitHub created for it, less HEAD_ANCHOR_GRACE, since a suite is created
+    # after the push (READ: 18 s after the commit on one PR) and a request posted
+    # right after the push must still count (review finding). Else the commit time,
+    # which also counts a request made between commit and push.
+    suites = commit.get("checkSuites") if isinstance(commit, dict) else None
+    suite_times = [
+        stamp for node in (suites.get("nodes") if isinstance(suites, dict) else None) or []
+        if isinstance(node, dict) and (stamp := _parse_time(node.get("createdAt"))) is not None
+    ]
+    head_anchor = _stamp(min(suite_times) - HEAD_ANCHOR_GRACE) if suite_times else last_commit
     gate = old.get("gate") if isinstance(old, dict) else None
     if isinstance(gate, dict):
         gate = {**gate, "unreadable": _gate_unreadable(gate)}
@@ -326,6 +345,7 @@ def _api_pr(raw: dict, old: dict | None) -> dict:
         "base": base,
         "updated_at": updated_at if isinstance(updated_at, str) else None,
         "last_commit_at": last_commit,
+        "head_anchor_at": head_anchor,
         "mergeable": mergeable,
         "mergeable_raw": mergeable_raw,
         "state": "blocked",
@@ -391,16 +411,23 @@ def _comment_heading(body: object, heading: str) -> bool:
     return bool(re.match(rf"^{re.escape(heading)}(?:\s|$)", first))
 
 
-async def _read_state_comments(pr: dict, repo: str, runner, now: datetime) -> None:
-    labels = set(pr["labels"])
-    # An architecture PR whose design the maintainer decided carries a rework spec.
-    if not labels.intersection({"needs-rework", "parked", "needs-architecture-session"}):
-        return
+# An architecture PR whose design the maintainer decided carries a rework spec.
+_STATE_LABELS = {"needs-rework", "parked", "needs-architecture-session"}
+
+
+async def _read_comments(pr: dict, repo: str, runner) -> dict:
+    # One read per PR serves both consumers; each handles a failure its own way.
     try:
-        result = await repo_pulse_gh.list_queue_pr_comments(repo, pr["number"], runner=runner)
+        return await repo_pulse_gh.list_queue_pr_comments(repo, pr["number"], runner=runner)
     except Exception as exc:  # per-PR read failures do not discard the queue
-        pr["errors"].append(f"comment read failed: {exc}")
-        pr["comment_read_error"] = str(exc)
+        # Never a falsy error: `str(TimeoutError())` is "", which read as success.
+        return {"comments": [], "read": 0, "total": 0, "limit_hit": True,
+                "error": str(exc) or type(exc).__name__}
+
+
+def _read_state_comments(pr: dict, result: dict, now: datetime) -> None:
+    labels = set(pr["labels"])
+    if not labels.intersection(_STATE_LABELS):
         return
     if result.get("error") or result.get("limit_hit"):
         error = result.get("error") or (
@@ -450,6 +477,154 @@ async def _read_state_comments(pr: dict, repo: str, runner, now: datetime) -> No
             pr["parked_comment_age"] = _age(pr["parked_comment_at"], now)
         elif not pr.get("comment_read_error"):
             pr["warnings"].append("parked label has no maintainer ## Parked comment")
+
+
+# Codex review state at each PR's head (#5271). ADVISORY: it is written only to
+# pr["codex"] / pr["codex_read_error"] and never to errors, warnings or readiness,
+# so a failed read cannot turn a ready PR unknown. Codex keeps one summary comment
+# per PR, edited in place, whose state line names the commit and a status
+# (MEASURED over 3,122 PRs: completed, failed, running). Its limit and error
+# replies are plain comments. Events are ordered by time, newest wins: a review can
+# be picked up (eyes) and still never report back, e.g. on a limit mid-review.
+_CODEX_STATE_RE = re.compile(r"<!--\s*codex-review-state:v1\s+(\{.*?\})\s*-->", re.DOTALL)
+# A clean review also posts a receipt comment naming the commit, and the state line
+# can stay behind it (READ live: a receipt for the head while the state line still
+# said running for the previous commit), so a receipt counts as completed there.
+_CODEX_RECEIPT_RE = re.compile(
+    r"<!--\s*codex-review-receipt:v1\s*-->.*?Reviewed commit:\**\s*`([0-9a-fA-F]{7,40})`",
+    re.DOTALL,
+)
+_CODEX_BOUNCES = (
+    ("usage limits", re.compile(r"reached your Codex usage limits", re.IGNORECASE)),
+    ("error", re.compile(r"Codex Review:\s*Something went wrong", re.IGNORECASE)),
+)
+# Codex's answer to a mention it read as a TASK, not a review request (READ live on
+# one PR: a status comment quoting "@codex review" drew it 12 s later). It cancels
+# the request it answered; the review state before it still stands.
+_CODEX_TASK_REPLY = re.compile(r"To use Codex here,\s*\[?create an environment", re.IGNORECASE)
+_CODEX_STATUSES = {"running", "completed", "failed"}
+
+
+def _codex_state(comments: list, head_sha: str | None, head_anchor: object, now: datetime) -> dict:
+    anchor = _parse_time(head_anchor)
+    state = request = bounce = None
+    unparsed = False
+    task_replies = []
+    requests = []
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        try:
+            login, kind = review_budget._graphql_author(comment.get("author"))
+        except ValueError:
+            continue
+        body = comment.get("body") if isinstance(comment.get("body"), str) else ""
+        created = _parse_time(comment.get("createdAt"))
+        if login == CODEX_LOGIN:
+            match = _CODEX_STATE_RE.search(body)
+            if match:
+                updated = _parse_time(comment.get("updatedAt")) or created
+                try:
+                    review = json.loads(match.group(1))["code_review"]
+                    sha, status = review["commit_sha"], review["status"]
+                except (ValueError, KeyError, TypeError):
+                    sha = status = None
+                if not isinstance(sha, str) or not isinstance(status, str):
+                    unparsed = True
+                    continue
+                if updated and (state is None or updated > state[0]):
+                    state = (updated, sha, status)
+                continue
+            receipt = _CODEX_RECEIPT_RE.search(body)
+            if receipt:
+                if created and (state is None or created > state[0]):
+                    state = (created, receipt.group(1), "completed")
+                continue
+            if created and _CODEX_TASK_REPLY.search(body):
+                task_replies.append(created)
+                continue
+            for label, pattern in _CODEX_BOUNCES:
+                if created and pattern.search(body) and (bounce is None or created > bounce[0]):
+                    bounce = (created, label)
+            continue
+        # A bot's own receipt quotes "@codex review", so only a person's comment asks.
+        if kind == "Bot" or created is None or anchor is None or created <= anchor:
+            continue
+        if guard._CODEX_MENTION_RE.search(body):
+            nodes = (comment.get("reactions") or {}).get("nodes") or []
+            # A reaction's user is typed `User` and already carries the `[bot]`
+            # suffix (READ live), so it is compared raw, not via _graphql_author.
+            eyes = any(
+                isinstance(node, dict) and isinstance(node.get("user"), dict)
+                and node["user"].get("login") == CODEX_LOGIN
+                for node in nodes
+            )
+            requests.append((created, eyes))
+
+    # Each task reply cancels the newest mention before it, the one it answered;
+    # an earlier real request it did not answer stays live. The reply does not name
+    # its mention, so two mentions seconds apart cannot be told apart.
+    live = sorted(requests)
+    for reply in sorted(task_replies):
+        answered = [row for row in live if row[0] < reply]
+        if answered:
+            live.remove(answered[-1])
+    request = live[-1] if live else None
+    answered_as_task = bool(requests) and max(requests) not in live
+
+    def when(stamp: datetime) -> str:
+        return f"{_stamp(stamp)} ({_age(_stamp(stamp), now)})"
+
+    # A receipt names the commit by a 10-character prefix; the state line in full.
+    at_head = (state is not None and bool(head_sha) and len(state[1]) >= 7
+               and head_sha.casefold().startswith(state[1].casefold()))
+    if state is None:
+        previous = "no state"
+    else:
+        where = "at head" if at_head else f"at {state[1][:7]}"
+        previous = f"{state[2]} {where}" if state[2] in _CODEX_STATUSES else f"state {state[2]!r} {where}"
+    times = {"state": state[0] if at_head else None, "request": request and request[0],
+             "bounce": bounce[0] if bounce and anchor and bounce[0] > anchor else None}
+    newest = max((key for key, stamp in times.items() if stamp), key=times.get, default=None)
+    if newest == "bounce":
+        text = f"codex bounced: {bounce[1]} {when(bounce[0])}; previous: {previous}"
+    elif newest == "request":
+        reaction = "eyes" if request[1] else "no reaction"
+        text = f"codex requested {when(request[0])}, {reaction}; previous: {previous}"
+    elif newest == "state":
+        label = state[2] if state[2] in _CODEX_STATUSES else f"state {state[2]!r}"
+        text = (f"codex running at head, last update {when(state[0])}" if state[2] == "running"
+                else f"codex {label} at head {when(state[0])}")
+    elif anchor is None:
+        text = "codex: head time unknown, requests not read" + (f"; last: {previous}" if state else "")
+    else:
+        text = "codex: no comment request at head" + (f"; last: {previous}" if state else "")
+    if answered_as_task:
+        text += "; last mention read as a task, not a review request"
+    if unparsed:
+        text = "codex state unparsed; " + text
+    return {
+        "text": text,
+        "state_sha": state[1] if state else None,
+        "state_status": state[2] if state else None,
+        "state_at": _stamp(state[0]) if state else None,
+        "request_at": _stamp(request[0]) if request else None,
+        "request_eyes": request[1] if request else None,
+        "bounce": bounce[1] if bounce else None,
+        "bounce_at": _stamp(bounce[0]) if bounce else None,
+    }
+
+
+def _read_codex_comments(pr: dict, result: dict, now: datetime) -> None:
+    # Advisory: a failed read never changes readiness.
+    if result.get("error") or result.get("limit_hit"):
+        error = result.get("error") or (
+            f"comments read {result.get('read', 0)} of {result.get('total', 0)}"
+        )
+        pr["codex_read_error"] = error
+        pr["codex"] = {"text": f"codex state unreadable: {error}"}
+        return
+    pr["codex"] = _codex_state(result["comments"], pr.get("head_sha"), pr.get("head_anchor_at"), now)
 
 
 def _state(pr: dict, now: datetime) -> None:
@@ -664,6 +839,9 @@ def _pr_line(pr: dict, now: datetime) -> str:
             meta.append("parked comment age unavailable: read failed")
         else:
             meta.append("parked comment missing")
+    codex = pr.get("codex")
+    if isinstance(codex, dict) and isinstance(codex.get("text"), str):
+        meta.append(codex["text"])
     meta.extend(pr.get("warnings", []))
     return f"- **#{pr['number']}** {_escape(pr['title'])} — {_escape('; '.join(meta))}"
 
@@ -958,7 +1136,12 @@ async def _sweep(
             else:
                 pr["mergeable"] = result["mergeable"]
     for pr in prs:
-        await _read_state_comments(pr, repo, runner, clock())
+        if pr["draft"] and not set(pr["labels"]).intersection(_STATE_LABELS):
+            continue
+        comments = await _read_comments(pr, repo, runner)
+        _read_state_comments(pr, comments, clock())
+        if not pr["draft"]:
+            _read_codex_comments(pr, comments, clock())
     if forced_pr is not None and not any(p["number"] == forced_pr for p in prs):
         listing.setdefault("errors", []).append(f"requested PR #{forced_pr} is not open")
     targets = []

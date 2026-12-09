@@ -78,11 +78,13 @@ esac
 #   CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=2 — CC 2.1.217+ made nesting opt-in;
 #       Genesis allows ONE level (session -> subagent -> subagent).
 #   CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH — see CC_MCP_DESCRIPTION_LIMIT above.
+#   promptSuggestionEnabled=false — no ghost-text prompt suggestions (/config re-enables).
 # To opt out of ANY default, set that key to your own value; only ABSENT keys are
 # filled (so deleting a key is not an opt-out — it is refilled).
 CC_CONTAINER_SETTINGS_DEFAULTS=(
     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=2"
     "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=${CC_MCP_DESCRIPTION_LIMIT}"
+    "top:promptSuggestionEnabled=false"
 )
 
 # Shared client policy for container reconciliation and host setup.

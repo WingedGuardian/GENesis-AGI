@@ -260,6 +260,45 @@ bar is higher than CLAUDE.md's investigate-below-90% floor. Detail, the
 evidence behind the rule, and how it fits the rules it ties together:
 `references/due-diligence.md`.
 
+### A premise behind an owner's decision turns out wrong: re-ask at once (standing owner rule, 2026-11-30)
+
+**When something you told the owner turns out false after they decided on it,
+stop, state the corrected fact, and ask that decision again before going on.**
+This applies to every session type: spec, build (including a session reviving a
+sent-back PR), closing and validating. The trigger is any premise you stated
+that the decision rested on: a measurement, a cost, a claim about how code or an
+outside tool behaves, or the absence of an alternative. It does not matter
+whether the correction came from your own probe, a reviewer or a peer session.
+
+- **Ask in the same turn you learn it**, through `AskUserQuestion`, before any
+  further work that depends on the decision. Do not finish the step first and
+  report the correction afterwards: the owner decided on the old fact, so work
+  built since then has no decision behind it. (In a build, when a failed step
+  showed the wrong premise, the investigator runs first: build-session,
+  "Classing a departure".) A session with no owner present (a dispatched
+  session, or a client without that tool) stops the dependent work and puts the
+  question, with the corrected fact, in its returned output or on the PR,
+  scrubbed like any public text.
+- **The question carries the corrected fact, its evidence, and what changes.**
+  Name the original premise, the corrected value (MEASURED or READ, with its
+  source), and how each option's cost now looks. Recommend an answer. Keeping
+  the decision is a valid answer, but it is the owner's to give.
+- **Record both answers.** Where the decision lives in a spec, a plan or a
+  ledger row, write the correction and the new answer there (in a spec, under
+  `## Clarifications` before approval, or as an `## Amendments` item after it:
+  spec-session, step 7; build-session, "Amending a spec"), and update any
+  memory or issue that carried the wrong premise. A correction that reaches
+  only the conversation is lost at the next compaction.
+- **A premise you are not sure of yet is a question, not a correction.** If you
+  only suspect it was wrong, pause the work that depends on it and measure
+  first, then ask. A measurement you cannot run this turn goes to the owner as
+  an open question. Do not re-open a decision on a hunch.
+
+Origin: in one spec session the owner chose to defer a fix on the stated
+premise that slow lookups would make a guard block. Measured afterwards, slow
+lookups made the guard allow (a fail-open). The decision had to be asked again
+with the measured fact.
+
 ### Architecture Review
 
 Every FINALIZED plan gets exactly ONE `genesis-architect` review — premise

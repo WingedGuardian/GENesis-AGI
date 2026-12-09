@@ -537,6 +537,9 @@ fi
 # candidate editing it could switch the refusal off.
 # shellcheck source=scripts/lib/gnu_timeout.sh
 . "$SCRIPT_DIR/lib/gnu_timeout.sh"
+# The pre-update backup's lock-wait bound, shared with backup.sh (#5288).
+# shellcheck source=scripts/lib/dr_lock.sh
+. "$SCRIPT_DIR/lib/dr_lock.sh"
 
 # ── Suppression-outcome channel, CONSUMED (cleared) BEFORE anything in this
 # deploy can repair the keys.
@@ -843,6 +846,9 @@ echo ""
 PRE_UPDATE_DEGRADED=""
 if [ -x "$GENESIS_ROOT/scripts/backup.sh" ]; then
     echo "--- Pre-update backup ---"
+    # backup.sh's own output is shown only after it returns, so say up front
+    # that this step can wait for a running scheduled backup (#5288).
+    echo "  (waits up to $(dr_lock_update_wait_s)s if a scheduled backup is running)"
     _backup_run_id="update-$(date -u +%Y%m%dT%H%M%SZ)-$$"
     _backup_log=$(mktemp "${TMPDIR:-/tmp}/genesis-update-backup.XXXXXX")
     _backup_rc=0

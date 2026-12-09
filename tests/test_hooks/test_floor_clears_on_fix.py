@@ -29,6 +29,8 @@ MERGE = "fedcba1" + "4" * 33
 MAIN = "0" * 40  # the base branch: a parent outside the PR
 FOUND_AT = "2026-01-02T05:00:00Z"
 DEVIN = "devin-ai-integration[bot]"
+CODERABBIT = "coderabbitai[bot]"
+CODEX = "chatgpt-codex-connector[bot]"
 
 
 def _devin(marker: str = "🔴", fid: str = "BUG_pr-review-job-aaa_0001") -> str:
@@ -133,6 +135,85 @@ def _scan(guard, monkeypatch, comments, *, commits=None, files=None, lane="stand
     monkeypatch.setattr(guard, "_pr_lane", lambda *_a, **_k: lane)
     block, msg = guard._check_inline_review_findings("100", **kw)
     return block, msg, reads
+
+
+class TestWithdrawalAdvisory:
+    @pytest.mark.parametrize(
+        ("login", "body", "withdrawal"),
+        [
+            (CODEX, P1, "I retract this finding."),
+            (CODERABBIT, MAJOR, "Agreed, I withdraw this finding"),
+            (CODERABBIT, MAJOR.replace("Major", "Critical"), "I withdraw the finding."),
+        ],
+    )
+    def test_reports_major_equivalents(self, guard, monkeypatch, login, body, withdrawal):
+        comments = [_finding(body=body, login=login), _reply(body=withdrawal, login=login)]
+        details = guard._InlineReportDetails()
+        block, msg, _ = _scan(guard, monkeypatch, comments, uncounted_out=details)
+        assert block and "always-fix floor" in msg
+        assert details.withdrawal == guard._WithdrawalAdvisory(1.0, 2.0, 0, ((1, 90),))
+        assert _scan(guard, monkeypatch, comments)[:2] == (block, msg)
+        assert not _scan(guard, monkeypatch, comments, floor_accept=frozenset({1}))[0]
+
+    def test_devin_retraction_requires_manual_attribution(self, guard, monkeypatch):
+        comments = [
+            _finding(body=_devin(), login=DEVIN),
+            _reply(body="I’m withdrawing this finding.", login=DEVIN),
+        ]
+        details = guard._InlineReportDetails()
+        assert _scan(guard, monkeypatch, comments, uncounted_out=details)[0]
+        assert details.withdrawal == guard._WithdrawalAdvisory(1.0, 2.0, 1, (), ((1, 90),))
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "✅ **Resolved**: already fixed.",
+            "I will withdraw the finding once CI passes.",
+            "I do not withdraw the finding.",
+            "Could I withdraw the finding?",
+            "Quoted: \"I withdraw the finding.\"",
+            "> Earlier wording. I withdraw the finding.",
+            "    I withdraw the finding.",
+            "```\nI withdraw the finding.\n```",
+            "<!-- I withdraw the finding. -->",
+            "<details><details>History</details>\n\nI withdraw the finding.\n</details>",
+            "I withdraw the finding. The original defect still stands.",
+            "I withdraw the finding.\n\nThe original defect still stands.",
+        ],
+    )
+    def test_ambiguous_or_invisible_phrases_get_no_advisory(self, guard, monkeypatch, body):
+        details = guard._InlineReportDetails()
+        comments = [_finding(body=MAJOR, login=CODERABBIT), _reply(body=body, login=CODERABBIT)]
+        assert _scan(guard, monkeypatch, comments, uncounted_out=details)[0]
+        assert details.withdrawal is None
+
+    def test_below_floor_replies_do_not_emit_the_advisory(self, guard, monkeypatch):
+        details = guard._InlineReportDetails()
+        comments = [
+            _finding(body=MINOR, login=CODERABBIT),
+            _reply(body="I withdraw the finding.", login=CODERABBIT),
+        ]
+        assert not _scan(guard, monkeypatch, comments, uncounted_out=details)[0]
+        assert details.withdrawal is None
+
+    @pytest.mark.parametrize("case", ["another reviewer", "another thread", "bundle", "later reply", "edited"])
+    def test_requires_one_current_unambiguous_same_reviewer_reply(self, guard, monkeypatch, case):
+        finding = _finding(body=MAJOR, login=CODERABBIT)
+        reply = _reply(body="I withdraw the finding.", login=CODERABBIT)
+        comments = [finding, reply]
+        if case == "another reviewer":
+            reply["login"] = CODEX
+        elif case == "another thread":
+            reply["reply_to"] = 2
+        elif case == "bundle":
+            finding["body"] += "\n\n---\n\n" + MAJOR
+        elif case == "later reply":
+            comments.append(_reply(body="The finding still stands.", cid=91, login=CODERABBIT))
+        else:
+            monkeypatch.setattr(guard, "_foreign_editor", lambda _node, cid: "editor" if cid == 90 else None)
+        details = guard._InlineReportDetails()
+        assert _scan(guard, monkeypatch, comments, uncounted_out=details)[0]
+        assert details.withdrawal is None
 
 
 class TestFixTest:

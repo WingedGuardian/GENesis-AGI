@@ -275,6 +275,9 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
 
         # Timestamp when bootstrap completed — used for grace periods.
         self._bootstrap_completed_at: datetime | None = None
+        # Timestamp when bootstrap() was entered: the health-data alert waits for
+        # bootstrap's own health_data step while it is recent (#3854).
+        self._bootstrap_started_at: datetime | None = None
 
         self._bootstrap_manifest: dict[str, str] = {}
         self._job_health: dict[str, dict] = {}
@@ -384,6 +387,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             logger.info("GenesisRuntime already bootstrapped — skipping")
             return
 
+        self._bootstrap_started_at = datetime.now(UTC)
         self._bootstrap_mode = mode
         _full = mode == "full"
         logger.info("GenesisRuntime bootstrap starting (mode=%s)", mode)

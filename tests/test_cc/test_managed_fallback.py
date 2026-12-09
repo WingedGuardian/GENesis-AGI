@@ -632,3 +632,37 @@ async def test_pinned_other_provider_refusal_preserves_shared_home_health(manage
     row, _ = await settle(managed, await start(managed, roster_model="claude"))
     assert row["status"] == "failed"
     status.assert_not_awaited()
+
+
+async def test_managed_fallback_records_and_reports_the_refusal_cause(managed, monkeypatch):
+    """#5286: a quota refusal at home is recorded as `quota`, once per outage."""
+    from genesis.runtime import GenesisRuntime
+
+    bus = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: SimpleNamespace(_event_bus=bus)))
+
+    _row, meta = await settle(managed, await start(managed))
+
+    home = meta["provider_attempts"][0]
+    assert home["provider"] == "claude" and home["cause"] == "quota"
+    assert home["limit_kind"] in {"session", "weekly", "unknown"}
+    assert fallback_state.read().reason == "quota"
+    entered = [c for c in bus.emit.await_args_list if c.args[2] == "cc.fallback_entered"]
+    assert len(entered) == 1
+    assert entered[0].kwargs["cause"] == "quota" and entered[0].kwargs["home"] == "claude"
+    assert entered[0].kwargs["peer"] == "backup"
+    assert "is out of quota" in managed.alerts.call_args.kwargs["context"]
+
+    await settle(managed, await start(managed))  # still in the same outage
+
+    entered = [c for c in bus.emit.await_args_list if c.args[2] == "cc.fallback_entered"]
+    assert len(entered) == 1
+
+
+async def test_a_receipt_without_a_cause_records_unknown(managed, monkeypatch):
+    """A home attempt written before the change carries no cause: it reads `unknown`."""
+    monkeypatch.setattr(fallback_recovery, "refusal_detail", lambda exc: {})
+    await settle(managed, await start(managed))
+
+    assert fallback_state.read().reason == "unknown"
+    assert "is unavailable" in managed.alerts.call_args.kwargs["context"]

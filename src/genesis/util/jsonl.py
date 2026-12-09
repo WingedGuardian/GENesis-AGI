@@ -28,6 +28,14 @@ class ConversationMessage:
     # line).  Populated only by ``read_transcript_delta`` (byte-aware); left
     # None by the text-mode ``read_transcript_messages``.
     end_byte: int | None = None
+    # True only for a user record the owner typed (see owner_typed()). A
+    # ``role="user"`` record is otherwise any text Claude Code wrote as a user
+    # turn: a task notification, a peer message, a compaction summary, hook or
+    # slash-command output.
+    owner_typed: bool = False
+    # True for a compaction summary (``isCompactSummary``): Claude Code's recap of
+    # earlier turns, which repeats the owner's words without being Genesis's own.
+    compact_summary: bool = False
 
 
 @dataclass
@@ -43,14 +51,69 @@ class TranscriptDelta:
     messages: list[ConversationMessage]
     new_byte_offset: int
     new_line_count: int
-    unchanged: bool = False       # stat-gate hit: file size == start_byte, nothing read
+    unchanged: bool = False  # stat-gate hit: file size == start_byte, nothing read
     truncated_reset: bool = False  # stored offset was past EOF → re-read from 0
-    failed: bool = False          # stat()/read() raised — caller MUST NOT advance watermarks
+    failed: bool = False  # stat()/read() raised — caller MUST NOT advance watermarks
 
 
-def _parse_transcript_line(
-    raw_line: str, line_num: int
-) -> ConversationMessage | None:
+#: Claude Code's prompt sources for text the owner typed (``queued``: typed
+#: while a turn was running). ``system`` (a notification, peer message,
+#: continuation) is never the owner.
+_OWNER_PROMPT_SOURCES = frozenset({"typed", "queued"})
+#: Prompt sources that still speak for the user without being typed into a
+#: terminal: ``sdk`` is a headless ``claude -p`` turn, which is how the owner's
+#: Telegram messages reach a session, and ``suggestion_accepted`` is a suggested
+#: prompt the owner chose to send. Dispatched background sessions also run as
+#: ``sdk``; memory extraction skips those by their session tag, never by this.
+_USER_PROMPT_SOURCES = frozenset({"sdk", "suggestion_accepted"})
+
+
+def owner_typed(obj: dict) -> bool:
+    """Whether a transcript record is text the owner typed.
+
+    Claude Code marks it with ``promptSource`` ``typed`` or ``queued`` and,
+    from about 2.1.20x, ``origin.kind == "human"``. A record with another
+    ``origin`` kind (a task notification, a peer, an auto-continuation) is
+    never the owner, whatever its prompt source.
+    """
+    if obj.get("type") != "user" or obj.get("promptSource") not in _OWNER_PROMPT_SOURCES:
+        return False
+    origin = obj.get("origin")
+    return origin is None or (isinstance(origin, dict) and origin.get("kind") == "human")
+
+
+def _speaks_as_user(obj: dict) -> bool:
+    """Whether a user record is labelled USER for extraction.
+
+    The owner's own text is, and so are the headless and accepted-suggestion
+    prompts in _USER_PROMPT_SOURCES. A record Claude Code marks as written by
+    something else is not: a ``system`` prompt source, an ``origin`` other than
+    human, or the meta and compaction-summary flags. A record with none of
+    those marks is still labelled USER, as every user record was before: older
+    transcripts carry no marks at all, and in current ones the unmarked records
+    are the owner's slash commands, their output, and interrupt markers.
+    """
+    if owner_typed(obj):
+        return True
+    origin = obj.get("origin")
+    if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "human"):
+        return False
+    source = obj.get("promptSource")
+    if source is not None:
+        return source in _USER_PROMPT_SOURCES
+    return not (obj.get("isMeta") or obj.get("isCompactSummary"))
+
+
+def _trimmed(text: str) -> str:
+    """*text* without leading blank lines or trailing whitespace. A first line's
+    indentation is kept: it can make the line Markdown code, not prose."""
+    lines = text.rstrip().split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def _parse_transcript_line(raw_line: str, line_num: int) -> ConversationMessage | None:
     """Parse one JSONL entry into a ConversationMessage, or None.
 
     Returns None for tool_result/thinking/metadata entries and for
@@ -71,17 +134,25 @@ def _parse_transcript_line(
     content = msg.get("content", "")
     timestamp = obj.get("timestamp")
 
+    role = entry_type
+    if entry_type == "user" and not _speaks_as_user(obj):
+        role = "context"
+    typed = owner_typed(obj)
+    compact = bool(obj.get("isCompactSummary"))
+
     if isinstance(content, str) and content.strip():
         # User text message
         return ConversationMessage(
-            role="user",
-            text=content.strip(),
+            role=role,
+            text=_trimmed(content),
             line_number=line_num,
             timestamp=timestamp,
+            owner_typed=typed,
+            compact_summary=compact,
         )
 
     if isinstance(content, list):
-        # Assistant response with typed blocks
+        # Assistant response, or a user turn with text blocks
         text_parts: list[str] = []
         tool_names: list[str] = []
         for block in content:
@@ -89,7 +160,7 @@ def _parse_transcript_line(
                 continue
             block_type = block.get("type")
             if block_type == "text":
-                text = block.get("text", "").strip()
+                text = _trimmed(block.get("text", ""))
                 if text:
                     text_parts.append(text)
             elif block_type == "tool_use":
@@ -98,11 +169,13 @@ def _parse_transcript_line(
             # Skip: tool_result, thinking, other block types
         if text_parts:
             return ConversationMessage(
-                role=entry_type,
+                role=role,
                 text="\n\n".join(text_parts),
                 line_number=line_num,
                 timestamp=timestamp,
                 tool_names=tool_names,
+                owner_typed=typed,
+                compact_summary=compact,
             )
 
     return None
@@ -277,59 +350,9 @@ def read_transcript_messages(
                 if max_lines is not None and (line_num - start_line) >= max_lines:
                     break
 
-                try:
-                    obj = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
-
-                entry_type = obj.get("type")
-                if entry_type not in ("user", "assistant"):
-                    continue
-
-                msg = obj.get("message", {})
-                content = msg.get("content", "")
-                timestamp = obj.get("timestamp")
-
-                if isinstance(content, str) and content.strip():
-                    # User text message
-                    messages.append(ConversationMessage(
-                        role="user",
-                        text=content.strip(),
-                        line_number=line_num,
-                        timestamp=timestamp,
-                    ))
-
-                elif isinstance(content, list):
-                    # Assistant response with typed blocks
-                    text_parts: list[str] = []
-                    tool_names: list[str] = []
-
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-
-                        block_type = block.get("type")
-
-                        if block_type == "text":
-                            text = block.get("text", "").strip()
-                            if text:
-                                text_parts.append(text)
-
-                        elif block_type == "tool_use":
-                            # Keep tool name, skip payload
-                            name = block.get("name", "unknown_tool")
-                            tool_names.append(name)
-
-                        # Skip: tool_result, thinking, other block types
-
-                    if text_parts:
-                        messages.append(ConversationMessage(
-                            role=entry_type,
-                            text="\n\n".join(text_parts),
-                            line_number=line_num,
-                            timestamp=timestamp,
-                            tool_names=tool_names,
-                        ))
+                parsed = _parse_transcript_line(raw_line, line_num)
+                if parsed is not None:
+                    messages.append(parsed)
 
     except OSError:
         logger.warning("Could not read transcript: %s", path, exc_info=True)
@@ -374,7 +397,7 @@ def format_chunk_for_extraction(messages: list[ConversationMessage]) -> str:
     parts: list[str] = []
     for msg in messages:
         timestamp = f" [{msg.timestamp}]" if msg.timestamp else ""
-        role_label = "USER" if msg.role == "user" else "GENESIS"
+        role_label = {"user": "USER", "context": "CONTEXT"}.get(msg.role, "GENESIS")
         tools_note = ""
         if msg.tool_names:
             tools_note = f" [Used tools: {', '.join(msg.tool_names)}]"

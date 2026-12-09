@@ -277,9 +277,54 @@ shared-key lock and refuses any existing launch directory. Probe outputs remain
 private. Include their referenced journals in the screen history and bind the
 probe plan and decision files there as `probe_authority`.
 
+For an original probe that stopped with one verified child and three unopened
+arms, `screen-probe-check` also admits `judge_screen_gateway_probe_v2`. Use
+`version: 2`, `max_new_attempts: 3`, and the usual fields with exactly three
+`probes`. Add a `prior` object holding SHA-256 file references to the original
+`plan`, `decision`, and `owner` journal, plus the standard history reference
+for the retained `receipt`. The earlier failure and its verified resolution
+stay in the original journal. The other original child paths must be absent.
+The continuation uses a sibling of the original root with `-continuation`
+appended to the root name. Each new child keeps its original manifest with
+`receipt_policy: "wait_404"` added to the scheduled attempt and transport
+binding. The existing bounded wait reads generation receipts only.
+
+The new spending approval names the v2 protocol, exact plan hash and three
+attempts. An existing continuation root prevents another launch. On success
+the owner journal binds the three child journal hashes. In the judge screen,
+use the v2 plan, decision and completed `owner` journal as `probe_authority`.
+Include the carried proof and the three new proofs in both `receipt_evidence`
+and `histories`. The screen verifies the original and continuation approvals
+and the final child census. Gateway screen manifests can independently freeze
+`wait_404` on the transport binding and each scheduled attempt. All receipt
+reads and completions are governed by the corresponding approved plan.
+
+For a per-contract follow-up, use plan version 2 and protocol
+`judge_screen_v2`. Declare `holdout_offset` (5, 10, 15 or 20) and freeze the
+five cases selected at that offset in each existing class ranking. The
+schedule visits each class once per wave. The screen checks that the holdout
+has neither case identities nor rendered prompts in common with the original
+screen. Offline admission refuses a required improvement class where the
+paired Flash sample is already perfect.
+
+The v2 `prior_screen` object contains SHA-256 file references to the original
+v1 `plan`, `decision` and `owner` journal. Admission verifies its closed
+child census and carries forward its costs and generation identities. Keep
+the prior plan's complete history and expense references in the new plan.
+The v2 spending decision binds the new protocol, plan hash and 150-request
+maximum.
+
+In v2 each contract keeps its own paired verdict. An accuracy stop after two
+class errors or an invalid grade ends that contract for the current model.
+An unresolved request or contradictory financial evidence stops acquisition
+across the study. The closed report replays the exact eligible dispatch
+subsequence. Its per-contract survivors are diagnostic candidates for full
+qualification. The original protocol retains its original grading and report
+format.
+
 An exclusive launch directory owns five private attempt journals. An
-existing directory always prevents another launch. Each arm stops at two
-errors in a class or an invalid grade. A valid candidate improves the
+existing directory always prevents another launch. In v1, each arm stops at
+two errors in a class or an invalid grade. A valid v1 candidate improves the
 three target classes against the same matched Flash cases and passes the
 per-class floor and opposite-class checks. Unresolved billing or conflicting
 identity stops the whole study, leaving the reservation visible. Use

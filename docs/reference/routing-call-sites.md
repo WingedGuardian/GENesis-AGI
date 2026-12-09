@@ -54,6 +54,7 @@ runtime path.
 | `36_code_auditor` | Surplus codebase review | Idle time |
 | `cc_update_analysis` | Analyze CC version changes | On CC update |
 | `outreach_email_triage` | Weekly email batch filter | Per email batch |
+| `correction_classify` | Judge the owner's typed turns for corrections and draft scoped learned rules | Per extraction cycle with new owner turns |
 
 ## Partially Wired (5) — Code Exists, Not Yet Triggered
 
@@ -116,6 +117,23 @@ consolidation (dream cycle), which remains unbuilt.
 |------|--------------------|----------------|
 | `20_adversarial_counterargument` | Function defined but never called | **Keep** for V4 decision quality |
 
+### Mode-Gated — /resume Done-Marker (3)
+
+The classifier in `cc/resume_marker/judges.py` makes these calls, from the
+morning sweep (`cc/resume_marker/sweep.py`, 06:00 local), which runs only when
+`config/resume_marker.yaml` mode is `dry` or `live` (default `off`). They follow
+the `repo_pulse` / `ambient_arbiter` shape: headless Claude Code (`dispatch:
+cli`, empty chain, never routed, so routing degradation does not apply), no API
+fallback, and a failed call only means the session is not marked this run.
+Session excerpts go only to Anthropic, via headless Claude Code. The sweep
+records each stage's run for the neural monitor.
+
+| Site | Model (CC alias) | What It Does |
+|------|------------------|-------------|
+| `resume_done_judge_a` | `sonnet` | DONE / NOT_DONE / ABSTAIN on an idle interactive session (prompt `RESUME_JUDGE_A.md`) |
+| `resume_done_judge_b` | `sonnet` | Same session, framed "who is it waiting on?" (prompt `RESUME_JUDGE_B.md`) |
+| `resume_done_auditor` | `opus` | Refute-by-default check, run only when both judges say DONE/high; only CONFIRM marks (prompt `RESUME_AUDITOR.md`) |
+
 ## Not Duplicates (Confirmed Distinct)
 
 | Pair | Distinction |
@@ -142,6 +160,28 @@ see the linked commit / PR.
 | 2026-07-13 | Removed orphaned legacy ego sites `7_ego_cycle` + `8_ego_compaction` from YAML, `ESSENTIAL_CLOUD_SITES`, and `_TMP_HIGH_SKIP`; marked both `DEPRECATED_REMOVED` in `_call_site_meta.py`; snapshot builder now skips `DEPRECATED_REMOVED` sites even with a stale `last_run` row. Ego group refreshed to the live `7_user`/`7_genesis_ego_cycle` + `40_ego_focus_selection`; dead `2_triage`/`bookmark_enrichment` tiles dropped. | ✅ Done |
 
 ## Changelog
+
+### 2026-12-07 — Learned-rules capture call site
+
+Added `correction_classify` (66 → 67 call sites): one batched call per memory
+extraction cycle judges the owner's typed turns in foreground Claude Code
+sessions for corrections; `learning/corrections.py` checks each result in code
+before storing a learned rule. Workhorse chain led by `glm`, background retry
+profile; grouped under Awareness on the neural monitor.
+
+### 2026-12-02 — /resume done-marker sweep wired
+
+The morning sweep now calls the three done-marker sites; they are no longer
+`wired: False`. They make calls only while the sweep's mode is `dry` or `live`.
+
+### 2026-12-02 — /resume done-marker call sites
+
+Added `resume_done_judge_a`, `resume_done_judge_b` (Sonnet) and
+`resume_done_auditor` (Opus) for the done-marker classifier (63 → 66 call
+sites). They run as headless Claude Code, so session excerpts go only to
+Anthropic. They are grouped under Evaluation on the
+neural monitor and stay `wired: False` until the sweep that calls the
+classifier lands.
 
 ### 2026-07-13 — Removed orphaned legacy ego call sites
 

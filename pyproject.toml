@@ -1,6 +1,6 @@
 [project]
 name = "genesis-v3"
-version = "3.0.0b20"
+version = "3.0.0b21"
 requires-python = ">=3.12,<3.15"  # upper bound: every current litellm release caps Python <3.15
 dependencies = [
     "aiosqlite",
@@ -54,6 +54,7 @@ dependencies = [
                                   # version, which is unknown at dependency-resolution time; a static
                                   # bound is the best instrument available here, not a complete one.
     "pydantic>=2.12,<3",  # strict validation for the decision registry (already pulled in by fastapi, litellm and mcp)
+    "typesafe-sdk==0.7.6",  # hosted decision model client (genesis.decisions.client); MIT; its deps already ship via mcp/pydantic
     "pyyaml",
     "python-dotenv>=1.2.0,<2",  # external MCP adapter uses inherited-first interpolation and the disable predicate
     "a2a-sdk==1.2.2",

@@ -1062,6 +1062,7 @@ class TestCallerWiring:
         assert out == [
             "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=2",
             "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=8192",
+            "top:promptSuggestionEnabled=false",
         ], out
 
     @staticmethod
@@ -1387,6 +1388,7 @@ class TestSettingsAlignScriptRuns:
         },
         "syncClaudeAiSkills": False,
         "syncClaudeAiPlugins": False,
+        "promptSuggestionEnabled": False,
     }
 
     def test_exits_zero_and_quiet_when_already_correct(self, tmp_path: Path) -> None:

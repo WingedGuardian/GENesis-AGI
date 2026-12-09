@@ -12,8 +12,10 @@ import re
 import stat
 from pathlib import Path
 
-from flask import jsonify, request, send_file
+from flask import Response, jsonify, request, send_file
 
+from genesis.dashboard import _identity_layer as identity_layer
+from genesis.dashboard import _tracked_edit as tracked_edit
 from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.auth import (
     api_mutation_auth_disabled,
@@ -654,6 +656,15 @@ def file_read():
     target, err = _sanitize_path(request.args.get("path"))
     if err:
         return jsonify(err[0]), err[1]
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # CONVERSATION/STEERING: the text sessions read, saved into the local layer.
+        body, status = identity_layer.read_layer(identity_layer.identity_dir(), layer)
+        if status == 200 and len(body["content"].encode("utf-8")) > _MAX_FILE_SIZE:
+            return jsonify({"error": f"File too large (>{_MAX_FILE_SIZE // 1024}KB)"}), 413
+        if status == 200:
+            body.update(path=str(target), size=len(body["content"]), mode="markdown",
+                        writable=True, layered=True)
+        return jsonify(body), status
     if not target.is_file():
         return jsonify({"error": "Not a file"}), 404
     if target.stat().st_size > _MAX_FILE_SIZE:
@@ -690,7 +701,8 @@ def file_read():
             "content": content,
             "size": len(content),
             "mode": mode_map.get(suffix, "text"),
-            "writable": os.access(target, os.W_OK),
+            # A local layer is written only through its shipped file's name.
+            "writable": os.access(target, os.W_OK) and not identity_layer.is_local_layer(target),
         }
     )
 
@@ -709,19 +721,34 @@ def file_write():
     target, err = _sanitize_path(data.get("path"))
     if err:
         return jsonify(err[0]), err[1]
-    if content is None:
+    if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
-    if not target.exists():
-        return jsonify({"error": "File not found — use create endpoint"}), 404
+    if identity_layer.is_local_layer(target):
+        return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
     if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
         return jsonify({"error": "Content too large"}), 413
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # Before the existence check: the local layer can exist without the shipped file.
+        body, status = identity_layer.save_layer(
+            identity_layer.identity_dir(), layer, content, data.get("version")
+        )
+        if status == 200:
+            body["size"] = len(content)
+        return jsonify(body), status
+    if not target.exists():
+        return jsonify({"error": "File not found — use create endpoint"}), 404
 
     try:
         target.write_text(content, encoding="utf-8")
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
-    return jsonify({"status": "ok", "path": str(target), "size": len(content)})
+    result = {"status": "ok", "path": str(target), "size": len(content)}
+    from genesis.dashboard.routes import config as config_routes
+
+    if tracked_edit.dirties_server_checkout(target, config_routes._REPO_ROOT):
+        result["warning"] = tracked_edit.TRACKED_WARNING
+    return jsonify(result)
 
 
 @blueprint.route("/api/genesis/files/create", methods=["POST"])
@@ -740,6 +767,8 @@ def file_create():
         return jsonify(err[0]), err[1]
     if target.exists():
         return jsonify({"error": "Already exists"}), 409
+    if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
+        return jsonify({"error": "this identity file is edited in place only through its layer"}), 403
 
     # Parent must exist and be allowed
     if not target.parent.is_dir():
@@ -789,6 +818,10 @@ def file_rename():
         return jsonify({"error": "Directory contains a live database"}), 403
 
     dest = source.parent / new_name
+    if identity_layer.holds_identity_dir(source) or any(
+        identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
+    ):
+        return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
     if not _is_allowed(dest):
         return jsonify({"error": "Destination path not allowed"}), 403
     if dest.exists():
@@ -818,6 +851,10 @@ def file_delete():
         return jsonify({"error": "Not found"}), 404
     if target.is_dir():
         return jsonify({"error": "Cannot delete directories via browser — use terminal"}), 400
+    if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
+        # The shipped file is tracked; its local layer is written under the
+        # identity lock. Edit the shipped file's text instead.
+        return jsonify({"error": "this identity file is edited, not deleted, via the browser"}), 403
 
     from genesis.trash import TrashRefused, trash
 
@@ -846,6 +883,16 @@ def file_download():
     target, err = _sanitize_path(request.args.get("path"))
     if err:
         return jsonify(err[0]), err[1]
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # The text sessions read, as the editor shows it, not the shipped file alone.
+        body, status = identity_layer.read_layer(identity_layer.identity_dir(), layer)
+        if status != 200:
+            return jsonify(body), status
+        return Response(
+            body["content"],
+            mimetype="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{layer}"'},
+        )
     if not target.is_file():
         return jsonify({"error": "Not a file"}), 404
     if target.stat().st_size > _MAX_UPLOAD_SIZE:

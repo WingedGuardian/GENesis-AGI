@@ -79,6 +79,11 @@ class ContentFormatter:
         ]
 
 
+# A link's "(url)", with one level of balanced parentheses inside. Also used by
+# the TTS sanitizer (channels/tts_config.py).
+MD_LINK_URL = r"\((?!\))[^()]*(?:\([^()]*\)[^()]*)*\)"
+
+
 def strip_markdown(text: str) -> str:
     """Remove common markdown formatting."""
     # Bold/italic
@@ -86,10 +91,12 @@ def strip_markdown(text: str) -> str:
     text = re.sub(r"_{1,3}(.*?)_{1,3}", r"\1", text)
     # Inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
-    # Images ![alt](url) -> alt
-    text = re.sub(r"!\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    # Links [text](url) -> text
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    # Images ![alt](url) -> alt, then links [text](url) -> text. Neither class
+    # may contain its own opening delimiter, so a failed match never rescans the
+    # rest of the text (quadratic on input like "[a](" repeated); the URL allows
+    # one level of balanced parentheses.
+    text = re.sub(r"!\[([^\[\]]+)\]" + MD_LINK_URL, r"\1", text)
+    text = re.sub(r"\[([^\[\]]+)\]" + MD_LINK_URL, r"\1", text)
     # Strikethrough
     text = re.sub(r"~~(.*?)~~", r"\1", text)
     # Headers

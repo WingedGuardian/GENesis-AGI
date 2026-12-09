@@ -587,7 +587,7 @@ if ! incus info "$CONTAINER_NAME" &>/dev/null; then
     incus config device set "$CONTAINER_NAME" root limits.read 190MB 2>/dev/null || _io_limits_ok=false
     incus config device set "$CONTAINER_NAME" root limits.write 90MB 2>/dev/null || _io_limits_ok=false
     if [ "$_io_limits_ok" = true ]; then
-        echo "  + Disk: $DISK, IOPS limits applied"
+        echo "  + Disk: $DISK, IOPS limits configured (Genesis's posture check reports whether they take effect on this storage)"
     else
         echo "  + Disk: $DISK (WARNING: IOPS limits not applied — pool may not support device limits)"
     fi

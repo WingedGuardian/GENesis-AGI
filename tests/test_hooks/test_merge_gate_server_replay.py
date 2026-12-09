@@ -619,6 +619,64 @@ def test_a_maintainer_answered_p1_passes(tmp_path):
     assert rows["verdict"] == "MERGEABLE (all gates pass)"
 
 
+@pytest.mark.parametrize("other_block", [None, "floor", "score", "ci", "footer", "hidden_marker", "summary"])
+def test_a_coderabbit_withdrawal_reports_both_scores_without_clearing_the_floor(tmp_path, other_block):
+    state = _green_state()
+    state["graphql"]["codex_signal"] = _codex_thread([])
+    finding = _codex_inline()
+    finding["user"] = _user("coderabbitai[bot]", "Bot")
+    finding["body"] = "_🩺 Stability_ | _🟠 Major_ | _⚡ Quick win_\n\n**Honor dry-run.**"
+    reply = {
+        **finding,
+        "id": 9102,
+        "node_id": "PRRC_9102",
+        "in_reply_to_id": 9101,
+        "body": (
+            "<!-- coderabbit-ai-generated:v1 -->\n\n"
+            "@example-owner You’re right. Dry-run exits before the stop call. "
+            "I withdraw the finding.\n\nThe planned full-script test will help protect this behavior.\n\n"
+            "---\n\n<details>\n<summary>Learnings added</summary>\nExample\n</details>\n\n"
+            "<!-- <review_comment_withdrawn> -->\n\nReview thread resolved.\n\n"
+            "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+            "<!-- This is an auto-generated reply by CodeRabbit -->"
+        ),
+    }
+    comments = [finding, reply]
+    if other_block == "floor":
+        comments.append(_codex_inline(comment_id=9103))
+    elif other_block == "score":
+        comments.extend(_codex_inline("P2", comment_id=cid) for cid in range(9103, 9109))
+    elif other_block == "ci":
+        state["pr_view"]["statusCheckRollup"][0]["conclusion"] = "FAILURE"
+    elif other_block == "footer":
+        reply["body"] += "\n\n<sub>The original finding still stands.</sub>"
+    elif other_block == "hidden_marker":
+        marker = "<!-- <review_comment_withdrawn> -->\n\n"
+        reply["body"] = reply["body"].replace(marker, "").replace("Example\n", "Example\n" + marker)
+    elif other_block == "summary":
+        reply["body"] = reply["body"].replace(
+            "Example\n</details>",
+            "Example\n</details>\n<details>\n<summary>The finding still stands.</summary>\n</details>",
+        )
+    state["api"][f"pulls/{PR}/comments"] = comments
+    proc, rows, _ = _report(tmp_path, state)
+    assert proc.returncode == 1, proc.stdout
+    assert rows["inline-findings"].startswith("BLOCK")
+    assert rows["verdict"] == f"{2 if other_block == 'ci' else 1} gate(s) would block"
+    assert "merge-with" not in rows
+    if other_block in {"footer", "hidden_marker", "summary"}:
+        assert "withdrawal-advisory" not in rows
+        return
+    adjusted = {None: 0.0, "floor": 1.0, "score": 3.0, "ci": 0.0}[other_block]
+    assert (
+        f"enforced score {adjusted + 1:.1f}, score excluding explicit withdrawals {adjusted:.1f}"
+        in rows["withdrawal-advisory"]
+    )
+    assert f"/pull/{PR}#discussion_r9101" in proc.stdout
+    assert f"/pull/{PR}#discussion_r9102" in proc.stdout
+    assert ("owner approval for # floor-accept=9101" in proc.stdout) == (other_block is None)
+
+
 @pytest.mark.parametrize("edited", [True, False])
 def test_a_finding_edited_by_the_owner_blocks(tmp_path, edited):
     """#5001: a Codex P1 the owner edited down to a P2 is read through the real edit

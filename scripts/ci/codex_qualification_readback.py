@@ -79,7 +79,7 @@ def readback(manifest, report, artifacts, *, head, base):
                 check_native_receipt(nodeid, root, evidence)
             except (KeyError, TypeError, StopIteration) as exc:
                 raise ValueError("missing native witness") from exc
-        elif (evidence.get("versions") != {"cli": "codex-cli 0.166.0", "app": "codex-cli 0.166.0"}
+        elif (evidence.get("versions") != {"cli": "codex-cli 0.173.0", "app": "codex-cli 0.173.0"}
               or len(evidence.get("requests", [])) != 2 or not completed_route(evidence.get("events", []), evidence.get("client"))):
             raise ValueError("missing inherited native transport witnesses")
         else:

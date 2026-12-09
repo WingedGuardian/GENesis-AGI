@@ -316,6 +316,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - **model-validation** (`src/genesis/skills/model-validation/SKILL.md`) — Qualify a Genesis routing model or compare a candidate against an incumbent using the isolated qualification runner, approved references and retained billing evidence. Use for model qualification and a qualification campaign; not ordinary routing edits, generic product comparisons or a request to select a model from advertised benchmarks.
 - **obstacle-resolution** (`src/genesis/skills/obstacle-resolution/SKILL.md`) — Resolve obstacles using fallback chains — use when an approach fails, a dependency is unavailable, an API returns errors, or a task is blocked and needs an alternative path forward
 - **onboarding** (`src/genesis/skills/onboarding/SKILL.md`) — First-run onboarding — guides new users through Genesis setup on their first CC session. Configures user profile, essential API keys, Telegram, GitHub backup, and service verification. Triggered automatically while the install is not yet FUNCTIONAL (the setup floor — Claude Code login + an LLM key + an embedding key — is unmet), not merely while ~/.genesis/setup-complete is absent. Re-runnable by asking Genesis to "run setup" or "reconfigure [section]".
+- **opportunity-scan** (`.claude/skills/opportunity-scan/SKILL.md`) — Scan how you actually work with your coding agent and surface what to encode next. Point it at ONE run's artifacts to find what would have prevented a specific failure (the reactive loop — 'that went wrong, what should change in the AI layer?'), or at a window of session logs to find recurring patterns worth building (the proactive scan). Agent-agnostic. Outputs a shape-only HTML report. Use to evolve your system from real usage.
 - **osint** (`src/genesis/skills/osint/SKILL.md`) — OSINT investigation — discover, track, and report on people, companies, and technologies
 - **prospect-researcher** (`src/genesis/skills/prospect-researcher/SKILL.md`) — This skill should be used when the user asks to "research this company", "look into this person", "find the best angle for reaching out to", "who should I contact at [company]", "what does [company] care about", or when preparing outreach to a specific target. Also triggered by "help me prepare for an interview with [company]" or "I want to apply to [company]". Combines lead-generation intelligence with LinkedIn-specific approach planning.
 - **research** (`src/genesis/skills/research/SKILL.md`) — Deep research on a topic — use when investigating unfamiliar domains, answering complex questions requiring multiple sources, or when an evaluation flags something for deeper analysis
@@ -375,6 +376,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `direct_session_list` — List recent direct background sessions.
 - `direct_session_run` — Spawn a directed background CC session with profile-based tool restrictions.
 - `direct_session_status` — Check the status and results of a direct background session.
+- `edge_transcripts` — Date + text lookup over transcripts on the edge device, in one call.
 - `follow_up_create` — Create a follow-up in the accountability ledger.
 - `follow_up_list` — List follow-up items with status counts.
 - `follow_up_update` — Update an existing follow-up item.
@@ -433,6 +435,7 @@ Each entry gives the full path to the skill's instruction file. The filename is 
 - `outreach_queue` — List the 20 most recent SENT outreach messages, newest first.
 - `outreach_send` — Queue a message for delivery. Returns outreach_id or a queued status.
 - `outreach_send_and_wait` — Send a message and wait for user reply. Returns JSON with reply or timeout.
+- `provision_disk_io_limits` — Set IO limits on one of this VM's Proxmox disks — approval-gated.
 - `provision_grow` — Grow this VM's or container's capacity — approval-gated.
 - `provision_vzdump` — Take a hypervisor backup (vzdump) of the host VM — approval-gated.
 

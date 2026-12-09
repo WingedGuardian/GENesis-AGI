@@ -27,7 +27,7 @@ class ElicitationDriver:
         return result
 
     def start_thread(self, cwd):
-        # Codex 0.166 thread_manager.rs:2641-2645 requires both the client
+        # Codex 0.173 core/src/session/mod.rs:1036-1042 requires both the client
         # extension and a root user thread for data entry under Never.
         return self.request("thread/start", {
             "cwd": str(cwd), "ephemeral": True, "threadSource": "user",

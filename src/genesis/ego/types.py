@@ -142,6 +142,9 @@ class EgoCycle:
     )
     compacted_into: str | None = None  # set when folded into compacted summary
     ego_source: str = ""  # 'user_ego_cycle' or 'genesis_ego_cycle'
+    mode: str | None = None
+    window_id: str | None = None
+    turn_index: int | None = None
 
 
 # Goal-pursuit (Phase 6): a still-active goal that is stale AND has accumulated
@@ -160,6 +163,15 @@ class EgoConfig:
     """
 
     enabled: bool = True
+    cycle_mode: str = "classic"
+    genesis_cycle_mode: str = "classic"
+    continuous_window_minutes: int = 60
+    genesis_continuous_window_minutes: int = 60
+    continuous_wake_base_seconds: int = 120
+    continuous_wake_factor: float = 2.0
+    continuous_wake_cap_seconds: int = 1800
+    continuous_wake_hold: int = 2
+    continuous_turn_timeout_minutes: int = 120
     cadence_minutes: int = 60  # base interval between cycles
     activity_threshold_minutes: int = 30  # min time since last user msg
     max_interval_minutes: int = 240  # backoff cap (4 hours)

@@ -556,6 +556,22 @@ async def _seed_shipped_lessons(rt: GenesisRuntime) -> None:
         rt.record_job_success("shipped_lesson_seed")
 
 
+async def _render_learned_rules(rt: GenesisRuntime) -> None:
+    """Render the learned-rules files once at start; never raises.
+
+    A store change that rendered nothing (a failed render, a change made while
+    the server was down) reaches the files on the next start.
+    """
+    try:
+        from genesis.identity.learned import render_all
+        from genesis.learning.learned_rules_config import mode
+
+        if mode() != "off":
+            await render_all(rt._db)
+    except Exception:
+        logger.error("learned rules not rendered at start", exc_info=True)
+
+
 async def init(rt: GenesisRuntime) -> None:
     """Initialize learning pipeline, triage, calibration, harvest, and all scheduled jobs."""
     if rt._db is not None:
@@ -564,6 +580,7 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.util.tasks import tracked_task
 
         tracked_task(_seed_shipped_lessons(rt), name="shipped_lesson_seed")
+        tracked_task(_render_learned_rules(rt), name="learned_rules_render")
     if rt._db is None or rt._router is None:
         logger.warning(
             "Learning skipped — missing prerequisites (db=%s, router=%s)",
@@ -1712,6 +1729,11 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.runtime.init.memory_integrity import _wire_memory_integrity_jobs
 
         _wire_memory_integrity_jobs(rt._learning_scheduler, rt)
+
+        # /resume done-marker morning sweep (mode-gated; off by default).
+        from genesis.runtime.init.resume_marker import _wire_resume_marker_job
+
+        _wire_resume_marker_job(rt._learning_scheduler, rt)
 
         # NOTE: the daily deep `git fsck --full` (F.1) is NOT wired here. It runs
         # from the awareness loop (`_check_git_health_deep`) on a ~daily guard so

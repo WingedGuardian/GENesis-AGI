@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -303,3 +304,201 @@ def test_runtime_extras_failure_without_a_summary_writes_nothing_else(tmp_path: 
     res = _install_runtime_extras(tmp_path, venv)
     assert res.returncode == 1
     assert list(tmp_path.glob("summary*")) == []
+
+
+@pytest.fixture
+def analytics_venv(tmp_path: Path) -> tuple[Path, Path]:
+    venv, log = _recording_venv(tmp_path)
+    (venv / "bin" / "python").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "    *json.dumps*)\n"
+        '        if [ "$CONFIG_STATE" = on ]; then printf "on:%s" "$CONFIG_PATHS"; else printf "%s" "$CONFIG_STATE"; fi\n'
+        '        exit "$CONFIG_RC";;\n'
+        '    *load*ignore_kill*) printf "%s" "$CONFIG_STATE"; exit "$CONFIG_RC";;\n'
+        '    *duckdb*pyarrow*) exit "$IMPORT_RC";;\n'
+        "esac\n"
+    )
+    return venv, log
+
+
+@pytest.mark.parametrize(
+    ("state", "config_rc", "import_rc", "expected"),
+    [("on", 0, 0, 0), ("on", 0, 1, 1), ("off", 0, 1, 0), ("", 1, 1, 0)],
+)
+def test_analytics_extra_uses_persistent_opt_in(
+    tmp_path, analytics_venv, state, config_rc, import_rc, expected
+):
+    venv, log = analytics_venv
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; install_transcript_analytics_extra "$2" "$3"',
+            "bash",
+            str(_LIB),
+            str(repo),
+            str(venv),
+        ],
+        env={
+            **os.environ,
+            "CONFIG_STATE": state,
+            "CONFIG_PATHS": '["/source", "/store"]',
+            "CONFIG_RC": str(config_rc),
+            "IMPORT_RC": str(import_rc),
+            "GENESIS_TRANSCRIPT_ANALYTICS_DISABLED": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == expected, result.stderr
+    if state == "on":
+        assert log.read_text() == f"pip install -e {repo}[transcript-analytics] --quiet\n"
+    else:
+        assert not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "config_rc", "import_rc", "manager", "action", "fail_command", "message"),
+    [
+        ("on", 0, 0, "match", "enable", "", "enabled + started"),
+        ("on", 0, 0, "match", "enable", "start", "could not enable"),
+        ("off", 0, 0, "unavailable", "disable", "", "not enabled in config"),
+        ("off", 0, 0, "unavailable", "disable", "stop", "could not disable"),
+        ("on", 0, 1, "unavailable", "disable", "", "DuckDB or PyArrow unavailable"),
+        ("", 1, 0, "unavailable", None, "", "configuration unavailable"),
+        ("", 2, 0, "unavailable", None, "", "configuration unavailable"),
+        ("", 0, 0, "unavailable", None, "", "configuration unavailable"),
+        ("on", 0, 0, "mismatch", "disable", "", "scheduler sees different"),
+        ("on", 0, 0, "off", "disable", "", "scheduler sees different"),
+        ("on", 0, 0, "unavailable", None, "", "scheduler configuration could not be checked"),
+    ],
+)
+def test_analytics_timer_applies_config_and_dependency_state(
+    analytics_venv, state, config_rc, import_rc, manager, action, fail_command, message
+):
+    venv, _ = analytics_venv
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; systemctl() { echo "systemctl $*"; [[ "$2" != "$FAIL_COMMAND" ]]; }; '
+            'systemd-run() { case "$MANAGER" in match) printf "on:%s" "$CONFIG_PATHS";; '
+            'mismatch) printf \'on:["/different", "/store"]\';; off) echo off;; *) return 1;; esac; }; '
+            "genesis_timer_opted_out() { return 1; }; "
+            'genesis_mu_summary() { :; }; transcript_analytics_apply_timer "$2" "$3"',
+            "bash",
+            str(_LIB),
+            str(venv),
+            str(venv.parent),
+        ],
+        env={
+            **os.environ,
+            "CONFIG_STATE": state,
+            "CONFIG_PATHS": '["/source", "/store"]',
+            "CONFIG_RC": str(config_rc),
+            "IMPORT_RC": str(import_rc),
+            "FAIL_COMMAND": fail_command,
+            "MANAGER": manager,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert message in result.stdout
+    commands = {
+        "enable": ("enable", "start"),
+        "disable": ("disable", "disable --runtime", "stop"),
+        None: (),
+    }
+    assert [line for line in result.stdout.splitlines() if line.startswith("systemctl --user")] == [
+        f"systemctl --user {command} genesis-transcript-analytics.timer"
+        for command in commands[action]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_state", "data_alias", "expected"),
+    [
+        ("linked-directory", False, 0),
+        ("different-directory", False, 5),
+        ("same-missing", False, 0),
+        ("linked-parent-missing", False, 5),
+        ("dangling-source", False, 5),
+        ("linked-file", False, 5),
+        ("unencodable-source", False, 0),
+        ("linked-directory", True, 5),
+    ],
+)
+def test_analytics_timer_compares_real_config_paths(tmp_path, source_state, data_alias, expected):
+    repo = tmp_path / "repo"
+    (repo / "config").mkdir(parents=True)
+    config = "enabled: true\n"
+    if source_state == "unencodable-source":
+        config += 'projects_dir: "/\\uD800"\n'
+    (repo / "config/transcript_analytics.yaml").write_text(config)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python").symlink_to(sys.executable)
+
+    home = tmp_path / "home"
+    home.mkdir()
+    manager_claude = home / ".claude"
+    claude = tmp_path / "claude"
+    claude.mkdir()
+    if source_state == "same-missing":
+        claude = manager_claude
+        claude.mkdir()
+    elif source_state in ("different-directory", "dangling-source"):
+        manager_claude.mkdir()
+        manager_projects = manager_claude / "projects"
+        if source_state == "different-directory":
+            manager_projects.mkdir()
+            (claude / "projects").mkdir()
+        else:
+            manager_projects.symlink_to(claude / "projects")
+    else:
+        manager_claude.symlink_to(claude, target_is_directory=True)
+        if source_state == "linked-file":
+            (claude / "projects").touch()
+        elif source_state == "linked-directory":
+            (claude / "projects").mkdir()
+
+    manager_genesis = home / ".genesis"
+    (manager_genesis / "analytics/transcripts").mkdir(parents=True)
+    genesis = manager_genesis
+    if data_alias:
+        genesis = tmp_path / "genesis-link"
+        genesis.symlink_to(manager_genesis, target_is_directory=True)
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            'source "$1"; transcript_analytics_imports_ready() { return 0; }; '
+            'systemd-run() { while [[ "$1" != -- ]]; do shift; done; shift; '
+            'env -u CLAUDE_HOME -u GENESIS_HOME "$@"; }; '
+            'transcript_analytics_ready "$2" "$3"',
+            "bash",
+            str(_LIB),
+            str(venv),
+            str(repo),
+        ],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "CLAUDE_HOME": str(claude),
+            "GENESIS_HOME": str(genesis),
+            "GENESIS_REPO_ROOT": str(repo),
+            "PYTHONPATH": str(_REPO_ROOT / "src"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr

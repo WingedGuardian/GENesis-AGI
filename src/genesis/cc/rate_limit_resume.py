@@ -36,9 +36,22 @@ from genesis.db.crud import direct_session_queue
 logger = logging.getLogger("genesis.cc.rate_limit_resume")
 
 # Reclaim a park stuck 'resuming' longer than this (retry lost to a crash/restart
-# between claim and outcome). 2h > the 1h direct_session timeout, so a live retry
-# is never yanked out from under itself.
+# between claim and outcome). A park whose retry is still queued or running is
+# never reclaimed, whatever its age (cc_rate_limit_parks.has_live_retry).
 _STALE_RESUMING_S = 7200
+
+
+def _runner_session_ids(rt) -> frozenset[str] | None:
+    """The direct-session runner's live session ids (exact liveness for a
+    park's retry), or None when there is no runner to ask, which falls back to
+    the time-bounded check."""
+    runner = getattr(rt, "_direct_session_runner", None)
+    try:
+        ids = runner.active_session_ids() if runner is not None else None
+    except Exception:
+        logger.warning("Could not read the direct-session runner's sessions", exc_info=True)
+        return None
+    return ids if isinstance(ids, frozenset) else None
 
 
 def _iso(dt: datetime) -> str:
@@ -147,7 +160,9 @@ async def run_resume_tick(rt, *, now: datetime | None = None) -> None:
     try:
         # Always reclaim stale claims first — even in off/propose_only, a park
         # stranded 'resuming' by a restart must return to 'parked'.
-        await parks.recover_stale_resuming(db, max_age_s=_STALE_RESUMING_S)
+        await parks.recover_stale_resuming(
+            db, max_age_s=_STALE_RESUMING_S, live_session_ids=lambda: _runner_session_ids(rt),
+        )
 
         mode = cfg_mod.effective_mode()
         if mode == "off":

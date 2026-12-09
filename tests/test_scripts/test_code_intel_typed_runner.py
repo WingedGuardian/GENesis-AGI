@@ -2,11 +2,9 @@
 import json
 import os
 import subprocess
-from contextlib import closing
 
 import pytest
 
-from tests.test_scripts.code_intel_consumer_fixture import remove_readiness_fence
 from tests.test_scripts.test_code_intel_source import case
 from tests.test_scripts.test_code_intel_source import isolated_modules as isolated_modules
 
@@ -28,6 +26,7 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     queue.reconcile_native()
     fields = ['1','native-outcome',context['hash'],context['provider'],raw_context,'pending']
     scenario = '''+repr(scenario)+'''
+    if scenario == 'owner-busy': return 75
     if scenario == 'foreign-context': fields[4] += ' '
     if scenario == 'foreign-hash': fields[2] = '0'*16
     if scenario == 'foreign-provider': fields[3] = 'cbm'
@@ -41,21 +40,18 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
 ''')
     entry = root/'scripts/lib/code_intel_index.sh'
     entry.write_text('#!/bin/bash\nexit 99 # scalar entry must never be called\n')
-    remove_readiness_fence(root)
     subprocess.run(['git','-C',str(root),'-c','core.hooksPath=/dev/null','-c','user.name=Fixture',
         '-c','user.email=fixture@example.invalid','commit','-am','synthetic typed owner fixture'],
         check=True,capture_output=True)
     snapshot = source.capture(root,'runner',first.buffers[source.SELF])
     queue = snapshot.assemble()['queue']
-    queue._prepare()
-    with closing(queue._connect()) as db, queue._transaction(db):
-        queue._recovery.upgrade(db,queue._legs,queue._native)
+    assert queue.strict_cutover()["state"] == "converted"
     queue.write_marker(str(root),'both','fast')
     return snapshot, queue, marker
 
 
 @pytest.mark.parametrize('scenario', ['valid','foreign-context','foreign-hash','foreign-provider',
-    'bad-state','empty','partial','extra','transport-failure'])
+    'bad-state','empty','partial','extra','transport-failure','owner-busy'])
 def test_runner_uses_typed_owner_and_exact_outcome_never_scalar_status(tmp_path, monkeypatch, scenario):
     snapshot, queue, marker = prepared(tmp_path,monkeypatch,scenario)
     for name in snapshot.buffers:
@@ -70,7 +66,7 @@ def test_runner_uses_typed_owner_and_exact_outcome_never_scalar_status(tmp_path,
     assert observed['context']['provider'] == 'gitnexus' and observed['mode'] == 'fast'
     lock = (tmp_path/'state/locks/code-intel-runner.lock').stat()
     assert (observed['device'],observed['inode']) == (lock.st_dev,lock.st_ino)
-    assert result.returncode == (0 if scenario == 'valid' else 76), result.stdout+result.stderr
+    assert result.returncode == (0 if scenario in ('valid', 'owner-busy') else 76), result.stdout+result.stderr
     pending = queue.list_markers()
     assert len(pending) == 2 and {row['provider'] for row in pending} == {'cbm','gitnexus'}
     assert all(row['attempts'] == 0 for row in pending), 'transport status cannot consume or charge a native attempt'

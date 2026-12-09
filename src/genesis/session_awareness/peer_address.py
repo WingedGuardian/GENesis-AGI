@@ -511,6 +511,96 @@ def resolve(session_id: str, **kwargs) -> Resolution:
     return resolve_many([session_id], **kwargs)[session_id]
 
 
+def _holder_scan(
+    directory: Path | None, proc_root: Path, machine_id_path: Path
+) -> tuple[dict[int, frozenset[str]], set, bool] | None:
+    """``(holders by pid, suspect session ids, blind)`` from one registry read,
+    or None when the directory cannot be read in full. A *suspect* is the
+    ``sessionId`` of a malformed entry whose process may be live (None when
+    the entry names none usable); *blind* is True when a file that could not be
+    read at all may belong to a live process (it could name any session)."""
+    reg = _load(directory if directory is not None else registry_dir())
+    if reg is None or not reg.complete:
+        return None
+    own = own_pid_domain(proc_root, machine_id_path)
+    suspect = set()
+    for m, pid in reg.malformed:
+        if not _unaddressable(m, pid, own, proc_root):
+            sid = m.get("sessionId")
+            suspect.add(sid if isinstance(sid, str) else None)
+    btime = _boot_time(proc_root) if reg.unreadable_files else None
+    blind = any(_could_hide_a_peer(p, t, proc_root, btime) for p, t in reg.unreadable_files)
+    live = []
+    for e in reg.entries:
+        if e.pid_domain is not None and e.pid_domain != own:
+            continue
+        start, why = _proc_start(proc_root, e.pid)
+        if why == "dead" or (start is not None and e.proc_start not in (None, start)):
+            continue  # gone, or the pid now belongs to another process
+        live.append(e)
+    out: dict[int, set[str]] = {}
+    for e in live:
+        held = out.setdefault(e.pid, set())
+        if e.session_id:
+            held.add(e.session_id)
+        if e.job_id:
+            held.update(
+                m.session_id for m in reg.entries if m.parked_job == e.job_id and m.session_id
+            )
+    return {pid: frozenset(s) for pid, s in out.items()}, suspect, blind
+
+
+def holders(
+    *,
+    directory: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    machine_id_path: Path = Path("/etc/machine-id"),
+) -> dict[int, frozenset[str]] | None:
+    """The conversations live Claude Code processes hold, by pid.
+
+    A different question from :func:`resolve_many`: not "where do I message
+    this session" but "which process is running this conversation". So no
+    entry is skipped for lacking a socket, being a spare or being parked; a
+    live process holds what its entry names. The entry is rewritten when the
+    conversation changes (``--continue``, ``/clear``, a resume), which a
+    command line never is. A background job also holds the sessions parked
+    into it. Liveness is the same check as an address: this pid domain and the
+    entry's start ticks. An entry that cannot be verified (no ``procStart`` or
+    ``pidDomain``) or whose stat is unreadable counts as live while its pid is.
+
+    A process whose entry cannot be read or parsed is simply absent from the
+    map (its caller falls back to what else it knows of that pid). None only
+    when the directory cannot be read in full. To ask whether one conversation
+    is held, use :func:`holders_of`, which knows what such an entry could hide.
+    """
+    scan = _holder_scan(directory, proc_root, machine_id_path)
+    return None if scan is None else scan[0]
+
+
+def holders_of(
+    session_id: str,
+    *,
+    directory: Path | None = None,
+    proc_root: Path = Path("/proc"),
+    machine_id_path: Path = Path("/etc/machine-id"),
+) -> bool | None:
+    """Whether a live process holds conversation *session_id* (see
+    :func:`holders`). None only when the answer could hide in what was not
+    read, decided per session as :func:`resolve_many` does: the directory, a
+    live malformed entry that names this session (or no usable one), or a
+    file that could not be read at all while its process may be live. Any other
+    session's bad entry leaves this answer intact."""
+    scan = _holder_scan(directory, proc_root, machine_id_path)
+    if scan is None:
+        return None
+    held, suspect, blind = scan
+    if any(session_id in s for s in held.values()):
+        return True
+    if session_id in suspect or None in suspect or blind:
+        return None
+    return False
+
+
 def render(res: Resolution) -> str:
     """The display suffix for a Concurrent line, or "" when there is nothing to say.
 

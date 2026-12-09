@@ -690,48 +690,68 @@ PYBOUNDARY
     _selected_pull_component creds creds '^[A-Za-z0-9._-]+\.gpg$'
     _selected_pull_component creds/ssh creds/ssh '^[A-Za-z0-9._-]+\.gpg$'
 
-    # Persist classification only after successful inventory/format evidence.
-    # Retry paths can then authenticate a selected cached pool manifest without
-    # requiring a fresh directory listing before the helper gets to run.
-    local transcript_mode mode_rc=0 pool_expected=false root_children classification_known=true
-    transcript_mode=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE") || mode_rc=$?
-    if grep -Fxq 'transcript-pool 1' "$marker"; then pool_expected=true; fi
-    if [ "$mode_rc" -ne 0 ] && [ "$mode_rc" -ne 3 ]; then die "damaged transcript classification"; fi
-    if [ "$transcript_mode" = legacy ] && $pool_expected; then
-        warn "off-site: transcript classification contradicts selected COMPLETE marker"
-        return
-    fi
-    if [ "$mode_rc" -eq 3 ]; then
-        if root_children=$(backend_list_strict "$snap"); then
-            if grep -Fxq TRANSCRIPT_POOL <<<"$root_children"; then pool_expected=true; fi
-        elif ! $pool_expected; then
-            classification_known=false
-            warn "off-site: cannot inspect selected snapshot root inventory"
+    _selected_pull_transcripts() {
+        local transcript_mode mode_rc=0 pool_expected=false root_children classification_known=true
+        local pool_generation listing rc=0
+        # A version declared by COMPLETE takes precedence over directory contents.
+        if ! pool_generation=$(python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-marker "$marker"); then
+            warn "off-site: invalid transcript pool declaration in selected COMPLETE marker"
+            return
         fi
-        if $classification_known; then
-        rc=0
-        listing=$(_selected_list "$snap/transcripts") || rc=$?
-        if $pool_expected; then
-            transcript_mode=pooled
-            [ "$rc" -ne 3 ] || warn "off-site: required pooled transcript inventory missing"
-        elif [ "$rc" -eq 0 ]; then
-            if grep -Fxq POOLED <<<"$listing" || grep -Fxq manifest-v1.json.gpg <<<"$listing"; then
-                transcript_mode=pooled
-            else transcript_mode=legacy; fi
-        elif [ "$rc" -eq 3 ]; then transcript_mode=legacy
-        else warn "off-site: failed to list transcripts in selected snapshot"; fi
-        if [ -n "$transcript_mode" ]; then
-            python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE" "$transcript_mode" >/dev/null || die "cannot pin transcript classification"
+        # Persist classification only after successful inventory/format evidence.
+        # Retries can authenticate the cached manifest without a fresh listing.
+        transcript_mode=$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE") || mode_rc=$?
+        if grep -Fxq 'transcript-pool 1' "$marker"; then pool_expected=true; fi
+        if [ "$mode_rc" -ne 0 ] && [ "$mode_rc" -ne 3 ]; then die "damaged transcript classification"; fi
+        if [ "$transcript_mode" = legacy ] && $pool_expected; then
+            warn "off-site: transcript classification contradicts selected COMPLETE marker"
+            return
         fi
+        if [ "$mode_rc" -eq 3 ]; then
+            if root_children=$(backend_list_strict "$snap"); then
+                if grep -Fxq TRANSCRIPT_POOL <<<"$root_children"; then pool_expected=true; fi
+            elif ! $pool_expected; then
+                classification_known=false
+                warn "off-site: cannot inspect selected snapshot root inventory"
+            fi
+            if $classification_known; then
+                listing=$(_selected_list "$snap/transcripts") || rc=$?
+                if [ -z "$pool_generation" ] && grep -Fxq manifest-v2.json.gpg <<<"$listing"; then
+                    warn "off-site: verified transcript manifest has no matching COMPLETE declaration"
+                    return
+                fi
+                if $pool_expected; then
+                    transcript_mode=pooled
+                    [ "$rc" -ne 3 ] || warn "off-site: required pooled transcript inventory missing"
+                elif [ "$rc" -eq 0 ]; then
+                    if grep -Fxq POOLED <<<"$listing" || grep -Fxq manifest-v1.json.gpg <<<"$listing"; then
+                        transcript_mode=pooled
+                    else
+                        transcript_mode=legacy
+                    fi
+                elif [ "$rc" -eq 3 ]; then
+                    transcript_mode=legacy
+                else
+                    warn "off-site: failed to list transcripts in selected snapshot"
+                fi
+                if [ -n "$transcript_mode" ]; then
+                    python3 "$_SCRIPT_DIR/lib/restore_selection.py" mode "$_RESTORE_WORKSPACE" "$transcript_mode" >/dev/null || die "cannot pin transcript classification"
+                fi
+            fi
         fi
-    fi
-    if [ "$transcript_mode" = pooled ]; then
-        mkdir -p "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts"
-        if ! _TRANSCRIPTS_PULLED=$(transcript_pool_pull "$host_dir" "$snap" "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts"); then warn "off-site: transcript pooled inventory/object recovery incomplete"; fi
-    elif [ "$transcript_mode" = legacy ]; then
-        _selected_pull_component transcripts transcripts '^[A-Za-z0-9._-]+\.gpg$'
-        if [ -d "$BACKUP_DIR/transcripts" ]; then _TRANSCRIPTS_PULLED=$(find "$BACKUP_DIR/transcripts" -maxdepth 1 -type f -name '*.gpg' -printf '%f\n'); fi
-    fi
+        if [ "$transcript_mode" = pooled ]; then
+            mkdir -p "$BACKUP_DIR/transcripts"
+            if ! _TRANSCRIPTS_PULLED=$(transcript_pool_pull "$host_dir" "$snap" "$BACKUP_DIR/transcripts" "$_RESTORE_WORKSPACE/cache/transcripts" "$pool_generation"); then
+                warn "off-site: transcript pooled inventory/object recovery incomplete"
+            fi
+        elif [ "$transcript_mode" = legacy ]; then
+            _selected_pull_component transcripts transcripts '^[A-Za-z0-9._-]+\.gpg$'
+            if [ -d "$BACKUP_DIR/transcripts" ]; then
+                _TRANSCRIPTS_PULLED=$(find "$BACKUP_DIR/transcripts" -maxdepth 1 -type f -name '*.gpg' -printf '%f\n')
+            fi
+        fi
+    }
+    _selected_pull_transcripts
     if [ "$(python3 "$_SCRIPT_DIR/lib/restore_selection.py" format "$_RESTORE_WORKSPACE")" = 'genesis-snapshot 1' ]; then
         names=$(awk '$1 == "extra" {print $2}' "$marker")
         local -a extra_names=()

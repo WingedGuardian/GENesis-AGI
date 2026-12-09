@@ -416,3 +416,205 @@ async def test_tracking_closed_during_source_acquisition(recording, monkeypatch,
     assert stored["verdict"] == "pass-mechanical"
     assert stored["attempt_count"] == before["attempt_count"] + 1
     assert json.loads(stored["evidence"])["findings"] == doc["findings"]
+
+
+# --- #4909: the MCP path names the live conversation or nobody ---------------
+#
+# The MCP server's environment is a snapshot from its spawn: after a resume or a
+# /clear it still names the conversation before it. These drive the actual
+# writer with a synthetic claude process and terminal cc_sessions rows.
+
+_PID = 4242
+
+
+def _session(path, sid, *, last, pid=_PID, channel=None, source_tag="foreground"):
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO cc_sessions (id, cc_session_id, session_type, model, status, pid, "
+            "started_at, last_activity_at, channel, source_tag) "
+            "VALUES (?, ?, 'foreground', 'synthetic', 'active', ?, ?, ?, ?, ?)",
+            (sid, sid, pid, "2026-11-28T10:00:00+00:00", last, channel, source_tag),
+        )
+
+
+@pytest.fixture
+def claude_process(monkeypatch):
+    """A Claude Code session's MCP child: claude marker, snapshot id ``conv-a``."""
+    from genesis.mcp.health import validator_writes
+    from genesis.util import proc_io
+
+    state = {"pid": _PID, "cmdline": b"claude\x00--resume\x00"}
+    monkeypatch.setattr(proc_io, "claude_ancestor", lambda pid, max_depth=16: state["pid"])
+    monkeypatch.setattr(validator_writes, "_claude_cmdline", lambda pid: state["cmdline"])
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "conv-a")
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    return state
+
+
+async def _stamp(doc=None, session_id=None):
+    from genesis.mcp.health import validator_writes
+
+    doc = doc or _doc()
+    _with_tracking(doc)
+    result = await validator_writes.record_verification(
+        json.dumps(doc), 7, dry_run=True, session_id=session_id
+    )
+    return result["recorded_by"], result["recorded_session"]
+
+
+async def test_a_conversation_before_clear_is_not_named(recording, claude_process):
+    # Measured shape (#4909): the snapshot id is the older row of this process.
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "conv-b", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp() == ("claude", None)
+
+
+async def test_a_resumed_snapshot_with_no_row_is_not_named(recording, claude_process):
+    path, _shared, _config = recording
+    _session(path, "conv-live", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp() == ("claude", None)
+
+
+async def test_the_live_conversation_keeps_its_own_id(recording, claude_process):
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp() == ("claude", "conv-a")
+
+
+async def test_a_newer_one_touch_row_is_never_named_instead(recording, claude_process):
+    # A background agent of the same process can leave a newer row; when the
+    # snapshot is not the latest, the record names nobody, never that row.
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "agent-row", last="2026-11-28T12:31:00+00:00")
+    assert (await _stamp())[1] is None
+
+
+async def test_rows_of_other_processes_and_channels_are_ignored(recording, claude_process):
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "other-proc", last="2026-11-28T12:50:00+00:00", pid=_PID + 1)
+    _session(path, "voice-row", last="2026-11-28T12:50:00+00:00", source_tag="voice")
+    _session(path, "chat-row", last="2026-11-28T12:50:00+00:00", channel="telegram")
+    assert await _stamp() == ("claude", "conv-a")
+
+
+async def test_an_interactive_process_with_no_row_names_nobody(recording, claude_process):
+    assert await _stamp() == ("claude", None)
+
+
+@pytest.mark.parametrize("flag", [b"-p", b"--print", b"--print=text"])
+async def test_a_headless_run_keeps_its_snapshot(recording, claude_process, flag):
+    # `claude -p` never switches conversation mid-process and registers no row;
+    # its snapshot is correct.
+    claude_process["cmdline"] = b"claude\x00" + flag + b"\x00task\x00"
+    assert await _stamp() == ("claude", "conv-a")
+
+
+@pytest.mark.parametrize("claim", ["conv-b-live", "conv-b-l", "  conv-b-live  "])
+async def test_a_claimed_id_names_the_live_conversation(recording, claude_process, claim):
+    # The caller's own per-turn tag recovers the live id the snapshot lost.
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "conv-b-live", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp(session_id=claim) == ("claude", "conv-b-live")
+
+
+async def test_a_claim_without_a_row_never_falls_back_to_the_row_before(recording, claude_process):
+    # The live conversation's registration failed: the snapshot's row is still
+    # newest, and it must not stand in for the conversation that claimed.
+    path, _shared, _config = recording
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    assert await _stamp(session_id="conv-b-live") == ("claude", None)
+
+
+@pytest.mark.parametrize("claim", ["conv-b", "conv-b-lix", "agent-ro"])
+async def test_a_short_or_wrong_claim_names_nobody(recording, claude_process, claim):
+    path, _shared, _config = recording
+    _session(path, "conv-b-live", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp(session_id=claim) == ("claude", None)
+
+
+async def test_a_claim_works_without_a_snapshot(recording, claude_process, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    path, _shared, _config = recording
+    _session(path, "conv-b-live", last="2026-11-28T12:40:00+00:00")
+    assert await _stamp(session_id="conv-b-live") == ("claude", "conv-b-live")
+
+
+async def test_the_tool_carries_the_claim_to_the_stored_row(recording, claude_process):
+    # Through the registered MCP tool, with no external profile: a Claude caller.
+    from genesis.mcp.health import mcp
+
+    path, _shared, config = recording
+    config.with_suffix(".local.yaml").write_text("dry_run_only: false")
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "conv-b-live", last="2026-11-28T12:40:00+00:00")
+    doc = _doc_for("cannot-verify")
+    _with_tracking(doc)
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    owned = FastMCP("owned recording")
+    owned.add_tool(tools["pr_verification_close"])
+    async with Client(owned) as client:
+        result = (await client.call_tool("pr_verification_close", {
+            "evidence_json": json.dumps(doc), "pr": 7, "note": "Synthetic result",
+            "session_id": "conv-b-l",
+        })).data
+    assert result["recorded"] is True and result["recorded_session"] == "conv-b-live"
+    stored = row(path)
+    assert stored["last_attempt_by"] == "claude" and stored["recorded_session"] == "conv-b-live"
+
+
+async def test_a_codex_claim_is_ignored(recording, claude_process, monkeypatch):
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    path, _shared, _config = recording
+    _session(path, "conv-b-live", last="2026-11-28T12:40:00+00:00")
+    assert (await _stamp(session_id="conv-b-live"))[1] == "thread-1"
+
+
+async def test_no_claude_ancestor_keeps_the_snapshot(recording, claude_process):
+    claude_process["pid"] = None
+    assert await _stamp() == ("claude", "conv-a")
+
+
+async def test_an_unreadable_cmdline_is_treated_as_interactive(recording, claude_process):
+    claude_process["cmdline"] = None
+    assert await _stamp() == ("claude", None)
+
+
+async def test_a_failed_lookup_names_nobody(recording, claude_process, monkeypatch):
+    from genesis.mcp.health import validator_writes
+
+    async def broken(db, pid):
+        raise sqlite3.OperationalError("synthetic")
+
+    monkeypatch.setattr(validator_writes, "_latest_terminal_row", broken)
+    assert await _stamp() == ("claude", None)
+
+
+async def test_a_codex_thread_is_unchanged(recording, claude_process, monkeypatch):
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    path, _shared, _config = recording
+    _session(path, "conv-b", last="2026-11-28T12:40:00+00:00")
+    by, session = await _stamp()
+    assert session == "thread-1" and by != "claude"
+
+
+@pytest.mark.parametrize("verdict", ["pass-mechanical", "cannot-verify"])
+async def test_a_recorded_write_stores_no_session_for_a_stale_snapshot(recording, claude_process, verdict):
+    path, _shared, config = recording
+    config.with_suffix(".local.yaml").write_text("dry_run_only: false")
+    _session(path, "conv-a", last="2026-11-28T12:30:00+00:00")
+    _session(path, "conv-b", last="2026-11-28T12:40:00+00:00")
+    from genesis.mcp.health import validator_writes
+
+    doc = _doc_for(verdict)
+    _with_tracking(doc)
+    args = {"note": "Synthetic result"} if verdict != "pass-mechanical" else {}
+    result = await validator_writes.record_verification(json.dumps(doc), 7, **args)
+    assert result["recorded"] is True
+    stored = row(path)
+    by = "closed_by" if verdict == "pass-mechanical" else "last_attempt_by"
+    assert stored[by] == "claude" and stored["recorded_session"] is None

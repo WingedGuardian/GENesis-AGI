@@ -59,6 +59,13 @@ _LIVE_BLOB = {
         "ntp_server_address": "185.125.190.56",
         "ntp_poll_interval": "34min 8s",
     },
+    "container_disk_limits": {
+        "configured": True,
+        "root_limits": {"limits.read": "190MB", "limits.write": "90MB"},
+        "cc_tmp_limits": {},
+        "io_max": "empty",
+        "io_max_entries": [],
+    },
 }
 
 
@@ -392,3 +399,43 @@ def test_non_dict_capacity_never_raises() -> None:
 
     for status in ({"ok": False, "error": '{"capacity": "str"}'}, {"ok": False, "capacity": [1]}):
         assert section_from_status(status).status == STATUS_ERROR
+
+
+# ── container_disk_limits (#4691) ───────────────────────────────────────────
+_DISK_LIMITS_RAW = {
+    "configured": True,
+    "root_limits": {"limits.read": "190MB", "limits.write": "90MB"},
+    "cc_tmp_limits": {"limits.read": "190MB"},
+    "io_max": "empty",
+    "io_max_entries": [],
+}
+
+
+async def test_container_disk_limits_splits_config_into_facts_and_reads_into_metrics() -> None:
+    blob = dict(_LIVE_BLOB, container_disk_limits=dict(_DISK_LIMITS_RAW))
+    _, _, sections = await collect_host(_FakeRemote(blob))
+    section = next(s for s in sections if s.name == "container_disk_limits")
+    assert section.status == STATUS_OK
+    assert section.facts == {
+        "configured": True,
+        "root_limits": {"limits.read": "190MB", "limits.write": "90MB"},
+        "cc_tmp_limits": {"limits.read": "190MB"},
+    }
+    # The enforced read is a reading: a hiccup must not move the fact hash.
+    assert section.metrics == {"io_max": "empty", "io_max_entries": []}
+
+
+async def test_container_disk_limits_unavailable_marker_is_unavailable() -> None:
+    blob = dict(_LIVE_BLOB, container_disk_limits={"unavailable": "incus not on this host"})
+    _, _, sections = await collect_host(_FakeRemote(blob))
+    section = next(s for s in sections if s.name == "container_disk_limits")
+    assert section.status == STATUS_UNAVAILABLE
+    assert section.error == "incus not on this host"
+
+
+async def test_container_disk_limits_absent_from_older_guardian_is_unavailable() -> None:
+    blob = {k: v for k, v in _LIVE_BLOB.items() if k != "container_disk_limits"}
+    _, _, sections = await collect_host(_FakeRemote(blob))
+    section = next(s for s in sections if s.name == "container_disk_limits")
+    assert section.status == STATUS_UNAVAILABLE
+    assert "guardian predates" in section.error

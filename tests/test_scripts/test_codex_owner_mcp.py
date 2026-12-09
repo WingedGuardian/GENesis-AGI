@@ -360,7 +360,10 @@ _NEVER_PRE_APPROVED = {
         "resume_review",
         "bookmark_unshelve",  # increments the bookmark's resume counter
     },
-    "outreach": {"outreach_send", "outreach_send_and_wait", "marketing_send", "provision_grow"},
+    "outreach": {
+        "outreach_send", "outreach_send_and_wait", "marketing_send", "provision_grow",
+        "provision_disk_io_limits",
+    },
     "recon": {"recon_store_finding", "recon_triage"},
 }
 

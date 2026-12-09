@@ -846,6 +846,20 @@ def _bare_decision(text: str) -> str | None:
     return scoped_decision(text)
 
 
+async def _try_button_only_reply_nudge(ctx: HandlerContext, msg, reply_to_id: str) -> bool:
+    """A quote-reply to a button-only prompt (a host-change approval) does not
+    answer it. Say so, and consume it rather than pass it to a conversation.
+    """
+    waiter = ctx.reply_waiter
+    if waiter is None or not waiter.is_button_only_message(msg.chat.id, reply_to_id):
+        return False
+    try:
+        await msg.reply_text("That request is answered only by its Approve or Reject button.")
+    except Exception:
+        log.debug("Failed to send button-only reply nudge", exc_info=True)
+    return True
+
+
 async def _try_bare_approval_resolution(
     ctx: HandlerContext,
     msg,
@@ -861,9 +875,10 @@ async def _try_bare_approval_resolution(
     This is the fix for the "I typed 'approve' and nothing happened
     because I didn't formally quote-reply" UX bug: in the Approvals
     topic, a bare 'approve' resolves the most recent pending request.
+
+    Exception: while a button-only ask (a host-change approval) waits, the
+    word is consumed with a "tap the button" reply and resolves nothing.
     """
-    if ctx.autonomous_cli_gate is None:
-        return False
     # Quote-replies NEVER take this path: the user pointed at a specific
     # message, so the reply-specific resolution (which resolves the QUOTED
     # request) must handle it. Without this guard, the widened matcher
@@ -905,6 +920,23 @@ async def _try_bare_approval_resolution(
         )
         return False
 
+    # A host-change ask in this topic answers only to its buttons. While one
+    # waits, a bare word here is ambiguous: it may be meant for that ask, and
+    # resolving the newest CLI request with it would approve something the
+    # owner did not point at. Say so and act on nothing; every CLI request
+    # has its own button.
+    if ctx.reply_waiter is not None and ctx.reply_waiter.button_only_pending():
+        try:
+            await msg.reply_text(
+                "A request in this topic is waiting for a button tap, so a typed "
+                "word does nothing here. Tap Approve or Reject on the message you mean.",
+            )
+        except Exception:
+            log.debug("Failed to send button-only nudge", exc_info=True)
+        return True
+
+    if ctx.autonomous_cli_gate is None:
+        return False
     try:
         resolved_id = await ctx.autonomous_cli_gate.resolve_most_recent_pending(
             decision=decision,
@@ -1432,6 +1464,9 @@ async def handle_text(ctx: HandlerContext, update: Update, context: ContextTypes
     if msg.reply_to_message:
         reply_to_id = str(msg.reply_to_message.message_id)
 
+        if await _try_button_only_reply_nudge(ctx, msg, reply_to_id):
+            return
+
         # Resolve autonomous CLI fallback approvals before generic reply waiters.
         if ctx.autonomous_cli_gate is not None:
             try:
@@ -1566,24 +1601,29 @@ async def _resolution_label(gate, request_id: str) -> str:
 
 
 async def _handle_payment_tap(ctx: HandlerContext, query, user) -> None:
-    """``payapprove:<nonce>``: one answer per tap, "Approved" only for a grant."""
+    """``payapprove:<nonce>`` / ``paydeny:<nonce>``: one answer per tap.
+
+    "Approved" only for a grant, "Declined" only for a valid Deny, else "Refused".
+    """
     registry = ctx.payment_approvals
-    granted = False
+    outcome = "refused"
     if registry is None:
         answer = "Payment approval is unavailable here"
     else:
+        prefix, _, nonce = query.data.partition(":")
         try:
-            granted = await registry.handle_tap(
-                query.data.split(":", 1)[1], user.id if user else None, query.message
+            outcome = await registry.handle_tap(
+                nonce, user.id if user else None, query.message, deny=prefix == "paydeny"
             )
         except Exception:
             log.error("payment approval tap failed", exc_info=True)
-        answer = "Approved" if granted else "Refused"
+        answer = {"granted": "Approved", "denied": "Declined"}.get(outcome, "Refused")
+    settled = outcome in ("granted", "denied")
     try:
-        await query.answer(answer, show_alert=not granted)
+        await query.answer(answer, show_alert=not settled)
     except Exception:
         log.debug("Failed to answer payment approval tap", exc_info=True)
-    if granted:
+    if settled:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -1603,6 +1643,9 @@ async def handle_callback_query(
     - ``cli_approve:{request_id}`` — autonomous CLI fallback single-approve;
       resolves the referenced request directly via
       ``AutonomousCliApprovalGate.resolve_request``.  Bypasses ReplyWaiter.
+    - ``guardian:{APPROVE|DENY}`` — a host Guardian gate's button; the Guardian
+      reads it itself while Genesis is down, so here it is answered as not
+      recorded and nothing resolves.
     - ``cli_approve_all:{request_id}`` — autonomous CLI fallback batch-
       approve; resolves the triggering request first (for correct message
       edit) then calls ``approve_all_pending`` to clear every remaining
@@ -1611,9 +1654,10 @@ async def handle_callback_query(
     query = update.callback_query
     if not query:
         return
-    # Card-release approval: decided by the registry alone, before the generic
-    # allowlist and before the approve/reject fall-through to ReplyWaiter.
-    if (query.data or "").startswith("payapprove:"):
+    # Card-release and relayed-action approval: decided by the registry alone,
+    # before the generic allowlist and before the approve/reject fall-through
+    # to ReplyWaiter.
+    if (query.data or "").startswith(("payapprove:", "paydeny:")):
         await _handle_payment_tap(ctx, query, update.effective_user)
         return
 
@@ -1623,6 +1667,23 @@ async def handle_callback_query(
             await query.answer("Not authorized", show_alert=True)
         except Exception:
             log.debug("Failed to answer unauthorized callback query", exc_info=True)
+        return
+
+    # A Guardian gate's button (guardian/alert/telegram.py). The Guardian reads
+    # its own taps only while Genesis is down and never removes them from the
+    # queue, so this bot can see one the Guardian already acted on (after a
+    # restart) or one nothing read (Genesis was up). Say which can be true
+    # rather than dismiss it as if this bot had recorded it.
+    if (query.data or "").startswith("guardian:"):
+        try:
+            await query.answer(
+                "Genesis is up, so it did not record this. If Genesis was down when "
+                "you tapped, the Guardian may already have read it.",
+                show_alert=True,
+            )
+        except Exception:
+            log.debug("Failed to answer a Guardian gate tap", exc_info=True)
+        log.info("Guardian gate tap reached the main bot (not acted on here): %s", query.data)
         return
 
     # Dismiss spinner — purely cosmetic.  Stale callbacks (>30s old, common
@@ -1766,7 +1827,7 @@ async def handle_callback_query(
                     text=(
                         f"{original}\n\n<b>⏰ Prompt expired</b> — your "
                         f"“{decision_label.lower()}” was <b>not</b> recorded. "
-                        "Genesis will re-ask if this still needs a decision."
+                        "Request it again if it is still needed."
                     ),
                     parse_mode="HTML",
                 )

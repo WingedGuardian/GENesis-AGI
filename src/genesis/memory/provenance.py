@@ -450,6 +450,8 @@ _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
         "user_model_staleness_monitor",
         "cc_login_monitor",
         "inbox_sync_monitor",
+        # Genesis measuring its own identity file: a number and a path it built.
+        "steering_size_monitor",
         "architect_triage",
         "surplus_promotion",
         "star_milestone_check",

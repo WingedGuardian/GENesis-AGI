@@ -36,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def pinned(native_binaries):
     binaries, versions = native_binaries
-    assert set(versions.values()) == {"codex-cli 0.166.0"}, versions
+    assert set(versions.values()) == {"codex-cli 0.173.0"}, versions
     companion = Path(binaries["app"]).with_name("codex-code-mode-host")
     assert companion.is_file(), "retain the companion from the same verified package"
     return binaries

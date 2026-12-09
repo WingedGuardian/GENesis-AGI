@@ -1,4 +1,4 @@
-"""Opt-in Codex0.166.0 context controls with synthetic budgets and scratch sinks."""
+"""Opt-in Codex0.173.0 context controls with synthetic budgets and scratch sinks."""
 
 import hashlib
 import json
@@ -81,7 +81,7 @@ def test_native_budget_uses_explicit_target(
     tmp_path, request, client, mode, form, blocked, wrong_target, allowed, branch,
 ):
     binaries, versions = request.getfixturevalue("budget_binaries")
-    assert set(versions.values()) == {"codex-cli 0.166.0"}
+    assert set(versions.values()) == {"codex-cli 0.173.0"}
     target = tmp_path / "alternate"
     options = {
         "implicit": "", "relative": "-C .", "session": "-C " + shlex.quote(str(tmp_path / "workspace")),

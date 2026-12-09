@@ -38,21 +38,24 @@ class ProvisioningLedger:
             logger.warning("provisioning ledger read failed (%s): %s", path, exc)
             return default
 
-    def _atomic_write(self, path: Path, obj: Any) -> None:
+    def _atomic_write(self, path: Path, obj: Any) -> bool:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(path.suffix + ".tmp")
             tmp.write_text(json.dumps(obj, indent=2))
             os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
             os.replace(tmp, path)
+            return True
         except OSError as exc:
             logger.warning("provisioning ledger write failed (%s): %s", path, exc)
+            return False
 
     # ── mutations ledger ──────────────────────────────────────────────────
     def record_action(
         self, action: str, requested: str, ok: bool, verified: bool,
         target_bytes: int | None = None, upid: str = "",
-    ) -> None:
+        outcome: str = "", row_id: str = "",
+    ) -> bool:
         """Append an executed mutation. Called only after a PUT/POST was issued.
 
         ``target_bytes`` records the absolute size the mutation aimed for (disk
@@ -63,6 +66,10 @@ class ProvisioningLedger:
         start-time record IS the operation's durable state: the rate-cap entry,
         the in-flight latch, and the restart-resume handle all in one row —
         verification later flips ``verified`` in place, never appends.
+
+        ``outcome`` and ``row_id`` (disk-limit sets, #5161) give the intent row
+        its provisional outcome and the id its result is marked by. Returns
+        whether the row was written, so a caller can refuse to mutate unledgered.
         """
         entries = self._read_json(self._ledger, [])
         if not isinstance(entries, list):
@@ -77,8 +84,12 @@ class ProvisioningLedger:
         }
         if upid:
             entry["upid"] = upid
+        if outcome:
+            entry["outcome"] = outcome
+        if row_id:
+            entry["row_id"] = row_id
         entries.append(entry)
-        self._atomic_write(self._ledger, entries)
+        return self._atomic_write(self._ledger, entries)
 
     def latest_unverified_disk(self, disk: str) -> dict | None:
         """The most recent disk-grow entry for ``disk`` IF it is unverified.
@@ -115,6 +126,25 @@ class ProvisioningLedger:
                     e["verified"] = True
                     self._atomic_write(self._ledger, entries)
                 return
+
+    def mark_limits_result(self, row_id: str, outcome: str) -> bool:
+        """Write a disk-limit set's outcome onto its intent row, matched by id.
+
+        ``applied`` reads ok and verified; ``pending`` ok, not verified;
+        ``failed`` and ``unverified`` neither (spec A Decided 13). Records NO
+        new mutation. Returns True iff the row was found and written.
+        """
+        entries = self._read_json(self._ledger, [])
+        if not isinstance(entries, list) or not row_id:
+            return False
+        for e in reversed(entries):
+            if e.get("action") == "set_disk_limits" and e.get("row_id") == row_id:
+                e["outcome"] = outcome
+                e["ok"] = outcome in ("applied", "pending")
+                e["verified"] = outcome == "applied"
+                e["resolved_ts"] = datetime.now(UTC).isoformat()
+                return self._atomic_write(self._ledger, entries)
+        return False
 
     def actions_in_window(self, days: int = 7, action_prefix: str = "") -> int:
         """Count executed mutations within the rolling window.

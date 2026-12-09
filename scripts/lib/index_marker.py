@@ -196,29 +196,35 @@ def _is_busy(exc: sqlite3.OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _queue_busy(error: BaseException) -> bool:
+    return isinstance(error, _legacy.QueueBusy) or (
+        isinstance(error, sqlite3.OperationalError) and _is_busy(error)
+    )
+
+
+def _write_current_schema(db: sqlite3.Connection) -> None:
+    """Write the default schema inside the caller's transaction."""
+    previous = db.execute("PRAGMA user_version").fetchone()[0]
+    for statement in _SCHEMA.split(";"):
+        if statement.strip():
+            db.execute(statement)
+    if previous < 2:
+        _legacy.upgrade_receipts(db)
+    if previous < 3:
+        _legs.upgrade(db)
+    if previous < 4:
+        _native.upgrade(db, _legs._SCHEMA)
+    db.execute(
+        "INSERT INTO queue_meta(key,value) VALUES('schema_version',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(SCHEMA_VERSION),),
+    )
+    db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
 def _publish_schema(db: sqlite3.Connection) -> None:
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        previous = db.execute("PRAGMA user_version").fetchone()[0]
-        for statement in _SCHEMA.split(";"):
-            if statement.strip():
-                db.execute(statement)
-        if previous < 2:
-            _legacy.upgrade_receipts(db)
-        if previous < 3:
-            _legs.upgrade(db)
-        if previous < 4:
-            _native.upgrade(db, _legs._SCHEMA)
-        db.execute(
-            "INSERT INTO queue_meta(key,value) VALUES('schema_version',?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(SCHEMA_VERSION),),
-        )
-        db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
+    with _transaction(db):
+        _write_current_schema(db)
 
 
 class QueueConversionDeferred(RuntimeError):
@@ -282,11 +288,9 @@ def _conversion_gate(db: sqlite3.Connection, *, allow_convert: bool) -> int:
     )
 
 
-def _initialize(db: sqlite3.Connection, *, allow_convert: bool = False) -> None:
-    """Create/upgrade the database once, serialized across fresh CLI processes."""
-    _conversion_gate(db, allow_convert=allow_convert)
-    if _recovery.compatible_schema(db, SCHEMA_VERSION, _native):
-        return
+@contextmanager
+def _initialization_lock():
+    marker_dir().mkdir(parents=True, exist_ok=True)
     lock_path = marker_dir() / ".queue-db-init.lock"
     with lock_path.open("a") as lock:
         deadline = time.monotonic() + OUTCOME_LOCK_WAIT_S
@@ -299,8 +303,17 @@ def _initialize(db: sqlite3.Connection, *, allow_convert: bool = False) -> None:
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("index-request database initialization busy") from exc
+                    raise _legacy.QueueBusy("index-request database initialization busy") from exc
                 time.sleep(min(0.01, remaining))
+        yield
+
+
+def _initialize(db: sqlite3.Connection, *, allow_convert: bool = False) -> None:
+    """Create/upgrade the database once, serialized across fresh CLI processes."""
+    _conversion_gate(db, allow_convert=allow_convert)
+    if _recovery.compatible_schema(db, SCHEMA_VERSION, _native):
+        return
+    with _initialization_lock():
         # Re-check under the lock: another writer may have created the queue
         # at an older schema between the first check and the lock.
         _conversion_gate(db, allow_convert=allow_convert)
@@ -552,7 +565,7 @@ def _import_claim(db, h, data, raw, artifact_identity):
 def _import_one(db, path, raw, artifact_identity=None):
     operations = _legacy.QueueOperations(
         normalize=_normalize_queue_data,
-        hash_repo=marker_hash,
+        verified_legacy_repo=_legs.verified_legacy_repo,
         coalesce=_import_pending,
         record_outcome=_record_outcome_db,
         valid_number=_valid_number,
@@ -575,14 +588,14 @@ def _prepare() -> None:
 
 
 def convert_queue() -> None:
-    """Explicitly convert an older queue, then import retained legacy artifacts.
-
-    No ordinary operation converts (see ``QueueConversionDeferred``); the strict
-    cutover is this function's only intended runtime caller.
-    """
+    """Exercise the intermediate schema-4 conversion without publishing readiness."""
     db = _connect(allow_convert=True)
     db.close()
     _migrate_legacy()
+
+
+def strict_cutover() -> dict:
+    return _recovery.strict_cutover(globals())
 
 
 def write_marker(repo_path: str, tools: str, mode: str) -> Path:

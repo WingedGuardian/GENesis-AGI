@@ -126,6 +126,19 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         readonly=False,
         needs_restart=False,  # read live per grading pass by ws2_ledger_config
     ),
+    "learned_rules": SettingsDomain(
+        name="learned_rules",
+        description=(
+            "Rules learned from the owner's corrections — `mode` off/shadow/live "
+            "and `max_new_per_day` (0-50, default 10). Shadow (default) stores "
+            "rules but no session sees them; live lets them reach sessions; off "
+            "learns nothing. An invalid mode "
+            "degrades to off. Read live by genesis.learning.learned_rules_config."
+        ),
+        config_filename="learned_rules.yaml",
+        readonly=False,
+        needs_restart=False,  # read live per use
+    ),
     "lesson_builder": SettingsDomain(
         name="lesson_builder",
         description=(
@@ -402,6 +415,21 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         config_filename="worktree_ownership.yaml",
         readonly=False,
         needs_restart=False,  # read live per call
+    ),
+    "tz_align": SettingsDomain(
+        name="tz_align",
+        description=(
+            "Clock alignment — master `enabled` + `mode` off/live (default live). "
+            "live: scripts/tz_align.sh sets the host clock (guardian gateway "
+            "set-timezone) and the container clock to genesis.yaml's zone, at "
+            "12:20 local daily and after a dashboard zone change; host jobs then "
+            "follow local time. off: leaves both clocks alone. An invalid mode "
+            "reads as off. Read fresh per run, no restart. Env kill switch "
+            "GENESIS_TZ_ALIGN_DISABLED=1 forces off."
+        ),
+        config_filename="tz_align.yaml",
+        readonly=False,
+        needs_restart=False,  # read fresh by every run of the script
     ),
     "main_checkout_guard": SettingsDomain(
         name="main_checkout_guard",
@@ -736,6 +764,10 @@ def _load_yaml(filename: str) -> dict:
     This reads ONLY the base (git-tracked) config file. For the merged
     view (base + local overrides), use ``_load_yaml_merged()``.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_base
+
+        return load_ego_settings_base()
     path = _CONFIG_DIR / filename
     if not path.is_file():
         return {}
@@ -755,6 +787,10 @@ def _load_yaml_local(filename: str) -> dict:
     Checks user config dir first (~/.genesis/config/), falls back to
     repo config/ for backwards compatibility with existing installs.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_overlay
+
+        return load_ego_settings_overlay()
     local_name = _local_filename(filename)
     user_path = _USER_CONFIG_DIR / local_name
     path = user_path if user_path.is_file() else _CONFIG_DIR / local_name
@@ -1270,6 +1306,25 @@ def _validate_ego(changes: dict) -> list[str]:
     return validate_ego_config(changes)
 
 
+def _prepare_ego_settings_write(changes: dict) -> tuple[dict, dict, list[str]]:
+    """Read strict inputs once and validate the same overlay the caller writes."""
+    from genesis._config_overlay import ConfigOverlayError
+    from genesis.ego.config import (
+        load_ego_settings_base,
+        load_ego_settings_overlay,
+        validate_ego_config,
+    )
+
+    try:
+        base = load_ego_settings_base()
+        overlay = load_ego_settings_overlay(strict=True)
+    except (OSError, ValueError, yaml.YAMLError, ConfigOverlayError):
+        return {}, {}, ["Cannot update Ego settings until the base and active overlay are readable mappings"]
+    proposed = _deep_merge(overlay, changes)
+    effective = _deep_merge(base, proposed)
+    return base, proposed, validate_ego_config(changes, effective_after_write=effective)
+
+
 def _validate_channels(changes: dict) -> list[str]:
     """Validate channel defaults config changes."""
     errors: list[str] = []
@@ -1545,6 +1600,22 @@ def _validate_worktree_ownership(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_tz_align(changes: dict) -> list[str]:
+    """Validate clock-alignment lever changes (see genesis.tz_align_config)."""
+    from genesis.tz_align_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key not in ("enabled", "mode"):
+            errors.append(f"Unknown key '{key}'. Valid: enabled, mode")
+        elif key == "enabled":
+            if not isinstance(value, bool):
+                errors.append("'enabled' must be a boolean")
+        elif value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_main_checkout_guard(changes: dict) -> list[str]:
     """Validate main-checkout guard lever changes (read by
     scripts/hooks/main_checkout_guard.py, which keeps the guard ON for any value
@@ -1592,6 +1663,23 @@ def _validate_lesson_builder(changes: dict) -> list[str]:
             errors.append(f"Unknown key '{key}'. Valid: {', '.join(allowed)}")
         elif value not in allowed[key]:
             errors.append(f"'{key}' must be one of {', '.join(allowed[key])}; got {value!r}")
+    return errors
+
+
+def _validate_learned_rules(changes: dict) -> list[str]:
+    """Validate learned_rules lever changes (see genesis.learning.learned_rules_config)."""
+    from genesis.learning.learned_rules_config import MODES, valid_max_new_per_day
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif key == "max_new_per_day":
+            if not valid_max_new_per_day(value):
+                errors.append(f"'max_new_per_day' must be an integer from 0 to 50; got {value!r}")
+        else:
+            errors.append(f"Unknown key '{key}'. Valid: mode, max_new_per_day")
     return errors
 
 
@@ -2346,6 +2434,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "youtube_fetch": _validate_youtube_fetch,
     "mcp_staleness_guard": _validate_mcp_staleness_guard,
     "worktree_ownership": _validate_worktree_ownership,
+    "tz_align": _validate_tz_align,
     "main_checkout_guard": _validate_main_checkout_guard,
     "voice_act": _validate_voice_act,
     "voice_recency_resume": _validate_voice_recency_resume,
@@ -2354,6 +2443,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "memory_recall": _validate_memory_recall,
     "session_ledger_shadow": _validate_session_ledger_shadow,
     "ws2_ledger": _validate_ws2_ledger,
+    "learned_rules": _validate_learned_rules,
     "lesson_builder": _validate_lesson_builder,
     "repo_pulse": _validate_repo_pulse,
     "zero_drop": _validate_zero_drop,
@@ -2506,20 +2596,29 @@ async def _impl_settings_update(
             "error": f"Use the '{entry.dedicated_tool}' tool to modify {domain} settings.",
         }
 
+    if domain == "ego" and not dry_run:
+        from genesis.caller_context import caller_context
+        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
+
+        if CONTINUOUS_SETTING_KEYS.intersection(changes) and caller_context().unsupervised_dispatched:
+            return {"domain": domain, "error": "Continuous Ego settings require an owner-attended session"}
+
     # Normalize: inbox_monitor YAML has a top-level wrapper key
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    # Validate
-    validator = _DOMAIN_VALIDATORS.get(domain)
-    if validator:
-        errors = validator(changes)
-        if errors:
-            return {
-                "domain": domain,
-                "error": "validation failed",
-                "validation_errors": errors,
-            }
+    ego_base = ego_overlay = None
+    if domain == "ego":
+        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
+    else:
+        validator = _DOMAIN_VALIDATORS.get(domain)
+        errors = validator(changes) if validator else []
+    if errors:
+        return {
+            "domain": domain,
+            "error": "validation failed",
+            "validation_errors": errors,
+        }
 
     # Protected key: disabling the mandatory approval gate needs explicit
     # confirmation (see gate_disable_error).
@@ -2533,12 +2632,13 @@ async def _impl_settings_update(
 
     # Merge changes into the local overlay (NOT the base file).
     # The base file stays git-tracked and clean for upstream updates.
-    local = _load_yaml_local(entry.config_filename)
-    new_local = _deep_merge(local, changes)
+    new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+        _load_yaml_local(entry.config_filename), changes,
+    )
 
     if dry_run:
         # Show what the full merged config would look like
-        base = _load_yaml(entry.config_filename)
+        base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
         return {
             "domain": domain,
             "status": "dry_run_ok",

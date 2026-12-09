@@ -5,7 +5,7 @@ All probes are tested with mocked subprocess calls — no real incus/ping/HTTP.
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -792,3 +792,125 @@ class TestCollectAllSignals:
         assert snapshot.all_alive is False
         # Suspicious checks NOT run when any probe fails
         assert len(snapshot.suspicious) == 0
+
+
+# ── #5182 round 3: the failed probes read again before an approved action ──
+
+_NAMES = (
+    "container_exists", "icmp_reachable", "health_api",
+    "heartbeat_canary", "log_freshness", "io_saturation",
+)
+
+
+def _probes(monkeypatch, **answers):
+    """Each probe an AsyncMock: alive unless ``answers`` names its result (a
+    SignalResult, or an exception to raise)."""
+    from unittest.mock import AsyncMock
+
+    from genesis.guardian import health_signals
+
+    mocks = {}
+    for name in _NAMES:
+        got = answers.get(name, SignalResult(name, True, 1.0, "ok", "t"))
+        mock = AsyncMock(side_effect=got) if isinstance(got, BaseException) else AsyncMock(
+            return_value=got
+        )
+        monkeypatch.setattr(health_signals, f"probe_{name}", mock)
+        mocks[name] = mock
+    return mocks
+
+
+def _down(*names: str) -> HealthSnapshot:
+    return HealthSnapshot(signals={
+        n: SignalResult(n, n not in names, 1.0, "down" if n in names else "ok", "t")
+        for n in _NAMES + tuple(n for n in names if n not in _NAMES)
+    })
+
+
+async def test_the_probe_registry_names_every_probe_collect_all_signals_runs(monkeypatch):
+    """The re-read maps a SignalResult's name back to its probe: every name the
+    collection stamps has one (drift guard)."""
+    from genesis.guardian import health_signals
+
+    _probes(monkeypatch)
+    monkeypatch.setattr(health_signals, "check_pause_state", AsyncMock(return_value=PauseState(False)))
+    for check in ("tick_regularity", "memory_pressure", "tmp_usage", "restart_count",
+                  "error_spike", "io_pressure", "health_api_depth"):
+        monkeypatch.setattr(health_signals, f"check_{check}", AsyncMock(
+            return_value=SuspiciousResult(check, True, "ok", "t")))
+    snapshot = await collect_all_signals(GuardianConfig())
+    assert set(snapshot.signals) == set(health_signals._PROBES)
+    # each entry resolves to its probe: a renamed probe would raise, not keep its failure
+    assert all(callable(getattr(health_signals, fn, None)) for fn in health_signals._PROBES.values())
+
+
+async def test_each_real_probe_stamps_the_name_the_registry_reads_it_by(monkeypatch):
+    """The real probes, their I/O failing (no mock of their results): each
+    SignalResult's name is its registry key, so a probe renamed without the
+    registry would fail here, not keep its failure on every re-read
+    (CodeRabbit 4765735090)."""
+    from unittest.mock import AsyncMock
+
+    from genesis.guardian import health_signals
+
+    monkeypatch.setattr(health_signals, "_run_subprocess", AsyncMock(return_value=(1, "", "no")))
+    monkeypatch.setattr(health_signals, "_http_get_async", AsyncMock(return_value=(500, "")))
+    config = GuardianConfig()
+    config.container_ip = "192.0.2.1"  # RFC 5737: no address detection
+    config.container_name = "no-such-container-for-this-test"
+    for key, fn in health_signals._PROBES.items():
+        result = await getattr(health_signals, fn)(config)
+        assert result.name == key, (fn, result.name)
+
+
+async def test_reread_failed_reads_only_the_failed_probes_again(monkeypatch):
+    from genesis.guardian.health_signals import reread_failed
+
+    mocks = _probes(monkeypatch)
+    snapshot = _down("heartbeat_canary")
+    got = await reread_failed(GuardianConfig(), snapshot)
+    assert got is snapshot and snapshot.all_alive
+    assert snapshot.signals["heartbeat_canary"].detail == "ok"
+    mocks["heartbeat_canary"].assert_awaited_once()
+    assert all(not m.await_count for n, m in mocks.items() if n != "heartbeat_canary")
+
+
+@pytest.mark.parametrize("case", ["still_down", "raises", "unmapped"])
+async def test_reread_failed_keeps_a_failure_it_cannot_clear(monkeypatch, caplog, case):
+    """A probe still down replaces the old failure with its fresh one; a re-read
+    that raises, or a name with no probe, keeps the failure (never alive)."""
+    from genesis.guardian.health_signals import reread_failed
+
+    answer = {
+        "still_down": SignalResult("heartbeat_canary", False, 1.0, "still down", "t"),
+        "raises": RuntimeError("no address"),
+    }.get(case)
+    mocks = _probes(monkeypatch, **({"heartbeat_canary": answer} if answer else {}))
+    name = "mystery" if case == "unmapped" else "heartbeat_canary"
+    snapshot = _down(name)
+    await reread_failed(GuardianConfig(), snapshot)
+    assert not snapshot.all_alive
+    assert snapshot.signals[name].detail == ("still down" if case == "still_down" else "down")
+    if case == "unmapped":
+        assert all(not m.await_count for m in mocks.values())
+    if case != "still_down":
+        assert any(name in r.getMessage() for r in caplog.records), caplog.text
+
+
+async def test_reread_failed_lets_a_cancel_through(monkeypatch):
+    import asyncio
+
+    from genesis.guardian import health_signals
+
+    started = asyncio.Event()
+
+    async def hangs(_config):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(health_signals, "probe_heartbeat_canary", hangs)
+    task = asyncio.create_task(health_signals.reread_failed(GuardianConfig(), _down("heartbeat_canary")))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

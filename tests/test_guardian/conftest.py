@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -22,6 +23,40 @@ def _deletion_window_any(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_incus_holder(monkeypatch):
+    """live_drop.hold starts `incus exec` into the container; no test runs
+    incus. Its client here is a local holder that takes no lock (update.lock
+    reads free to the hold); test_live_drop_hold.py drives the real resolver."""
+    from genesis.guardian import live_drop
+
+    async def _local(*_args, **kw):
+        return await asyncio.create_subprocess_exec(
+            "sh", "-c", "echo GENESIS_HOLD; exec head -c 1 >/dev/null", **kw
+        )
+
+    monkeypatch.setattr(live_drop, "_spawn", _local, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reread_still_fails(monkeypatch):
+    """The last-moment check reads its failed probes again (#5182); suites that
+    hand it a snapshot read Genesis as still down and not paused, and no test
+    runs a real probe or pause read. Tests of the re-read set them back."""
+    from genesis.guardian import check
+
+    async def _same(_config, snapshot):
+        return snapshot
+
+    async def _not_paused(_config):
+        from genesis.guardian.health_signals import PauseState
+
+        return PauseState(paused=False)
+
+    monkeypatch.setattr(check, "reread_failed", _same)
+    monkeypatch.setattr(check, "check_pause_state", _not_paused)  # its stand-down re-check
+
+
+@pytest.fixture(autouse=True)
 def _cc_canary_stubbed(request, monkeypatch):
     """run_check runs the recovery-brain auth canary on a healthy tick, and the
     canary makes one real `claude -p` call. Suites that drive run_check are not
@@ -35,7 +70,8 @@ def _cc_canary_stubbed(request, monkeypatch):
     from genesis.guardian import cc_canary
 
     async def _ok(_config, _engine):
-        return "ok", "ok (stubbed by tests/test_guardian/conftest.py)"
+        # (status, reason, binary): no binary resolved, as when cc.path is absent.
+        return "ok", "ok (stubbed by tests/test_guardian/conftest.py)", None
 
     # run_check swallows canary exceptions, so a stub that no longer fits
     # _run_once's contract would fail quietly. Record what each run saved

@@ -20,7 +20,10 @@ from . import (
 from .evidence import Incomplete, canonical, digest, load_json
 
 PROTOCOL = "judge_screen_v1"
+CONTRACT_PROTOCOL = "judge_screen_v2"
+HOLDOUT_OFFSETS = (5, 10, 15, 20)
 PROBE_PROTOCOL = "judge_screen_gateway_probe_v1"
+PROBE_CONTINUATION = "judge_screen_gateway_probe_v2"
 PROBE_MESSAGE = 'Return just {"relevance":0.75} for this synthetic endpoint identity check.'
 CANDIDATES = {
     "qwen/qwen3.8-flash": "alibaba/us-east-1",
@@ -36,10 +39,24 @@ KEYS = {"version", "protocol", "source", "root", "sample_sha256", "admission_sha
         "price_evidence", "receipt_evidence", "probe_authority", "financial_promise"}
 
 
+def valid_authority(refs, fields):
+    return (isinstance(refs, dict) and set(refs) == fields
+            and all(isinstance(ref, dict) and set(ref) == {"path", "sha256"} for ref in refs.values()))
+
+
 def configuration(plan):
-    if (not isinstance(plan, dict) or set(plan) != KEYS
-            or type(plan["version"]) is not int or plan["version"] != 1
-            or plan["protocol"] != PROTOCOL
+    if not isinstance(plan, dict) or type(plan.get("version")) is not int:
+        raise Incomplete("invalid or stale judge screen plan")
+    if plan["version"] == 2:
+        required, protocol = KEYS | {"prior_screen", "holdout_offset"}, CONTRACT_PROTOCOL
+        authority = plan.get("prior_screen")
+        offset = plan.get("holdout_offset")
+        if (type(offset) is not int or offset not in HOLDOUT_OFFSETS
+                or not valid_authority(authority, {"plan", "decision", "owner"})):
+            raise Incomplete("invalid judge screen holdout or prior-screen authority")
+    else:
+        required, protocol = KEYS, PROTOCOL
+    if (set(plan) != required or plan["version"] not in (1, 2) or plan["protocol"] != protocol
             or type(plan["max_new_attempts"]) is not int or plan["max_new_attempts"] != MAX_NEW_ATTEMPTS
             or plan["financial_promise"] != "operating_budget_with_overrun_risk"
             or plan["source"] != study_report.source_identity()
@@ -55,10 +72,9 @@ def configuration(plan):
         raise Incomplete("invalid judge screen receipt evidence census")
     authority = plan["probe_authority"]
     if bool(plan["receipt_evidence"]) != (authority is not None) or (
-        authority is not None and (not isinstance(authority, dict)
-            or set(authority) != {"plan", "decision"}
-            or any(not isinstance(ref, dict) or set(ref) != {"path", "sha256"}
-                   for ref in authority.values()))
+        authority is not None and not (
+            valid_authority(authority, {"plan", "decision"})
+            or valid_authority(authority, {"plan", "decision", "owner"}))
     ):
         raise Incomplete("invalid judge screen probe authority references")
     historical_refs = {canonical(ref) for ref in plan["histories"]}
@@ -92,11 +108,8 @@ def configuration(plan):
             )
         ):
             raise Incomplete("judge screen provider or effective settings changed")
-        if selected is pinned and (
-            not all(isinstance(identity.get(k), str) and identity[k].strip()
-                    for k in ("backend_model", "receipt_model", "receipt_provider"))
-            or pinned.frozen_receipt_policy(identity) != "single"
-        ):
+        if selected is pinned and not all(isinstance(identity.get(k), str) and identity[k].strip()
+                                         for k in ("backend_model", "receipt_model", "receipt_provider")):
             raise Incomplete("judge screen requires exact gateway receipt evidence")
         params[alias] = settings
         keys.setdefault(selected.NAMESPACE, set()).add(identity["credential_fingerprint"])
@@ -160,15 +173,26 @@ def rates(alias, binding, frozen):
     return in_rate, out_rate
 
 
-def verify_probe_plan(plan, pricing):
-    aliases = set(CANDIDATES) - {native_expense.PRO}
-    if (not isinstance(plan, dict) or set(plan) != {
-        "version", "protocol", "max_new_attempts", "combined_allowance", "probes", "source", "price_evidence"
-    } or type(plan["version"]) is not int or plan["version"] != 1
-            or plan["protocol"] != PROBE_PROTOCOL
-            or type(plan["max_new_attempts"]) is not int or plan["max_new_attempts"] != len(aliases)
-            or not isinstance(plan["probes"], dict) or set(plan["probes"]) != aliases):
+def _probe_policy(plan):
+    if not isinstance(plan, dict):
         raise Incomplete("judge screen gateway probe plan invalid")
+    continuation = plan.get("protocol") == PROBE_CONTINUATION
+    version, protocol = (2, PROBE_CONTINUATION) if continuation else (1, PROBE_PROTOCOL)
+    fields = {"version", "protocol", "max_new_attempts", "combined_allowance", "probes", "source", "price_evidence"}
+    if continuation:
+        fields.add("prior")
+    aliases = set(CANDIDATES) - {native_expense.PRO}
+    count = len(aliases) - int(continuation)
+    if (set(plan) != fields or type(plan["version"]) is not int or plan["version"] != version
+            or plan["protocol"] != protocol or type(plan["max_new_attempts"]) is not int
+            or plan["max_new_attempts"] != count or not isinstance(plan["probes"], dict)
+            or not set(plan["probes"]) <= aliases or len(plan["probes"]) != count):
+        raise Incomplete("judge screen gateway probe plan invalid")
+    return "wait_404" if continuation else "single"
+
+
+def verify_probe_plan(plan, pricing):
+    policy = _probe_policy(plan)
     directories, charges = set(), []
     for alias, probe in plan["probes"].items():
         if not isinstance(probe, dict) or set(probe) != {"directory", "manifest"}:
@@ -187,6 +211,10 @@ def verify_probe_plan(plan, pricing):
         directories.add(directory)
         charge = accounting.currency(attempts[0]["max_charge"])
         binding = manifest["binding"]["transports"][alias]
+        if (pinned.frozen_credential_mode(binding) != "shared_existing"
+                or pinned.frozen_receipt_policy(binding) != policy
+                or pinned.frozen_receipt_policy(attempts[0]) != policy):
+            raise Incomplete("judge screen probe requires exact shared-key receipt binding")
         expected = allocation(alias, messages, 150, rates(alias, binding, pricing))
         if charge != expected or charge != accounting.currency(manifest["budget"]):
             raise Incomplete("judge screen gateway probe allocation invalid")
@@ -198,7 +226,7 @@ def verify_probe_plan(plan, pricing):
 
 def verify_probe_authority(plan, decision, pricing):
     verify_probe_plan(plan, pricing)
-    _verify_consent(plan, decision, PROBE_PROTOCOL, plan["max_new_attempts"])
+    _verify_consent(plan, decision, plan["protocol"], plan["max_new_attempts"])
 
 
 def _verify_probe_request(alias, manifest):
@@ -246,13 +274,14 @@ def verify_gateway_evidence(alias, binding, history, plan, decision):
     probe_binding = state.manifest["binding"]["transports"][alias]
     dispatched = [e for e in history._lines if e["kind"] == "dispatch"]
     fingerprint = binding["credential_fingerprint"]
+    policy = "wait_404" if plan["protocol"] == PROBE_CONTINUATION else "single"
     if (pinned.model_identities(spec) != pinned.model_identities(binding)
             or spec["upstream"] != binding["params"]["upstream"]
             or spec["receipt_provider"] != binding["receipt_provider"]
             or spec["credential_fingerprint"] != fingerprint
             or probe_binding.get("credential_fingerprint") != fingerprint
             or pinned.frozen_credential_mode(probe_binding) != "shared_existing"
-            or pinned.frozen_receipt_policy(probe_binding) != "single"
+            or pinned.frozen_receipt_policy(probe_binding) != policy
             or probe_binding["params"]["relevance"] != binding["params"]["relevance"]
             or len(dispatched) != 1 or dispatched[0].get("credential_fingerprint") != fingerprint
             or observed.get("response_headers", {}).get("x-generation-id") != observed["generation_id"]):
@@ -271,7 +300,7 @@ def allocation(alias, messages, output_cap, prices):
 def manifests(plan, checked, cases, config, params, prices):
     from .accounting import reconstruct
 
-    cohort = screen.select(cases, checked)
+    cohort = screen.select(cases, checked, holdout_offset=plan.get("holdout_offset", 0))
     if (screen.sample_digest(cohort) != plan["sample_sha256"]
             or digest(run.admission_identity(checked)) != plan["admission_sha256"]):
         raise Incomplete("judge screen sample or shared admission changed")
@@ -298,7 +327,7 @@ def manifests(plan, checked, cases, config, params, prices):
         if ([(*[r.get(k) for k in fields], accounting.currency(r["max_charge"])) for r in attempts] != expected):
             raise Incomplete("judge screen coordinate, wire or allocation changed")
         manifest = {**original, "binding": {**original["binding"], "admission": {"plan": rendered},
-                    "study": {"kind": PROTOCOL, "plan_hash": digest(plan), "alias": alias}}}
+                    "study": {"kind": plan["protocol"], "plan_hash": digest(plan), "alias": alias}}}
         state = reconstruct([{"kind": "manifest", "manifest": manifest}])
         # Run exact attempt and binding guards for every arm before key access.
         pinned.PinnedRouter(SimpleNamespace(state=state), alias=alias, params=params[alias],
@@ -308,7 +337,7 @@ def manifests(plan, checked, cases, config, params, prices):
 
 
 def verify_consent(plan, consent):
-    _verify_consent(plan, consent, PROTOCOL, MAX_NEW_ATTEMPTS)
+    _verify_consent(plan, consent, plan["protocol"], MAX_NEW_ATTEMPTS)
 
 
 def _verify_consent(plan, consent, protocol, max_attempts):

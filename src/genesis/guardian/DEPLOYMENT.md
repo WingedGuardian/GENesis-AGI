@@ -39,7 +39,9 @@ for container modules (genesis.db, genesis.observability) so the host
 never needs them.
 
 - `watchdog.py` — monitors Guardian heartbeat, triggers SSH recovery if stale
-- `remote.py` — SSH interface to host (6 whitelisted commands via gateway)
+- `remote.py` — SSH interface to host (whitelisted gateway commands); run as
+  `python -m genesis.guardian.remote canary-status|status|version` it prints one
+  read-only verb's JSON (canary-status adds a `fresh:` line)
 - `findings_ingest.py` — reads Guardian diagnosis results, creates observations + events
 
 ## BOTH SIDES (different functions for each deployment)

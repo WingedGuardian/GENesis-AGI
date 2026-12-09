@@ -996,7 +996,8 @@ async def provision_grow(
     """Grow this VM's or container's capacity — approval-gated.
 
     The container-owned approval path (used while Genesis is up): sends an
-    APPROVE/DENY request to your own channel and, only on APPROVE, executes
+    Approve/Reject button request to the Approvals topic and, only on a tapped
+    Approve, executes
     host-side via the guardian gateway (which re-checks the due-diligence gate).
     Disabled or unconfigured installs return a clean error and never mutate.
 
@@ -1032,7 +1033,8 @@ async def provision_vzdump(
 ) -> dict:
     """Take a hypervisor backup (vzdump) of the host VM — approval-gated.
 
-    Sends an APPROVE/DENY request to your own channel; only on APPROVE starts
+    Sends an Approve/Reject button request to the Approvals topic; only on a
+    tapped Approve starts
     the backup, then RETURNS IMMEDIATELY with the task handle (a full-VM dump
     runs for tens of minutes+). A background task polls it to completion and
     messages the outcome; old backups rotate automatically once the new one
@@ -1055,6 +1057,38 @@ async def provision_vzdump(
 
     return await vzdump_via_pipeline(
         _pipeline, timeout_s=float(timeout_seconds), wall_s=float(wall_seconds),
+    )
+
+
+@mcp.tool()
+async def provision_disk_io_limits(
+    disk: str,
+    limits: str,
+    timeout_seconds: int = 1800,
+) -> dict:
+    """Set IO limits on one of this VM's Proxmox disks — approval-gated.
+
+    ``limits`` is ``key=value[,key=value]`` with Proxmox's per-disk keys (iops*,
+    mbps*, *_max_length; not the deprecated bps/bps_rd/bps_wr). Only the named
+    keys change; the disk's other limits are kept. Sends an Approve/Reject button
+    request showing the disk's limits before and after; only on a tapped Approve
+    does the
+    guardian set them once and re-read. The outcome is applied, pending (at
+    the next VM restart), failed (nothing changed), unverified (check the disk)
+    or refused (nothing sent). One disk per approval; reversible in the GUI.
+    """
+    if not _pipeline:
+        # Standalone MCP subprocess → bridge to genesis-server (owner-approval
+        # is enforced there). Grace covers pickup + the host verb (timeout 600).
+        return await _server_rpc(
+            "/api/genesis/provision/disk_limits",
+            {"disk": disk, "limits": limits, "timeout_seconds": timeout_seconds},
+            read_timeout_s=float(timeout_seconds) + 720.0,
+        )
+    from genesis.outreach.rpc import disk_limits_via_pipeline
+
+    return await disk_limits_via_pipeline(
+        _pipeline, disk=disk, limits=limits, timeout_s=float(timeout_seconds),
     )
 
 

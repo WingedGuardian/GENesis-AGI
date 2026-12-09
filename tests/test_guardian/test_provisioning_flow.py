@@ -31,11 +31,20 @@ class FakeChannel(TelegramAlertChannel):
     def __init__(self, replies):
         super().__init__(bot_token="x", chat_id="y")
         self.sent: list[str] = []
+        self.gates: list[str] = []
+        self.closed: list[int] = []
         self._replies = list(replies)
 
     async def send_text(self, text):
         self.sent.append(text)
         return 111
+
+    async def send_gate(self, text):
+        self.gates.append(text)
+        return await self.send_text(text)
+
+    async def close_gate(self, gate_message_id):
+        self.closed.append(gate_message_id)
 
     async def poll_for_keyword(self, gate_msg_id, keywords, timeout_s=25):
         return self._replies.pop(0) if self._replies else None
@@ -156,6 +165,8 @@ async def test_deny_no_mutation(tmp_path):
     assert res["stage"] == "denied"
     assert adapter.grow_disk_calls == 0
     assert ch.sent, "proposal was sent"
+    assert len(ch.gates) == 1 and "Tap Approve" in ch.gates[0]  # with buttons
+    assert ch.closed == [111]  # buttons dropped once answered
 
 
 async def test_timeout_no_mutation(tmp_path):
@@ -165,6 +176,7 @@ async def test_timeout_no_mutation(tmp_path):
     res = await run_provisioning_flow(_cfg(approval_timeout_s=0), _disk_req(), adapter, disp, ProvisioningLedger(tmp_path))
     assert res["stage"] == "timeout"
     assert adapter.grow_disk_calls == 0
+    assert ch.closed == [111]  # buttons dropped when the wait times out
 
 
 # ── approve happy path ─────────────────────────────────────────────────────

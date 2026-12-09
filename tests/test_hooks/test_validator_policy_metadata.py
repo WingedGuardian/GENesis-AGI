@@ -107,6 +107,7 @@ def test_default_segment_shape_and_values_are_unchanged_by_policy_scan(parser, c
         assert set(asdict(segment)) == {
             'exe', 'argv', 'override', 'raw', 'depth', 'redirects', 'verb_unresolved',
             'locale_program', 'locale_script',  # ordinary-view facts, like verb_unresolved; not policy ones
+            'carried_by', 'dropped',  # launcher payload facts (#2997); defaults on these commands
         }
 
 

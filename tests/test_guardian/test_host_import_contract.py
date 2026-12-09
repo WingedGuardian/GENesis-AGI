@@ -57,6 +57,7 @@ _HOST_MODULES = (
     "genesis.guardian.cc_canary",          # lazily imported by check each tick
     "genesis.guardian.deletion_window",    # check + relief; resolves genesis.env lazily
     "genesis.guardian.provisioning.flow",
+    "genesis.guardian.provisioning.disk_limits",  # flow, proxmox and gate
     "genesis.guardian.provisioning.ledger",
     "genesis.guardian.provisioning.expand",
     "genesis.guardian.repo_bundle",

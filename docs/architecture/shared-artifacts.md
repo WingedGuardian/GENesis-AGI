@@ -46,6 +46,7 @@ readers:
   - src/genesis/cc/login_health.py
   - src/genesis/cc/login_gate.py
   - src/genesis/guardian/diagnosis.py
+  - src/genesis/guardian/cc_canary.py
   - src/genesis/onboarding/floor.py
   - scripts/guardian-gateway.sh
   - scripts/cc-slot.sh
@@ -60,8 +61,12 @@ allowlist:
   invoker's fallback exclusions (fail-closed lever, competing-auth, stale-token).
 - `guardian/diagnosis.py` — injects it into the host Guardian recovery brain when
   the host's own login is dead (transitive, via the loader).
+- `guardian/cc_canary.py` — records whether the synced host copy exists when the
+  auth canary runs (an existence check only, never a read), so `canary-status`
+  can treat a token removed after a passing run as a change.
 - `onboarding/floor.py` — reads it as an auth-present signal at bootstrap.
-- `scripts/guardian-gateway.sh` — references the synced host copy.
+- `scripts/guardian-gateway.sh` — references the synced host copy (the
+  `canary-status` verb stats it for its change time and presence, never reads it).
 - `scripts/cc-slot.sh` — on interactive slot CREATE, decides via
   `genesis.cc.login_gate` (a faithful mirror of the invoker's fallback contract:
   fail-closed lever, competing-auth/peer-route exclusion, stale-token exclusion),

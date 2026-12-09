@@ -427,6 +427,10 @@ class ProvisioningConfig:
     # Backups have their own weekly cap — they never consume the grow budget
     # (and a runaway backup loop can fill a datastore just as surely as grows).
     max_backups_per_week: int = 2
+    # Disk IO limit sets (#5161) are their own class too. Reversible, but each
+    # is one PUT on the live VM config; 6 covers two disks plus corrections
+    # (spec A AM-1).
+    max_disk_limit_sets_per_week: int = 6
     # Space check: refuse a vzdump unless the backup storage has at least
     # (sum of VM disk allocation × this multiplier) free. 1.0 = incompressible
     # worst case; zstd normally does far better.
@@ -793,12 +797,17 @@ def _finalize(config: GuardianConfig) -> GuardianConfig:
     return config
 
 
+def config_file_path() -> Path:
+    """The guardian.yaml this process loads: ``GUARDIAN_CONFIG``, else the default."""
+    return Path(os.environ.get("GUARDIAN_CONFIG", str(_DEFAULT_CONFIG_PATH)))
+
+
 def load_config(path: Path | None = None) -> GuardianConfig:
     """Load Guardian config from YAML with env var overrides.
 
     Returns sensible defaults if the config file is missing.
     """
-    config_path = path or Path(os.environ.get("GUARDIAN_CONFIG", str(_DEFAULT_CONFIG_PATH)))
+    config_path = path or config_file_path()
 
     if not config_path.exists():
         logger.info("Guardian config not found at %s, using defaults", config_path)

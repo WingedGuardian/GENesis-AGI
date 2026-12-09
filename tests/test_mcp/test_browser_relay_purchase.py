@@ -236,6 +236,16 @@ def test_the_flag_is_read_from_the_environment_and_cleared_for_a_shared_service(
     assert cc._LOST_SCOPE_CALLER.owner_relay is True
 
 
+def test_the_relay_peer_is_read_from_the_environment_and_cleared_for_a_shared_service(
+    monkeypatch,
+):
+    monkeypatch.setenv(cc.RELAY_PEER_ENV, "muse")
+    assert cc.caller_context_from_env().relay_peer == "muse"
+    monkeypatch.setenv(cc.RELAY_PEER_ENV, "")
+    assert cc.caller_context_from_env().relay_peer is None
+    assert cc.RELAY_PEER_ENV in cc.IDENTITY_ENV_VARS
+
+
 def _managed(**changes):
     return DirectSessionRequest(
         prompt="p",
@@ -258,6 +268,25 @@ def test_owner_relay_is_validated_and_kept_out_of_the_default_fingerprint():
             replace(plain, **bad) if "managed" not in bad else DirectSessionRequest(
                 prompt="p", owner_relay=True
             )
+
+
+def test_relay_peer_needs_owner_relay_and_a_peer_identifier():
+    plain = _managed()
+    assert fingerprint(plain) == fingerprint(replace(plain, relay_peer=None))
+    relayed = replace(plain, owner_relay=True, relay_peer="muse")
+    assert fingerprint(relayed) != fingerprint(replace(plain, owner_relay=True))
+    with pytest.raises(ValueError):
+        replace(plain, relay_peer="muse")  # no owner_relay
+    with pytest.raises(ValueError):
+        replace(plain, owner_relay=True, relay_peer="Muse!")
+
+
+def test_a_relayed_invocation_carries_the_relay_peer():
+    from tests.test_cc.test_direct_session_profiles import _make_runner
+
+    runner = _make_runner()
+    relayed = runner._build_invocation(_managed(owner_relay=True, relay_peer="muse"), "s")
+    assert relayed.env_overrides == {cc.OWNER_RELAY_ENV: "1", cc.RELAY_PEER_ENV: "muse"}
 
 
 def test_only_a_relayed_request_sets_the_flag_on_its_invocation():
@@ -579,7 +608,7 @@ def test_the_click_fallbacks_stay_on_and_the_key_fallback_is_checked():
 
     source = inspect.getsource(browser._stealth_click)
     assert "if _relayed():" not in source
-    assert "if await _relay_key_refusal(page, key):" in source
+    assert "refused = await _relay_key_refusal(page, key, action=\"click\")" in source
     assert "if await _click_in_shadow_dom(page, selector):" in source
 
 

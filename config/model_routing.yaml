@@ -326,9 +326,8 @@ providers:
   # other NIM models answered on the same key in 0.4-38 s. Of 50 chat
   # models NVIDIA's /v1/models lists, 6 answered, 4 hung and 38 returned 404
   # "Function ... Not found for account" (a per-account entitlement), so
-  # listing proves nothing. The same model is served by DeepSeek's own API
-  # (deepseek-flash) and OpenRouter (openrouter-deepseek-flash). Kept so a
-  # chain can return to it once NVIDIA serves it to this account.
+  # listing proves nothing. NVIDIA later deprecated this endpoint. Keep the
+  # alias for existing overlays. Shipped chains use the Flash routes below.
   nvidia-nim-deepseek:
     type: nvidia_nim
     model: deepseek-ai/deepseek-v4.1-flash
@@ -378,17 +377,20 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # Deliberately PINNED, not '~deepseek/deepseek-flash-latest': this route is in
-  # the eval `judge` chain, whose longitudinal baseline must not move silently,
-  # and eval qualification (eval/qualification/pinned.py) freezes the route's
-  # model id and rejects any response from a different one.
+  # Pin 1017 to align with DeepSeek's native Flash alias. The previous
+  # OpenRouter slug selects the September 10 snapshot. Keep judge revision
+  # changes explicit so the qualification baseline cannot drift silently.
   openrouter-deepseek-flash:
     type: openrouter
-    model: deepseek/deepseek-v4.1-flash
+    model: deepseek/deepseek-v4.1-flash-1017
     profile: deepseek-v4.1-flash
     free: false
     rpm_limit: 20
     open_duration_s: 120
+    params:
+      extra_body:
+        provider:
+          ignore: [deepinfra]  # DeepInfra is reserved for embeddings.
   # The frontier GPT lane: hard reasoning where correctness outweighs cost.
   openrouter-gpt-max:
     type: openrouter
@@ -407,9 +409,9 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # DeepSeek's own API. `deepseek-flash` IS DeepSeek-V4.1-Flash (DeepSeek's
-  # pricing page, read 2026-10-07; the legacy deepseek-v4-flash name is served
-  # by it too). Answered in 0.8 s on 2026-10-07. Price (pricing page, same day):
+  # DeepSeek's own API. `deepseek-flash` resolves to DeepSeek-V4.1-Flash-1017
+  # (DeepSeek's pricing page, read 2026-12-01). The native Flash route
+  # answered in 0.8 s on 2026-10-07. Published uncached price:
   # $0.30 in / $1.20 out per MTok, half that off-peak; litellm records the full
   # rate, so off-peak spend reads up to 2x high. Measured against the OpenRouter
   # rung: openrouter-deepseek-flash recorded $2.19 for 5.59 M in / 1.21 M out over
@@ -857,6 +859,24 @@ call_sites:
     - gemini-free
     default_paid: true
     description: Post-execution retrospective learning extraction
+  # Learned-rules capture (learning/corrections.py): one batched call per memory
+  # extraction cycle judges the owner's typed turns for corrections (scope, rule,
+  # verbatim quote). It sends owner turns from the same transcripts that
+  # 9_fact_extraction sends to API providers. Workhorse tier first (quality over
+  # cost): a wrong rule costs more than the call.
+  correction_classify:
+    chain:
+    - glm
+    - openrouter-sonnet
+    - deepseek-flash
+    - openrouter-deepseek-flash
+    - mistral-large-free
+    - gemini-free
+    default_paid: true
+    retry_profile: background
+    dispatch: api
+    description: Classify the owner's typed turns as corrections and draft scoped
+      learned rules (validated in code before storing)
   44_task_premortem:
     chain:
     - deepseek-flash
@@ -1152,6 +1172,43 @@ call_sites:
       chain BY DESIGN (no API fallback; a failed run re-covers its window
       next boundary); the detached worker spawns CC directly and reports via
       record_last_run_detached. Registered for neural-monitor visibility.
+  # /resume done-marker classifier (cc/resume_marker/judges.py). Headless Claude
+  # Code, never an API provider: session excerpts go only to Anthropic, via the
+  # subscription (owner ruling 2026-12-02). Empty chain BY DESIGN, the
+  # repo_pulse / ambient_arbiter shape: no API fallback, the router never
+  # dispatches these sites, and a failed call only means the session is not
+  # marked this run. Model PINNED in judges.py (CC aliases sonnet / opus).
+  resume_done_judge_a:
+    chain: []
+    dispatch: cli
+    cc_model: Sonnet
+    never_pays: true
+    description: >-
+      /resume done-marker judge A (headless CC, `sonnet` alias): reads an idle
+      interactive session (last 6 turns, mission, ledger) and answers DONE /
+      NOT_DONE / ABSTAIN with a confidence. A session is marked only if judge A
+      and judge B both say DONE with high confidence and the auditor confirms.
+      Session excerpts go only to Anthropic. Prompt: RESUME_JUDGE_A.md.
+  resume_done_judge_b:
+    chain: []
+    dispatch: cli
+    cc_model: Sonnet
+    never_pays: true
+    description: >-
+      /resume done-marker judge B (headless CC, `sonnet` alias): the same session
+      as judge A, framed as "who is this session waiting on: itself, the owner,
+      or nobody?". Session excerpts go only to Anthropic. Prompt:
+      RESUME_JUDGE_B.md.
+  resume_done_auditor:
+    chain: []
+    dispatch: cli
+    cc_model: Opus
+    never_pays: true
+    description: >-
+      /resume done-marker auditor (headless CC, `opus` alias): runs only when both
+      judges say DONE/high, reads a wider excerpt (last 12 turns) and refutes by
+      default. Only CONFIRM lets a session be marked. Session excerpts go only to
+      Anthropic. Prompt: RESUME_AUDITOR.md.
 retry:
   # max_total_s: aggregate wall-clock ceiling (seconds) across a single
   # route_call's retries x chain length. A safety net against pathological

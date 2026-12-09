@@ -39,6 +39,8 @@ from __future__ import annotations
 import json
 import re
 import sys
+import traceback
+from collections.abc import Callable
 from typing import Any
 
 #: The measured harness threshold. Output STRICTLY ABOVE this is persisted.
@@ -311,8 +313,13 @@ class BoundedStdout:
         return max(0, (self._budget - self._reserve) - self._emitted)
 
     # ── writing ────────────────────────────────────────────────────────
-    def fits(self, text: str, *, reserve: int = 0) -> bool:
+    def fits(self, text: str, *, divider: str | None = None, reserve: int = 0) -> bool:
         """Would ``text`` (plus a divider and ``reserve``) stay inside budget?
+
+        ``divider`` is the text written ahead of ``text`` (``""`` for none);
+        left out, a standard divider is charged. :meth:`emit_or_degrade` asks
+        this method, so a caller choosing what to pass it sizes the text the
+        same way.
 
         ``reserve`` here is for output STILL TO COME that this writer does not
         know about (a pointer line for a later block). The closing-line reserve
@@ -330,7 +337,8 @@ class BoundedStdout:
         the exact inversion of what this method exists to prevent, since its
         whole job is to swap a doomed block for a pointer BEFORE the cut.
         """
-        return emit_cost(text) + _DIVIDER_COST + reserve <= self.room
+        div_cost = _DIVIDER_COST if divider is None else emit_cost(divider) if divider else 0
+        return emit_cost(text) + div_cost + reserve <= self.room
 
     def emit_or_degrade(
         self,
@@ -341,6 +349,7 @@ class BoundedStdout:
         pointer: str = "",
         notice: str = "",
         reserve: int = 0,
+        shorter: Callable[[Callable[[str], bool]], str | None] | None = None,
     ) -> str:
         """Emit ``text`` whole, or degrade it — the writer chooses, not the caller.
 
@@ -366,7 +375,14 @@ class BoundedStdout:
         :param reserve: room to hold back for output STILL TO COME that this
             writer does not know about. The constructor's closing-line reserve
             is already excluded from :attr:`room`; do not pass it again.
-        :returns: ``"full"``, ``"pointer"``, ``"truncated"``, ``"notice-only"``
+        :param shorter: asked first when ``text`` does not fit: given this
+            writer's own fits test, it returns a shorter text that says what
+            it left out (or None to keep ``text``). The caller decides WHAT goes,
+            the writer what fits; a returned text that still does not fit
+            degrades like any other, and one that raises is ignored (its
+            traceback goes to stderr) so the text degrades as without it.
+        :returns: ``"full"``, ``"shortened"`` (``shorter``'s text, whole),
+            ``"pointer"``, ``"truncated"``, ``"notice-only"``
             (nothing of the text survived, but the notice naming the file and
             where to read it did) or ``"cut"`` — which branch was taken, so the
             caller can report it without re-deriving why.
@@ -377,7 +393,7 @@ class BoundedStdout:
         div_cost = emit_cost(divider) if divider else 0
 
         def _fits(s: str) -> bool:
-            return emit_cost(s) + div_cost + reserve <= self.room
+            return self.fits(s, divider=divider, reserve=reserve)
 
         def _write(s: str) -> None:
             if divider:
@@ -387,6 +403,18 @@ class BoundedStdout:
         if _fits(text):
             _write(text)
             return "full"
+        if shorter is not None:
+            try:
+                short = shorter(lambda s: _fits(printable(s)))
+            except Exception:
+                # The caller's choice failed: degrade the whole text as without one.
+                traceback.print_exc(file=sys.stderr)
+                short = None
+            if isinstance(short, str):  # anything else is no choice
+                text = printable(short)
+                if _fits(text):
+                    _write(text)
+                    return "shortened"
         if pointer and _fits(pointer):
             _write(pointer)
             return "pointer"

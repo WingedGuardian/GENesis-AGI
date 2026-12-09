@@ -1,4 +1,4 @@
-"""The genesis-health side of a card release: the vault service's release ops.
+"""The genesis-health side of a card release and a relayed-action approval: the vault ops.
 
 One JSON line out and one JSON line back per connection (``vault_service``'s
 protocol). The write side stays open until the reply arrives: the service
@@ -121,3 +121,58 @@ async def claim(nonce: str, secret: str) -> dict:
 
 async def cancel(nonce: str) -> dict:
     return await _ask({"op": "release_cancel", "nonce": nonce})
+
+
+# -- the relayed-action approval ops (payments/action.py) ------------------------
+
+
+async def request_action(
+    host: str,
+    page_title: str,
+    control_label: str,
+    action: str,
+    *,
+    focus: bool = False,
+    relay_peer: str | None = None,
+) -> dict:
+    """``{ok, nonce}`` (``attached`` on a repeat), ``{ok: False, error: "approval_pending",
+    pending: [action, host]}``, or ``{ok: False, error}`` (the service's fixed reason)."""
+    request = {
+        "op": "action_request",
+        "host": host,
+        "page_title": page_title,
+        "control_label": control_label,
+        "action": action,
+        "focus": focus,
+    }
+    if relay_peer is not None:
+        request["relay_peer"] = relay_peer
+    return await _ask(request)
+
+
+async def action_status(nonce: str) -> dict:
+    """``{ok, state, expires_in_s}``; state is pending, granted, consumed, denied,
+    cancelled, refused or expired."""
+    return await _ask({"op": "action_status", "nonce": nonce})
+
+
+async def consume_action(
+    nonce: str, host: str, control_label: str, action: str, *, focus: bool = False
+) -> dict:
+    """``{ok: True}`` once, only for what the tap showed; else ``{ok: False, error, state}``.
+    It writes an audit row, so it waits as long as a claim does."""
+    return await _ask(
+        {
+            "op": "action_consume",
+            "nonce": nonce,
+            "host": host,
+            "control_label": control_label,
+            "action": action,
+            "focus": focus,
+        },
+        _CLAIM_TIMEOUT_S,
+    )
+
+
+async def cancel_action(nonce: str) -> dict:
+    return await _ask({"op": "action_cancel", "nonce": nonce})

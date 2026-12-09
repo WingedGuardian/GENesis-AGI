@@ -30,7 +30,7 @@ def test_initial_owner_endpoint_refuses_missing_runner_lock_before_queue_or_prov
     command.extend(['{}', 'fast', '/synthetic/settings.json'])
     with snapshot.sealed() as capsule:
         result = subprocess.run(command, stdin=capsule, capture_output=True, timeout=30)
-    assert result.returncode == 75
+    assert result.returncode == 76  # Missing descriptor is an owner failure.
     assert b'initial owner refused: OSError' in result.stderr
     assert not (tmp_path / 'state').exists()
 

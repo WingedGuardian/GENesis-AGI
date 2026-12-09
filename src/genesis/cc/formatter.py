@@ -35,9 +35,12 @@ class ResponseFormatter:
         If a chunk boundary falls inside an open code block, backtrack to
         before the code block started and split there. If the code block
         itself exceeds max_len, force-split it (with balanced fences).
+        Raises ValueError if max_len is too small to make progress that way.
         """
         if len(text) <= max_len:
             return [text]
+        if max_len < 1:
+            raise ValueError(f"max_len must be positive, got {max_len}")
 
         chunks: list[str] = []
         remaining = text
@@ -71,7 +74,11 @@ class ResponseFormatter:
                     # Code block is too large; force-split and add a closing fence
                     end = max_len - 4  # leave room for the closing fence
                     end = next((pos for pos in fences if pos < end < pos + 3), end)
-                    if not _outside_fences(fences, end):
+                    in_block = not _outside_fences(fences, end)
+                    # a cut inside a block re-adds the opening fence line (4 chars), so it must take more than 4
+                    if end <= (4 if in_block else 0):
+                        raise ValueError(f"max_len={max_len} is too small to split a code block")
+                    if in_block:
                         chunks.append(remaining[:end] + "\n```")
                         remaining = "```\n" + remaining[end:]
                         continue

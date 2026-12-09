@@ -68,9 +68,32 @@ recorded source timestamp, never the downloaded ciphertext timestamp. The restor
 missing or rejected requested payloads as incomplete. An unfinished run retains
 its private selected workspace for retry.
 
+For verified-generation snapshots, the dated `COMPLETE` marker declares both
+`transcript-pool-format 2` and `transcript-pool-generation <id>` alongside
+`transcript-pool 1`. The authenticated `transcripts/manifest-v2.json.gpg`
+must match that generation, the selected date, and its original host namespace.
+Objects come from `Genesis/<host>/transcript-verified/<id>/objects`.
+The same bindings apply when the backup tree is copied to a different backend.
+The selected workspace stores its verified-format cache by generation.
+An unsupported declaration or mismatched manifest reports transcript recovery
+incomplete. Other selected components continue through their normal recovery.
+
 This reader delivery keeps capture on the existing format. New-format capture
 and persistent analytics settings recovery arrive in dependent changes.
+The standalone transcript capture helper accepts an absent directory for an
+explicitly selected project as an empty input. Other project inspection errors,
+symlinks, and non-directory entries report an incomplete capture. The required
+source root must exist as a directory.
+
 Reserved analytics dataset archives are reported unavailable until their
 settings-aware decoder is installed. For recovery runtime requirements and
 credential handling, see
 [recovery and portability](recovery-and-portability-workflow.md).
+
+## Historical snapshot retention
+
+Backup retains existing dated off-site snapshots while historical transcript
+coverage is being verified. An older date may hold the only backup of a
+transcript. Off-site storage can grow during this period. Successful core
+backups report zero pruned snapshots and report the complete snapshot count
+when the inventory scan succeeds within its time budget.

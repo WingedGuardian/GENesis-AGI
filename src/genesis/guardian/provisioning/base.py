@@ -10,6 +10,7 @@ provisioning bug ever taking the guardian down.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -72,6 +73,26 @@ class ProvisionResult:
     # (disk: bytes). Lets the flow detect an unverified-but-landed grow and
     # avoid stacking a second RELATIVE disk grow. None when not applicable.
     target_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class DiskLimitsResult:
+    """Outcome of setting one disk's IO limits (#5161, spec A A2).
+
+    ``outcome``: ``refused`` (no PUT was sent), ``applied`` (the in-force
+    config shows the values), ``pending`` (only ``/pending`` shows them: they
+    take effect at the next VM restart), ``failed`` (Proxmox applied nothing)
+    or ``unverified`` (the write may have landed; spec A AM-7, AM-10).
+    ``before``/``after`` are the disk's in-force limit maps.
+    """
+
+    outcome: str
+    disk: str
+    requested: dict[str, str] = field(default_factory=dict)
+    before: dict[str, str] | None = None
+    after: dict[str, str] | None = None
+    attempted: bool = False
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,6 +185,21 @@ class ProvisioningAdapter(ABC):
         """
         return BackupStatus(
             state="unknown", detail="backups not supported by this adapter",
+        )
+
+    async def set_vm_disk_limits(
+        self, disk: str, request: dict[str, str],
+        before_put: Callable[[dict[str, str]], None],
+    ) -> DiskLimitsResult:
+        """Set the named IO limit keys on one disk, keeping every other key.
+
+        ``before_put`` runs just before the one mutating call (the flow writes
+        its ledger row there); if it raises, nothing is sent and the outcome is
+        ``refused``. Default: not supported, refused, never raises.
+        """
+        return DiskLimitsResult(
+            outcome="refused", disk=disk, requested=dict(request),
+            error="disk IO limits not supported by this adapter",
         )
 
     async def prune_backups(self) -> tuple[bool, str]:
