@@ -56,6 +56,9 @@ _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     ),
     "recon": frozenset(),  # No additional secret reads beyond _MCP_VARS.
     "discord-bot": frozenset(),  # DISCORD_BOT_TOKEN is already in _MCP_VARS.
+    # mcp/ego_recall.py reads the database via _MCP_VARS. Its scope, GENESIS_EGO_SOURCE,
+    # comes from the session config and is deliberately not loadable from secrets.env.
+    "ego": frozenset(),
 }
 
 _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -64,6 +67,7 @@ _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
     "outreach": ("DISCORD_WEBHOOK_",),  # mcp/outreach_mcp.py via _discord_webhook_env
     "recon": (),  # No additional dynamic key families.
     "discord-bot": (),  # No additional dynamic key families.
+    "ego": (),  # No dynamic key families.
 }
 
 _STANDALONE_ROUTER_SERVERS = frozenset({"health", "memory", "outreach", "recon"})
@@ -719,15 +723,6 @@ def main(argv: list[str] | None = None) -> None:
         stream=sys.stderr,  # MCP uses stdout for protocol; logs go to stderr
     )
 
-    if args.server == "ego":
-        if not is_genesis_enabled():
-            _run_disabled_stub({"transport": "stdio"})
-            return
-        from genesis.mcp.ego_recall import mcp
-
-        mcp.run(transport="stdio")
-        return
-
     # Load infrastructure URLs and provider API keys from secrets.env.
     # MCP servers need these to reach Ollama, Qdrant, and embedding APIs.
     # Principle of least privilege: only load vars the MCP servers actually use.
@@ -832,6 +827,17 @@ def main(argv: list[str] | None = None) -> None:
         )
     except Exception:
         logger.warning("Could not install MCP environment read recorder", exc_info=True)
+
+    # The Ego recall server runs its own stdio app, after the secrets load (it
+    # reads GENESIS_DB_PATH) and the environment-read recorder, like every server.
+    if args.server == "ego":
+        if not is_genesis_enabled():
+            _run_disabled_stub({"transport": "stdio"})
+            return
+        from genesis.mcp.ego_recall import mcp
+
+        mcp.run(transport="stdio")
+        return
 
     if args.shared_service is not None:
         from genesis.env import genesis_home
