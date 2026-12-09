@@ -48,7 +48,7 @@ recording because each was invisible in a different way:
     every time a PR adding sites is open while main re-measures, and it is the
     merge -- not either parent -- that has to be measured. Found by the audit of
     that merge, not by the merge itself.
-Fixing 31 instances of a recurring pattern leaves nothing to stop instance 32.
+Fixing 30 instances of a recurring pattern leaves nothing to stop instance 31.
 This is the prose-to-gate move: the rule was "clean up your temp", carried by
 convention, and conventions are what reviewers find one instance of at a time.
 
@@ -89,8 +89,8 @@ EXCEPTION. The baseline key excludes the line number on purpose (line numbers
 churn on every unrelated edit above them), so a SECOND unprotected write added
 inside an already-baselined function, with the same temp name, collides with the
 existing row and passes silently. Verified: no duplicate dirty keys exist today,
-so the ledger is currently honest. But "instance 32 cannot arrive silently" is
-true only OUTSIDE the 31 functions already listed, and saying it unqualified was
+so the ledger is currently honest. But "instance 31 cannot arrive silently" is
+true only OUTSIDE the 30 functions already listed, and saying it unqualified was
 an overclaim. The baseline below is a
 DEBT LEDGER, not an exemption list: every entry is a known leak awaiting a fix,
 it is expected to shrink, and the guard reports entries that no longer match so
