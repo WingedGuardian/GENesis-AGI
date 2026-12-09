@@ -443,6 +443,7 @@ def test_retry_completes_rotation_when_secrets_write_precedes_escrow_failure(cli
     assert staged.read_text().splitlines(keepends=True)[0] == old
     third = client.post("/api/genesis/backup/config", json={"passphrase": "third-pass"})
     assert third.status_code == 409
+    assert third.get_json()["error"] == "Backup passphrase change is blocked by a running operation or unfinished rotation."
     retry = client.post("/api/genesis/backup/config", json={"passphrase": "new-pass"})
     assert retry.status_code == 200
     assert active.read_text() == new

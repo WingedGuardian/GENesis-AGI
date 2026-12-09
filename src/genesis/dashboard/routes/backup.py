@@ -922,8 +922,10 @@ def backup_config_set():
                     "The next backup will re-encrypt retained copies using the staged old "
                     "passphrase. Keep your previous passphrase for historical snapshots."
                 )
-        except RotationPending as exc:
-            return jsonify({"error": str(exc)}), 409
+        except RotationPending:
+            return jsonify({
+                "error": "Backup passphrase change is blocked by a running operation or unfinished rotation.",
+            }), 409
         except SecretsFileMissingError:
             logger.warning("Backup secrets update refused: the file does not exist")
             return jsonify({"error": _MISSING_FILE_MESSAGE}), 409
