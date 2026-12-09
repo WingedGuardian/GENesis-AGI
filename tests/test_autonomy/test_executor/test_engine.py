@@ -749,6 +749,40 @@ class TestStepExecution:
         blocker = json.loads(task["blockers"])
         assert "Need API key" in blocker["description"]
 
+    async def test_json_failed_step_blocks_without_workaround(
+        self, db, plan_file, mock_invoker, mock_decomposer, mock_reviewer,
+        mock_subprocess,
+    ):
+        """A model-reported failed step reaches the owner, not automatic recovery."""
+        mock_invoker.run = AsyncMock(
+            return_value=FakeCCOutput(
+                text='{"status": "failed", "result": "tests still fail"}',
+            ),
+        )
+        mock_decomposer.decompose = AsyncMock(return_value=[
+            {"idx": 0, "type": "research", "description": "Run checks", "complexity": "low", "dependencies": []},
+        ])
+        workaround = AsyncMock()
+        workaround.search = AsyncMock(
+            return_value=WorkaroundResult(found=True, approach="Try different approach"),
+        )
+
+        await _seed_task(db, plan_path=plan_file)
+        engine = _make_engine(
+            db, mock_invoker, mock_decomposer, mock_reviewer,
+            workaround_searcher=workaround,
+        )
+
+        result = await engine.execute("t-001")
+
+        assert result is False
+        assert mock_invoker.run.await_count == 1
+        workaround.search.assert_not_awaited()
+        task = await task_states.get_by_id(db, "t-001")
+        assert task["current_phase"] == "blocked"
+        blocker = json.loads(task["blockers"])
+        assert "Step reported failed" in blocker["description"]
+
 
 # ---------------------------------------------------------------------------
 # Public API
