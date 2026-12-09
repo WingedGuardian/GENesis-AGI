@@ -59,7 +59,7 @@ async def _mark_executed(db: aiosqlite.Connection, proposal: dict, response: str
     """Mark the proposal ``executed`` (best-effort) so it never lingers
     ``approved``."""
     with contextlib.suppress(Exception):
-        await ego_crud.execute_proposal(
+        await ego_crud.finish_claimed_proposal(
             db, proposal["id"], status="executed", user_response=response,
         )
 
@@ -86,6 +86,9 @@ async def handle_cognitive_variant_resolution(
     status_str = getattr(status, "value", status)
     if status_str != "approved":
         # Recommend-only: a declined / pending / failed proposal is left as-is.
+        return False
+
+    if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
         return False
 
     spec = _parse_expected_outputs(proposal.get("expected_outputs"))

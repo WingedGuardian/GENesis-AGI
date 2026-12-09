@@ -119,6 +119,9 @@ async def handle_goal_status_change_resolution(
         )
         return False
 
+    if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
+        return False
+
     try:
         ok = await goals_crud.update(db, goal_id, **fields)
     except Exception:
@@ -132,7 +135,7 @@ async def handle_goal_status_change_resolution(
     # linger as 'approved' (which would clutter the board AND let the sweep
     # try to dispatch it as a session). Mirrors the earn-back hook.
     with contextlib.suppress(Exception):
-        await ego_crud.execute_proposal(
+        await ego_crud.finish_claimed_proposal(
             db,
             proposal["id"],
             status="executed",

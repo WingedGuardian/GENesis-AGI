@@ -96,6 +96,8 @@ async def handle_cell_promotion_resolution(
         return False
 
     domain, verb, risk = cell
+    if not await ego_crud.claim_proposal_for_dispatch(db, proposal["id"]):
+        return False
     now = datetime.now(UTC).isoformat()
 
     # Domain refusal comes FIRST and reports differently: the staleness guard
@@ -110,7 +112,7 @@ async def handle_cell_promotion_resolution(
             cell_key,
         )
         with contextlib.suppress(Exception):
-            await ego_crud.execute_proposal(
+            await ego_crud.finish_claimed_proposal(
                 db,
                 proposal["id"],
                 status="executed",
@@ -126,25 +128,33 @@ async def handle_cell_promotion_resolution(
     # concurrent correction).  A correction landing between the proposal and the
     # approval demotes the cell + craters its re-earn posterior, so the evidence
     # the owner approved on no longer holds — don't promote.
-    current = await cg.get_cell(db, domain, verb, risk)
-    still_promotable = (
-        current is not None
-        and current["state"] == CellState.ASK.value
-        and current["successes"] >= cg.MIN_PROMOTE_N
-        and cg.cell_posterior(
-            current["successes"],
-            current["corrections"],
-            current["weighted_corrections"] or 0.0,
+    try:
+        current = await cg.get_cell(db, domain, verb, risk)
+        still_promotable = (
+            current is not None
+            and current["state"] == CellState.ASK.value
+            and current["successes"] >= cg.MIN_PROMOTE_N
+            and cg.cell_posterior(
+                current["successes"],
+                current["corrections"],
+                current["weighted_corrections"] or 0.0,
+            )
+            >= cg.PROMOTE_THRESHOLD
         )
-        >= cg.PROMOTE_THRESHOLD
-    )
+    except Exception:
+        with contextlib.suppress(Exception):
+            await ego_crud.finish_claimed_proposal(
+                db, proposal["id"], status="failed",
+                user_response="cell promotion failed: could not evaluate current evidence",
+            )
+        raise
     if not still_promotable:
         logger.info(
             "cell_promotion for %s skipped — no longer promotable (evidence changed)",
             cell_key,
         )
         with contextlib.suppress(Exception):
-            await ego_crud.execute_proposal(
+            await ego_crud.finish_claimed_proposal(
                 db,
                 proposal["id"],
                 status="executed",
@@ -179,7 +189,7 @@ async def handle_cell_promotion_resolution(
     # Mark executed regardless so the proposal doesn't linger as 'approved'
     # (which would clutter the board AND let the sweep dispatch it as a session).
     with contextlib.suppress(Exception):
-        await ego_crud.execute_proposal(
+        await ego_crud.finish_claimed_proposal(
             db,
             proposal["id"],
             status="executed",

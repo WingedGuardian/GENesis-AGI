@@ -4935,6 +4935,10 @@ verified: 242ea4a32 2026-11-30
   nothing on slowness/cancel) and SHADOW-FIRST behind `ws2_ledger.autonomy_feed`
   (off/shadow/live, default shadow, read live via `ledger/ws2_ledger_config.py`;
   live feeds the same seam #1119's `autonomy_events` windowed ledger consumes).
+  Approval-time proposal effects (reflection prompt, cell promotion, autonomy
+  earn-back and goal changes) atomically claim the approved row before applying.
+  Cancellation changes only approved rows. After a claim, the handler records
+  the outcome against that claim and repeated approvals cannot apply it again.
   **Calibration table LIVE (P3)**: `ledger/cells.py` recomputes
   `calibration_cells` + `calibration_cell_history` (migration 0069) at the end
   of every grading pass — Murphy decomposition + ECE per (domain, class,
