@@ -983,6 +983,49 @@ async def test_web_fallback_rechecks_authorization_after_lookup_changes(ref_db):
     search.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("checked", "skip_reason", "held_count"),
+    [
+        (None, "skipped_holdout_check_failed", 0),
+        (("authorized query", [None, None]), "skipped_all_held_out", 2),
+        (("authorized query", [None, "Scrubbed paragraph."]), None, 1),
+    ],
+)
+async def test_web_chunk_rerank_uses_latest_authorization_and_reports_holds(
+    ref_db, caplog, checked, skip_reason, held_count,
+):
+    from genesis.mcp.health import web_tools
+
+    query = "example query"
+    fetch_text = "First paragraph.\n\nSecond paragraph."
+    search = AsyncMock(return_value={"results": [{"url": "https://fixture.example/chunks"}]})
+    fetch = AsyncMock(return_value={"content": fetch_text})
+    prepare = AsyncMock(side_effect=[(query, []), checked])
+    reranker = MagicMock(rerank=AsyncMock(return_value=[]), close=AsyncMock())
+
+    with (
+        caplog.at_level("INFO", logger=corrective.__name__),
+        patch.object(web_tools, "_impl_web_search", search),
+        patch.object(web_tools, "_impl_web_fetch", fetch),
+        patch.object(corrective, "prepare_outbound", prepare),
+        patch("genesis.memory.reranker.VoyageReranker", return_value=reranker),
+    ):
+        out = await corrective._web_augment(query, db=ref_db)
+
+    assert out[0]["content"] == fetch_text
+    reranker.close.assert_awaited_once()
+    if skip_reason:
+        reranker.rerank.assert_not_awaited()
+        assert f"CRAG: web chunk rerank {skip_reason}" in caplog.messages
+    else:
+        reranker.rerank.assert_awaited_once()
+        assert reranker.rerank.await_args.args == (
+            "authorized query", [{"id": "1", "text": "Scrubbed paragraph."}],
+        )
+    if held_count:
+        assert f"CRAG: web chunk rerank held {held_count} of 2 items" in caplog.messages
+
+
 async def test_augment_without_a_web_query_skips_the_web():
     retriever = MagicMock()
     retriever.recall = AsyncMock(return_value=[])

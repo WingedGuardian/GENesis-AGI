@@ -403,16 +403,28 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
             snippet = ""
             score = 0.0
             reranked = []
-            try:
+            if reranker is not None:
                 # The generic fetch chain follows redirects and does not establish
                 # that the returned chunks qualify for the public-text exemption.
-                checked = await prepare_outbound(db, query, [{"content": c} for c in chunks]) if reranker else None
-                if checked is not None:
-                    docs = [{"id": str(i), "text": c} for i, c in enumerate(checked[1]) if c is not None]
-                    if docs:
-                        reranked = await reranker.rerank(query, docs, top_k=_WEB_TOP_CHUNKS)
-            except Exception:
-                reranked = []
+                try:
+                    checked = await prepare_outbound(db, query, [{"content": c} for c in chunks])
+                except Exception:
+                    checked = None
+                if checked is None:
+                    logger.info("CRAG: web chunk rerank skipped_holdout_check_failed")
+                else:
+                    checked_query, checked_chunks = checked
+                    docs = [{"id": str(i), "text": c} for i, c in enumerate(checked_chunks) if c is not None]
+                    held = len(chunks) - len(docs)
+                    if held:
+                        logger.info("CRAG: web chunk rerank held %d of %d items", held, len(chunks))
+                    if not docs:
+                        logger.info("CRAG: web chunk rerank skipped_all_held_out")
+                    else:
+                        try:
+                            reranked = await reranker.rerank(checked_query, docs, top_k=_WEB_TOP_CHUNKS)
+                        except Exception:
+                            reranked = []
             if reranked:
                 by_id = {d["id"]: chunks[int(d["id"])] for d in docs}
                 picked = [by_id[r["id"]] for r in reranked if r["id"] in by_id]

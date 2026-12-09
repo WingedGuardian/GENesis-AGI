@@ -172,9 +172,10 @@ Easy-to-forget mechanisms:
   Corrective recall grades within the first four slots and keeps earlier and
   later held occurrences. If deduplication or its cap would drop one, it
   returns the original results. Its web fallback uses the scrubbed query for
-  search and chunk rerank. It checks fetched chunks before sending because
-  the fetch chain can follow redirects. J-9 checks full available memory before
-  prompt truncation. An event with a query at the recording cap skips external
+  search and checks it again with the fetched chunks before chunk reranking.
+  The fetch chain can follow redirects. Chunk reranking sends the newly checked
+  query and eligible chunks and records failed checks and held chunks. J-9 checks
+  full available memory before prompt truncation. A query at the recording cap skips external
   scoring, while the batch still runs its local usage pass. Query embeddings
   use a separate path. Model qualification uses the exact request fingerprints
   of its separately approved reference corpus.
