@@ -93,14 +93,17 @@ def _fold_engine_substages(timings: dict[str, Any], engine_stats: dict[str, Any]
     mid-recall cancellation the completed stages are already present — this surfaces
     them (minus the ``_ms`` suffix) so the 503 log attributes the stall to a stage.
     """
+    # Counts BEFORE durations: the vector worker thread may still be writing,
+    # and it writes each duration before its count, so a count read here always
+    # has its duration in place by the time the duration is read.
+    for key in _RECALL_COUNT_KEYS:
+        if key in engine_stats:
+            timings[key] = engine_stats[key]
     for key in _RECALL_SUBSTAGE_KEYS:
         if key in engine_stats:
             timings[key.removesuffix("_ms")] = engine_stats[key]
     if "rerank_ms" in engine_stats:
         timings["rerank"] = engine_stats["rerank_ms"]
-    for key in _RECALL_COUNT_KEYS:
-        if key in engine_stats:
-            timings[key] = engine_stats[key]
 
 
 def _pressure_totals() -> dict[str, int] | None:

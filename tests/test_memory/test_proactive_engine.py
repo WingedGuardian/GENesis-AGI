@@ -933,3 +933,21 @@ def test_pressure_totals_read_this_containers_cgroup_only(monkeypatch):
 
     assert P._pressure_totals() == {"cpu_some": 1}
     assert seen == [{"cgroup_only": True}]
+
+
+def test_fold_reads_counts_before_durations():
+    """The vector worker writes a duration before its count; the fold must read
+    in the opposite order so a copied count always has its duration."""
+    reads: list[str] = []
+
+    class _Recording(dict):
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    stats = _Recording(vector_call_ms=3.0, vector_done=1, vector_started=1, graph_ms=2.0)
+    P._fold_engine_substages({}, stats)
+
+    counts = [i for i, k in enumerate(reads) if not k.endswith("_ms")]
+    durations = [i for i, k in enumerate(reads) if k.endswith("_ms")]
+    assert counts and durations and max(counts) < min(durations), reads
