@@ -230,3 +230,26 @@ async def test_the_tick_falls_back_when_there_is_no_runner(db, monkeypatch):
     await run_resume_tick(rt, now=NOW)
 
     assert recover.await_args.kwargs["live_session_ids"]() is None
+
+
+async def test_the_tick_closes_delivered_parks_before_it_reclaims(db, monkeypatch):
+    """A park whose retry completed is closed first, so the reclaim that follows
+    cannot send its work again."""
+    from unittest.mock import AsyncMock as _AM
+
+    _force(monkeypatch, "off")
+    order: list[str] = []
+    monkeypatch.setattr(
+        parks,
+        "close_delivered_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("close") or 0),
+    )
+    monkeypatch.setattr(
+        parks,
+        "recover_stale_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("reclaim") or 0),
+    )
+
+    await run_resume_tick(_rt(db), now=NOW)
+
+    assert order == ["close", "reclaim"]
