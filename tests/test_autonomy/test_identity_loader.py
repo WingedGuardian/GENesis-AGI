@@ -555,8 +555,8 @@ class TestBackwardCompat:
         path = loader._dir / "STEERING.md"
         path.write_text("# Changed\n\n---\nNew rule only\n", encoding="utf-8")
 
-        # Before reload, cache still has old content
-        assert "New rule only" not in loader.steering()
+        # Reads see the change before an explicit reload.
+        assert "New rule only" in loader.steering()
 
         # After reload, fresh content is picked up
         loader.reload()
