@@ -6742,7 +6742,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 81bbdb0a9 2026-11-08
+verified: 9665e4a35 2026-12-08
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -6813,7 +6813,9 @@ verified: 81bbdb0a9 2026-11-08
   budget. The push guard refuses a push, merge or PR create found in a payload
   rather than judging it as typed, refuses a dropped payload that names git or
   gh, and refuses a modelled launcher whose text spells a gated operation it
-  misread. A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
+  misread. It directs recognized low-level Git publishing operations to
+  `git push` in foreground and dispatched sessions (#5315).
+  A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
   shell, `--config-env` aliases, the launchers listed below) are tracked on
   #4561. Proven inert
   fragments retain narrow relief; complex valid heredoc forms can still be

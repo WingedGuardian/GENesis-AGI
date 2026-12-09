@@ -150,7 +150,8 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # plain push, so it returns False) and the carried and found-program refusals, which
 # fire only on launcher segments; the allowances themselves are unchanged. Recomputed
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
-PUBLISHING_GUARD_DIGEST = "8f47658a2636a56099d2470bf1a252875a2ef2b212315cee15c3fefa9ba51584"
+# Re-pinned for #5315: low-level publishing is refused before push allowances.
+PUBLISHING_GUARD_DIGEST = "c72781f9e3bea5ee722f5ed36af191eb2baf30a7b5fccc5a63d49cc9b6fae70f"
 
 
 def direct_publishing_allowance(request, guard):
