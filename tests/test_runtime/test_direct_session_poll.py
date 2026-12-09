@@ -386,3 +386,57 @@ async def test_recovery_survives_a_session_row_with_invalid_metadata(db):
     await db.commit()
     assert await dsq.recover_stale_claims(db) == 1
     assert (await dsq.get_by_id(db, qid))["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_the_resend_covers_a_cut_off_session_whose_claim_was_never_marked(db):
+    """A restart under 120 s after a failed dispatched write leaves the claim
+    'claimed'; the one-shot resend links it before reading the unsent results."""
+    import json as _json
+
+    sid = await _completed(db, mode="result")
+    cursor = await db.execute("SELECT id FROM direct_session_queue WHERE session_id = ?", (sid,))
+    qid = (await cursor.fetchone())[0]
+    await db.execute(
+        "UPDATE direct_session_queue SET status = 'claimed', session_id = NULL,"
+        " dispatched_at = NULL, claimed_at = ? WHERE id = ?",
+        ("2999-01-01T00:00:00+00:00", qid),
+    )
+    meta = _json.loads((await (await db.execute(
+        "SELECT metadata FROM cc_sessions WHERE id = ?", (sid,)
+    )).fetchone())[0])
+    meta["queue_id"] = qid
+    await db.execute("UPDATE cc_sessions SET metadata = ? WHERE id = ?", (_json.dumps(meta), sid))
+    await db.commit()
+    runner = _ResendRunner()
+
+    await ds_init._resend_cut_off_results(runner, db)
+
+    assert [s for s, _ in runner.sent] == [sid]
+    row = await dsq.get_by_id(db, qid)
+    assert (row["status"], row["session_id"]) == ("dispatched", sid)
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_claim_with_a_started_session_is_linked_not_left(db):
+    from datetime import UTC, datetime
+
+    from genesis.db.crud import cc_sessions
+
+    qid = await dsq.enqueue(db, prompt="p")
+    await dsq.claim_next(db)
+    now = datetime.now(UTC).isoformat()
+    await cc_sessions.create(
+        db,
+        id="s-fresh",
+        session_type="background_task",
+        model="sonnet",
+        started_at=now,
+        last_activity_at=now,
+        status="active",
+        source_tag="direct_session",
+        metadata=f'{{"queue_id": "{qid}"}}',
+    )
+    assert await dsq.recover_stale_claims(db) == 0
+    row = await dsq.get_by_id(db, qid)
+    assert (row["status"], row["session_id"]) == ("dispatched", "s-fresh")

@@ -229,6 +229,9 @@ async def _resend_cut_off_results(runner: DirectSessionRunner, db) -> None:
         # Live ids first: a session that has left the set has finished its
         # delivery writes, so the query below already excludes a result it sent.
         live = runner.active_session_ids()
+        # A restart can cut off a session whose dispatched write had failed; its
+        # claim is linked here, since the poller's recovery may not have run yet.
+        await dsq.link_started_claims(db)
         rows = await dsq.list_unsent_results(db, since=since)
         sent = 0
         for row in rows:

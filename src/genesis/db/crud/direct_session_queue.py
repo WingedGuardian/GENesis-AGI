@@ -139,22 +139,14 @@ async def get_by_id(db: aiosqlite.Connection, queue_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-async def recover_stale_claims(
-    db: aiosqlite.Connection,
-    max_age_s: int = 120,
-    exclude_ids: frozenset[str] = frozenset(),
-) -> int:
-    """Settle claimed items older than max_age_s; returns how many were re-pended.
+async def link_started_claims(db: aiosqlite.Connection) -> int:
+    """Mark each claim whose session started as dispatched to that session.
 
-    A claim whose session started (spawn wrote the queue id on its session row)
-    is marked dispatched to that session; any other goes back to pending.
-    ``exclude_ids`` are claims whose session has already started (the poller
-    is still retrying their dispatched write): re-pending one would run it twice.
+    spawn records the queue id on the session row before the run begins, so
+    this holds across a restart that lost the dispatched write. A claim with a
+    session is started whatever its age, so no age floor applies: the write is
+    the one mark_dispatched makes. Returns how many claims were linked.
     """
-    cutoff_iso = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
-    # A claim whose session started is marked dispatched to that session, never
-    # re-pended: spawn records the queue id on the session row before the run
-    # begins, so this holds across a restart that lost the dispatched write.
     # CASE, not AND: SQLite does not promise to test json_valid first, and
     # json_extract on invalid JSON fails the whole statement.
     session_for_claim = (
@@ -165,16 +157,35 @@ async def recover_stale_claims(
         f"""UPDATE direct_session_queue
            SET status = 'dispatched', dispatched_at = ?,
                session_id = ({session_for_claim} ORDER BY s.started_at LIMIT 1)
-           WHERE status = 'claimed' AND claimed_at < ?
-             AND EXISTS ({session_for_claim})""",
-        (_now(), cutoff_iso),
+           WHERE status = 'claimed' AND EXISTS ({session_for_claim})""",
+        (_now(),),
     )
+    await db.commit()
     if linked.rowcount:
         logger.warning(
-            "Linked %d stale direct-session claim(s) to the session already started "
+            "Linked %d direct-session claim(s) to the session already started "
             "for each; not re-queued",
             linked.rowcount,
         )
+    return linked.rowcount
+
+
+async def recover_stale_claims(
+    db: aiosqlite.Connection,
+    max_age_s: int = 120,
+    exclude_ids: frozenset[str] = frozenset(),
+) -> int:
+    """Settle claimed items; returns how many were re-pended.
+
+    A claim whose session started (spawn wrote the queue id on its session row)
+    is marked dispatched to that session at any age (link_started_claims); any
+    other claim older than max_age_s goes back to pending.
+    ``exclude_ids`` are claims whose session has already started (the poller
+    is still retrying their dispatched write): re-pending one would run it twice.
+    """
+    cutoff_iso = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
+    # A claim whose session started is linked to it, never re-pended.
+    await link_started_claims(db)
     cursor = await db.execute(
         """UPDATE direct_session_queue
            SET status = 'pending', claimed_at = NULL
