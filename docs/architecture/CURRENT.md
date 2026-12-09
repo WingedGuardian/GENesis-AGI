@@ -4602,6 +4602,22 @@ verified: 242ea4a32 2026-11-30
   to 8 attempts and then raises `procedure_extraction_lost`. Each lesson built
   from a part also logs its grounding against the part alone, to measure
   lessons built from the context turns.
+- **Learned-rules capture** (`learning/corrections.py`, router site
+  `correction_classify`): after each memory-extraction cycle saves its
+  watermarks, one background call judges the owner-typed turns of foreground
+  Claude Code sessions newly read that cycle (last 7 days, newest 40), each with
+  the Genesis turn before it. Code keeps a result only if its quote is the
+  owner's verbatim words in that turn and in no Genesis or context message
+  before it (the delta and up to 200 earlier messages; compaction summaries
+  excluded; light markdown stripped), and the rule survives credential
+  redaction. A restatement adds evidence;
+  `global`/`dev` rules at confidence 0.7 or more that the owner's steering does
+  not already state are stored under `max_new_per_day`. Results that would relax
+  a gate, rest on quoted material (a blockquote or fenced block counts; stored
+  `external_untrusted`), have a quote under 3 words or sharing no word with the
+  rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
+  cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
+  the reason). Nothing renders into sessions yet; lever `learned_rules`.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus

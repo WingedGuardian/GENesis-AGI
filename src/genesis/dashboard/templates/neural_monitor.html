@@ -547,6 +547,7 @@ const SITE_META = {
     'attention_salience': { name: 'Salience', category: 'processing' },
     'repo_pulse': { name: 'Repo Pulse', category: 'processing' },
     'ambient_ledger_extractor': { name: 'Ledger Extract', category: 'processing' },
+    'correction_classify': { name: 'Corrections', category: 'classification' },
     'desk_primary': { name: 'Desk', category: 'core' },
     'desk_fast': { name: 'Desk Fast', category: 'core' },
     'voice_conversation': { name: 'Voice', category: 'core' },
@@ -2131,9 +2132,9 @@ const SUBSYSTEM_GROUPS = {
     },
     awareness: {
         name: 'Awareness', domId: 'sub-awareness',
-        desc: 'Intake and attention \u2014 intelligence triage, infra notes, salience, repo and session-ledger pulse',
+        desc: 'Intake and attention \u2014 intelligence triage, infra notes, salience, repo and session-ledger pulse, owner corrections',
         sites: ['45_intelligence_intake', '46_infra_annotation', 'attention_salience',
-                'repo_pulse', 'ambient_ledger_extractor'],
+                'repo_pulse', 'ambient_ledger_extractor', 'correction_classify'],
     },
     conversation: {
         name: 'Conversation', domId: 'sub-conversation',

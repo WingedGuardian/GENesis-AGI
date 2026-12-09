@@ -157,6 +157,7 @@ async def main(args: argparse.Namespace) -> None:
             router=router,
             linker=linker,
             transcript_dir=_TRANSCRIPT_DIR,
+            capture_corrections=False,  # a backfill re-reads; learned rules take new turns only
         )
 
         logger.info(

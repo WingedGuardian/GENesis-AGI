@@ -117,3 +117,16 @@ def test_both_readers_agree(tmp_path):
         "user",
         "user",
     ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "\n    pasted_code()\n\nwhy?  \n",
+        [{"type": "text", "text": "\n    pasted_code()\n\nwhy?  \n"}],
+    ],
+)
+def test_a_first_line_keeps_its_indentation(content):
+    # Indentation can make the line Markdown code; correction capture reads it.
+    record = {"type": "user", "message": {"role": "user", "content": content}}
+    assert _parse_transcript_line(json.dumps(record), 1).text == "    pasted_code()\n\nwhy?"
