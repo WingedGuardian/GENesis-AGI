@@ -45,6 +45,8 @@ max_due_per_tick: 50
 
 # Give up after this many attempts → escalate to needs_user (one alert, no more
 # auto-retries). At ~worst-case 4h backoff this is roughly a week of retries.
+# A retry that a restart cuts off part-way also goes to needs_user at once: it
+# may already have acted, so it runs again only when you ask.
 needs_user_attempts: 40
 
 # Capability pinning: a resumed conversation-origin turn runs under this bounded

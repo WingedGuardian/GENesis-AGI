@@ -253,3 +253,40 @@ async def test_the_tick_closes_delivered_parks_before_it_reclaims(db, monkeypatc
     await run_resume_tick(_rt(db), now=NOW)
 
     assert order == ["close", "reclaim"]
+
+
+async def test_a_retry_a_restart_cut_off_stops_and_asks_the_owner(db, monkeypatch):
+    """The retry started and died part-way, so it may have acted: the tick does
+    not queue it again, and the alert says why and how to run it again."""
+    from genesis.cc.rate_limit_park import _RESUME_PREFIX
+    from genesis.db.crud import cc_sessions
+
+    _force(monkeypatch, "live")
+    rt = _rt(db)
+    pid = await _seed_due(db)
+    await parks.claim(db, pid)
+    await db.execute(
+        "UPDATE cc_rate_limit_parks SET claimed_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+        (pid,),
+    )
+    qid = await dsq.enqueue(db, prompt="p", caller_context=f"{_RESUME_PREFIX}{pid}")
+    await cc_sessions.create(
+        db,
+        id="sess-cut",
+        session_type="background_task",
+        model="sonnet",
+        started_at="2026-12-07T10:00:00+00:00",
+        last_activity_at="2026-12-07T10:00:00+00:00",
+        status="expired",
+        source_tag="direct_session",
+    )
+    await dsq.mark_dispatched(db, qid, "sess-cut")
+    await db.commit()
+
+    await run_resume_tick(rt, now=NOW)
+
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+    assert await dsq.count_pending(db) == 0
+    call = rt._outreach_pipeline.submit.call_args[0][0]
+    assert "cut off" in call.context and pid in call.context
+

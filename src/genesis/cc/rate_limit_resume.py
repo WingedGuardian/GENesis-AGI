@@ -129,7 +129,9 @@ def _safe_prompt(payload_json: str) -> str:
 
 
 async def _escalate_needs_user(rt, db) -> None:
-    """One deduped alert per park that has exhausted auto-resume attempts.
+    """One deduped alert per park that stopped: auto-resume attempts ran out,
+    or a restart cut off its retry part-way (it may have acted, so it is not
+    re-run unless the owner asks).
 
     Each park is isolated: a single corrupt row (bad payload_json, alert failure)
     must not abort the tick before the due-park loop runs (that would recur every
@@ -137,14 +139,22 @@ async def _escalate_needs_user(rt, db) -> None:
     stuck = await parks.list_by_status(db, status="needs_user", limit=50)
     for park in stuck:
         try:
+            if await parks.was_cut_off(db, park["id"]):
+                why = (
+                    "A restart cut off the retry of a rate-limited request part-way, "
+                    "so it may already have acted. It will not run again on its own. "
+                    "To run it again, ask Genesis: the full request is stored on "
+                    f"park {park['id']}. "
+                )
+            else:
+                why = (
+                    "A rate-limited request could not be auto-resumed after "
+                    f"{park['attempts']} attempts and needs you. "
+                )
             await _alert(
                 rt,
                 topic=f"Rate limit park {park['id']}",
-                context=(
-                    "A rate-limited request could not be auto-resumed after "
-                    f"{park['attempts']} attempts and needs you. Original prompt: "
-                    f"{_safe_prompt(park['payload_json'])}"
-                ),
+                context=f"{why}Original prompt: {_safe_prompt(park['payload_json'])}",
             )
         except Exception:
             logger.warning(
@@ -160,9 +170,10 @@ async def run_resume_tick(rt, *, now: datetime | None = None) -> None:
         return
     try:
         # Always reclaim stale claims first — even in off/propose_only, a park
-        # stranded 'resuming' by a restart must return to 'parked'. A park whose
+        # stranded 'resuming' by a restart must not stay there. A park whose
         # retry already completed is closed instead: reclaiming it would send
-        # delivered work again.
+        # delivered work again. One whose retry a restart cut off part-way goes
+        # to needs_user (the owner decides); any other returns to 'parked'.
         closed = await parks.close_delivered_resuming(db)
         if closed:
             logger.warning("Closed %d delivered park(s) left 'resuming'", closed)
