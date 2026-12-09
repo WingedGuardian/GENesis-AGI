@@ -1,1 +1,0 @@
-- Relayed-session activity reports and skill-improvement proposals now post to a new **Activity** forum topic instead of Alerts, so the Alerts topic holds only things that need attention. Their delivery is otherwise unchanged; the topic is created the first time one is sent.

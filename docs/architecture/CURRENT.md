@@ -681,7 +681,8 @@ agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
 **Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
-once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+in Claude Code sessions started after the deploy, since Claude Code reads its hooks
+at session start, and once the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
 dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
 runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
@@ -702,6 +703,30 @@ from past transcripts (dry run by default; `--apply` refused unless the known
 values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
 questions in 14 days on a live install), so no prune: the rows are the history a
 judge and a lapse job read.
+
+**Ruling judge, SHADOW (2026-12-03, memory spec PR 3a-2)** — wired (live in
+sessions started after the deploy, once the server has created
+`ruling_verdicts`). After its capture, `structured_answer_capture.py` starts
+`scripts/ruling_judge_worker.py` detached, rate-limited across the machine by a
+stamp under `~/.genesis/session_awareness/`; the worker runs
+`genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
+dispatched sessions. Each run scrubs every candidate through one fail-closed
+egress function (known secret values, then the text in canonical form with
+invisible characters removed and look-alikes folded, the shared credential
+scrubber, whole-component location and email placeholders backed by a final scan
+of the same table plus anchors it must always consume, and a credential scan; a
+location shape the table lacks entirely is not caught; a change to any egress
+source file re-checks withheld rows; nothing is sent when the known values or the scrubber fail to load, a row
+with any other finding is stored `skipped_secret`, and text that cannot be encoded
+is never sent), asks
+the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the
+shared headless runner) for a one-sentence restatement that must not copy the
+owner's free text. Verdicts go to `ruling_verdicts` (one row per source item,
+per-stage state, attempts, `judge_version`; SQL in `db/crud/ruling_verdicts.py`); answers are stored as they land, and a provider-wide fault never uses an
+attempt. Batch sizes and limits live in the module docstring. Nothing reads
+verdicts as rulings; per-anchor scope stays `not_run` until PR 3a-3. Levers:
+`config/ruling_judge.yaml` (`mode: off | shadow`) and
+`GENESIS_RULING_JUDGE_DISABLED=1`.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis
@@ -2305,7 +2330,8 @@ the shared banner is not an assertion about all concurrent sessions.
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
-  This wiring preserves negative readiness and does not activate indexing.
+  This wiring defers until protocol readiness and preserves the independent
+  provider admission gates.
   Scoped code-intelligence contribution verification against main70fa89bf5
   (2026-11-15; observer implementation belongs to this contribution): the runner's
   source-only queue-health observer retains a boot-local consecutive-busy clock,
@@ -2362,12 +2388,18 @@ the shared banner is not an assertion about all concurrent sessions.
   and raw import evidence; older writers refuse it. No ordinary command converts
   an existing queue (a rollback would strand it): on an older queue `write`
   spools in the schema-2 format and other commands exit 2, and a missing queue
-  is not created while an update runs. Only the strict cutover converts, and that
-  is not built yet. New scalar settlement uses
+  is not created while an update runs. Explicit `strict-cutover` uses the
+  initialization lock and the queue publication barrier for one transaction to
+  convert to schema 5, drain evidence and publish protocol-3 completion.
+  The supervised operator keeps the freeze holding both indexing locks.
+  New scalar settlement uses
   complete provider/protocol/sequence/nonce/repository context. `import-status`
   observes receipt totals without initialization or migration; `automatic-ready`
-  fences every automatic reconciliation/claim/launch until the later protocol
-  completes. There is no readiness setter. Behind that fence, the checked
+  fences automatic reconciliation/claim/launch until it validates the complete
+  record and readiness flag. Older captured readers refuse the positive flag.
+  Strict-cutover behavior was verified against main `bfbb464e8` on 2026-12-04.
+  This verification covers the queue, captured runner and settlement path.
+  After explicit completion, the checked
   consumer validates complete NUL list/claim/escalation acknowledgements and
   transport status, dispatches one provider from its authoritative typed claim and
   settles the complete context. Entrypoint and freeze repository normalization
@@ -2400,8 +2432,8 @@ the shared banner is not an assertion about all concurrent sessions.
   original ancestor chain. Collector read failures retain the affected physical
   hold without aborting unrelated reconciliation; publication failures propagate.
   Intent callback RuntimeError refuses child creation
-  with private diagnostics. Automatic readiness stays fenced; native kernel
-  and production acceptance remain unqualified. Synthetic fixtures do not
+  with private diagnostics. Strict cutover establishes protocol readiness;
+  native kernel and production acceptance remain separate. Synthetic fixtures do not
   establish native kernel or production acceptance.
   `scripts/lib/code_intel_source.py` provides explicit captured-source diagnostics
   and a finite assembly API: Python and shell buffers match one immutable Git
@@ -6808,6 +6840,11 @@ verified: 81bbdb0a9 2026-11-08
   confirmation consumption, findings, reflection keys, marks and reviewer
   attribution participate; real policy changes still return unknown, and an
   exhausted budget still requires approval. Head/review/ancestry checks remain.
+  Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
+  for the shared shell safety decisions and file guards on patch targets.
+  Native hook errors and approval-required decisions stop the tool. The
+  project loads guard code from the primary checkout and passes the native
+  tool's working directory into the shared guards.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator
