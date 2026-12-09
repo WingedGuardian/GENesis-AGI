@@ -540,6 +540,14 @@ async def test_a_render_failure_never_fails_the_capture(db_path, memory, caplog)
     assert len(await _rules(db_path)) == 1  # the store keeps the rule
 
 
+async def test_a_failed_call_is_not_queued_for_a_replay(db_path, memory):
+    router = SimpleNamespace(
+        route_call=AsyncMock(return_value=SimpleNamespace(success=False, content=None))
+    )
+    assert await cx.capture(db_path, router, memory, [_turn()]) == {"call_failed": 1}
+    assert router.route_call.await_args.kwargs["suppress_dead_letter"] is True
+
+
 async def test_capture_never_raises(db_path, memory):
     router = SimpleNamespace(route_call=AsyncMock(side_effect=RuntimeError("down")))
     assert await cx.capture(db_path, router, memory, [_turn()]) == {"error": 1}

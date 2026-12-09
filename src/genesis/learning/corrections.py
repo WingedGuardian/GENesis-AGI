@@ -541,7 +541,11 @@ async def _capture(db_path, router, memory, turns, source, counts: Counter[str])
             for r in _closest(await lr.list_active(conn, scope), batch_words)
         ]
     result = await router.route_call(
-        CALL_SITE, [{"role": "user", "content": build_prompt(turns, rules)}]
+        CALL_SITE,
+        [{"role": "user", "content": build_prompt(turns, rules)}],
+        # No dead letter: a replay re-sends the prompt but nothing applies its
+        # reply (the turns and checks live here), so it would be paid for nothing.
+        suppress_dead_letter=True,
     )
     if not result.success or not result.content:
         counts["call_failed"] += 1
