@@ -6814,7 +6814,8 @@ verified: 9665e4a35 2026-12-08
   rather than judging it as typed, refuses a dropped payload that names git or
   gh, and refuses a modelled launcher whose text spells a gated operation it
   misread. It directs recognized low-level Git publishing operations to
-  `git push` in foreground and dispatched sessions (#5315).
+  `git push` in foreground and dispatched sessions, after enforcing the
+  existing subagent publication policy (#5315).
   A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
   shell, `--config-env` aliases, the launchers listed below) are tracked on
   #4561. Proven inert

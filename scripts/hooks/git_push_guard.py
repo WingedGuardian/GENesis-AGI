@@ -17797,19 +17797,6 @@ def _run_merge_and_push_gates() -> int:
         # not also mean "I stopped reading", and one call cannot disagree with itself.
         segs, blind = analyze_checked(cmd)
 
-        # These publishing verbs have their own argument grammar. Route them
-        # through the supported command before any push allowance can apply.
-        for seg in segs:
-            if seg.exe != "git":
-                continue
-            verb_index = git_subcommand_index(seg.argv)
-            if verb_index is None or seg.argv[verb_index] not in ("send-pack", "http-push"):
-                continue
-            if seg.argv[verb_index + 1:] in (["-h"], ["--help"]):
-                continue
-            print("BLOCKED: Use `git push` so the publishing guard can check it.", file=sys.stderr)
-            return 2
-
         push_segs = [s for s in segs if s.exe == "git" and git_subcommand(s.argv) == "push"]
         merge_git_segs = [s for s in segs if s.exe == "git" and git_subcommand(s.argv) == "merge"]
         # A help request creates nothing; it used to raise the create arm's ask.
@@ -18145,6 +18132,19 @@ def _run_merge_and_push_gates() -> int:
             ):
                 print(_SUBAGENT_UNREADABLE_DENY, file=sys.stderr)
                 return 2
+
+        # Keep the subagent hand-back above. These publishing verbs use a
+        # separate argument grammar, so direct eligible callers to git push.
+        for seg in segs:
+            if seg.exe != "git":
+                continue
+            verb_index = git_subcommand_index(seg.argv)
+            if verb_index is None or seg.argv[verb_index] not in ("send-pack", "http-push"):
+                continue
+            if seg.argv[verb_index + 1:] in (["-h"], ["--help"]):
+                continue
+            print("BLOCKED: Use `git push` so the publishing guard can check it.", file=sys.stderr)
+            return 2
 
         # Each git push / gh pr merge is a SEPARATE gated action. A single Bash
         # command carrying more than one would collapse into ONE ask/gate
