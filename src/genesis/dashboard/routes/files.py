@@ -841,7 +841,7 @@ def file_rename():
         return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
     checked_dest, err = _sanitize_path(str(dest), mutation=True)
     if err:
-        return jsonify(err[0]), err[1]
+        return jsonify(err[0]), 403
     # Rename operates in the source directory. An existing symlink also
     # occupies its name, regardless of whether its target exists.
     if checked_dest != dest or checked_dest == source.parent:
