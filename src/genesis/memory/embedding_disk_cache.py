@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Lock
@@ -21,19 +22,60 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(eq=False)
+class _CloseTurn:
+    operation: Callable[[], None]
+    outcome: Future[None] = field(default_factory=Future)
+    claim: Future[None] = field(default_factory=Future)
+
+
 _worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="embedding-disk-cache")
 # Only the first ticket can submit disk I/O. Other callers wait on their own
-# loops, so cancelling one cannot leave a queued SQLite operation behind.
-_turns: deque[Future[None]] = deque()
+# loops. Close tickets stay in order even when the requesting loop exits.
+_turns: deque[Future[None] | _CloseTurn] = deque()
 _turns_lock = Lock()
 
 
-def _release_turn(turn: Future[None]) -> None:
+def _next_turn(turn: Future[None] | _CloseTurn) -> Future[None] | _CloseTurn | None:
     with _turns_lock:
         was_first = _turns[0] is turn
         _turns.remove(turn)
-        if was_first and _turns:
-            _turns[0].set_result(None)
+        return _turns[0] if was_first and _turns else None
+
+
+def _wake_turn(turn: Future[None] | _CloseTurn | None, *, on_worker: bool = False) -> None:
+    while isinstance(turn, _CloseTurn):
+        if not on_worker:
+            try:
+                _worker.submit(_wake_turn, turn, on_worker=True)
+            except BaseException as exc:
+                # A submit that raised after enqueue must not run twice.
+                if turn.claim.cancel():
+                    logger.warning("Could not submit embedding cache close", exc_info=True)
+                    turn.outcome.set_exception(exc)
+                    turn = _next_turn(turn)
+                    continue
+            return
+        if not turn.claim.set_running_or_notify_cancel():
+            return
+        try:
+            try:
+                turn.operation()
+            finally:
+                _close_abandoned_leases()
+        except BaseException as exc:
+            logger.warning("Embedding cache worker could not close a lease", exc_info=True)
+            turn.outcome.set_exception(exc)
+        else:
+            turn.outcome.set_result(None)
+        turn = _next_turn(turn)
+    if turn is not None:
+        turn.set_result(None)
+
+
+def _release_turn(turn: Future[None], *, on_worker: bool = False) -> None:
+    _wake_turn(_next_turn(turn), on_worker=on_worker)
 
 
 async def _disk_call[T](operation: Callable[[], T]) -> T:
@@ -67,7 +109,7 @@ async def _disk_call[T](operation: Callable[[], T]) -> T:
         except BaseException as exc:
             work.set_exception(exc)
         finally:
-            _release_turn(turn)
+            _release_turn(turn, on_worker=True)
 
     try:
         _worker.submit(execute)
@@ -183,7 +225,7 @@ class EmbeddingDiskCache:
     def __init__(self, path: Path, size_limit: int) -> None:
         self._lease = _CacheLease(path, size_limit)
         self._finalizer: weakref.finalize | None = None
-        self._closing: asyncio.Task[None] | None = None
+        self._closing: Future[None] | None = None
         self.size = 0
 
     async def call(self, method: str, *args: Any) -> Any:
@@ -201,9 +243,22 @@ class EmbeddingDiskCache:
         return value
 
     async def close(self) -> None:
-        if self._closing is None or self._closing.cancelled():
-            self._closing = asyncio.create_task(_disk_call(self._lease.close))
-        await asyncio.shield(self._closing)
+        if self._closing is None:
+            # Retain the wrapper until the ordered close so its weakref
+            # finalizer cannot retire this lease before earlier operations.
+            turn = _CloseTurn(lambda: self._lease.close())
+            self._closing = turn.outcome
+            with _turns_lock:
+                ready = not _turns
+                _turns.append(turn)
+            if ready:
+                _wake_turn(turn)
+        observer = asyncio.wrap_future(self._closing)
+        try:
+            await asyncio.shield(observer)
+        except asyncio.CancelledError:
+            observer.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            raise
         if self._finalizer is not None:
             self._finalizer.detach()
         self.size = 0

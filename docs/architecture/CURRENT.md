@@ -73,6 +73,8 @@ sampling the entry count. The disk tier expires entries after seven days and
 defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
 every cache-opening process after a deployment or size change. Older processes
 can continue evicting using their previous limit until they exit.
+The server runtime waits up to two seconds per cache lease during shutdown.
+The cache worker retains the queued close if the runtime continues teardown.
 
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance

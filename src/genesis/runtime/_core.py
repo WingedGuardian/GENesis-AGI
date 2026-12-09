@@ -76,6 +76,8 @@ __all__ = ["GenesisRuntime", "record_init_degradation"]
 
 logger = logging.getLogger("genesis.runtime")
 
+_EMBEDDING_CACHE_CLOSE_TIMEOUT_S = 2.0
+
 
 class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
     """Singleton that owns all Genesis infrastructure references."""
@@ -740,10 +742,16 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         for attr in ("_storage_embedder", "_recall_embedder"):
             embedder = getattr(self, attr, None)
             if embedder is not None:
+                deadline = asyncio.timeout(_EMBEDDING_CACHE_CLOSE_TIMEOUT_S)
                 try:
-                    await embedder.close_cache()
+                    # The cache worker owns close independently of this waiter.
+                    async with deadline:
+                        await embedder.close_cache()
                 except Exception:
-                    logger.exception("Embedding cache close failed for %s", attr)
+                    if deadline.expired():
+                        logger.warning("Embedding cache close timed out for %s", attr)
+                    else:
+                        logger.exception("Embedding cache close failed for %s", attr)
 
         if self._hybrid_retriever is not None:
             reranker = getattr(self._hybrid_retriever, "_reranker", None)
