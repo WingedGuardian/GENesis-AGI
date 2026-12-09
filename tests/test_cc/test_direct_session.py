@@ -1439,12 +1439,19 @@ async def test_a_cancel_after_complete_during_a_read_failure_keeps_the_result(db
         effort=EffortLevel.MEDIUM,
     )
 
+    recorded = AsyncMock()
+    runner._record_resumed_calls = recorded
+
+    request = DirectSessionRequest(prompt="t")
     with pytest.raises(asyncio.CancelledError):
-        await runner._run_session(DirectSessionRequest(prompt="t"), sess["id"])
+        await runner._run_session(request, sess["id"])
 
     row = await real_get(db, sess["id"])
     assert row["status"] == "completed"
     assert _json.loads(row["metadata"]).get("output_text") == "the answer"
+    # A resumed run's calls are still recorded for its park's next retry.
+    recorded.assert_awaited_once()
+    assert recorded.await_args.args[0] is request
 
 
 @pytest.mark.asyncio

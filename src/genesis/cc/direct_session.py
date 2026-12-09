@@ -1642,6 +1642,11 @@ class DirectSessionRunner:
                     "Direct session %s cancelled after it completed; its result stands",
                     session_id[:8],
                 )
+                if not completed:
+                    # Read from the row, which may have been unreadable: a resumed
+                    # run still records the calls it made, so a later retry checks
+                    # before repeating them (own statement; it never raises).
+                    await self._record_resumed_calls(request, inventory)
                 raise
             elapsed = time.monotonic() - start
             cancel_result = DirectSessionResult(
