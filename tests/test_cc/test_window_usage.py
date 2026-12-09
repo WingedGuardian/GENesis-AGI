@@ -1,8 +1,9 @@
 """Continuous-window accounting across an SDK session."""
 
+import pytest
 from claude_agent_sdk import ResultMessage
 
-from genesis.cc.window_usage import WindowUsageTracker
+from genesis.cc.window_usage import WindowUsageTracker, context_occupancy
 
 
 def _result(uuid, cost, *, subtype="success", usage=None):
@@ -39,3 +40,18 @@ def test_non_cumulative_cost_and_mixed_cache_buckets():
     assert result.cost_usd == 0.75
     assert result.cache_ttl_bucket is None
     assert tracker.summarize([_result("third", 0.125)]).cost_usd == 0.125
+
+
+_FULL = {"input_tokens": 5, "cache_read_input_tokens": 7, "cache_creation_input_tokens": 11}
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    (_FULL, 23),
+    (None, None),
+    ({"input_tokens": 5, "cache_read_input_tokens": 7}, None),
+    ({**_FULL, "input_tokens": True}, None),
+    ({**_FULL, "cache_read_input_tokens": -1}, None),
+    ({**_FULL, "cache_creation_input_tokens": 1.5}, None),
+])
+def test_context_occupancy_reads_one_complete_request(usage, expected):
+    assert context_occupancy(usage) == expected

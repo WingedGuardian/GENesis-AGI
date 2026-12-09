@@ -228,6 +228,206 @@ async def test_grouped_results_keep_separate_model_evidence_for_each_turn():
             await reader
 
 
+async def test_every_assistant_model_before_a_result_is_observed():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=True)
+    await stream.send("wake", wake_kind="initial")
+    client.emit(
+        _state("running"), AssistantMessage([], "claude-sonnet-fixture"),
+        AssistantMessage([], "claude-opus-fixture"), _result("owned", 0.5), _state("idle"),
+    )
+    reader = asyncio.create_task(stream.read())
+    try:
+        [turn] = await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert turn.observed_models == {"claude-sonnet-fixture", "claude-opus-fixture"}
+        assert turn.assistant_model is None
+    finally:
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+
+
+def _assistant(context_tokens):
+    return AssistantMessage([], "claude-opus-fixture", usage={
+        "input_tokens": context_tokens, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+    })
+
+
+@pytest.mark.parametrize(("first", "second", "compacted"), [
+    ((100, 100, 100), (110,), False),
+    ((1000,), (100,), True),
+])
+async def test_compaction_is_inferred_from_context_occupancy_not_summed_usage(first, second, compacted):
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        for number, batch in enumerate((first, second)):
+            await stream.send("wake", wake_kind="timer")
+            frames = []
+            for index, tokens in enumerate(batch):
+                result = _result(f"{number}-{index}", 0.25)
+                result.usage = {"input_tokens": tokens, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+                frames += [_assistant(tokens), result]
+            client.emit(_state("running"), *frames, _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert turns[-1].compacted is compacted
+        assert turns[-1].compaction_event is None
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("model", "error"), [("<synthetic>", None), ("claude-opus-fixture", "server_error")])
+async def test_a_synthetic_error_line_is_not_a_context_measurement(model, error):
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    synthetic = AssistantMessage([], model, error=error, usage={
+        "input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+    })
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        for number, frames in enumerate(((_assistant(50_000),), (_assistant(52_000), synthetic))):
+            await stream.send("wake", wake_kind="timer")
+            client.emit(_state("running"), *frames, _result(str(number), 0.25), _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert turns[-1].compacted is False
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_one_compaction_is_reported_once():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        batches = (
+            (_assistant(150_000),),
+            (SystemMessage("compact_boundary", {}),),
+            (_assistant(20_000),),
+        )
+        for number, frames in enumerate(batches):
+            await stream.send("wake", wake_kind="timer")
+            client.emit(_state("running"), *frames, _result(str(number), 0.25), _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert [(turn.compacted, turn.compaction_event) for turn in turns] == [
+            (False, None), (True, "compact_boundary"), (False, None),
+        ]
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_a_synthetic_error_line_is_not_model_evidence():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=True)
+    await stream.send("wake", wake_kind="initial")
+    client.emit(
+        _state("running"), AssistantMessage([], "claude-opus-fixture"),
+        AssistantMessage([], "<synthetic>", error="rate_limit"), _result("owned", 0.5), _state("idle"),
+    )
+    reader = asyncio.create_task(stream.read())
+    try:
+        [turn] = await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert turn.observed_models == {"claude-opus-fixture"}
+        # The output itself came from the error line, so no model is claimed for it.
+        assert turn.assistant_model is None
+    finally:
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+
+
+async def test_a_boundary_between_groups_in_one_batch_is_reported_once():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        notification = _result("notification", 0.25)
+        notification.origin = {"kind": "task-notification"}
+        batches = (
+            (_assistant(150_000), _result("0", 0.25)),
+            (_assistant(150_000), _result("1", 0.25), SystemMessage("compact_boundary", {}), notification),
+            (_assistant(20_000), _result("2", 0.25)),
+        )
+        for frames in batches:
+            await stream.send("wake", wake_kind="timer")
+            client.emit(_state("running"), *frames, _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert [turn.compacted for turn in turns] == [False, True, False, False]
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_a_boundary_after_the_owned_result_is_reported_once():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        notification = _result("notification", 0.25)
+        notification.origin = {"kind": "task-notification"}
+        batches = (
+            (_assistant(150_000), _result("0", 0.25)),
+            (_assistant(150_000), notification, _assistant(150_000), _result("1", 0.25),
+             SystemMessage("compact_boundary", {})),
+            (_assistant(20_000), _result("2", 0.25)),
+        )
+        for frames in batches:
+            await stream.send("wake", wake_kind="timer")
+            client.emit(_state("running"), *frames, _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert [turn.compacted for turn in turns] == [False, True, False, False]
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_a_boundary_between_two_measuring_groups_is_reported_once():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=False)
+    reader = asyncio.create_task(stream.read())
+    try:
+        turns = []
+        notification = _result("notification", 0.25)
+        notification.origin = {"kind": "task-notification"}
+        batches = (
+            (_assistant(150_000), _result("0", 0.25)),
+            (_assistant(150_000), notification, SystemMessage("compact_boundary", {}),
+             _assistant(20_000), _result("1", 0.25)),
+            (_assistant(21_000), _result("2", 0.25)),
+        )
+        for frames in batches:
+            await stream.send("wake", wake_kind="timer")
+            client.emit(_state("running"), *frames, _state("idle"))
+            turns += await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert [turn.compacted for turn in turns] == [False, True, False, False]
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_a_missing_model_is_not_model_evidence():
+    client = _Client()
+    stream = WindowStream(client, cumulative_cost=True)
+    await stream.send("wake", wake_kind="initial")
+    client.emit(_state("running"), AssistantMessage([], None), _result("owned", 0.5), _state("idle"))
+    reader = asyncio.create_task(stream.read())
+    try:
+        [turn] = await asyncio.wait_for(stream.receive_until_usage_limit(), timeout=1)
+        assert turn.observed_models == frozenset()
+    finally:
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+
+
 @pytest.mark.parametrize("last_model", [None, "claude-opus-fixture"])
 async def test_injected_group_requires_matching_model_evidence_on_the_result_it_returns(last_model):
     client = _Client()

@@ -23,7 +23,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from genesis.cc.window_usage import WindowUsage, WindowUsageTracker
+from genesis.cc.window_usage import WindowUsage, WindowUsageTracker, context_occupancy
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,8 @@ class WindowStream:
         self._busy = False
         self._compaction_seen = False
         self._assistant_model: str | None = None
+        self._assistant_models: set[str] = set()
+        self._assistant_context: int | None = None
         self._started_at: datetime | None = None
         self._started_monotonic: float | None = None
         self._previous_context_tokens = None
@@ -64,7 +66,7 @@ class WindowStream:
         self._usage_limited = False
         self._frames_available = asyncio.Event()
         self._terminal_error: Exception | None = None
-        self._results: list[tuple[ResultMessage, str | None]] = []
+        self._results: list[tuple[ResultMessage, str | None, frozenset[str], int | None]] = []
         self._result_ids: set[str] = set()
         self._completed: asyncio.Queue[tuple[WindowResult, ...] | Exception] = asyncio.Queue(maxsize=1)
         self._unread: deque[WindowResult] = deque()
@@ -176,11 +178,23 @@ class WindowStream:
                     return
                 self._result_ids.add(message.uuid)
             _injected_result(message)
-            self._results.append((message, self._assistant_model))
-            self._assistant_model = None
+            self._results.append((
+                message, self._assistant_model, frozenset(self._assistant_models), self._assistant_context,
+            ))
+            self._clear_assistant_evidence()
             return
         if isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
+            # Every model seen before a result counts as evidence for it, and the
+            # latest request's own usage measures how full the context is.
+            # Claude Code's own error lines carry model "<synthetic>" and zero
+            # usage; they made no request, so they are neither model evidence
+            # nor a measure of the context.
+            synthetic = message.model == "<synthetic>" or message.error is not None
             self._assistant_model = message.model
+            if message.model and not synthetic:
+                self._assistant_models.add(message.model)
+            if not synthetic and (occupancy := context_occupancy(message.usage)) is not None:
+                self._assistant_context = occupancy
         if _possible_tool_effect(message):
             self._possible_effect = True
         if not isinstance(message, SystemMessage):
@@ -211,14 +225,19 @@ class WindowStream:
             raise RuntimeError("Claude Code finished a window turn without a result")
         ended_at = datetime.now(UTC)
         ended_monotonic = asyncio.get_running_loop().time()
+        boundary = self._compaction_seen
         turns = tuple(
-            self._complete(list(results), injected, ended_at, ended_monotonic)
-            for injected, results in groupby(self._results, key=lambda pair: _injected_result(pair[0]))
+            self._complete(list(results), injected, ended_at, ended_monotonic, boundary)
+            for injected, results in groupby(self._results, key=lambda frame: _injected_result(frame[0]))
         )
+        if boundary:
+            # The batch's measurements may come from either side of the boundary,
+            # so none is a baseline; the next measurement starts a new one.
+            self._previous_context_tokens = None
         # An injected completion that overlaps the requested wake leaves the
         # origin of intervening tool events ambiguous until that wake finishes.
         self._possible_effect = self._pending is not None
-        self._assistant_model = None
+        self._clear_assistant_evidence()
         self._started_at = None
         self._started_monotonic = None
         self._results.clear()
@@ -226,19 +245,30 @@ class WindowStream:
         self._busy = False
         self._frames_available.set()
 
+    def _clear_assistant_evidence(self) -> None:
+        self._assistant_model = None
+        self._assistant_models.clear()
+        self._assistant_context = None
+
     def _complete(
-        self, frames: list[tuple[ResultMessage, str | None]], injected: bool, ended_at: datetime, ended_monotonic: float,
+        self, frames: list[tuple[ResultMessage, str | None, frozenset[str], int | None]], injected: bool, ended_at: datetime, ended_monotonic: float,
+        boundary: bool,
     ) -> WindowResult:
         if not injected and self._pending is None:
             raise RuntimeError("Claude Code returned an unowned window result")
-        results = [result for result, _model in frames]
-        models = frozenset(model for _result, model in frames if model)
+        results = [frame[0] for frame in frames]
+        models = frozenset().union(*(frame[2] for frame in frames))
         output_model = frames[-1][1]
         result = results[-1]
         usage = self._usage.summarize(results)
-        context_tokens = usage.context_tokens
+        # Summed usage grows with the number of results in a batch, so only one
+        # request's prompt size is comparable from batch to batch.
+        context_tokens = next((frame[3] for frame in reversed(frames) if frame[3] is not None), None)
+        # A batch holding a boundary may mix measurements from both sides of it,
+        # so the drop rule judges only batches without one.
         compacted = self._compaction_seen or (
-            context_tokens is not None
+            not boundary
+            and context_tokens is not None
             and self._previous_context_tokens is not None
             and context_tokens < 0.5 * self._previous_context_tokens
         )

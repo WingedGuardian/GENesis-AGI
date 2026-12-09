@@ -64,6 +64,16 @@ class WindowUsageTracker:
         )
 
 
+def context_occupancy(usage: dict | None) -> int | None:
+    """The prompt size of one model request, from that request's own usage."""
+    if not isinstance(usage, dict):
+        return None
+    values = [usage.get(key) for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")]
+    if any(type(value) is not int or value < 0 for value in values):
+        return None
+    return sum(values)
+
+
 def _valid_cost(result: ResultMessage) -> bool:
     cost = result.total_cost_usd
     return (
