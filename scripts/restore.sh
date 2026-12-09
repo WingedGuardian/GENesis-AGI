@@ -799,7 +799,7 @@ _load_rotation_credential() {
         "$HOME/.local/state/genesis-guardian/shared/guardian/backup_rotation_passphrase.env" \
         "$HOME/.local/state/genesis-guardian/creds-archive/backup_rotation_passphrase.env"; do
         [ -f "$path" ] || continue
-        if ! pending="$(PYTHONPATH="$_SCRIPT_DIR/../src" python3 -m genesis.guardian.backup_rotation previous "$path")"; then
+        if ! pending="$(python3 "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" read-backup-escrow "$path")"; then
             warn "could not read the pending rotation credential"
             return
         fi

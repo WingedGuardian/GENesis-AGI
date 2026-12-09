@@ -19,6 +19,7 @@ from genesis.guardian.cred_integrity import (
     _DecryptError,
     _gpg_password,
     decrypt_backup_stream,
+    read_backup_escrow,
 )
 from genesis.guardian.credential_bridge import (
     _CONTAINER_SHARED_DIR,
@@ -394,13 +395,7 @@ def main() -> int:
             password = _gpg_password(sys.stdin.buffer.read())
             return 0 if args.root is not None and mirror_current(args.root, args.stage, password) else 1
         if args.command == "previous":
-            try:
-                old = _backup_passphrase_value(args.stage.read_bytes(), escrow=True)
-            except FileNotFoundError:
-                return 0
-            if old is None:
-                return 2
-            sys.stdout.buffer.write(_gpg_password(old))
+            sys.stdout.buffer.write(read_backup_escrow(args.stage))
             return 0
         data = sys.stdin.buffer.read()
         if args.root is None:

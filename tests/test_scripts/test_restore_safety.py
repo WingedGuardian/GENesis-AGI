@@ -321,6 +321,10 @@ def test_database_only_restore_skips_every_non_database_payload(sandbox):
 
 @pytest.mark.skipif(not shutil.which("gpg"), reason="gpg unavailable")
 def test_database_only_restore_uses_rotation_escrow_for_previous_snapshot(sandbox, monkeypatch):
+    _make_stub(
+        sandbox["bind"] / "python3",
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" -S "$@"\n',
+    )
     home = sandbox["home"]
     escrow = home / ".genesis" / "shared" / "guardian"
     escrow.mkdir(parents=True)

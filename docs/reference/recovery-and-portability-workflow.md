@@ -326,7 +326,8 @@ the explicitly supported legacy plaintext forms remain separate.
 
 Standalone recovery needs the trusted checkout's
 `src/genesis/guardian/cred_integrity.py` alongside the scripts; it needs no
-installed Genesis package or working virtual environment. A minimal copied
+installed Genesis package or working virtual environment. The same helper
+reads the pending rotation escrow during standalone recovery. A minimal copied
 transcript-recovery bundle must preserve that file's checkout-relative path
 alongside `scripts/lib/transcript_archive.py`, plus the trusted catalog validator
 when restoring catalog-bearing analytics archives. Missing decoder code fails

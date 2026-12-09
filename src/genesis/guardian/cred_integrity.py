@@ -756,6 +756,16 @@ def _stream_to_stdout(source: Path, passphrase: bytes) -> int:
     return 0
 
 
+def read_backup_escrow(source: Path) -> bytes:
+    try:
+        value = _backup_passphrase_value(source.read_bytes(), escrow=True)
+    except FileNotFoundError:
+        return b""
+    if value is None:
+        raise ValueError("Missing passphrase in backup escrow")
+    return _gpg_password(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cred_integrity", add_help=True)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -779,6 +789,9 @@ def main(argv: list[str] | None = None) -> int:
     p_stream = sub.add_parser("decrypt-backup-stream")
     p_stream.add_argument("source", type=Path)
 
+    p_escrow = sub.add_parser("read-backup-escrow")
+    p_escrow.add_argument("source", type=Path)
+
     args = parser.parse_args(argv)
     if args.cmd == "decrypt-backup":
         try:
@@ -791,6 +804,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "decrypt-backup-stream":
         return _stream_to_stdout(args.source, sys.stdin.buffer.read())
+    if args.cmd == "read-backup-escrow":
+        try:
+            sys.stdout.buffer.write(read_backup_escrow(args.source))
+        except (OSError, ValueError):
+            return 2
+        return 0
     home = Path(args.home).expanduser() if args.home else _default_home()
     backup_dir = (
         Path(args.backup_dir).expanduser() if args.backup_dir
