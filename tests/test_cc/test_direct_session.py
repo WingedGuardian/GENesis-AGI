@@ -1364,6 +1364,90 @@ async def test_a_cancel_inside_complete_after_its_status_write_keeps_it_complete
 
 
 @pytest.mark.asyncio
+async def test_an_unreadable_status_leaves_the_row_to_stand(db, monkeypatch):
+    """A cancel inside complete() during a database failure must not let the
+    cancel cleanup overwrite a result that may already be stored."""
+    from types import SimpleNamespace
+
+    runner = DirectSessionRunner(
+        invoker=AsyncMock(),
+        session_manager=SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0),
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+
+    async def _broken(*_a, **_k):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(cc_sessions, "get_by_id", _broken)
+    assert await runner._stored_completed("s-x") is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_after_complete_during_a_read_failure_keeps_the_result(db, monkeypatch):
+    """The cancel lands in an end hook after complete() stored the result, and
+    the status read then fails once: the row stays completed with its output
+    even though the database is readable again for the cleanup writes."""
+    import json as _json
+    from types import SimpleNamespace
+
+    from genesis.cc.types import CCInvocation, CCModel, CCOutput, EffortLevel, SessionType
+
+    async def _ok(inv, on_event=None):
+        return CCOutput(
+            session_id="cc-bg",
+            text="the answer",
+            model_used="sonnet",
+            cost_usd=0.0,
+            input_tokens=1,
+            output_tokens=1,
+            duration_ms=1,
+            exit_code=0,
+            is_error=False,
+            roster_model=None,
+        )
+
+    sm = SessionManager(db=db, invoker=AsyncMock(), day_boundary_hour=0)
+    real_get = cc_sessions.get_by_id
+    broken = {"on": False}
+
+    async def _get(*a, **k):
+        if broken["on"]:  # one failed read, then the database recovers
+            broken["on"] = False
+            raise RuntimeError("database is locked")
+        return await real_get(*a, **k)
+
+    monkeypatch.setattr(cc_sessions, "get_by_id", _get)
+
+    async def _end_hook(*_a, **_k):
+        broken["on"] = True
+        raise asyncio.CancelledError()
+
+    sm._on_end_hooks.append(_end_hook)
+    invoker = AsyncMock()
+    invoker.run_streaming = _ok
+    runner = DirectSessionRunner(
+        invoker=invoker,
+        session_manager=sm,
+        config_builder=AsyncMock(),
+        runtime=SimpleNamespace(_db=db),
+    )
+    runner._build_invocation = lambda _req, _sid: CCInvocation(prompt="x")
+    sess = await sm.create_background(
+        session_type=SessionType.BACKGROUND_TASK,
+        model=CCModel.SONNET,
+        effort=EffortLevel.MEDIUM,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await runner._run_session(DirectSessionRequest(prompt="t"), sess["id"])
+
+    row = await real_get(db, sess["id"])
+    assert row["status"] == "completed"
+    assert _json.loads(row["metadata"]).get("output_text") == "the answer"
+
+
+@pytest.mark.asyncio
 async def test_a_resent_result_cut_at_the_stored_cap_says_it_is_an_excerpt(
     db, tmp_path, monkeypatch
 ):
