@@ -66,7 +66,8 @@ async def _redispatch(db, park: dict) -> None:
         # A conversation capped after tool calls carries their inventory; the
         # note is rendered here so the stored prompt stays the bare request.
         prompt=park_helpers.with_already_ran_note(
-            payload.get("prompt", ""), payload.get("ran"),
+            payload.get("prompt", ""),
+            payload.get("ran"),
         ),
         profile=payload.get("profile", "research"),
         model=payload.get("model", "sonnet"),
@@ -159,9 +160,16 @@ async def run_resume_tick(rt, *, now: datetime | None = None) -> None:
         return
     try:
         # Always reclaim stale claims first — even in off/propose_only, a park
-        # stranded 'resuming' by a restart must return to 'parked'.
+        # stranded 'resuming' by a restart must return to 'parked'. A park whose
+        # retry already completed is closed instead: reclaiming it would send
+        # delivered work again.
+        closed = await parks.close_delivered_resuming(db)
+        if closed:
+            logger.warning("Closed %d delivered park(s) left 'resuming'", closed)
         await parks.recover_stale_resuming(
-            db, max_age_s=_STALE_RESUMING_S, live_session_ids=lambda: _runner_session_ids(rt),
+            db,
+            max_age_s=_STALE_RESUMING_S,
+            live_session_ids=lambda: _runner_session_ids(rt),
         )
 
         mode = cfg_mod.effective_mode()
