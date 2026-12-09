@@ -62,6 +62,33 @@ _DEFERRED_SIDE_EFFECT_CAP = 256
 _deferred_side_effects_count = 0
 
 
+def _timed_search(stats: dict | None, submitted: float, client: Any, **kwargs: Any) -> list[dict]:
+    """``qdrant_ops.search``, timed from inside its worker thread.
+
+    Writes into the caller's ``stats`` at thread start and at thread end (also
+    when the search raises), because the awaiting coroutine may be cancelled
+    before the call returns and could then record nothing. Searches run one at a
+    time per recall, so the sums need no lock. On a ``RequestDatabase`` the
+    facade holds a cancellation until the thread settles, so there started and
+    done are always equal by the time the caller sees the cancel.
+    """
+    if stats is None:
+        return qdrant_ops.search(client, **kwargs)
+    started = time.monotonic()
+    stats["vector_started"] = stats.get("vector_started", 0) + 1
+    stats["vector_queue_ms"] = round(
+        stats.get("vector_queue_ms", 0.0) + (started - submitted) * 1000, 1
+    )
+    try:
+        return qdrant_ops.search(client, **kwargs)
+    finally:
+        # Time first, count second: a reader that sees done == started also sees the time.
+        stats["vector_call_ms"] = round(
+            stats.get("vector_call_ms", 0.0) + (time.monotonic() - started) * 1000, 1
+        )
+        stats["vector_done"] = stats.get("vector_done", 0) + 1
+
+
 def _deferred_side_effects_inflight() -> int:
     """Number of recall side-effect tasks reserved (scheduled or running)."""
     return _deferred_side_effects_count
@@ -895,8 +922,12 @@ class HybridRetriever:
         collections = _SOURCE_TO_COLLECTIONS[source]
         candidate_limit = limit * 3
 
-        # 1. Embed query (with fallback to FTS5-only)
+        # 1. Embed query (with fallback to FTS5-only). Timed: on the proactive
+        # path this is the SECOND embed of the same text (a cache hit when warm).
+        _ts = time.monotonic()
         vector, embedding_available = await self._embed_query(query)
+        if stats is not None:
+            stats["reembed_ms"] = round((time.monotonic() - _ts) * 1000, 1)
 
         # 2. Qdrant vector search across collections (skip if no embedding)
         qdrant_results: list[dict] = []
@@ -914,6 +945,7 @@ class HybridRetriever:
                 exclude_subsystems=exclude_subsystems,
                 include_only_subsystems=include_only_subsystems,
                 include_deprecated=include_deprecated,
+                stats=stats,
             )
             if stats is not None:
                 stats["vector_ms"] = round((time.monotonic() - _ts) * 1000, 1)
@@ -1375,14 +1407,25 @@ class HybridRetriever:
         exclude_subsystems: list[str] | None,
         include_only_subsystems: list[str] | None,
         include_deprecated: bool,
+        stats: dict | None = None,
     ) -> tuple[list[dict], dict[str, dict]]:
         """Stage 2: Qdrant vector search across collections.
 
         Returns ``(qdrant_results, qdrant_by_id)`` — the score-sorted hit
         list and a first-hit-wins dedup map.
+
+        ``stats`` (optional) receives where each search is, so a request
+        cancelled mid-stage still says: ``vector_planned`` (collections to
+        search) and ``vector_submitted`` are written here on the loop;
+        ``vector_started``, ``vector_queue_ms``, ``vector_done`` and
+        ``vector_call_ms`` by the worker thread (:func:`_timed_search`).
+        submitted > started = waiting for a thread; started > done = inside the
+        client call; submitted == done with no ``vector_ms`` = waiting to resume.
         """
         qdrant_results: list[dict] = []
         qdrant_by_id: dict[str, dict] = {}
+        if stats is not None:
+            stats["vector_planned"] = len(collections)
         for coll in collections:
             # Qdrant's client is SYNCHRONOUS (no AsyncQdrantClient exists in
             # Genesis), so offload each blocking search to a worker thread — it
@@ -1393,10 +1436,14 @@ class HybridRetriever:
             # "qdrant.search" telemetry (the provider:qdrant_unreachable signal in
             # mcp/health/errors.py) is byte-identical to the inline version, and
             # The resource helper re-raises Qdrant errors after settlement.
+            if stats is not None:
+                stats["vector_submitted"] = stats.get("vector_submitted", 0) + 1
             with track_operation(self._embeddings.tracker, "qdrant.search"):
                 hits = await run_resource_thread(
                     self._db,
-                    qdrant_ops.search,
+                    _timed_search,
+                    stats,
+                    time.monotonic(),
                     self._qdrant,
                     collection=coll,
                     query_vector=vector,

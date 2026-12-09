@@ -274,7 +274,14 @@ Easy-to-forget mechanisms:
   blocked frame on stderr, instead of being killed silently. Every run also
   writes one `[hook-phases]` stderr line (`scripts/hooks/hook_phases.py`): the
   milliseconds each step took, the container's pressure stall averages, and,
-  on a hard stop, the step that was cut. The
+  on a hard stop, the step that was cut. On the server side every recall's
+  `timings_ms` (log line and `recall_trace` row) names where a cancelled request
+  was: the second query embed, each vector search's queue and call time with
+  planned/submitted/started/done counts written from the worker thread, graph
+  expansion split into its link, point and pair reads, and the container's CPU,
+  I/O and memory stall time during the request (`psi_*_ms`, null when
+  unreadable). Graph expansion's metric row is written after the response on
+  this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
