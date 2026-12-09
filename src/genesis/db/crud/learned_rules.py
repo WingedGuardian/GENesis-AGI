@@ -37,6 +37,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ from datetime import UTC, datetime
 import aiosqlite
 
 from genesis.identity.loader import _rule_key
+from genesis.identity.paths import is_structure
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,10 @@ CAUSES = frozenset({"capture", "consolidate", "owner_undo"})
 
 MAX_RULE_WORDS = 30
 MAX_WORDS_CHARS = 250
+
+#: The rendered file's entry shape, ``[source; added; id]``: rule text with it could
+#: pass for a second entry or forge one's provenance (``identity.learned``).
+_ENTRY_SHAPE = re.compile(r"\[[^\]]*;[^\]]*;[^\]]*\]")
 
 _COLUMNS = "id, scope, rule, status, retired_reason, retired_by, version, created_at, updated_at"
 
@@ -220,6 +226,12 @@ async def _history(
     )
 
 
+def looks_like_structure(rule: str) -> bool:
+    """True when *rule* imitates the file around it (as the steering writer refuses)."""
+    text = _rule_key(rule)
+    return is_structure(rule) or is_structure(text) or bool(_ENTRY_SHAPE.search(text))
+
+
 async def apply_add_rule(
     db: aiosqlite.Connection,
     *,
@@ -242,10 +254,11 @@ async def apply_add_rule(
     text = _rule_key(rule)
     if not text or len(text.split()) > MAX_RULE_WORDS:
         raise ValueError(f"a rule must be 1-{MAX_RULE_WORDS} words")
+    if looks_like_structure(rule):
+        raise ValueError("a rule must not look like file structure or a rendered entry")
     _check_evidence(source, "capture", words)
     cursor = await db.execute(
-        "SELECT 1 FROM learned_rule_evidence "
-        "WHERE source = ? AND session_id = ? AND locator = ?",
+        "SELECT 1 FROM learned_rule_evidence WHERE source = ? AND session_id = ? AND locator = ?",
         (source, session_id, locator),
     )
     if await cursor.fetchone() is not None:
@@ -284,7 +297,9 @@ async def add_rule(db: aiosqlite.Connection, **kw) -> str | None:
     captured (a re-read), the owner retired the same text in this scope, or an
     active rule of the scope already says it; the caller records a restatement
     instead. Raises ValueError on an unknown scope, source or cause, an empty or
-    over-long rule, or owner words over the length limit. Keywords as
+    over-long rule, a rule that looks like file structure (``identity.paths.
+    is_structure``) or a rendered ``[x; y; z]`` entry, or owner words over the
+    length limit. Keywords as
     :func:`apply_add_rule`.
     """
     async with transaction(db):
@@ -358,6 +373,10 @@ def _check_actor(by: str, expected_version: int | None) -> None:
         raise ValueError(f"unknown actor {by!r}")
     if by == "consolidate" and expected_version is None:
         raise ValueError("a consolidation change needs the version it read")
+
+
+# Retire and restore change what the learned files show: callers re-render via
+# identity.learned.render_all after commit (PR4 undo, PR3 consolidation).
 
 
 async def apply_retire(

@@ -472,6 +472,17 @@ Loose guidance — not prescriptive. Use your judgment based on the task require
 - `deepseek-ai/deepseek-v4-flash-0731` returned HTTP 410, reporting retirement on September 21. The previous August repoint to this model is no longer usable.
 - The authenticated catalog listed 81 models and no Xiaomi/MiMo model. Nemotron 3.5 Lightning was listed but its bounded probe timed out; a catalog entry alone does not prove working inference.
 
+### DeepSeek V4.1 Flash 1017 routing
+
+DeepSeek's native `deepseek-flash` resolves to V4.1 Flash 1017. The shipped
+`openrouter-deepseek-flash` alias pins `deepseek/deepseek-v4.1-flash-1017` and
+excludes DeepInfra, including its endpoint variants. The previous OpenRouter
+slug identifies the September 10 snapshot. NVIDIA's deprecated Flash endpoint
+remains outside the shipped chains. Historical qualification reports retain
+the model and source recorded at acquisition.
+[DeepSeek API model mapping](https://api-docs.deepseek.com/quick_start/pricing/) ·
+[OpenRouter 1017 endpoints](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017/providers)
+
 ### October 2026 public routing refresh
 
 The stable `openrouter-mimo` alias now selects `xiaomi/mimo-v2.6-pro` for eight ordinary DeepSeek Pro chain references, including executor quality review and Desk's primary route. Both Fusion panels use this model too. The novelty-suppression route and evaluation judge retain their DeepSeek Pro baseline pending separate qualification with independently labeled cases; the reflection golden set alone cannot establish replacement accuracy.

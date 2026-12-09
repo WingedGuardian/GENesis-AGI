@@ -4628,6 +4628,16 @@ verified: 242ea4a32 2026-11-30
   rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
   cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
   the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules files** (`identity/learned.py`): `render_all` writes each
+  scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
+  (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
+  start and after a capture batch adds a rule or evidence, under a fixed
+  header (never grants approval, never waives a gate, loses to owner text); one
+  `- rule [source; added; id]` line each, within 3,000 UTF-16 units per scope,
+  oldest that do not fit left out of the file with a count notice. The store
+  refuses rule text that looks like file structure or a `[x; y; z]` entry.
+  `learned_text(scope)` (`identity/learned_read.py`, no database imports)
+  returns the file only in `live`; nothing calls it yet.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -5042,6 +5052,9 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **DeepSeek V4.1 Flash 1017**: the native `deepseek-flash` alias already resolves
+  to 1017. The OpenRouter rung explicitly pins the same revision and excludes
+  DeepInfra text-inference endpoints. Chain order and membership are unchanged.
 - **litellm loads on first use, not on import** (#3558): `litellm_delegate`
   imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
   worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing
