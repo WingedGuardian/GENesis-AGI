@@ -40,7 +40,7 @@ import json
 import logging
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -749,6 +749,11 @@ class ChatTurn:
     # Telegram only: the text of the Genesis message the owner replied to, from the
     # update (stored rows miss voice and caption replies and later answer chunks).
     replied: str | None = None
+    # When the turn began (built at its start): the quote check reads the Genesis
+    # messages stored before it, which under the chat lock are those shown before.
+    started: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="microseconds")
+    )
 
 
 # Interim progress rows (channels/telegram/_progress.py): Genesis text, never a reply.
@@ -761,9 +766,9 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
     A Telegram turn is keyed by its chat, because message ids are unique per chat
     and a chat outlives its Genesis sessions. Its context is the Genesis message it
     replies to (``turn.replied`` from the update, else that message's stored row),
-    else the last Genesis reply stored before it; the quote check
-    covers every Genesis message among the :data:`_LOOKBACK` messages before it in
-    the same thread (a forum topic, or the chat's unthreaded messages). None when
+    else the last Genesis message sent before it (by Telegram message id); the quote check
+    covers every Genesis message among the :data:`_LOOKBACK` messages stored before
+    the turn began (``turn.started``) in the same thread (a forum topic, or the chat's unthreaded messages). None when
     the message was never stored. A terminal turn has no stored messages: it is
     keyed by its Genesis session, and its context and quote check come from the
     replies the loop kept (``turn.earlier``).
@@ -790,16 +795,22 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
     if own is None:
         logger.info("Correction capture skipped: message %d not stored", turn.message_id)
         return None
-    # Telegram's own message order, not insertion order: an answer can be stored
-    # after a later owner message (a voice reply is stored once speech is sent).
+    # Every message stored before this turn began. The adapter's chat lock runs
+    # each turn whole (model call, send, speech, store), so that is every Genesis
+    # message shown before it, whatever its id: an answer sent in chunks is stored
+    # under its last chunk, and a voice answer once speech is sent, both possibly
+    # after this message arrived. The reply to this turn is stored later. Whole
+    # answers stay whole, so a quote spanning two chunks is still found. A row with
+    # an earlier message id also counts (a clock step, a row stored late): both
+    # bounds only add Genesis text, so the check can only get stricter.
     cursor = await db.execute(
-        "SELECT direction, sender, content FROM telegram_messages WHERE chat_id = ? "
-        "AND message_id < ? AND thread_id IS ? ORDER BY message_id DESC LIMIT ?",
-        (turn.chat_id, turn.message_id, turn.thread_id, _LOOKBACK),
+        "SELECT direction, sender, content, message_id FROM telegram_messages "
+        "WHERE chat_id = ? AND (timestamp <= ? OR message_id < ?) AND thread_id IS ? "
+        "ORDER BY timestamp DESC, id DESC LIMIT ?",
+        (turn.chat_id, turn.started, turn.message_id, turn.thread_id, _LOOKBACK),
     )
-    replies = [  # newest first
-        (row[1], row[2] or "") for row in await cursor.fetchall() if row[0] == "outbound"
-    ]
+    rows = [row for row in await cursor.fetchall() if row[0] == "outbound"]
+    replies = [(row[1], row[2] or "") for row in rows]  # newest first
     cursor = await db.execute(
         "SELECT content FROM telegram_messages "
         "WHERE chat_id = ? AND message_id = ? AND direction = 'outbound'",
@@ -813,7 +824,17 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
         context = replied[0] or ""
         replies.append(("genesis", context))
     else:
-        context = next((text for sender, text in replies if sender != _PROGRESS_SENDER), "")
+        # The last Genesis message sent before the owner's, in Telegram's order: a
+        # reply stored before this turn began may have been sent after the owner
+        # wrote (they wrote while the previous turn was still running).
+        context = next(
+            (
+                row[2] or ""
+                for row in sorted(rows, key=lambda r: -r[3])
+                if row[1] != _PROGRESS_SENDER and row[3] < turn.message_id
+            ),
+            "",
+        )
     seen = frozenset(text for _, text in replies)
     return OwnerTurn(
         str(turn.chat_id),

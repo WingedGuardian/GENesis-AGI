@@ -4630,8 +4630,9 @@ verified: 242ea4a32 2026-11-30
   `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
   context is the Genesis message replied to (its text read from the update; the
   voice transcript echo is not Genesis text), else the last Genesis reply, and
-  the quote check covers the 200 `telegram_messages` rows before it in the same
-  thread, in Telegram message order, each also as Telegram shows it (the
+  the quote check covers the 200 `telegram_messages` rows in the same thread
+  stored before the turn began (the chat lock runs each turn whole, so these are
+  the Genesis messages shown before it), each also as Telegram shows it (the
   channel converter's output, HTML rows with tags dropped). Telegram's own
   quote and code-block spans reach capture as Markdown quote and fence blocks,
   so they count as pasted. Terminal: keyed by the Genesis session and a clock reading; context

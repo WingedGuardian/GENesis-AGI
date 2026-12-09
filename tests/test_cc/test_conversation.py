@@ -306,6 +306,28 @@ async def test_an_owner_chat_message_is_captured_with_the_owners_words(
 
 
 @pytest.mark.asyncio
+async def test_a_chat_turn_starts_before_its_reply_exists(db, mock_invoker, assembler, chat_capture):
+    """The quote check reads Genesis messages stored before the turn began, so the
+    turn must be handed to capture before the model runs (and its reply is sent)."""
+    from datetime import UTC, datetime
+
+    _, spy = chat_capture
+    called_at = []
+
+    async def _stream(inv, on_event=None):
+        called_at.append(datetime.now(UTC).isoformat(timespec="microseconds"))
+        return _make_output()
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "never do that", user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        message_id=5,
+    )
+    assert spy.call_args.args[3].started <= called_at[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", [CCTimeoutError("slow"), CCProcessError("boom")])
 async def test_a_turn_whose_call_fails_is_still_captured(
     db, mock_invoker, assembler, chat_capture, error

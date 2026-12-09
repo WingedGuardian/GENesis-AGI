@@ -1102,9 +1102,14 @@ def test_a_redaction_placeholder_never_anchors_a_rule():
 # ── Genesis-chat source ─────────────────────────────────────────────────────
 
 
+# A row stored after any turn a test builds now has begun.
+_LATER = (_now() + timedelta(hours=1)).isoformat()
+
+
 async def _chat(db_path):
-    """A Telegram chat: Genesis, a progress note, the owner's message 5, and rows
-    after it, in another thread and in another chat."""
+    """A Telegram chat: Genesis, a progress note, the owner's message 5, rows in
+    another thread and in another chat, and the reply to message 5, stored after
+    its turn began."""
     from genesis.db.crud.telegram_messages import store
 
     conn = await aiosqlite.connect(str(db_path))
@@ -1126,6 +1131,8 @@ async def _chat(db_path):
             sender=sender,
             content=content,
             direction=direction,
+            # the reply to message 5 is stored after its turn began
+            timestamp=_LATER if mid == 6 else None,
         )
     return conn
 
@@ -1248,38 +1255,86 @@ def test_the_html_view_never_strips_across_lines():
     assert all("If n operator" not in v for v in views)
 
 
-async def test_an_answer_stored_after_a_later_owner_message_is_still_earlier(db_path):
-    """History follows Telegram message order: a voice reply is stored once
-    speech is sent, which can be after the next owner message is stored."""
+async def test_the_context_is_the_last_reply_sent_before_the_owner_wrote(db_path):
+    """The owner wrote while the previous turn was still running: its reply is
+    stored before this turn began, so it is in the quote check, but the owner had
+    not seen it, so it is not the context."""
+    from genesis.db.crud.telegram_messages import store
+
+    conn = await aiosqlite.connect(str(db_path))
+    try:
+        for mid, sender, content, direction in [
+            (10, "genesis", GENESIS, "outbound"),
+            (11, "user", "first question", "inbound"),
+            (12, "user", OWNER, "inbound"),  # sent while 11 was still being answered
+            (13, "genesis", "The answer to the first question.", "outbound"),
+        ]:
+            await store(
+                conn, chat_id=60, message_id=mid, sender=sender, content=content,
+                direction=direction,
+            )
+        owner = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 60, None, 12, OWNER))
+        assert owner.context == GENESIS
+        assert "The answer to the first question." in owner.genesis_texts
+    finally:
+        await conn.close()
+
+
+async def test_a_row_with_an_earlier_id_counts_whatever_its_timestamp(db_path):
+    """A clock step or a late store must not drop Genesis text sent before."""
     from genesis.db.crud.telegram_messages import store
 
     conn = await aiosqlite.connect(str(db_path))
     try:
         await store(
-            conn, chat_id=50, message_id=1, sender="user", content="hi", direction="inbound"
+            conn, chat_id=61, message_id=5, sender="genesis", content=GENESIS,
+            direction="outbound", timestamp=_LATER,
         )
         await store(
-            conn, chat_id=50, message_id=3, sender="user", content=OWNER, direction="inbound"
+            conn, chat_id=61, message_id=6, sender="user", content=OWNER, direction="inbound"
         )
-        await store(  # stored last, sent before message 3
-            conn,
-            chat_id=50,
-            message_id=2,
-            sender="genesis",
-            content=GENESIS,
-            direction="outbound",
-        )
+        owner = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 61, None, 6, OWNER))
+        assert GENESIS in owner.genesis_texts and owner.context == GENESIS
+    finally:
+        await conn.close()
+
+
+def test_the_turn_start_keeps_its_microseconds():
+    started = cx.ChatTurn("gs-1", 1, None, 1, "x").started
+    assert len(started.split("+")[0].split(".")[1]) == 6
+
+
+async def test_history_is_every_genesis_message_stored_before_the_turn_began(db_path):
+    """The chat lock runs each turn whole, so every Genesis row stored before this
+    turn began was shown before it, whatever its id: an answer sent in chunks is
+    stored under its last chunk id, which can follow the owner message id. The
+    reply to this turn is stored after it began and is left out."""
+    from genesis.db.crud.telegram_messages import store
+
+    conn = await aiosqlite.connect(str(db_path))
+    try:
         await store(
-            conn,
-            chat_id=50,
-            message_id=4,
-            sender="genesis",
-            content="Later.",
+            conn, chat_id=50, message_id=101, sender="user", content=OWNER, direction="inbound"
+        )
+        chunked = f"First chunk text. {GENESIS} Last chunk text."
+        await store(  # the whole answer, under its last chunk id
+            conn, chat_id=50, message_id=102, sender="genesis", content=chunked,
             direction="outbound",
         )
-        turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", 50, None, 3, OWNER))
-        assert turn.context == GENESIS and GENESIS in turn.genesis_texts
-        assert "Later." not in turn.genesis_texts
+        pasted = f"No. {GENESIS} Last chunk text. Never again."  # copied across chunks
+        turn = cx.ChatTurn("gs-1", 50, None, 101, pasted)
+        await store(  # the reply to this turn
+            conn, chat_id=50, message_id=103, sender="genesis", content="Later.",
+            direction="outbound", timestamp=_LATER,
+        )
+        owner = await cx.chat_owner_turn(conn, turn)
+        assert chunked in owner.genesis_texts
+        # its last chunk was sent after the owner wrote, so it is not the context
+        assert owner.context == ""
+        assert "Later." not in owner.genesis_texts
+        # a quote spanning the chunk boundary is in the whole answer
+        item = _result(quote=f"{GENESIS} Last chunk text")
+        assert cx._check(item, owner)[0] == "quote_in_genesis_turn"
     finally:
         await conn.close()
 
