@@ -1,1 +1,0 @@
-- The systemd journal cap Genesis sets is now 2% of the disk that holds the journal (between 200 MB and 1 GB) instead of a fixed 200 MB, so logs reach back days rather than hours on a typical disk. Existing installs receive the new value on their next update; a drop-in edited by hand is still kept and named.

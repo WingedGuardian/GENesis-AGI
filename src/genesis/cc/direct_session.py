@@ -1185,6 +1185,11 @@ class DirectSessionRunner:
     def is_active(self, session_id: str) -> bool:
         return session_id in self._active
 
+    def active_session_ids(self) -> frozenset[str]:
+        """Sessions this process has spawned and not yet finished: waiting for
+        a slot, running, or delivering. Empty after a restart."""
+        return frozenset(self._active)
+
     def register_admission(self, task: asyncio.Task) -> None:
         """Track a task that may adopt a receipt; refused once shutdown began."""
         if self._closing:

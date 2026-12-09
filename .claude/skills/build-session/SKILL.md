@@ -2108,7 +2108,12 @@ closed list), or the built-in `/code-review`, tied to the branch. Tied means the
 in the branch's linked worktree, the session itself was on the branch when it started (Claude
 Code records the session's branch, not the reviewer's), or its prompt names the branch or
 worktree as a whole word or a path into it, so **a reviewer dispatched from another directory
-must name them**. A reviewer that ran in a reused worktree while the session was on another
+must name them**. The prompt is read first (#5240): when it names a worktree path, the first
+one decides, and a review whose first worktree path is another worktree does not count;
+when it names none, a prompt naming only another branch does not count. So **put this
+worktree's path first in every reviewer prompt**; each refusal prints the path to use. Such
+a review still holds what it found (a CONTRADICTS, an unverified spec) and clears nothing. A
+reviewer that ran in a reused worktree while the session was on another
 feature branch does not carry over to the next branch; one run while the session was on the
 default branch does, since its record cannot say which branch the worktree held. A reviewer still running, one
 stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a review
@@ -2139,7 +2144,8 @@ be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, o
 `git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
 as the first step, with nothing after the create, counts as writing nothing, so
 `git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
-that clears a CONTRADICTS must name the branch or worktree in its prompt. A body naming
+that clears a CONTRADICTS must name the branch or worktree in its prompt, with no other
+worktree's path before it. A body naming
 spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
 verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
 specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be

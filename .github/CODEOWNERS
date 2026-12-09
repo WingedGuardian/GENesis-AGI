@@ -51,13 +51,15 @@
 /.claude/hooks/                     @WingedGuardian
 /config/behavioral_rules/           @WingedGuardian
 
-# ── Named hook-surface files (mirrors _HOOK_SURFACE_FILES, all 34) ─────────
+# ── Named hook-surface files (mirrors _HOOK_SURFACE_FILES) ────────────────
 /.claude/settings.json              @WingedGuardian
+/.codex/config.toml                  @WingedGuardian
 /config/protected_paths.yaml        @WingedGuardian
 /config/repo_topology.yaml          @WingedGuardian
 /scripts/bash_safety_hook.sh        @WingedGuardian
 /scripts/behavioral_linter.py       @WingedGuardian
 /scripts/check_stale_pending.py     @WingedGuardian
+/scripts/codex_shared_guards.py      @WingedGuardian
 /scripts/content_safety_hook.py     @WingedGuardian
 /scripts/contribution_offer_hook.py @WingedGuardian
 /scripts/edit_failure_sensor.py     @WingedGuardian
@@ -85,6 +87,8 @@
 /config/external_review.yaml            @WingedGuardian
 /scripts/external_review.py             @WingedGuardian
 /scripts/premise_gate.py                @WingedGuardian
+/scripts/issue_labels.py                @WingedGuardian
+/config/issue_labels.yaml               @WingedGuardian
 /scripts/delivery_marker.py             @WingedGuardian
 /scripts/review_budget.py               @WingedGuardian
 /scripts/review_findings.py             @WingedGuardian

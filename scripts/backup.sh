@@ -99,6 +99,8 @@ source "$_SCRIPT_DIR/lib/dr_lock.sh"
 # sourced here, before any cd, so its home rule is the one both scripts use.
 # shellcheck source=scripts/lib/backup_core_paths.sh
 source "$_SCRIPT_DIR/lib/backup_core_paths.sh"
+# shellcheck source=scripts/lib/backup_push.sh
+source "$_SCRIPT_DIR/lib/backup_push.sh"
 _GENESIS_HOME="$(realpath -s -m -- "$(_backup_core_home)")"
 # This legacy derivation can select a different path from the raw lock home.
 refuse_if_test_fenced_live "$_GENESIS_HOME" || exit 97
@@ -2353,15 +2355,30 @@ if git diff --cached --quiet; then
     log "No changes since last backup"
     # Remote is in sync only if HEAD is not ahead of upstream — a PRIOR run's push
     # may have failed, leaving unpushed commits despite a clean worktree today.
-    if git rev-list --count '@{u}..HEAD' 2>/dev/null | grep -qx 0; then
+    # Push them now rather than waiting for a run that has changes of its own.
+    _PENDING_PUSH="$(backup_unpushed_count)"
+    if [ "$_PENDING_PUSH" = 0 ]; then
         _TIER1_PUSHED=true
+    elif [ -n "$_PENDING_PUSH" ]; then
+        log "Pushing ${_PENDING_PUSH} backup commit(s) an earlier run could not push"
+        if backup_push_with_retry log; then
+            _TIER1_PUSHED=true
+            log "Earlier backup commit(s) pushed"
+        else
+            _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
+            if [ "$_FAILURE_CLASS" = "none" ]; then
+                _FAILURE_CLASS="non_db"
+                _FAILURE_STAGE="git_push"
+            fi
+            log "ERROR: git push failed — earlier backup commit(s) exist locally only (not replicated to remote)"
+        fi
     fi
 else
     # Explicit error handling — set -e is suppressed by ||.
     # Without this, a corrupt git repo silently kills the script
     # (as happened 2026-05-08 through 2026-05-25: 17 days unnoticed).
     if git commit -m "backup: $(date -Iseconds)" --quiet 2>&1; then
-        if ! git push --quiet 2>&1; then
+        if ! backup_push_with_retry log; then
             # Append, never overwrite — an earlier SF3/SF4 failure reason must
             # survive into the status file alongside the push failure.
             _FAILURE_REASON="${_FAILURE_REASON:+$_FAILURE_REASON; }git push failed — backup exists locally only (not replicated to remote)"

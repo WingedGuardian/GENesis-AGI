@@ -19,6 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 
+from genesis.guardian.remote import _DISK_RE
 from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
@@ -171,6 +172,10 @@ async def coordinate_grow_disk(
     re-check included). The wall bound uses the project 2h floor — a full-VM
     dump legitimately runs long; this is not a safety timeout.
     """
+    # The execute verb refuses a bad name too; refusing it here keeps it out of
+    # the proposal text the owner is shown.
+    if not isinstance(disk, str) or not _DISK_RE.fullmatch(disk):
+        return {"ok": False, "stage": "refused", "error": "invalid disk name"}
     status = await remote.provision_status()
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
