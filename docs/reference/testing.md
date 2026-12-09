@@ -167,7 +167,10 @@ that fails and then passes does not fail the run, but it is never silent:
   missing (seen once in 16 runs, cause not established); this check keeps such
   a run red.
 - The "Account for retried tests" step lists every retried test, and every
-  test with no outcome, in the run summary.
+  test with no outcome, in the run summary. Test execution, accounting and
+  artifact upload use `runtime/rerun-ledger.json` from successful storage
+  preparation, or `$RUNNER_TEMP/rerun-ledger.json` if preparation did not
+  succeed or its ledger output is empty.
 - On a main push, the `flaky-report` job files each retried test as a `flaky`
   issue titled `Flaky test: <node id>`, or comments on the open one. A
   dispatch runs it as a dry run. Set the repository variable
@@ -497,6 +500,9 @@ It also reports reads of the real credential files (the deployed `secrets.env`,
   box lock file, `/dev`, and `__pycache__` / `.pytest_cache` directories.
 - Each write is classed by where it lands (the deployed checkout, this checkout,
   `~/.genesis`, `~/.claude`, elsewhere in the home) and attributed to the test.
+  The audit resolves `~/.genesis` and `~/.claude` at startup, including when a
+  symlink places the directory outside the home. Test-owned roots still take
+  precedence.
 - The run summary counts tests per class under "audit observations";
   `GENESIS_LIVE_WRITES_REPORT=<file>` writes one escaped tab-separated line per
   (test, class, operation, path), on every run.
@@ -564,7 +570,7 @@ full-suite census is empty.
 Ordinary CI keeps its existing runtime dependency ranges. The shared-only
 protocol and shared CLI suites require the exact versions admitted by
 `genesis.mcp.shared_http._settings.require_qualified_stack`; an unsupported
-ordinary environment explicitly skips those four modules before SDK imports.
+ordinary environment explicitly skips those six modules before SDK imports.
 Pure configuration and missing/later-version refusal tests remain ordinary
 tests in `tests/test_mcp/test_shared_http_settings.py`.
 
@@ -575,15 +581,23 @@ read-only permissions. `GENESIS_REQUIRE_SHARED_MCP_QUALIFICATION=1` is test-only
 qualification refusal becomes a collection error in this job. No production
 version, feature, credential or rollout gate changes.
 
-The protocol step names the admission, policy, actual HTTP and shared CLI modules
-explicitly. The CLI checks start all four real factories with disposable local
+The protocol step names admission, policy, actual HTTP, shared CLI, explicit
+forwarder and forwarder HTTP-error modules, plus the SDK-independent credential
+reader tests. The CLI checks start all four real factories with disposable local
 dependencies, exercise catalog/authentication/read calls over TCP, and observe
 SDK shutdown and registered-owner drainage before resource closure on SIGTERM.
 They also exercise path/abstract readiness datagrams after bind and cleanup on
 failed notification, bind failure and shutdown requested during startup. The
 memory notification-failure case checks its actual provider/cache closers.
+Forwarder tests run real stdio pipes against those factories and a disposable
+P4 service: full catalogs/seeds, caller separation/auth refusal, raw admission,
+typed IDs, cancellation, EOF under initialization/output pressure, long/large
+replies, legacy callbacks, busy neighbors, malformed JSON/SSE and no replay
+after a recorded effect. HTTP-error tests enumerate redirect/status/content-type
+and typed-business-error branches through the actual SDK with in-memory HTTP.
+They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 104 cases. Installation, collection, test or report-check failure
+and a floor of 262 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. Ordinary skip-budget changes require observed
 skip identities; this workflow does not raise that budget automatically.

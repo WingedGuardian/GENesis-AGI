@@ -857,6 +857,24 @@ call_sites:
     - gemini-free
     default_paid: true
     description: Post-execution retrospective learning extraction
+  # Learned-rules capture (learning/corrections.py): one batched call per memory
+  # extraction cycle judges the owner's typed turns for corrections (scope, rule,
+  # verbatim quote). It sends owner turns from the same transcripts that
+  # 9_fact_extraction sends to API providers. Workhorse tier first (quality over
+  # cost): a wrong rule costs more than the call.
+  correction_classify:
+    chain:
+    - glm
+    - openrouter-sonnet
+    - deepseek-flash
+    - openrouter-deepseek-flash
+    - mistral-large-free
+    - gemini-free
+    default_paid: true
+    retry_profile: background
+    dispatch: api
+    description: Classify the owner's typed turns as corrections and draft scoped
+      learned rules (validated in code before storing)
   44_task_premortem:
     chain:
     - deepseek-flash
@@ -1152,6 +1170,43 @@ call_sites:
       chain BY DESIGN (no API fallback; a failed run re-covers its window
       next boundary); the detached worker spawns CC directly and reports via
       record_last_run_detached. Registered for neural-monitor visibility.
+  # /resume done-marker classifier (cc/resume_marker/judges.py). Headless Claude
+  # Code, never an API provider: session excerpts go only to Anthropic, via the
+  # subscription (owner ruling 2026-12-02). Empty chain BY DESIGN, the
+  # repo_pulse / ambient_arbiter shape: no API fallback, the router never
+  # dispatches these sites, and a failed call only means the session is not
+  # marked this run. Model PINNED in judges.py (CC aliases sonnet / opus).
+  resume_done_judge_a:
+    chain: []
+    dispatch: cli
+    cc_model: Sonnet
+    never_pays: true
+    description: >-
+      /resume done-marker judge A (headless CC, `sonnet` alias): reads an idle
+      interactive session (last 6 turns, mission, ledger) and answers DONE /
+      NOT_DONE / ABSTAIN with a confidence. A session is marked only if judge A
+      and judge B both say DONE with high confidence and the auditor confirms.
+      Session excerpts go only to Anthropic. Prompt: RESUME_JUDGE_A.md.
+  resume_done_judge_b:
+    chain: []
+    dispatch: cli
+    cc_model: Sonnet
+    never_pays: true
+    description: >-
+      /resume done-marker judge B (headless CC, `sonnet` alias): the same session
+      as judge A, framed as "who is this session waiting on: itself, the owner,
+      or nobody?". Session excerpts go only to Anthropic. Prompt:
+      RESUME_JUDGE_B.md.
+  resume_done_auditor:
+    chain: []
+    dispatch: cli
+    cc_model: Opus
+    never_pays: true
+    description: >-
+      /resume done-marker auditor (headless CC, `opus` alias): runs only when both
+      judges say DONE/high, reads a wider excerpt (last 12 turns) and refutes by
+      default. Only CONFIRM lets a session be marked. Session excerpts go only to
+      Anthropic. Prompt: RESUME_AUDITOR.md.
 retry:
   # max_total_s: aggregate wall-clock ceiling (seconds) across a single
   # route_call's retries x chain length. A safety net against pathological

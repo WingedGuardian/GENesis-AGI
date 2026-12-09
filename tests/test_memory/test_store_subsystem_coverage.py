@@ -70,6 +70,7 @@ USER_CONTEXT_ALLOWLIST: dict[str, str] = {
     "(first_party user-history content; never touches prod; not a subsystem)",
     "knowledge/ingest_upload.py::_store_as_is": "user-uploaded knowledge_base content (external-world, recallable)",
     "knowledge/orchestrator.py::_store_units": "ingested knowledge units (external-world, recallable)",
+    "learning/corrections.py::_remember": "owner corrections that are not rules (project rulings, pasted material marked external_untrusted); first-party user content that must stay in recall",
     "mcp/memory/core.py::memory_store": "user-invoked MCP store",
     "mcp/memory/core.py::memory_extract": "user-invoked MCP extraction",
     "mcp/memory/core.py::memory_synthesize": "user-invoked MCP synthesis",

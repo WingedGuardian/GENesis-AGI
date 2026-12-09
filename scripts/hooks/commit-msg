@@ -9,6 +9,8 @@
 #   2. This install's EXACT non-classable identifiers (private repo/host names,
 #      hardware, tokens) read from the local release-fingerprint file when
 #      present — zero private bytes are tracked in this file.
+#   2b. A Co-authored-by trailer (blocks): it carries an email address into a
+#      message that cannot be rewritten once pushed.
 #   3. ADVISORY (never blocks): security-INCIDENT framing — a past-tense claim
 #      that this system leaked/exposed/stored credentials. Layers 1-2 are about
 #      PRIVACY (who/where); this one is a different axis that those miss.
@@ -52,10 +54,22 @@ CLASS_PATTERNS='\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\b192\.168\.[0-9]{1,3
 blocked=0
 fingerprint_blocked=0
 
+# The Co-authored-by key (layer 2b below), defined first because layer 1 prints
+# its matching lines and must not print one that holds the trailer's address.
+# The key may sit behind a comment character: `git commit -m` and `-F` keep
+# comment lines, so a commented-out trailer still lands with its address.
+CO_AUTHOR_RE='^([#;@!$%^&|:/]+[[:space:]]*)?co-authored-by[[:space:]]*:'
+
 if grep -qE "$CLASS_PATTERNS" "$MSG_FILE"; then
     echo ""
     echo "BLOCKED: Commit message contains a private-range network address."
-    grep -nE "$CLASS_PATTERNS" "$MSG_FILE"
+    grep -nE "$CLASS_PATTERNS" "$MSG_FILE" | while IFS= read -r _l1_line; do
+        if printf '%s\n' "${_l1_line#*:}" | grep -qiE "$CO_AUTHOR_RE"; then
+            echo "${_l1_line%%:*}: (a Co-authored-by line, not shown)"
+        else
+            printf '%s\n' "$_l1_line"
+        fi
+    done
     blocked=1
 fi
 
@@ -195,6 +209,35 @@ PY
     fi
 fi
 
+# Layer 2b — a Co-authored-by trailer. It carries an email address, the
+# branch leak scan reads every commit message on a push, and a pushed message
+# cannot be rewritten (no force-push), so one trailer leaves a branch red for
+# good. A block, not an advisory (owner ruling 2026-12-05): before the push the
+# fix is free, and a contributor is credited by GitHub handle in the text
+# instead. Line numbers only: the matched line holds the address, and the
+# other output paths below (the privacy tail, the framing advisory) check
+# co_author_blocked so neither echoes the message nor offers --no-verify, and
+# layer 1 above prints such a line by number only. The key must start its line
+# (after optional comment characters), as git requires of a trailer. The whole message is
+# read: git cuts at a scissors line only for `git commit -v`, and a real diff
+# line below one starts with a space, `+` or `-`, so it never matches. Scope
+# is this trailer only (the owner's ruling): an indented spelling, other
+# address lines, and commits made by cherry-pick or rebase (which never run
+# commit-msg) are not covered.
+co_author_lines=$(grep -naiE "$CO_AUTHOR_RE" "$MSG_FILE" | cut -d: -f1 | paste -sd, -)
+co_author_blocked=0
+co_author_subject=0
+if [ -n "$co_author_lines" ]; then
+    echo ""
+    echo "BLOCKED: Commit message contains a Co-authored-by line (line $co_author_lines)."
+    echo "  Delete that line and commit again. Credit a contributor by GitHub handle"
+    echo "  and PR number in the message text instead."
+    co_author_blocked=1
+    # As for a fingerprint: the advisory withholds the subject only when the
+    # subject itself is the trailer.
+    case ",$co_author_lines," in *,1,*) co_author_subject=1 ;; esac
+fi
+
 # Layer 3 — ADVISORY, subject line only.
 #
 # SCOPE, decided by measurement rather than by what the regex happened to do.
@@ -310,8 +353,13 @@ _emit_framing_advisory() {
     # matches stay quotable — it already echoes its own matching lines, so
     # withholding the subject there would cost the advisory its clarity while
     # concealing nothing.
+    #
+    # The same holds for a Co-authored-by block: a message whose first line is
+    # the trailer has that trailer, address included, as its subject.
     if [ "$fingerprint_blocked" -eq 1 ]; then
         echo "  (subject withheld — it matched an install fingerprint above)"
+    elif [ "$co_author_subject" -eq 1 ]; then
+        echo "  (subject withheld — it is a Co-authored-by line, see above)"
     else
         echo "  $framing_hit"
     fi
@@ -332,12 +380,23 @@ _emit_framing_advisory() {
 if [ "$blocked" -eq 1 ]; then
     echo ""
     echo "Remove private IPs, hostnames, or account IDs from the commit message."
-    echo "If this is a false positive, commit with --no-verify (but think twice)."
+    # --no-verify would also skip the Co-authored-by block, which has no false
+    # positive to escape: the line is deleted, never committed past the hook.
+    if [ "$co_author_blocked" -eq 0 ]; then
+        echo "If this is a false positive, commit with --no-verify (but think twice)."
+    fi
     echo ""
     # AFTER the block's own remedy, never before it. Printed above, the advisory
     # sat directly on top of the "--no-verify" escape hatch, which disarms every
     # hook including the privacy gates — an advisory should not read as
     # instructions for getting past a block it has nothing to do with.
+    _emit_framing_advisory
+    exit 1
+fi
+
+if [ "$co_author_blocked" -eq 1 ]; then
+    # Its own remedy is printed above; the privacy tail and its --no-verify
+    # escape do not apply to a trailer the author can simply delete.
     _emit_framing_advisory
     exit 1
 fi

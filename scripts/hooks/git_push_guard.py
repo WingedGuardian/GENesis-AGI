@@ -359,11 +359,16 @@ try:
         body_file_path,
         body_file_path_problem,
         command_words,
+        compose_receipt,
         compose_squash_body,
         files_trusted,
         is_help_only,
+        matches_with_receipt,
         read_body_file,
+        reserved_trailer_key,
         shell_rewrites,
+        strip_receipt,
+        with_receipt,
         write_body_file,
     )
     from git_repo_selection import (  # noqa: E402
@@ -472,6 +477,97 @@ _CARRIER_GATED_MENTION = re.compile(
     r"--force(?:-with-lease)?\b|--no-verify\b|--admin\b|\b(?:push|merge|commit)\b|"
     + _MERGE_MUTATION_WORDS
 )
+
+# A gated OPERATION written out in a launcher's text: the program next to its verb
+# (`git … push|merge`, a `git-push|merge` binary, `gh … pr merge|create`), never a
+# bare word. Bare words would refuse `find . -exec grep -l push {} \;`; MEASURED,
+# this phrase occurs in 1 of 261,204 recorded commands inside a `find -exec`.
+# The scan must stay linear, or a long launcher outlives the hook's 10 s kill and
+# the command runs unchecked (fail open). MEASURED in review: a separate option
+# value that could start with `-` backtracked exponentially (`git -a -a … x`, 17 s
+# at 36 words), and an unbounded option run re-walked the text from every `git`
+# word (`git -git git -git …`, 26 s at 40 KB). So a value never starts with `-`
+# (each word is an option or a value, one way), and the run is capped at
+# _PHRASE_OPTION_LIMIT options. A misread launcher spelling more options than that
+# before its verb is not caught here; a payload the parser reads still is.
+_PHRASE_OPTION_LIMIT = 16
+_PHRASE_OPTION = r"(?:\s+-{1,2}[A-Za-z][\w.-]*(?:=[^\s;|&]+|\s+[^\s;|&-][^\s;|&]*)?)"
+_LAUNCHER_GATED_PHRASE = re.compile(
+    rf"(?<![\w.-])git{_PHRASE_OPTION}{{0,{_PHRASE_OPTION_LIMIT}}}"
+    r"\s+(?:push|merge)(?![\w-])"
+    r"|(?<![\w.-])git-(?:push|merge)(?![\w-])"
+    rf"|(?<![\w.-])gh{_PHRASE_OPTION}{{0,{_PHRASE_OPTION_LIMIT}}}"
+    r"\s+pr\s+(?:merge|create)(?![\w-])"
+)
+# The gated verbs a program named by find's `{}` may be handed: git's push or
+# merge, or gh's `pr` with merge or create anywhere after it (flags such as
+# `-R owner/repo` can sit between them: review finding). Read by word, so linear.
+_FOUND_PROGRAM_GIT_VERBS = re.compile(r"(?<![\w-])(?:push|merge)(?![\w-])")
+
+
+def _found_program_gated(words: list[str]) -> bool:
+    """Whether the words handed to a found program (`-exec {} …`) carry a gated
+    git or gh operation, whatever program the `{}` turns out to be.
+
+    The `{}` is read as git and then as gh, through the same parse and
+    classifiers a typed command meets, so every way the gate reads git or gh
+    (aliases, `-c`, `-R owner/repo`, help requests) covers it too: a word scan of
+    its own kept missing spellings the gate already reads (round-2 premise
+    check). The word scan stays beside it, as the owner's ruling words it."""
+    for program in ("git", "gh"):
+        found, blind = analyze_checked(shlex.join([program, *words]))
+        # Unreadable as git or gh: what runs is unknown, so it is refused, as an
+        # unreadable typed command naming git is (round-3 premise check: an
+        # unquoted `$(echo pu)sh` split by the parse came back blind, unsegmented).
+        if blind is not None and not found:
+            return True
+        for seg in found:
+            # A verb the shell builds (`{} "$ACTION" feature`) is unresolved, and
+            # typed `git "$ACTION" feature` is refused for it (round-3 finding).
+            if seg.verb_unresolved and seg.exe in _GATED_EXES:
+                return True
+            if is_help_only(seg.argv):
+                continue
+            if seg.exe == "git" and git_subcommand(seg.argv) in ("push", "merge"):
+                return True
+            if gh_pr_subcommand(seg.argv) in ("create", "merge"):
+                return True
+            if seg.dropped and any(mentions(t, _PAYLOAD_NAMES_GIT) for t in seg.dropped):
+                return True
+    if _FOUND_PROGRAM_GIT_VERBS.search(" ".join(words)):
+        return True
+    lowered = [w.lower() for w in words]
+    if "pr" not in lowered:
+        return False
+    return any(w in ("merge", "create") for w in lowered[lowered.index("pr") + 1:])
+# A dropped payload's text naming a program the gate checks. Deliberately broad:
+# the parse could not read the payload, so what it runs is unknown, and this is the
+# rule a typed unreadable command gets (refuse when it names git or gh).
+_PAYLOAD_NAMES_GIT = re.compile(r"(?<![\w.-])(?:git|gh)(?![\w.-])|(?<![\w.-])git-[a-z]")
+
+
+def _modelled_launcher(seg) -> bool:
+    """A segment of a launcher whose payload the parser reads (`_launcher_payloads`).
+
+    The push guard refuses such a segment when its text names a gated operation
+    and no carried gated segment came out of it. Usually the payload was misread
+    or dropped (too many, over budget, unreadable), and a dropped payload must not
+    be a way past the gate (#2997). The rule cannot tell that from a payload read
+    fine that only carries the phrase as data (`find -exec grep 'git push'`), so
+    that is refused too: MEASURED 1 of 261,204 recorded commands, and the message
+    names the way out."""
+    exe, argv = seg.exe, seg.argv
+    if exe == "find":
+        return any(t in ("-exec", "-execdir", "-ok", "-okdir") for t in argv)
+    if exe in ("busybox", "toybox", "flock") or re.fullmatch(r"git-[a-z][a-z0-9-]*", exe):
+        return True
+    if exe == "git":
+        k = git_subcommand_index(argv)
+        head = argv[1:k] if k is not None else argv[1:]
+        return (k is not None and argv[k] in ("submodule", "rebase", "bisect")) or any(
+            "alias." in t.lower() for t in head
+        )
+    return False
 
 # `gh pr create` is the FOURTH gated operation (it can push or fork the branch —
 # see _pr_create_would_publish), and it was missing from the mention set above.
@@ -812,7 +908,8 @@ def _api_merge_deny(segs, cmd: str, payload: dict) -> str | None:
             head,
             f"Merge with the gated command instead: run `python3 "
             f"scripts/hooks/git_push_guard.py --check-pr {pr}` and use its merge-with "
-            f"line (`gh pr merge {pr} --squash --admin --match-head-commit <sha>`).",
+            f"line (`gh pr merge {pr} --squash --admin --match-head-commit <sha> "
+            f"--body-file <path>`); its body file carries the merge receipt.",
         ]
         if found.hint:
             lines.append(found.hint)
@@ -3621,6 +3718,59 @@ def _claim_text(body: str) -> str:
     return _INDENTED_CODE_RE.sub("", _QUOTED_LINE_RE.sub("", text)).replace("\u2019", "'")
 
 
+_WITHDRAWAL_RE = re.compile(
+    r"(?:^|[.!?][ \t\n]+)(?:agreed, )?"
+    r"(?:i (?:withdraw|retract|rescind)|i(?:'m| am) (?:withdrawing|retracting|rescinding)) "
+    r"(?:the|this|my) finding\.?\Z",
+    re.IGNORECASE,
+)
+_CR_WITHDRAWAL_TRAILER = re.compile(
+    r"\n\nThe planned [a-zA-Z0-9 -]+ test will help protect this behavior\.\Z"
+)
+_CR_WITHDRAWAL_RESULT = (
+    "\n<!-- <review_comment_withdrawn> -->\n\n"
+    "Review thread resolved.\n\n"
+    "<sub><i>You are interacting with an AI system.</i></sub>\n\n"
+    "<!-- This is an auto-generated reply by CodeRabbit -->"
+)
+
+
+def _explicit_withdrawal(
+    finding: dict, replies: list[dict], tampered: dict, *, coderabbit: bool
+) -> int | None:
+    """Read the latest direct same-reviewer reply for explicit withdrawal wording."""
+    latest = max(
+        (r for r in replies if r.get("login") == finding["login"] and type(r.get("id")) is int),
+        key=lambda r: r["id"],
+        default=None,
+    )
+    if latest is None or latest["id"] in tampered:
+        return None
+    body = latest.get("body")
+    if not isinstance(body, str):
+        return None
+    prose = body.replace("\r\n", "\n").replace("\r", "\n").replace("\u2019", "'").strip("\n")
+    marker = "<!-- coderabbit-ai-generated:v1 -->"
+    if coderabbit and prose.startswith(marker):
+        prose = prose.removeprefix(marker).strip("\n")
+        opening, sep, footer = prose.partition("\n---\n")
+        learning, result, trailing = ("\n" + footer).rstrip("\n").rpartition(_CR_WITHDRAWAL_RESULT)
+        if sep and result and not trailing:
+            learning = learning.strip("\n")
+            # Permit only the observed generated learning section before the
+            # withdrawal marker. Preserve any other prose for the full-message check.
+            if not learning or (
+                learning.startswith("<details>\n<summary>Learnings added</summary>\n")
+                and learning.endswith("\n</details>")
+                and len(re.findall(r"</?(?:details|summary)\b", learning, re.IGNORECASE)) == 4
+                and all(_cr_markup_mask(learning))
+            ):
+                prose = _CR_WITHDRAWAL_TRAILER.sub("", opening.rstrip())
+    if _claim_text(prose) != prose:
+        return None  # a quote, code or collapsed section cannot speak for the reviewer
+    return latest["id"] if _WITHDRAWAL_RE.search(prose.strip()) else None
+
+
 def _fix_claims(body: str) -> list[str]:
     """The commit ids a reply claims as fixes. Text a reader sees as a quote or as
     code, or does not see at all, claims nothing."""
@@ -4123,6 +4273,20 @@ def _foreign_editor(node: object, rest_id: object) -> str | None:
     return None
 
 
+class _WithdrawalAdvisory(NamedTuple):
+    score: float
+    threshold: float
+    other_floor_findings: int
+    links: tuple[tuple[int, int], ...]  # (finding id, withdrawal reply id)
+    manual: tuple[tuple[int, int], ...] = ()  # Devin reviewer and builder share the login
+
+
+class _InlineReportDetails(list[dict[str, int]]):
+    """The report's existing uncounted totals, with optional withdrawal evidence."""
+
+    withdrawal: _WithdrawalAdvisory | None = None
+
+
 def _check_inline_review_findings(
     pr_num: str,
     *,
@@ -4132,8 +4296,13 @@ def _check_inline_review_findings(
     repo: str | None = None,
     uncounted_out: list[dict[str, int]] | None = None,
     head: str | None = None,
+    force_waived: list[str] | None = None,
 ) -> tuple[bool, str]:
     """Scan review findings from BOTH delivery channels and apply a weighted score.
+
+    ``force_waived`` (the merge receipt, #5027) gets one entry for each block that
+    ``force`` let through: a scan that did not read everything, or a score at or
+    over the lane threshold. It stays empty when ``force`` changed nothing.
 
     Despite the name, this reads two endpoints. ``pulls/N/comments`` carries
     findings anchored inside the diff. ``pulls/N/reviews`` carries the ones
@@ -4195,6 +4364,8 @@ def _check_inline_review_findings(
             file=sys.stderr,
         )
         _amend_note("review-override", waived="review-body+inline-scan-unread")
+        if force_waived is not None:
+            force_waived.append("unread")
         return False, ""
 
     scanner_sets, table_block = _enforced_logins_or_block()
@@ -4224,6 +4395,7 @@ def _check_inline_review_findings(
     # per scan).
     devin_logins = scanner_sets.get("devin-marker", frozenset())
     coderabbit_logins = scanner_sets.get("coderabbit-header", frozenset())
+    codex_logins = scanner_sets.get("codex-badge", frozenset())
     inline_review_logins = frozenset().union(
         *(scanner_sets.get(p, frozenset()) for p in _INLINE_REVIEW_PARSERS)
     )
@@ -4351,6 +4523,23 @@ def _check_inline_review_findings(
     for r in raw:
         if r.get("reply_to"):
             replies_to.setdefault(r.get("reply_to"), []).append(r)
+    report = uncounted_out if isinstance(uncounted_out, _InlineReportDetails) else None
+    withdrawals: list[tuple[int, int]] = []
+    manual_withdrawals: list[tuple[int, int]] = []
+
+    def _note_withdrawal(finding: dict) -> None:
+        if report is None or not complete:
+            return
+        finding_id = finding.get("id")
+        if type(finding_id) is int:
+            login = finding["login"]
+            reply_id = _explicit_withdrawal(
+                finding, replies_to.get(finding_id, []), tampered, coderabbit=login in coderabbit_logins
+            )
+            if reply_id is not None:
+                target = manual_withdrawals if login in devin_logins else withdrawals
+                target.append((finding_id, reply_id))
+
     used_ids = floor_accept_used if floor_accept_used is not None else set()
 
     def _floor_cleared(
@@ -4720,6 +4909,8 @@ def _check_inline_review_findings(
                     continue
                 devin_block.append(title)
                 scored_at.append(("DV", dv_path or ""))
+                if len(group_all) == 1:
+                    _note_withdrawal(best)
             else:
                 devin_minor.append(title)
                 scored_at.append(("DVm", dv_path or ""))
@@ -4737,7 +4928,8 @@ def _check_inline_review_findings(
             # ONE COMMENT CAN CARRY SEVERAL FINDINGS — see _cr_findings. Scoring
             # the comment rather than each finding undercounts, and a Major
             # bundled after a Minor disappears entirely.
-            for seg in _cr_findings(body):
+            segments = _cr_findings(body)
+            for seg in segments:
                 # Same engagement and doc-path treatment the Codex path gets
                 # below — otherwise the two reviewers are inconsistent for no
                 # stated reason, and a maintainer-accepted finding from one
@@ -4785,6 +4977,8 @@ def _check_inline_review_findings(
                     continue
                 cr_block.append(_coderabbit_title(seg))
                 scored_at.append(("CR", c.get("path") or ""))
+                if len(segments) == 1:
+                    _note_withdrawal(c)
             continue
         if parseable and _INLINE_P1_RE.search(body):
             p1_replied = c.get("id") in replied_to
@@ -4808,6 +5002,8 @@ def _check_inline_review_findings(
                 continue  # a verified fix, or the owner's sigil (#4933)
             p1.append(_inline_title(body))
             scored_at.append(("P1", c.get("path") or ""))
+            if login in codex_logins:
+                _note_withdrawal(c)
         elif parseable and _INLINE_P2_RE.search(body):
             if c.get("id") in replied_to:
                 continue  # thread engaged — maintainer consciously accepted the P2
@@ -5566,6 +5762,10 @@ def _check_inline_review_findings(
             file=sys.stderr,
         )
     floor_hits = len(p1) + len(cr_block) + len(devin_block) + len(tampered_block)
+    if report is not None and (withdrawals or manual_withdrawals):
+        report.withdrawal = _WithdrawalAdvisory(
+            score, threshold, floor_hits - len(withdrawals), tuple(withdrawals), tuple(manual_withdrawals)
+        )
     if floor_hits:
         listing = "\n".join(
             [f"  [P1] {t}" for t in p1[:5]]
@@ -5604,7 +5804,11 @@ def _check_inline_review_findings(
         )
     if force:
         # '# review-override': no floor finding this scan read is open.
-        return _waived_unread("an incomplete inline scan") if not complete else (False, "")
+        if not complete:
+            return _waived_unread("an incomplete inline scan")
+        if score >= threshold and force_waived is not None:
+            force_waived.append("score")
+        return False, ""
     if score >= threshold:
         # Floor findings cannot reach here — the floor above returned on any of
         # them — so this branch is purely an accumulation of 0.5-weight findings
@@ -8323,8 +8527,12 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_deadline.py",  # aggregate hook timeout arithmetic
             "scripts/external_review.py",  # autonomous review-request boundary
             "scripts/premise_gate.py",  # issue premise rule issue_premise_gate imports
+            "scripts/issue_labels.py",  # required-label rule issue_premise_gate imports
+            "config/issue_labels.yaml",  # the label file that rule reads
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
+            ".codex/config.toml",
+            "scripts/codex_shared_guards.py",
             # scripts/-root hooks wired via .claude/hooks/genesis-hook (which
             # resolves bare names as scripts/<name>); scripts/hooks/* wirings are
             # covered by the prefix above.
@@ -8347,6 +8555,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_enforcement_commit.py",
             "scripts/review_enforcement_prompt.py",
             "scripts/review_invalidate_on_commit.py",
+            "scripts/structured_answer_capture.py",
             "scripts/surface_handoffs.py",
             "scripts/surface_open_prs.py",
             "scripts/surface_pr_updates.py",
@@ -8460,6 +8669,19 @@ _PR_RE = re.compile(r"^[0-9]{1,12}$")
 #: outcome is only known at the end; ``main`` clears it on entry, so a second
 #: call in the same process (the tests, and only the tests) cannot inherit rows.
 _PENDING_OVERRIDES: list[dict] = []
+#: Each merge gate's outcome for the receipt (#5027), recorded by the gate's own
+#: call site in the merge arm as it decides: row name -> ok | n/a | unverified |
+#: waived. ``main`` clears it on entry, like ``_PENDING_OVERRIDES``.
+_RECEIPT_OUTCOMES: dict[str, str] = {}
+#: Rows a sigil made the gate skip unread: ``unverified`` in the receipt, yet the
+#: verdict is OVERRIDDEN, since the owner's sigil, not a read, let them pass.
+_RECEIPT_SKIPPED: set[str] = set()
+
+
+def _receipt_skip(row: str) -> None:
+    """Record that a sigil made ``row``'s gate skip its read."""
+    _RECEIPT_OUTCOMES[row] = "unverified"
+    _RECEIPT_SKIPPED.add(row)
 
 #: Set by :func:`_ask` when the guard hands the decision to the user. Read by the
 #: flush to tell an ask from an allow — both exit 0. Cleared by ``main`` on entry.
@@ -12180,6 +12402,12 @@ def _check_e2e_plan(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
     return _e2e_undeclared(pr_num, detail, mod)
 
 
+#: How the last pin-receipt check PASSED when it judged nothing (``reason="n/a"``:
+#: the PR leaves the pin file alone). Read by the merge receipt (#5027) instead of
+#: re-deriving the outcome from the message text, like ``_FRESHNESS_PASS``.
+_PIN_PASS: dict[str, str] = {}
+
+
 def _check_pin_receipts(pr_num: str, repo: str | None = None) -> tuple[bool, str]:
     """Block a PR that moves the Claude Code pin FORWARD without its gate receipts.
 
@@ -12240,6 +12468,7 @@ def _check_pin_receipts(pr_num: str, repo: str | None = None) -> tuple[bool, str
          — and with CONTENT (requires receipts) still distinguished from PLUMBING
          (non-blocking note), which is the axis above applied to the base side.
     """
+    _PIN_PASS.clear()
     checker = _load_pin_receipt_checker()
     if checker is None:
         return False, "NOTE: pin-receipt checker not importable — receipts NOT verified."
@@ -12327,6 +12556,7 @@ def _check_pin_receipts(pr_num: str, repo: str | None = None) -> tuple[bool, str
             if edits_pin is False
             else "the same blob at the head and the base (changed-file list unavailable)"
         )
+        _PIN_PASS["reason"] = "n/a"
         return False, (
             f"CC pin{named}: {_PIN_FILE_PATH} is unchanged by this PR — {why}, so it "
             f"cannot have moved the pin. No receipts "
@@ -14539,16 +14769,127 @@ def _recheck_squash_body_file(path: str, expected: str) -> str | None:
     return None
 
 
+#: The merge arm's blocking checks, in the order it runs them: the rows a receipt
+#: reports (#5027). Each gate records its own outcome in :data:`_RECEIPT_OUTCOMES`
+#: where it decides (``gh_merge.RECEIPT_GRAMMAR`` defines the four values), never
+#: re-inferred afterwards from which sigils were present.
+_RECEIPT_ROWS = (
+    "mergeable",
+    "ci",
+    "base-branch",
+    "pin-receipts",
+    "codex-at-head",
+    "body-file",
+    "terminal-head",
+    "review-body",
+    "inline-findings",
+    "scheduled-claude",
+    "rework",
+)
+
+
+def _ci_receipt_outcome(ci_state: str, canonical: bool, override: bool) -> str:
+    """The ``ci`` row for a CI state the arm let through. ``# ci-override`` is
+    ``waived`` only where that state blocks without it: red and pending always,
+    absent and incomplete on the canonical repo. Off it those two pass by policy
+    (``n/a``), and unknown passes fail-open, unjudged (``unverified``)."""
+    if ci_state == "green":
+        return "ok"
+    if ci_state in ("red", "pending"):
+        return "waived"
+    if ci_state in ("absent", "incomplete"):
+        return ("waived" if override else "ok") if canonical else "n/a"
+    return "unverified"
+
+
+def _receipt_session(payload: object) -> str | None:
+    """The merging session's id prefix: the hook payload's ``session_id`` (the
+    session actually running this merge; an inherited env var can name a
+    parent), then ``GENESIS_SESSION_ID``, then ``CLAUDE_CODE_SESSION_ID``
+    (``CLAUDE_SESSION_ID`` is a dead payload variable; the payload replaces it).
+    The leading 8 hex of a UUID, or None."""
+    raw = (
+        (payload.get("session_id") if isinstance(payload, dict) else None)
+        or os.environ.get("GENESIS_SESSION_ID")
+        or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or ""
+    )
+    m = re.match(r"([0-9a-fA-F]{8})", str(raw))
+    return m.group(1).lower() if m else None
+
+
+def _receipt_install() -> str | None:
+    """This install's public id prefix, as ``prepare-commit-msg`` stamps it on
+    every commit (``Install:``): ``GENESIS_INSTALL_ID``, else the leading 8 hex of
+    ``install_id`` in ``${GENESIS_HOME:-~/.genesis}/install.json``. Read, never
+    created: the merge path must not write an identity file."""
+    raw = os.environ.get("GENESIS_INSTALL_ID", "")
+    if not raw:
+        home = os.environ.get("GENESIS_HOME") or os.path.expanduser("~/.genesis")
+        try:
+            with open(os.path.join(home, "install.json"), encoding="utf-8") as fh:
+                raw = str(json.load(fh).get("install_id", ""))
+        except (OSError, ValueError, AttributeError):
+            return None
+    m = re.match(r"([0-9a-fA-F]{8})", raw)
+    return m.group(1).lower() if m else None
+
+
+def _merge_receipt(payload: object, head: str, substitute_used: list[dict]) -> str:
+    """The ``Gate-*`` lines for the merge this arm is about to allow, from the
+    outcomes each gate recorded. A row no gate recorded makes both the rows and the
+    verdict unknown (named in ``Gate-incomplete``), never a silent ``ok``."""
+    outcomes = [_RECEIPT_OUTCOMES.get(r) for r in _RECEIPT_ROWS]
+    rows = verdict = None
+    if all(outcomes):
+        rows = " ".join(f"{r}={o}" for r, o in zip(_RECEIPT_ROWS, outcomes, strict=True))
+        if "waived" in outcomes or _RECEIPT_SKIPPED:
+            verdict = "OVERRIDDEN"
+        elif "unverified" in outcomes:
+            verdict = "PASSED-UNVERIFIED"
+        else:
+            verdict = "PASSED"
+    sigils = ",".join(f"{r['sigil']}={r['waived']}" for r in _PENDING_OVERRIDES if r.get("sigil")) or "none"
+    stand_in = None
+    if substitute_used and substitute_used[0].get("reviewers"):
+        stand_in = ",".join(substitute_used[0]["reviewers"]) + "@" + head[:12]
+    return compose_receipt(
+        {
+            "Gate-verdict": verdict,
+            "Gate-rows": rows,
+            "Gate-sigils": sigils,
+            "Gate-session": _receipt_session(payload),
+            "Gate-install": _receipt_install(),
+            # Present only when a substitute stood in: absent means not applicable,
+            # whereas a None value means unknown and is named in Gate-incomplete.
+            **({"Gate-stand-in": stand_in} if stand_in else {}),
+        }
+    )
+
+
+def _write_merge_receipt(path: str, expected: str, receipt: str) -> str | None:
+    """Rewrite the body file as ``expected`` plus the receipt, atomically. None on
+    success, else a block message: a merge the gate cannot record does not run."""
+    try:
+        write_body_file(path, with_receipt(expected, receipt))
+    except OSError as exc:
+        return f"the merge receipt could not be written to {path} ({exc.strerror or exc})."
+    return None
+
+
 def _check_squash_body_file(
     pr_num: str, repo: str | None, head: str, path: str, *, expected_out: list[str] | None = None
 ) -> str | None:
     """None when ``path`` holds exactly the body recomputed for ``head``, else a
     block message. Every failure blocks: the remedy (drop --body-file, or re-run
-    --check-pr) is always available, so nothing here needs a sigil. On success the
-    approved body is appended to ``expected_out`` for :func:`_recheck_squash_body_file`."""
+    --check-pr) is always available, so nothing here needs a sigil. On success the approved body is
+    appended to ``expected_out`` for :func:`_recheck_squash_body_file`. A receipt
+    an earlier attempt left was already stripped at the argv stage (#5027), so the
+    file must now be exactly the body."""
     remedy = (
-        "Re-run --check-pr and use its merge-with line, or drop --body-file to merge "
-        "without the provenance trailer."
+        "Re-run --check-pr and use the command its body-file row prints. A merge "
+        "with no override sigil may instead drop --body-file, merging without the "
+        "provenance trailer and the merge receipt."
     )
     text, why = read_body_file(path)
     if text is None:
@@ -14583,6 +14924,11 @@ def _prepare_squash_body_file(pr_num: str, repo: str | None, head: str) -> tuple
     problem = body_file_path_problem(path)
     if problem:
         return None, f"the body file path {path!r} is unusable: {problem}"
+    current, _why = read_body_file(path)
+    if current is not None and matches_with_receipt(current, body):
+        # Already this body (with or without an earlier attempt's receipt): a
+        # report poll must not wipe the receipt a merge in flight just wrote.
+        return path, ""
     try:
         write_body_file(path, body)
     except OSError as exc:
@@ -17224,8 +17570,8 @@ def _first_push_needs_pr_text(branch: str) -> str:
         f"most 256 characters; otherwise it "
         f"fails after the push and leaves the branch with no PR. It may also "
         f"carry --no-maintainer-edit. Values must be literal: no `$`, backtick, "
-        f"backslash, `*`, `?`, `[`, `{{` or `~` anywhere in the create (put the "
-        f"body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
+        f"backslash, `*`, `?`, `[`, `{{`, `~`, a newline or a carriage return "
+        f"anywhere in the create (put the body in --body-file). No --label/-l, --assignee/-a, --reviewer/-r, "
         f"--milestone/-m or --project/-p: gh fails the whole create on a name it "
         f"cannot resolve, after the push — add them once the PR exists, with "
         f"`gh pr edit --add-label …` etc. Never --draft/-d, --web, --dry-run, "
@@ -17452,6 +17798,9 @@ def main() -> int:
     """
     global _ASK_EMITTED, _merge_deadline
     _PENDING_OVERRIDES.clear()  # a second call in-process must not inherit rows
+    _RECEIPT_OUTCOMES.clear()
+    _RECEIPT_SKIPPED.clear()
+    _PIN_PASS.clear()
     _MERGE_READ_CACHE.clear()  # nor reads cached during another invocation
     _ASK_EMITTED = False
     outcome = "error"
@@ -17513,6 +17862,72 @@ def _run_merge_and_push_gates() -> int:
         merge_pr_segs = [
             s for s in segs if gh_pr_subcommand(s.argv) == "merge" and not is_help_only(s.argv)
         ]
+
+        # ── A push, merge or PR create run by a launcher → DENY (#2997) ───
+        # The parser reads a launcher's payload (`find -exec`, `flock`, a git
+        # alias, `git rebase --exec`, a `git-push` binary, ...) as a segment of
+        # its own, marked `carried_by`. Refused rather than evaluated: the payload
+        # may run in another directory (`-execdir`, `submodule foreach`), so the
+        # gate's repository and branch reads would describe the wrong checkout.
+        # Same in the foreground and a dispatched session (#2768's precedent: refuse
+        # the spelling, name the command that runs the gate).
+        carried = [
+            s for s in (*push_segs, *merge_git_segs, *create_segs, *merge_pr_segs)
+            if s.carried_by and not is_help_only(s.argv)
+        ]
+        if carried:
+            print(
+                f"BLOCKED: this command runs `{shlex.join(carried[0].argv)}` inside "
+                f"`{carried[0].carried_by}`, where the push and merge gates cannot check "
+                "it. Run it as its own command so the gate can check it.",
+                file=sys.stderr,
+            )
+            return 2
+        # A carried program that is find's `{}` is whatever file find matched
+        # (`find /usr/bin -name 'g[i]t' -exec {} push …`), so no git or gh word is
+        # there to read. Refused when its words carry a gated verb (owner ruling
+        # 2026-12-03); a script run this way with the word `push` in its arguments
+        # is the false refusal, judged rare.
+        found_program = next(
+            (s for s in segs if s.carried_by and "{}" in s.exe
+             and _found_program_gated(s.argv[1:])),
+            None,
+        )
+        if found_program is not None:
+            print(
+                f"BLOCKED: this command runs `{shlex.join(found_program.argv)}` inside "
+                f"`{found_program.carried_by}`, where `{{}}` is whatever file it found, so "
+                "the push and merge gates cannot tell which program runs. Run the git or "
+                "gh command on its own so the gate can check it.",
+                file=sys.stderr,
+            )
+            return 2
+        # The fail-closed half: a launcher the parser models whose text names a
+        # gated operation, with no carried gated segment above, had its payload
+        # misread or dropped (over the limit, over budget, unreadable). Refused,
+        # so a payload the parser could not open is never a way past the gate.
+        # Two routes: a payload the parse DROPPED (its text is kept on the launcher
+        # segment) that names git or gh at all, exactly as a typed command the parse
+        # cannot read is refused when it names one; and a payload it MISREAD, caught
+        # by the gated operation phrase in the launcher's own text. A carried help
+        # form gets no exemption: refusing the spelling costs nothing real.
+        # Read through `mentions` (the text the shell assembles), as the phrase is, so
+        # `g""it` in a dropped payload is still git.
+        unread = next(
+            (s for s in segs
+             if (s.dropped and any(mentions(t, _PAYLOAD_NAMES_GIT) for t in s.dropped))
+             or (_modelled_launcher(s) and mentions(s.raw, _LAUNCHER_GATED_PHRASE))),
+            None,
+        )
+        if unread is not None:
+            print(
+                f"BLOCKED: this `{unread.exe}` command names git or gh in a part the push "
+                "and merge gates could not read as a command, so they cannot check it. "
+                "Run the git or gh command on its own so the gate can check it; if the "
+                "text is only searched for or printed, read the pattern from a file.",
+                file=sys.stderr,
+            )
+            return 2
 
         # ── A PR merge spelled through the GitHub API → DENY (#2768) ──────
         # Owner ruling 2026-10-05: refuse the SPELLING and name the gated
@@ -17741,8 +18156,10 @@ def _run_merge_and_push_gates() -> int:
         # review request costs no network call. Reach: every segment the parse
         # resolves, nested ones included; a command whose segments the parse
         # withholds, or whose program is an expansion, and that names git or gh
-        # is refused below. NOT reached: a write run through a launcher the parse
-        # does not open (`eval`, `find -exec`, `watch`, a pipe into `bash`,
+        # is refused below. A launcher the parse opens (`find -exec`, `busybox`,
+        # `flock`, git's string runners: `_launcher_payloads`) yields its payload
+        # as a segment, so a write it carries is reached too. NOT reached: a write
+        # run through a launcher the parse does not open (`eval`, `watch`, a pipe into `bash`,
         # process substitution, `env -S`, a shell function's body), a program
         # git itself starts from config or the environment (a hook,
         # `-c core.sshCommand`, `GIT_SSH_COMMAND`, `GIT_SEQUENCE_EDITOR`, a
@@ -18626,7 +19043,23 @@ def _run_merge_and_push_gates() -> int:
                         file=sys.stderr,
                     )
                     return 2
+                # The receipt (#5027) rides in the body file, so only a merge that
+                # carries one gets a receipt. Optional by owner ruling: a merge with
+                # no receipt means "no gate record", never proof of a bypass.
                 if body_file is not None:
+                    # An earlier attempt's receipt goes NOW, before any network
+                    # gate: a hook killed later must leave gh the bare body.
+                    _bf_text, _ = read_body_file(body_file)
+                    if _bf_text is not None and strip_receipt(_bf_text) != _bf_text:
+                        try:
+                            write_body_file(body_file, strip_receipt(_bf_text))
+                        except OSError as exc:
+                            print(
+                                f"BLOCKED: PR #{pr_num} — an earlier merge receipt in "
+                                f"{body_file} could not be cleared ({exc.strerror or exc}).",
+                                file=sys.stderr,
+                            )
+                            return 2
                     _bf_why = ""
                     if not merge_head:
                         _bf_why = "it is not bound with --match-head-commit"
@@ -18679,11 +19112,20 @@ def _run_merge_and_push_gates() -> int:
                 # recompute right after the binding (commits 15 + body 6, each
                 # clamped by `_gh_timeout` to what is left): a drained budget
                 # there BLOCKS ("could not be recomputed"), never allows, and a
-                # merge without --body-file pays none of it. Every merge then
-                # pays the past-terminal budget read (`_check_past_terminal`,
-                # one `evaluate_pr`, each gh call clamped by `_gh_timeout` to
-                # what is left): a drained budget there reads as unknown and
-                # BLOCKS, so this read is not counted in the 62s above.
+                # merge without --body-file pays none of it, except an OVERRIDE
+                # merge without one, which pays the same recompute LAST, after
+                # every gate passed (plus head 6 when unbound), to learn whether
+                # the body file can be produced; it spends only what the gates
+                # left, and a drained budget there only skips the requirement.
+                # Every merge also pays the past-terminal budget read
+                # (`_check_past_terminal`, one `evaluate_pr`, each gh call clamped
+                # by `_gh_timeout` to what is left): a drained budget there reads
+                # as unknown and BLOCKS, so this read is not counted in the 62s
+                # above. Writing the receipt (#5027) at the end is local (no
+                # network). A hook SIGKILLed before that write lets the command
+                # run with the bare body the argv-stage strip left, so that merge
+                # has no receipt: absence means "no gate record", never proof of
+                # a bypass.
                 # A timing-out fail-closed gate returns BLOCK immediately, so
                 # the additive worst case needs every call slow-but-successful.
                 mergeable = _check_mergeable(pr_num, repo=merge_repo)
@@ -18720,6 +19162,7 @@ def _run_merge_and_push_gates() -> int:
                         file=sys.stderr,
                     )
                     return 2
+                _RECEIPT_OUTCOMES["mergeable"] = "ok"
 
                 # CI-status gate. On an unprotected default branch,
                 # mergeStateStatus=CLEAN is NOT a CI verdict (it only means "no
@@ -18740,6 +19183,11 @@ def _run_merge_and_push_gates() -> int:
                 # verdict is known, record WHICH state was waived.
                 if ci_override:
                     _amend_note("ci-override", waived=f"ci:{ci_state}")
+                # Recorded before the blocks below: a state that blocks returns, so
+                # only an allowed state ever reaches the receipt.
+                _RECEIPT_OUTCOMES["ci"] = _ci_receipt_outcome(
+                    ci_state, _scheduled_gate_applies(merge_repo), ci_override
+                )
                 if ci_state in ("red", "pending") and not ci_override:
                     print(
                         f"BLOCKED: PR #{pr_num} CI is {ci_state.upper()} "
@@ -18840,6 +19288,10 @@ def _run_merge_and_push_gates() -> int:
                     )
                     print(_defang_gate_text(base_msg), file=sys.stderr)
                     return 2
+                if stale_override:
+                    _receipt_skip("base-branch")  # the sigil returns before any read
+                else:
+                    _RECEIPT_OUTCOMES["base-branch"] = "ok"
 
                 # Pin receipts. This is the AUTHORITY for the two release gates
                 # (changelog read, local-first soak), deliberately not a CI
@@ -18866,6 +19318,16 @@ def _run_merge_and_push_gates() -> int:
                     )
                     print(_defang_gate_text(receipts_msg), file=sys.stderr)
                     return 2
+                # A PR that leaves the pin file alone owes no receipts: out of scope,
+                # not judged-and-passed, as the gate itself records in _PIN_PASS. A
+                # NOTE is the gate's documented fail-open return (printed below).
+                _RECEIPT_OUTCOMES["pin-receipts"] = (
+                    "unverified"
+                    if receipts_msg.startswith("NOTE:")
+                    else "n/a"
+                    if _PIN_PASS.get("reason") == "n/a"
+                    else "ok"
+                )
                 if receipts_msg.startswith("NOTE:"):
                     # A NOTE means the gate did NOT verify the receipts and is allowing the
                     # merge anyway. That is the fail-open direction, so it has to be VISIBLE
@@ -18963,6 +19425,12 @@ def _run_merge_and_push_gates() -> int:
                     )
                     print(_defang_gate_text(fresh_msg), file=sys.stderr)
                     return 2
+                if stale_override:
+                    # The core's force arm returns before reading any review.
+                    _receipt_skip("codex-at-head")
+                else:
+                    # A dispatched session's substitute is refused just below.
+                    _RECEIPT_OUTCOMES["codex-at-head"] = "waived" if substitute_used else "ok"
                 bind_source = "Codex-verified"
                 if substitute_used:
                     # A stand-in satisfied freshness. The owner approves each use IN
@@ -19021,9 +19489,9 @@ def _run_merge_and_push_gates() -> int:
                 # The squash body's CONTENT, right after the binding and before the
                 # slow scanners, for the binding's reason: a hook killed at its wall
                 # clock lets the command run, so the leak boundary goes early.
-                # A merge WITHOUT --body-file is allowed silently: the advisory for
-                # it lives in --check-pr's merge-with line, which is read, whereas
-                # stderr on this hook's exit-0 path is not delivered.
+                # A merge WITHOUT --body-file is allowed silently and carries no
+                # receipt: the advisory for it lives in --check-pr's body-file row,
+                # which is read, whereas stderr on this hook's exit-0 path is not.
                 body_expected: list[str] = []
                 if body_file is not None:
                     body_msg = _check_squash_body_file(
@@ -19032,6 +19500,7 @@ def _run_merge_and_push_gates() -> int:
                     if body_msg:
                         print(f"BLOCKED: PR #{pr_num} — {body_msg}", file=sys.stderr)
                         return 2
+                    _RECEIPT_OUTCOMES["body-file"] = "ok"
 
                 # Past-terminal head check (owner rulings 3f6ad6fb and cc17ee20,
                 # 2026-11-25). Every route that moves a head converges here, so the
@@ -19049,6 +19518,9 @@ def _run_merge_and_push_gates() -> int:
                         file=sys.stderr,
                     )
                     return 2
+                # Both passes read the budget and judged it (below terminal, or at
+                # the terminal head): no sigil waives this gate, so it is only ok.
+                _RECEIPT_OUTCOMES["terminal-head"] = "ok"
 
                 # Unresolved review findings (review body) — AFTER freshness +
                 # binding (see the ordering note above). Waived by
@@ -19072,6 +19544,10 @@ def _run_merge_and_push_gates() -> int:
                     # anyway so the two arms cannot drift apart again.)
                     print(_sanitize_gate_text(review_msg), file=sys.stderr)
                     return 2
+                if force_override:
+                    _receipt_skip("review-body")  # the sigil returns before any scan
+                else:
+                    _RECEIPT_OUTCOMES["review-body"] = "ok"
 
                 # Inline review comments (Codex P1/P2 badges) — separate
                 # endpoint, separate check. Weighted score: P1=1.0, P2=0.5;
@@ -19084,12 +19560,14 @@ def _run_merge_and_push_gates() -> int:
                         file=sys.stderr,
                     )
                 floor_accept_used: set[int] = set()
-                floor_kwargs: dict = {}
+                # Passed only under the sigil, like the floor kwargs: the plain call
+                # keeps its signature.
+                inline_force_waived: list[str] = []
+                floor_kwargs: dict = {"force_waived": inline_force_waived} if force_override else {}
                 if floor_accept_ids:
-                    floor_kwargs = {
-                        "floor_accept": floor_accept_ids,
-                        "floor_accept_used": floor_accept_used,
-                    }
+                    floor_kwargs.update(
+                        floor_accept=floor_accept_ids, floor_accept_used=floor_accept_used
+                    )
                 should_block, inline_msg = _check_inline_review_findings(
                     pr_num,
                     force=force_override,
@@ -19122,6 +19600,9 @@ def _run_merge_and_push_gates() -> int:
                     # recolour the BLOCKED: line a human is reading to decide.
                     print(_sanitize_gate_text(inline_msg), file=sys.stderr)
                     return 2
+                _RECEIPT_OUTCOMES["inline-findings"] = (
+                    "waived" if (floor_accept_used or inline_force_waived) else "ok"
+                )
 
                 # Scheduled Claude review at HEAD — its OWN fail-closed gate with its OWN
                 # sigil (# scheduled-review-override waives ONLY this gate; independent of
@@ -19153,6 +19634,12 @@ def _run_merge_and_push_gates() -> int:
                     merge_repo,
                     force=sched_override,
                 )
+                if not _scheduled_gate_applies(merge_repo):
+                    _RECEIPT_OUTCOMES["scheduled-claude"] = "n/a"  # out of scope here
+                elif sched_override:
+                    _receipt_skip("scheduled-claude")  # the sigil returns before any read
+                else:
+                    _RECEIPT_OUTCOMES["scheduled-claude"] = "ok"
                 if sched_msg:
                     print(
                         f"BLOCKED: PR #{pr_num} — required scheduled Claude review(s) "
@@ -19177,6 +19664,13 @@ def _run_merge_and_push_gates() -> int:
                     )
                     print(_defang_gate_text(rw_msg), file=sys.stderr)
                     return 2
+                if rework_override:
+                    _receipt_skip("rework")  # the sigil returns before any read
+                else:
+                    _RECEIPT_OUTCOMES["rework"] = {
+                        REWORK_NA: "n/a",
+                        REWORK_UNCHECKED: "unverified",
+                    }.get(rw_state, "ok")
                 if rw_state == REWORK_UNCHECKED:
                     print(
                         f"NOTE: rework gate could not check PR #{pr_num} — "
@@ -19188,8 +19682,60 @@ def _run_merge_and_push_gates() -> int:
                 # Last, just before this arm allows: the body file once more.
                 if body_file is not None and body_expected:
                     late_msg = _recheck_squash_body_file(body_file, body_expected[0])
+                    if not late_msg:
+                        # Every gate has passed or been waived: record the decision
+                        # in the file gh is about to read (#5027). Local, no network.
+                        late_msg = _write_merge_receipt(
+                            body_file,
+                            body_expected[0],
+                            _merge_receipt(payload, merge_head, substitute_used),
+                        )
                     if late_msg:
                         print(f"BLOCKED: PR #{pr_num} — {late_msg}", file=sys.stderr)
+                        return 2
+                elif body_file is None and _PENDING_OVERRIDES:
+                    # Owner rulings 1101933a and cfdd23b2: an OVERRIDE merge carries
+                    # the receipt whenever this gate can produce its body file now,
+                    # by the same producer as --check-pr's body-file row, so report
+                    # and arm cannot disagree. LAST, after every gate has passed:
+                    # its reads (head when unbound 6 + commits 15 + body 6, clamped)
+                    # come out of what the gates left, so it never starves one of
+                    # them, and a merge another gate refuses never pays for it.
+                    # Where it cannot produce one (a capped commit list, an
+                    # unreadable body, an unusable directory, CI, the test pin, a
+                    # drained budget) the merge goes on with no receipt: "no gate
+                    # record". The one cause the author can fix at once, a PR-body
+                    # line starting with a gate-only trailer key, is refused.
+                    _sig_head = merge_head or (_pr_head_sha(pr_num, repo=merge_repo) or "")
+                    _sig_head = _sig_head.strip().lower()
+                    _sig_path, _sig_why = (
+                        _prepare_squash_body_file(pr_num, merge_repo, _sig_head)
+                        if _sig_head
+                        else (None, "")
+                    )
+                    if _sig_path:
+                        print(
+                            f"BLOCKED: PR #{pr_num} — a merge under an override sigil "
+                            f"carries the merge receipt, so it needs --body-file. The "
+                            f"file is written; merge with `"
+                            f"{_suggested_merge_cmd(pr_num, _sig_head, merge_repo)} "
+                            f"--body-file {_sig_path}` and the same sigils appended, as "
+                            f"its own command.",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    # Only after a real attempt failed (CI and the test pin return no
+                    # reason); the body read is cached by then, so this is free.
+                    _key = _sig_why and reserved_trailer_key(_pr_body_text(pr_num, merge_repo))
+                    if _key:
+                        print(
+                            f"BLOCKED: PR #{pr_num} — a merge under an override sigil "
+                            f"carries the merge receipt, and this PR's body has a line "
+                            f"starting with {_key!r}:, a trailer key only the gate "
+                            f"writes. Reword that line, then re-run --check-pr and use "
+                            f"its body-file command.",
+                            file=sys.stderr,
+                        )
                         return 2
 
         # ── sqlite3 write operations ────────────────────────────────
@@ -19855,18 +20401,22 @@ def check_pr_report(
     # and the characterization suite locks report/enforcement agreement on the
     # VERDICT, not on the text, which is what makes an informational tail safe here
     # while a verdict flip would not be.
-    uncounted: list[dict[str, int]] = []
+    inline_details = _InlineReportDetails()
     floor_used: set[int] = set()
     floor_kwargs: dict = (
         {"floor_accept": floor_accept, "floor_accept_used": floor_used} if floor_accept else {}
     )
     blocked, msg = _check_inline_review_findings(
-        pr_num, repo=repo, uncounted_out=uncounted, head=verified_head or None, **floor_kwargs
+        pr_num,
+        repo=repo,
+        uncounted_out=inline_details,
+        head=verified_head or None,
+        **floor_kwargs,
     )
     inline_state = (
         "BLOCK — " + msg.splitlines()[0]
         if blocked
-        else "ok (P2s, if any, printed above)" + _uncounted_clause(uncounted)
+        else "ok (P2s, if any, printed above)" + _uncounted_clause(inline_details)
     )
     print(f"inline-findings: {inline_state}")
     if blocked:
@@ -19932,23 +20482,95 @@ def check_pr_report(
         print(f"rework         : could not check — {rw_head}")
     _print_gate_detail(rw_msg)
     failures += 1 if rw_state == REWORK_BLOCK else 0
+    if (advice := inline_details.withdrawal) is not None:
+        # Each of the three floor classes contributes 1.0 per finding.
+        adjusted = advice.score - len(advice.links)
+        print(
+            f"withdrawal-advisory: enforced score {advice.score:.1f}, "
+            f"score excluding explicit withdrawals {adjusted:.1f} "
+            f"(threshold {advice.threshold:.1f}, other floor findings {advice.other_floor_findings})"
+        )
+        target = _normalize_repo(repo) if repo else _derive_repo_from_cwd(os.getcwd())
+        root = f"https://github.com/{target}/pull/{pr_num}#discussion_r" if target else ""
+        for finding_id, reply_id in advice.links:
+            print(f"  Finding {root}{finding_id} · withdrawal reply {root}{reply_id}")
+        for finding_id, reply_id in advice.manual:
+            print(
+                f"  Finding {root}{finding_id} · check Devin reply {root}{reply_id} manually "
+                "(the reviewer and builder share the account)"
+            )
+        if advice.links and failures == 1 and advice.other_floor_findings == 0 and adjusted < advice.threshold:
+            ids = ",".join(str(finding_id) for finding_id, _ in advice.links)
+            print(
+                "  After checking the withdrawal against current code and GitHub's merge requirements, "
+                f"make the case for owner approval for # floor-accept={ids}."
+            )
     # Emit the actionable merge command ONLY when EVERY gate passed — printing it earlier
     # (right after codex-at-head) suggested a mergeable PR even when the scheduled or finding
     # gate below would block. Bound to the Codex-verified head (the TOCTOU pin).
-    if failures == 0 and verified_head:
-        # The squash body carries `Squashed-From: <head>` plus the branch's session
-        # trailers. The merge arm recomputes it, so the file is a convenience for gh,
-        # never a source of trust. On a failure the plain command still merges.
-        merge_cmd = _suggested_merge_cmd(pr_num, verified_head, repo)
-        body_path, body_why = _prepare_squash_body_file(pr_num, repo, verified_head)
-        if body_path:
-            merge_cmd += f" --body-file {body_path}"
-        elif body_why:
+    # The body file, for the PR's CURRENT head, whatever the rows above say: a merge
+    # made under the owner's sigils carries a receipt (#5027) only if it carries this
+    # file, since the merge arm writes the receipt into it. Optional: a merge without
+    # it is allowed and records nothing. It carries `Squashed-From: <head>` plus the
+    # branch's session trailers; the arm recomputes it, so the file is never a
+    # source of trust.
+    writes = not (os.environ.get("GITHUB_ACTIONS") or os.environ.get("_TEST_SQUASH_BODY_FILE") == "off")
+    body_head = verified_head or (_pr_head_sha(pr_num, repo) if writes else None)
+    if body_head:
+        body_path, body_why = _prepare_squash_body_file(pr_num, repo, body_head)
+    elif not writes:
+        body_path, body_why = None, "not written in CI or under the test pin"
+    else:
+        body_path, body_why = None, "the PR head could not be read"
+    if body_path:
+        print(
+            "body-file      : "
+            + _suggested_merge_cmd(pr_num, body_head, repo)
+            + f" --body-file {body_path}"
+        )
+        if not (failures == 0 and verified_head):
             print(
-                f"NOTE: PR #{pr_num} — no squash body file ({body_why}); the merge-with "
-                f"line below merges without the Squashed-From trailer.",
+                "NOTE: a merge under the owner's sigils that should carry the merge "
+                "receipt uses the body-file command above, with only the approved "
+                "sigils appended.",
                 file=sys.stderr,
             )
+    elif body_head and body_why and (_key := reserved_trailer_key(_pr_body_text(pr_num, repo))):
+        # The merge arm refuses an override merge it cannot give a body file when
+        # the cause is a PR-body line starting with a gate-only trailer key, so
+        # the report must not call that merge ready. With --floor-accept the
+        # printed merge carries a sigil, so this row blocks; without it the
+        # printed merge is plain (allowed), and a sigil merge is named as refused.
+        msg = (
+            f"the PR body has a line starting with {_key!r}:, a trailer key only "
+            "the gate writes, so a merge under an override sigil is refused until "
+            "that line is reworded (then re-run --check-pr)"
+        )
+        if floor_used:
+            failures += 1
+            print(f"body-file      : BLOCK — {msg}")
+        else:
+            print(f"body-file      : none here ({msg})")
+    else:
+        print(
+            "body-file      : none here"
+            + (f" ({body_why})" if body_why else "")
+            + "; a merge without one carries no receipt"
+        )
+        if body_why and floor_used:
+            # Any other failure is the arm's too: it retries at the merge, goes on
+            # with no receipt if it still cannot write the file, and refuses with
+            # the body-file command to use if it now can.
+            print(
+                "NOTE: the merge-with command below has no --body-file because the "
+                "file could not be prepared; if the merge is refused for want of one, "
+                "use the command that refusal prints.",
+                file=sys.stderr,
+            )
+    if failures == 0 and verified_head:
+        merge_cmd = _suggested_merge_cmd(pr_num, verified_head, repo)
+        if body_path:
+            merge_cmd += f" --body-file {body_path}"
         if floor_used:
             merge_cmd += "  # floor-accept=" + ",".join(str(i) for i in sorted(floor_used))
         print("merge-with     : " + merge_cmd)

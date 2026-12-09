@@ -386,7 +386,13 @@ error, followed by a checklist. Read the underlying error to find the cause.
 
 **Money.** Before any purchase or payment: summarise what is bought, show the
 total, get explicit approval for this transaction (approval never carries over),
-and never click "Place order", "Pay now" or similar without it. Never type a
+and never click "Place order", "Pay now" or similar without it. In a session
+relaying the owner's request (a peer with `owner_relay`), the click, key press or
+line break on such a control asks the owner's one-tap Telegram approval itself:
+go as far as that control and use it. `approval_pending` means no answer yet, so
+call the same action again; `relay_purchase_denied` means the owner declined, so
+never retry; `relay_purchase_changed` means re-read the page and act again;
+`relay_purchase_done` means it already ran. Never type a
 card number with the general tools. The user types it on the VNC display or in
 their own Chrome, or, when card fill is on, use `browser_fill_card`:
 

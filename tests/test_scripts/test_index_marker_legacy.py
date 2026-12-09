@@ -244,11 +244,10 @@ def test_filesystem_io_is_visible_and_recoverable(monkeypatch, operation):
     source = _artifact(f".spool-{h}-{'d' * 32}.spool", json.dumps(_payload()).encode())
     with monkeypatch.context() as patch:
         if operation == "canonicalize":
-
-            def inaccessible(repo):
+            def inaccessible(h, repo, *, resolve_first=False):
                 raise PermissionError("injected canonicalization IO")
 
-            patch.setattr(im, "marker_hash", inaccessible)
+            patch.setattr(im._legs, "verified_legacy_repo", inaccessible)
         else:
             method = "read_bytes" if operation == "read" else "stat"
             original = getattr(Path, method)

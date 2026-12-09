@@ -283,7 +283,9 @@ def test_main_acts_on_the_issue_as_it_is_now(tmp_path: Path) -> None:
 
 def test_live_falls_back_to_the_snapshot_when_the_read_fails() -> None:
     ev = _event("edited", "snapshot body")
-    assert gate.live(ev, _no_view) == ev
+    got = gate.live(ev, _no_view)
+    assert got["issue"].pop(gate.STALE) is True  # marked, so rule 4 adds nothing
+    assert got == ev
 
 
 def test_main_without_an_event_file_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,6 +430,7 @@ def _local_imports(path: Path, seen: set[Path]) -> set[Path]:
 def test_each_job_checks_out_every_file_the_script_needs() -> None:
     needed = {str(p.relative_to(_ROOT)) for p in _local_imports(_SCRIPT, set())}
     needed.add(".github/ISSUE_TEMPLATE/bug_report.yml")
+    needed.add("config/issue_labels.yaml")  # read by issue_labels.load, not imported
     for name, job in _workflow()["jobs"].items():
         checkout = next(
             s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
@@ -740,3 +743,309 @@ def test_summary_chars_stops_at_the_form_and_skips_headings() -> None:
     assert gate.summary_chars("> quoted\n- item\n\n## Verification\n") == len("quoted") + len(
         "item"
     )
+
+
+# -- the sections-missing label (owner, 2026-12-01) ----------------------------
+
+_SECTIONS_NEW = "2026-12-03T00:00:00Z"  # created after SECTIONS_EPOCH
+_SECTIONS = (
+    "## What happens\nThe guard reports a merged migration as deleted on main at abc123.\n\n"
+    "## Expected\nOnly a real deletion is reported, as docs/x.md:40 states.\n\n"
+)
+_NINE_FULL = _NINE_SUMMARISED.replace("## Premise checks", _SECTIONS + "## Premise checks", 1)
+
+
+def test_missing_sections_names_each_absent_section_in_order() -> None:
+    assert gate.missing_sections(_NINE_SUMMARISED) == ["What happens", "Expected"]
+    assert gate.missing_sections(_NINE_FULL) == []
+    only_one = _NINE_SUMMARISED.replace(
+        "## Premise checks", "## Expected\nIt passes.\n\n## Premise checks", 1
+    )
+    assert gate.missing_sections(only_one) == ["What happens"]
+
+
+def test_a_heading_with_nothing_under_it_does_not_count() -> None:
+    empty = _NINE_SUMMARISED.replace(
+        "## Premise checks", "## What happens\n\n## Expected\n\n## Premise checks", 1
+    )
+    assert gate.missing_sections(empty) == ["What happens", "Expected"]
+
+
+def test_any_heading_depth_and_a_longer_title_count() -> None:
+    """The issue form renders its fields as ### headings."""
+    body = "### What happens today\nIt crashes.\n\n### Expected behaviour\nIt passes.\n"
+    assert gate.missing_sections(body) == []
+
+
+def test_a_quoted_or_listed_heading_does_not_count() -> None:
+    body = "> ## What happens\n> It crashes.\n\n- ## Expected\n  It passes.\n"
+    assert gate.missing_sections(body) == ["What happens", "Expected"]
+
+
+def test_a_new_issue_without_sections_gets_the_label() -> None:
+    plan = gate.decide(_event("opened", _NINE_SUMMARISED, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL in plan.add
+    plan = gate.decide(_event("opened", _NINE_FULL, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_adding_the_sections_removes_the_label_even_on_an_old_issue() -> None:
+    plan = gate.decide(_event("edited", _NINE_FULL, labels=[gate.SECTIONS_LABEL], created=_OLD))
+    assert gate.SECTIONS_LABEL in plan.remove
+
+
+def test_an_issue_from_before_the_sections_epoch_is_never_newly_labelled() -> None:
+    plan = gate.decide(_event("edited", _NINE_SUMMARISED, created=_SUMMARY_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_a_bug_form_report_is_exempt_from_the_sections_label() -> None:
+    headings = gate._bug_form_headings()
+    body = "\n\n".join(f"{h}\n\nshort" for h in headings) + "\n"
+    assert gate.missing_sections(body) == []
+    plan = gate.decide(_event("opened", body, created=_SECTIONS_NEW))
+    assert gate.SECTIONS_LABEL not in plan.add
+
+
+def test_the_sections_label_is_created_before_it_is_added() -> None:
+    assert gate.SECTIONS_LABEL in gate._LABEL_DEFS
+
+
+def test_the_feature_form_asks_for_every_required_section() -> None:
+    """A web-form issue renders each field as a ### heading, so the form must carry
+    a required field per section or every form-filed issue is labelled."""
+    import yaml
+
+    form = yaml.safe_load(
+        (gate.BUG_FORM.parent / "feature_request.yml").read_text(encoding="utf-8")
+    )
+    required = {
+        item["attributes"]["label"]
+        for item in form["body"]
+        if isinstance(item, dict) and (item.get("validations") or {}).get("required")
+    }
+    assert set(gate.REQUIRED_SECTIONS) <= required
+def test_a_section_holding_only_a_code_block_is_named_as_empty_not_absent() -> None:
+    body = "## What happens\n```\n$ cmd\nTraceback\n```\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(body) == ["What happens"]
+    msg = gate.sections_message(["What happens"], body)
+    assert "heading is there but" in msg and "has no sentence under it" in msg
+    assert "The body has no" not in msg
+
+
+def test_an_absent_section_is_named_as_absent() -> None:
+    msg = gate.sections_message(["What happens", "Expected"], "## Summary\nx\n")
+    assert "The body has no `## What happens` and `## Expected` section." in msg
+    assert "heading is there" not in msg
+
+
+def test_a_deeper_subheading_stays_inside_its_section() -> None:
+    body = "## What happens\n### Details\nIt crashes.\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(body) == []
+    shallower = "### What happens\n## Other\nIt crashes.\n\n## Expected\nIt passes.\n"
+    assert gate.missing_sections(shallower) == ["What happens"]
+
+
+def test_the_issue_form_empty_placeholder_is_not_prose() -> None:
+    body = "### What happens\n\n_No response_\n\n### Expected\n\nIt passes.\n"
+    assert gate.missing_sections(body) == ["What happens"]
+
+
+def test_the_devin_label_event_also_syncs_the_sections_label() -> None:
+    plan = gate.decide(
+        _event(
+            "labeled",
+            _NINE_SUMMARISED,
+            labels=["devin-ready"],
+            label="devin-ready",
+            created=_SECTIONS_NEW,
+        )
+    )
+    assert gate.SECTIONS_LABEL in plan.add
+# -- round 1: nesting and the stand-alone summary (PR 5275) --------------------
+
+_P = "It does a thing."
+
+
+@pytest.mark.parametrize(
+    ("body", "missing"),
+    [
+        # A required subheading inside the other section keeps the outer one open.
+        (f"## What happens\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        (f"## What happens\n\n{_P}\n\n## Expected\n\n### What happens after the fix\n\n{_P}", []),
+        # One paragraph under a nested required heading fills both (a decision).
+        (f"## What happens\n\n### Expected output\n\n{_P}", []),
+        # A non-required sibling subheading leaves the stack intact.
+        (
+            f"## What happens\n\n### Details\n\n### Expected output\n\n{_P}\n\n## Expected\n\n{_P}",
+            [],
+        ),
+        # A shallower unrelated heading closes both.
+        (
+            f"## What happens\n\n### Expected output\n\n## Other\n\n{_P}\n\n## Expected\n\n{_P}",
+            ["What happens"],
+        ),
+        # The premise form never counts as narrative, at any depth.
+        (
+            f"## What happens\n\n{_P}\n\n## Expected\n\n### Premise checks\n\n1. Observed: x",
+            ["Expected"],
+        ),
+        # Siblings at different depths.
+        (f"### What happens\n\n{_P}\n\n## Expected\n\n{_P}", []),
+        # Whole words only: "Expectedly" is not "Expected".
+        (f"## Expectedly nothing\n\n{_P}\n\n## What happens\n\n{_P}", ["Expected"]),
+    ],
+)
+def test_section_nesting_and_titles(body: str, missing: list[str]) -> None:
+    assert gate.missing_sections(body) == missing
+
+
+def test_the_summary_count_stops_at_the_first_narrative_section() -> None:
+    """Owner 2026-12-02: the summary stands alone; What happens never pads it."""
+    body = (
+        "## Summary\n\nShort one.\n\n## What happens\n\n"
+        + "x" * 220
+        + "\n\n## Expected\n\nok\n\n## Premise checks\n\n1. a"
+    )
+    assert gate.summary_chars(body) == len("Short one.")
+    assert gate.summary_short({"body": body})
+
+
+def test_the_summary_count_stops_at_a_form_rendered_section() -> None:
+    body = "### Summary\n\nShort one.\n\n### What happens\n\n" + "x" * 220
+    assert gate.summary_chars(body) == len("Short one.")
+
+
+def test_an_expected_subheading_inside_the_summary_ends_the_count() -> None:
+    """The accepted edge of the stand-alone rule: any required-section heading,
+    at any depth, ends the summary."""
+    body = "## Summary\n\n" + "y" * 100 + "\n\n### Expected output\n\n" + "x" * 220
+    assert gate.summary_chars(body) == 100
+
+
+# -- rule 4: required kind / area / source / priority labels ----------------------
+
+_LABELS_NEW = "2026-12-06T00:00:00Z"
+_FULL = ["kind:gap", "area:memory", "source:session", "priority:normal"]
+_FLAG = "labels-missing"
+
+
+def _labelled(action="opened", *, labels=(), body=_COMPLETE, created=_LABELS_NEW, label=None,
+              user=None, association=None):
+    ev = _event(action, body, labels=labels, label=label, created=created)
+    if user:
+        ev["issue"]["user"] = {"type": user}
+    if association:
+        ev["issue"]["author_association"] = association
+    return ev
+
+
+def test_rule4_applies_from_the_label_epoch_only() -> None:
+    assert _FLAG in gate.decide(_labelled()).add
+    before = gate.decide(_labelled(created="2026-12-04T00:00:00Z"))
+    assert _FLAG not in before.add and not set(before.add) & {"kind:defect", "source:contributor"}
+
+
+def test_rule4_a_pre_epoch_issue_only_loses_a_stray_flag() -> None:
+    plan = gate.decide(_labelled(labels=[_FLAG], created="2026-12-01T00:00:00Z"))
+    assert _FLAG in plan.remove and _FLAG not in plan.add
+
+
+def test_rule4_a_complete_issue_gets_no_flag_and_loses_one() -> None:
+    assert _FLAG not in gate.decide(_labelled(labels=_FULL)).add
+    assert _FLAG in gate.decide(_labelled("edited", labels=[*_FULL, _FLAG])).remove
+
+
+def test_rule4_a_duplicate_axis_keeps_the_flag_and_derives_nothing() -> None:
+    plan = gate.decide(_labelled(labels=[*_FULL, "kind:defect", "bug"]))
+    assert _FLAG in plan.add and "kind:defect" not in plan.add
+
+
+def test_rule4_an_invalid_value_is_flagged() -> None:
+    plan = gate.decide(_labelled(labels=["kind:bug", *_FULL[1:], "bug"]))
+    assert _FLAG in plan.add and "kind:defect" not in plan.add
+
+
+def test_rule4_the_bug_form_and_the_bug_label_derive_defect() -> None:
+    rest = ["area:memory", "source:owner", "priority:low"]
+    assert "kind:defect" in gate.decide(_labelled(labels=[*rest, "bug"])).add
+    plan = gate.decide(_labelled(labels=rest, body=_bug_form_body()))
+    assert "kind:defect" in plan.add and _FLAG not in plan.add  # derivation completes it
+
+
+def test_rule4_an_outside_user_derives_contributor_and_a_bot_never_does() -> None:
+    rest = ["kind:gap", "area:memory", "priority:low"]
+    ext = gate.decide(_labelled(labels=rest, user="User", association="NONE"))
+    assert "source:contributor" in ext.add and _FLAG not in ext.add
+    bot = gate.decide(_labelled(labels=rest, user="Bot", association="NONE"))
+    assert "source:contributor" not in bot.add and _FLAG in bot.add
+    owner = gate.decide(_labelled(labels=rest, user="User", association="OWNER"))
+    assert "source:contributor" not in owner.add and _FLAG in owner.add
+
+
+@pytest.mark.parametrize("action", ["labeled", "unlabeled"])
+@pytest.mark.parametrize("name", ["kind:gap", "Area:memory", "source:owner", "priority:high"])
+def test_rule4_an_axis_label_event_runs_the_sync(action, name) -> None:
+    plan = gate.decide(_labelled(action, labels=["kind:gap"], label=name))
+    assert _FLAG in plan.add
+
+
+def test_rule4_an_unrelated_label_event_does_nothing() -> None:
+    assert gate.decide(_labelled("labeled", labels=[], label="help wanted")) == gate.Plan()
+
+
+def test_rule4_the_guard_path_never_touches_the_flag() -> None:
+    """The guard job is not serialized with the label job; a stale read there could
+    land a wrong flag, so only the label job syncs it."""
+    plan = gate.decide(_labelled("labeled", labels=["devin-ready"], label="devin-ready"))
+    assert _FLAG not in plan.add and _FLAG not in plan.remove
+    plan = gate.decide(_labelled("labeled", labels=["devin-ready", *_FULL, _FLAG],
+                                 label="devin-ready"))
+    assert _FLAG not in plan.remove
+
+
+def test_rule4_a_failed_live_read_derives_nothing_but_still_flags(capsys) -> None:
+    """A queued run whose re-read failed holds the event's snapshot: a ``kind:``
+    added since is not in it, and ``--add-label`` never replaces, so deriving
+    ``kind:defect`` there would leave two kinds. The flag still follows the
+    snapshot: a label change since fired its own event, which judges it again."""
+    rest = ["area:memory", "source:owner", "priority:low", "bug"]
+    plan = gate.decide(gate.live(_labelled(labels=rest), _no_view))
+    assert "kind:defect" not in plan.add and _FLAG in plan.add
+    assert "could not be read" in capsys.readouterr().err
+    complete = gate.decide(gate.live(_labelled("edited", labels=[*_FULL, _FLAG]), _no_view))
+    assert _FLAG in complete.remove
+    # The same event read live still derives, and the derivation completes it.
+    live_plan = gate.decide(_labelled(labels=rest))
+    assert "kind:defect" in live_plan.add and _FLAG not in live_plan.add
+    # A read that returns no label list keeps the snapshot's labels: stale too.
+    partial = gate.live(_labelled(labels=["bug"]), lambda n: {"body": "b"})
+    assert partial["issue"][gate.STALE] is True
+
+
+def test_rule4_an_unreadable_label_file_skips_only_this_rule(monkeypatch, capsys) -> None:
+    def broken(*_a, **_k):
+        raise gate._labels.LabelConfigError("config/issue_labels.yaml: gone")
+
+    monkeypatch.setattr(gate._labels, "load", broken)
+    plan = gate.decide(_labelled(labels=[_FLAG]))
+    assert _FLAG not in plan.add and _FLAG not in plan.remove  # left as it was
+    assert "required-label check skipped" in capsys.readouterr().err
+
+
+def test_rule4_apply_creates_a_derived_label_and_the_flag_before_adding() -> None:
+    gh = _FakeGh()
+    assert gate.apply(gate.Plan(add=["kind:defect", _FLAG]), 9, gh) == 0
+    creates = [c[2] for c in gh.calls if c[:2] == ["label", "create"]]
+    assert creates == ["kind:defect", _FLAG]
+    color, description = gate._labels.load().defs["kind:defect"]
+    assert gh.calls[0] == ["label", "create", "kind:defect", "--color", color,
+                           "--description", description]
+    assert gh.calls[-1] == ["issue", "edit", "9", "--add-label", "kind:defect",
+                            "--add-label", _FLAG]
+
+
+def test_rule4_the_label_job_runs_on_every_axis_prefix() -> None:
+    cond = _workflow()["jobs"]["label"]["if"]
+    for axis in gate._labels.AXES:
+        assert f"startsWith(github.event.label.name, '{axis}:')" in cond, axis

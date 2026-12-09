@@ -45,6 +45,7 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/slot_exec.sh                  # run by cc-slot.sh to give each claude its own scope
     scripts/hooks/plan_doc.py             # imported by premise_gate.py
     scripts/hooks/plan_premise_gate.py    # imported by premise_gate.py
+    scripts/issue_labels.py               # imported by premise_gate.py
     scripts/lib/live_checkout.py          # run by dashboard/routes/updates.py before an update
     scripts/lib/managed_units.py          # run by dashboard/routes/updates.py for the update status card
     scripts/lib/update_state_guard.py     # loaded by dashboard/routes/updates.py for /apply and the progress poll, and by observability/snapshots/deploy_health.py
@@ -57,9 +58,11 @@ _RUNTIME_FRESH_SCRIPTS=(
     scripts/hooks/main_checkout_guard.py  # registered by cc/invoker.py for dispatched sessions
     scripts/hooks/hook_input.py           # imported by main_checkout_guard.py on every run
     scripts/hooks/hook_output.py          # imported by main_checkout_guard.py to emit a note
+    scripts/hooks/resume_mark_strip.py    # imported by cc/resume_marker/sweep.py in each morning sweep's child process
     scripts/lib/disk_guardian.sh          # sourced by util/disk_headroom.py on every free-space check
     scripts/tmp_watchgod.sh               # sourced by util/disk_headroom.py for the watchdog's tiers
     scripts/lib/serving_commit.py         # loaded afresh by memory/graph_census.py on every hourly census
+    scripts/hooks/secret_values.py        # loaded afresh by memory/ruling_judge.py on every judge run
     scripts/codebase_managed.py           # run by infra_profile/codebase_mcp.py (`status`) on every profile refresh
     scripts/lib/codebase_managed_unit.py  # imported by codebase_managed.py on every run
     scripts/lib/code_intel_cbm_worker.py  # imported by codebase_managed.py (the pinned BUILD)

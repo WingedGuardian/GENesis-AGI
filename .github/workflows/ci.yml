@@ -422,7 +422,7 @@ jobs:
 
   atomic-write-check:
     # An atomic write that orphans its temp on the exception path leaks a file
-    # into a directory nothing sweeps. MEASURED 2026-11-29: 92 sites, 31 dirty --
+    # into a directory nothing sweeps. MEASURED 2026-12-03: 94 sites, 31 dirty --
     # and a 0-byte temp had sat in ~/.genesis for 3.5 months, a root no reaper
     # covers. ALLOWLIST polarity against a shrinking debt ledger, so instance 32
     # cannot arrive silently FROM A NEW FUNCTION while the existing 31 are fixed
@@ -658,7 +658,7 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as destination:
               destination.write(f"GENESIS_LIVE_WRITES_REPORT={directory}/rows.tsv\nGENESIS_LIVE_WRITES_RUN_ID={run_id}\n")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as destination:
-              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\n")
+              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\nrerun_ledger={runtime}/rerun-ledger.json\n")
           PY
       # #5024: the change's own test files get no retry. This lists the .py files
       # the change touches, from the base collected-floor uses (merge parent 1 on
@@ -794,9 +794,9 @@ jobs:
           # It is the ONLY channel that survives a hard crash inside a test --
           # no report is written and, without -v, the log names nothing either.
           GENESIS_ACTIVE_TEST_FILE: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.active_file || 'active-test.txt' }}
-          # Fixed path, independent of census_prepare (which may fail and is
-          # advisory): the retry accounting must never lose its input.
-          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
+          # Successful preparation keeps the ledger in the test-owned runtime.
+          # The producer, accounting and upload all fall back to runner.temp.
+          GENESIS_RERUN_LEDGER: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
           RERUN_EXCLUDE_LIST: ${{ steps.change_files.outputs.list }}
       - name: Read the write census (measurement only)
         id: census_readback
@@ -881,7 +881,7 @@ jobs:
       - name: Account for retried tests
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         env:
-          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
+          GENESIS_RERUN_LEDGER: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
         run: |
           rc=0
           python scripts/ci/flaky_reruns.py "$GENESIS_RERUN_LEDGER" > "$RUNNER_TEMP/rerun-summary.md" || rc=$?
@@ -895,7 +895,7 @@ jobs:
           # The attempt is in the name so flaky-report reads this attempt's
           # ledger, never an earlier attempt's.
           name: rerun-ledger-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rerun-ledger.json
+          path: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
           if-no-files-found: ignore
           retention-days: 14
       # A test that stops running is invisible: it makes the suite SMALLER,
@@ -995,9 +995,28 @@ jobs:
         # job installs no browser; #4635). Measured locally with pytest -rs under
         # the same skip: 121 skipped for the file. 608 + 121 = 729, to be re-measured
         # on this PR's own run.
+        # Native validator writers (#4973): two more opt-in CASES, the
+        # "inconclusive" and "failed" verdicts in test_validator_writers_native.py,
+        # each run for the cli and app clients and skipped without the native
+        # Codex stack: 2 x 2 = 4 more skips (its earlier PR run measured 612 on a
+        # 608 ceiling). 729 + 4 = 733.
+        # Relayed purchase tap (#5269): one real-browser case,
+        # test_browser_relay_ask.py::test_real_browser_deny_approve_and_a_second_click,
+        # skips with "playwright is not installed" (this job does not install it).
+        # Its PR run measured 734 on the 733 ceiling, every test passing. 733 + 1 = 734.
+        # Its shadow-root follow-up adds one more real-browser case,
+        # test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits,
+        # skipped the same way. 734 + 1 = 735.
+        # Launcher payload grammar oracle (#2997): its busybox and toybox rows in
+        # test_launcher_payload_grammar_oracle.py run the real program and skip
+        # where it is not installed. Its PR run measured 734 on main's 733, every
+        # test passing (one skip, so one of the two is absent here). 735 + 1 = 736.
+        # Ordinary Codex shared guards (#5388): run 47591515241 measured fourteen
+        # native integration skips in test_codex_shared_guards_native.py without
+        # GENESIS_CODEX_NATIVE_TESTS=1. All 736 other skip identities stayed the same.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 729
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 750
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

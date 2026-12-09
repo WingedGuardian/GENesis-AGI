@@ -202,6 +202,22 @@ documentation in the same minute, and cite what you consulted so the next reader
 re-checks rather than re-derives. "I am fairly sure that flag means X" is the
 sentence to catch yourself in.
 
+**What an external system DOES with a value is the whole path the value travels,
+not the file you opened.** "It ignores X", "it treats Y as Z" and "X caps
+nothing" are claims about every stage between where the value is written and
+where it takes effect: parsing, normalising, validating, consuming. Reading only
+the consuming stage is CLAUDE.md's "one file supports 'this file says X', never
+'the system does X'" broken where it is easiest to miss, because the file you
+read really does say what you quote. Before such a claim goes into a premise, an
+amendment, a code comment or a review reply, trace the value through every stage
+from where it enters the system to where it takes effect, in both directions
+from the stage you read, and cite each stage. READ instance (PR
+#5183, 2026-11-29): an amendment said Proxmox's deprecated `bps*` disk limits
+cap nothing, from the throttle builder (`Blockdev.pm`) alone. One stage earlier
+the drive parser (`Drive.pm`, `parse_drive`) converts them to `mbps*`, so they
+do cap. A review caught it before merge, but only after the owner had ruled on
+the amendment as written.
+
 ### Due diligence before building (standing owner rule, 2026-10-04)
 
 **Get it right the first time. On everything that could change the plan, the
@@ -243,6 +259,45 @@ deep to go on each one, never whether it is asked. On the material ones, this
 bar is higher than CLAUDE.md's investigate-below-90% floor. Detail, the
 evidence behind the rule, and how it fits the rules it ties together:
 `references/due-diligence.md`.
+
+### A premise behind an owner's decision turns out wrong: re-ask at once (standing owner rule, 2026-11-30)
+
+**When something you told the owner turns out false after they decided on it,
+stop, state the corrected fact, and ask that decision again before going on.**
+This applies to every session type: spec, build (including a session reviving a
+sent-back PR), closing and validating. The trigger is any premise you stated
+that the decision rested on: a measurement, a cost, a claim about how code or an
+outside tool behaves, or the absence of an alternative. It does not matter
+whether the correction came from your own probe, a reviewer or a peer session.
+
+- **Ask in the same turn you learn it**, through `AskUserQuestion`, before any
+  further work that depends on the decision. Do not finish the step first and
+  report the correction afterwards: the owner decided on the old fact, so work
+  built since then has no decision behind it. (In a build, when a failed step
+  showed the wrong premise, the investigator runs first: build-session,
+  "Classing a departure".) A session with no owner present (a dispatched
+  session, or a client without that tool) stops the dependent work and puts the
+  question, with the corrected fact, in its returned output or on the PR,
+  scrubbed like any public text.
+- **The question carries the corrected fact, its evidence, and what changes.**
+  Name the original premise, the corrected value (MEASURED or READ, with its
+  source), and how each option's cost now looks. Recommend an answer. Keeping
+  the decision is a valid answer, but it is the owner's to give.
+- **Record both answers.** Where the decision lives in a spec, a plan or a
+  ledger row, write the correction and the new answer there (in a spec, under
+  `## Clarifications` before approval, or as an `## Amendments` item after it:
+  spec-session, step 7; build-session, "Amending a spec"), and update any
+  memory or issue that carried the wrong premise. A correction that reaches
+  only the conversation is lost at the next compaction.
+- **A premise you are not sure of yet is a question, not a correction.** If you
+  only suspect it was wrong, pause the work that depends on it and measure
+  first, then ask. A measurement you cannot run this turn goes to the owner as
+  an open question. Do not re-open a decision on a hunch.
+
+Origin: in one spec session the owner chose to defer a fix on the stated
+premise that slow lookups would make a guard block. Measured afterwards, slow
+lookups made the guard allow (a fail-open). The decision had to be asked again
+with the measured fact.
 
 ### Architecture Review
 

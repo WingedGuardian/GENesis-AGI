@@ -1,9 +1,16 @@
-"""Owner approval of a card release: one Telegram button tap, held in server memory.
+"""Owner approval of a card release or a relayed action: one Telegram tap, in server memory.
 
 ``PaymentApprovalRegistry.request(fields)`` builds the message text in code,
 sends it to the owner's private chat with ``parse_mode=None`` and an Approve
 button carrying ``payapprove:<nonce>``, and waits for one of three outcomes:
 ``granted``, ``refused`` or ``expired`` (no tap within ``DEFAULT_TIMEOUT_S``).
+
+Two message kinds. ``CARD`` (the default) is the card release: its text, its
+one Approve button and its ``approval_*`` audit rows are unchanged. ``ACTION``
+is one relayed purchase action (``payments/action.py``): its own header and
+footer, a Deny button (``paydeny:<nonce>``) beside Approve, a fourth outcome
+``denied``, and ``action_*`` rows only. A Deny passes the same checks as an
+Approve; on a card nonce, which shows no Deny button, it refuses the release.
 
 The pending request records the chat id, message id and text of the Message
 Telegram RETURNED for the send, so a tap counts only when it comes from that
@@ -37,6 +44,7 @@ import logging
 import math
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -47,12 +55,34 @@ logger = logging.getLogger(__name__)
 
 PAYMENT_APPROVAL_ACTION_TYPE = "payment_card_release"
 CALLBACK_PREFIX = "payapprove:"
+DENY_PREFIX = "paydeny:"
 DEFAULT_TIMEOUT_S = 10 * 60
 # sendMessage text is "1-4096 characters after entities parsing"; Telegram
 # counts UTF-16 code units, so a text over this is refused, never split.
 _TG_MAX_UTF16 = 4096
 
-GRANTED, REFUSED, EXPIRED = "granted", "refused", "expired"
+GRANTED, REFUSED, EXPIRED, DENIED = "granted", "refused", "expired", "denied"
+CARD, ACTION = "card", "action"
+# The audit event each kind writes for each transition. None: the action
+# manager writes that row itself (it cancelled the request, and knows why).
+_EVENTS = {
+    CARD: {
+        "requested": "approval_requested",
+        "granted": "approval_granted",
+        "refused": "approval_refused",
+        "expired": "approval_expired",
+        "denied": "approval_refused",
+        "cancelled": "approval_refused",
+    },
+    ACTION: {
+        "requested": "action_requested",
+        "granted": "action_granted",
+        "refused": "action_refused",
+        "expired": "action_expired",
+        "denied": "action_denied",
+        "cancelled": None,
+    },
+}
 # The card-number guard for everything this module sends or records. A value is
 # refused when it holds 12 or more digits (any Unicode digit, ``str.isdigit``,
 # so fullwidth and other scripts count) with nothing between them but
@@ -62,6 +92,7 @@ GRANTED, REFUSED, EXPIRED = "granted", "refused", "expired"
 # 12+ digit order number, phone number or timestamp in a field is refused too.
 # That fails safe: the caller shows less, never a card number.
 _DIGIT_RUN_LIMIT = 12
+_SETTLED_KINDS = 64  # how many settled nonces remember their kind, for a late tap
 _NONCE_SHAPE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 Audit = Callable[[str, dict | None], Awaitable[bool]]
@@ -74,6 +105,7 @@ class _Pending:
     message_id: int | None = None
     text: str | None = None
     detail: dict = field(default_factory=dict)
+    kind: str = CARD
 
 
 def _utf16_len(text: str) -> int:
@@ -104,15 +136,30 @@ def _safe_str(value: str) -> str:
 
 
 def build_text(fields: Mapping[str, str]) -> str:
-    """The approval message. Raises ValueError on a field it will not show."""
+    """The card approval message. Raises ValueError on a field it will not show."""
+    return _build(
+        "Payment approval", fields, "Tap Approve to release the card for this payment, once."
+    )
+
+
+def build_action_text(fields: Mapping[str, str]) -> str:
+    """The relayed-action approval message, with the same guards as ``build_text``."""
+    return _build(
+        "Purchase approval (relayed)",
+        fields,
+        "Approve lets this one action go through, once. Deny refuses.",
+    )
+
+
+def _build(header: str, fields: Mapping[str, str], footer: str) -> str:
     if not fields:
         raise ValueError("no fields")
-    lines = ["Payment approval"]
+    lines = [header]
     for key, value in fields.items():
         if not isinstance(key, str) or not isinstance(value, str) or not key or not value:
             raise ValueError("fields must be non-empty strings")
         lines.append(_safe_str(f"{key}: {value}"))
-    lines.append("Tap Approve to release the card for this payment, once.")
+    lines.append(footer)
     text = "\n".join(lines)
     if holds_long_digit_run(text):  # a newline joins runs too: check the message whole
         raise ValueError("the message holds 12 or more digits")
@@ -197,6 +244,7 @@ class PaymentApprovalRegistry:
         self._audit: Audit | None = None
         self._stopping: Callable[[], bool] = lambda: False
         self._pending: dict[str, _Pending] = {}
+        self._settled: OrderedDict[str, str] = OrderedDict()  # nonce -> kind, newest last
         self._writes: set[asyncio.Task] = set()  # shielded audit writes still running
 
     def attach_audit(self, audit: Audit) -> None:
@@ -207,12 +255,19 @@ class PaymentApprovalRegistry:
         self._bot, self._owner = bot, owner_id
         self._stopping = stopping or (lambda: False)
 
-    async def _record(self, event: str, detail: dict) -> bool:
+    def ready(self) -> bool:
+        """A request could be sent now: an audit and a bot are attached."""
+        return self._audit is not None and self._bot is not None and self._owner is not None
+
+    async def _record(self, event: str | None, detail: dict) -> bool:
         """Write one audit row; shielded, so cancelling the caller never cancels the write.
 
         The row still lands and the vault connection is never left between an
-        INSERT and its COMMIT; the cancellation still reaches the caller.
+        INSERT and its COMMIT; the cancellation still reaches the caller. A
+        ``None`` event is a row its kind leaves to the caller: nothing is written.
         """
+        if event is None:
+            return True
         if self._audit is None:
             return False
         return await asyncio.shield(self._spawn(event, detail))
@@ -228,7 +283,7 @@ class PaymentApprovalRegistry:
         cancelled = False
         for write in writes:
             if isinstance(write, tuple):
-                if self._audit is None:
+                if self._audit is None or write[0] is None:
                     continue
                 write = self._spawn(*write)
             while not write.done():
@@ -257,34 +312,36 @@ class PaymentApprovalRegistry:
         *,
         audit_detail: Mapping | None = None,
         timeout_s: float | None = None,
+        kind: str = CARD,
     ) -> str:
-        """Ask the owner; return ``granted``, ``refused`` or ``expired``.
+        """Ask the owner; return ``granted``, ``refused``, ``expired`` or (ACTION) ``denied``.
 
         ``fields`` are shown in the message; ``audit_detail`` is recorded (see
         ``_audit_detail``). Both pass the digit-run guard or the request is refused.
         ``timeout_s`` replaces the registry's deadline for this request.
         """
+        events = _EVENTS[kind]  # KeyError: a kind this module does not know
         nonce = secrets.token_urlsafe(16)
         detail: dict = {"nonce": nonce}
         if self._bot is None or self._owner is None:
-            await self._record("approval_refused", {**detail, "reason": "telegram unavailable"})
+            await self._record(events["refused"], {**detail, "reason": "telegram unavailable"})
             return REFUSED
         try:
-            text = build_text(fields)
+            text = build_text(fields) if kind == CARD else build_action_text(fields)
             detail.update(_audit_detail(audit_detail))
         except ValueError as exc:  # the messages are this module's own fixed texts
-            await self._record("approval_refused", {**detail, "reason": str(exc)})
+            await self._record(events["refused"], {**detail, "reason": str(exc)})
             return REFUSED
         detail["nonce"] = nonce
         detail["field_lengths"] = {k: len(v) for k, v in fields.items()}
         # Shielded like every row; on a cancel, wait for it so the closing
         # refusal lands after it, then let the cancel through.
-        write = self._spawn("approval_requested", detail) if self._audit else None
+        write = self._spawn(events["requested"], detail) if self._audit else None
         try:
             requested = bool(write) and await asyncio.shield(write)
         except asyncio.CancelledError:
             await self._complete(
-                write, ("approval_refused", {**detail, "reason": "requester cancelled"})
+                write, (events["cancelled"], {**detail, "reason": "requester cancelled"})
             )
             raise
         if not requested:
@@ -296,16 +353,17 @@ class PaymentApprovalRegistry:
             send_with_client_heal,
         )
 
-        pending = _Pending(asyncio.get_running_loop().create_future(), detail=detail)
+        pending = _Pending(asyncio.get_running_loop().create_future(), detail=detail, kind=kind)
         # Registered before the send: a tap that races the send's response
         # finds the nonce and refuses it rather than being answered "unknown"
         # while the request stays open.
         self._pending[nonce] = pending
         try:
             try:
-                markup = InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("Approve", callback_data=CALLBACK_PREFIX + nonce)]]
-                )
+                buttons = [InlineKeyboardButton("Approve", callback_data=CALLBACK_PREFIX + nonce)]
+                if kind == ACTION:
+                    buttons.append(InlineKeyboardButton("Deny", callback_data=DENY_PREFIX + nonce))
+                markup = InlineKeyboardMarkup([buttons])
                 # The adapter's own path: rebuilds a shutdown-closed client once.
                 msg = await send_with_client_heal(
                     self._bot,
@@ -323,7 +381,7 @@ class PaymentApprovalRegistry:
             if msg is None or getattr(msg, "text", None) is None:
                 self._pending.pop(nonce, None)
                 pending.future.set_result(REFUSED)
-                await self._record("approval_refused", {**detail, "reason": why})
+                await self._record(events["refused"], {**detail, "reason": why})
                 return REFUSED
             pending.chat_id, pending.message_id, pending.text = (
                 msg.chat.id,
@@ -341,16 +399,22 @@ class PaymentApprovalRegistry:
                 if pending.future.done():  # a tap settled it as the deadline fired
                     return pending.future.result()
                 pending.future.set_result(EXPIRED)  # a tap still writing its grant row loses
-                await self._record("approval_expired", detail)
+                await self._record(events["expired"], detail)
                 return EXPIRED
         finally:
             self._pending.pop(nonce, None)
+            self._remember_kind(nonce, kind)
             if not pending.future.done():  # the requester was cancelled: no grant can land
                 pending.future.cancel()
                 if await self._complete(
-                    ("approval_refused", {**detail, "reason": "requester cancelled"})
+                    (events["cancelled"], {**detail, "reason": "requester cancelled"})
                 ):
                     raise asyncio.CancelledError  # a further cancel, re-raised once
+
+    def _remember_kind(self, nonce: str, kind: str) -> None:
+        self._settled[nonce] = kind
+        while len(self._settled) > _SETTLED_KINDS:
+            self._settled.popitem(last=False)
 
     async def notify(self, text: str) -> bool:
         """Tell the owner something, with no button: True if Telegram took the message.
@@ -397,44 +461,62 @@ class PaymentApprovalRegistry:
             return "text changed"
         return None
 
-    async def handle_tap(self, nonce: str, user_id: int | None, message) -> bool:
-        """Settle one tap; True only for a grant. Any tap consumes the nonce."""
+    async def handle_tap(
+        self, nonce: str, user_id: int | None, message, *, deny: bool = False
+    ) -> str:
+        """Settle one tap: ``granted``, ``denied`` or ``refused``. Any tap consumes the nonce.
+
+        ``deny`` is a Deny tap. It passes the same checks as an Approve; on a
+        CARD nonce (no Deny button was sent) it refuses the release.
+        """
         pending = self._pending.pop(nonce, None)  # before any await: one tap only
+        if pending is not None:
+            self._remember_kind(nonce, pending.kind)
         if pending is None:  # never sent, already settled, or from before a restart
+            kind = self._settled.get(nonce, CARD) if isinstance(nonce, str) else CARD
             await self._record(
-                "approval_refused",
+                _EVENTS[kind]["refused"],
                 {
                     "nonce": nonce if _NONCE_SHAPE.fullmatch(nonce) else None,
                     "reason": "unknown nonce",
                     "tapper": user_id,
                 },
             )
-            return False
+            return REFUSED
+        events = _EVENTS[pending.kind]
         closed = False  # True once this tap wrote its own terminal row
         try:
             reason = self._mismatch(pending, user_id, message)
             if reason is None and pending.future.done():  # the requester stopped waiting
                 reason = "the request is no longer waiting"
+            if reason is None and deny:
+                if pending.kind != ACTION:
+                    reason = "deny on a card release"
+                else:
+                    # A Deny settles before its row: a failed write still refuses.
+                    pending.future.set_result(DENIED)
+                    await self._record(events["denied"], {**pending.detail, "tapper": user_id})
+                    return DENIED
             if reason is None:
-                if not await self._record("approval_granted", pending.detail):
+                if not await self._record(events["granted"], pending.detail):
                     reason = "the audit write failed"
                 elif pending.future.done():  # expired or gone while the row was written
                     reason = "requester gone after grant row"
             if reason is None:
                 pending.future.set_result(GRANTED)
-                return True
+                return GRANTED
             await self._record(
-                "approval_refused", {**pending.detail, "reason": reason, "tapper": user_id}
+                events["refused"], {**pending.detail, "reason": reason, "tapper": user_id}
             )
             closed = True
-            return False
+            return REFUSED
         finally:
             # A cancelled or failed tap still settles the request it consumed,
             # and closes its trail.
             if not pending.future.done():
                 pending.future.set_result(REFUSED)
                 if not closed and await self._complete(
-                    ("approval_refused", {**pending.detail, "reason": "tap interrupted"})
+                    (events["refused"], {**pending.detail, "reason": "tap interrupted"})
                 ):
                     raise asyncio.CancelledError  # a further cancel, re-raised once
 

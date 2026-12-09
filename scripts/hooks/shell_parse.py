@@ -53,7 +53,7 @@ import re
 import shlex
 from bisect import bisect_left as _bisect_left
 from bisect import bisect_right as _bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 # Leading wrappers whose trailing arguments are the real command to inspect.
@@ -293,7 +293,10 @@ _RUN_CARRIER_EXCLUDES: dict[str, str] = {
 #:   every subcommand, the bypass `_RUN_CARRIERS` exists to avoid;
 #: - `find`/`parallel`/`xargs` carry visible argv, not an opaque string —
 #:   `xargs` is a `_WRAPPER_SPEC` entry the resolver strips through, and a
-#:   `find -exec` payload is already a bare `rm` token the walk sees;
+#:   `find -exec` payload is opened as a segment of its own by
+#:   `_launcher_payloads` (#2997). Before that, a token scan saw the bare `rm`
+#:   but no segment-keyed guard saw a carried `git push`: MEASURED, the push
+#:   gate gave `find … -exec git push \;` no decision at all;
 #: - `docker` is the same remote-class reasoning as `ssh`: the command runs
 #:   inside a container, not on this box's filesystem;
 #: - the nested shells are `_NESTED_SHELLS`, modelled by the resolver's own
@@ -306,9 +309,10 @@ _REPARSE_CARRIER_EXCLUDES: dict[str, str] = {
     "design, tracked separately (#2231); see the comment above",
     "docker": "runs the command inside a container — same remote-class "
     "reasoning as ssh",
-    "find": "carries visible argv (`find -exec rm …`) — the payload is "
-    "already a bare token the walk sees, not an opaque string",
-    "parallel": "carries visible argv — same reasoning as find",
+    "find": "carries visible argv (`find -exec rm …`), not an opaque string — "
+    "`_launcher_payloads` opens it as a segment of its own (#2997)",
+    "parallel": "carries visible argv, not an opaque string; its grammar is "
+    "not modelled yet (tracked on #4561)",
     "xargs": "a `_WRAPPER_SPEC` entry — the resolver already strips through "
     "it, so it never reaches the carrier state",
     **{name: "a nested shell — modelled by the resolver's own recursion "
@@ -542,6 +546,17 @@ class Segment:
     #: found (``sh -c $"git push"``, ``bash $"-c" '...'``). A CANDIDATE, never
     #: parsed into segments of its own; see :func:`locale_candidates`.
     locale_script: str = ""
+    #: The launcher this segment was read out of (``find``, ``flock``,
+    #: ``git rebase --exec``, ...), "" for a segment the shell runs itself. See
+    #: :func:`_launcher_payloads`. A guard that must not judge a carried command
+    #: as if it were typed (it may run in another directory) reads this.
+    carried_by: str = ""
+    #: The payloads this launcher segment carried that the parse did NOT open (too
+    #: many, over budget, too deep, unreadable, or an untokenizable segment, whose
+    #: whole text stands in). The push guard refuses when one names git or gh, so
+    #: a dropped payload is never a way past it (#2997). Set on the segment view
+    #: only: a policy row is recorded before its payloads are read.
+    dropped: tuple[str, ...] = ()
 
 
 @dataclass
@@ -583,7 +598,27 @@ def _redirect_operator_len(command: str, i: int) -> int | None:
     return None
 
 
-_TARGET_STOP = (" ", "\t", "\n", ";", "|", "&", "<", ">", "(", ")")
+# The word scanner lives in shell_words.py, shared with the secret scrubber, and is
+# loaded by path beside this file: a bare import would take whatever module of that
+# name comes first on sys.path, which in a process with two checkouts can be the
+# other one. A failure here propagates to each guard's degraded import wrapper.
+def _load_shell_words():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "_shell_parse_words", Path(__file__).with_name("shell_words.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_shell_words = _load_shell_words()
+_TARGET_STOP = _shell_words._TARGET_STOP
+_command_sub_end = _shell_words._command_sub_end
+_redirect_target_end = _shell_words._redirect_target_end
+_word_left_open = _shell_words._word_left_open
 
 
 class _ParsedSegment(NamedTuple):
@@ -601,102 +636,6 @@ class _ParsedSegment(NamedTuple):
     raw: str
     argv_src: str
     redirects: tuple[str, ...]
-
-
-def _command_sub_end(command: str, i: int, n: int) -> int:
-    """Index just past the matching ``)`` of a ``$(…)`` command substitution that
-    opens at ``command[i:i+2] == "$("``.
-
-    QUOTE-, ESCAPE-, and NESTING-aware: a ``)`` inside a single/double-quoted span,
-    or backslash-escaped, is DATA — it does NOT close the substitution; a nested
-    ``$(…)``/``(…)`` bumps the paren depth; a ``` `…` ``` backtick span is skipped
-    whole. This bounds the sub at its TRUE close so a following control operator
-    (``&& rm``) can never be swallowed into a redirect target (the Codex-P1
-    regression a paren-only balancer caused). Fail-open: an UNTERMINATED sub returns
-    ``n`` (consume to EOL) — it never raises (the module's no-crash contract).
-
-    Shared by ``_redirect_target_end`` (target boundary) and ``_substitutions``
-    (body extraction) so the two agree on where a ``$()`` ends — one scanner, not
-    two divergent paren-counters.
-    """
-    depth, j = 1, i + 2
-    q: str | None = None  # in-body quote state
-    while j < n:
-        ch = command[j]
-        if q is not None:
-            if q == '"' and ch == "\\" and j + 1 < n:  # \ escapes only inside "…"
-                j += 2
-                continue
-            if ch == q:
-                q = None
-            j += 1
-            continue
-        if ch == "\\" and j + 1 < n:  # unquoted backslash escapes the next char
-            j += 2
-            continue
-        if ch in ("'", '"'):  # a quoted span begins — its inner ) is data
-            q = ch
-            j += 1
-            continue
-        if ch == "`":  # nested backtick span — skip to its close (or EOL)
-            close = command.find("`", j + 1)
-            j = close + 1 if close != -1 else n
-            continue
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    return n  # unterminated — fail-open to EOL, never raise
-
-
-def _redirect_target_end(command: str, j0: int, n: int) -> int:
-    """Index just past ONE complete redirect-target word starting at ``command[j0]``.
-
-    Bash word grammar for a redirect target: a run ended only by an UNQUOTED,
-    UNESCAPED metacharacter (whitespace or one of ``; | & < > ( )``). A backslash
-    escapes the next char; single/double quotes open a span that suppresses
-    metacharacters (``\\`` active only inside double quotes); a ``$(…)`` command
-    substitution (bounded QUOTE/ESCAPE/NESTING-aware via ``_command_sub_end`` — a
-    ``)`` inside a quoted operand does NOT close it) and a ``` `…` ``` backtick
-    substitution are PART of the word (their inner ``(``/``)`` and spaces do NOT end
-    it). This is BOUNDARY detection only — expansion SEMANTICS stay with the
-    canonical ``_substitutions`` parser. It generalises the earlier quote-aware
-    scanner (which stopped at a bare ``(``) so an UNQUOTED ``2>$(rm x)`` is measured
-    as one word and excised from argv whole, not just its leading ``$``.
-    """
-    j = j0
-    wq: str | None = None  # in-word quote state
-    while j < n:
-        ch = command[j]
-        if wq is not None:
-            if wq == '"' and ch == "\\" and j + 1 < n:
-                j += 2
-                continue
-            if ch == wq:
-                wq = None
-            j += 1
-            continue
-        if ch == "\\" and j + 1 < n:  # unquoted backslash escapes the next char
-            j += 2
-            continue
-        if ch in ("'", '"'):  # a quote span begins (or concatenates)
-            wq = ch
-            j += 1
-            continue
-        if ch == "$" and j + 1 < n and command[j + 1] == "(":  # $(…) command sub
-            j = _command_sub_end(command, j, n)  # quote/escape/nesting-aware close
-            continue
-        if ch == "`":  # `…` backtick sub — to the matching backtick (or EOL)
-            close = command.find("`", j + 1)
-            j = close + 1 if close != -1 else n
-            continue
-        if ch in _TARGET_STOP:  # unquoted metacharacter ends the word
-            break
-        j += 1
-    return j
 
 
 _PLAIN_DATA_HEREDOC_LINE = re.compile(
@@ -2274,7 +2213,7 @@ _BLIND_LOCALE_PROGRAM = BlindSpot(
 #: spelling is (the ``_REPARSE_CARRIERS`` such as ``eval`` and ``su`` by the push
 #: guard's carrier net on a gated mention; not at all for the launchers whose
 #: plain payload this parse does not read either: a here-string or pipe into a
-#: shell, ``busybox sh -c``, ``find -exec``, ``parallel``, ``taskset``, ``ssh``,
+#: shell, ``parallel``, ``taskset``, ``ssh``,
 #: ``trap``, ``at``, ``$SHELL -c``, a script passed as a positional argument or
 #: built by a substitution, a program named by a variable), and a locale-quoted
 #: option or operand of any other program. A guard that does not read blind spots
@@ -2822,36 +2761,6 @@ class _HeredocLines:
             self.paren_max[tabs] = table
         level = (hi - lo).bit_length() - 1
         return max(table[level][lo], table[level][hi - (1 << level)])
-
-
-def _word_left_open(word: str) -> bool:
-    """Whether the word scanner (:func:`_redirect_target_end`) ran to the end of the
-    text INSIDE a quote or a ``$(`` it opened in ``word``: what it swallowed is not one
-    word to bash. Read with the scanner's own rules, so the answer is about the span
-    it actually consumed."""
-    n = len(word)
-    i = 0
-    while i < n:
-        c = word[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c in "'\"":
-            close = i + 1
-            while close < n and word[close] != c:
-                close += 2 if c == '"' and word[close] == "\\" else 1
-            if close >= n:
-                return True
-            i = close + 1
-            continue
-        if word.startswith("$(", i):
-            end = _command_sub_end(word, i, n)
-            if end >= n and not word.endswith(")"):
-                return True
-            i = end
-            continue
-        i += 1
-    return False
 
 
 def _heredoc_hidden_suffixes(
@@ -4188,6 +4097,266 @@ def _coproc_body(argv: list[str]) -> list[str]:
     return body
 
 
+#: More launcher payloads than this in ONE segment: none is opened, and all are
+#: dropped (kept unread on `Segment.dropped`), never blinding the command.
+#: A count bound only; the real cost bound is the carried-work budget, separate
+#: from the substitution budget, that every payload's subtree runs on.
+LAUNCHER_PAYLOAD_LIMIT = 16
+#: The smallest payload work budget, in characters. Reading 4 KiB of payload costs
+#: milliseconds; the budget exists for the length cap (49 KiB), not short commands.
+_CARRIED_WORK_FLOOR = 4096
+#: `git rebase` options whose value is the next word when given separately.
+_REBASE_VALUE_LONG = frozenset({"--strategy", "--strategy-option", "--onto", "-s", "-X", "-C"})
+#: find's command-running actions, and whether each runs in the match's directory.
+_FIND_EXEC = {"-exec": False, "-ok": False, "-execdir": True, "-okdir": True}
+#: flock's whole long-option list (util-linux 2.39). getopt accepts any unique
+#: prefix, so `--wai 1` is `--wait 1`; anything else makes the grammar unknown.
+_FLOCK_LONG = (
+    "shared", "exclusive", "unlock", "nonblock", "nb", "close", "no-fork", "wait",
+    "timeout", "conflict-exit-code", "verbose", "command", "help", "version",
+)
+_FLOCK_LONG_VALUE = frozenset({"wait", "timeout", "conflict-exit-code"})
+_FLOCK_SHORT = frozenset("sexunoFvwEhV")
+_FLOCK_SHORT_VALUE = frozenset("wE")
+
+
+def _flock_payload(argv: list[str]) -> str | None:
+    """The command flock runs, or None when its grammar is unknown or it runs none.
+
+    flock stops option parsing at the lock file; after it comes either
+    ``-c|--command STRING`` (matched literally) or the command's argv. ``-c``
+    BEFORE the file is rejected by flock itself (MEASURED, util-linux 2.39.3).
+    An option outside the closed lists, an ambiguous prefix, ``--help`` or
+    ``--version`` returns None: guessing an arity is how a wrapper walk eats the
+    command word."""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok.startswith("--"):
+            name, eq, _ = tok[2:].partition("=")
+            matches = [o for o in _FLOCK_LONG if o.startswith(name)] if name else []
+            resolved = name if name in _FLOCK_LONG else (matches[0] if len(matches) == 1 else None)
+            if resolved is None or resolved in ("command", "help", "version"):
+                return None
+            i += 2 if resolved in _FLOCK_LONG_VALUE and not eq else 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            consumed = 1
+            for k, ch in enumerate(tok[1:], 1):
+                if ch not in _FLOCK_SHORT or ch in "hV":
+                    return None
+                if ch in _FLOCK_SHORT_VALUE:
+                    consumed = 2 if k == len(tok) - 1 else 1
+                    break
+            i += consumed
+            continue
+        break
+    after = argv[i + 1:]
+    if not after:
+        return None
+    if after[0] in ("-c", "--command"):
+        return after[1] if len(after) > 1 else None
+    return shlex.join(after)
+
+
+def _git_alias_payload(argv: list[str], k: int) -> tuple[str, bool] | None:
+    """The command a ``-c alias.<sub>=VALUE`` for this subcommand runs.
+
+    Git uses the LAST value of a key, so only the last matching pair opens (each
+    pair carrying the whole tail is what made nested aliases fan out). A ``!``
+    value is a shell command run at the repository top; any other value is a git
+    command line, rebuilt with the outer global options (``-C``, ``--git-dir``)
+    so it is read against the same repository. Git ignores an alias that shadows
+    a builtin; opening one anyway only refuses a command nobody types.
+    ``--config-env`` and ``GIT_CONFIG_*`` aliases keep their value in the
+    environment, so they are not opened (#4561)."""
+    sub = argv[k].lower()
+    globals_, value, j = [], None, 1
+    while j < k:
+        tok = argv[j]
+        if tok == "-c" and j + 1 < k:
+            key, eq, val = argv[j + 1].partition("=")
+            if eq and key.lower() == f"alias.{sub}":
+                value = val
+            else:
+                globals_ += [tok, argv[j + 1]]
+            j += 2
+            continue
+        globals_.append(tok)
+        j += 1
+    if value is None:
+        return None
+    tail = (" " + shlex.join(argv[k + 1:])) if len(argv) > k + 1 else ""
+    if value.startswith("!"):
+        return value[1:] + tail, True
+    # A plain value is split by git itself (no shell), so `|`, `;`, `$(…)` and
+    # ` #` in it are data: spliced in as shell text they invented segments, and a
+    # `#` hid every word after it, the gated verb included (git reads `-C #` as an
+    # option value). git's own rules, not shlex's: a review measured `"pu\sh"`
+    # running a push that shlex read as `pu\sh`.
+    words = _git_split_cmdline(value)
+    if words is None:
+        return None
+    return shlex.join(["git", *globals_, *words, *argv[k + 1:]]), False
+
+
+def _git_split_cmdline(value: str) -> list[str] | None:
+    """git's ``split_cmdline`` (alias.c), which splits a plain alias value.
+
+    No shell: whitespace splits, ``'`` and ``"`` quote, and a backslash takes the
+    next character literally except inside single quotes, so ``"pu\\sh"`` is
+    ``push`` (shlex keeps that backslash). The first word starts at the first
+    character, so a leading space gives an empty first word, as in git. A
+    trailing backslash or an unclosed quote is None: git refuses that alias."""
+    words, word, quoted, i = [], [], "", 0
+    while i < len(value):
+        c = value[i]
+        if not quoted and c in " \t\n\r":
+            words.append("".join(word))
+            word = []
+            while i + 1 < len(value) and value[i + 1] in " \t\n\r":
+                i += 1
+        elif not quoted and c in "'\"":
+            quoted = c
+        elif c == quoted:
+            quoted = ""
+        else:
+            if c == "\\" and quoted != "'":
+                i += 1
+                if i == len(value):
+                    return None
+                c = value[i]
+            word.append(c)
+        i += 1
+    if quoted:
+        return None
+    words.append("".join(word))
+    return words
+
+
+def _rebase_exec_payloads(rest: list[str]) -> list[str]:
+    """Every ``--exec`` command given to ``git rebase``, in each spelling git
+    accepts: ``-x CMD``, ``-xCMD``, a short bundle carrying ``x`` (``-ix CMD``),
+    and ``--exec``/``--exe``/``--ex`` with or without ``=``. A bundle letter that
+    takes a value (``-s``, ``-X``, ``-C``, ``-S``) ends the scan of that bundle."""
+    out = []
+    j = 0
+    while j < len(rest):
+        tok = rest[j]
+        if tok == "--":
+            break
+        name, eq, val = tok.partition("=")
+        if name in _REBASE_VALUE_LONG and not eq:
+            j += 2  # its value is the next word, never a command
+            continue
+        if name in ("--exec", "--exe", "--ex"):
+            if eq:
+                out.append(val)
+            elif j + 1 < len(rest):
+                out.append(rest[j + 1])
+                j += 1
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            for n, ch in enumerate(tok[1:], 1):
+                if ch == "x":
+                    if n < len(tok) - 1:
+                        out.append(tok[n + 1:])
+                    elif j + 1 < len(rest):
+                        out.append(rest[j + 1])
+                        j += 1
+                    break
+                if ch in "sXC":
+                    if n == len(tok) - 1:
+                        j += 1  # the bundle's last letter takes the next word
+                    break
+                if ch == "S":  # an optional value, attached only
+                    break
+        j += 1
+    return out
+
+
+def _launcher_payloads(argv: list[str]) -> list[tuple[str, str, bool | None]]:
+    """``(command, launcher, runs elsewhere)`` for each command a launcher in
+    ``argv`` runs, read from its own grammar. ``launcher`` is the spelling a
+    refusal names. Empty for anything else, and for any form whose grammar this
+    table does not model: a missed form keeps today's behaviour (the payload is
+    simply not read), so the table can only ADD what guards see (#2997). "Runs
+    elsewhere" is None for a payload whose start is unknown; the caller keeps it
+    unread on ``Segment.dropped``."""
+    if not argv:
+        return []
+    name = _basename(argv[0])
+    out: list[tuple[str, str, bool | None]] = []
+    if name == "find":
+        i = 1
+        while i < len(argv):
+            elsewhere = _FIND_EXEC.get(argv[i])
+            if elsewhere is None:
+                i += 1
+                continue
+            j = i + 1
+            while j < len(argv) and not (argv[j] == ";" or (argv[j] == "+" and argv[j - 1] == "{}")):
+                j += 1
+            if j < len(argv) and j > i + 1:  # find refuses an action with no terminator
+                words = argv[i + 1:j]
+                out.append((shlex.join(words), "find", elsewhere))
+                # An action word inside the span may be a predicate's VALUE read as an
+                # action (`-name -exec -exec git … \;`: find takes the first `-exec`
+                # as the pattern), so where the payload starts is unknown. The span is
+                # still opened (what it may run stays visible to every guard) and is
+                # ALSO kept unread (None) on `dropped`, where the push gate's
+                # names-git rule decides; a review measured the opened span alone,
+                # read as a command named `-exec`, passing the gate.
+                if any(word in _FIND_EXEC for word in words):
+                    out.append((shlex.join(words), "find", None))
+            i = j + 1
+    elif name in ("busybox", "toybox"):
+        if len(argv) > 1 and not argv[1].startswith("-"):
+            out.append((shlex.join(argv[1:]), name, False))
+    elif name == "flock":
+        payload = _flock_payload(argv)
+        if payload:
+            out.append((payload, "flock", False))
+    elif name == "git":
+        k = git_subcommand_index(argv)
+        if k is None:
+            return out
+        alias = _git_alias_payload(argv, k)
+        if alias is not None:
+            out.append((alias[0], "git alias", alias[1]))
+        sub, rest = argv[k], argv[k + 1:]
+        if sub == "submodule":
+            j = 0
+            while j < len(rest) and rest[j] in ("-q", "--quiet"):
+                j += 1
+            if j < len(rest) and rest[j] == "foreach":
+                j += 1
+                while j < len(rest) and rest[j] in ("--recursive", "-q", "--quiet"):
+                    j += 1
+                if j < len(rest):
+                    # git runs `sh -c '<first> "$@"'`: the first word is shell source,
+                    # the rest stay data (MEASURED, git 2.43: `foreach printf '%s'
+                    # 'a; b'` prints `a; b`), so only the first is left unquoted.
+                    args = rest[j + 1:]
+                    payload = rest[j] + (" " + shlex.join(args) if args else "")
+                    out.append((payload, "git submodule foreach", True))
+                    # A first word that resets or reads the positional words
+                    # (`'set -- push; git' x`) changes what "$@" holds, so the data
+                    # the payload keeps quoted may not be what runs: also unread.
+                    if args and re.search(r"\bset\b|\bshift\b|\$", rest[j]):
+                        out.append((payload, "git submodule foreach", None))
+        elif sub == "rebase":
+            out.extend((cmd, "git rebase --exec", True) for cmd in _rebase_exec_payloads(rest))
+        elif sub == "bisect" and rest[:1] == ["run"] and len(rest) > 1:
+            out.append((shlex.join(rest[1:]), "git bisect run", True))
+    elif re.fullmatch(r"git-[a-z][a-z0-9-]*", name):
+        tail = (" " + shlex.join(argv[1:])) if len(argv) > 1 else ""
+        out.append((f"git {name[4:]}{tail}", name, False))
+    return out
+
+
 def _embedded_commands(
     argv: list[str],
     raw_argv: list[str] | None = None,
@@ -4994,6 +5163,8 @@ def _analyze_bounded(
     _env_depth: int = 0,
     _added_work: list[int] | None = None,
     _in_added: bool = False,
+    _carried_work: list[int] | None = None,
+    _carried_by: str = "",
 ) -> _AnalysisResult:
     """Parse once, retaining diagnostics and structural facts from every visited level.
 
@@ -5009,9 +5180,25 @@ def _analyze_bounded(
     cap: 6.28s against 0.73s on main without this budget, at most 1.45s against
     1.00s with it). The cost is that a chain of nested substitutions whose bodies
     add up to more than twice the command, behind a quote only the legacy scan
-    misreads, is refused as over-nested (measured: six levels at 70 characters)."""
+    misreads, is refused as over-nested (measured: six levels at 70 characters).
+
+    ``_carried_work`` is the same kind of ``[used, budget]`` pair for launcher
+    payloads (:func:`_launcher_payloads`), kept SEPARATE so a payload can never
+    starve a substitution descent main performed. Unlike the bound above, a
+    payload past it is simply not opened: a launcher payload is extra sight, so
+    losing it costs only what main never saw (#2997)."""
     if _added_work is None:
         _added_work = [0, 2 * len(command)]
+    if _carried_work is None:
+        # ONE pass over the command. MEASURED at the length cap (push guard, whole
+        # hook): twice the command allowed nested launchers to reach 5.9 s against
+        # main's 1.9 s; once, 4.4 s, inside the 10 s kill. The rest of the cost is a
+        # payload's substitutions being read twice (tracked as a follow-up issue).
+        # A floor, so a SHORT command's nested launchers still open: at 1x a short
+        # outer payload used up nearly the whole budget and the inner one was dropped
+        # (`find . -exec busybox sh -c 'git status' \;`). The floor costs nothing at
+        # the length cap, where the measured worst case lives.
+        _carried_work = [0, max(len(command), _CARRIED_WORK_FLOOR)]
     # Past the cap, parse NOTHING. Not a prefix: truncating a command mid-string flips
     # the quoting state for everything after the cut, so a prefix parse is not a
     # partial answer, it is a confidently wrong one — and the guards match on the
@@ -5127,9 +5314,11 @@ def _analyze_bounded(
                 verb_unresolved=_verb_unresolved(argv),
                 locale_program=locale_program,
                 locale_script=locale_script,
+                carried_by=_carried_by,
             )
         )
         begin, end = next(visible_ranges)
+        launcher_segment = out[-1]
         if _policy is not None:
             _policy.append(PolicySegment(**(vars(out[-1]) | {"depth": _depth}),
                 position=_scope + (begin,),
@@ -5149,6 +5338,34 @@ def _analyze_bounded(
         nested.extend(
             (script, None, False, "embedded") for script in _embedded_commands(_argv(seg.argv_src))
         )
+        # A launcher's payload, read as its own command (#2997). Index -> (launcher,
+        # runs elsewhere). A payload only ever ADDS segments: every way it can fail
+        # (too many, over budget, too deep, or unreadable in its own parse below)
+        # drops THAT payload and nothing else, so no guard loses a typed segment
+        # main showed it. The push guard refuses a launcher that names a gated
+        # operation and yielded none, so a dropped payload is not a way past it.
+        # Opened only from a REAL tokenization: on `_argv`'s naive fallback the
+        # words keep their quotes (MEASURED: one corpus command went blind that way).
+        carried_info: dict[int, tuple[str, bool]] = {}
+        payloads = _launcher_payloads(argv)
+        if payloads:
+            try:
+                shlex.split(_strip_trailing_comment(_decode_escape_free_ansi_c(seg.argv_src)))
+            except ValueError:
+                payloads = []
+                launcher_segment.dropped = (raw,)
+        # Rows marked None are kept unread on `dropped` (their opened twin, if
+        # any, is a separate row); the payload limit counts opened rows only.
+        unread = tuple(p for p, _, elsewhere in payloads if elsewhere is None)
+        payloads = [row for row in payloads if row[2] is not None]
+        if len(payloads) > LAUNCHER_PAYLOAD_LIMIT:
+            launcher_segment.dropped += tuple(p for p, _, _ in payloads)
+            payloads = []
+        if unread:
+            launcher_segment.dropped += unread
+        for payload, launcher, elsewhere in payloads:
+            carried_info[len(nested)] = (launcher, elsewhere)
+            nested.append((payload, None, False, "carried"))
         spans, legacy_spans = _substitution_span_sets(raw)
         if spans:
             if command.startswith(raw, start):
@@ -5192,11 +5409,24 @@ def _analyze_bounded(
         # the cwd consumers.
         for nested_index, (script, origin, in_substitution, kind) in enumerate(nested):
             env_depth = _env_depth + (0 if in_substitution else env_state.used)
+            is_payload = nested_index in carried_info
             if _depth + env_depth >= MAX_SUBSTITUTION_DEPTH:
-                truncated = True
+                if is_payload:
+                    launcher_segment.dropped += (script,)
+                else:
+                    truncated = True
                 continue
             in_added = _in_added or nested_index in added
-            if in_added:
+            if is_payload:
+                # Charged to its OWN budget, and its whole subtree (the payload's own
+                # substitutions and shells) runs on that budget too, so a payload can
+                # never starve a descent main performed (`_added_work` below).
+                if _carried_work[0] + len(script) > _carried_work[1]:
+                    launcher_segment.dropped += (script,)
+                    continue
+                _carried_work[0] += len(script)
+                policy_mark = len(_policy) if _policy is not None else 0
+            elif in_added:
                 # Charged only when performed: the descent that would cross the
                 # budget is refused, so the work done never exceeds it.
                 if _added_work[0] + len(script) > _added_work[1]:
@@ -5207,12 +5437,32 @@ def _analyze_bounded(
                 script, _depth=_depth + 1, _decision_text=_decision_text,
                 _origin=origin, _in_substitution=in_substitution,
                 _policy=_policy, _scope=_scope + (begin, nested_index),
-                _ancestors=_ancestors + (() if in_substitution else tuple(contexts or ())),
+                _ancestors=_ancestors + (() if in_substitution else tuple(contexts or ()))
+                # A payload run in another directory: the guards that track a
+                # directory read any unrecognised fact as "directory unknown".
+                + ((("launcher", carried_info[nested_index][0]),)
+                   if carried_info.get(nested_index, ("", False))[1] else ()),
                 _kind=kind,
                 _env_depth=env_depth,
-                _added_work=_added_work,
+                _added_work=_carried_work if is_payload else _added_work,
                 _in_added=in_added,
+                _carried_work=_carried_work,
+                _carried_by=carried_info[nested_index][0] if is_payload else _carried_by,
             )
+            if is_payload and (
+                inner.diagnostic is not None
+                or inner.bound_reason is not None
+                or inner.structural_incomplete
+                or inner.heredoc_incomplete
+                or inner.boundary_unproven
+                or any(_dispatcher_verb_unresolved(s) for s in inner.segments)
+            ):
+                # An unreadable payload is dropped whole, with the policy rows its
+                # parse appended; none of its flags reach this command's verdict.
+                if _policy is not None:
+                    del _policy[policy_mark:]
+                launcher_segment.dropped += (script,)
+                continue
             truncated = truncated or inner.bound_reason == "depth"
             heredoc = heredoc or inner.heredoc_incomplete
             structural_incomplete = structural_incomplete or inner.structural_incomplete
@@ -5222,17 +5472,14 @@ def _analyze_bounded(
             bash53_substitution = bash53_substitution or inner.diagnostic is _BLIND_BASH53_SUBSTITUTION
             boundary_unproven = boundary_unproven or inner.boundary_unproven
             for inner_segment in inner.segments:
+                # `replace`, never a field-by-field rebuild: a field the rebuild
+                # forgot was silently reset here (MEASURED: `dropped` was, which hid a
+                # payload dropped inside a nested launcher from the push gate).
                 out.append(
-                    Segment(
-                        exe=inner_segment.exe,
-                        argv=inner_segment.argv,
+                    replace(
+                        inner_segment,
                         override=override or inner_segment.override,
-                        raw=inner_segment.raw,
                         depth=inner_segment.depth + 1,
-                        redirects=inner_segment.redirects,
-                        verb_unresolved=inner_segment.verb_unresolved,
-                        locale_program=inner_segment.locale_program,
-                        locale_script=inner_segment.locale_script,
                     )
                 )
     # No length re-check here: at depth 0 the over-long raw command returned

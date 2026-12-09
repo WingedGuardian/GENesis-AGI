@@ -149,9 +149,9 @@ def test_load_full_yaml(monkeypatch):
     )["profiles"]
     direct = profiles[cfg.providers["deepseek-flash"].profile]
     assert (direct["cost_per_mtok_in"], direct["cost_per_mtok_out"]) == (0.30, 1.20)
-    assert not any(
-        "nvidia-nim-deepseek" in site.chain for site in cfg.call_sites.values()
-    ), "NIM DeepSeek never answers on NVIDIA's side (2026-10-07); keep it out of chains"
+    assert not any("nvidia-nim-deepseek" in site.chain for site in cfg.call_sites.values()), (
+        "NIM DeepSeek never answers on NVIDIA's side (2026-10-07); keep it out of chains"
+    )
     assert "lmstudio-30b" not in cfg.providers
     assert "github-o3mini" not in cfg.providers
     assert "openrouter-deepseek-r1" not in cfg.providers  # removed from config
@@ -190,7 +190,16 @@ def test_load_full_yaml(monkeypatch):
     # 2026-09-15: 61 → 63 after desk_primary + desk_fast added (the desktop
     # assistant's two lanes behind /v1/desk/chat/completions — capable for
     # control-tag turns, fast for turns composed during a live call).
-    assert len(cfg.call_sites) == 63
+    # 2026-12-02: 63 → 66 after resume_done_judge_a / _judge_b / _auditor added
+    # (the /resume done-marker classifier; headless CC, repo_pulse shape).
+    # 2026-12-07: 66 → 67 after correction_classify added (learned-rules capture).
+    assert len(cfg.call_sites) == 67
+    assert "correction_classify" in cfg.call_sites
+    for site in ("resume_done_judge_a", "resume_done_judge_b", "resume_done_auditor"):
+        # Session excerpts go only to Anthropic via headless CC: no API chain.
+        assert cfg.call_sites[site].dispatch == "cli"
+        assert cfg.call_sites[site].chain == []
+        assert cfg.call_sites[site].never_pays is True
     assert "dream_cycle_relationship_classify" in cfg.call_sites  # MW-2 classifier (2026-08-10)
     assert "desk_primary" in cfg.call_sites  # desktop assistant, capable lane (2026-09-15)
     assert "desk_fast" in cfg.call_sites  # desktop assistant, fast phone lane (2026-09-15)

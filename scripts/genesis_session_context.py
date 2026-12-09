@@ -83,14 +83,30 @@ _IDENTITY_PATHS_PY = _IDENTITY_DIR / "paths.py"
 
 
 def _identity_notice(name: str, ipaths) -> str:
-    """The truncation notice for one identity file, naming every file it was read from."""
+    """The truncation notice for one identity file, naming every file it was read
+    from by absolute path: a session in a worktree cannot open the gitignored
+    local layers by a relative one, since they live only in the checkout this
+    hook reads."""
     read = " and ".join(
-        f"src/genesis/identity/{p.name}" for p in ipaths.effective_sources(name, _IDENTITY_DIR)
-    ) or f"src/genesis/identity/{name}"
+        str(p) for p in ipaths.effective_sources(name, _IDENTITY_DIR)
+    ) or str(_IDENTITY_DIR / name)
     return (
         f"\n\n_[{name} truncated at {{kept}} chars — the full file exceeds "
         f"this hook's stdout budget; read {read} directly.]_"
     )
+
+
+def _undecodable_source(ipaths, name: str) -> Path:
+    """The source of *name* that is not valid UTF-8: a decode error names no file,
+    and the shipped file is usually the readable one."""
+    for path in ipaths.sources(name, _IDENTITY_DIR):
+        try:
+            path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return path
+        except OSError:
+            continue
+    return _IDENTITY_DIR / name
 
 
 def _identity_paths():
@@ -103,11 +119,23 @@ def _identity_paths():
     return module
 
 
-# Which identity files ride which part. Split across two hook entries because
-# each entry gets its own harness budget (see the cap block below).
+# Which identity files ride which part. Split across hook entries because each
+# entry gets its own harness budget (see the cap block below). STEERING has a
+# part to itself: its captured rules (STEERING.local.md) grow without a cap, and
+# sharing a part with SOUL left room for about five of them.
+# `identity-core` is the LEGACY name for SOUL + STEERING together. It is not
+# wired any more and `all` skips it, but it is still accepted: a session whose
+# hook wiring predates the split keeps invoking it (after a compaction, say),
+# and must still get its steering rules.
+# GROUNDWORK(identity-core-alias): accepted for sessions wired before the
+# split; remove once no install runs pre-split wiring.
+_LEGACY_IDENTITY_PART = "identity-core"
+_SPLIT_FROM_LEGACY = ("soul", "steering")
 _IDENTITY_PARTS = {
-    "identity-core": ["SOUL.md", "STEERING.md"],
+    "soul": ["SOUL.md"],
+    "steering": ["STEERING.md"],
     "identity-user": ["USER.md", "CONVERSATION.md"],
+    _LEGACY_IDENTITY_PART: ["SOUL.md", "STEERING.md"],
 }
 _SESSION_START_FILE = Path.home() / ".genesis" / "session_start"
 _SESSION_CONFIG = Path.home() / ".genesis" / "session_config.json"
@@ -126,8 +154,8 @@ _SKILLS_DIR = Path(__file__).resolve().parent.parent / "src" / "genesis" / "skil
 #     unit is characters, not bytes);
 #   * the budget is PER HOOK ENTRY — two SessionStart hooks emitting 9,000
 #     chars each both arrived inline, in print AND interactive mode. That
-#     per-entry budget is why this script runs as FOUR settings.json entries
-#     (--part charter | identity-core | identity-user | knowledge);
+#     per-entry budget is why this script runs as FIVE settings.json entries
+#     (--part charter | soul | steering | identity-user | knowledge);
 #   * the threshold MOVES ACROSS VERSIONS: on CC 2.1.218 it sat near the high
 #     20 Ks (filings were rare, 28-32 KB); the 2.1.246 update dropped it to
 #     10 K and the filing rate tripled the SAME DAY. Whether it can also change
@@ -144,7 +172,7 @@ _SKILLS_DIR = Path(__file__).resolve().parent.parent / "src" / "genesis" / "skil
 _HOOK_STDOUT_CAP = HOOK_STDOUT_CAP
 _PART_BUDGET = 9_800
 
-_PARTS = ("charter", "identity-core", "identity-user", "knowledge")
+_PARTS = ("charter", "soul", "steering", "identity-user", "knowledge")
 
 
 def _part_budget(part: str) -> int:
@@ -302,8 +330,8 @@ def _miswire_alert(miswired: str) -> str:
         f"The session-context hook was invoked with {miswired}. Only the CHARTER "
         "part was emitted — identity (SOUL/USER/STEERING/CONVERSATION), essential "
         "knowledge, in-flight state and capabilities are MISSING from this window. "
-        "Fix the four `--part` SessionStart entries in `.claude/settings.json` "
-        "(charter, identity-core, identity-user, knowledge), then restart the "
+        "Fix the five `--part` SessionStart entries in `.claude/settings.json` "
+        "(charter, soul, steering, identity-user, knowledge), then restart the "
         "session. Tell the user this happened."
     )
 
@@ -328,11 +356,11 @@ def _recovery_header(part: str, mirror: Path | None) -> str:
 def _conversation_pointer(ipaths) -> str:
     """The fallback for an elided conversation protocol, naming every file whose
     text is in force: the shipped file, its local layer, or the layer alone when
-    it replaces the shipped text. The reserve charges this same string."""
+    it replaces the shipped text, each by absolute path (see _identity_notice).
+    The reserve charges this same string."""
     files = [
-        f"`src/genesis/identity/{p.name}`"
-        for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
-    ] or ["`src/genesis/identity/CONVERSATION.md`"]
+        f"`{p}`" for p in ipaths.effective_sources("CONVERSATION.md", _IDENTITY_DIR)
+    ] or [f"`{_IDENTITY_DIR / 'CONVERSATION.md'}`"]
     return (
         "## Conversation protocol — omitted for size\n\n"
         f"This hook's output had no room for {' and '.join(files)} under the "
@@ -340,6 +368,81 @@ def _conversation_pointer(ipaths) -> str:
         f"behind a 2 KB preview). Read {'that file' if len(files) == 1 else 'both, in that order,'} "
         "directly when conversation protocol matters."
     )
+
+def _steering_within(ipaths, fits) -> str | None:
+    """STEERING text that *fits*, keeping its structure and the NEWEST rules whole.
+
+    For a resolved STEERING that does not fit its part (#5175): the oldest
+    captured rules are left out first, behind one notice that names the local
+    file holding them. Only the local layer's blocks after its first separator
+    are candidates: its first block is a preamble, never a rule (the steering
+    writer puts every rule after a separator), and ``compose`` always puts those
+    blocks last, so they are counted from the tail whichever branch composed the
+    text. Everything before them stays: the shipped file, a replace layer's
+    note and preamble. Among the candidates, a block with a structure line
+    (``paths.is_structure``: a heading, a note, a comment), which the writer
+    refuses in a rule, stays too. So under a replace layer, which carries the
+    shipped sections as its own text, a heading-less shipped block after a
+    separator counts as a rule. The one notice stands where the oldest left-out rule was, so rules
+    left out under a later hand-written heading carry no mark of their own.
+    The text is composed from one read of both layers through the resolver,
+    cut where the steering writer cuts rules.
+
+    The newest rule is never left out, so a single rule (or a hand-written file
+    with no separators) is returned as None and truncates as before. When the
+    text is still too long with every older rule left out, that text is returned
+    anyway, for the caller to truncate: shipped text, the notice and the newest
+    rule's start. None also when the resolver is older than this hook: the
+    caller then degrades the whole text as before.
+
+    Leaving out one more rule always shortens the text (a block and its
+    separator go; the notice grows by at most a digit and a plural), so the
+    fewest rules to leave out is found by bisection: a few joins, not one per
+    rule, whatever the rule count.
+    """
+    name = "STEERING.md"
+    try:
+        shipped, local = ipaths.read_layers(name, _IDENTITY_DIR)
+        full = ipaths.compose(name, shipped, local)
+        split, is_structure = ipaths.split_blocks, ipaths.is_structure
+    except (AttributeError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    if local is None or not full:
+        return None
+    blocks = split(full.strip())
+    # The local layer's own blocks after its first, counted from the tail: the
+    # boundary is read from the layer, never re-derived from the shipped text.
+    body = local.lstrip("\ufeff")
+    if ipaths.is_replace(body):
+        body = body.partition("\n")[2]
+    tail = min(len(split(body.strip())) - 1, len(blocks))
+    rules = [
+        i for i in range(len(blocks) - tail, len(blocks)) if blocks[i].strip() and not is_structure(blocks[i])
+    ]
+    if len(rules) < 2:
+        return None
+    where = ipaths.local_path(name, _IDENTITY_DIR)
+
+    def without(dropped: int) -> str:
+        gone = set(rules[:dropped])
+        notice = (
+            f"\n_[{dropped} older captured steering rule{'s' if dropped != 1 else ''} "
+            f"(of {len(rules)}) not shown for size; read {where} for "
+            f"{'them' if dropped != 1 else 'it'}.]_\n"
+        )
+        kept = [notice if i == rules[0] else b for i, b in enumerate(blocks) if i not in gone or i == rules[0]]
+        return "\n---\n".join(kept).strip()
+
+    # The newest rule is never left out: with every older one gone and the text
+    # still too long, the caller's truncation keeps as much of it as fits.
+    lo, hi = 1, len(rules) - 1
+    if not fits(without(hi)):
+        return without(hi)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if fits(without(mid)) else (mid + 1, hi)
+    return without(lo)
+
 
 #: The tail a truncated identity file appends (see the truncation branch). Sized
 #: generously; only its LENGTH is used, as the reserve's floor (a notice naming a
@@ -431,7 +534,7 @@ def _begin_part(part: str, mirror: Path | None, session_id: str = "") -> None:
     The ``all`` mode is a MANUAL/test invocation that deliberately emits every
     part at once; it is never wired as a hook entry, so one entry's cap is the
     wrong bound for it and cutting there would truncate a legitimate full run.
-    It is bounded at the sum of what the four real entries carry — still a
+    It is bounded at the sum of what the real entries carry — still a
     bound, just the honest one — and its audit line reports the true size.
     """
     global _OUT, _CURRENT_PART, _CURRENT_SID
@@ -722,8 +825,8 @@ def _emit_body() -> tuple[str, str, str] | None:
             _n = max(0, min(int(_probe), _PROBE_MAX_CHARS))
         except ValueError:
             # A malformed value must not SILENCE the injection: this env var is
-            # inherited by all four SessionStart entries, so `return` here
-            # turned one shell typo into four empty parts — no charter, no
+            # inherited by every SessionStart entry, so `return` here
+            # turned one shell typo into empty parts — no charter, no
             # identity, no audit line, no miswire record. Warn and fall through
             # to normal injection; probe mode engages only on a valid integer.
             print(
@@ -779,12 +882,12 @@ def _emit_body() -> tuple[str, str, str] | None:
 
     # ── Which PART of the injection this invocation emits ──────────────
     # The harness budget is PER HOOK ENTRY (measured — see the cap comment at
-    # the top), so settings.json wires this script FOUR times with --part
-    # charter | identity-core | identity-user | knowledge, in that order, each
+    # the top), so settings.json wires this script FIVE times with --part
+    # charter | soul | steering | identity-user | knowledge, in that order, each
     # under its own 10,000-char budget. No argument = ALL parts in sequence —
     # the test/manual path ONLY: wired as a single hook it would exceed the
     # per-entry cap, which is precisely the bug this split fixes (a wiring
-    # test pins the four-entry form in settings.json).
+    # test pins the wired form in settings.json).
     # FAIL CLOSED on a mis-wire. `all` emits every part under ONE hook entry,
     # which is guaranteed to exceed the cap — the exact bug this split fixes —
     # so it is reachable ONLY by an explicit `--part all` (tests, manual runs),
@@ -805,17 +908,31 @@ def _emit_body() -> tuple[str, str, str] | None:
             requested = ""
         if requested == "all" and _hook_session_id:
             # `all` is a MANUAL/TEST path and is never wired: it grants one hook
-            # entry the four-part sum, so wiring drifting to `--part all` on a
+            # entry the sum of every part, so wiring drifting to `--part all` on a
             # real session recreates the original whole-payload filing — with
             # `miswired` empty, i.e. the original bug with its alarm disabled.
             # A hook invocation always carries a session_id; that is the
             # discriminator. Degrade exactly like any other mis-wire: loud,
             # charter only, in budget.
             miswired = "--part all with a live session payload (all is manual/test only)"
-        elif requested in (*_PARTS, "all"):
+        elif requested in (*_PARTS, _LEGACY_IDENTITY_PART, "all"):
             part = requested
         else:
-            miswired = f"--part {requested!r} is not one of {(*_PARTS, 'all')}"
+            miswired = (
+                f"--part {requested!r} is not one of {(*_PARTS, _LEGACY_IDENTITY_PART, 'all')}"
+            )
+        # The soul and steering parts are wired as `--part identity-core --only
+        # <part>`, never `--part soul`: a script from before the split ignores
+        # `--only` and emits all of identity-core, so wiring newer than the
+        # script (a worktree's settings.json against the main checkout's script,
+        # or a rollback) duplicates SOUL and STEERING within budget instead of
+        # losing both to a mis-wire.
+        if part == _LEGACY_IDENTITY_PART and "--only" in sys.argv:
+            only = sys.argv[sys.argv.index("--only") + 1 : sys.argv.index("--only") + 2]
+            if only and only[0] in _SPLIT_FROM_LEGACY:
+                part = only[0]
+            else:
+                part, miswired = "charter", f"--only {only[0] if only else ''!r} is not one of {_SPLIT_FROM_LEGACY}"
     else:
         miswired = "no --part argument (settings.json wiring is out of date)"
 
@@ -866,7 +983,7 @@ def _emit_body() -> tuple[str, str, str] | None:
     # Phase 6: self-heal Genesis git hooks before doing anything else.
     # Runs on every session start so community installs auto-pick up hook
     # updates without requiring a bootstrap.sh re-run. Charter part only —
-    # four concurrent invocations must not race four sync subprocesses.
+    # concurrent invocations must not race one sync subprocess each.
     #
     # `not miswired` is part of that guarantee, not belt-and-braces: a mis-wire
     # FALLS BACK to the charter part, so two mis-spelled settings entries mean
@@ -942,10 +1059,11 @@ def _emit_body() -> tuple[str, str, str] | None:
             pass  # Charter is advisory — never block session start
 
     # 1. Identity files (disk, always available, no external deps), split
-    # across two PARTS so each rides its own 10 K hook budget:
-    #   identity-core: SOUL + STEERING (CI ceilings pin the SHIPPED files only;
-    #     a STEERING.local.md layer is install-local, so its size is guarded at
-    #     runtime by truncating LOUDLY)
+    # across PARTS so each rides its own 10 K hook budget:
+    #   soul: SOUL (tracked; a CI ceiling pins its size)
+    #   steering: STEERING (the tracked file has a CI ceiling; STEERING.local.md,
+    #     the captured rules, is unbounded and truncates loudly)
+    #   identity-core: the legacy SOUL + STEERING part (see _IDENTITY_PARTS)
     #   identity-user: USER + CONVERSATION (USER and CONVERSATION.local.md are
     #     install-local — CI cannot see them, so the guard is runtime:
     #     CONVERSATION degrades to a pointer naming the files in force when there
@@ -960,13 +1078,15 @@ def _emit_body() -> tuple[str, str, str] | None:
                 _emit(
                     "## GENESIS ALERT: the identity resolver could not be loaded\n\n"
                     f"`{type(exc).__name__}: {exc}` — every identity file is MISSING from "
-                    "this window. Tell the user; src/genesis/identity/paths.py is broken.",
+                    f"this window. Tell the user; {_IDENTITY_PATHS_PY} is broken.",
                     block="identity-error:paths.py",
                 )
                 first = False
         for _pname, _files in _IDENTITY_PARTS.items():
             if _ipaths is None or not _in(_pname):
                 continue
+            if _pname == _LEGACY_IDENTITY_PART and part != _pname:
+                continue  # `all` emits soul + steering; never both copies
             for _idx, name in enumerate(_files):
                 try:
                     content = _ipaths.read_identity(name, _IDENTITY_DIR)
@@ -979,11 +1099,15 @@ def _emit_body() -> tuple[str, str, str] | None:
                     # contributes nothing is the failure this hook exists to
                     # make impossible, and "absent" and "unreadable" call for
                     # different fixes.
+                    # The file that failed may be the local layer, not *name*.
+                    failed = getattr(exc, "filename", None) or _undecodable_source(
+                        _ipaths, name
+                    )
                     _emit(
-                        f"## GENESIS ALERT: `{name}` could not be read\n\n"
+                        f"## GENESIS ALERT: `{Path(failed).name}` could not be read\n\n"
                         f"`{type(exc).__name__}: {exc}` — that identity file is MISSING "
-                        "from this window. Read it directly if its content matters, and "
-                        "tell the user it is unreadable.",
+                        f"from this window. Read {failed} directly if its content matters, "
+                        "and tell the user it is unreadable.",
                         block=f"identity-error:{name}",
                     )
                     first = False
@@ -1001,7 +1125,7 @@ def _emit_body() -> tuple[str, str, str] | None:
                 # The still-to-come reserve is the one thing the writer cannot
                 # know — it is about the NEXT file — so it is passed, and it is
                 # that file's own degrade, per part: identity-user can swap
-                # CONVERSATION.md for a pointer, identity-core can only truncate.
+                # CONVERSATION.md for a pointer, the other parts can only truncate.
                 _next = _files[_idx + 1] if _idx + 1 < len(_files) else ""
                 # Charged with the WRITER's own cost function, not a hand
                 # guess: the pointer costs its length plus the newline `emit`
@@ -1042,6 +1166,13 @@ def _emit_body() -> tuple[str, str, str] | None:
                     pointer=_conversation_pointer(_ipaths) if name == "CONVERSATION.md" else "",
                     notice=_identity_notice(name, _ipaths),
                     reserve=_reserve,
+                    # Over its room, STEERING leaves out its OLDEST captured
+                    # rules, not the newest the end-cut would take (#5175).
+                    shorter=(
+                        (lambda fits, ip=_ipaths: _steering_within(ip, fits))
+                        if name == "STEERING.md"
+                        else None
+                    ),
                 )
                 first = False
 
@@ -1083,7 +1214,7 @@ def _emit_body() -> tuple[str, str, str] | None:
         # session-lifetime constant, and the per-turn tag exists for the clock
         # beside it, not for the id.
         #
-        # GATED ON THE PART, and "once" is why. settings.json wires FOUR
+        # GATED ON THE PART, and "once" is why. settings.json wires FIVE
         # SessionStart invocations of this script, one per --part; an ungated
         # block inside `is_genesis_session` therefore ran in every part that
         # reaches here, which MEASURED as two copies (charter and knowledge) —
@@ -1607,7 +1738,8 @@ def _finish_part(part: str, session_id: str, miswired: str = "") -> None:
             f"[session_context] MIS-WIRED: {miswired}. Emitted the charter part only "
             "so this invocation stays under the harness cap; the rest of the context "
             "is MISSING from this session. Fix the SessionStart wiring in "
-            ".claude/settings.json (four --part entries).",
+            ".claude/settings.json (one --part entry per part in _PARTS), or, if the "
+            "wiring is newer than the main checkout's script, deploy main.",
             file=sys.stderr,
         )
         return

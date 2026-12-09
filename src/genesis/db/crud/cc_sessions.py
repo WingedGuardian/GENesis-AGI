@@ -205,6 +205,10 @@ def register_terminal_session_sync(
 ) -> None:
     """SessionStart registration for a terminal CC session (sync, hook-safe).
 
+    The prompt hook re-runs it on every prompt of an interactive session
+    (best effort), so a registration that failed at session start heals at
+    the next prompt.
+
     The write half of the 2026-09-04 fix: terminal sessions had NO creation
     event — a 2-hourly extraction poll adopted them late (and, before this
     branch, as 'completed'). This registers an honest ``active`` row the
