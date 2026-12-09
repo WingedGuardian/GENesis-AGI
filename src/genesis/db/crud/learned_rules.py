@@ -413,6 +413,18 @@ async def apply_restore(
     current = await get(db, rule_id)
     if current is None or current["status"] == "active":
         return False
+    if by == "consolidate":
+        # Consolidation never brings back text the owner retired under another
+        # rule, nor text an active rule of the scope already says: both are read
+        # inside the caller's transaction, so they cannot change before the write.
+        key = _rule_key(current["rule"])
+        if await is_blocked(db, current["scope"], current["rule"]) or any(
+            _rule_key(other["rule"]) == key for other in await list_active(db, current["scope"])
+        ):
+            logger.info(
+                "learned rule %s: consolidation restore skipped (text blocked or active)", rule_id
+            )
+            return False
     applied = await _change(
         db,
         current,

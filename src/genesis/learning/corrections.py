@@ -8,13 +8,17 @@ and wording; code then checks every result before anything is written:
   must not appear in a Genesis or context message before it (in the delta or
   the 200 messages before; compaction summaries excluded), since Genesis's
   output never becomes a rule;
-- a rule the credential redactor would change is dropped, and the stored words
+- every text sent to the model (owner turns, their context, existing rules) is
+  redacted first, so a quote may match the owner text as written or as redacted;
+  a rule the credential redactor would change is dropped, and the stored words
   are redacted;
 - a rule that would relax an approval, review, safety or confirmation step, or
   that rests on forwarded third-party text (a blockquote or fenced block counts),
   or whose quote is under 3 words or shares no content word with the rule, is
   never learned: it goes to memory;
-- a restatement of an active learned rule adds evidence to it;
+- a ``global`` or ``dev`` restatement of an active learned rule (named by the
+  model, or a rule of the same scope with the same text, earlier in the batch)
+  adds evidence to it;
 - only ``global`` and ``dev`` rules at or above :data:`CONFIDENCE_FLOOR` that the
   owner's steering does not already state are added, up to ``max_new_per_day``
   new rules in any 24 hours. Project rulings, low-confidence rules, those over
@@ -29,6 +33,7 @@ returns its counts.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -40,6 +45,8 @@ from typing import Any
 
 from genesis.db.crud import learned_rules as lr
 from genesis.learning import learned_rules_config as lever
+from genesis.security.card_shapes import REDACTED as _CARD_REDACTED
+from genesis.security.credential_shapes import KEY_PREFIX_SHAPES
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +87,8 @@ class OwnerTurn:
     context: str  # the Genesis turn just before, or ""
     timestamp: str
     # The Genesis and context messages before this turn (in the delta and the 200
-    # messages before it), as :func:`_plain`, without compaction summaries: a
-    # quote found in any of them is not the owner's own.
+    # messages before it), as written, without compaction
+    # summaries: a quote found in any of them is not the owner's own.
     genesis_texts: frozenset[str] = frozenset()
     # Genesis chat only: the Genesis session (cc_sessions.id) a memory is attributed
     # to, since session_id there is the chat (Telegram) and the locator no line.
@@ -134,7 +141,7 @@ def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
-_MARKERS = re.compile(r"^(?:\s*(?:#{1,6}|[-*>]|\d+\.)\s+)+", re.MULTILINE)
+_MARKERS = re.compile(r"^(?:[ \t]*(?:#{1,6}|[-*>]|\d+\.)[ \t]+)+", re.MULTILINE)
 
 
 def _plain(text: str) -> str:
@@ -143,17 +150,116 @@ def _plain(text: str) -> str:
     return _norm(text.replace("**", "").replace("__", "").replace("`", ""))
 
 
+# Blocks whose lines are someone else's text, not the owner's own words.
+_PASTED_BLOCKS = frozenset({"blockquote_open", "fence", "code_block", "html_block"})
+_md = None
+
+
 def _own_lines(text: str) -> str:
-    """The owner turn without its blockquote lines and fenced blocks."""
-    own, fenced = [], False
-    for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            # An odd count opens or closes a block; an even one ("```ls```") is
-            # a whole block on one line and changes nothing after it.
-            fenced ^= line.count("```") % 2 == 1
-        elif not fenced and not line.lstrip().startswith(">"):
-            own.append(line)
-    return "\n".join(own)
+    """The owner turn without its quoted, fenced, indented-code and HTML blocks.
+
+    The turn is parsed as CommonMark, the way the owner's client renders it, so
+    every fence length and character, a fence inside a list item, and a quote
+    that continues on lines without ">" are all found by one parser.
+    """
+    global _md
+    if _md is None:
+        from markdown_it import MarkdownIt
+
+        _md = MarkdownIt("commonmark")
+    # markdown-it maps blocks by "\n" lines after this same normalisation;
+    # splitlines() would also break on U+2028 and others and shift the map.
+    text = re.sub(r"\r\n?", "\n", text)
+    lines = text.split("\n")
+    pasted: set[int] = set()
+    for token in _md.parse(text):
+        if token.type in _PASTED_BLOCKS and token.map:
+            pasted.update(range(*token.map))
+    return "\n".join(line for i, line in enumerate(lines) if i not in pasted)
+
+
+# The whole text, when it cannot be checked: escapes that never settle, a
+# control-split secret, or a finding left after redaction.
+_UNSETTLED = "[redacted:withheld]"
+
+
+# Every vendor credential shape, unanchored: the scanner wants a word boundary
+# before a key, which a key glued to the word before it (by a deleted invisible
+# character, or a decoded look-alike) does not have. Built from the shared table
+# so a new shape is covered here too.
+_GLUED_KEY = re.compile("|".join(fragment for _, fragment in KEY_PREFIX_SHAPES))
+# A digit run glued to a word ("host10.1.2.3", "card4111..."): split for the scan.
+_WORD_DIGITS = re.compile(r"(?<=[^\W\d])(?=\d)")
+
+
+def _canonical(text: str) -> str:
+    """*text* as a reader sees it (escapes decoded, invisible characters removed,
+    NFKC), so no escaped spelling hides a value from redaction. Text that still
+    changes after three passes is replaced whole."""
+    from genesis.security.output_scanner import canonical_text
+
+    for _ in range(3):
+        once = canonical_text(text)
+        if once == text:
+            return text
+        text = once
+    return _UNSETTLED
+
+
+def _redacted(text: str) -> str:
+    """*text* without credentials, payment card numbers, private locations or
+    email addresses, in any escaped spelling: what may leave the host for the
+    classifier, or be stored."""
+    from genesis.security.card_redaction import redact_text
+    from genesis.security.output_scanner import (
+        LOCATION_FINDINGS,
+        decoded_text,
+        redact_credentials,
+        redact_locations,
+        scan_diagnostic_controls,
+        scan_leaving,
+        scan_outbound_normalised,
+    )
+
+    def scrub(t: str) -> str:
+        return redact_locations(redact_text(redact_credentials(t)[0]))
+
+    # A secret split by a control character, as written or once decoded, can lose
+    # the prefix redaction keys on: withhold the text (as the ruling judge does).
+    if (scan_diagnostic_controls(text) | scan_diagnostic_controls(decoded_text(text))) - (
+        LOCATION_FINDINGS
+    ):
+        return _UNSETTLED
+    # The raw text first: canonicalising deletes invisible characters, which can
+    # glue a secret to the word before it so its pattern no longer matches.
+    out = scrub(_canonical(scrub(text)))
+    # Anything a scanner still finds after the scrub withholds the text, also
+    # in a key or a digit run glued to the word before it.
+    split = _WORD_DIGITS.sub(" ", out)
+    if (
+        scan_outbound_normalised(out)
+        or scan_leaving(out)
+        or _GLUED_KEY.search(out)
+        or scan_outbound_normalised(split)
+        or scan_leaving(split)
+    ):
+        return _UNSETTLED
+    return out
+
+
+@functools.lru_cache(maxsize=1024)
+def _genesis_views(text: str) -> tuple[str, str]:
+    """A Genesis message as written and as the model is shown it (redacted line
+    by line, before the lines are collapsed), for the quote check. Built only
+    when a result is checked, once per message: redaction is too slow to run on
+    every message of every window."""
+    return _plain(text), _plain(_redacted(text))
+
+
+def _holds(text: str, quote: str) -> bool:
+    """*quote* is in *text* as written, or as the model saw it (redacted)."""
+    quote = _norm(quote)
+    return quote in _norm(text) or quote in _norm(_redacted(text))
 
 
 def _words(text: str) -> set[str]:
@@ -168,9 +274,15 @@ def _closest(rules: list[dict], batch_words: set[str]) -> list[dict]:
 
 
 def build_prompt(turns: list[OwnerTurn], rules: list[dict]) -> str:
-    shown = [{"id": r["id"], "scope": r["scope"], "rule": r["rule"]} for r in rules]
+    """The classifier prompt. Every text in it is redacted before it is clipped,
+    so no credential reaches the provider, whole or in part."""
+    shown = [{"id": r["id"], "scope": r["scope"], "rule": _redacted(r["rule"])} for r in rules]
     items = [
-        {"turn": i, "genesis_before": t.context[-_CONTEXT_CHARS:], "owner": t.text[:_OWNER_CHARS]}
+        {
+            "turn": i,
+            "genesis_before": _redacted(t.context)[-_CONTEXT_CHARS:],
+            "owner": _redacted(t.text)[:_OWNER_CHARS],
+        }
         for i, t in enumerate(turns)
     ]
     return _PROMPT.format(
@@ -180,10 +292,17 @@ def build_prompt(turns: list[OwnerTurn], rules: list[dict]) -> str:
 
 
 def _json_object(text: str) -> Any:
+    """The reply as JSON: whole, else inside a fence that encloses the whole
+    reply, else from its first "{" to its last "}". A fence inside a string (a
+    quoted code block) is never taken for the reply's own."""
     text = (text or "").strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    fenced = re.fullmatch(r"```[\w-]*\s*(.*?)\s*```", text, re.DOTALL)
     if fenced:
-        text = fenced.group(1).strip()
+        text = fenced.group(1)
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end <= start:
         return None
@@ -206,7 +325,8 @@ def _valid(item: Any, n: int) -> dict | None:
         return item
     confidence = item.get("confidence")
     if (
-        item.get("scope") not in _SCOPES
+        not isinstance(item.get("scope"), str)
+        or item["scope"] not in _SCOPES
         or not isinstance(item.get("rule"), str)
         # the store's own limit, so a rule never reaches it only to raise
         or not 1 <= len(_norm(item["rule"]).split()) <= lr.MAX_RULE_WORDS
@@ -241,8 +361,13 @@ def parse_results(content: str, n: int) -> list[dict] | None:
     return results
 
 
+# Every placeholder _redacted writes.
+_PLACEHOLDER = re.compile(r"\[(?:redacted:[^\]]*|location:[^\]]*)\]|" + re.escape(_CARD_REDACTED))
+
+
 def _prefixes(text: str) -> set[str]:
-    return {w[:4] for w in _words(text)}
+    # A redaction placeholder's own words ("token") never anchor a rule.
+    return {w[:4] for w in _words(_PLACEHOLDER.sub(" ", text))}
 
 
 def _anchored(quote: str, rule: str) -> bool:
@@ -259,17 +384,18 @@ def _anchored(quote: str, rule: str) -> bool:
 
 def _check(item: dict, turn: OwnerTurn) -> tuple[str | None, str]:
     """(drop reason or None, the redacted words) for one correction result."""
-    from genesis.security.output_scanner import redact_credentials
-
     quote = _norm(item["quote"])
-    if quote not in _norm(turn.text):
+    # The model saw the redacted turn, so a quote of that is the owner's too.
+    if not _holds(turn.text, quote):
         return "quote_not_verbatim", ""
     plain = _plain(quote)
-    if any(plain in g for g in turn.genesis_texts):
+    # Genesis texts hold both views, so a quote of the redacted form is found.
+    if any(plain in v for g in turn.genesis_texts for v in _genesis_views(g)):
         return "quote_in_genesis_turn", ""
-    if redact_credentials(item["rule"])[0] != item["rule"]:
+    rule = item["rule"]
+    if _PLACEHOLDER.search(rule) or _PLACEHOLDER.search(_redacted(rule)):
         return "credential", ""
-    words = redact_credentials(quote)[0]
+    words = _redacted(quote)
     return (None, words) if len(words) <= lr.MAX_WORDS_CHARS else ("malformed", "")
 
 
@@ -292,24 +418,21 @@ async def _apply(
     from genesis.identity.loader import _rule_key
 
     where = {"source": source, "session_id": turn.session_id, "locator": turn.locator}
+    # A quote from a blockquote or fenced block is pasted text, whatever the model
+    # said. Pasted text wins over a gate relaxation: it is not the owner's own.
+    # Read the blocks as the model saw the turn: an escaped ">" is a quote too.
+    own = _own_lines(_canonical(turn.text))
+    if item["quoted_material"] or not _holds(own, item["quote"]):
+        return "quoted_material"
     if item["relaxes_gate"]:
         return "relaxes_gate"
-    # A quote from a blockquote or fenced block is pasted text, whatever the model said.
-    if item["quoted_material"] or _norm(item["quote"]) not in _norm(_own_lines(turn.text)):
-        return "quoted_material"
     # A rule the owner's words do not carry (a bare "yes", a word the rule never
     # uses) may come from Genesis's question: memory, never the rule store.
     if not _anchored(_norm(item["quote"]), item["rule"]):
         return "unanchored"
+    # Every class that never touches the store is routed before a restatement,
+    # so only a global or dev result adds evidence to an active rule.
     restates = item["restates"]
-    if restates and restates != "owner-file":
-        async with lr.transaction(conn):
-            row = await lr.get(conn, restates)
-            if row is not None and row["status"] == "active":
-                added = await lr.apply_evidence(
-                    conn, restates, words=words, kind="restatement", **where
-                )
-                return "restated" if added else "duplicate_evidence"
     if item["scope"] == "none":
         return "not_correction"
     if item["scope"] == "project":
@@ -318,10 +441,30 @@ async def _apply(
         return "owner_file"
     if item["confidence"] < CONFIDENCE_FLOOR:
         return "low_confidence"
-    if _rule_key(item["rule"]) in steering:
+    if restates:
+        async with lr.transaction(conn):
+            row = await lr.get(conn, restates)
+            if row is not None and row["status"] == "active":
+                added = await lr.apply_evidence(
+                    conn, restates, words=words, kind="restatement", **where
+                )
+                return "restated" if added else "duplicate_evidence"
+    key = _rule_key(item["rule"])
+    if key in steering:
         return "owner_steering"
     since = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
     async with lr.transaction(conn):
+        # An active rule of the scope already says it (an earlier turn of this
+        # batch, say): this turn restates it rather than adding nothing.
+        same = next(
+            (r for r in await lr.list_active(conn, item["scope"]) if _rule_key(r["rule"]) == key),
+            None,
+        )
+        if same is not None:
+            added = await lr.apply_evidence(
+                conn, same["id"], words=words, kind="restatement", **where
+            )
+            return "restated" if added else "duplicate_evidence"
         if await lr.count_created_since(conn, since) >= cap:
             return "capped"
         added = await lr.apply_add_rule(
@@ -492,7 +635,7 @@ def owner_turns(
     def genesis_text(m) -> bool:
         return m.role in ("assistant", "context") and not m.compact_summary
 
-    seen = {_plain(m.text) for m in earlier if genesis_text(m)}
+    seen = {m.text for m in earlier if genesis_text(m)}
     # The first owner turn of a delta answers the last Genesis turn before it.
     context = next(
         (m.text for m in reversed(earlier) if m.role == "assistant" and not m.compact_summary),
@@ -501,7 +644,7 @@ def owner_turns(
     out = []
     for m in messages:
         if genesis_text(m):
-            seen.add(_plain(m.text))
+            seen.add(m.text)
         if m.role == "assistant":
             context = m.text
         if not m.owner_typed or m.line_number >= before_line or not m.timestamp:
@@ -593,7 +736,7 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
     if turn.chat_id is None:
         now = datetime.now(UTC).isoformat()
         context = turn.earlier[-1] if turn.earlier else ""
-        seen = frozenset(_plain(text) for text in turn.earlier)
+        seen = frozenset(turn.earlier)
         return OwnerTurn(
             turn.session_id,
             str(turn.message_id),
@@ -631,7 +774,7 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
         replies.append(("genesis", context))
     else:
         context = next((text for sender, text in replies if sender != _PROGRESS_SENDER), "")
-    seen = frozenset(_plain(text) for _, text in replies)
+    seen = frozenset(text for _, text in replies)
     return OwnerTurn(
         str(turn.chat_id),
         str(turn.message_id),

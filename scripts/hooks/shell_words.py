@@ -276,7 +276,9 @@ def command_words(text: str) -> list[tuple[int, int, str | None]]:
             segments.append((seg_start, n, None))
             return segments
         word = text[start:i]
-        if not _WORD_UNMODELLED.isdisjoint(word) or word == "[[":  # `[[` holds `&&` and `||`
+        # `[[` holds `&&` and `||`. Bash removes a backslash-newline before it reads
+        # the word, so `[[\<newline>` and `[\<newline>[` open a conditional too.
+        if not _WORD_UNMODELLED.isdisjoint(word) or word.replace("\\\n", "") == "[[":
             segments.append((seg_start, n, None))
             return segments
         if first is None and not target:
