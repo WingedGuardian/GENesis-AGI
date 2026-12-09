@@ -25,6 +25,7 @@ from genesis.infra_profile.collectors.container import (
     collect_virt,
 )
 from genesis.infra_profile.collectors.falkordb_facts import collect_falkordb
+from genesis.infra_profile.collectors.io_limits_facts import collect_io_limits
 from genesis.infra_profile.collectors.qdrant_facts import collect_qdrant
 from genesis.infra_profile.collectors.sqlite_facts import collect_sqlite
 from genesis.infra_profile.types import SectionResult
@@ -37,6 +38,7 @@ CONTAINER_COLLECTORS: list[Callable[[], Awaitable[SectionResult]]] = [
     collect_cpu,
     collect_memory,
     collect_storage,
+    collect_io_limits,
     collect_kernel,
     collect_sqlite,
     collect_qdrant,

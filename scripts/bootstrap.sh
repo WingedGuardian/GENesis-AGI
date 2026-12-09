@@ -731,14 +731,13 @@ for tool in unzip htop tmux tree; do
     fi
 done
 
-# Git identity (required for commits on fresh installs)
-if ! git -C "$GENESIS_ROOT" config user.name &>/dev/null; then
-    git -C "$GENESIS_ROOT" config user.name "Genesis"
-    git -C "$GENESIS_ROOT" config user.email "genesis@$(hostname)"
-    echo "  Git identity set to Genesis <genesis@$(hostname)>"
-else
-    echo "  Git identity: $(git -C "$GENESIS_ROOT" config user.name) <$(git -C "$GENESIS_ROOT" config user.email)>"
-fi
+# Git identity (required for commits on fresh installs). The signed-in GitHub
+# account's noreply address when gh has one, so a squash merge gets no
+# Co-authored-by trailer and no machine name reaches a public commit. A name or
+# email already set is kept; only the missing one is filled in.
+# shellcheck source=scripts/lib/git_identity.sh
+. "$SCRIPT_DIR/lib/git_identity.sh"
+genesis_ensure_git_identity "$GENESIS_ROOT"
 
 # Node.js >= 22 (required by the pinned Claude Code release), raised to the
 # pinned GitNexus engine range (^22.18.0 || >=24.11.0) so an install does not
@@ -1111,6 +1110,8 @@ install_browser_extra "$GENESIS_ROOT" "$VENV_DIR" \
 echo "  Syncing test and payments packages..."
 install_runtime_extras "$GENESIS_ROOT" "$VENV_DIR" \
     || echo "  WARNING: test/payments packages incomplete (non-fatal; see above)"
+install_transcript_analytics_extra "$GENESIS_ROOT" "$VENV_DIR" \
+    || echo "  WARNING: optional transcript analytics packages could not be installed"
 echo
 
 # --- Skill-security trusted baseline ---
@@ -1407,12 +1408,39 @@ _bootstrap_etc_failed() {
 # --- Journal size cap ---
 echo "--- Capping systemd journal size ---"
 JOURNALD_DROP_IN="/etc/systemd/journald.conf.d/genesis-size-cap.conf"
-genesis_etc_put "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' "" dropin
+# The cap is 2% of the filesystem that holds the journal, rounded down to a
+# multiple of 64 MiB, then held between 200 and 1024 MiB. MEASURED (#5284): a busy
+# install writes about 130 MB of journal a day, so 200 MB held only ~35 hours.
+# 2% reaches ~72 hours from a ~22 GiB filesystem up; smaller disks keep the 200
+# floor (owner ruling), and 1024 bounds the largest. The 64 step keeps small size
+# drift from rewriting the drop-in on every run.
+_journal_size=""
+for _journal_path in /var/log/journal /var/log; do
+    _journal_size=$(df --output=size -B1 "$_journal_path" 2>/dev/null | tail -n 1) || _journal_size=""
+    _journal_size=${_journal_size//[[:space:]]/}
+    [[ "$_journal_size" =~ ^[0-9]+$ ]] && break
+    _journal_size=""
+done
+if [ -n "$_journal_size" ]; then
+    # shellcheck disable=SC2017  # deliberate order: whole MiB, then 2%, then floor to the 64 step
+    JOURNAL_CAP_MB=$(( 10#$_journal_size / 1048576 * 2 / 100 / 64 * 64 ))  # 10#: never octal
+    if [ "$JOURNAL_CAP_MB" -lt 200 ]; then JOURNAL_CAP_MB=200; fi
+    if [ "$JOURNAL_CAP_MB" -gt 1024 ]; then JOURNAL_CAP_MB=1024; fi
+else
+    JOURNAL_CAP_MB=200
+    echo "  Note: could not read the journal filesystem size; using the 200MB floor"
+fi
+JOURNALD_CONTENT=$'[Journal]\nSystemMaxUse='"${JOURNAL_CAP_MB}M"
+# A drop-in still holding the earlier, unstamped 200M content is Genesis's own,
+# not a hand edit (genesis_etc_migrate, lib/managed_etc.sh).
+genesis_etc_migrate "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' \
+    || _bootstrap_etc_failed "$JOURNALD_DROP_IN"
+genesis_etc_put "$JOURNALD_DROP_IN" "$JOURNALD_CONTENT" "" dropin
 case "$GENESIS_ETC_RESULT" in
     written|taken)
         sudo systemctl restart systemd-journald 2>/dev/null || true
-        echo "  Journal capped at 200MB (~7 days rolling)" ;;
-    unchanged|migrated) echo "  Journal cap already set (200MB)" ;;
+        echo "  Journal capped at ${JOURNAL_CAP_MB}MB" ;;
+    unchanged|migrated) echo "  Journal cap already set (${JOURNAL_CAP_MB}MB)" ;;
     failed|uninspected) _bootstrap_etc_failed "$JOURNALD_DROP_IN" ;;
     *) ;;  # kept: genesis_etc_put said why
 esac
@@ -1864,6 +1892,10 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step — see note below
         esac
+        if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
+            transcript_analytics_apply_timer "$VENV_DIR" "$GENESIS_ROOT"
+            continue
+        fi
         # A timer the operator switched off stays off: `systemctl disable` alone
         # is undone here on the next update, and `mask` cannot work on a unit that
         # lives in ~/.config/systemd/user (systemctl(1), "mask").

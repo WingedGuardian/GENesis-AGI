@@ -34,7 +34,7 @@ Any other driver (e.g. `dir`) is refused without touching anything.
   every capacity read; a **provision** token (write, scoped to *this VM's*
   disk + memory config only) does the two mutating calls. Reads can never
   write; the provision token can't touch any other VM or power state.
-- **Every mutation is approval-gated** (Telegram/own-channel APPROVE/DENY) and
+- **Every mutation is approval-gated** (while Genesis is up: Approve/Reject buttons in the Telegram Approvals topic, answered only by a tap; while it is down: the guardian's own Approve/Deny buttons, or a typed APPROVE/DENY reply to its message) and
   **rate-capped** (`max_actions_per_week`, counting executed mutations).
 - **Never-raise contract.** Adapter methods return typed failure forms, never
   raise — a provisioning bug cannot crash the guardian tick.
@@ -220,7 +220,7 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   `GENESIS_HYPERVISOR_DISK_LIMITS_DISABLE_FILE` names in the server's
   environment) and the alert stops at the next posture run.
 - **Grow disk (online):** the `provision_grow` MCP tool (`kind="disk"`) — asks
-  you to APPROVE, then grows the disk and runs `storage-expand` to absorb it
+  you to tap Approve, then grows the disk and runs `storage-expand` to absorb it
   per substrate (LVM-thin: pvresize → autoextend profile threshold 80 /
   percent 20 → verify `vg_free>0` + dmeventd monitoring; btrfs-on-LVM:
   pvresize → lvextend by the approved amount → `btrfs filesystem resize max` →
@@ -239,9 +239,13 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   grow-only, applied live, memory hard-capped below host `MemTotal−reserve`). The
   **Phase-C RAM completion**: after a `kind="memory"` VM grow + reboot, run
   `kind="limits"` so the grown RAM actually reaches the container.
+- **Set disk IO limits:** the `provision_disk_io_limits` MCP tool sets
+  Proxmox's per-disk throttle keys on one disk per approval (see "Setting disk
+  IO limits" below).
 - **Rate cap / ledger:** executed mutations are recorded in
   `<state_dir>/provisioning/ledger.json`; the gate refuses once
-  `max_actions_per_week` is reached. Autonomous pool-crit re-proposals are
+  `max_actions_per_week` is reached (grows; backups and limit sets have their
+  own caps). Autonomous pool-crit re-proposals are
   damped by `min_repropose_hours` (`proposal_state.json`).
 - **`require_recent_backup`:** the backup-age query IS implemented
   (`newest_backup_age_days()` reads the backup storage's `content=backup`
@@ -250,6 +254,46 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
   vzdump exists (see "Backups (vzdump)" below); with the JIT chain in place a
   stale backup then turns a grow proposal into a backup→verify→grow chain
   instead of a dead end.
+
+## Setting disk IO limits
+
+A VM disk with no Proxmox IO ceiling lets one VM's burst stall every VM on the
+same storage pool, and the infrastructure posture alerts on it
+(`hypervisor_disks_unlimited`). `provision_disk_io_limits(disk, limits)` sets
+the ceilings without the GUI:
+
+- **Request:** `limits` is `key=value[,key=value]`, no spaces, using Proxmox's
+  per-disk keys: `iops*`, `mbps*` and the `*_max_length` burst lengths. Values
+  are plain decimals of up to 9 digits, `mbps*` with up to 3 decimals; `iops*`
+  and `*_max_length` are whole numbers; every value is above zero. The
+  deprecated byte rates `bps`, `bps_rd` and `bps_wr` are read but never set.
+- **Only the named keys change.** A key the request names is replaced or
+  added; every other limit on the disk, and every other option on its line,
+  is kept.
+- **Checked before you are asked:** the disk exists, its in-force limits are
+  readable, the merged set passes Proxmox's own drive rules (a `*_max` needs its
+  base rate, a split rate excludes its total, a disk carrying `bps_rd` cannot
+  also take `mbps_rd`), the rules QEMU applies when it sets the throttle (a
+  burst rate needs its base rate and may not be lower than it, no rate above
+  10^15, burst length times burst rate at most 10^15; a set QEMU refuses could
+  sit pending and stop the drive at the next VM start), and the change is not
+  already in force. The approval
+  message shows the limits before and after, and whether the result is a real
+  ceiling.
+- **Privilege:** the provision token's `VM.Config.Disk` on `/vms/<VMID>`
+  covers a disk the VM owns. No new role is needed.
+- **At execute time** the guardian re-reads the config, refuses a disk with a
+  change already pending, writes its ledger row, then sends one config PUT
+  bound to the read's digest (a config edited in between is refused), and
+  re-reads both the in-force config and `/pending`.
+- **Outcome:** `applied` (in force now; Proxmox applies a throttle change to a
+  running VM live), `pending` (takes effect at the next VM restart), `failed`
+  (Proxmox applied nothing), `unverified` (the change may have landed: check
+  the disk's Bandwidth tab), or `refused` (nothing was sent). It never retries.
+- **Rate cap:** `max_disk_limit_sets_per_week` (default 6), its own class in
+  the ledger. Every attempt that reached Proxmox counts.
+- **Undo:** in the Proxmox GUI (VM > Hardware > the disk > Bandwidth), or a
+  second request with new values. A request can never remove a limit.
 
 ## Applying a memory grow: the reboot (the pending-config gotcha)
 

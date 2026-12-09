@@ -6,11 +6,28 @@ deploy Genesis, or copy credentials from another Codex home. Run it from the
 deployed main checkout after the launcher and its dependencies have merged,
 deployed and passed native qualification on its recorded reference binary.
 
-The native qualification reference is Codex CLI 0.166.0. Other recognizable
+The native qualification reference is Codex CLI 0.173.0. Other recognizable
 Codex versions warn and continue to the same startup checks; version inequality
 alone does not refuse admission. Missing, failed or unrecognizable clients
 still refuse. Native results apply to their recorded version and binary hash.
 Unknown versions may change tool dispatch despite passing startup inspection.
+
+The validator profile sets `[features] mcp_connection_sharing = false`, and so does
+the native test fixture. From 0.173.0 that feature is on by default: Codex first
+probes each local MCP server with protocol revision 2026-07-28, which mcp 2.3.0
+accepts (measured). That revision replaces server-initiated elicitation with a
+multi-round-trip request flow, and the native elicitation qualification covers
+only the 2025-06-18 route. With sharing off, Codex starts every server with the
+`initialize` handshake, which is the route the native cases measure (17 of 17
+elicitation and 18 of 18 writer cases pass on 0.173.0 this way; with sharing on,
+none of the elicitation cases and only 13 writer cases pass). Qualifying the
+2026-07-28 route is tracked separately; until then, keep the override.
+
+Adding the key changed the generated profile, so a validator home prepared
+before it fails admission with "Validator profile changed" (the profile must
+match byte for byte). To recover, move the old home aside with
+`python -m genesis.trash put ~/.codex-validator --reason ...`, then run
+`prepare` and `login` again; the login lives in that home, so it is redone.
 
 ## Prepare, log in, check and run
 

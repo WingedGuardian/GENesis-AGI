@@ -81,6 +81,10 @@ not proof that no issue exists.
 
 These bind every validating session: Claude Code or Codex, standing or one-off.
 
+**A premise you stated behind an owner's decision that turns out wrong is asked
+again at once**, with the corrected fact (genesis-development, "A premise behind
+an owner's decision turns out wrong").
+
 **Only the owner starts a validator.** A validating session starts only when the
 owner types its start command in a terminal. No session starts one for the
 owner: not by typing into another slot (`tmux send-keys`), not through
@@ -147,10 +151,11 @@ to end first, as the reference's pilot, and report its cost and findings before
 proposing a batch; run at most two reviewers at once, counting each stage.
 
 **Write commands that no guard refuses or asks about.** The credentials guard
-expands a `*` it cannot prove is literal, quoted or not, so a raw `sqlite3` or
-`python -c` query with `count(*)` run from the checkout reads as touching the
-credentials file. Prefer `python -m genesis db query "<sql>"`, which is exempt;
-otherwise write `count(1)`, name columns and use explicit paths. A command whose
+expands a `*` it cannot prove is literal, quoted or not, so a `python -c` query
+with `count(*)` run from the checkout reads as touching the credentials file.
+Query with `python -m genesis db query "<sql>"`, which is exempt (sqlite3 itself
+is for the scratch copy only, under "Hard limits"); otherwise write
+`count(1)`, name columns and use explicit paths. A command whose
 prose names the credentials file trips the same guard. The box-wide pytest lock
 is a refusal, not a guard denial: another session holds it. Wait on it with
 `python3 scripts/pytest_lock_wait.py` (in the background if other rows can be
@@ -228,7 +233,17 @@ evidence or mark cannot-verify just because this client cannot deploy.
 Public issues and issue/PR timeline comments go through
 `scripts/file_tracker_issue.py`; comments use --comment-on <number> with a
 --body-file. Use body files and the canonical shell restrictions, never raw gh
-or API writes. Public-by-default applies to security-related and install-local
+or API writes. For a new issue, lead with a plain-language summary of the
+finding or remaining acceptance and its impact, then the `## What happens` and
+`## Expected` sections, then the numbered premise section. Every validator
+client passes `--validation-pr <number> --validation-client <client>` (`codex`
+or `claude-code`, whichever measured the finding). The filer adds the public PR
+attribution and makes the source `source:validation`. Every new issue also passes
+`--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
+`area:tooling` for hooks, gates, CI and review machinery). Use `needs-genesis-instance` when acceptance
+requires a running install. Read back the exact public body, issue URL, kind,
+area, source, priority and difficulty labels alongside the tracking receipt.
+Public-by-default applies to security-related and install-local
 findings too. Redact sensitive supporting evidence; keep the whole task private
 only under CLAUDE.md's concrete disclosure-harm test. A successful scan is not
 permission to publish private content. Validators do not request development reviews or
@@ -426,7 +441,9 @@ loop's end.
      `~/.genesis/output/pr-verifications/awaiting-review/<owner>-<repo>-<N>.json`
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
-   `scripts/file_tracker_issue.py` (its own exit 4 means indeterminate: reconcile
+   `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
+   --validation-client claude-code` with `--kind`, `--area` and `--priority`
+   (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and
    run `.venv/bin/python scripts/validator_checkpoint.py checkpoint --repo <repo> --pr <N> --db-path <the record: line's path>`;
@@ -779,12 +796,22 @@ scenario checks beyond its printed `Protects` line: reading it spoils it.
   document), never under `~/tmp`. `scripts/disk_hygiene.sh` removes a direct
   child of `~/tmp` once nothing inside it has changed for 7 days (fewer under
   disk pressure), so a paused validation loses everything it kept there.
-- **A scratch database is built from a copy.** Make it with
-  `sqlite3 'file:<live db>?mode=ro' '.backup <scratch path>'`, the form both
-  clients' guards accept. The guards check the source, not the destination
-  (#5165), so name a destination under the evidence folder yourself, and call
-  the file `scratch.db`: a SQL word such as `update` in the path is refused. A
-  plain file copy of a database in WAL mode can miss committed writes. Delete
+- **sqlite3 is used in one form only, by both clients: the scratch copy.**
+  `sqlite3 -init /dev/null -readonly 'file:<live db>?mode=ro' '.backup <scratch path>'`,
+  with `-readonly` always present and the source always written as that
+  single-quoted `file:…?mode=ro` URI, run as a command of its own after the
+  `cd … || exit` line (nothing chained before or after it), into a file that
+  does not exist yet (remove an earlier copy first), where the
+  scratch path is ONE absolute path of plain characters under the
+  evidence folder (no `~`, `$`, quotes or spaces), and the file is called
+  `scratch.db` (a SQL word such as `update` in the path is refused). Every
+  other sqlite3 invocation, reads included, goes through
+  `python -m genesis db query --db <path> "<sql>"` instead. The Codex role
+  guard refuses any other sqlite3 shape and checks the destination like a
+  redirect (#5165); for a Claude validator this is the same rule, held by this
+  text. The copy draws an advisory warning about touching the live database;
+  it is expected and blocks nothing. A plain file copy of a database in WAL
+  mode can miss committed writes. Delete
   the copy when its row closes (`python -m genesis.trash put <path> --reason
   …`; the Codex role guard does not admit it yet, #5162) and say so in the
   evidence document; nothing else prunes it, and a copy of the live database
@@ -1151,6 +1178,28 @@ session assumed deploy "happens somehow").
    drift — including on a no-delta run).
 2. Verify the deploy landed: gateway `version` op reports the expected
    `deployed_commit` / CC version; guardian tick healthy in its journal.
+   Then check that the recovery brain can still authenticate:
+   `~/genesis/.venv/bin/python -m genesis.guardian.remote canary-status` prints the
+   CC auth canary's last result plus `fresh:` and `verified:` lines.
+   - `fresh: yes` means the canary ran after every change that can break CC auth:
+     the guardian's own last deploy (`guardian_deployed_at`; not the Genesis
+     deploy, since `update.sh` redeploys the guardian only when guardian paths
+     changed), the `claude` binary the canary itself ran (`cc_binary_changed_at`,
+     the newest change over every symlink hop and its target, so a CC upgrade or
+     a relink, including a symlinked directory in its path, counts) and the
+     synced token file (`cc_token_changed_at`; removing a token that existed at
+     the run makes it `fresh: no`). Not measured: a host `claude login` that
+     changes after a run, when the canary used that login and not the token.
+   - `verified: yes` means fresh AND the run passed. Only that line verifies auth.
+     `fresh: no` means something changed after the last run, so the result is
+     unverified until the canary's next run.
+   - `fresh: unknown` when the guardian deploy time or the binary cannot be read.
+     The binary is the one the canary recorded running (its `cc.path`, resolved
+     through its own PATH), so a result from before the canary recorded one, or a
+     binary that has since vanished, reads as unknown, never as unchanged.
+   - The same command reads `status` and `version`. It calls no write verb,
+     though `version` may refresh the host's cached auth probe.
+   - It exits 1 when the call failed.
 3. State the deploy + verification result explicitly in the wrap-up. If the
    deploy cannot happen this session, record it — never leave deploy as an
    implicit assumption. A purely LOCAL blocker (host unreachable tonight) is a

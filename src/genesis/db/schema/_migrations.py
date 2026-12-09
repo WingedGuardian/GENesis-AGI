@@ -35,6 +35,10 @@ async def create_all_tables(db: aiosqlite.Connection) -> None:
     # Schema migrations BEFORE indexes — migrations add columns that indexes may reference
     await _migrate_add_columns(db)
 
+    from genesis.db.ego_windows_schema import install_ego_window_schema
+
+    await install_ego_window_schema(db)
+
     from genesis.db.peer_status import install_base
 
     await install_base(db)
@@ -2291,6 +2295,19 @@ async def _migrate_add_columns(db: aiosqlite.Connection) -> None:
         db,
         "ALTER TABLE cc_sessions ADD COLUMN lesson_built_through TEXT",
         "cc_sessions.lesson_built_through",
+    )
+
+    # The judge-prompt and charter/ledger hashes in the done-marker's rejudge
+    # key. Mirrored in migration 20261202200205_resume_marks_judge_keys.
+    await _try_alter(
+        db,
+        "ALTER TABLE resume_marks ADD COLUMN prompt_hash TEXT",
+        "resume_marks.prompt_hash",
+    )
+    await _try_alter(
+        db,
+        "ALTER TABLE resume_marks ADD COLUMN context_hash TEXT",
+        "resume_marks.context_hash",
     )
 
     # Which labelled client a credentials lookup came from. Mirrored in

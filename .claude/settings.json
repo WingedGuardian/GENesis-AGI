@@ -556,6 +556,15 @@
                         "timeout": 30
                     }
                 ]
+            },
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook structured_answer_capture.py",
+                        "timeout": 30
+                    }
+                ]
             }
         ],
         "SessionEnd": [
@@ -573,6 +582,24 @@
                     {
                         "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook edit_failure_sensor.py",
+                        "timeout": 30
+                    }
+                ]
+            },
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook structured_answer_capture.py",
+                        "timeout": 30
+                    }
+                ]
+            },
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/resume_mark_strip.py",
                         "timeout": 30
                     }
                 ]
@@ -666,6 +693,11 @@
                         "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/issue_dup_advisory.py",
                         "timeout": 10
+                    },
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/pr_opener_stamp.py",
+                        "timeout": 60
                     }
                 ]
             },
@@ -732,6 +764,11 @@
                         "type": "command",
                         "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/issue_dup_advisory.py",
                         "timeout": 10
+                    },
+                    {
+                        "type": "command",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/pr_opener_stamp.py",
+                        "timeout": 60
                     }
                 ]
             }

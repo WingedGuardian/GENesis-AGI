@@ -19,6 +19,41 @@ matcher = "^Bash$"
 type = "command"
 command = 'top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""; guard="$top/scripts/hooks/codex-review-stop"; [ -n "$top" ] && [ -f "$guard" ] || { printf "%s\n" "BLOCKED: review guard unavailable; stop and handoff to the user." >&2; exit 2; }; rc=0; out=$(bash "$guard" 3>&1 1>/dev/null) || rc=$?; [ "$rc" -eq 0 ] && exit 0; [ "$rc" -eq 2 ] && [ "$out" = "deny" ] && exit 2; printf "%s\n" "BLOCKED: review guard failed (exit $rc); stop and handoff to the user." >&2; exit 2'
 
+# Execute the primary checkout's shared guards even when a tool selects another
+# working directory. The adapter reads that directory from native hook input.
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+onFailure = "block"
+timeout = 75
+command = '''
+git_checkout() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_CEILING_DIRECTORIES \
+        -u GIT_DISCOVERY_ACROSS_FILESYSTEM git "$@"
+}
+git_dir=$(git_checkout rev-parse --path-format=absolute --git-dir && printf /) || exit 1
+common=$(git_checkout rev-parse --path-format=absolute --git-common-dir && printf /) || exit 1
+if [ "$git_dir" = "$common" ]; then
+    root=$(git_checkout rev-parse --show-toplevel && printf /) || exit 1
+    root=${root%??}
+else
+    root=$(git_checkout worktree list --porcelain -z | bash -c '
+        IFS= read -r -d "" first || exit 1
+        case $first in
+            "worktree "/*) printf "%s/" "${first#worktree }" ;;
+            *) exit 1 ;;
+        esac
+        cat >/dev/null') || exit 1
+    root=${root%/}
+    primary=$(git_checkout -C "$root" rev-parse --show-toplevel && printf /) || exit 1
+    [ "${primary%??}" = "$root" ] || exit 1
+    primary_git=$(git_checkout -C "$root" rev-parse --path-format=absolute --git-dir && printf /) || exit 1
+    [ "$primary_git" = "$common" ] || exit 1
+fi
+exec "$root/.venv/bin/python" "$root/scripts/codex_shared_guards.py"
+'''
+
 # Advisory holdout fence (scripts/hooks/holdout_fence.py): logs and notes any
 # shell access to the install's hidden holdout scenarios. It never blocks, so
 # any failure to find or run it simply exits 0; its stdout is advisory JSON.

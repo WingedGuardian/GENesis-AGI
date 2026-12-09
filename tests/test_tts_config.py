@@ -136,6 +136,19 @@ class TestSanitizeForSpeech:
     def test_strip_link(self):
         assert sanitize_for_speech("[click here](https://example.com)") == "click here"
 
+    def test_strip_link_whose_url_has_parentheses(self):
+        assert sanitize_for_speech("[Foo](https://example.org/wiki/Foo_(bar))") == "Foo"
+
+    def test_markdown_patterns_take_linear_time(self):
+        # Each input was quadratic in a markdown pattern (the link pattern, and
+        # the list markers' newline-crossing indent): seconds at this size.
+        import time
+
+        for text in ("[a](" * 50_000, "\n" * 200_000):
+            start = time.perf_counter()
+            sanitize_for_speech(text, SanitizationSettings(max_chars=10))
+            assert time.perf_counter() - start < 2.0
+
     def test_strip_heading(self):
         result = sanitize_for_speech("## Hello World")
         assert result == "Hello World"

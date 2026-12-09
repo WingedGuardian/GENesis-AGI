@@ -167,7 +167,10 @@ that fails and then passes does not fail the run, but it is never silent:
   missing (seen once in 16 runs, cause not established); this check keeps such
   a run red.
 - The "Account for retried tests" step lists every retried test, and every
-  test with no outcome, in the run summary.
+  test with no outcome, in the run summary. Test execution, accounting and
+  artifact upload use `runtime/rerun-ledger.json` from successful storage
+  preparation, or `$RUNNER_TEMP/rerun-ledger.json` if preparation did not
+  succeed or its ledger output is empty.
 - On a main push, the `flaky-report` job files each retried test as a `flaky`
   issue titled `Flaky test: <node id>`, or comments on the open one. A
   dispatch runs it as a dry run. Set the repository variable
@@ -497,6 +500,9 @@ It also reports reads of the real credential files (the deployed `secrets.env`,
   box lock file, `/dev`, and `__pycache__` / `.pytest_cache` directories.
 - Each write is classed by where it lands (the deployed checkout, this checkout,
   `~/.genesis`, `~/.claude`, elsewhere in the home) and attributed to the test.
+  The audit resolves `~/.genesis` and `~/.claude` at startup, including when a
+  symlink places the directory outside the home. Test-owned roots still take
+  precedence.
 - The run summary counts tests per class under "audit observations";
   `GENESIS_LIVE_WRITES_REPORT=<file>` writes one escaped tab-separated line per
   (test, class, operation, path), on every run.

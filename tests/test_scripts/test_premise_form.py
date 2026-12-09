@@ -65,7 +65,7 @@ _OLD_SIX = """1. n/a — no outside behaviour.
 
 def _issue(answers: str) -> str:
     #: Every issue opens with a summary (``premise_gate.SUMMARY_MIN_CHARS``).
-    return f"## Summary\nThe guard in `scripts/x.py` compares against the wrong base, so a migration merged after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means comparing against the merge base, so only a real deletion is reported.\n\n## Premise checks\n{answers}"
+    return f"## Summary\nThe guard in `scripts/x.py` compares against the wrong base, so a migration merged after checkout is reported as deleted and an unrelated PR is blocked. Fixing it means comparing against the merge base, so only a real deletion is reported.\n\n## What happens\nThe guard reports a migration merged after checkout as deleted, on main at abc123.\n\n## Expected\nOnly a real deletion is reported, as docs/x.md:40 states.\n\n## Premise checks\n{answers}"
 
 
 def _event(action, body, *, labels=(), label=None, created=_NEW):

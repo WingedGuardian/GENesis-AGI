@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1706,6 +1707,271 @@ class TestSpecCheck:
         _ended(box, "agent-a2", 1_000_001)
         assert _srun(box).returncode == 0
 
+    # #5229: one session building two specs. A body that names its spec owes that
+    # spec's verdict only; another spec's contradiction is not this create's.
+    NAMED_Y = NAMED.replace("x-design", "y-design")
+    CONTRA_Y = CONTRA.replace("x-design", "y-design")
+
+    def _two_specs(self, box):
+        _agent(box, prompt=self.NAMED_Y, text=self.CONTRA_Y, name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+
+    def test_another_specs_contradiction_does_not_hold_a_create_naming_its_own(self, box):
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n\nSpec: x-design.md\n"))
+        assert done.returncode == 0, done.stderr
+
+    def test_a_create_naming_the_contradicted_spec_is_still_held(self, box):
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n\nSpec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_create_naming_no_spec_is_held_by_any_contradiction(self, box):
+        """Leaving the `Spec:` line out must not dodge a contradiction about this branch."""
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+
+    def test_an_unverified_name_holds_only_its_own_spec(self, box):
+        """A review that named another spec's report and printed no verdict leaves that
+        spec unverified, not this one; one that named this spec's report holds it."""
+        folder = "~/.genesis/output/specs"
+        _agent(
+            box, prompt=f"Review against {folder}/y-design.analysis.md", text="DONE", name="agent-y"
+        )
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+        _agent(
+            box,
+            prompt=f"Review against {folder}/x-design.approved.analysis.md",
+            text="DONE",
+            name="agent-r",
+        )
+        _ended(box, "agent-r", 1_000_002)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "x-design.approved.analysis.md" in done.stderr, done.stderr
+        assert "y-design" not in done.stderr, done.stderr
+
+    def test_a_malformed_review_naming_this_branch_and_no_spec_names_the_remedy(self, box):
+        """The malformed form of D2's hold: its first refusal ends with D2's sentence."""
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _agent(box, prompt="Review the branch feat/x.", text="Spec check: oops", name="agent-m")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-m", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
+    @pytest.mark.parametrize(
+        "body", ["Spec: x-design.md, y-design.md\n", "Spec: x-design.md\nSpec: y-design.md\n"]
+    )
+    def test_a_body_naming_two_specs_owes_both(self, box, body):
+        """A body that declares both X and Y owes Y's contradiction too."""
+        self._two_specs(box)
+        done = _srun(box, _body_file(box, body))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "Spec: x-design.md (analysis: x-design.approved.analysis.md)\n",
+            "Spec: x-design.md; plan ~/.claude/plans/foo.md\n",
+        ],
+        ids=["report", "plan"],
+    )
+    def test_a_report_or_plan_on_the_spec_line_is_not_owed(self, box, body):
+        """AM-1: a further `.md` word is owed only when it is a reviewed spec or a spec
+        file, and not a report of a spec already named. The report sits in the spec
+        folder, as an approved report does."""
+        self._two_specs(box)
+        home = box.tmp / "gh"
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "x-design.approved.analysis.md").write_text("# r\n")
+        done = _srun(box, _body_file(box, body), extra_env={"GENESIS_HOME": str(home)})
+        assert done.returncode == 0, done.stderr
+
+    def test_an_unreviewed_spec_file_on_the_spec_line_is_owed(self, box):
+        """AM-1: a further word naming a file in the spec folder is owed even unreviewed."""
+        self._two_specs(box)
+        home = box.tmp / "gh"
+        (home / "output" / "specs").mkdir(parents=True)
+        (home / "output" / "specs" / "z-design.md").write_text("# z\n")
+        cmd = _body_file(box, "Spec: x-design.md, z-design.md\n")
+        assert _srun(box, cmd).returncode == 0
+        done = _srun(box, cmd, extra_env={"GENESIS_HOME": str(home)})
+        assert done.returncode == 2 and "Spec: z-design.md" in done.stderr
+
+    def test_a_malformed_review_of_another_spec_does_not_hold_this_one(self, box):
+        """A malformed verdict line from a run whose prompt names spec Y holds a create
+        naming Y (or none), never one naming X. Y's malformed run is the newest: an older
+        one is already cleared by any newer valid verdict, which would test nothing."""
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CONTRADICTS", name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+        for body in ("Spec: y-design.md\n", "What.\n"):
+            done = _srun(box, _body_file(box, body))
+            assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+    def test_a_malformed_review_naming_no_spec_holds_every_create(self, box):
+        _agent(box, prompt="Review the branch.", text="Spec check: CONTRADICTS", name="agent-m")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-m", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+
+    @pytest.mark.parametrize(
+        "body", ["Spec: x-design.md, y-design.md\n", "Spec: x-design.md\nSpec: y-design.md\n"]
+    )
+    def test_an_unverified_spec_named_second_still_holds(self, box, body):
+        """AM-3, PR #5248 round 1: a name a newer run left unverified is a reviewed name,
+        so naming it after a CLEAN spec owes it as naming it first does (no file needed)."""
+        folder = "~/.genesis/output/specs"
+        _agent(box, prompt=f"Review against {folder}/y-design.md", text="DONE", name="agent-y")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, body))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "y-design.md" in done.stderr, done.stderr
+
+    def test_a_reviewed_sibling_spec_shaped_like_a_report_is_owed(self, box):
+        """AM-3: a reviewed spec named `<X stem>.v2.md` on the Spec line is owed, not read
+        as X's report."""
+        v2 = NAMED.replace("x-design.md", "x-design.v2.md")
+        contra = CONTRA.replace("x-design.md", "x-design.v2.md")
+        _agent(box, prompt=v2, text=contra, name="agent-v")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-v", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md, x-design.v2.md\n"))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_contradiction_recorded_under_a_report_name_holds_its_spec(self, box):
+        """AM-3: a CONTRADICTS naming X's report is X's family, as its could-not-verify is."""
+        contra = CONTRA.replace("CONTRADICTS x-design.md", "CONTRADICTS x-design.analysis.md")
+        _agent(box, prompt=BOTH, text=contra, name="agent-r")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-r", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_body_naming_no_spec_owes_what_a_branch_naming_review_left(self, box):
+        """AM-2: an unverified name from a review naming this branch holds a no-spec
+        create too, though a newer review not naming the branch printed a verdict."""
+        _agent(box, prompt=HERE, text="DONE", name="agent-h")
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-h", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
+    def test_an_unreadable_body_owes_what_a_branch_naming_review_left(self, box):
+        """AM-2: a malformed line from a review naming this branch holds a create whose
+        body cannot be read, though a newer non-naming review printed a valid verdict and
+        no run named a spec (so the unreadable-body refusal would not fire)."""
+        _agent(box, prompt="Review the branch feat/x.", text="Spec check: oops", name="agent-m")
+        _agent(box, prompt="Review the diff.", text="Spec check: NOT GIVEN", name="agent-n")
+        _ended(box, "agent-m", 1_000_000)
+        _ended(box, "agent-n", 1_000_001)
+        done = _srun(box, 'gh pr create --title "t" --body "$BODY"')
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+
+    def test_naming_another_spec_does_not_set_aside_a_contradiction_about_this_branch(self, box):
+        """A CONTRADICTS from a review that named this branch holds the create even when
+        the body names a different, CLEAN spec (a copied or mistaken Spec: line)."""
+        _agent(box, prompt=HERE, text=CONTRA, name="agent-x")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert 'Contradicts: R-1 "the gate"' in done.stderr
+
+    def test_a_later_review_not_naming_the_branch_does_not_drop_its_contradiction(self, box):
+        _agent(box, prompt=HERE, text=CONTRA, name="agent-x1")
+        _agent(box, prompt=NAMED, text=CONTRA, name="agent-x2")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        for i, name in enumerate(("agent-x1", "agent-x2", "agent-y")):
+            _ended(box, name, 1_000_000 + i)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+
+    def test_a_malformed_review_naming_this_branch_holds_any_named_spec(self, box):
+        _agent(box, prompt=HERE, text="Spec check: CONTRADICTS", name="agent-x")
+        _agent(box, prompt=self.NAMED_Y, text="Spec check: CLEAN y-design.md", name="agent-y")
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        assert "only a newer review whose prompt names this branch" in done.stderr
+
+    def test_only_a_review_naming_this_branch_clears_what_one_left(self, box):
+        """Inside the set of reviews naming this branch, a newer review that does not
+        name it clears nothing (a stated over-hold, owner 2026-12-01); one naming it does."""
+        _agent(box, prompt=HERE, text="DONE", name="agent-x1")
+        _ended(box, "agent-x1", 1_000_000)
+        # The first refusal already names the remedy that clears it (spec D5).
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x2")
+        _ended(box, "agent-x2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "only a newer review whose prompt names" in done.stderr
+        _agent(box, prompt=HERE, text="Spec check: CLEAN x-design.md", name="agent-x3")
+        _ended(box, "agent-x3", 1_000_002)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+
+    def test_a_review_naming_a_branch_the_here_test_skips_is_a_stated_residual(self, box):
+        """Residual (spec D7): a branch name with no `/` or `-` (`wip`) does not count as
+        naming the branch, so its CONTRADICTS is set aside for a body naming another
+        CLEAN spec. Pinned so a change to the `here` test shows up here."""
+        wt = box.tmp / "worktrees" / "wip"
+        _git(box.main, "worktree", "add", "-q", "-b", "wip", str(wt))
+        _agent(
+            box,
+            prompt=NAMED + " The branch is wip.",
+            text=CONTRA,
+            branch="wip",
+            cwd=wt,
+            name="agent-x",
+        )
+        _agent(
+            box,
+            prompt=self.NAMED_Y,
+            text="Spec check: CLEAN y-design.md",
+            branch="wip",
+            cwd=wt,
+            name="agent-y",
+        )
+        _ended(box, "agent-x", 1_000_000)
+        _ended(box, "agent-y", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: y-design.md\n"), cwd=wt)
+        assert done.returncode == 0, done.stderr
+
+    def test_a_contradiction_tied_only_by_the_session_branch_is_a_stated_residual(self, box):
+        """Residual (spec D7): a CONTRADICTS from a run that did not name this branch is
+        set aside when the body names another spec whose verdict is CLEAN. Here Y's run is
+        tied only through its directory (the session on the base branch, cwd in the
+        worktree), D7's second tie path; the session-branch tie is pinned above."""
+        _agent(
+            box, prompt=self.NAMED_Y, text=self.CONTRA_Y, branch="main", cwd=box.wt, name="agent-y"
+        )
+        _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md", name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        assert _srun(box, _body_file(box, "What.\n")).returncode == 2  # the run is tied
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 0, done.stderr
+
     @pytest.mark.parametrize(
         "line",
         [
@@ -1775,7 +2041,8 @@ class TestSpecCheck:
         ],
     )
     def test_a_plain_push_before_the_create_leaves_the_body_readable(self, box, before, opens):
-        """AM-36: the push guard requires the first push and its create in one command."""
+        """#5215: the push guard's own first push, joined to the create, leaves the body
+        readable (pr_body_reader._trusted_push); any other earlier git step does not."""
         _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
         done = _srun(box, before + _body_file(box, "Spec: x-design.md\n"))
         if opens:
@@ -1989,3 +2256,575 @@ def test_a_push_to_another_remote_leaves_the_body_unread(box):
     (box.wt / "body.md").write_text("What.\n\nSpec: x-design.md\n")
     done = _srun(box, PUSHED.replace("origin HEAD", "upstream HEAD"))
     assert done.returncode == 2 and "could not read the PR body" in done.stderr, done.stderr
+
+
+# --- #5240: a review whose prompt names another branch or worktree does not tie ---
+
+#: The remedy a refusal prints when this create has a checkout (D6).
+FIRST = "as the first worktree path in the reviewer's prompt"
+CLEAN_X = "Spec check: CLEAN x-design.md"
+
+
+def _add_wt(box, name, branch=None, *, under_main=False, detached=False):
+    """Another linked worktree, under ``<main>/.claude/worktrees`` when asked."""
+    root = box.main / ".claude" / "worktrees" if under_main else box.tmp / "worktrees"
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if detached:
+        _git(box.main, "worktree", "add", "-q", "--detach", str(path))
+    else:
+        _git(box.main, "worktree", "add", "-q", "-b", branch, str(path))
+    return path
+
+
+def _ref(box, ref):
+    _git(box.main, "update-ref", ref, "HEAD")
+
+
+def _clear_agents(box):
+    shutil.rmtree(box.transcript.with_suffix("") / "subagents", ignore_errors=True)
+
+
+def _note(done):
+    """The note the hook printed for the session on an allowed create, or ''."""
+    if not done.stdout.strip():
+        return ""
+    return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+class TestAnotherWorktreeOrBranchUnties:
+    def test_a_review_naming_another_worktree_does_not_count(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        _agent(box, prompt=f"Review {other} please.")
+        done = _run(box)
+        assert done.returncode == 2
+        assert f"`{box.wt}` {FIRST}" in done.stderr, done.stderr
+        _agent(box, prompt=f"Review {box.wt} please.", name="agent-a2")
+        assert _run(box).returncode == 0  # the review the refusal asked for clears it
+
+    @pytest.mark.parametrize("spelling", ["feat/z", "origin/feat/z", "refs/heads/feat/z"])
+    def test_a_review_naming_only_another_branch_does_not_count(self, box, spelling):
+        _git(box.main, "branch", "feat/z")
+        _ref(box, "refs/remotes/origin/feat/z")
+        _agent(box, prompt=f"Review {spelling} please.")
+        assert _run(box).returncode == 2
+
+    def test_the_first_worktree_path_decides_in_either_order(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        for seed in ("0", "1"):
+            for first, second, code in ((box.wt, other, 0), (other, box.wt, 2)):
+                _clear_agents(box)
+                _agent(box, branch="main", prompt=f"Review {first}/a.py, then {second}/b.py.")
+                done = _run(box, extra_env={"PYTHONHASHSEED": seed})
+                assert done.returncode == code, (first, seed, done.stderr)
+
+    def test_a_stacked_child_review_naming_this_branch_second_does_not_count(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        _agent(box, prompt=f"Review {other}/a.py; it is stacked on feat/x.")
+        assert _run(box).returncode == 2
+
+    def test_a_first_path_in_this_checkout_ties_whatever_branch_follows(self, box):
+        _git(box.main, "branch", "feat/z")
+        _agent(box, branch="main", prompt=f"Review {box.wt}/a.py; feat/z is its parent.")
+        assert _run(box).returncode == 0
+
+    def test_no_path_naming_this_branch_and_another_ties(self, box):
+        _git(box.main, "branch", "feat/z")
+        _agent(box, branch="main", prompt="Review feat/z against feat/x.")
+        assert _run(box).returncode == 0
+
+    def test_a_bare_name_of_this_worktree_ties_beside_another_branch(self, box):
+        _git(box.main, "branch", "feat/z")
+        _agent(box, branch="main", prompt="Review gate-work against feat/z.")
+        assert _run(box).returncode == 0
+
+    def test_a_relative_path_to_this_worktree_ties_beside_another_branch(self, box):
+        _git(box.main, "branch", "feat/z")
+        _agent(box, branch="main", prompt="Review worktrees/gate-work/a.py and feat/z.")
+        assert _run(box).returncode == 0
+
+    def test_a_bare_name_first_does_not_outrank_another_worktrees_path(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        _agent(box, prompt=f"Review gate-work, then {other}/a.py.")
+        assert _run(box).returncode == 2
+
+    @pytest.mark.parametrize(
+        "word",
+        ["{main}/a.py", "main", "origin/main", "origin/HEAD", "pr/5234", "dev", "origin/dev"],
+    )
+    def test_names_that_are_not_another_branch_still_tie(self, box, word):
+        _git(box.main, "branch", "dev")
+        for ref in ("refs/remotes/origin/main", "refs/remotes/origin/dev", "refs/remotes/pr/5234"):
+            _ref(box, ref)
+        _git(box.main, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        _agent(box, prompt=f"Review {word.format(main=box.main)} please.")
+        assert _run(box).returncode == 0
+
+    def test_a_review_naming_nothing_ties_as_today(self, box):
+        _agent(box)
+        assert _run(box).returncode == 0
+
+    def test_the_directory_tie_does_not_hold_against_another_worktree(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        _agent(box, branch="main", cwd=box.wt, prompt=f"Review {other} please.")
+        assert _run(box).returncode == 2
+
+    def test_a_relative_path_into_another_worktree_unties(self, box):
+        _add_wt(box, "other-work", "feat/z", under_main=True)
+        _agent(box, prompt="Review .claude/worktrees/other-work/a.py please.")
+        assert _run(box).returncode == 2
+
+    def test_a_bare_other_worktree_name_still_ties(self, box):
+        _add_wt(box, "other-work", "feat/z")
+        _agent(box, prompt="Review other-work please.")
+        assert _run(box).returncode == 0
+
+    def test_a_detached_worktree_first_ties_only_when_this_branch_is_named(self, box):
+        det = _add_wt(box, "tooling-1", detached=True)
+        _agent(box, branch="main", prompt=f"In {det}, review feat/x.")
+        assert _run(box).returncode == 0
+        _clear_agents(box)
+        _agent(box, prompt=f"In {det}, review the diff; see {box.wt}/a.py.")
+        assert _run(box).returncode == 2
+
+    def test_with_no_checkout_another_worktree_unties_and_the_branch_ties(self, box):
+        _git(box.main, "branch", "feat/q")
+        _agent(box, branch="feat/q", prompt=f"Review {box.wt}/a.py please.")
+        assert _run(box, f"{CREATE} --head feat/q", cwd=box.main).returncode == 2
+        _clear_agents(box)
+        _agent(box, branch="main", prompt="Review feat/q please.")
+        assert _run(box, f"{CREATE} --head feat/q", cwd=box.main).returncode == 0
+
+    def test_a_short_head_with_a_prompt_naming_only_another_branch_does_not_tie(self, box):
+        _git(box.main, "branch", "fix")
+        _git(box.main, "branch", "feat/z")
+        _agent(box, branch="fix", prompt="Review feat/z please.")
+        assert _run(box, f"{CREATE} --head fix").returncode == 2
+
+    def test_a_reaped_worktree_path_unties_only_with_a_checkout(self, box):
+        gone = box.main / ".claude" / "worktrees" / "gone-work"
+        _agent(box, prompt=f"Review {gone}/a.py please.")
+        assert _run(box).returncode == 2
+        _clear_agents(box)
+        _git(box.main, "branch", "feat/q")
+        _agent(box, branch="feat/q", prompt=f"Review {gone}/a.py please.")
+        assert _run(box, f"{CREATE} --head feat/q", cwd=box.main).returncode == 0
+
+
+class TestTheBaseBranch:
+    def _trunk(self, box):
+        _git(box.main, "branch", "-m", "main", "trunk-x")
+        _ref(box, "refs/remotes/origin/trunk-x")
+
+    def test_the_base_branch_is_not_another_branch(self, box):
+        self._trunk(box)
+        _agent(box, prompt="Review the diff against origin/trunk-x.")
+        assert _run(box).returncode == 0
+
+    def test_an_unknown_base_turns_the_branch_half_off_and_leaves_paths_on(self, box):
+        self._trunk(box)
+        _git(box.main, "switch", "-q", "--detach")
+        _agent(box, prompt="Review the diff against origin/trunk-x.")
+        assert _run(box).returncode == 0
+        other = _add_wt(box, "other-work", "feat/z")
+        _clear_agents(box)
+        _agent(box, prompt=f"Review {other} please.")
+        assert _run(box).returncode == 2
+
+
+class TestUntiedRunsHoldButNeverClear:
+    """D5, D9, D11: a run another worktree unties keeps its holds and clears nothing."""
+
+    def _other(self, box):
+        return _add_wt(box, "other-work", "feat/z")
+
+    def _review(self, box):
+        _agent(box, agent_type="feature-dev:code-reviewer", name="agent-rev")
+
+    def test_an_untied_contradiction_still_holds(self, box):
+        other = self._other(box)
+        self._review(box)
+        _agent(box, prompt=f"Review {other}. " + NAMED, text=CONTRA)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+
+    def test_an_untied_clean_neither_clears_nor_counts_as_the_review(self, box):
+        other = self._other(box)
+        untied = f"Review {other}/a.py, stacked on feat/x. " + NAMED
+        _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+        _agent(box, prompt=untied, text=CLEAN_X, name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        _clear_agents(box)
+        _agent(box, prompt=untied, text=CLEAN_X)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and "no independent review" in done.stderr, done.stderr
+
+    def test_an_untied_clean_is_not_the_verdict_a_spec_line_needs(self, box):
+        other = self._other(box)
+        self._review(box)
+        _agent(box, prompt=f"Review {other}/a.py. " + NAMED, text=CLEAN_X)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "no finished `genesis-architect`" in done.stderr
+
+    def test_in_time_order_a_tied_review_clears_an_untied_hold_and_an_untied_one_does_not(
+        self, box
+    ):
+        other = self._other(box)
+        untied = f"Review {other}/a.py, stacked on feat/x. " + NAMED
+        _agent(box, prompt=untied, text=CONTRA, name="agent-a1")
+        _agent(box, prompt=f"Review {box.wt}/a.py. " + NAMED, text=CLEAN_X, name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+        _agent(box, prompt=untied, text=CONTRA, name="agent-a3")
+        _agent(box, prompt=untied, text=CLEAN_X, name="agent-a4")
+        _ended(box, "agent-a3", 1_000_002)
+        _ended(box, "agent-a4", 1_000_003)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+
+    def test_an_untied_contradiction_replaces_an_older_tied_clean(self, box):
+        other = self._other(box)
+        _agent(box, prompt=NAMED, text=CLEAN_X, name="agent-a1")
+        _agent(box, prompt=f"Review {other}. " + NAMED, text=CONTRA, name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+
+    def test_an_untied_unverified_name_clears_only_on_a_tied_verdict(self, box):
+        other = self._other(box)
+        untied = f"Review {other}/a.py, stacked on feat/x. " + NAMED
+        _agent(box, prompt=untied, text="DONE", name="agent-a1")
+        _agent(box, prompt=untied, text=CLEAN_X, name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        self._review(box)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "could not verify the spec check" in done.stderr
+        _agent(box, prompt=f"Review {box.wt}. " + NAMED, text=CLEAN_X, name="agent-a3")
+        _ended(box, "agent-a3", 1_000_002)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+
+    def test_an_untied_malformed_line_clears_only_on_a_tied_verdict(self, box):
+        other = self._other(box)
+        untied = f"Review {other}/a.py on feat/x."
+        _agent(box, prompt=untied, text="Spec check: oops", name="agent-a1")
+        _agent(box, prompt=untied, text="Spec check: NOT GIVEN", name="agent-a2")
+        _ended(box, "agent-a1", 1_000_000)
+        _ended(box, "agent-a2", 1_000_001)
+        self._review(box)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and "does not end on a valid verdict" in done.stderr
+        # It names feat/x, so only a newer review naming it clears it (#5229), tied (#5240).
+        _agent(box, prompt=f"Review {box.wt}.", text="Spec check: NOT GIVEN", name="agent-a3")
+        _ended(box, "agent-a3", 1_000_002)
+        assert _srun(box, _body_file(box, "What.\n")).returncode == 0
+
+    def test_a_branch_naming_hold_from_an_untied_run_still_holds(self, box):
+        """D9: the hold reading still counts a run that names this branch anywhere."""
+        other = self._other(box)
+        _agent(
+            box,
+            prompt=f"Review {other}/a.py on feat/x. " + NAMED.replace("x-design", "y-design"),
+            text=CONTRA.replace("x-design", "y-design"),
+            name="agent-y",
+        )
+        _agent(box, prompt=NAMED, text=CLEAN_X, name="agent-x")
+        _ended(box, "agent-y", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+
+    def test_that_branch_naming_hold_clears_on_a_newer_review_of_this_worktree(self, box):
+        other = self._other(box)
+        named_y = NAMED.replace("x-design", "y-design")
+        _agent(
+            box,
+            prompt=f"Review {other}/a.py on feat/x. " + named_y,
+            text=CONTRA.replace("x-design", "y-design"),
+            name="agent-y1",
+        )
+        _agent(
+            box,
+            prompt=f"Review {box.wt}/a.py. " + named_y,
+            text="Spec check: CLEAN y-design.md",
+            name="agent-y2",
+        )
+        _agent(box, prompt=NAMED, text=CLEAN_X, name="agent-x")
+        for i, name in enumerate(("agent-y1", "agent-y2", "agent-x")):
+            _ended(box, name, 1_000_000 + i)
+        assert _srun(box, _body_file(box, "Spec: x-design.md\n")).returncode == 0
+
+    def test_a_third_branch_run_naming_this_branch_second_keeps_its_holds(self, box):
+        """D5: today's tie, not the new one, decides what a run holds."""
+        other = self._other(box)
+        prompt = f"Review {other}/a.py, stacked on feat/x. " + NAMED
+        self._review(box)
+        _agent(box, branch="feat/third", prompt=prompt, text=CONTRA, name="agent-a1")
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        _clear_agents(box)
+        self._review(box)
+        _agent(
+            box,
+            branch="feat/third",
+            prompt=prompt,
+            text="Spec check: NOT GIVEN x-design.md",
+            name="agent-a1",
+        )
+        done = _srun(box, 'gh pr create --title "t" --body "$(cat b.md)"')
+        assert done.returncode == 2 and "could not read the PR body" in done.stderr, done.stderr
+
+
+def test_a_clean_naming_this_worktree_with_a_double_slash_clears_a_contradiction(box):
+    """CodeRabbit 4814018579 (AM-3): `here` reads this worktree's path normalised."""
+    spelled = str(box.wt).replace("/worktrees/", "//worktrees/")
+    _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+    _agent(box, prompt=f"Review {spelled}/a.py. " + NAMED, text=CLEAN_X, name="agent-a2")
+    _ended(box, "agent-a1", 1_000_000)
+    _ended(box, "agent-a2", 1_000_001)
+    done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_clean_naming_this_worktree_through_dot_dot_keeps_a_contradiction(box):
+    """AM-5: a `..` can climb out of one path joined to another, so where it leads never
+    ties; a CLEAN naming this worktree only that way does not clear the hold."""
+    spelled = f"{box.wt.parent}/other-x/../{box.wt.name}"
+    _agent(box, prompt=NAMED, text=CONTRA, name="agent-a1")
+    _agent(box, prompt=f"Review {spelled}/a.py. " + NAMED, text=CLEAN_X, name="agent-a2")
+    _ended(box, "agent-a1", 1_000_000)
+    _ended(box, "agent-a2", 1_000_001)
+    done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+    assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+    assert 'Contradicts: R-1 "the gate"' in done.stderr
+
+
+def test_an_error_in_the_branch_naming_check_keeps_the_runs_contradiction(box, monkeypatch):
+    """The `here` reading must not raise past the record: that would drop its CONTRADICTS."""
+    gate = private_module("pr_open_review_gate_here_error", HOOK)
+
+    def boom(*_args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(gate, "_branch_named", boom)
+    _agent(box, prompt=NAMED, text=CONTRA)
+    state = gate.spec_check_state(str(box.transcript), "feat/x", str(box.wt), "gate-work")
+    assert state.verdicts["x-design.md"][0] == "CONTRADICTS"
+
+
+class TestTheOtherNamesRead:
+    """D4 and D13: the worktree and ref lists, read once per directory."""
+
+    def _shim(self, box, case=""):
+        real = shutil.which("git")
+        bin_dir = box.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log = box.tmp / "git.log"
+        shim = bin_dir / "git"
+        shim.write_text(
+            f'#!/bin/sh\necho "$*" >> "{log}"\ncase "$*" in\n{case}\nesac\nexec "{real}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        return {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}, log
+
+    def test_a_failed_ref_read_ties_as_today_and_says_so(self, box):
+        env, _log = self._shim(box, "*for-each-ref*) exit 1;;")
+        _git(box.main, "branch", "feat/z")
+        _agent(box, prompt="Review feat/z please.")
+        done = _run(box, extra_env=env)
+        assert done.returncode == 0, done.stderr
+        assert "did not run" in _note(done)
+        _clear_agents(box)
+        done = _run(box, extra_env=env)
+        assert done.returncode == 2 and "did not run" in done.stderr
+
+    def test_an_unparsable_worktree_list_ties_as_today_and_says_so(self, box):
+        env, _log = self._shim(
+            box, "*'worktree list'*) printf 'junk\\n\\nworktree /x\\n'; exit 0;;"
+        )
+        other = _add_wt(box, "other-work", "feat/z")
+        _agent(box, prompt=f"Review {other} please.")
+        done = _run(box, extra_env=env)
+        assert done.returncode == 0, done.stderr
+        assert "did not run" in _note(done)
+
+    def test_a_listing_that_hangs_still_cannot_be_judged(self, box):
+        """F2: the shared listing keeps today's failure for the --head lookup."""
+        env, _log = self._shim(box, "*'worktree list'*) exec sleep 30;;")
+        _add_wt(box, "other-work", "feat/z")
+        _agent(box, branch="feat/z")
+        done = _run(box, f"{CREATE} --head feat/z", extra_env=env)
+        assert done.returncode == 2 and "could not verify" in done.stderr, done.stderr
+
+    def test_a_ref_name_that_is_not_utf8_does_not_crash_the_check(self, box):
+        """W3: git's output is bytes; a fetched fork can carry any ref name."""
+        subprocess.run(
+            [b"git", b"-C", bytes(box.main), b"update-ref", b"refs/remotes/origin/f\xffx", b"HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        _agent(box)
+        done = _run(box)
+        assert done.returncode == 0, done.stderr
+
+    def test_two_creates_in_one_directory_read_once_and_are_judged_apart(self, box):
+        env, log = self._shim(box)
+        _add_wt(box, "other-work", "feat/z")
+        _agent(box, branch="feat/x", name="agent-x")
+        _agent(box, branch="feat/z", prompt="Review feat/x please.", name="agent-z")
+        cmd = f"{CREATE} --head feat/x && {CREATE} --head feat/z"
+        done = _run(box, cmd, extra_env=env)
+        assert done.returncode == 2 and "feat/z" in done.stderr, done.stderr
+        assert sum("for-each-ref" in ln for ln in log.read_text().splitlines()) == 1
+
+
+def _driver(box, runner, cmd):
+    env = {
+        **os.environ,
+        "_TEST_CANONICAL_PUBLIC_REPO": PUBLIC,
+        "GENESIS_MERGE_OVERRIDE_DIR": str(box.overrides),
+    }
+    env.pop("GENESIS_CC_SESSION", None)
+    payload = {
+        "tool_name": "Bash",
+        "tool_input": {"command": cmd},
+        "cwd": str(box.wt),
+        "session_id": "s1",
+        "transcript_path": str(box.transcript),
+    }
+    return subprocess.run(
+        [sys.executable, "-c", runner, str(HOOK.parent)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=box.tmp,
+        timeout=120,  # a hook that never ends fails here, not after the suite's timeout
+    )
+
+
+def test_a_budget_spent_inside_the_ref_read_cannot_be_judged(box):
+    """AM-25 holds inside the new read: a spent budget is never a failed read."""
+    _agent(box)
+    runner = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import pr_open_review_gate as g; "
+        "real = g._git_run\n"
+        "def run(cwd, *args):\n"
+        "    if 'for-each-ref' in args:\n"
+        "        raise g._BudgetSpent('the check ran past the hook\\'s time budget')\n"
+        "    return real(cwd, *args)\n"
+        "g._git_run = run\n"
+        "from hook_input import run_guard; run_guard(g.main, 'pr_open_review_gate')"
+    )
+    done = _driver(box, runner, CREATE)
+    assert done.returncode == 2 and "could not verify the spec check" in done.stderr, done.stderr
+
+
+def test_the_budget_alarm_firing_inside_the_ref_read_cannot_be_judged(box):
+    """D4: the real alarm, landing while the new read blocks, ends as AM-25 (the #5241
+    shape), never as a failed read that ties as before. Either the read's own re-raise or
+    the `_time_left()` after its catch carries the spent budget; this pins the outcome."""
+    _agent(box)
+    runner = (
+        "import sys, time; sys.path.insert(0, sys.argv[1]); import pr_open_review_gate as g; "
+        "real = g._git_run\n"
+        "def run(cwd, *args):\n"
+        "    if 'for-each-ref' in args:\n"
+        "        print('REACHED-THE-REF-READ', file=sys.stderr, flush=True)\n"
+        "        time.sleep(30)\n"
+        "    return real(cwd, *args)\n"
+        "g._git_run = run; g._BUDGET_S = 3.0\n"
+        "from hook_input import run_guard; run_guard(g.main, 'pr_open_review_gate')"
+    )
+    started = time.monotonic()
+    done = _driver(box, runner, CREATE)
+    assert time.monotonic() - started < 15, "the alarm did not stop the blocked read"
+    assert "REACHED-THE-REF-READ" in done.stderr, "the budget ran out before the read"
+    assert done.returncode == 2 and "could not verify the spec check" in done.stderr, done.stderr
+    assert "time budget" in done.stderr, done.stderr
+
+
+class TestRemedyTexts:
+    """D6 with AM-1: each refusal names the way out the new rule allows."""
+
+    def test_a_head_held_by_another_worktree_names_that_worktree(self, box):
+        other = _add_wt(box, "other-work", "feat/z")
+        done = _run(box, f"{CREATE} --head feat/z")
+        assert done.returncode == 2 and f"`{other}` {FIRST}" in done.stderr, done.stderr
+        _agent(box, branch="main", prompt=f"Review {other}/a.py please.")
+        assert _run(box, f"{CREATE} --head feat/z").returncode == 0
+
+    def test_no_checkout_and_a_distinctive_head_names_the_branch(self, box):
+        _git(box.main, "branch", "feat/q")
+        done = _run(box, f"{CREATE} --head feat/q", cwd=box.main)
+        assert done.returncode == 2
+        assert "`feat/q`" in done.stderr and "no other worktree's path" in done.stderr
+
+    def test_no_checkout_and_a_short_head_names_the_session(self, box):
+        _git(box.main, "branch", "fix")
+        done = _run(box, f"{CREATE} --head fix", cwd=box.main)
+        assert done.returncode == 2 and "from a session on `fix`" in done.stderr, done.stderr
+
+    def test_a_create_that_cannot_be_judged_keeps_todays_text(self, box):
+        done = _run(box, f"{CREATE} --bogus-option")
+        assert done.returncode == 2 and "could not verify" in done.stderr
+        assert FIRST not in done.stderr and "no other worktree's path" not in done.stderr
+
+    def test_the_departure_refusal_names_the_held_spec_and_the_path(self, box):
+        _agent(box, prompt=NAMED, text=CONTRA)
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert done.returncode == 2 and DEPART in done.stderr
+        assert "(x-design.md)" in done.stderr and f"`{box.wt}` {FIRST}" in done.stderr
+
+    def test_with_no_review_able_to_clear_it_only_the_owners_yes_is_offered(self, box):
+        """AM-1: no checkout and a short head, so no review replaces a CONTRADICTS."""
+        _git(box.main, "branch", "fix")
+        _agent(box, branch="fix", prompt=NAMED, text=CONTRA)
+        done = _srun(box, f"{_body_file(box, 'What.')} --head fix", cwd=box.main)
+        assert done.returncode == 2 and DEPART in done.stderr, done.stderr
+        assert "run `genesis-architect` again" not in done.stderr
+
+    def test_the_no_verdict_refusal_names_the_path(self, box):
+        _agent(box, agent_type="feature-dev:code-reviewer")
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and "no finished `genesis-architect`" in done.stderr
+        assert f"`{box.wt}` {FIRST}" in done.stderr, done.stderr
+
+    def test_the_unverified_and_malformed_refusals_name_the_path(self, box):
+        _agent(box, prompt=NAMED, text="DONE")
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert "could not verify the spec check" in done.stderr
+        assert f"`{box.wt}` {FIRST}" in done.stderr, done.stderr
+        _clear_agents(box)
+        _agent(box, prompt="Review the diff.", text="Spec check: oops")
+        done = _srun(box, _body_file(box, "What.\n"))
+        assert "does not end on a valid verdict" in done.stderr
+        assert f"`{box.wt}` {FIRST}" in done.stderr, done.stderr
+
+    def test_the_here_only_hold_names_the_path(self, box):
+        _agent(box, prompt="Review the branch feat/x.", text="Spec check: oops", name="agent-m")
+        _agent(box, prompt=NAMED, text=CLEAN_X, name="agent-x")
+        _ended(box, "agent-m", 1_000_000)
+        _ended(box, "agent-x", 1_000_001)
+        done = _srun(box, _body_file(box, "Spec: x-design.md\n"))
+        assert done.returncode == 2 and f"`{box.wt}` {FIRST}" in done.stderr, done.stderr
+
+
+def test_a_tie_module_that_cannot_load_blocks(tmp_path):
+    """D12: the sibling module is imported where a failed import degrades to a block."""
+    hooks = tmp_path / "hooks"
+    shutil.copytree(HOOK.parent, hooks, ignore=shutil.ignore_patterns("__pycache__"))
+    (hooks / "pr_review_tie.py").write_text('raise RuntimeError("poisoned sibling")\n')
+    done = subprocess.run(
+        [sys.executable, str(hooks / HOOK.name)],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": CREATE}}),
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+    )
+    assert done.returncode == 2 and "DEGRADED" in done.stderr, done.stderr

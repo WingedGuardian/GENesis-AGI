@@ -760,3 +760,272 @@ def test_text_without_a_shared_shape_never_runs_the_per_shape_passes(monkeypatch
         scan_outbound(clean + _NVAPI)
     with pytest.raises(AssertionError, match="per-shape redactor ran"):
         output_scanner.redact_credentials(clean + _NVAPI)
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("/home/alice.smith/proj", "/proj"),
+        ("/home/alice-b/x", "/x"),
+        ("C:\\Users\\Alice\\d", "\\d"),
+        ("100.101.102.103", ""),
+        ("127.0.0.1:8080", ":8080"),
+        ("box.tail1234.ts.net", ""),
+        ("mail a.b@example.com now", "mail  now"),
+    ],
+)
+def test_redact_locations_leaves_no_user_name_or_private_address(text, kept):
+    from genesis.security.output_scanner import redact_locations
+
+    out = redact_locations(text)
+    assert "[location:" in out and out.replace(out[out.index("[") : out.index("]") + 1], "") == kept
+
+
+def test_redact_locations_keeps_ordinary_numbers():
+    from genesis.security.output_scanner import redact_locations
+
+    text = "PR #5303, version 1.13.0, public 1.2.3.4"
+    assert redact_locations(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BOX.TAIL1234.TS.NET",
+        "box.Tail1234.Ts.Net",
+        "printer.local",
+        "nas.home.arpa",
+        "db.internal",
+        "router.lan",
+        "C:\\Users\\Alice Smith\\proj",
+        "XC:\\Users\\bob",
+        "::1",
+        "fe80::1",
+        "169.254.1.1",
+        "fc00::1",
+        "bob@localhost",
+    ],
+)
+def test_wider_locations_never_survive(text):
+    from genesis.security.output_scanner import redact_locations, scan_leaving
+
+    out = redact_locations(f"see {text} here")
+    assert "[location:" in out and not scan_leaving(out)
+    for part in ("Smith", "tail1234", "bob", "printer", "nas", "router", "fe80", "fc00"):
+        if part.lower() in text.lower():
+            assert part.lower() not in out.lower()
+
+
+def test_scan_leaving_sees_through_invisible_characters():
+    from genesis.security.output_scanner import scan_leaving
+
+    assert scan_leaving("box.tail1234\u200b.ts.net")
+    assert scan_leaving("100\u200b.64.1.2")
+    assert not scan_leaving("PR #5303, version 1.13.0, public 1.2.3.4, fd:12::1")
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("/Users/Alice Smith/proj", "/proj"),
+        ("C:\\Users\\Alice O'Brien\\d", "\\d"),
+        ("C:\\\\Users\\\\alice\\\\d", "\\\\d"),
+        ("alice'o@example.com", ""),
+        ('mail "Alice \\"Smith"@example.com now', "mail  now"),
+        ('"Alice\\"@example.com', ""),
+        ('to \\"Alice Smith\\"@example.com x', "to \\ x"),
+        ("alice@[10.0.0.5]", ""),
+        ("~alice/notes", "/notes"),
+        ("fd73::/64", "/64"),
+        ("fe80::/64", "/64"),
+    ],
+)
+def test_a_location_is_consumed_whole(text, kept):
+    from genesis.security.output_scanner import redact_locations, scan_leaving
+
+    out = redact_locations(text)
+    assert out.count("[location:") == 1 and not scan_leaving(out)
+    assert out.replace(out[out.index("[") : out.index("]") + 1], "") == kept
+
+
+def test_public_and_versioned_text_is_not_a_location():
+    from genesis.security.output_scanner import redact_locations
+
+    text = "feed:beef::1, fd:12::1, v1.13.0, 1.2.3.4"
+    assert redact_locations(text) == text
+
+
+def test_an_anchor_the_table_should_consume_withholds():
+    from genesis.security import output_scanner
+
+    assert "location_tell" in output_scanner.scan_leaving("left /home/ behind")
+    assert "location_tell" not in output_scanner.scan_leaving("[location:home_path]/x")
+
+
+def test_canonical_text_removes_controls_and_folds_lookalikes():
+    from genesis.security.output_scanner import canonical_text
+
+    raw = "a" + chr(0x200B) + "b" + chr(0xFF0E) + "c\r\nd\te"
+    assert canonical_text(raw) == "ab.c\nd\te"
+
+
+def test_location_patterns_stay_linear_on_long_runs():
+    import time
+
+    from genesis.security.output_scanner import redact_locations
+
+    start = time.perf_counter()
+    redact_locations("a." * 100_000 + "x")
+    redact_locations("a'" * 100_000)
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BS/home" + "BS/alice" + "BS/work",
+        "aliceBSu0040example.com",
+        "alice&#64;example.com",
+        "alice&#x40;example.com",
+        "alice%40example.com",
+        "alice%2540example.com",
+        "box%2Etail1234%2Ets%2Enet",
+    ],
+)
+def test_an_escaped_location_is_decoded_before_redaction(text):
+    from genesis.security.output_scanner import canonical_text, redact_locations
+
+    out = redact_locations(canonical_text(text.replace("BS", chr(92))))
+    assert "alice" not in out and "tail1234" not in out and "[location:" in out
+
+
+def test_canonical_text_keeps_ordinary_percent_ampersand_and_lone_surrogate_spellings():
+    from genesis.security.output_scanner import canonical_text
+
+    for text in ("50% off & more", "odd " + chr(92) + "ud800 spelling"):
+        assert canonical_text(text) == text
+
+
+def test_a_long_run_of_private_ipv6_prefixes_stays_linear():
+    import time
+
+    from genesis.security.output_scanner import redact_locations
+
+    start = time.perf_counter()
+    redact_locations("fd00:" * 40_000 + "z")
+    redact_locations("fe80:" * 40_000 + "z")
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    "text", ["the password is: hunter2here", "the secret is: hunter2here", "token is : abcdefgh12"]
+)
+def test_credential_assignment_sees_label_is_colon(text):
+    assert "credential_assignment" in scan_outbound(text).detected
+
+
+def test_credential_assignment_ignores_prose_is():
+    assert "credential_assignment" not in scan_outbound("the token is important").detected
+
+
+@pytest.mark.parametrize("text", ["the password is: hunter2here", "api_key is= hunter2here"])
+def test_redact_credentials_cuts_label_is_colon(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, found = redact_credentials(text)
+    assert "hunter2here" not in out and "credential_assignment" in found
+
+
+
+def test_an_assignment_inside_another_ones_value_is_cut_to_its_own_line_end():
+    from genesis.security.output_scanner import redact_credentials
+
+    out, found = redact_credentials("token is: password:\nhunter2here\nnext")
+    assert "hunter2here" not in out and out.endswith("\nnext") and found
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5ptoken is: hunter22hunter",
+        "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5psecret: hunter22hunter",
+        "123456789:" + "A" * 35 + "secret is: hunter22hunter",
+    ],
+)
+def test_a_label_glued_to_a_key_never_leaves_part_of_the_key(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(text)
+    assert "A1b2" not in out and "AAAAAAAAAA" not in out and "hunter22hunter" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "sk-proj-AAAAAAAAAA-sk-ant-" + "B" * 20 + "token is: hunter2here",
+        "sk-privatePrefix123-glpat-" + "B" * 15 + "secret: hunter2here",
+        "sk-proj-AAAAAAAAAA-sk-ant-" + "B" * 20 + "token: hunter2here",
+        "sk-proj-AAAAAAAAAA-sk-ant-BBBBBglpat-" + "C" * 15 + "token is: hunter2here",
+    ],
+)
+def test_a_cut_inside_overlapping_keys_starts_at_the_earliest_key(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(text)
+    assert out.startswith("[redacted:"), out
+    assert "AAAAAAAAAA" not in out and "privatePrefix" not in out and "hunter2here" not in out
+
+
+@pytest.mark.parametrize("space", ["\xa0", "\x0c", "\x0b", " \t"])
+def test_is_separator_takes_any_space_on_its_line(space):
+    from genesis.security.output_scanner import redact_credentials
+
+    out, _ = redact_credentials(f"token is{space}: hunter2hunter2")
+    assert "hunter2hunter2" not in out
+
+
+# The tests below are ported from #5330 (by Beehtrix): nested labels behind an
+# "is" separator, quoted or not, and a separator that never spans a newline.
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_detects_credential_assignment_is_colon(sep):
+    result = scan_outbound(f"the password {sep} hunter2here")
+    assert "credential_assignment" in result.detected
+
+
+@pytest.mark.parametrize("sep", ["is:", "is :"])
+def test_redacts_value_on_line_after_is_colon_label(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} password:\nhunter2here"
+    redacted, found = redact_credentials(text)
+    assert "hunter2here" not in redacted
+    assert found
+    assert scan_outbound(redacted).safe
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'password is: "password:\nhunter2hunter2"',
+        "password is= password:\nhunter2hunter2",
+        'password is= "password:\nhunter2hunter2"',
+        "password is= password is= hunter2hunter2",
+    ],
+)
+def test_redacts_nested_label_after_is_separator(text):
+    from genesis.security.output_scanner import redact_credentials
+
+    redacted, found = redact_credentials(text)
+    assert "hunter2hunter2" not in redacted
+    assert found
+
+
+@pytest.mark.parametrize("sep", ["is\n:", "is\r\n=", "is\n\t:"])
+def test_is_separator_does_not_span_newline(sep):
+    from genesis.security.output_scanner import redact_credentials
+
+    text = f"password {sep} documentation"
+    assert "credential_assignment" not in scan_outbound(text).detected
+    redacted, found = redact_credentials(text)
+    assert redacted == text
+    assert not found

@@ -34,6 +34,7 @@ from genesis.awareness.types import Depth, TickResult
 from genesis.cc.constants import RATE_LIMIT_DEFERRAL_TTL_S
 from genesis.db.crud import awareness_ticks, observations
 from genesis.infra_profile import cgroup_io as _cgroup_io
+from genesis.infra_profile import container_io_limits as _container_io
 from genesis.infra_profile import hypervisor_disks as _hypervisor_disks
 from genesis.infra_profile.codebase_mcp import SLUG as _CODEBASE_MCP_SLUG
 from genesis.infra_profile.codebase_mcp import needs_setup as codebase_mcp_needs_setup
@@ -726,6 +727,7 @@ _INFRA_POSTURE_DETAIL = {
     ),
     _cgroup_io.SLUG: _cgroup_io.warning_detail(),
     _hypervisor_disks.SLUG: _hypervisor_disks.warning_detail(),
+    **{slug: _container_io.warning_detail(slug) for slug in _container_io.SLUGS},
 }
 
 # Slugs that are a developer-tooling gap rather than a crash-resilience one, so
@@ -734,7 +736,9 @@ _INFRA_POSTURE_TOOLING_SLUGS = frozenset({_CODEBASE_MCP_SLUG})
 
 # Slugs for a resource setting that has no effect on this install: advisory,
 # and not a crash-resilience gap either.
-_INFRA_POSTURE_INERT_SLUGS = frozenset({_cgroup_io.SLUG})
+_INFRA_POSTURE_INERT_SLUGS = frozenset(
+    {_cgroup_io.SLUG, _container_io.SLUG_INERT, _container_io.SLUG_UNVERIFIED}
+)
 
 
 def _codebase_mcp_could_alert(section: dict) -> bool:
@@ -969,21 +973,47 @@ def _infra_missing_protections(profile: dict) -> list[str]:
         _facts(_hypervisor_disks.SECTION)
     ):
         missing.append(_hypervisor_disks.SLUG)
+    # Container disk IO limits, by what backs the root filesystem: a note on
+    # virtual-device storage, where Incus limits cannot apply; on a physical
+    # device, an alert when none are configured or the kernel holds none.
+    missing.extend(
+        _container_io.findings(
+            _facts(_container_io.CONTAINER_SECTION),
+            _facts(_container_io.HOST_SECTION),
+            _metrics(_container_io.HOST_SECTION),
+            _facts("virt").get("container"),
+        )
+    )
     return sorted(missing)
 
 
+# How each subject-bearing slug labels its subjects in the alert text.
+_SUBJECT_LABEL = {
+    _hypervisor_disks.SLUG: "Disks",
+    **{slug: "Devices" for slug in _container_io.SLUGS},
+}
+
+
 def _infra_posture_subjects(profile: dict) -> dict[str, list[str]]:
-    """The things each subject-bearing slug is about (disk names, for now).
+    """The things each subject-bearing slug is about (disk or device names).
 
     They are appended to that slug's static detail and folded into the alert
     key, so a change in WHICH disks are affected re-raises the alert. A slug
     absent here keeps its bare key, byte-identical to before.
     """
-    section = (profile.get("sections") or {}).get(_hypervisor_disks.SECTION)
-    if not isinstance(section, dict) or section.get("status") != "ok":
-        return {}
-    disks = _hypervisor_disks.unlimited_disks(section.get("facts"))
-    return {_hypervisor_disks.SLUG: disks} if disks else {}
+    sections = profile.get("sections") or {}
+    subjects: dict[str, list[str]] = {}
+    section = sections.get(_hypervisor_disks.SECTION)
+    if isinstance(section, dict) and section.get("status") == "ok":
+        disks = _hypervisor_disks.unlimited_disks(section.get("facts"))
+        if disks:
+            subjects[_hypervisor_disks.SLUG] = disks
+    section = sections.get(_container_io.CONTAINER_SECTION)
+    if isinstance(section, dict) and section.get("status") == "ok":
+        devices = _container_io.device_names(section.get("metrics"))
+        if devices:
+            subjects.update({slug: devices for slug in _container_io.SLUGS})
+    return subjects
 
 
 _POSTURE_PLANES = (
@@ -1001,17 +1031,29 @@ _POSTURE_PLANES = (
     "codebase_mcp",
     # The hypervisor-disk-limits rule's only input.
     _hypervisor_disks.SECTION,
+    # The container disk IO-limit rules' two inputs (#4691).
+    _container_io.CONTAINER_SECTION,
+    _container_io.HOST_SECTION,
 )
 
 # Planes whose retained facts are non-empty even when they could never have fed
 # a rule. For these, "retained facts" is not evidence of a prior posture, so the
 # hold applies only when the retained state could actually have alerted.
+# Each check gets the plane's section and the whole sections map: whether one
+# plane's retained facts could have alerted can depend on another plane.
 _POSTURE_PLANE_RELEVANT = {
-    "falkordb": _falkordb_could_alert,
-    "codebase_mcp": _codebase_mcp_could_alert,
+    "falkordb": lambda section, _sections: _falkordb_could_alert(section),
+    "codebase_mcp": lambda section, _sections: _codebase_mcp_could_alert(section),
     # False while the kill switch is armed or provisioning is unconfigured, so
     # neither holds an open alert (#5161).
-    _hypervisor_disks.SECTION: _hypervisor_disks.could_alert,
+    _hypervisor_disks.SECTION: lambda section, _sections: _hypervisor_disks.could_alert(section),
+    # Only physical block backing can raise a real container IO-limit alert.
+    _container_io.CONTAINER_SECTION: lambda section, sections: _container_io.could_alert(
+        _container_io.CONTAINER_SECTION, section, sections
+    ),
+    _container_io.HOST_SECTION: lambda section, sections: _container_io.could_alert(
+        _container_io.HOST_SECTION, section, sections
+    ),
 }
 
 
@@ -1032,7 +1074,7 @@ def _infra_unverifiable_planes(profile: dict) -> list[str]:
             and section.get("status") != "ok"
             and isinstance(section.get("facts"), dict)
             and section.get("facts")
-            and _POSTURE_PLANE_RELEVANT.get(plane, lambda _s: True)(section)
+            and _POSTURE_PLANE_RELEVANT.get(plane, lambda _s, _all: True)(section, sections)
         ):
             unverifiable.append(plane)
     return unverifiable
@@ -1097,7 +1139,8 @@ async def _check_infra_protection_posture(db) -> None:
             )
             details = "; ".join(
                 f"[{slug}] {_INFRA_POSTURE_DETAIL[slug]}"
-                + (f". Disks: {', '.join(subjects[slug])}" if subjects.get(slug) else "")
+                + (f". {_SUBJECT_LABEL.get(slug, 'Affected')}: {', '.join(subjects[slug])}"
+                   if subjects.get(slug) else "")
                 for slug in missing
             )
             # Informational findings alone are a low note, never the high
@@ -4725,6 +4768,16 @@ class AwarenessLoop:
                     # rows gain a trigger or close.
                     await _check_follow_up_watchdog(self._db)
                     await _check_context_injection_health(self._db)
+                    # Steering nearing its session part's room (#2862): a level
+                    # check over the resolved text, so hand edits and deploys
+                    # count too; size grows by rules, so hourly is ample.
+                    # Self-resolves under 80%; never raises into the tick.
+                    try:
+                        from genesis.identity.steering_size import check_steering_size
+
+                        await check_steering_size(self._db)
+                    except Exception:
+                        logger.warning("steering size check could not run", exc_info=True)
                     # Ego liveness: an ego completing NO real cycle well past its
                     # cadence (job_health.last_success gap), NOT the is_running /
                     # heartbeat proxies that stay green while deadlocked.
