@@ -28,14 +28,15 @@ async def create(
     thread_id: str | None = None,
     origin_class: str | None = None,
     chat_id: str | None = None,
+    relay_voice_projection_state: str | None = None,
     commit: bool = True,
 ) -> str:
     await db.execute(
         """INSERT INTO cc_sessions
            (id, session_type, user_id, channel, model, effort, status,
             pid, started_at, last_activity_at, source_tag, metadata, thread_id,
-            origin_class, chat_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            origin_class, chat_id, relay_voice_projection_state)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             id,
             session_type,
@@ -52,6 +53,7 @@ async def create(
             thread_id,
             origin_class,
             chat_id,
+            relay_voice_projection_state,
         ),
     )
     if commit:

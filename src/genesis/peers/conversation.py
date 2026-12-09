@@ -22,6 +22,7 @@ from genesis.db.crud import cc_sessions, pending_outreach
 from genesis.db.peer_status import PENDING, VALID
 from genesis.peers import relay as owner_relay
 from genesis.peers import task_cursor
+from genesis.peers.protocol import OWNER_LIVE_VOICE, PEER_RECEIPT_TEXT_BYTES
 from genesis.util.execution_privacy import private_execution
 from genesis.util.inflight import inflight
 
@@ -94,7 +95,7 @@ def uuid_id(value):
         raise ConversationRefusal("validation_error", 400) from None
 
 
-def head(text, size=4096):
+def head(text, size=PEER_RECEIPT_TEXT_BYTES):
     """UTF-8 head with a visible omission marker inside the byte budget."""
     raw = text.encode("utf-8")
     if len(raw) <= size:
@@ -234,6 +235,10 @@ class ConversationService:
                     identity = replace(identity, peer=await authorize(db, identity, allow_shared=True))
                     mode = conversation_trust(identity.peer)
                     in_reply_to = incoming.options.get("inReplyTo")
+                    if "voiceProvenance" in incoming.options and (
+                        mode != "same_owner" or not await owner_relay.granted(db, identity.peer)
+                    ):
+                        raise ConversationRefusal("unauthorized", 403)
                     if mode == "conversation_shared" and (
                         incoming.options.get("profile") == "interact" or in_reply_to
                     ):
@@ -311,7 +316,10 @@ class ConversationService:
                 if conversation_trust(current) != conversation_trust(peer):
                     raise ConversationRefusal("state_conflict", 409)
                 # A shared external peer is never relayed, even if it holds the grant.
-                relay = not shared and await owner_relay.granted(db, peer)
+                relay = not shared and await owner_relay.granted(db, current)
+                marked_voice = "voiceProvenance" in options
+                if marked_voice and not relay:
+                    raise ConversationRefusal("unauthorized", 403)
                 row = await self._existing(db, sid, digest, identity, options.get("inReplyTo"))
                 if row is not None:
                     return row
@@ -376,6 +384,8 @@ class ConversationService:
                 if relay:
                     # Read at finalization: a relayed session that acted alerts the owner.
                     meta["owner_relay"] = True
+                if marked_voice:
+                    meta["voice_provenance"] = OWNER_LIVE_VOICE
                 if shared:
                     meta["owner_notice_id"] = str(uuid5(UUID(sid), "shared-peer-owner-notice"))
                     await pending_outreach.enqueue(
@@ -397,6 +407,7 @@ class ConversationService:
                     channel="agent",
                     origin_class="external_untrusted",
                     metadata=json.dumps(meta),
+                    relay_voice_projection_state="pending" if marked_voice else None,
                     started_at=now,
                     last_activity_at=now,
                     commit=False,

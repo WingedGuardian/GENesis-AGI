@@ -384,6 +384,8 @@ def _retrieval_to_dict(rr: Any) -> dict:
         # the relaxed/raw-KB re-retrieve can legitimately pull KB content.
         "collection": getattr(rr, "collection", "episodic_memory"),
         "source_pipeline": getattr(rr, "source_pipeline", None),
+        "source_session_id": getattr(rr, "source_session_id", None),
+        "relay_voice_peer": getattr(rr, "relay_voice_peer", None),
         # WS-3: carry the STORED origin so an external_untrusted EPISODIC item
         # (whose collection alone reads first-party) is still wrapped + counted
         # at the MCP return pass. Without this, a CRAG-augmented external

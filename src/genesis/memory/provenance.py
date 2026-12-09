@@ -81,6 +81,7 @@ _PLACEHOLDER_DOCS = {"", "manual"}
 ORIGIN_OWNER = "owner"
 ORIGIN_FIRST_PARTY = "first_party"
 ORIGIN_EXTERNAL_UNTRUSTED = "external_untrusted"
+RELAY_VOICE_SOURCE = "peer_live_voice"
 ORIGIN_CLASSES = frozenset({ORIGIN_OWNER, ORIGIN_FIRST_PARTY, ORIGIN_EXTERNAL_UNTRUSTED})
 # The only stored origins that are NEVER external — mirrors
 # ``immunity.is_blockable`` (owner/first_party → not blockable; every other
@@ -213,6 +214,7 @@ _EXTERNAL_PIPELINES = frozenset(
         "inbox",
         "web_search",
         "web_fetch",
+        RELAY_VOICE_SOURCE,
         # Surplus/recon intake crawlers — external-world intelligence pulled off
         # model registries, GitHub, the web, and email. Labelled by
         # surplus/intake.py::_PIPELINE_FOR_SOURCE (keep the two in lockstep).
@@ -737,6 +739,7 @@ def provenance_descriptor(
     source_pipeline: str | None = None,
     source_doc: str | None = None,
     origin_class: str | None = None,
+    relay_voice_peer: str | None = None,
 ) -> str:
     """One-line provenance label for a recalled item.
 
@@ -762,6 +765,8 @@ def provenance_descriptor(
     _origin_external = origin_class is not None and origin_class not in _SAFE_ORIGINS
     if not (_origin_external or is_external(collection)):
         return _FIRST_PARTY
+    if relay_voice_peer and origin_class == ORIGIN_EXTERNAL_UNTRUSTED:
+        return f"{_EXTERNAL} (owner via peer, via:{relay_voice_peer})"
     friendly = _match(_PIPELINE_FRIENDLY, source_pipeline, "external source")
     if source_doc and source_doc not in _PLACEHOLDER_DOCS:
         return f"{_EXTERNAL} (source: {friendly}, doc: {source_doc})"
@@ -799,6 +804,7 @@ def label_result_dicts(
             source_pipeline=sp,
             source_doc=d.get("source_doc") or d.get("source") or payload.get("source"),
             origin_class=d.get("origin_class") or payload.get("origin_class"),
+            relay_voice_peer=d.get("relay_voice_peer"),
         )
     return dicts
 

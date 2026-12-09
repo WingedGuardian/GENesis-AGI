@@ -4,6 +4,8 @@ All tables live in a single genesis.db with WAL mode.
 Schema is derived from docs/architecture/genesis-v3-autonomous-behavior-design.md.
 """
 
+from genesis.db.relay_voice_schema import RELAY_VOICE_PENDING_INDEX
+
 # ─── Table DDL ────────────────────────────────────────────────────────────────
 
 TABLES = {
@@ -570,7 +572,8 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             outcome_paged_at TEXT,
             -- tool_use_id of the last tool entry the lesson builder has judged
             -- (#4807); NULL = not judged yet, judge from the start.
-            lesson_built_through TEXT
+            lesson_built_through TEXT,
+            relay_voice_projection_state TEXT
         )
     """,
     "inbox_items": """
@@ -1433,7 +1436,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             assertion_provenance  TEXT,
             durability            TEXT,
             expires_at            TEXT,
-            preference_domain     TEXT
+            preference_domain     TEXT,
+            relay_voice_receipt_id TEXT,
+            relay_voice_peer       TEXT
         )
     """,
     "graduation_events": """
@@ -2873,6 +2878,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_status ON cc_sessions(status)",
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_user_ch ON cc_sessions(user_id, channel)",
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_activity ON cc_sessions(last_activity_at)",
+    RELAY_VOICE_PENDING_INDEX,
     # memory links
     "CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_id)",
     "CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id)",

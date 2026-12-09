@@ -13,6 +13,8 @@ from genesis.memory.graph import traverse as graph_traverse
 from genesis.memory.graph_telemetry import begin_tally, end_tally
 from genesis.memory.neighbour_labels import neighbour_labels
 from genesis.memory.provenance import (
+    ORIGIN_EXTERNAL_UNTRUSTED,
+    RELAY_VOICE_SOURCE,
     is_external,
     is_proactive_noise,
     label_result_dicts,
@@ -433,6 +435,7 @@ async def memory_recall(
                     source_pipeline=r.source_pipeline,
                     source_doc=r.source,
                     origin_class=r.origin_class,
+                    relay_voice_peer=r.relay_voice_peer,
                 ),
                 # Expanded neighbors are linkage-reached, not query-ranked —
                 # flag them so callers can weigh (and memory_expand them).
@@ -959,10 +962,15 @@ async def memory_expand(
     # SQLite value first. Best-effort (fail-open, gate posture).
     _no_origin = [str(p.id) for p in points if (p.payload or {}).get("origin_class") is None]
     _origin_fill: dict[str, str | None] = {}
+    attribution: dict[str, tuple[str, str]] = {}
+    from genesis.db.crud import memory as memory_crud
+
+    try:
+        attribution = await memory_crud.relay_voice_by_ids(memory_mod._db, [str(p.id) for p in points])
+    except Exception:
+        logger.debug("memory_expand relay voice attribution failed", exc_info=True)
     if _no_origin:
         try:
-            from genesis.db.crud import memory as memory_crud
-
             _origin_fill = await memory_crud.origin_class_by_ids(memory_mod._db, _no_origin)
         except Exception:
             logger.debug("memory_expand origin enrichment failed", exc_info=True)
@@ -973,7 +981,15 @@ async def memory_expand(
     try:
         for point in points:
             mid = str(point.id)
-            payload = point.payload or {}
+            payload = dict(point.payload or {})
+            relay_voice_peer = None
+            if mid in attribution:
+                receipt_id, relay_voice_peer = attribution[mid]
+                payload.update(
+                    origin_class=ORIGIN_EXTERNAL_UNTRUSTED,
+                    source_pipeline=RELAY_VOICE_SOURCE,
+                    source_session_id=receipt_id,
+                )
             if payload.get("origin_class") is None and _origin_fill.get(mid):
                 payload["origin_class"] = _origin_fill[mid]
             _collection = point_collection.get(mid, "episodic_memory")
@@ -1001,6 +1017,7 @@ async def memory_expand(
                     source_pipeline=payload.get("source_pipeline"),
                     source_doc=payload.get("source"),
                     origin_class=payload.get("origin_class"),
+                    relay_voice_peer=relay_voice_peer,
                 ),
             }
 

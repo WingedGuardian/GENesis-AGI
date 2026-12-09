@@ -1,0 +1,1 @@
+- The peer conversation receiver can remember a marked live voice turn as “owner via peer,” with a tag identifying the authenticated relay. Owner approval and rule confirmation still use their existing channels.
