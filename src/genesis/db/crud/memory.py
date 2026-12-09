@@ -12,6 +12,7 @@ import sqlite3  # noqa: F401 — used by search_ranked's FTS5 syntax-error backs
 
 import aiosqlite
 
+from genesis.db.credential_index import normalize_indexed_tags
 from genesis.db.crud._fts import fetch_fts
 from genesis.db.timeutil import canonical_iso
 
@@ -62,7 +63,7 @@ async def create(
     await db.execute(
         "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
         "VALUES (?, ?, ?, ?, ?)",
-        (memory_id, content, source_type, tags, collection),
+        (memory_id, content, source_type, normalize_indexed_tags(tags), collection),
     )
     await db.commit()
     return memory_id
@@ -82,7 +83,7 @@ async def upsert(
     await db.execute(
         "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
         "VALUES (?, ?, ?, ?, ?)",
-        (memory_id, content, source_type, tags, collection),
+        (memory_id, content, source_type, normalize_indexed_tags(tags), collection),
     )
     await db.commit()
     return memory_id

@@ -151,6 +151,33 @@ Easy-to-forget mechanisms:
   (`memory/corrective.py`), which runs inside those tools — so the internal
   runtime stack and the hermetic LongMemEval harness (both pass explicit
   `rerank` kwargs) are unaffected.
+- **Credential hold-out for memory ranking and grading.** Primary and
+  corrective reranking, corrective grading, and J-9 relevance judging hold
+  credentials locally. The check uses canonical unit or vector IDs, each
+  candidate's header and exact tags, and both normalized FTS tag indexes for
+  missing tags. The migration normalizes existing credential tags in the
+  indexed copies. Memory and knowledge writers normalize new index entries.
+  It matches stored credential values after collapsing whitespace, with
+  whole-token matching for values shorter than six characters. One indexed
+  reference snapshot invalidates the process cache on credential and held
+  value changes. The check covers the input and the final scrubbed text.
+  Missing values and partial values can escape value matching.
+  A bounded worker scrubs grades and rank inputs. Failed lookups, unavailable
+  or raising scrubbers, and unsafe queries suppress the request. A scrub
+  rejection for one document holds that document locally. Primary reranking
+  retains held slots in the fused order and applies one timebox to preparation
+  and the provider call after rate admission. Preparation expiry is a local
+  skip in the proactive trace. The admitted preparation keeps its database
+  checkout until the read completes.
+  Corrective recall grades within the first four slots and keeps earlier and
+  later held occurrences. If deduplication or its cap would drop one, it
+  returns the original results. Its web fallback uses the scrubbed query for
+  search and chunk rerank. It checks fetched chunks before sending because
+  the fetch chain can follow redirects. J-9 checks full available memory before
+  prompt truncation. An event with a query at the recording cap skips external
+  scoring, while the batch still runs its local usage pass. Query embeddings
+  use a separate path. Model qualification uses the exact request fingerprints
+  of its separately approved reference corpus.
 - **A credential reference's value and description are held out of its own
   indexes** (#2426). For `reference.credentials`, `ingest_knowledge_unit` (the
   one chokepoint every reference writer passes) indexes only the header (the

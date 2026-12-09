@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from genesis.db.crud import j9_eval
+from genesis.eval.j9_hooks import RECALL_QUERY_CAP
 from genesis.eval.scorers import judge_served_model
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 # semaphore just bounds in-flight coroutines (≈ response_latency/interval),
 # so going higher only queues on the rate-gate lock.
 _MAX_CONCURRENT_JUDGES = 4
+_RELEVANCE_DOCUMENT_CAP = 1000
 
 # Internal wall-clock budget for one batch run. Chosen to sit comfortably below
 # the surplus "running" reaper threshold (2h, surplus/queue.py:recover_stuck
@@ -151,12 +153,17 @@ class J9EvalBatchExecutor:
         scored = 0
         errors = 0
         deferred = 0
+        clipped_queries = 0
+        held_out = 0
+        check_failed = 0
         sem = asyncio.Semaphore(_MAX_CONCURRENT_JUDGES)
 
         async def _judge_and_store(
             index: int, event: dict, query: str, mid: str, rank: int,
         ) -> None:
-            nonlocal scored, errors, deferred
+            from genesis.memory.corrective import prepare_outbound
+
+            nonlocal scored, errors, deferred, clipped_queries, held_out, check_failed
             # Deadline check before acquiring a slot — past the budget, defer
             # the rest to the next (checkpointed) run rather than risk the
             # 2h reaper.
@@ -167,14 +174,33 @@ class J9EvalBatchExecutor:
                 if time.monotonic() > deadline:
                     deferred += 1
                     return
+                # The stored prefix cannot distinguish a complete query from
+                # a credential value cut in half at recording time.
+                if len(query) >= RECALL_QUERY_CAP:
+                    clipped_queries += 1
+                    return
                 content = await self._get_memory_content(mid)
                 if not content:
+                    return
+                outbound = await prepare_outbound(
+                    self._db, query, [{"memory_id": mid, "content": content}],
+                    query_cap=RECALL_QUERY_CAP, document_cap=_RELEVANCE_DOCUMENT_CAP,
+                )
+                if outbound is None:
+                    check_failed += 1
+                    return
+                query_out, (text,) = outbound
+                if text is None:
+                    held_out += 1
+                    return
+                if time.monotonic() > deadline:
+                    deferred += 1
                     return
                 # chain_offset rotates the judge provider chain per item so
                 # concurrent calls spread across providers (same pattern as
                 # knowledge.distillation).
                 relevance, rationale, model_used, served_model = await self._judge_relevance(
-                    query, content, chain_offset=index,
+                    query_out, text, chain_offset=index,
                 )
                 if relevance is not None:
                     await j9_eval.insert_event(
@@ -222,6 +248,8 @@ class J9EvalBatchExecutor:
         content = (
             f"J9 eval batch: scored {scored} memory-query pairs "
             f"({errors} errors, {len(already_judged)} already-judged skipped, "
+            f"{clipped_queries} capped-query skips, {held_out} held-out items, "
+            f"{check_failed} outbound-check skips, "
             f"{deferred} deferred to next run), {used_count} recall_used events"
             + (" [PARTIAL — resumes next run]" if partial else "")
         )
@@ -366,7 +394,7 @@ class J9EvalBatchExecutor:
         return used_count, cut_short
 
     async def _get_memory_content(self, memory_id: str) -> str | None:
-        """Fetch memory content from Qdrant payload or FTS5."""
+        """Fetch full available memory content from FTS5."""
         if self._db is None:
             return None
         try:
@@ -388,6 +416,8 @@ class J9EvalBatchExecutor:
 
         Returns (relevance_score, rationale_or_error, model_label, served_model).
         The label falls back to configured identity when served_model is absent.
+        The daily batch supplies checked text. The qualification runner supplies
+        fixtures from its separately approved reference corpus.
         ``chain_offset`` rotates the provider chain so concurrent callers
         spread across the judge chain's providers.
         """
@@ -395,8 +425,8 @@ class J9EvalBatchExecutor:
             return (None, "no router configured", "none", None)
 
         prompt = _RELEVANCE_PROMPT.format(
-            query=query[:500],
-            memory_content=memory_content[:1000],
+            query=query[:RECALL_QUERY_CAP],
+            memory_content=memory_content[:_RELEVANCE_DOCUMENT_CAP],
         )
         model_used = "router:judge"
         served_model = None

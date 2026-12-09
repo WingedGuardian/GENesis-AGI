@@ -34,6 +34,7 @@ import logging
 import math
 import re
 import time
+from collections import Counter
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,56 @@ def _norm(r: dict) -> dict:
 def _result_id(r: dict) -> str:
     """Best-effort stable identity for dedup across original + augmented dicts."""
     return _norm(r)["id"]
+
+
+async def prepare_outbound(
+    db: Any, query: str, items: list[dict], *,
+    query_cap: int | None = None, document_cap: int | None = None,
+) -> tuple[str, list[str | None]] | None:
+    """What of a grading or reranking request may leave the box.
+
+    Returns the scrubbed query and, per item, its scrubbed text or ``None`` when
+    the item is held out: a credential reference entry, text carrying a stored
+    credential value verbatim, or text the scrubber cannot process. ``None``
+    overall means send nothing: a credential read failed, the scrubber is not
+    loaded, or the query holds a stored value or cannot be scrubbed.
+    """
+    from genesis.memory.neighbour_labels import (
+        credential_flags,
+        stored_credential_values,
+    )
+    from genesis.memory.reranker import outbound_text, run_outbound_scrub
+
+    entries = []
+    for item in items:
+        normalized = _norm(item)
+        payload = item.get("payload")
+        entry = dict(payload) if isinstance(payload, dict) else {}
+        if "_ranking_tags" in item:
+            entry["tags"] = item["_ranking_tags"]
+        entry["content"] = normalized["content"]
+        entries.append((normalized["id"], entry))
+    try:
+        held = await credential_flags(db, entries)
+        values = await stored_credential_values(db)
+    except Exception:
+        logger.warning("Recall send skipped: credential lookup failed")
+        return None
+
+    def _scrub_all() -> tuple[str, list[str | None]] | None:
+        query_out, _ = outbound_text(query, values, limit=query_cap)
+        if query_out is None:
+            return None
+        return query_out, [
+            None if flag else outbound_text(payload["content"], values, limit=document_cap)[0]
+            for flag, (_, payload) in zip(held, entries, strict=True)
+        ]
+
+    try:
+        return await run_outbound_scrub(_scrub_all)
+    except Exception:
+        logger.warning("Recall send skipped: credential scrub failed")
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +282,7 @@ async def _grade_one(
 async def _grade_results(
     router: Any,
     query: str,
-    normalized: list[dict],
+    texts: list[str | None],
 ) -> list[float | None]:
     """Grade the top-N normalized results in parallel. Returns aligned grades.
 
@@ -244,9 +295,19 @@ async def _grade_results(
     template = rubric.prompt_template
 
     semaphore = asyncio.Semaphore(_GRADE_CONCURRENCY)
-    to_grade = normalized[:_GRADE_TOP_N]
+    to_grade = texts[:_GRADE_TOP_N]
+
+    async def _no_grade() -> None:
+        return None
+
+    # A held-out item (``None``) is not sent and simply not graded.
     grades = await asyncio.gather(
-        *(_grade_one(router, semaphore, query, item["content"], template) for item in to_grade),
+        *(
+            _grade_one(router, semaphore, query, text, template)
+            if text is not None
+            else _no_grade()
+            for text in to_grade
+        ),
         return_exceptions=True,
     )
     # gather(return_exceptions=True) can surface raised exceptions as objects;
@@ -284,7 +345,7 @@ def _bucket(grades: list[float | None]) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def _web_augment(query: str, *, rerank_enabled: bool = True) -> list[dict]:
+async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> list[dict]:
     """Search + fetch + web-strip refine into result-shaped dicts.
 
     ONLY called for ``path == "knowledge"``. Search the web, fetch the top 1-2
@@ -299,6 +360,12 @@ async def _web_augment(query: str, *, rerank_enabled: bool = True) -> list[dict]
     from genesis.memory.reranker import VoyageReranker
 
     out: list[dict] = []
+    # Grading and the two retries can outlive a credential rotation. Verify
+    # the exact query again before crossing into the separate web search.
+    checked_query = await prepare_outbound(db, query, [])
+    if checked_query is None or checked_query[0] != query:
+        logger.info("CRAG: web search skipped_holdout_check_failed")
+        return out
     try:
         search = await _impl_web_search(query, max_results=5)
     except Exception:
@@ -318,52 +385,59 @@ async def _web_augment(query: str, *, rerank_enabled: bool = True) -> list[dict]
     # Kill switch off (rerank_enabled=False) → never instantiate/call Voyage;
     # the leading-chunks fallback below covers it.
     reranker = VoyageReranker() if rerank_enabled else None
-    for url in urls:
-        try:
-            fetched = await _impl_web_fetch(url)
-        except Exception:
-            logger.debug("CRAG: web_fetch failed for %s", url, exc_info=True)
-            continue
-        text = (fetched or {}).get("content", "") or ""
-        if not text.strip():
-            continue
+    try:
+        for url in urls:
+            try:
+                fetched = await _impl_web_fetch(url)
+            except Exception:
+                logger.debug("CRAG: web_fetch failed for %s", url, exc_info=True)
+                continue
+            text = (fetched or {}).get("content", "") or ""
+            if not text.strip():
+                continue
 
-        # Chunk into paragraphs; rerank for query relevance; recompose.
-        chunks = [c.strip() for c in re.split(r"\n\s*\n", text) if c.strip()]
-        if not chunks:
-            continue
-        docs = [{"id": str(i), "text": c} for i, c in enumerate(chunks)]
-        snippet = ""
-        score = 0.0
-        try:
-            reranked = await reranker.rerank(query, docs, top_k=_WEB_TOP_CHUNKS) if reranker else []
-        except Exception:
+            # Chunk into paragraphs; rerank for query relevance; recompose.
+            chunks = [c.strip() for c in re.split(r"\n\s*\n", text) if c.strip()]
+            if not chunks:
+                continue
+            snippet = ""
+            score = 0.0
             reranked = []
-        if reranked:
-            by_id = {d["id"]: d["text"] for d in docs}
-            picked = [by_id[r["id"]] for r in reranked if r["id"] in by_id]
-            score = float(reranked[0].get("score", 0.0) or 0.0)
-        else:
-            # Reranker degraded — fall back to leading chunks.
-            picked = chunks[:_WEB_TOP_CHUNKS]
-        snippet = "\n\n".join(picked)[:_WEB_SNIPPET_MAX_CHARS]
-        if snippet.strip():
-            # Match the knowledge_recall result shape (unit_id/origin) so web
-            # candidates survive merge + don't KeyError downstream consumers.
-            out.append(
-                {
-                    "unit_id": url,
-                    "id": url,
-                    "content": snippet,
-                    "score": score,
-                    "origin": "web",
-                    "source_pipeline": "crag_web",
-                }
-            )
-
-    if reranker is not None:
-        with contextlib.suppress(Exception):
-            await reranker.close()
+            try:
+                # The generic fetch chain follows redirects and does not establish
+                # that the returned chunks qualify for the public-text exemption.
+                checked = await prepare_outbound(db, query, [{"content": c} for c in chunks]) if reranker else None
+                if checked is not None:
+                    docs = [{"id": str(i), "text": c} for i, c in enumerate(checked[1]) if c is not None]
+                    if docs:
+                        reranked = await reranker.rerank(query, docs, top_k=_WEB_TOP_CHUNKS)
+            except Exception:
+                reranked = []
+            if reranked:
+                by_id = {d["id"]: chunks[int(d["id"])] for d in docs}
+                picked = [by_id[r["id"]] for r in reranked if r["id"] in by_id]
+                score = float(reranked[0].get("score", 0.0) or 0.0)
+            else:
+                # Reranker degraded — fall back to leading chunks.
+                picked = chunks[:_WEB_TOP_CHUNKS]
+            snippet = "\n\n".join(picked)[:_WEB_SNIPPET_MAX_CHARS]
+            if snippet.strip():
+                # Match the knowledge_recall result shape (unit_id/origin) so web
+                # candidates survive merge + don't KeyError downstream consumers.
+                out.append(
+                    {
+                        "unit_id": url,
+                        "id": url,
+                        "content": snippet,
+                        "score": score,
+                        "origin": "web",
+                        "source_pipeline": "crag_web",
+                    }
+                )
+    finally:
+        if reranker is not None:
+            with contextlib.suppress(Exception):
+                await reranker.close()
     return out
 
 
@@ -399,15 +473,20 @@ async def _augment(
     kept: list[dict],
     retriever: Any,
     path: str,
+    db: Any = None,
+    web_query: str | None = None,
 ) -> list[dict]:
     """One conservative round of corrective augmentation.
 
     Relaxed re-retrieve via the RAW retriever, raw KB, optional web (knowledge
     path only), then merge with ``kept``, dedup, rerank, and trim to the
     original limit. Returns result-shaped dicts.
+
+    The web step sends ``web_query``, the query as it may leave the box (the
+    grader's scrubbed query); with none, the web step is skipped.
     """
     from genesis.memory.graph_expansion import reranker_enabled
-    from genesis.memory.reranker import VoyageReranker
+    from genesis.memory.reranker import VoyageReranker, merged_order
 
     # CRAG runs inside the memory_recall / knowledge_recall tool path, so it
     # honors the same reranker kill switch (config mode + GENESIS_MEMORY_RERANK_OFF)
@@ -436,16 +515,16 @@ async def _augment(
 
     # 2. Raw knowledge-base retrieve.
     try:
-        kb = await retriever.recall(query, source="knowledge", limit=_KB_LIMIT)
+        kb = await retriever.recall(query, source="knowledge", limit=_KB_LIMIT, rerank=rerank_on)
         candidates.extend(_retrieval_to_dict(rr) for rr in kb)
     except Exception:
         logger.debug("CRAG: raw KB re-retrieve failed", exc_info=True)
 
     # 3. Web fallback — knowledge path ONLY, never for memory.
-    if path == "knowledge":
+    if path == "knowledge" and web_query:
         try:
             web = await asyncio.wait_for(
-                _web_augment(query, rerank_enabled=rerank_on), timeout=_WEB_TIMEOUT_S
+                _web_augment(web_query, db=db, rerank_enabled=rerank_on), timeout=_WEB_TIMEOUT_S
             )
             candidates.extend(web)
         except TimeoutError:
@@ -465,22 +544,42 @@ async def _augment(
         deduped.append(c)
 
     # 5. Re-rank the merged set (degrade gracefully) and trim.
-    docs = []
-    for i, c in enumerate(deduped):
-        content = _norm(c)["content"]
-        if content:
-            docs.append({"id": str(i), "text": content})
-    if docs and rerank_on:
-        reranker = VoyageReranker()
-        try:
-            reranked = await reranker.rerank(query, docs, top_k=_ORIG_LIMIT)
-        except Exception:
-            reranked = []
-        finally:
-            with contextlib.suppress(Exception):
-                await reranker.close()
+    # Only what may leave the box is sent: a credential entry or text the
+    # scrubber cannot process is held out and keeps its place (merged_order);
+    # a failed check sends nothing and keeps this order.
+    with_content = [i for i, c in enumerate(deduped) if _norm(c)["content"]]
+    outbound = (
+        await prepare_outbound(db, query, [deduped[i] for i in with_content])
+        if with_content and rerank_on
+        else None
+    )
+    if with_content and rerank_on and outbound is None:
+        logger.info("CRAG: merged rerank skipped_holdout_check_failed")
+    if outbound is not None:
+        query_out, texts = outbound
+        held = {str(i) for i, t in zip(with_content, texts, strict=True) if t is None}
+        docs = [
+            {"id": str(i), "text": t}
+            for i, t in zip(with_content, texts, strict=True)
+            if t is not None
+        ]
+        if held:
+            logger.info("CRAG: merged rerank held %d of %d items", len(held), len(with_content))
+        if not docs:
+            logger.info("CRAG: merged rerank skipped_all_held_out")
+        reranked: list[dict] = []
+        if docs:
+            reranker = VoyageReranker()
+            try:
+                reranked = await reranker.rerank(query_out, docs, top_k=_ORIG_LIMIT)
+            except Exception:
+                reranked = []
+            finally:
+                with contextlib.suppress(Exception):
+                    await reranker.close()
         if reranked:
-            ordered = [deduped[int(r["id"])] for r in reranked if r["id"].isdigit()]
+            order = merged_order([str(i) for i in with_content], [r["id"] for r in reranked], held)
+            ordered = [deduped[int(i)] for i in order if i.isdigit()]
             if ordered:
                 return ordered[:_ORIG_LIMIT]
 
@@ -553,15 +652,23 @@ async def maybe_correct_recall(
         if pipeline_used == "auto_drift":
             return results
 
-        normalized = [_norm(r) for r in results]
+        if not results:
+            await _log(
+                db=db,
+                recall_event_id=recall_event_id,
+                bucket="skipped",
+                grades=[],
+                action_taken="skipped_no_results",
+                result_count_before=0,
+                result_count_after=0,
+                latency_ms=_ms(),
+            )
+            return results
 
         # Latency pre-gate: a confidently-high top score is treated as Correct
-        # WITHOUT grading. (Empty recall has no top score → falls through to
-        # grading as a candidate "Incorrect".)
-        if normalized:
-            top_score = max(n["score"] for n in normalized)
-            if top_score >= _SKIP_GRADE_ABOVE:
-                return results
+        # without grading.
+        if max(_norm(r)["score"] for r in results) >= _SKIP_GRADE_ABOVE:
+            return results
 
         # Resolve the router; without it we cannot grade → return original.
         active_router = router if router is not None else _resolve_router()
@@ -579,8 +686,37 @@ async def maybe_correct_recall(
             return results
 
         # Grade the top-N. If grading can't run at all, keep original.
+        outbound = await prepare_outbound(db, query, results)
+        if outbound is None:
+            await _log(
+                db=db,
+                recall_event_id=recall_event_id,
+                bucket="skipped",
+                grades=[],
+                action_taken="skipped_holdout_check_failed",
+                result_count_before=len(results),
+                result_count_after=len(results),
+                latency_ms=_ms(),
+            )
+            return results
+        query_out, texts = outbound
+        held_count = sum(text is None for text in texts)
+        if held_count:
+            logger.info("CRAG: held %d of %d original items", held_count, len(results))
+        if texts and all(text is None for text in texts[:_GRADE_TOP_N]):
+            await _log(
+                db=db,
+                recall_event_id=recall_event_id,
+                bucket="skipped",
+                grades=[None] * min(len(texts), _GRADE_TOP_N),
+                action_taken="skipped_all_held_out",
+                result_count_before=len(results),
+                result_count_after=len(results),
+                latency_ms=_ms(),
+            )
+            return results
         try:
-            grades = await _grade_results(active_router, query, normalized)
+            grades = await _grade_results(active_router, query_out, texts)
         except Exception:
             logger.debug("CRAG: grading failed", exc_info=True)
             return results
@@ -641,29 +777,39 @@ async def maybe_correct_recall(
 
         # bucket == "Incorrect" → ACT: one round of corrective augmentation.
         # Keep any items that DID grade relevant (usually none for Incorrect).
+        # A held-out item was never graded (``None`` text): keep it, as the
+        # Correct bucket does, so holding it out never drops it.
+        held_idx = {i for i, t in enumerate(texts) if t is None}
         kept_relevant: list[dict] = [
-            results[i]
-            for i, g in enumerate(grades)
-            if g is not None and g >= _RELEVANT and i < len(results)
+            r for i, r in enumerate(results)
+            if i in held_idx or (i < len(grades) and grades[i] is not None and grades[i] >= _RELEVANT)
         ]
         try:
             corrected = await _augment(
+                db=db,
                 query=query,
                 kept=kept_relevant,
                 retriever=retriever,
                 path=path,
+                web_query=query_out,
             )
         except Exception:
             logger.debug("CRAG: augmentation failed", exc_info=True)
             corrected = results
 
+        held_occurrences = Counter(id(results[i]) for i in held_idx)
+        if held_occurrences - Counter(map(id, corrected)):
+            corrected = results
+            action = "skipped_held_occurrence_lost"
+        else:
+            action = "augment"
         out = corrected if corrected else results
         await _log(
             db=db,
             recall_event_id=recall_event_id,
             bucket=bucket,
             grades=grades,
-            action_taken="augment",
+            action_taken=action,
             result_count_before=len(results),
             result_count_after=len(out),
             latency_ms=_ms(),

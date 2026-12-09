@@ -21,6 +21,39 @@ from genesis.memory.corrective import (
     maybe_correct_recall,
 )
 
+
+@pytest.fixture(autouse=True)
+def _no_credential_rows(monkeypatch):
+    """This file's fake db cannot answer the credential lookup that reranking and
+    grading make before sending text (a failed lookup sends nothing); none of its
+    candidates is a credential entry. tests/test_memory/test_rerank_holdout.py
+    covers the lookup itself."""
+
+    from genesis.memory import neighbour_labels
+
+    real = neighbour_labels.credential_ids_among
+
+    class _NoRows:
+        async def execute_fetchall(self, *_a, **_k):
+            return []
+
+    async def _no_rows(_db, ids, payloads=None):  # the payload check still runs
+        return await real(_NoRows(), ids, payloads)
+
+    monkeypatch.setattr(neighbour_labels, "credential_ids_among", _no_rows)
+    real_flags = neighbour_labels.credential_flags
+
+    async def _no_flags(_db, entries):
+        return await real_flags(_NoRows(), entries)
+
+    monkeypatch.setattr(neighbour_labels, "credential_flags", _no_flags)
+
+    async def _no_values(_db):  # no stored credential value to match
+        return frozenset()
+
+    monkeypatch.setattr(neighbour_labels, "stored_credential_values", _no_values)
+
+
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
@@ -360,8 +393,8 @@ async def test_kill_switch_suppresses_crag_rerank(retriever, monkeypatch):
             router=router,
         )
 
-    # The relaxed re-retrieve (first recall call) carried rerank=False.
-    assert retriever.recall.await_args_list[0].kwargs.get("rerank") is False
+    assert len(retriever.recall.await_args_list) == 2
+    assert all(call.kwargs.get("rerank") is False for call in retriever.recall.await_args_list)
     # Voyage was never called through the corrective merge-rerank.
     mock_reranker.rerank.assert_not_called()
     # Augmentation still works (dedup/trim), just without reranking.

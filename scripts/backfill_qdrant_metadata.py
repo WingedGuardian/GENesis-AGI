@@ -25,6 +25,7 @@ SRC_DIR = REPO_DIR / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from genesis.db.credential_index import normalize_indexed_tags, tag_values  # noqa: E402
 from genesis.env import genesis_db_path, qdrant_url  # noqa: E402
 
 QDRANT_URL = qdrant_url()
@@ -118,7 +119,7 @@ def main(dry_run: bool = False) -> None:
         if not payload.get("tags"):
             # Try FTS5 first
             fts_tag_str = fts_tags.get(pid, "")
-            updates["tags"] = fts_tag_str.split() if fts_tag_str else []
+            updates["tags"] = list(tag_values(fts_tag_str) or ())
         if "source_type" not in payload:
             updates["source_type"] = "memory"
 
@@ -147,7 +148,7 @@ def main(dry_run: bool = False) -> None:
         if not qdrant_tags:
             continue
 
-        tag_str = " ".join(str(t) for t in qdrant_tags)
+        tag_str = qdrant_tags if isinstance(qdrant_tags, str) else " ".join(str(t) for t in qdrant_tags)
         try:
             # Update FTS5 — delete + reinsert (FTS5 doesn't support UPDATE)
             row = db.execute(
@@ -159,7 +160,7 @@ def main(dry_run: bool = False) -> None:
                 db.execute(
                     "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
                     "VALUES (?, ?, ?, ?, ?)",
-                    (pid, row["content"], row["source_type"], tag_str, row["collection"]),
+                    (pid, row["content"], row["source_type"], normalize_indexed_tags(tag_str), row["collection"]),
                 )
                 synced += 1
         except Exception as exc:

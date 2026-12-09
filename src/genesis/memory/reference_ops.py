@@ -148,7 +148,8 @@ def parse_reference_body(body: str | None) -> dict[str, str]:
 # DETAIL_PLACEHOLDER, the SECRET_PLACEHOLDER value line and one Tags line built
 # from the masked tags_json: the chokepoint builds that body, and no caller
 # text after the header is ever indexed (owner ruling 9f9d0b53). The value and the description go to ONE ``reference_secrets`` row
-# (``value``, ``detail``), a table no recall path reads. In the other indexed
+# (``value``, ``detail``). The ranking egress check reads only the value to detect
+# copies in outbound candidates and queries. In the other indexed
 # fields (identifier, tags, authority, provenance) every span of the value is
 # MASKED with ``HELD_MASK`` (``mask_value_spans``) and the write goes on: no
 # capture is refused or degraded to keep a secret out of the index (owner
@@ -419,6 +420,12 @@ async def resolve_value(db: aiosqlite.Connection, row: dict) -> str | None:
     edit can produce: logged as an error, never guessed at.
     """
     return (await reveal_reference(db, row))[0]
+
+
+def credential_snapshot_value(body: str | None, held: str | None) -> str | None:
+    """Resolve a canonical credential body and held value from the same SQL row."""
+    inline = parse_reference_body(body)["value"]
+    return held if inline == SECRET_PLACEHOLDER else inline
 
 
 async def reveal_reference(db: aiosqlite.Connection, row: dict) -> tuple[str | None, str]:

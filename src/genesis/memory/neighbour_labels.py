@@ -13,11 +13,14 @@ decide which ids MAY be labelled, :func:`labels_from_plan` reads their text.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from genesis.db.credential_index import CREDENTIAL_WHERE, contains_credential_tag, tag_values
 from genesis.memory.provenance import is_garbage
 from genesis.security.sanitizer import strip_boundary_markers
 
@@ -27,6 +30,10 @@ logger = logging.getLogger(__name__)
 # a few-word label.
 _LABEL_DROP = str.maketrans("", "", "[](){}<>#*`")
 _LABEL_CHUNK = 500  # bound parameters per IN (...), under SQLite's 999
+_CREDENTIAL_ROW_SQL = (
+    f"SELECT qdrant_id FROM knowledge_units WHERE {CREDENTIAL_WHERE} AND qdrant_id IN ({{marks}})",  # noqa: S608 - static predicate
+    f"SELECT id FROM knowledge_units WHERE {CREDENTIAL_WHERE} AND id IN ({{marks}})",  # noqa: S608 - static predicate
+)
 
 
 def label_text(content: str | None, *, max_words: int, max_chars: int = 80) -> str | None:
@@ -76,19 +83,8 @@ def _reads_as_credential(payload: dict, domain: str) -> bool:
     folded = "".join(c for c in unicodedata.normalize("NFKC", opening).casefold() if c.isalnum())
     if "".join(c for c in domain if c.isalnum()) in folded[:60]:
         return True
-    tags = payload.get("tags")
-    if tags is None:
-        return False
-    if isinstance(tags, str):
-        try:
-            tags = json.loads(tags)
-        except (ValueError, RecursionError):
-            tags = [tags]
-        if isinstance(tags, str):
-            tags = [tags]
-    if not isinstance(tags, (list, tuple, set, frozenset)):
-        return True  # a shape nobody writes: do not guess, show no label
-    return any(str(t).strip().lower() in (domain, "credentials") for t in tags)
+    tags = tag_values(payload.get("tags"))
+    return tags is None or contains_credential_tag(tags)
 
 
 async def _ids_where(db, sql: str, ids: list[str], *params) -> set[str]:
@@ -99,6 +95,96 @@ async def _ids_where(db, sql: str, ids: list[str], *params) -> set[str]:
         rows = await db.execute_fetchall(sql.format(marks=marks), (*params, *chunk))
         found.update(r[0] for r in rows)
     return found
+
+
+async def credential_ids_among(db, ids, payloads: dict | None = None) -> set[str]:
+    """Return credential IDs from a batch containing one payload per ID."""
+    entries = [(mid, (payloads or {}).get(mid) or {}) for mid in dict.fromkeys(str(i) for i in ids if i)]
+    return {mid for (mid, _), held in zip(entries, await credential_flags(db, entries), strict=True) if held}
+
+
+async def credential_flags(db, entries: list[tuple[str, dict]]) -> list[bool]:
+    """Check canonical IDs, then each occurrence's own text and tags.
+
+    The stored-tag fallback only applies where an occurrence has no tags.
+    Failed lookups raise so callers can suppress the entire outbound request.
+    """
+    from genesis.db.crud.knowledge import CREDENTIAL_DOMAIN
+
+    ids = list(dict.fromkeys(mid for mid, _ in entries if mid))
+    found = set()
+    for sql in _CREDENTIAL_ROW_SQL:
+        found |= await _ids_where(db, sql, ids, CREDENTIAL_DOMAIN)
+    held = [mid in found or _reads_as_credential(payload, CREDENTIAL_DOMAIN) for mid, payload in entries]
+    needs_tags = [bool(mid and not flag and not tag_values(payload.get("tags")))
+                  for (mid, payload), flag in zip(entries, held, strict=True)]
+    untagged = {mid for (mid, _), needed in zip(entries, needs_tags, strict=True) if needed}
+    if untagged:
+        rows = await db.execute_fetchall(
+            "SELECT memory_fts.memory_id, memory_fts.tags, ku.id FROM memory_fts "
+            "LEFT JOIN knowledge_units ku ON ku.qdrant_id = memory_fts.memory_id "
+            "WHERE memory_fts MATCH 'tags:credentials' "
+            "UNION ALL "
+            "SELECT ku.qdrant_id, knowledge_fts.tags, knowledge_fts.unit_id FROM knowledge_fts "
+            "LEFT JOIN knowledge_units ku ON ku.id = knowledge_fts.unit_id "
+            "WHERE knowledge_fts MATCH 'tags:credentials'"
+        )
+        tagged = {
+            stored_id for mid, tags, unit_id in rows for stored_id in (mid, unit_id)
+            if stored_id in untagged and contains_credential_tag(tag_values(tags) or ())
+        }
+        held = [
+            flag or (needed and mid in tagged)
+            for (mid, _), flag, needed in zip(entries, held, needs_tags, strict=True)
+        ]
+    return held
+
+
+_VALUE_ROWS_SQL = (
+    "SELECT ku.id, ku.secret_ref, ku.body, secret.id, secret.value FROM knowledge_units ku "  # noqa: S608 - static predicate
+    "LEFT JOIN reference_secrets secret ON secret.id = ku.secret_ref "
+    f"WHERE {CREDENTIAL_WHERE} ORDER BY ku.id"
+)
+_VALUE_SHORT = 6
+_values_cache: tuple[bytes, frozenset[str]] | None = None
+
+
+async def stored_credential_values(db) -> frozenset[str]:
+    """Resolve and cache values from one credential and held-secret snapshot."""
+    from genesis.db.crud.knowledge import CREDENTIAL_DOMAIN
+    from genesis.memory.reference_ops import credential_snapshot_value
+
+    global _values_cache  # noqa: PLW0603
+    cursor = await db.execute(_VALUE_ROWS_SQL, (CREDENTIAL_DOMAIN,))
+    try:
+        rows = [tuple(row) for row in await cursor.fetchall()]
+    finally:
+        await cursor.close()
+    key = hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode()).digest()
+    if _values_cache is not None and _values_cache[0] == key:
+        return _values_cache[1]
+    values = frozenset(
+        normalized
+        for _, _, body, _, held in rows
+        if (value := credential_snapshot_value(body, held))
+        if (normalized := " ".join(value.split()))
+    )
+    _values_cache = key, values
+    return values
+
+
+def carries_value(text: str | None, values: frozenset[str]) -> bool:
+    """Match full values with equivalent whitespace and token bounds for short values."""
+    if not text or not values:
+        return False
+    normalized = " ".join(text.split())
+    for raw in values:
+        value = " ".join(raw.split())
+        if len(value) >= _VALUE_SHORT and value in normalized:
+            return True
+        if 0 < len(value) < _VALUE_SHORT and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", normalized):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -127,14 +213,7 @@ async def label_plan(db, ids, *, include_hidden: bool) -> LabelPlan | None:
     from genesis.memory.graphstore import invalid_memory_ids_among
 
     try:
-        credentials = await _ids_where(
-            db,
-            # `params` bind before the ids, so the domain test comes first.
-            "SELECT qdrant_id FROM knowledge_units WHERE lower(trim(domain)) = ? "
-            "AND lower(trim(project_type)) = 'reference' AND qdrant_id IN ({marks})",
-            ids,
-            CREDENTIAL_DOMAIN,
-        )
+        credentials = await _ids_where(db, _CREDENTIAL_ROW_SQL[0], ids, CREDENTIAL_DOMAIN)
         stored_origin = await memory_crud.origin_class_by_ids(db, ids)
     except Exception:
         logger.warning("neighbour labels withheld: credential/origin lookup failed", exc_info=True)

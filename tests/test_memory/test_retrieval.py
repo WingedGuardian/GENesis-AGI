@@ -8,6 +8,33 @@ import pytest
 
 from genesis.memory.retrieval import HybridRetriever, _rrf_fuse
 
+
+@pytest.fixture(autouse=True)
+def _no_credential_rows(monkeypatch):
+    """This file's fake db cannot answer the credential lookup that reranking and
+    grading make before sending text (a failed lookup sends nothing); none of its
+    candidates is a credential entry. tests/test_memory/test_rerank_holdout.py
+    covers the lookup itself."""
+
+    from genesis.memory import neighbour_labels
+
+    real = neighbour_labels.credential_ids_among
+
+    class _NoRows:
+        async def execute_fetchall(self, *_a, **_k):
+            return []
+
+    async def _no_rows(_db, ids, payloads=None):  # the payload check still runs
+        return await real(_NoRows(), ids, payloads)
+
+    monkeypatch.setattr(neighbour_labels, "credential_ids_among", _no_rows)
+
+    async def _no_values(_db):  # no stored credential value to match
+        return frozenset()
+
+    monkeypatch.setattr(neighbour_labels, "stored_credential_values", _no_values)
+
+
 # --- RRF unit tests ---
 
 
@@ -966,7 +993,7 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
         await asyncio.sleep(5)
         return [{"id": "mem-2"}]
 
-    reranker.rerank = _slow_rerank
+    reranker.rerank = AsyncMock(side_effect=_slow_rerank)
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
@@ -987,7 +1014,7 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
         "test query",
         limit=5,
         rerank=True,
-        rerank_timeout_s=0.05,
+        rerank_timeout_s=0.15,
         stats=stats,
     )
 
@@ -995,7 +1022,10 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     assert [r.memory_id for r in results] == ["mem-1", "mem-2"]
     assert stats["rerank_executed"] is False
     assert stats["rerank_timed_out"] is True
-    assert stats["rerank_ms"] >= 50.0
+    reranker.rerank.assert_awaited_once()
+    # This metric times the provider stage. Preparation consumed part of the
+    # absolute timebox before the call started.
+    assert stats["rerank_ms"] > 0
 
 
 @pytest.mark.asyncio

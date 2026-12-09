@@ -12,13 +12,14 @@ from typing import NamedTuple
 
 import aiosqlite
 
+from genesis.db.credential_index import CREDENTIAL_DOMAIN as CREDENTIAL_DOMAIN
+from genesis.db.credential_index import normalize_indexed_tags
 from genesis.db.crud._fts import fetch_fts
 
 # #2426: a credential reference's value is held out of knowledge_units.body
 # (memory/reference_ops.split_secret, run by ingest_knowledge_unit). These are
 # the shared contract; reference_ops imports them from here so the db layer
 # never imports memory/.
-CREDENTIAL_DOMAIN = "reference.credentials"
 SECRET_PLACEHOLDER = "[held in the reference secret store; read it with reference_lookup]"  # noqa: S105 - a marker, not a secret
 #: Where a credential body's free-text description stood. The description is
 #: held out WITH the value, in the same reference_secrets row (``detail``):
@@ -547,7 +548,7 @@ async def insert(
         """INSERT INTO knowledge_fts
            (unit_id, concept, body, tags, domain, project_type)
            VALUES (?, ?, ?, ?, ?, ?)""",
-        (unit_id, concept, body, tags or "", domain, project_type),
+        (unit_id, concept, body, normalize_indexed_tags(tags) or "", domain, project_type),
     )
 
     if _commit:
@@ -941,7 +942,7 @@ async def upsert(
         """INSERT INTO knowledge_fts
            (unit_id, concept, body, tags, domain, project_type)
            VALUES (?, ?, ?, ?, ?, ?)""",
-        (actual_id, concept, body, tags or "", domain, project_type),
+        (actual_id, concept, body, normalize_indexed_tags(tags) or "", domain, project_type),
     )
 
     if _commit:

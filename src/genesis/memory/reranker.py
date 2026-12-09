@@ -10,16 +10,92 @@ returns an empty list and the caller keeps original RRF scores.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
+from collections.abc import Callable
+from contextlib import suppress
+from weakref import WeakValueDictionary
 
 import httpx
+
+from genesis.db.physical_work import PhysicalWork
 
 logger = logging.getLogger(__name__)
 
 _VOYAGE_RERANK_URL = "https://api.voyageai.com/v1/rerank"
 _DEFAULT_MODEL = "rerank-2.5"
+_scrub_slots: WeakValueDictionary = WeakValueDictionary()
+
+
+class ScrubberUnavailable(Exception):
+    """The credential scrubber could not be loaded: nothing may be sent."""
+
+
+def outbound_text(text: str, values: frozenset[str], *, limit: int | None = None) -> tuple[str | None, bool]:
+    """Return scrubbed text, and whether a stored value caused a hold."""
+    from genesis.memory.neighbour_labels import carries_value
+    from genesis.transcript_analytics import scrub
+
+    if carries_value(text, values):
+        return None, True
+    if not scrub.available():
+        raise ScrubberUnavailable
+    cleaned, failed = scrub.scrub_text(text)
+    if failed or cleaned is None:
+        return None, False
+    # Redacting an unrelated field can reserialize structured text and turn an
+    # escaped value into literal text. Check the actual outbound representation.
+    if carries_value(cleaned, values):
+        return None, True
+    wire = cleaned[:limit]
+    if len(wire) != len(cleaned) and carries_value(wire, values):
+        return None, True
+    return wire, False
+
+
+async def run_outbound_scrub[T](scrub: Callable[[], T]) -> T:
+    """Bound pure scrub work through physical completion, including timeouts."""
+    loop = asyncio.get_running_loop()
+    slots = _scrub_slots.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(4)
+        _scrub_slots[loop] = slots
+    await slots.acquire()
+    work = PhysicalWork(scrub, (), {})
+    # Keep admission if submission raises after starting the physical work.
+    with suppress(Exception):
+        work.submit()
+    result = asyncio.create_task(work.result())
+
+    def release(done: asyncio.Future) -> None:
+        slots.release()
+        if not done.cancelled():
+            done.exception()  # the request may have timed out
+
+    result.add_done_callback(release)
+    return await asyncio.shield(result)
+
+
+def merged_order(candidates: list[str], reranked: list[str], held: set[str]) -> list[str]:
+    """The rank order after a rerank that some candidates were held out of.
+
+    Walks *candidates* in their original order: a held-out id stays where it
+    is, every other slot takes the next id the reranker returned. Once those
+    run out, only held-out ids continue; a sent candidate the reranker did not
+    return is dropped, as it always was. With nothing held out the result is
+    exactly *reranked*.
+    """
+    queue = [r for r in reranked if r not in held]
+    out: list[str] = []
+    for cid in candidates:
+        if cid in held:
+            out.append(cid)
+        elif queue:
+            out.append(queue.pop(0))
+    out.extend(queue)  # a returned id outside *candidates*: keep it, as before
+    return out
 
 
 class VoyageReranker:
@@ -91,6 +167,13 @@ class VoyageReranker:
             )
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                return []
+            results = [
+                {"id": id_by_index[item["index"]], "score": item["relevance_score"]}
+                for item in data["data"]
+                if item["index"] in id_by_index
+            ]
         except httpx.HTTPStatusError as e:
             logger.warning(
                 "Voyage rerank HTTP %d — degrading to RRF order",
@@ -105,17 +188,11 @@ class VoyageReranker:
             return []
 
         latency_ms = (time.monotonic() - t0) * 1000
-        usage = data.get("usage", {})
         logger.debug(
-            "Voyage rerank: %d docs → %d results in %.0fms (%d tokens)",
+            "Voyage rerank: %d docs → %d results in %.0fms",
             len(documents),
-            len(data.get("data", [])),
+            len(results),
             latency_ms,
-            usage.get("total_tokens", 0),
         )
 
-        return [
-            {"id": id_by_index[item["index"]], "score": item["relevance_score"]}
-            for item in data.get("data", [])
-            if item["index"] in id_by_index
-        ]
+        return results

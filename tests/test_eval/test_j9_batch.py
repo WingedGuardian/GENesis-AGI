@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from genesis.db.crud import j9_eval
+from genesis.db.crud import j9_eval, pending_embeddings
 from genesis.eval.j9_batch import J9EvalBatchExecutor
+from genesis.eval.j9_hooks import RECALL_QUERY_CAP, emit_recall_fired
+from genesis.memory.knowledge_ingest import ingest_knowledge_unit
 
 
 class _FakeRouter:
@@ -22,11 +25,13 @@ class _FakeRouter:
     def __init__(self, relevance: float = 0.9) -> None:
         self.calls = 0
         self.chain_offsets: list[int] = []
+        self.prompts: list[str] = []
         self._relevance = relevance
 
     async def route_call(self, call_site_id, messages, *, chain_offset=0, **kwargs):
         self.calls += 1
         self.chain_offsets.append(chain_offset)
+        self.prompts.append(messages[0]["content"])
         return SimpleNamespace(
             success=True,
             provider_used="fake",
@@ -84,6 +89,61 @@ async def test_judges_all_memories_happy_path(db):
     assert result.success
     assert router.calls == 3  # one judge call per memory
     assert await _relevance_pairs(db) == {(eid, "m1"), (eid, "m2"), (eid, "m3")}
+
+
+async def test_clipped_query_and_full_held_memory_skip_only_external_judging(db):
+    planted = "fake-lab-fob-7342wm"
+    store = SimpleNamespace(
+        store=AsyncMock(return_value="fob-vector"),
+        delete=AsyncMock(),
+        _embeddings=SimpleNamespace(model_name="fixture-model"),
+    )
+    await ingest_knowledge_unit(
+        db=db, store=store,
+        content=f"[reference.credentials] lab fob\n\nValue: {planted}",
+        project="reference", domain="reference.credentials", concept="fake fob",
+    )
+    short_value = "nzx"
+    await ingest_knowledge_unit(
+        db=db, store=store,
+        content=f"[reference.credentials] short fixture\n\nValue: {short_value}",
+        project="reference", domain="reference.credentials", concept="short fixture",
+    )
+    eligible = await _seed_recall(
+        db, query="Where is the common phrase?", memory_ids=["held", "ok", "clip-edge"],
+    )
+    hidden = ("ordinary notes " * 80) + planted
+    await db.execute("UPDATE memory_fts SET content = ? WHERE memory_id = 'held'", (hidden,))
+    await db.execute(
+        "UPDATE memory_fts SET content = ? WHERE memory_id = 'clip-edge'",
+        ("x" * 996 + " " + short_value + "Z",),
+    )
+    local_text = "local usage phrase continues"
+    await db.execute("INSERT INTO memory_fts (memory_id, content) VALUES ('local', ?)", (local_text,))
+    await pending_embeddings.create(
+        db, id="local-queue", memory_id="local", content=local_text,
+        collection="episodic_memory", memory_type="episodic", created_at="2026-12-08T12:00:00+00:00",
+        source_session_id="fixture",
+    )
+    await pending_embeddings.mark_embedded(db, "local-queue", embedded_at="2026-12-08T12:00:00+00:00")
+    clipped = await emit_recall_fired(
+        db, query="x" * (RECALL_QUERY_CAP - 3) + planted, memory_ids=["local"],
+        result_count=1, top_scores=[0.5], latency_ms=5, source="test", session_id="fixture",
+    )
+
+    router = _FakeRouter()
+    result = await J9EvalBatchExecutor(db=db, router=router).execute(_task())
+    assert result.success
+    assert "1 capped-query skips" in result.content
+    assert "2 held-out items" in result.content
+    assert len(router.prompts) == 1
+    assert planted not in router.prompts[0]
+    event, = await j9_eval.get_events(db, dimension="memory", event_type="recall_relevance")
+    assert event["metrics"]["recall_event_id"] == eligible
+    assert event["metrics"]["rank"] == 2
+    usage, = await j9_eval.get_events(db, dimension="memory", event_type="recall_used")
+    assert usage["metrics"]["recall_event_id"] == clipped
+    assert usage["metrics"]["used"] is True
 
 
 @pytest.mark.parametrize("has_served_model", [False, True])
