@@ -8474,8 +8474,12 @@ _HOOK_SURFACE_FILES = (
             "scripts/review_deadline.py",  # aggregate hook timeout arithmetic
             "scripts/external_review.py",  # autonomous review-request boundary
             "scripts/premise_gate.py",  # issue premise rule issue_premise_gate imports
+            "scripts/issue_labels.py",  # required-label rule issue_premise_gate imports
+            "config/issue_labels.yaml",  # the label file that rule reads
             "scripts/delivery_marker.py",  # marker parser + select the delivery row imports
             ".claude/settings.json",  # hook wiring (inline blob + matchers)
+            ".codex/config.toml",
+            "scripts/codex_shared_guards.py",
             # scripts/-root hooks wired via .claude/hooks/genesis-hook (which
             # resolves bare names as scripts/<name>); scripts/hooks/* wirings are
             # covered by the prefix above.

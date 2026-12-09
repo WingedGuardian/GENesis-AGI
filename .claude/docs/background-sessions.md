@@ -347,7 +347,7 @@ Background sessions have strict memory isolation:
 
 ## Key Parameters
 
-- **`timeout_minutes`** — default 15, max 60. Use 60 for long research tasks.
+- **`timeout_minutes`** — default 120, max 240.
   The clock runs the entire time, including during rate limit waits.
 - **`model` / `effort`** — default Sonnet/High. Haiku for cheap bulk tasks.
 - **`profile`** — see table above. Choose the minimum profile that covers the task.
@@ -390,7 +390,7 @@ Failure modes:
 direct_session_run(
     prompt="...",
     profile="research",      # observe | interact | research
-    timeout_minutes=60,      # 15 default, up to 60 for long research
+    timeout_minutes=120,     # 120 default, up to 240
     model="sonnet",          # sonnet | opus | haiku | fable
     effort="high",
 )

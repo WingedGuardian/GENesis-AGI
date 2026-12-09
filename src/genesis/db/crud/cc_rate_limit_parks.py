@@ -25,6 +25,66 @@ import aiosqlite
 _OPEN = ("parked", "resuming")
 
 
+# A park's retry is the direct_session_queue row _redispatch enqueued for it,
+# whose caller_context is "rate_limit_resume:<park id>" (the prefix is
+# cc.rate_limit_park._RESUME_PREFIX). A retry may run as long as
+# direct_session_run allows (4 h), so a claim's age alone cannot tell a live
+# retry from one lost to a crash. It is LIVE while its queue row waits
+# (pending/claimed), or, once dispatched:
+# - with the runner's in-process session ids (the resume engine passes them):
+#   while its session is among them. That set holds a run from spawn, through
+#   any wait for a runner slot, to after delivery and the park's close, and is
+#   empty after a restart, so it is exact both ways.
+# - without them (a caller with no runner, the campaign runner): while its
+#   session is 'active' within its timeout plus 30 min of dispatch, or
+#   completed under 30 min ago (delivery runs before the park is closed). A run
+#   still waiting for a slot past that window can read as dead here, so this
+#   form only ever decides to wait or abandon, never to re-run work.
+# A payload that is not valid JSON never matches (CASE guards json_extract,
+# which would otherwise fail the whole statement).
+_RETRY_ROW = """
+    SELECT 1 FROM direct_session_queue q
+    LEFT JOIN cc_sessions s ON s.id = q.session_id
+    WHERE CASE WHEN json_valid(q.payload_json)
+               THEN json_extract(q.payload_json, '$.caller_context') END
+          = 'rate_limit_resume:' || {park}
+      AND (q.status IN ('pending', 'claimed') OR {dispatched})"""
+_DISPATCHED_IN_PROCESS = (
+    "(q.status = 'dispatched' AND q.session_id IN (SELECT value FROM json_each(?)))"
+)
+# The fallback when 7200 s is assumed for a payload with no timeout_s is the
+# conservative side: _redispatch would run such a retry with 3600 s.
+_DISPATCHED_BY_TIME = """(
+           (q.status = 'dispatched' AND s.status = 'active'
+            AND (julianday('now') - julianday(q.dispatched_at)) * 86400.0
+                < COALESCE(CASE WHEN json_valid(q.payload_json)
+                                THEN json_extract(q.payload_json, '$.timeout_s') END,
+                           7200) + 1800)
+           OR (q.status = 'dispatched' AND s.status = 'completed'
+               AND (julianday('now') - julianday(s.completed_at)) * 86400.0 < 1800))"""
+
+
+def _live_retry(park: str, live_session_ids) -> tuple[str, tuple]:
+    """(EXISTS clause, its parameters) for a park's live retry.
+
+    *live_session_ids* may be a zero-argument callable; it is read here, with no
+    await before the caller's one statement. Read earlier, a retry dispatched in
+    between would show 'dispatched' with an id the snapshot lacks and read as
+    dead. Read here it cannot: every caller shares one aiosqlite connection,
+    which runs statements in order, and the runner holds a session's id before
+    mark_dispatched is submitted.
+    """
+    if callable(live_session_ids):
+        try:
+            live_session_ids = live_session_ids()
+        except Exception:
+            live_session_ids = None
+    if live_session_ids is None:
+        return f"EXISTS ({_RETRY_ROW.format(park=park, dispatched=_DISPATCHED_BY_TIME)})", ()
+    clause = _RETRY_ROW.format(park=park, dispatched=_DISPATCHED_IN_PROCESS)
+    return f"EXISTS ({clause})", (json.dumps(sorted(live_session_ids)),)
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -188,24 +248,39 @@ async def recover_stale_resuming(
     db: aiosqlite.Connection,
     *,
     max_age_s: int = 7200,
+    live_session_ids=None,
 ) -> int:
     """Reclaim parks stuck in 'resuming' longer than max_age_s (retry lost to a
     crash/restart between claim and outcome) back to 'parked' for another try.
 
-    max_age_s defaults to 2h — comfortably longer than a direct_session timeout
-    (1h) so an in-flight resume is never yanked out from under a live retry.
+    A park whose retry is still live (see _live_retry) is never reclaimed,
+    however old its claim: a retry can run up to 4 h, and reclaiming it would
+    queue a second copy of the same work beside the running one. Pass the
+    runner's ``live_session_ids`` (or a callable returning them) for an exact
+    answer.
     """
+    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cutoff = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
     now = _now()
     cursor = await db.execute(
         """UPDATE cc_rate_limit_parks
            SET status = 'parked', claimed_at = NULL, updated_at = ?
            WHERE status = 'resuming'
-             AND (claimed_at IS NULL OR claimed_at < ?)""",
-        (now, cutoff),
+             AND (claimed_at IS NULL OR claimed_at < ?)
+             AND NOT """
+        + live_sql,
+        (now, cutoff, *live_params),
     )
     await db.commit()
     return cursor.rowcount
+
+
+async def has_live_retry(db: aiosqlite.Connection, park_id: str, live_session_ids=None) -> bool:
+    """Is a retry of *park_id* still waiting to run, running or delivering?"""
+    live_sql, live_params = _live_retry("?", live_session_ids)
+    cursor = await db.execute("SELECT " + live_sql, (park_id, *live_params))
+    row = await cursor.fetchone()
+    return bool(row and row[0])
 
 
 async def mark_terminal(db: aiosqlite.Connection, park_id: str, status: str) -> None:

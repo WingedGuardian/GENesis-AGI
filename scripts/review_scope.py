@@ -956,6 +956,9 @@ _LANE_CRITICAL_CONFIG_PATHS = frozenset(
         # planned advisory defect corpus run against the merge gate's test rungs.
         "config/mutation_gate.json",
         "config/gate_defects.json",
+        # Axes and values of the required issue labels: the filing hook blocks on
+        # them and the premise-gate Action labels by them.
+        "config/issue_labels.yaml",
         # ── approval gates ───────────────────────────────────────────────────
         # `manual_approval_required`; the gate's `.py` side is critical through
         # `_LANE_CRITICAL_TRUST_BASENAMES`.

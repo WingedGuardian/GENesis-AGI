@@ -307,6 +307,34 @@ async def test_retire_and_restore_noop_on_wrong_state(raw):
     assert len(await lr.history(raw, rule_id)) == 2
 
 
+async def test_consolidation_restore_never_revives_owner_blocked_text(raw):
+    """Consolidation retires A, a capture adds B with the same text, the owner
+    retires B: the text is blocked, so restoring A must not bring it back."""
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    b = await _add(raw, session_id="s2", locator="20")
+    assert b and b != a
+    assert await lr.retire(raw, b, by="owner", reason="wrong")
+    assert not await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert (await lr.get(raw, a))["status"] == "retired"
+    assert await lr.list_active(raw, "global") == []
+
+
+async def test_consolidation_restore_never_makes_text_active_twice(raw):
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    b = await _add(raw, session_id="s2", locator="20")
+    assert not await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert [r["id"] for r in await lr.list_active(raw, "global")] == [b]
+
+
+async def test_consolidation_restore_applies_when_the_text_is_free(raw):
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    assert await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert (await lr.get(raw, a))["status"] == "active"
+
+
 async def test_owner_retire_takes_over_a_consolidation_retire(raw):
     rule_id = await _add(raw)
     await lr.retire(raw, rule_id, by="consolidate", reason="redundant", expected_version=1)

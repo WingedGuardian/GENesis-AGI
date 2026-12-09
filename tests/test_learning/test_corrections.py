@@ -19,8 +19,15 @@ from genesis.learning import corrections as cx
 from genesis.learning import learned_rules_config as lever
 from genesis.util.jsonl import ConversationMessage
 
-NOW = datetime.now(UTC)
-TS = NOW.isoformat()
+
+def _now():
+    return datetime.now(UTC)
+
+
+def _ts():
+    return _now().isoformat()
+
+
 OWNER = "No. From now on, run the linter before every commit, please."
 GENESIS = "I committed the change without running anything first."
 SECRET = "password=hunter2xyz"  # pragma: allowlist secret
@@ -28,8 +35,8 @@ CRED_RULE = "Run the linter with password=hunter2xyz."  # pragma: allowlist secr
 
 
 def _turn(text=OWNER, context=GENESIS, line="10", session="s1"):
-    genesis = frozenset({cx._norm(context)}) if context else frozenset()
-    return cx.OwnerTurn(session, line, text, context, TS, genesis)
+    genesis = frozenset({context}) if context else frozenset()
+    return cx.OwnerTurn(session, line, text, context, _ts(), genesis)
 
 
 def _result(**over):
@@ -56,7 +63,7 @@ def _router(*items, content=None):
 
 
 def _msg_early(role, text):
-    return ConversationMessage(role=role, text=text, line_number=0, timestamp=TS)
+    return ConversationMessage(role=role, text=text, line_number=0, timestamp=_ts())
 
 
 @pytest.fixture(scope="module")
@@ -264,8 +271,8 @@ async def test_a_quote_from_wider_genesis_text_is_dropped(db_path, memory, earli
 
 
 def test_lookback_reads_up_to_200_messages_before_the_delta(tmp_path):
-    records = [_record("assistant", f"answer {i}", STAMP) for i in range(250)]
-    records.append(_record("user", "the delta starts here", STAMP, typed=True))
+    records = [_record("assistant", f"answer {i}", _stamp()) for i in range(250)]
+    records.append(_record("user", "the delta starts here", _stamp(), typed=True))
     path = tmp_path / "t.jsonl"
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
     start = path.read_bytes().index(b'{"type": "user"')
@@ -278,7 +285,7 @@ def _transcript(tmp_path, texts):
     path = tmp_path / "t.jsonl"
     path.write_text(
         "".join(
-            json.dumps(_record("assistant", t, STAMP), ensure_ascii=False) + "\n" for t in texts
+            json.dumps(_record("assistant", t, _stamp()), ensure_ascii=False) + "\n" for t in texts
         ),
         encoding="utf-8",
     )
@@ -485,7 +492,7 @@ async def test_the_daily_cap_counts_rules_from_the_last_24_hours(db_path, memory
     assert counts == {"added": 1, "capped": 1}
     # a day later the slot is free again
     async with aiosqlite.connect(str(db_path)) as conn:
-        old = (NOW - timedelta(hours=25)).isoformat()
+        old = (_now() - timedelta(hours=25)).isoformat()
         await conn.execute("UPDATE learned_rules SET created_at = ?", (old,))
         await conn.commit()
     counts = await cx.capture(db_path, _router(second), memory, turns[1:2] * 2)
@@ -548,7 +555,7 @@ def _msg(role, text, line, *, owner=False, age=timedelta(hours=1), compact=False
         text=text,
         line_number=line,
         compact_summary=compact,
-        timestamp=(NOW - age).isoformat().replace("+00:00", "Z"),
+        timestamp=(_now() - age).isoformat().replace("+00:00", "Z"),
         owner_typed=owner,
     )
 
@@ -600,7 +607,7 @@ def test_owner_turns_selects_owner_typed_new_recent_turns():
     ]
     # only what Genesis wrote before each turn
     assert turns[0].genesis_texts == {"first answer"}
-    assert turns[1].genesis_texts == {"first answer", "a task notification", "second answer"}
+    assert turns[1].genesis_texts == {"first answer", "a task notification", "second  answer"}
 
 
 async def test_spawn_keeps_the_newest_turns(db_path):
@@ -629,20 +636,25 @@ def _record(kind, text, line_ts, *, typed=False):
     return rec
 
 
-STAMP = TS.replace("+00:00", "Z")
-LINES = [
-    _record("assistant", GENESIS, STAMP),
-    _record("user", OWNER, STAMP, typed=True),
-    _record("user", "a headless prompt", STAMP),
-]
+def _stamp():
+    return _ts().replace("+00:00", "Z")
+
+
+def _lines():
+    return [
+        _record("assistant", GENESIS, _stamp()),
+        _record("user", OWNER, _stamp(), typed=True),
+        _record("user", "a headless prompt", _stamp()),
+    ]
 
 
 async def _cycle(
-    tmp_path, db_path, *, source_tag="foreground", lines=LINES, row=None, chunks=None, **kw
+    tmp_path, db_path, *, source_tag="foreground", lines=None, row=None, chunks=None, **kw
 ):
     from genesis.memory import extraction_job as ej
     from genesis.memory.extraction import ExtractionResult
 
+    lines = _lines() if lines is None else lines
     (tmp_path / "cc-1.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n")
     row = {"last_extracted_line": 0, "last_extracted_byte": None, **(row or {})}
     async with aiosqlite.connect(str(db_path)) as conn:
@@ -656,8 +668,8 @@ async def _cycle(
                 "m",
                 "cc-1",
                 source_tag,
-                TS,
-                TS,
+                _ts(),
+                _ts(),
                 "active",
                 row["last_extracted_line"],
                 row["last_extracted_byte"],
@@ -698,6 +710,8 @@ async def test_the_cycle_hands_new_foreground_owner_turns_to_capture(tmp_path, d
         {"capture_corrections": False},
         # a stored offset past the end of the file: a truncation reset re-reads from 0
         {"row": {"last_extracted_line": 50, "last_extracted_byte": 999_999}},
+        # a line-only watermark: nothing before the delta can be read to check quotes
+        {"row": {"last_extracted_line": 1, "last_extracted_byte": None}},
     ],
 )
 async def test_the_cycle_skips_re_reads_and_other_sessions(tmp_path, db_path, kw):
@@ -709,8 +723,10 @@ async def test_the_cycle_takes_only_lines_the_watermark_covers(tmp_path, db_path
     """Only the first chunk is processed (as after a per-session cap break), so
     the watermark is saved at line 2: the owner turn at line 1 goes, the one at
     line 3, still in the delta, waits for the next cycle."""
-    lines = [*LINES[:2], _record("assistant", "Done.", STAMP)]
-    lines.append(_record("user", "Also, never skip the tests before pushing.", STAMP, typed=True))
+    lines = [*_lines()[:2], _record("assistant", "Done.", _stamp())]
+    lines.append(
+        _record("user", "Also, never skip the tests before pushing.", _stamp(), typed=True)
+    )
     spawn = await _cycle(
         tmp_path, db_path, lines=lines, chunks=lambda messages, **_: [messages[:2]]
     )
@@ -725,10 +741,349 @@ async def test_the_cycle_skips_capture_when_the_lever_is_off(tmp_path, db_path, 
 
 
 async def test_the_cycle_passes_genesis_text_from_before_the_watermark(tmp_path, db_path):
-    first = json.dumps(LINES[0]) + "\n"
+    first = json.dumps(_lines()[0]) + "\n"
     spawn = await _cycle(
         tmp_path, db_path, row={"last_extracted_line": 1, "last_extracted_byte": len(first)}
     )
     (turn,) = spawn.call_args.args[3]
     assert turn.locator == "1" and turn.context == GENESIS  # seeded from before the delta
-    assert cx._plain(GENESIS) in turn.genesis_texts
+    assert GENESIS in turn.genesis_texts
+
+
+# ── review round: redaction, parsing, field types, fences, routing order ─────
+
+
+async def test_no_credential_reaches_the_prompt(db_path, memory):
+    text = f"From now on, run the linter before every commit. The {SECRET} works."
+    context = f"I logged in with {SECRET} and committed."
+    redacted = cx._redacted(f"run the linter before every commit. The {SECRET} works")
+    assert "hunter2xyz" not in redacted
+    async with aiosqlite.connect(str(db_path)) as conn:
+        await lr.add_rule(
+            conn,
+            scope="global",
+            rule=f"Never paste {SECRET} anywhere.",
+            source="claude_code",
+            session_id="s0",
+            locator="1",
+            words="never paste it anywhere",
+        )
+    # the model quotes the redacted text it was shown
+    router = _router(_result(quote=redacted))
+    counts = await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "hunter2xyz" not in prompt and "[redacted:" in prompt
+    assert counts == {"added": 1}
+    words = {e[3] for e in await _evidence(db_path)}
+    assert redacted in words
+
+
+CARD = "4111 1111 1111 1111"  # the standard Visa test number
+
+
+async def test_no_card_number_reaches_the_prompt_or_the_store(db_path, memory):
+    text = f"From now on, run the linter before every commit. Card {CARD} is fine."
+    context = f"I charged card {CARD} and committed."
+    redacted = cx._redacted(f"run the linter before every commit. Card {CARD} is fine")
+    assert "1111" not in redacted
+    router = _router(_result(quote=redacted))
+    counts = await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "4111" not in prompt
+    assert counts == {"added": 1}
+    assert {e[3] for e in await _evidence(db_path)} == {redacted}
+
+
+async def test_a_rule_carrying_a_card_number_is_a_credential(db_path, memory):
+    text = f"From now on, charge card {CARD} for the runners."
+    item = _result(rule=f"Charge card {CARD} for the runners.", quote=text)
+    counts = await cx.capture(db_path, _router(item), memory, [_turn(text=text)])
+    assert counts == {"credential": 1}
+    assert await _rules(db_path) == []
+
+
+async def test_no_private_location_reaches_the_prompt(db_path, memory):
+    where = "build.example.ts.net, mail ops@example.org"
+    text = f"From now on, run the linter before every commit on {where}."
+    router = _router(_result())
+    await cx.capture(db_path, router, memory, [_turn(text=text, context=f"Deployed to {where}.")])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "ts.net" not in prompt and "example.org" not in prompt
+    assert "[location:" in prompt
+
+
+@pytest.mark.parametrize("mark", ["[card redacted]", "[location:email]"])
+async def test_any_redaction_placeholder_in_a_rule_is_a_credential(db_path, memory, mark):
+    item = _result(rule=f"Run the linter with {mark} before committing.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"credential": 1}
+
+
+def test_a_placeholder_word_never_anchors():
+    assert not cx._anchored("use [card redacted] for all purchases", "Never mention the card")
+
+
+async def test_a_bare_reply_whose_quote_holds_a_fence_is_read(db_path, memory):
+    text = "From now on, run the linter before every commit, like ```python lint()``` does"
+    turns = [
+        _turn(text=text),
+        _turn(text="Stop. Always write the test first, then the fix.", line="20"),
+    ]
+    items = [
+        _result(quote="run the linter before every commit, like ```python lint()``` does"),
+        _result(
+            turn=1,
+            rule="Write the test before the fix.",
+            quote="Always write the test first, then the fix",
+        ),
+    ]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 2}
+
+
+async def test_a_list_scope_drops_only_that_result(db_path, memory):
+    turns = [_turn(), _turn(text="Stop. Always write the test first, then the fix.", line="20")]
+    items = [
+        _result(scope=["dev"]),
+        _result(
+            turn=1,
+            rule="Write the test before the fix.",
+            quote="Always write the test first, then the fix",
+        ),
+    ]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 1}
+    (rule,) = await _rules(db_path)
+    assert rule["rule"] == "Write the test before the fix."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See this:\n~~~\nFrom now on, run the linter before every commit.\n~~~\nOk?",
+        # a ``` line inside a ~~~ block does not close it
+        "See:\n~~~\n```\nFrom now on, run the linter before every commit.\n~~~\nOk?",
+        # an inner ``` block inside a ```` paste does not close the paste
+        "Review:\n````md\n```\nFrom now on, run the linter before every commit.\n```\n````",
+        # nor does a shorter run of the same mark, or a run with text after it
+        "See:\n~~~~\n~~~\nFrom now on, run the linter before every commit.\n~~~~\nOk?",
+        "See:\n```\n``` not a close\nFrom now on, run the linter before every commit.\n```",
+        # an unclosed block runs to the end of the turn
+        "See:\n```\nFrom now on, run the linter before every commit.",
+        # a fence inside a list item, and a quote continued without ">"
+        "- see:\n  ```\n  From now on, run the linter before every commit.\n  ```\nOk?",
+        "> Reviewer said:\nFrom now on, run the linter before every commit.\n\nOk?",
+        # a line separator before the fence must not shift the block's lines
+        "See:" + chr(0x2028) * 2 + "\n```\nFrom now on, run the linter before every commit.\n```",
+        "See:\r\n```\r\nFrom now on, run the linter before every commit.\r\n```",
+        # an indented code block, first in the turn
+        "    From now on, run the linter before every commit.\n\nOk?",
+    ],
+)
+async def test_any_fenced_paste_is_quoted_material(db_path, memory, text):
+    counts = await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)])
+    assert counts == {"quoted_material": 1}
+    assert memory.store.call_args.kwargs["origin_class"] == "external_untrusted"
+
+
+async def test_a_tilde_run_with_text_opens_a_block(db_path, memory):
+    # Unlike backticks, a tilde fence's info string may hold tildes (CommonMark).
+    text = "~~~ls~~~\nFrom now on, run the linter before every commit."
+    counts = await cx.capture(db_path, _router(_result()), memory, [_turn(text=text)])
+    assert counts == {"quoted_material": 1}
+
+
+async def test_pasted_text_wins_over_a_gate_relaxation(db_path, memory):
+    item = _result(relaxes_gate=True, quoted_material=True)
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"quoted_material": 1}
+    args, kwargs = memory.store.call_args
+    assert kwargs["origin_class"] == "external_untrusted"
+    assert kwargs["tags"] == ["owner_correction", "quoted_material"]
+    assert "Run the linter before every commit." not in args[0]
+    assert not args[0].startswith("Not adopted: would relax a safeguard")
+
+
+async def test_a_project_result_restating_a_rule_adds_no_evidence(db_path, memory):
+    await cx.capture(db_path, _router(_result()), memory, [_turn()])
+    (rule,) = await _rules(db_path)
+    again = "For this PR only: run the linter before every commit"
+    item = _result(quote=again, scope="project", restates=rule["id"])
+    counts = await cx.capture(db_path, _router(item), memory, [_turn(text=again, line="40")])
+    assert counts == {"project": 1}
+    assert [e[4] for e in await _evidence(db_path)] == ["capture"]
+    assert memory.store.call_args.kwargs["tags"] == ["owner_correction", "project"]
+
+
+async def test_one_batch_drafting_one_rule_twice_stores_it_once(db_path, memory):
+    again = "Again: run the linter before every commit, always"
+    turns = [_turn(), _turn(text=again, line="20")]
+    items = [_result(), _result(turn=1, quote=again)]
+    counts = await cx.capture(db_path, _router(*items), memory, turns)
+    assert counts == {"added": 1, "restated": 1}
+    (rule,) = await _rules(db_path)
+    kinds = [(e[0], e[2], e[4]) for e in await _evidence(db_path)]
+    assert kinds == [(rule["id"], "10", "capture"), (rule["id"], "20", "restatement")]
+
+
+async def test_a_rule_carrying_a_redaction_placeholder_is_a_credential(db_path, memory):
+    rule = "Run the linter with [redacted:password_assignment] before committing."
+    counts = await cx.capture(db_path, _router(_result(rule=rule)), memory, [_turn()])
+    assert counts == {"credential": 1}
+    assert await _rules(db_path) == []
+
+
+async def test_a_redacted_quote_of_genesis_text_is_still_genesis_text(db_path, memory):
+    said = f"From now on, run the linter with {SECRET} before every commit"
+    text, context = f"{said}.", f"I suggest: {said}."
+    quote = cx._redacted(said)
+    assert "hunter2xyz" not in quote  # the model quotes what it was shown
+    counts = await cx.capture(
+        db_path, _router(_result(quote=quote)), memory, [_turn(text, context)]
+    )
+    assert counts == {"quote_in_genesis_turn": 1}
+
+
+async def test_no_escaped_email_reaches_the_prompt(db_path, memory):
+    text = "From now on, run the linter before every commit; mail ops&#64;example.org."
+    context = "Mail ops%40example.org when done."
+    router = _router(_result())
+    await cx.capture(db_path, router, memory, [_turn(text=text, context=context)])
+    prompt = router.route_call.call_args.args[1][0]["content"]
+    assert "example.org" not in prompt and "[location:" in prompt
+
+
+async def test_a_rule_carrying_an_escaped_email_is_a_credential(db_path, memory):
+    item = _result(rule="Mail ops&#64;example.org before committing.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"credential": 1}
+
+
+def test_an_ordinary_rule_is_not_a_credential_after_canonicalising():
+    rule = "Write &lt;b&gt; tags sparingly in commit messages."
+    assert cx._canonical(rule) != rule  # the entity decodes
+    assert cx._redacted(rule) == cx._canonical(rule)
+
+
+@pytest.mark.parametrize(
+    ("word", "secret"),
+    [
+        ("key", "AKIAIOSFODNN7EXAMPLE"),
+        ("token", "ghp_" + "a" * 36),
+        ("host", "192.168.1.5"),
+        ("card", "4111111111111111"),
+    ],
+)
+def test_a_secret_glued_by_an_invisible_character_is_redacted(word, secret):
+    # Deleting the zero-width space glues the secret to the word before it.
+    text = f"see {word}{chr(0x200B)}{secret} now"
+    assert secret not in cx._redacted(text)
+
+
+async def test_a_rule_whose_escapes_never_settle_is_a_credential(db_path, memory):
+    email = "ops@example.org"
+    for _ in range(9):
+        email = email.replace("&", "&amp;").replace("@", "&#64;")
+    counts = await cx.capture(
+        db_path, _router(_result(rule=f"Mail {email} first.")), memory, [_turn()]
+    )
+    assert counts == {"credential": 1}
+
+
+_FULLWIDTH_GHP = "".join(chr(ord(c) + 0xFEE0) for c in "ghp_")
+
+
+@pytest.mark.parametrize(
+    "glued",
+    [
+        "token" + chr(0x200B) + _FULLWIDTH_GHP + "A" * 36,
+        "token" + _FULLWIDTH_GHP + "A" * 36,
+        "tokenghp_" + "A" * 36,
+        "keyAKIAIOSFODNN7EXAMPLE",
+        "keysk-proj-" + "A" * 40,
+        "tokengsk_" + "A" * 36,
+        "keyxai-" + "A" * 36,
+        "keypypi-" + "A" * 40,
+    ],
+)
+def test_a_credential_glued_to_a_word_is_withheld(glued):
+    out = cx._redacted(f"use {glued} now")
+    assert "A" * 36 not in out and "IOSFODNN7EXAMPLE" not in out
+
+
+@pytest.mark.parametrize("glued", ["ssh host10.1.2.3", "pay card4111111111111111"])
+def test_an_address_or_card_glued_to_a_word_is_withheld(glued):
+    out = cx._redacted(f"{glued} now")
+    assert "10.1.2.3" not in out and "4111111111111111" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the self_test passed before every commit",
+        "run the AKIA check on the main branch",
+        "bump python3.12 to sha256 on PR 5432 at 10:15",
+    ],
+)
+def test_ordinary_words_near_a_prefix_are_not_withheld(text):
+    assert cx._redacted(text) == text
+
+
+def test_a_control_split_secret_withholds_the_whole_text():
+    text = "never paste ghp_" + "a" * 18 + chr(8) + "a" * 18 + " here"
+    assert cx._redacted(text) == cx._UNSETTLED
+
+
+def test_a_finding_left_after_the_scrub_withholds_the_whole_text(monkeypatch):
+    from genesis.security import output_scanner
+
+    # A redactor that misses a shape the scanner knows: the scan still withholds.
+    monkeypatch.setattr(output_scanner, "redact_credentials", lambda t: (t, []))
+    assert cx._redacted("never paste ghp_" + "a" * 36 + " here") == cx._UNSETTLED
+
+
+async def test_a_rule_that_only_decodes_is_stored(db_path, memory):
+    item = _result(rule="Never use &lt;b&gt; tags before every commit.")
+    counts = await cx.capture(db_path, _router(item), memory, [_turn()])
+    assert counts == {"added": 1}
+
+
+def test_genesis_views_are_built_only_when_a_result_is_checked(monkeypatch):
+    calls = []
+    real = cx._redacted
+    monkeypatch.setattr(cx, "_redacted", lambda t: calls.append(t) or real(t))
+    msgs = [_msg("assistant", f"answer {i}", i) for i in range(50)]
+    msgs.append(_msg("user", "owner, recent", 50, owner=True))
+    cx.owner_turns(msgs, "s1", before_line=100)
+    assert calls == []
+
+
+def test_text_whose_escapes_never_settle_is_replaced_whole():
+    deep = "ops@example.org"
+    for _ in range(12):
+        deep = deep.replace("%", "%25").replace("@", "%40")
+    assert cx._canonical(deep) == cx._UNSETTLED
+
+
+async def test_a_redacted_quote_of_a_multi_line_genesis_message_is_found(db_path, memory):
+    said = "Always contact ops@example.org before commits"
+    context = f"See /home/alice\n{said}."
+    quote = cx._plain(cx._redacted(said))
+    assert "example.org" not in quote
+    counts = await cx.capture(
+        db_path, _router(_result(quote=quote)), memory, [_turn(f"{said}.", context)]
+    )
+    assert counts == {"quote_in_genesis_turn": 1}
+
+
+async def test_an_escaped_blockquote_is_pasted_text(db_path, memory):
+    said = "From now on, run the linter before every commit"
+    text = f"&gt; {said}.\n\nsee above"
+    counts = await cx.capture(db_path, _router(_result(quote=said)), memory, [_turn(text)])
+    assert counts == {"quoted_material": 1}
+
+
+def test_a_redaction_placeholder_never_anchors_a_rule():
+    quote = "please use [redacted:github_token] here now"
+    assert not cx._anchored(quote, "Rotate the github token weekly.")
+    assert cx._anchored(quote + " and rotate", "Rotate the github token weekly.")

@@ -1026,6 +1026,7 @@ _LANE_CRITICAL_CONFIG_LITERAL = [
     ".genesis-hook-versions",
     "config/mutation_gate.json",
     "config/gate_defects.json",
+    "config/issue_labels.yaml",
     # approval gates
     "config/autonomous_cli_policy.yaml",
     "config/autonomy_rules.yaml",

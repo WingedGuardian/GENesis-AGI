@@ -808,10 +808,14 @@ async def run_extraction_cycle(
                 )
             # Only lines the saved watermark covers (a cap break leaves the rest
             # for the next cycle), and never a truncation reset's re-read.
+            # A line-only watermark (no byte offset) leaves no way to read the
+            # Genesis text before this delta, so the quote check could not run:
+            # skip the turns rather than learn unchecked. The next cycle has a byte.
             if (
                 capture_corrections
                 and session.get("source_tag") == "foreground"
                 and not delta.truncated_reset
+                and (start_byte or not last_line)
             ):
                 try:
                     earlier = []

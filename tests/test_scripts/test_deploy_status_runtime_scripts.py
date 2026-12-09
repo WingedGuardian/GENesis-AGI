@@ -686,6 +686,7 @@ _FRESH = (
     "scripts/slot_exec.sh",
     "scripts/hooks/plan_doc.py",
     "scripts/hooks/plan_premise_gate.py",
+    "scripts/issue_labels.py",
     "scripts/lib/live_checkout.py",
     "scripts/lib/managed_units.py",
     "scripts/lib/update_state_guard.py",

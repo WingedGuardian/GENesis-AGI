@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import json
 import logging
@@ -68,6 +69,19 @@ _DEPTH_CALL_SITE = {
 _DOWNGRADE_RETRY_BACKOFF_S = 30
 
 _DEFAULT_PROMPT_DIR = Path(__file__).resolve().parent.parent.parent / "identity"
+
+
+# Session rows a reflection run has opened (see _rows_end_on_raise). None
+# outside a run, so a row created elsewhere is never tracked here.
+_OPEN_ROWS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "reflection_open_rows", default=None
+)
+
+
+def _track_row(session_id: str) -> None:
+    rows = _OPEN_ROWS.get()
+    if rows is not None:
+        rows.append(session_id)
 
 
 def _reflection_lockdown_kwargs(mcp_profile: str) -> dict:
@@ -281,14 +295,15 @@ class CCReflectionBridge:
             # creation until this returns: the corpus recording, routing and
             # delivery after the Claude run are lost to a restart too
             # (genesis.util.inflight). An API-only reflection registers nothing.
-            result = await self._reflect_inner(
-                depth,
-                tick,
-                db=db,
-                escalation_source=escalation_source,
-                skip_approval=skip_approval,
-                inflight_units=units,
-            )
+            async with self._rows_end_on_raise():
+                result = await self._reflect_inner(
+                    depth,
+                    tick,
+                    db=db,
+                    escalation_source=escalation_source,
+                    skip_approval=skip_approval,
+                    inflight_units=units,
+                )
             with contextlib.suppress(Exception):
                 span.set_attr("success", result.success)
             return result
@@ -405,6 +420,7 @@ class CCReflectionBridge:
                     dispatch_mode="cli",
                 )
                 session_id = sess["id"]
+                _track_row(session_id)
                 _set_obs_session(session_id)
                 if inflight_units is not None:
                     inflight_units.enter_context(
@@ -651,7 +667,8 @@ class CCReflectionBridge:
         """Run weekly self-assessment via CC background session (registered as
         in-flight work for the whole call; genesis.util.inflight)."""
         with inflight("reflection", "weekly_assessment"):
-            return await self._run_weekly_assessment(db)
+            async with self._rows_end_on_raise():
+                return await self._run_weekly_assessment(db)
 
     async def _run_weekly_assessment(self, db) -> ReflectionResult:
         throttle_result = await self._check_throttle(priority=3, work_type="weekly_assessment")
@@ -675,6 +692,7 @@ class CCReflectionBridge:
                 source_tag="weekly_assessment",
                 skill_tags=["self-assessment"],
             )
+            _track_row(sess["id"])
             _set_obs_session(sess["id"])
         except Exception:
             logger.exception("Failed to create assessment session")
@@ -750,7 +768,8 @@ class CCReflectionBridge:
         """Run weekly quality calibration via CC background session (registered
         as in-flight work for the whole call; genesis.util.inflight)."""
         with inflight("reflection", "quality_calibration"):
-            return await self._run_quality_calibration(db)
+            async with self._rows_end_on_raise():
+                return await self._run_quality_calibration(db)
 
     async def _run_quality_calibration(self, db) -> ReflectionResult:
         throttle_result = await self._check_throttle(priority=3, work_type="quality_calibration")
@@ -774,6 +793,7 @@ class CCReflectionBridge:
                 source_tag="quality_calibration",
                 skill_tags=["strategic-reflection"],
             )
+            _track_row(sess["id"])
             _set_obs_session(sess["id"])
         except Exception:
             logger.exception("Failed to create calibration session")
@@ -844,6 +864,41 @@ class CCReflectionBridge:
 
         logger.info("Quality calibration completed")
         return ReflectionResult(success=True, reason="Quality calibration completed")
+
+    @contextlib.asynccontextmanager
+    async def _rows_end_on_raise(self):
+        """End, as failed, any session row this run opened that a raise left open.
+
+        The run's own paths end their row (``fail`` on an error output,
+        ``_complete`` on success). Some failures raise instead: a spent usage
+        quota or a timeout from the Claude call, or an error while routing or
+        storing its output. Before this, such a row stayed ``active`` until the
+        idle sweep expired it hours later, and the report read "expired_idle"
+        rather than what stopped it. A row already ended is left as it is, so
+        nothing is ended twice. Cancellation is not caught here; the idle sweep
+        still covers a run cancelled mid-flight.
+        """
+        rows: list[str] = []
+        token = _OPEN_ROWS.set(rows)
+        try:
+            yield
+        except Exception as exc:
+            text = getattr(exc, "raw_text", None) or str(exc)
+            reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+            for session_id in rows:
+                try:
+                    row = await cc_sessions_crud.get_by_id(self._db, session_id)
+                    if row is not None and row.get("status") == "active":
+                        await self._session_manager.fail(session_id, reason=reason)
+                except Exception:
+                    logger.warning(
+                        "Could not record failure for session %s",
+                        session_id[:8],
+                        exc_info=True,
+                    )
+            raise
+        finally:
+            _OPEN_ROWS.reset(token)
 
     async def _complete(self, session_id: str, output, *, parse_failed: bool = False) -> None:
         """End a reflection's session row with its outcome.

@@ -1,7 +1,8 @@
 # Issue premise gate: scripts/premise_gate.py (its docstring has the rules).
 # Labels an issue `premises-missing` until it carries its premise answers (the
-# form's Problem block), and removes `devin-ready` (which starts a paid Devin
-# session) from an issue without all nine.
+# form's Problem block), removes `devin-ready` (which starts a paid Devin
+# session) from an issue without all nine, and labels `labels-missing` an issue
+# without exactly one kind:, area:, source: and priority: label.
 name: Premise gate
 
 on:
@@ -35,6 +36,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/premise_gate.py
+            scripts/issue_labels.py
+            config/issue_labels.yaml
             scripts/hooks/plan_doc.py
             scripts/hooks/plan_premise_gate.py
             scripts/hooks/hook_input.py
@@ -54,11 +57,18 @@ jobs:
   label:
     # Opened, edited or reopened, or the `bug` label added or removed: on an
     # issue created before FORM_EPOCH that label switches which section it owes. Never the devin-ready event, which
-    # is the guard's.
+    # is the guard's. Also a kind:/area:/source:/priority: label added or removed,
+    # so a hand fix clears labels-missing (rule 4 in scripts/premise_gate.py). A
+    # create carrying four labels fires each event; the concurrency group below
+    # keeps one run and one pending, and runners are free on a public repository.
     if: >-
       contains(fromJSON('["opened", "edited", "reopened"]'), github.event.action)
       || ((github.event.action == 'labeled' || github.event.action == 'unlabeled')
-      && github.event.label.name == 'bug')
+      && (github.event.label.name == 'bug'
+      || startsWith(github.event.label.name, 'kind:')
+      || startsWith(github.event.label.name, 'area:')
+      || startsWith(github.event.label.name, 'source:')
+      || startsWith(github.event.label.name, 'priority:')))
     concurrency:
       group: premise-gate-label-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -70,6 +80,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/premise_gate.py
+            scripts/issue_labels.py
+            config/issue_labels.yaml
             scripts/hooks/plan_doc.py
             scripts/hooks/plan_premise_gate.py
             scripts/hooks/hook_input.py
