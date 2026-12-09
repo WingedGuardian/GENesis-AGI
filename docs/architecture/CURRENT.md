@@ -2737,6 +2737,10 @@ verified: 6b33f10fa 2026-12-05
   continuous journal entries can point back to a window and turn. Existing
   classic journal rows have no window attribution. The dashboard settings
   editor and owner-attended settings calls can change window settings.
+  The context builders also expose keyed sections for window wakes. The
+  structured history reads the latest assessment plus outcome and proposal
+  counts for the same Ego. Observation receipts can be deferred until the
+  corresponding section is sent.
 - **Questions channel (`questions[]` in both output contracts)**: the ego can
   ASK the user directly — no approval gate (asking is NOTIFY_USER-class).
   `_process_questions` → ONE sequential background task → outreach
@@ -4633,6 +4637,16 @@ verified: 242ea4a32 2026-11-30
   session's first turn, or after a restart or reset) is not captured.
   Memories name the Genesis session, no line. The triage pipeline no
   longer writes `STEERING.local.md`; BIS still logs approach-failure corrections.
+- **Learned-rules files** (`identity/learned.py`): `render_all` writes each
+  scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
+  (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
+  start and after a capture batch adds a rule or evidence, under a fixed
+  header (never grants approval, never waives a gate, loses to owner text); one
+  `- rule [source; added; id]` line each, within 3,000 UTF-16 units per scope,
+  oldest that do not fit left out of the file with a count notice. The store
+  refuses rule text that looks like file structure or a `[x; y; z]` entry.
+  `learned_text(scope)` (`identity/learned_read.py`, no database imports)
+  returns the file only in `live`; nothing calls it yet.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
