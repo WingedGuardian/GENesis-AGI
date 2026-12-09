@@ -279,9 +279,9 @@ names, so an overlay of a read-only file is editable (#2446).
   export them before running the installer.
 - **Identity** — `src/genesis/identity/*.md`. Tracked prompts, plus gitignored per-install
   files: `USER.md` (user-edited, seeded from `USER.md.example`) and runtime-generated
-  `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches
-  per instance (the runtime's perception loader is built at init, so hand edits need a
-  restart); `src/genesis/cc/system_prompt.py` re-reads per call. Every reader resolves
+  `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches each
+  instance's resolved text and refreshes it when the source files change.
+  `src/genesis/cc/system_prompt.py` reads the current files on each call. Every reader resolves
   `SOUL.md`/`VOICE.md`/`CONVERSATION.md`/`STEERING.md` through
   `src/genesis/identity/paths.py`: SOUL and VOICE read `<name>`, else `<name>.example`;
   CONVERSATION and STEERING read the tracked file with a per-install `<stem>.local.md`
