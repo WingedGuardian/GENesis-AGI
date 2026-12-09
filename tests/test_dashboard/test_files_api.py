@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from io import BytesIO
 from pathlib import Path
 
@@ -91,6 +92,91 @@ def test_file_browser_refuses_worktree_marker_and_ancestor_rename(client, tmp_pa
         assert client.post(path, json={"path": str(source), "new_name": name}).status_code == 403
     assert marker.read_text() == "fixture"
     assert client.post(path, json={"path": str(ordinary), "new_name": "other.git"}).status_code == 200
+
+
+def test_file_browser_protects_a_separate_git_directory(client, tmp_path, monkeypatch):
+    container = files_mod._UPLOAD_DIR / "package"
+    container.mkdir(parents=True)
+    metadata = container / "project-admin"
+    worktree = tmp_path / "checkout"
+    subprocess.run(
+        ["git", "init", "-q", f"--separate-git-dir={metadata}", str(worktree)],
+        check=True, capture_output=True,
+    )
+    monkeypatch.setenv("GIT_COMMON_DIR", str(tmp_path / "unrelated-git-directory"))
+    stored = metadata / "config"
+    original = stored.read_bytes()
+    alias = files_mod._UPLOAD_DIR / "alias"
+    alias.symlink_to(metadata, target_is_directory=True)
+    base = "/api/genesis/files"
+    for parent in (metadata, alias):
+        target = str(parent / "config")
+        for response in (
+            client.put(f"{base}/write", json={"path": target, "content": "changed"}),
+            client.post(f"{base}/create", json={"path": str(parent / "new"), "content": "new"}),
+            client.post(f"{base}/rename", json={"path": target, "new_name": "moved"}),
+            client.delete(f"{base}/delete", query_string={"path": target}),
+        ):
+            assert response.status_code == 403
+            assert "git metadata" in response.get_json()["error"].lower()
+    assert client.post(f"{base}/rename", json={"path": str(container), "new_name": "moved"}).status_code == 403
+    assert client.post(f"{base}/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"), "relpath": "alias/subdir/note.txt",
+    }).status_code == 403
+    assert stored.read_bytes() == original
+    assert not (metadata / "new").exists()
+    assert not (metadata / "subdir").exists()
+
+    ordinary = worktree / "HEAD"
+    ordinary.write_text("regular document")
+    outward = metadata / "outward"
+    outward.symlink_to(ordinary)
+    assert client.put(f"{base}/write", json={"path": str(outward), "content": "changed"}).status_code == 403
+    assert ordinary.read_text() == "regular document"
+    assert client.put(f"{base}/write", json={"path": str(ordinary), "content": "updated"}).status_code == 200
+    assert ordinary.read_text() == "updated"
+
+
+def test_ordinary_git_lookalike_does_not_block_parent_rename(client, tmp_path):
+    source = tmp_path / "plain"
+    resemble = source / "folder"
+    (resemble / "objects").mkdir(parents=True)
+    (resemble / "refs").mkdir()
+    (resemble / "HEAD").write_text("regular document")
+    response = client.post("/api/genesis/files/rename", json={"path": str(source), "new_name": "moved"})
+    assert response.status_code == 200
+    assert (tmp_path / "moved/folder/HEAD").read_text() == "regular document"
+
+
+def test_git_marker_inspection_error_refuses_mutation(client, tmp_path, monkeypatch):
+    target = tmp_path / "regular.txt"
+    target.write_text("original")
+    lstat = Path.lstat
+
+    def unreadable(self):
+        if self == tmp_path / "HEAD":
+            raise PermissionError("unreadable layout")
+        return lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unreadable)
+    response = client.put("/api/genesis/files/write", json={"path": str(target), "content": "changed"})
+    assert response.status_code == 403
+    assert target.read_text() == "original"
+
+
+@pytest.mark.parametrize("database_under_allowed_root", [False, True])
+def test_unavailable_unrelated_root_does_not_block_regular_write(client, tmp_path, monkeypatch, database_under_allowed_root):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    target = tmp_path / "ordinary.txt"
+    target.write_text("original")
+    with monkeypatch.context() as isolated:
+        isolated.setattr(files_mod, "_ALLOWED_ROOTS", [tmp_path, loop])
+        if database_under_allowed_root:
+            isolated.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "data" / "genesis.db")
+        response = client.put("/api/genesis/files/write", json={"path": str(target), "content": "updated"})
+    assert response.status_code == 200
+    assert target.read_text() == "updated"
 
 
 def test_folder_upload_cannot_follow_alias_into_git_metadata(client, tmp_path):

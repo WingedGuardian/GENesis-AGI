@@ -5443,8 +5443,9 @@ logger or unrelated exceptions with copied text and no provenance.
   copying, and refuses an item on another volume;
   `python -m genesis.trash list|restore`. Callers: cognitive rollback and the
   dashboard's file-browser and memory-file deletes (`docs/reference/trash.md`).
-  File-browser mutations refuse Git metadata paths, including resolved aliases
-  and directory renames that would move a nested checkout's metadata.
+  File-browser mutations refuse Git metadata paths, including resolved aliases,
+  separate Git administrative directories, and directory renames that would
+  move a nested checkout's metadata.
   Task-worktree creation now refuses retained or occupied state. Stdlib only.
 - **Worktree reaper trash** (`scripts/worktree_lifecycle.py`, outside `src/`;
   read at 26218b962, 2026-11-10): the daily hygiene run archives stale

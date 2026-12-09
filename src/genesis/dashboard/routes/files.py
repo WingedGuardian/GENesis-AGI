@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import stat
+import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
@@ -171,6 +173,7 @@ def _sanitize_relpath(relpath: str | None) -> list[str]:
 #: exists so a pathological tree cannot stall a request thread, not to save time
 #: on the common case.
 _RENAME_SCAN_MAX_ENTRIES = 20_000
+_RENAME_SCAN_MAX_GIT_CANDIDATES = 16
 
 #: Latch so an unreadable database config warns ONCE per process rather than on
 #: every request. Measured: 50 requests produced 50 warnings, each with a full
@@ -267,8 +270,8 @@ def _configured_db_identity() -> tuple[Path | None, Path | None]:
 
     parent = db_path.parent
     strictly_inside_a_root = any(
-        parent != root.resolve() and parent.is_relative_to(root.resolve())
-        for root in _ALLOWED_ROOTS
+        parent != root and parent.is_relative_to(root)
+        for root in _resolved_allowed_roots()
     )
     area: Path | None = parent if strictly_inside_a_root else None
     return (db_path, area)
@@ -339,8 +342,9 @@ def _directory_rename_refusal(directory: Path) -> str | None:
     ``tree`` was permitted and relocated a live database. An unreadable subtree
     now refuses, which is what "fails closed" has to mean.
 
-    Classifies children by NAME only, and deliberately does not open or read
-    them. An earlier revision consulted ``/proc/self/fd`` per child — O(entries x
+    Classifies database children by name. A HEAD entry can additionally identify
+    a candidate Git administrative directory with a nonstandard name. An earlier revision
+    consulted ``/proc/self/fd`` per child — O(entries x
     descriptors), measured at ~6s for 5,000 files against 300 descriptors on a
     request thread — and then read each one's header, which meant a rename
     request could itself drop the server's locks. Walking a directory is not a
@@ -354,6 +358,7 @@ def _directory_rename_refusal(directory: Path) -> str | None:
     """
     identity = _configured_db_identity()
     seen = 0
+    git_candidates = 0
     stack = [directory]
     while stack:
         current = stack.pop()
@@ -372,6 +377,12 @@ def _directory_rename_refusal(directory: Path) -> str | None:
                         return "Directory is too large to inspect safely"
                     if _is_git_metadata(Path(entry.name)):
                         return "Directory contains Git metadata"
+                    if entry.name.upper() == "HEAD" and _has_git_admin_layout(current):
+                        git_candidates += 1
+                        if git_candidates > _RENAME_SCAN_MAX_GIT_CANDIDATES:
+                            return "Directory contains too many Git metadata candidates to inspect safely"
+                        if _probe_git_admin_directory(current):
+                            return "Directory contains Git metadata"
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
@@ -457,7 +468,7 @@ def _is_allowed(path: Path) -> bool:
     root = next(
         (
             r
-            for r in (allowed.resolve() for allowed in _ALLOWED_ROOTS)
+            for r in _resolved_allowed_roots()
             if resolved.is_relative_to(r)
         ),
         None,
@@ -560,8 +571,58 @@ def _resolve_or_none(path: Path) -> Path | None:
         return None
 
 
+def _resolved_allowed_roots() -> Iterator[Path]:
+    for root in _ALLOWED_ROOTS:
+        if (resolved := _resolve_or_none(root)) is not None:
+            yield resolved
+
+
 def _is_git_metadata(path: Path) -> bool:
     return any(part.lower() in {".git", ".gitattributes"} for part in path.parts)
+
+
+def _has_git_admin_layout(directory: Path) -> bool:
+    try:
+        mode = (directory / "HEAD").lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and (
+        (directory / "commondir").is_file()
+        or ((directory / "objects").is_dir() and (directory / "refs").is_dir())
+    )
+
+
+def _probe_git_admin_directory(directory: Path) -> bool:
+    from genesis.session_awareness.zero_drop_git import scrubbed_git_env
+
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--resolve-git-dir", os.fspath(directory)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=2, env=scrubbed_git_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        # A directory with HEAD may carry live Git state when validation is unavailable.
+        return True
+    return result.returncode == 0
+
+
+def _inside_git_admin_directory(path: Path, resolved: Path) -> bool:
+    roots = tuple(_resolved_allowed_roots())
+    directories = {resolved, *resolved.parents}
+    if path != resolved:
+        for directory in path.absolute().parents:
+            canonical = _resolve_or_none(directory)
+            if canonical is not None:
+                directories.add(canonical)
+    try:
+        return any(
+            _has_git_admin_layout(directory) and _probe_git_admin_directory(directory)
+            for directory in directories
+            if any(directory.is_relative_to(root) for root in roots)
+        )
+    except OSError:
+        return True
 
 
 def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | None, tuple | None]:
@@ -580,7 +641,9 @@ def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | N
         return None, ({"error": "Path cannot be resolved"}, 400)
     if not _is_allowed(resolved):
         return None, ({"error": "Path not allowed"}, 403)
-    if mutation and (_is_git_metadata(path) or _is_git_metadata(resolved)):
+    if mutation and (
+        _is_git_metadata(path) or _is_git_metadata(resolved) or _inside_git_admin_directory(path, resolved)
+    ):
         return None, ({"error": "Git metadata cannot be changed through the file browser"}, 403)
     return resolved, None
 
@@ -590,8 +653,8 @@ def _checked_rename_source(path: Path) -> str | None:
     canonical = os.path.realpath(path)
     if canonical != os.fspath(path):
         return None
-    for allowed in _ALLOWED_ROOTS:
-        root = os.path.realpath(allowed)
+    for allowed in _resolved_allowed_roots():
+        root = os.fspath(allowed)
         if canonical == root:
             return root
         if canonical.startswith(root.rstrip(os.sep) + os.sep):
