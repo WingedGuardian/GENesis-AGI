@@ -15,7 +15,8 @@ import yaml
 from flask import jsonify, request
 
 from genesis.dashboard import _identity_layer as identity_layer
-from genesis.dashboard._blueprint import blueprint
+from genesis.dashboard import _yaml_editor, auth
+from genesis.dashboard._blueprint import _async_route, blueprint
 from genesis.env import cc_project_dir
 from genesis.identity import paths as identity_paths
 from genesis.util.resolve import resolve_refusing_loops
@@ -139,29 +140,22 @@ def config_files():
             "syntax": "markdown",
         })
 
-    # YAML config files
-    if _CONFIG_DIR.is_dir():
-        for p in sorted(_CONFIG_DIR.glob("*.yaml")):
-            if p.is_file():
+    # Each YAML file is listed once under its shipped name.
+    for pattern in ("*.yaml", "behavioral_rules/*.yaml", "research-profiles/*.yaml"):
+        for path in sorted(_CONFIG_DIR.glob(pattern)):
+            name = path.relative_to(_CONFIG_DIR).as_posix()
+            try:
+                edit = _yaml_editor.resolve(_CONFIG_DIR, name)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if edit is not None:
                 results.append({
-                    "path": str(p.resolve()),
-                    "name": p.name,
-                    "category": _YAML_CATEGORIES.get(p.stem, "config"),
-                    "editable": p.stem != "protected_paths",
+                    "path": str(edit.target or edit.base),
+                    "name": name,
+                    "category": _YAML_CATEGORIES.get(path.stem, "config"),
+                    "editable": edit.target is not None,
                     "syntax": "yaml",
                 })
-        for sub in ("behavioral_rules", "research-profiles"):
-            sub_dir = _CONFIG_DIR / sub
-            if sub_dir.is_dir():
-                for p in sorted(sub_dir.glob("*.yaml")):
-                    if p.is_file():
-                        results.append({
-                            "path": str(p.resolve()),
-                            "name": f"{sub}/{p.name}",
-                            "category": _YAML_CATEGORIES.get(p.stem, "config"),
-                            "editable": True,
-                            "syntax": "yaml",
-                        })
 
     # Auto-memory files
     if _MEMORY_DIR.is_dir():
@@ -216,6 +210,8 @@ def config_file_content(name: str):
         if status == 200:
             body["syntax"] = "markdown"
         return jsonify(body), status
+    if name.endswith(".yaml"):
+        return _read_yaml_file(name)
     target, syntax = _resolve_file(name)
     if target is None:
         return jsonify({"error": "not found"}), 404
@@ -239,7 +235,7 @@ def config_file_update(name: str):
         return jsonify({"error": "CLAUDE.md cannot be edited via dashboard"}), 403
 
     data = request.get_json(silent=True)
-    if not data or "content" not in data:
+    if not isinstance(data, dict) or "content" not in data:
         return jsonify({"error": "missing 'content' in request body"}), 400
 
     content = data["content"]
@@ -257,6 +253,9 @@ def config_file_update(name: str):
         body, status = identity_layer.save_layer(_IDENTITY_DIR, layer, content, data.get("version"))
         return jsonify(body), status
 
+    if name.endswith(".yaml"):
+        return _save_yaml_file(name, content, data)
+
     target, allowed_dir = _resolve_file_for_write(name)
 
     if target is None or allowed_dir is None:
@@ -264,24 +263,97 @@ def config_file_update(name: str):
     if not target.resolve().is_relative_to(allowed_dir.resolve()):
         return jsonify({"error": "path traversal blocked"}), 403
 
-    # YAML validation
-    if name.endswith(".yaml"):
-        try:
-            yaml.safe_load(content)
-        except yaml.YAMLError as exc:
-            mark = getattr(exc, "problem_mark", None)
-            if mark:
-                detail = f"line {mark.line + 1}, col {mark.column + 1}: {exc.problem}"
-            else:
-                detail = str(exc)
-            return jsonify({"error": f"Invalid YAML: {detail}"}), 422
-
     try:
         target.write_text(content, encoding="utf-8")
         return jsonify({"status": "ok", "name": name, "path": str(target.resolve())})
     except Exception as exc:
         logger.error("Failed to write config file %s: %s", name, exc, exc_info=True)
         return jsonify({"error": "write failed"}), 500
+
+
+def _read_yaml_file(name: str):
+    try:
+        edit = _yaml_editor.resolve(_CONFIG_DIR, name)
+        if edit is None:
+            return jsonify({"error": "not found"}), 404
+        source = edit.source
+        uses_private_text = (
+            not edit.base.is_relative_to(_CONFIG_DIR)
+            or (source is not None and source != edit.base)
+        )
+        if uses_private_text:
+            if not auth.has_verified_credential():
+                return jsonify({"error": "Sign in to open this configuration."}), 403
+        content, version = _yaml_editor.read(edit, source)
+    except (OSError, ValueError, RuntimeError):
+        return jsonify({"error": "Unable to read this configuration."}), 422
+    return jsonify({
+        "name": name, "syntax": "yaml", "path": str(edit.target or edit.base),
+        "content": content, "version": version,
+        "editable": edit.target is not None and auth.has_verified_credential(),
+        "warning": edit.warning, "reason": edit.reason,
+    })
+
+
+def _save_yaml_file(name: str, content: str, data: dict):
+    from genesis.autonomy.cli_policy import manual_approval_required
+    from genesis.mcp.health.settings import gate_disable_error
+
+    try:
+        with _yaml_editor.config_write_lock:
+            edit = _yaml_editor.resolve(_CONFIG_DIR, name)
+            if edit is None:
+                return jsonify({"error": "not found"}), 404
+            if edit.target is None:
+                return jsonify({"error": edit.reason}), 403
+            if not auth.has_verified_credential():
+                return jsonify({"error": "Sign in to save this configuration."}), 403
+            previous, version = _yaml_editor.read(edit, edit.source)
+            if data.get("version") != version:
+                return jsonify({"error": "The configuration changed. Reopen it before saving."}), 409
+            errors, before, after = _yaml_editor.validate(edit, previous, content)
+            if errors:
+                return jsonify({"error": "Validation failed", "details": errors}), 422
+            is_gate_policy = edit.domain == "autonomous_cli_policy"
+            gate_was_off = is_gate_policy and not manual_approval_required(before)
+            gate_is_off = is_gate_policy and not manual_approval_required(after)
+            gate_error = gate_disable_error(
+                edit.domain, {"manual_approval_required": not gate_is_off},
+                confirmed=data.get("confirm_disable_approval_gate") is True,
+            )
+            if gate_error:
+                return jsonify({"error": "confirmation required", "details": gate_error}), 409
+            if _yaml_editor.resolve(_CONFIG_DIR, name) != edit or _yaml_editor.read(edit, edit.source)[1] != version:
+                return jsonify({"error": "The configuration changed. Reopen it before saving."}), 409
+            saved_version = _yaml_editor.version_for(edit, content)
+            _yaml_editor.write(_CONFIG_DIR, edit.target, content)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        detail = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        return jsonify({"error": f"Invalid YAML{detail}"}), 422
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 422
+    except (OSError, RuntimeError, TypeError):
+        return jsonify({"error": "Unable to validate or save the local configuration."}), 422
+
+    if gate_is_off != gate_was_off:
+        _report_yaml_gate_transition(gate_is_off)
+    return jsonify({
+        "status": "ok", "name": name, "path": str(edit.target),
+        "content": content, "version": saved_version, "warning": edit.warning,
+    })
+
+
+@_async_route
+async def _report_yaml_gate_transition(disabled: bool):
+    from genesis.dashboard.routes.settings import _notify_gate_disabled
+    from genesis.mcp.health.settings import resolve_gate_disable_alert
+
+    if disabled:
+        logger.warning("Mandatory approval gate disabled via raw dashboard editor (confirmed)")
+        await _notify_gate_disabled()
+    else:
+        await resolve_gate_disable_alert("user via raw dashboard editor")
 
 
 @blueprint.route("/api/genesis/config-files/<path:name>", methods=["DELETE"])
@@ -334,13 +406,6 @@ def _resolve_file(name: str) -> tuple[Path | None, str]:
         p = _REPO_ROOT / "CLAUDE.md"
         return (p, "markdown") if p.is_file() else (None, "")
 
-    # YAML config files
-    if name.endswith(".yaml"):
-        candidate = _CONFIG_DIR / name
-        if candidate.is_file() and candidate.resolve().is_relative_to(_CONFIG_DIR.resolve()):
-            return candidate, "yaml"
-        return None, ""
-
     # Auto-memory files
     if name.startswith("memory/"):
         mem_name = name[len("memory/"):]
@@ -369,28 +434,8 @@ def _resolve_file(name: str) -> tuple[Path | None, str]:
     return None, ""
 
 
-_READONLY_CONFIGS = frozenset({
-    "protected_paths.yaml",
-    "autonomy.yaml",
-    "guardian.yaml",
-    "content_sanitization.yaml",
-    "model_profiles.yaml",
-    "model_routing.yaml",
-    "recon_watchlist.yaml",
-})
-
-
 def _resolve_file_for_write(name: str) -> tuple[Path | None, Path | None]:
-    """Resolve a file name to (target_path, allowed_directory) for write operations."""
-    if name.endswith(".yaml"):
-        basename = name.split("/")[-1]
-        if basename in _READONLY_CONFIGS:
-            return None, None  # blocked — matches MCP settings readonly policy
-        candidate = _CONFIG_DIR / name
-        if candidate.is_file():
-            return candidate, _CONFIG_DIR
-        return None, None
-
+    """Resolve an identity or memory file to its target and allowed directory."""
     if name.startswith("memory/"):
         mem_name = name[len("memory/"):]
         candidate = _MEMORY_DIR / mem_name

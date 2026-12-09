@@ -75,6 +75,39 @@ def test_edits_typed_while_a_save_is_pending_survive_it():
     assert result["shownDirty"] is False
 
 
+def test_yaml_confirmation_retries_the_same_version_and_text():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    script = f"const BODY = {json.dumps(_body())};\n" + r"""
+const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const payloads = [];
+const editor = {value: "original", getValue() { return this.value; }};
+const store = {_configEditor: editor, configModal: {
+  name: "policy.yaml", syntax: "yaml", editable: true, version: "v1",
+}};
+globalThis.window = {confirm: () => { editor.value = "newer"; return true; }};
+globalThis.fetchApi = async (url, req) => {
+  payloads.push(JSON.parse(req.body));
+  if (payloads.length === 1) return {
+    status: 409, json: async () => ({error: "confirmation required", details: "Confirm edit"}),
+  };
+  return {status: 409, json: async () => ({error: "Reopen the configuration"})};
+};
+new AsyncFunction(BODY).call(store).then(() => {
+  console.log(JSON.stringify({payloads, error: store.configModal.saveError}));
+}).catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    ran = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=10)
+    assert ran.returncode == 0, ran.stderr
+    result = json.loads(ran.stdout)
+    assert result["payloads"] == [
+        {"content": "original", "version": "v1"},
+        {"content": "original", "version": "v1", "confirm_disable_approval_gate": True},
+    ]
+    assert result["error"] == "Reopen the configuration"
+
+
 _STALE_HARNESS = r"""
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 const pending = [];

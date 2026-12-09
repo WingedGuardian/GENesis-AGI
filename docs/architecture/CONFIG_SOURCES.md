@@ -226,12 +226,26 @@ Provider keys resolve dynamically as `API_KEY_<TYPE>`, `<TYPE>_API_KEY` or
 **replaces** `config/outreach.yaml` as the base (`src/genesis/outreach/config.py`,
 written by `save_outreach_config`); the overlay is merged on top of whichever won.
 
-**D. Raw file editor** — dashboard `PUT /api/genesis/config-files/<name>`
-(`src/genesis/dashboard/routes/config.py`) writes the **tracked base** `config/<name>.yaml`
-directly (read-only list excepted). The edit dirties the checkout and is shadowed by any
-overlay key. It also lists and writes any existing repo-sibling `config/*.local.yaml`,
-which is an overlay rather than a base, and the read-only list matches exact file
-names, so an overlay of a read-only file is editable (#2446).
+**D. Raw file editor** — the dashboard lists YAML by its shipped filename and
+shows the active local destination. Sign in to save raw YAML or view an existing
+private override. The editor replaces the entire local document, preserves its
+YAML formatting, and refuses a save based on a stale read.
+
+- Standard overlays use the loader's precedence. The first save creates a
+  user-directory overlay when neither layer exists. If both layers exist, the
+  editor identifies the ignored repo sibling. A repo sibling must be ignored by
+  Git before a save can replace it.
+- GitHub discovery topics use the repo sibling. Outreach and repository topology
+  use whole user files. Outreach may still have a higher-priority overlay, and a
+  topology file selected by `REPO_TOPOLOGY_PATH` is edited at its configured location.
+- Ego uses the overlay for its selected base. The decisions editor checks the
+  same structural restrictions as the reader. The PR opener stamp uses the
+  user config directory under `GENESIS_HOME`.
+- Read-only files show where to make changes. Recon settings use the
+  `recon_config` tool. The contribution and observability reader work is tracked
+  in [#2436](https://github.com/WingedGuardian/GENesis-AGI/issues/2436).
+- Changing the raw autonomous CLI policy to disable the approval gate uses the
+  same explicit confirmation and owner notification as structured settings.
 
 ---
 

@@ -2018,7 +2018,9 @@ def _validate_memory_recall(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_graphstore(changes: dict) -> list[str]:
+def _validate_graphstore(
+    changes: dict, *, effective_after_write: dict | None = None, explicit_mode: bool | None = None,
+) -> list[str]:
     """Validate graph-store lever changes (see genesis.memory.graphstore_config)."""
     from genesis.memory.graphstore_config import MODES
 
@@ -2070,12 +2072,15 @@ def _validate_graphstore(changes: dict) -> list[str]:
         mode_set_by_overlay,
     )
 
-    effective = {**load_config(), **changes}
-    depends = "mode" in changes or mode_set_by_overlay() or engine_unit_present()
+    if effective_after_write is None:
+        effective_after_write = {**load_config(), **changes}
+    if explicit_mode is None:
+        explicit_mode = "mode" in changes or mode_set_by_overlay()
+    depends = explicit_mode or engine_unit_present()
     if (
         depends
-        and effective.get("enabled", True) is True
-        and effective.get("mode") == "falkordb"
+        and effective_after_write.get("enabled", True) is True
+        and effective_after_write.get("mode") == "falkordb"
     ):
         from genesis.env import falkordb_socket_path
 

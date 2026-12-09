@@ -7,6 +7,7 @@ import logging
 from flask import jsonify, request
 
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.dashboard._yaml_editor import config_write_lock
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
@@ -157,6 +158,8 @@ async def settings_update(domain_name: str):
     domain = _DOMAIN_REGISTRY.get(domain_name)
     if not domain:
         return jsonify({"error": f"Unknown domain: {domain_name}"}), 404
+    if domain.dedicated_tool:
+        return jsonify({"error": f"Use {domain.dedicated_tool} to modify {domain_name}."}), 403
     if domain.readonly:
         return jsonify({"error": f"Domain '{domain_name}' is read-only"}), 403
 
@@ -164,64 +167,65 @@ async def settings_update(domain_name: str):
     if not changes or not isinstance(changes, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
-    # Out-of-band confirmation flag — never merged into the config itself.
-    # Strict identity check: bool("false") is True — a client serializing
-    # booleans as strings must NEVER accidentally satisfy the confirmation.
-    confirm_gate = changes.pop("confirm_disable_approval_gate", None) is True
-    # What the editor showed (see fetchSettingsData): out-of-band like the flag
-    # above, never written.
-    shown = changes.pop("__shown", None)
-
-    if domain_name in _CHANGED_KEYS_ONLY:
-        changes = _changed_keys(domain.config_filename, changes, shown)
-    elif domain_name == "ego" and isinstance(shown, dict):
-        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
-
-        edited = _changed_keys(domain.config_filename, changes, shown)
-        changes = {
-            key: value for key, value in changes.items()
-            if key not in CONTINUOUS_SETTING_KEYS or key in edited
-        }
-
-    ego_base = ego_overlay = None
-    if domain_name == "ego":
-        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
-    else:
-        validator = _DOMAIN_VALIDATORS.get(domain_name)
-        errors = validator(changes) if validator else []
-    if errors:
-        return jsonify({"error": "Validation failed", "details": errors}), 422
-
-    # Protected key: disabling the mandatory approval gate requires explicit
-    # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
-    # silently), and a confirmed disable is announced via Telegram below.
-    gate_err = gate_disable_error(domain_name, changes, confirmed=confirm_gate)
-    if gate_err:
-        return jsonify({
-            "error": "confirmation required",
-            "details": gate_err,
-        }), 409
-
-    # Capture the gate's EFFECTIVE value BEFORE the write, so the disable notice
-    # fires only on an actual true→false transition. The dashboard PUTs the whole
-    # config, so editing any autonomous-cli setting while the gate is already off
-    # would otherwise re-fire the alert on every save (spurious with a 0-window).
-    gate_was_off = (
-        domain_name == "autonomous_cli_policy"
-        and _load_yaml_merged(domain.config_filename).get(
-            "manual_approval_required", True,
-        ) is False
-    )
-
-    # Write changes to the local overlay (not the base file)
     try:
-        new_local = ego_overlay if ego_overlay is not None else _deep_merge(
-            _load_yaml_local(domain.config_filename), changes,
-        )
-        local_file = _local_filename(domain.config_filename)
-        _atomic_yaml_write(
-            local_file, new_local, provenance="user via dashboard PUT",
-        )
+        with config_write_lock:
+            # Out-of-band confirmation flag — never merged into the config itself.
+            # Strict identity check: bool("false") is True — a client serializing
+            # booleans as strings must NEVER accidentally satisfy the confirmation.
+            confirm_gate = changes.pop("confirm_disable_approval_gate", None) is True
+            # What the editor showed (see fetchSettingsData): out-of-band like the flag
+            # above, never written.
+            shown = changes.pop("__shown", None)
+
+            if domain_name in _CHANGED_KEYS_ONLY:
+                changes = _changed_keys(domain.config_filename, changes, shown)
+            elif domain_name == "ego" and isinstance(shown, dict):
+                from genesis.ego.config import CONTINUOUS_SETTING_KEYS
+
+                edited = _changed_keys(domain.config_filename, changes, shown)
+                changes = {
+                    key: value for key, value in changes.items()
+                    if key not in CONTINUOUS_SETTING_KEYS or key in edited
+                }
+
+            ego_base = ego_overlay = None
+            if domain_name == "ego":
+                ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
+            else:
+                validator = _DOMAIN_VALIDATORS.get(domain_name)
+                errors = validator(changes) if validator else []
+            if errors:
+                return jsonify({"error": "Validation failed", "details": errors}), 422
+
+            # Protected key: disabling the mandatory approval gate requires explicit
+            # confirmation (2026-08-18: a single unconfirmed PUT used to flip it
+            # silently), and a confirmed disable is announced via Telegram below.
+            gate_err = gate_disable_error(domain_name, changes, confirmed=confirm_gate)
+            if gate_err:
+                return jsonify({
+                    "error": "confirmation required",
+                    "details": gate_err,
+                }), 409
+
+            # Capture the gate's EFFECTIVE value BEFORE the write, so the disable notice
+            # fires only on an actual true→false transition. The dashboard PUTs the whole
+            # config, so editing any autonomous-cli setting while the gate is already off
+            # would otherwise re-fire the alert on every save (spurious with a 0-window).
+            gate_was_off = (
+                domain_name == "autonomous_cli_policy"
+                and _load_yaml_merged(domain.config_filename).get(
+                    "manual_approval_required", True,
+                ) is False
+            )
+
+            # Write changes to the local overlay (not the base file)
+            new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+                _load_yaml_local(domain.config_filename), changes,
+            )
+            local_file = _local_filename(domain.config_filename)
+            _atomic_yaml_write(
+                local_file, new_local, provenance="user via dashboard PUT",
+            )
         logger.info("Settings domain '%s' updated via dashboard (local overlay)", domain_name)
         if (
             domain_name == "autonomous_cli_policy"

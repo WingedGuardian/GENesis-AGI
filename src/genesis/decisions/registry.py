@@ -312,7 +312,23 @@ def load_registry(path: str | Path) -> Mapping[str, DecisionSpec]:
     type, what it consumes, or its criteria.
     """
     path = Path(path)
-    base = _check_root(_load(_read(path), path.name), path.name)
+    base = _load_shipped_registry(_read(path), path.name)
+    from genesis._config_overlay import _resolve_overlay_path
+
+    overlay_path = _resolve_overlay_path(path)
+    if overlay_path.is_file():
+        return _parse_overlay(base, _read(overlay_path), overlay_path.name)
+    return _parse(base)
+
+
+def parse_registry_overlay(base_text: str, overlay_text: str) -> Mapping[str, DecisionSpec]:
+    """Validate an unsaved decisions overlay with the runtime restrictions."""
+    base = _load_shipped_registry(base_text, "decisions.yaml")
+    return _parse_overlay(base, overlay_text, "decisions.local.yaml")
+
+
+def _load_shipped_registry(text: str, name: str) -> Mapping[str, Any]:
+    base = _check_root(_load(text, name), name)
     # The shipped registry must be valid ON ITS OWN. Validating only the
     # merged result let an overlay supply what the shipped file lacked (a
     # missing options map, or a whole decisions mapping), so whether the
@@ -320,19 +336,16 @@ def load_registry(path: str | Path) -> Mapping[str, DecisionSpec]:
     try:
         _parse(base)
     except RegistryError as exc:
-        raise RegistryError(f"{path.name} (shipped, before any overlay): {exc}") from None
+        raise RegistryError(f"{name} (shipped, before any overlay): {exc}") from None
+    return base
 
-    # Function-local on purpose: a module-level alias would hold its own
-    # reference that test isolation of the user config dir cannot reach.
-    from genesis._config_overlay import _resolve_overlay_path
 
-    overlay_path = _resolve_overlay_path(path)
-    if overlay_path.is_file():
-        overlay = _load(_read(overlay_path), overlay_path.name)
-        if overlay is not None:  # an empty file is "no overrides"; [] / false / 0 are errors
-            overlay = _check_root(overlay, overlay_path.name)
-            _reject_nulls(overlay, overlay_path.name)
-            _reject_additions(base.get("decisions"), overlay.get("decisions"), overlay_path.name)
-            base = _deep_merge(base, overlay)
+def _parse_overlay(base: Mapping[str, Any], text: str, name: str) -> Mapping[str, DecisionSpec]:
+    overlay = _load(text, name)
+    if overlay is not None:
+        overlay = _check_root(overlay, name)
+        _reject_nulls(overlay, name)
+        _reject_additions(base.get("decisions"), overlay.get("decisions"), name)
+        base = _deep_merge(base, overlay)
 
     return _parse(base)
