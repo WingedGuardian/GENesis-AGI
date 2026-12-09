@@ -153,7 +153,7 @@ async def close_embedder(embedder: object) -> None:
         if http_client is not None and hasattr(http_client, "aclose"):
             with contextlib.suppress(Exception):
                 await http_client.aclose()
-    cache = getattr(embedder, "_disk_cache", None)
-    if cache is not None and hasattr(cache, "close"):
+    close_cache = getattr(embedder, "close_cache", None)
+    if close_cache is not None:
         with contextlib.suppress(Exception):
-            cache.close()
+            await close_cache()
