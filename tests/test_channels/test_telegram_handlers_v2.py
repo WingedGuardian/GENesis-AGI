@@ -128,6 +128,7 @@ async def test_text_handler_calls_streaming(handlers, mock_loop):
     assert kwargs["user_id"] == "tg-123"
     assert kwargs["channel"] == ChannelType.TELEGRAM
     assert kwargs["message_id"] == 789  # the stored inbound message: learned-rules capture
+    assert kwargs["replied_text"] is None  # replies to no message of this bot
 
 
 # ── /stop interrupt keying ───────────────────────────────────────────────
@@ -1492,3 +1493,32 @@ async def test_a_forwarded_photo_caption_carries_no_message_id(handlers, mock_lo
         mock_dir.__truediv__ = MagicMock(return_value=MagicMock())
         await handlers["photo"](update, _make_media_context())
     assert mock_loop.handle_message_streaming.call_args.kwargs["message_id"] is None
+
+
+def test_the_reply_target_is_read_from_the_update_for_this_bot_only():
+    from types import SimpleNamespace
+
+    from genesis.channels.telegram._handler_context import TRANSCRIPT_ECHO, HandlerContext
+
+    bot = SimpleNamespace(id=1, is_bot=True)
+
+    def msg(sender, text=None, caption=None):
+        target = SimpleNamespace(from_user=sender, text=text, caption=caption)
+        return SimpleNamespace(reply_to_message=target, get_bot=lambda: bot)
+
+    read = HandlerContext.reply_target_text
+    assert read(msg(bot, text="Chunk two of the answer")) == "Chunk two of the answer"
+    assert read(msg(bot, caption="A photo Genesis sent")) == "A photo Genesis sent"
+    assert read(msg(SimpleNamespace(id=2, is_bot=True), text="another bot")) is None
+    assert read(msg(SimpleNamespace(id=123, is_bot=False), text="the owner")) is None
+    assert read(SimpleNamespace(reply_to_message=None, get_bot=lambda: bot)) is None
+    # the voice transcript echo is the owner's words, not Genesis text
+    assert read(msg(bot, text=f"{TRANSCRIPT_ECHO}always ask first")) is None
+    assert read(msg(bot)) is None  # a bot-made topic root: no text, no caption
+
+    def broken():
+        raise RuntimeError("no bot attached")
+
+    no_bot = msg(bot, text="x")
+    no_bot.get_bot = broken
+    assert read(no_bot) is None  # the stored row is used instead

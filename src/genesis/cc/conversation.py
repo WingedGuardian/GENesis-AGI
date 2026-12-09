@@ -934,8 +934,16 @@ class ConversationLoop:
         session's next learned-rules capture."""
         turn: dict[str, str] = {}
         reply = await self._stream_turn(text, turn=turn, **kwargs)
-        if turn.get("terminal_session") and reply:
-            self._remember_reply(turn["terminal_session"], reply)
+        session_id = turn.get("terminal_session")
+        if session_id:
+            # One entry per turn: the text the terminal showed (the reply is
+            # usually its last part), and the reply too only when it is not in
+            # it (a notice returned after a failure). The last is the context.
+            shown = turn.get("streamed", "")
+            if shown.strip():
+                self._remember_reply(session_id, shown)
+            if reply and not (shown.strip() and reply.strip() in shown):
+                self._remember_reply(session_id, reply)
         return reply
 
     def _remember_reply(self, session_id: str, reply: str) -> None:
@@ -959,6 +967,7 @@ class ConversationLoop:
         intent_text: str | None = None,
         message_id: int | None = None,
         owner_text: str | None = None,
+        replied_text: str | None = None,
     ) -> str:
         """Like handle_message but uses streaming for live progress.
 
@@ -970,7 +979,8 @@ class ConversationLoop:
         ``message_id``: the stored inbound Telegram message of the OWNER (the
         caller passes None for anyone else and for forwarded text), so learned-rules
         capture can read it; ``owner_text`` is the owner's own words in it
-        (default: the intent text, else *text*).
+        (default: the intent text, else *text*). ``replied_text``: the Genesis
+        message the owner replied to, from the Telegram update.
         """
         try:
             from genesis.runtime import GenesisRuntime
@@ -1044,7 +1054,7 @@ class ConversationLoop:
         _set_sid(session["id"])
         self._capture_owner_turn(
             session["id"], channel, chat_id, thread_id, message_id,
-            scan_text if owner_text is None else owner_text,
+            scan_text if owner_text is None else owner_text, replied_text,
         )
 
         # The real chat id (negative in groups); the DM convention otherwise.
@@ -1217,6 +1227,10 @@ class ConversationLoop:
                     and not ev.is_synthetic
                 ):
                     streamed["text"] = True
+                # What the terminal printed, for the quote check: a failed turn
+                # can return only a notice after this text was shown.
+                if ev.event_type == "text" and ev.text:
+                    turn["streamed"] = turn.get("streamed", "") + ev.text
                 # Any tool call counts: from this event on, a replay of the
                 # prompt with full tools could repeat what the call did.
                 # tool_uses(), not event_type: a `text + tool_use` line parses
@@ -2810,6 +2824,7 @@ class ConversationLoop:
     def _capture_owner_turn(
         self, session_id: str, channel: ChannelType, chat_id: str | None,
         thread_id: str | None, message_id: int | None, text: str,
+        replied_text: str | None = None,
     ) -> None:
         """Hand an owner turn to learned-rules capture in the background (spec §3,
         Genesis chat). Telegram needs the stored message id the handler passes for
@@ -2837,7 +2852,9 @@ class ConversationLoop:
                 return
             else:
                 thread = int(thread_id) if thread_id else None
-                turn = ChatTurn(session_id, int(chat_id), thread, message_id, text)
+                turn = ChatTurn(
+                    session_id, int(chat_id), thread, message_id, text, replied=replied_text
+                )
             rt = GenesisRuntime.peek()  # never builds a blank runtime
             if rt is not None and rt.router is not None:
                 spawn_chat_capture(self._db, rt.router, rt.memory_store, turn)

@@ -620,9 +620,9 @@ _CALL_SITE_META: dict[str, dict] = {
         "see_also": ["7_task_retrospective"],
     },
     "correction_classify": {
-        "description": "Learned-rules capture: one batched call per memory-extraction cycle judges the owner's typed turns in foreground Claude Code sessions (each with the Genesis turn before it) for corrections, with scope, rule and verbatim quote. Code checks every result before learning/corrections.py stores it.",
+        "description": "Learned-rules capture: judges owner turns for corrections, with scope, rule and verbatim quote, each with the Genesis turn before it. Two sources: one call per owner message in Genesis chat (Telegram, terminal), and one batched call per memory-extraction cycle over the owner's typed turns in foreground Claude Code sessions. Code checks every result before learning/corrections.py stores it.",
         "category": "classification",
-        "frequency": "Per extraction cycle with new owner turns (every 2h at most)",
+        "frequency": "Per owner chat message, plus per extraction cycle with new owner turns (every 2h at most)",
         "model_tier": "frontier",
         "wired": True,
     },

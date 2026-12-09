@@ -25,6 +25,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # The argument that says what a tool call is doing, in the order tools use them.
+# The voice handler echoes the transcript as a bot message: owner words, never
+# Genesis text, so a reply to it is not a reply to Genesis.
+TRANSCRIPT_ECHO = "\U0001f3a4 "
 _PREVIEW_KEYS = ("description", "command", "file_path", "path", "pattern", "query", "url")
 
 
@@ -101,6 +104,24 @@ class HandlerContext:
         if not self.allowed_users:
             return True
         return user_id in self.allowed_users
+
+    @staticmethod
+    def reply_target_text(msg) -> str | None:
+        """The text (or caption) of the Genesis message *msg* replies to, read from
+        the update itself, so a voice or caption reply and a reply to one chunk of a
+        split answer get the message the owner chose. None when *msg* replies to no
+        message of this bot, or its id cannot be read."""
+        target = getattr(msg, "reply_to_message", None)
+        sender = getattr(target, "from_user", None)
+        try:
+            ours = sender is not None and sender.is_bot and sender.id == msg.get_bot().id
+        except Exception:
+            log.debug("Reply target not read; the stored row is used", exc_info=True)
+            return None
+        text = (getattr(target, "text", None) or getattr(target, "caption", None)) if ours else None
+        if not isinstance(text, str) or not text.strip() or text.startswith(TRANSCRIPT_ECHO):
+            return None
+        return text
 
     def owner_message_id(self, msg, user) -> int | None:
         """*msg*'s id when the OWNER wrote it (not another allowed user, not a

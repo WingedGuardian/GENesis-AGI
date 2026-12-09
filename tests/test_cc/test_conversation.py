@@ -354,6 +354,60 @@ async def test_a_terminal_turn_with_no_kept_reply_is_not_captured(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_terminal_turn_keeps_the_text_it_showed(
+    db, mock_invoker, assembler, chat_capture
+):
+    """A replay-unsafe failure after text was streamed returns only a notice; the
+    shown text is still kept, so the next turn's quote check covers it."""
+    from genesis.cc.exceptions import CCStreamTruncatedError
+    from genesis.cc.types import StreamEvent
+
+    _, spy = chat_capture
+    calls = 0
+
+    async def _stream(inv, on_event=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await on_event(StreamEvent(event_type="text", text="Shown before "))
+            await on_event(StreamEvent(event_type="text", text="the failure."))
+            raise CCStreamTruncatedError("line over the limit")
+        return _make_output(text=f"Reply {calls}")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    notice = list(loop._replies.values())[0][-1]
+    assert "Shown before the failure." not in notice  # the turn returned a notice
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    earlier = spy.call_args.args[3].earlier
+    assert earlier[:2] == ("Reply 1", "Shown before the failure.")
+    assert earlier[-1] == notice
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_text_before_a_tool_is_kept_once(
+    db, mock_invoker, assembler, chat_capture
+):
+    """The reply is only the last message; the turn showed more, kept as one entry."""
+    from genesis.cc.types import StreamEvent
+
+    _, spy = chat_capture
+
+    async def _stream(inv, on_event=None):
+        await on_event(StreamEvent(event_type="text", text="Let me check. "))
+        await on_event(StreamEvent(event_type="text", text="Done."))
+        return _make_output(text="Done.")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    assert spy.call_args.args[3].earlier == ("Let me check. Done.",)
+
+
+@pytest.mark.asyncio
 async def test_a_stale_resume_moves_the_kept_replies_to_the_new_session(
     db, mock_invoker, assembler, chat_capture
 ):

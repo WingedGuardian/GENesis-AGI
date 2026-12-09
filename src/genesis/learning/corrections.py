@@ -70,6 +70,7 @@ _TO_MEMORY = frozenset(
         "relaxes_gate",
         "quoted_material",
         "owner_file",
+        "owner_steering",  # an exact restatement of a steering rule, as owner_file
         "unanchored",
     }
 )
@@ -715,6 +716,9 @@ class ChatTurn:
     # Terminal only: the session's earlier Genesis replies, oldest first, as the loop
     # kept them (Telegram reads its own from telegram_messages).
     earlier: tuple[str, ...] = ()
+    # Telegram only: the text of the Genesis message the owner replied to, from the
+    # update (stored rows miss voice and caption replies and later answer chunks).
+    replied: str | None = None
 
 
 # Interim progress rows (channels/telegram/_progress.py): Genesis text, never a reply.
@@ -726,7 +730,8 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
 
     A Telegram turn is keyed by its chat, because message ids are unique per chat
     and a chat outlives its Genesis sessions. Its context is the Genesis message it
-    replies to, else the last Genesis reply stored before it; the quote check
+    replies to (``turn.replied`` from the update, else that message's stored row),
+    else the last Genesis reply stored before it; the quote check
     covers every Genesis message among the :data:`_LOOKBACK` messages before it in
     the same thread (a forum topic, or the chat's unthreaded messages). None when
     the message was never stored. A terminal turn has no stored messages: it is
@@ -768,8 +773,11 @@ async def chat_owner_turn(db, turn: ChatTurn) -> OwnerTurn | None:
         "WHERE chat_id = ? AND message_id = ? AND direction = 'outbound'",
         (turn.chat_id, own[2]),
     )
-    replied = await cursor.fetchone() if own[2] is not None else None
-    if replied is not None:
+    replied = await cursor.fetchone() if own[2] is not None and not turn.replied else None
+    if turn.replied:
+        context = turn.replied
+        replies.append(("genesis", context))
+    elif replied is not None:
         context = replied[0] or ""
         replies.append(("genesis", context))
     else:

@@ -418,6 +418,8 @@ async def test_a_rule_the_owner_steering_states_is_not_added(db_path, memory):
     counts = await cx.capture(db_path, _router(_result()), memory, [_turn()])
     assert counts == {"owner_steering": 1}
     assert await _rules(db_path) == []
+    # the restatement is kept in memory, like any owner-file restatement
+    assert memory.store.await_args.kwargs["tags"] == ["owner_correction", "owner_steering"]
     # case is kept: a different-case rule is not the owner's
     item = _result(rule="RUN the linter before every commit.")
     counts = await cx.capture(db_path, _router(item), memory, [_turn(line="11")])
@@ -1163,6 +1165,21 @@ async def test_a_terminal_turn_is_keyed_by_its_session(db_path):
         turn = await cx.chat_owner_turn(conn, cx.ChatTurn("gs-1", None, None, 123, OWNER))
     assert (turn.session_id, turn.locator, turn.context) == ("gs-1", "123", "")
     assert turn.genesis_texts == frozenset() and turn.origin_session == "gs-1"
+
+
+async def test_a_reply_target_from_the_update_is_the_context(db_path):
+    """A voice or caption reply, or a reply to an earlier chunk of a split answer,
+    has no stored reply target: the update's own text is the context."""
+    conn = await _chat(db_path)
+    try:
+        chunk = "First chunk of a long answer"
+        turn = await cx.chat_owner_turn(
+            conn, cx.ChatTurn("gs-1", 42, None, 5, OWNER, replied=chunk)
+        )
+        assert turn.context == chunk  # not GENESIS, the newest stored reply
+        assert chunk in turn.genesis_texts and GENESIS in turn.genesis_texts
+    finally:
+        await conn.close()
 
 
 async def test_a_chat_memory_names_the_genesis_session_and_no_line(db_path, memory):

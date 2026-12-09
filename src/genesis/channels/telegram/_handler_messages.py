@@ -16,6 +16,7 @@ from genesis.cc.exceptions import CCError
 from genesis.cc.model_names import effort_label, header_text, model_name_supports_effort
 from genesis.cc.types import ChannelType
 from genesis.channels import stt
+from genesis.channels.telegram._handler_context import TRANSCRIPT_ECHO
 from genesis.channels.telegram._handler_helpers import (
     _format_error,
     _reply_formatted,
@@ -307,6 +308,7 @@ async def _handle_text_inner(ctx: HandlerContext, msg, user, tid):
                 # slash intents (/task, /model, …) from the OWNER's reply only.
                 intent_text=msg.text if composite else None,
                 message_id=ctx.owner_message_id(msg, user),
+                replied_text=ctx.reply_target_text(msg),
             )
         finally:
             if progress is not None:
@@ -519,6 +521,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
                 message_id=ctx.owner_message_id(msg, user),
+                replied_text=ctx.reply_target_text(msg),
             )
         finally:
             if progress is not None:
@@ -562,7 +565,7 @@ async def _handle_voice_inner(ctx: HandlerContext, msg, user, voice, context, wh
 
             # Transcription echo — best-effort, after response delivery
             try:
-                await msg.reply_text(f"\U0001f3a4 {text}")
+                await msg.reply_text(f"{TRANSCRIPT_ECHO}{text}")
             except Exception:
                 log.debug("Transcription echo failed for %s", user.id, exc_info=True)
 
@@ -708,6 +711,7 @@ async def _handle_media_inner(
                 session_key=interrupt_key(*ikey),
                 chat_id=str(msg.chat.id),
                 message_id=ctx.owner_message_id(msg, user),
+                replied_text=ctx.reply_target_text(msg),
                 owner_text=caption or "",  # the prompt around it is Genesis's wording
             )
         finally:
