@@ -11,16 +11,27 @@ to avoid circular imports from any config loader.
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import logging
+import os
+import stat
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import yaml
 
 logger = logging.getLogger(__name__)
+_CONFIG_LOCK_TIMEOUT = 5
 
 
 class ConfigOverlayError(ValueError):
     """A strict caller cannot safely ignore an invalid configuration file."""
+
+
+class ConfigWriteLockError(OSError):
+    """A managed write could not acquire the configuration lock."""
 
 
 def _user_config_dir() -> Path:
@@ -31,6 +42,39 @@ def _user_config_dir() -> Path:
     tests can monkeypatch it.
     """
     return Path.home() / ".genesis" / "config"
+
+
+@asynccontextmanager
+async def config_write_lock(user_dir: Path | None = None) -> AsyncIterator[None]:
+    """Serialize managed YAML transactions across local processes.
+
+    All writers use a lock file beside the canonical config directory, including
+    writers updating repo-sibling overlays. Atomic publication replaces YAML
+    inodes, and install backups copy the config tree. Keep the lock outside it.
+    """
+    directory = _user_config_dir() if user_dir is None else user_dir
+    lock_path = directory.parent / f".{directory.name}-write.lock"
+    try:
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise ConfigWriteLockError("Could not open the local configuration lock") from exc
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ConfigWriteLockError("The local configuration lock must be a regular file")
+            async with asyncio.timeout(_CONFIG_LOCK_TIMEOUT):
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        await asyncio.sleep(0.02)
+        except OSError as exc:
+            raise ConfigWriteLockError("Could not lock the local configuration") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 def _resolve_overlay_path(base_path: Path) -> Path:
