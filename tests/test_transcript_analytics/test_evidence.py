@@ -101,6 +101,9 @@ def test_encrypted_local_archive_fallback_and_authentication(tmp_path, monkeypat
     archive = tmp_path / f"v2-{hashlib.sha256(relative.encode()).hexdigest()}.tar.gpg"
     password = "synthetic-evidence-password"  # pragma: allowlist secret — synthetic fixture
     monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", password)
+    gpg_home = tmp_path / "gnupg"
+    gpg_home.mkdir(mode=0o700)
+    monkeypatch.setenv("GNUPGHOME", str(gpg_home))
     subprocess.run(
         [
             "gpg",
@@ -125,6 +128,14 @@ def test_encrypted_local_archive_fallback_and_authentication(tmp_path, monkeypat
     assert out["origin"] == "local encrypted archive"
     assert out["target_available"]
     assert json.loads(out["records"][0]["text"]) == json.loads(raw)
+    shared = tmp_path / ".genesis" / "shared" / "guardian"
+    shared.mkdir(parents=True)
+    (shared / "backup_rotation_passphrase.env").write_text(f"GENESIS_BACKUP_PASSPHRASE={password}\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "synthetic-new-evidence-key")
+    assert evidence.read_reference(
+        tmp_path / "gone", relative, 1, archive_dir=tmp_path, expected_id="example"
+    )["target_available"]
     content = bytearray(archive.read_bytes())
     content[-1] ^= 1
     archive.write_bytes(content)

@@ -291,6 +291,28 @@ reject embedded LF; the guardian's byte-oriented decryption also rejects NUL.
 Existing single-line keys retain their spaces, quotes, carriage returns and
 Unicode bytes. Missing-key handling remains the caller's existing policy.
 
+When the dashboard rotates the backup passphrase, it stages the previous key
+in a separate private Guardian escrow file before updating the live setting.
+It escrows the new key before releasing the backup lock. If saving the new key
+to recovery escrow fails, resubmit the same passphrase in the dashboard to
+complete the write. Backup pauses a pending rotation if the live key is missing
+or the configured recovery escrow has a different key. If you manage a custom
+`GENESIS_PASSPHRASE_ESCROW` file, update it to the new key before resuming backup.
+Backup verifies or re-encrypts retained ciphertext even when the original file
+is gone. It reuses
+verification for unchanged files on later runs. An incomplete generation
+keeps the previous key staged and withholds publication of the mixed archive.
+Retirement follows successful publication. If Guardian is configured, the
+rotation remains pending until its mirror matches the current ciphertext and
+the host confirms its archive. The next backup checks that confirmation before
+it regenerates ciphertext. The previous key remains staged while Guardian
+credential monitoring or the shared mount is unavailable. Guardian verifies mirrored
+ciphertext and re-encrypts files held only in its host archive before advancing
+the archive escrow. Both keys remain available during an interrupted archive
+update. The restore script and Guardian can use the staged key when current-key
+authentication fails. Keep the previous key separately for historical dated
+snapshots.
+
 Encrypted backup readers share the standalone `guardian/cred_integrity.py`
 decryption boundary, which also runs under system Python during credential
 recovery. A `.gpg` suffix or successful GPG exit alone is insufficient: readers

@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import urllib.parse
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -792,6 +793,9 @@ def backup_config_set():
         _key_value,
         _update_secrets_file,
     )
+    from genesis.env import secrets_path
+    from genesis.guardian.backup_rotation import RotationPending, prepare_rotation
+    from genesis.guardian.cred_integrity import _backup_passphrase_value
 
     data = request.get_json(silent=True) or {}
     errors: list[str] = []
@@ -867,18 +871,15 @@ def backup_config_set():
 
     passphrase = data.get("passphrase")
     if passphrase:
-        cleaned = _clean(passphrase)
-        if cleaned is None:
+        cleaned = _clean(passphrase) if isinstance(passphrase, str) else None
+        if not cleaned:
             errors.append("passphrase is invalid")
         else:
-            env_updates["GENESIS_BACKUP_PASSPHRASE"] = cleaned
-            current = _key_value("GENESIS_BACKUP_PASSPHRASE")
-            if current and current != cleaned:
-                warnings.append(
-                    "Rotating the passphrase does NOT re-encrypt existing "
-                    "backups. Keep the old passphrase until you have verified "
-                    "a fresh backup with the new one."
-                )
+            record = f"GENESIS_BACKUP_PASSPHRASE={cleaned}\n"
+            if record.splitlines(keepends=True) != [record] or _backup_passphrase_value(record.encode()) != cleaned:
+                errors.append("passphrase cannot be represented in the backup secrets file")
+            else:
+                env_updates["GENESIS_BACKUP_PASSPHRASE"] = cleaned
 
     # Schedule — managed via the systemd user timer. Disabling must NOT require a
     # valid interval (a host on a hand-edited "custom" schedule must still be able
@@ -899,9 +900,30 @@ def backup_config_set():
 
     if env_updates:
         try:
-            _update_secrets_file(env_updates)
-            for k, v in env_updates.items():
-                os.environ[k] = v
+            def current_passphrase():
+                path = secrets_path()
+                try:
+                    configured = _backup_passphrase_value(path.read_bytes())
+                except FileNotFoundError:
+                    configured = None
+                return configured or _key_value("GENESIS_BACKUP_PASSPHRASE")
+
+            requested = env_updates.get("GENESIS_BACKUP_PASSPHRASE")
+            preparation = (
+                prepare_rotation(current_passphrase, requested)
+                if requested is not None else nullcontext(False)
+            )
+            with preparation as rotating:
+                _update_secrets_file(env_updates)
+                for k, v in env_updates.items():
+                    os.environ[k] = v
+            if rotating:
+                warnings.append(
+                    "The next backup will re-encrypt retained copies using the staged old "
+                    "passphrase. Keep your previous passphrase for historical snapshots."
+                )
+        except RotationPending as exc:
+            return jsonify({"error": str(exc)}), 409
         except SecretsFileMissingError:
             logger.warning("Backup secrets update refused: the file does not exist")
             return jsonify({"error": _MISSING_FILE_MESSAGE}), 409

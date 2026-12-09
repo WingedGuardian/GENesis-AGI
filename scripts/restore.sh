@@ -338,9 +338,19 @@ _cred_fallback_sources() {
 # decrypt_file <src.gpg> <dst>
 decrypt_file() {
     local src="$1" dst="$2"
+    shift 2
     backup_passphrase_valid "$_BACKUP_PASSPHRASE" || return 1
-    printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
-        "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" decrypt-backup "$src" "$dst" 2>/dev/null
+    if printf '%s' "$_BACKUP_PASSPHRASE" | python3 \
+        "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" decrypt-backup "$src" "$dst" "$@" 2>/dev/null; then
+        return 0
+    fi
+    [ -n "${_ROTATION_ALTERNATE:-}" ] && [ "$_ROTATION_ALTERNATE" != "$_BACKUP_PASSPHRASE" ] || return 1
+    if printf '%s' "$_ROTATION_ALTERNATE" | python3 \
+        "$_SCRIPT_DIR/../src/genesis/guardian/cred_integrity.py" decrypt-backup "$src" "$dst" "$@" 2>/dev/null; then
+        log "Restored a backup payload using the pending rotation credential"
+        return 0
+    fi
+    return 1
 }
 
 # _pv_overlaps <a> <b>: true when the two paths are the same or one holds the
@@ -781,6 +791,31 @@ PYBOUNDARY
     elif [ -s "$marker" ]; then warn "off-site: unknown COMPLETE format; extra recovery withheld"; fi
 }
 
+_load_rotation_credential() {
+    local path pending="" escrow_source="${ESCROW_SOURCE:-}"
+    for path in \
+        "${escrow_source:+${escrow_source%/*}/backup_rotation_passphrase.env}" \
+        "$HOME/.genesis/shared/guardian/backup_rotation_passphrase.env" \
+        "$HOME/.local/state/genesis-guardian/shared/guardian/backup_rotation_passphrase.env" \
+        "$HOME/.local/state/genesis-guardian/creds-archive/backup_rotation_passphrase.env"; do
+        [ -f "$path" ] || continue
+        if ! pending="$(PYTHONPATH="$_SCRIPT_DIR/../src" python3 -m genesis.guardian.backup_rotation previous "$path")"; then
+            warn "could not read the pending rotation credential"
+            return
+        fi
+        if [ -n "$pending" ] && [ "$pending" != "$_BACKUP_PASSPHRASE" ]; then
+            if [ -n "$_BACKUP_PASSPHRASE" ]; then
+                _ROTATION_ALTERNATE="$pending"
+            else
+                _BACKUP_PASSPHRASE="$pending"
+            fi
+            return 0
+        fi
+    done
+    return 0
+}
+
+_load_rotation_credential
 if $_EXPLICIT_LOCAL_SOURCE; then
     log "Using explicit local source without off-site replacement"
     if [ -n "$REQUESTED_SNAPSHOT" ]; then
@@ -1453,9 +1488,18 @@ if [ -d "$BACKUP_DIR/transcripts" ]; then
         _v2_flags+=(--selected "$_selected_transcripts")
     fi
     _v2_rc=0
-    _v2_count=$(printf '%s' "$_BACKUP_PASSPHRASE" | python3 "$_SCRIPT_DIR/lib/transcript_archive.py" restore-set \
-        "$BACKUP_DIR/transcripts" --root "$HOME/.claude/projects" "--project=$_CC_PROJECT_ID" \
-        --scratch "$GENESIS_BIG_TMP" "${_v2_flags[@]}") || _v2_rc=$?
+    if [ -n "${_ROTATION_ALTERNATE:-}" ]; then
+        _v2_flags+=(--rotation-credential)
+    fi
+    _v2_count=$(
+        if [ -n "${_ROTATION_ALTERNATE:-}" ]; then
+            printf '%s\0%s' "$_BACKUP_PASSPHRASE" "$_ROTATION_ALTERNATE"
+        else
+            printf '%s' "$_BACKUP_PASSPHRASE"
+        fi | python3 "$_SCRIPT_DIR/lib/transcript_archive.py" restore-set \
+            "$BACKUP_DIR/transcripts" --root "$HOME/.claude/projects" "--project=$_CC_PROJECT_ID" \
+            --scratch "$GENESIS_BIG_TMP" "${_v2_flags[@]}"
+    ) || _v2_rc=$?
     [[ "$_v2_count" =~ ^[0-9]+$ ]] && _TRANSCRIPT_RESTORED=$_v2_count
     [ "$_v2_rc" -eq 0 ] || warn "transcript restore incomplete (invalid captures or unresolved freshness)"
     rm -f "${_selected_transcripts:-}"
@@ -1946,7 +1990,7 @@ if [ -f "$SECRETS_SRC" ]; then
             log "Secrets: would decrypt → $SECRETS_FILE"
         elif confirm "Decrypt secrets → $SECRETS_FILE?"; then
             mkdir -p -m 0700 "$(dirname "$SECRETS_FILE")"
-            if decrypt_file "$SECRETS_SRC" "$SECRETS_FILE"; then
+            if decrypt_file "$SECRETS_SRC" "$SECRETS_FILE" --rotation-secrets-home "$HOME"; then
                 chmod 0600 "$SECRETS_FILE"
                 _SECRETS_RESTORED=true
                 log "Secrets: decrypted → $SECRETS_FILE (chmod 0600)"

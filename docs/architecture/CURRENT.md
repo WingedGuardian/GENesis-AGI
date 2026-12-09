@@ -2869,7 +2869,7 @@ radius) and the container-side Sentinel (CC-driven diagnosis/repair).
 ```yaml subsystem-map
 entry: guardian-sentinel
 modules: [guardian, sentinel, tz_align_config.py]
-verified: 204c69c1f 2026-11-22
+verified: 6660d302e 2026-12-08
 ```
 
 - **guardian/** is bidirectional: host side (`python -m genesis.guardian`,
@@ -2953,6 +2953,12 @@ verified: 204c69c1f 2026-11-22
   destinations only after successful authentication; the streaming API accepts
   results only after checking the complete message. Native GPG controls cover
   this candidate; installed rollout and configured-NAS writes remain unverified.
+- **Backup passphrase rotation (development candidate)**: dashboard rotation
+  stages the previous key in Guardian escrow before changing the active key.
+  The backup verifies retained data before publishing the new generation.
+  Guardian verifies its mirror and re-encrypts any credentials held only in its
+  host archive before advancing the archive escrow. Restore can authenticate
+  a retained payload using the staged key during the transition.
 - **guard-layer watch** (`guardian/guard_layer_watch.py`, a SIDE-watch in
   `run_check`, not a `probe_*`): asks whether the AGENT TOOLING can still
   evaluate — the `genesis-hook` LAUNCHER end to end, the container venv

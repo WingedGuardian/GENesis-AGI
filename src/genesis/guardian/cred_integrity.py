@@ -441,7 +441,9 @@ def _gpg_decrypt(src: Path, passphrase: str) -> bytes:
     return _gpg_run(src, passphrase, subprocess.PIPE, None, timeout=60)
 
 
-def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> None:
+def decrypt_backup_file(
+    src: Path, target: Path, passphrase: str | bytes, *, rotation_secrets_home: Path | None = None,
+) -> None:
     """Publish authenticated plaintext atomically; failure preserves target.
 
     GPG can emit all plaintext before discovering a bad trailer. It therefore
@@ -450,8 +452,14 @@ def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> Non
     target = Path(target)
     fd, name = tempfile.mkstemp(prefix=".gpg-restore-", dir=target.parent)
     try:
-        with os.fdopen(fd, "wb") as stage:
+        with os.fdopen(fd, "w+b") as stage:
             _gpg_run(src, passphrase, stage, target.parent)
+            if rotation_secrets_home is not None and (key := _rotation_recovery_key(rotation_secrets_home)):
+                stage.seek(0)
+                data = _preserve_rotation_key(stage.read(), key)
+                stage.seek(0)
+                stage.write(data)
+                stage.truncate()
             stage.flush()
             os.fsync(stage.fileno())
         os.replace(name, target)
@@ -514,7 +522,13 @@ def restore_file(
     try:
         data = _gpg_decrypt(src, passphrase)
     except _DecryptError as exc:
-        return RestoreResult(False, "decrypt_failed", detail=str(exc))
+        pending = _pending_rotation_passphrase(home)
+        if not pending or pending == passphrase:
+            return RestoreResult(False, "decrypt_failed", detail=str(exc))
+        try:
+            data = _gpg_decrypt(src, pending)
+        except _DecryptError:
+            return RestoreResult(False, "decrypt_failed", detail=str(exc))
 
     decrypted = validate_bytes(target.kind, data, target.required_keys, target.min_keys)
     if not decrypted.ok:
@@ -522,6 +536,11 @@ def restore_file(
             False, "backup_invalid",
             detail=f"decrypted backup {decrypted.status}: {decrypted.detail}",
         )
+    if target.name == "secrets_env" and (key := _rotation_recovery_key(home)):
+        try:
+            data = _preserve_rotation_key(data, key)
+        except ValueError:
+            return RestoreResult(False, "backup_invalid", detail="could not preserve the pending backup key")
 
     target_path = credential_path(target, home, repo_root)
     tmp = target_path.with_name(f".{target_path.name}.restore-tmp-{os.getpid()}")
@@ -633,7 +652,46 @@ def resolve_passphrase(home: Path, repo_root: Path | None = None) -> str | None:
             return val
     except (OSError, ValueError):
         pass
+    return _pending_rotation_passphrase(home)
+
+
+def _pending_rotation_passphrase(home: Path) -> str | None:
+    rotation = home / ".genesis/shared/guardian/backup_rotation_passphrase.env"
+    try:
+        return _backup_passphrase_value(rotation.read_bytes(), escrow=True)
+    except (OSError, ValueError):
+        return None
+
+
+def _rotation_recovery_key(home: Path) -> str | None:
+    """Select the already-authorized new key when recovering older settings."""
+    for root in (
+        home / ".genesis/shared/guardian",
+        home / ".local/state/genesis-guardian/shared/guardian",
+    ):
+        try:
+            previous = _backup_passphrase_value((root / "backup_rotation_passphrase.env").read_bytes(), escrow=True)
+            current = _backup_passphrase_value((root / "backup_passphrase.env").read_bytes(), escrow=True)
+            if previous and current and current != previous:
+                _gpg_password(current)
+                return current
+        except (OSError, ValueError):
+            continue
     return None
+
+
+def _preserve_rotation_key(data: bytes, password: str) -> bytes:
+    if _backup_passphrase_value(data) == password:
+        return data
+    key = "GENESIS_BACKUP_PASSPHRASE"
+    assignments = (f"{key}={password}", f"{key}='{password}'", f'{key}="{password}"')
+    for assignment in assignments:
+        record = assignment.encode("utf-8")
+        if _backup_passphrase_value(record) == password:
+            other = b"\n".join(line for line in data.split(b"\n") if _backup_passphrase_value(line) is None)
+            separator = b"\n" if other and not other.endswith(b"\n") else b""
+            return other + separator + record + b"\n"
+    raise ValueError("pending rotation key cannot be written as a backup settings record")
 
 
 # ── Rate-cap helper (shared policy primitive) ───────────────────────────────
@@ -716,6 +774,7 @@ def main(argv: list[str] | None = None) -> int:
     p_decrypt = sub.add_parser("decrypt-backup")
     p_decrypt.add_argument("source", type=Path)
     p_decrypt.add_argument("target", type=Path)
+    p_decrypt.add_argument("--rotation-secrets-home", type=Path)
 
     p_stream = sub.add_parser("decrypt-backup-stream")
     p_stream.add_argument("source", type=Path)
@@ -723,7 +782,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "decrypt-backup":
         try:
-            decrypt_backup_file(args.source, args.target, sys.stdin.buffer.read())
+            decrypt_backup_file(
+                args.source, args.target, sys.stdin.buffer.read(), rotation_secrets_home=args.rotation_secrets_home,
+            )
         except (OSError, ValueError, subprocess.SubprocessError):
             print("encrypted backup authentication failed", file=sys.stderr)
             return 1

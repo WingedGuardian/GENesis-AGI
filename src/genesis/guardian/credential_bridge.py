@@ -15,6 +15,8 @@ host reads from $STATE_DIR/shared/guardian/telegram_creds.env.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import hashlib
 import logging
 import os
 import shutil
@@ -371,9 +373,10 @@ def mirror_credential_backup(
     dest_root.mkdir(parents=True, exist_ok=True)
     os.chmod(dest_root, stat.S_IRWXU)  # 0700
 
+    rotating = (shared_base / _CREDS_SUBDIR / "backup_rotation_passphrase.env").is_file()
     for rel, srcf in src_files.items():
         destf = dest_root / rel
-        if _needs_copy(srcf, destf):
+        if _needs_copy(srcf, destf) or (rotating and not _same_ciphertext(srcf, destf)):
             _atomic_copy(srcf, destf)
 
     # Prune mirror files whose source vanished (containment-guarded); keep the
@@ -519,7 +522,6 @@ def propagate_guardian_credentials(
     for fn in (
         propagate_telegram_credentials,
         propagate_provisioning_credentials,
-        propagate_backup_passphrase,
         propagate_cc_oauth_token,
         propagate_internal_api_token,
     ):
@@ -531,17 +533,41 @@ def propagate_guardian_credentials(
         if path:
             written.append(path)
 
-    # Mirror leg has a different source (the backup clone, not secrets.env), so it
-    # is called explicitly rather than in the secrets-path loop above.
+    # The host archives both the escrow and mirror under this same directory
+    # lock. A shared DR lock keeps the backup clone stable while we copy it.
     try:
-        mirror = mirror_credential_backup(shared_dir=shared_dir)
+        from genesis.guardian.backup_rotation import backup_restore_lock
+
+        shared_guardian = (shared_dir or _CONTAINER_SHARED_DIR) / _CREDS_SUBDIR
+        shared_guardian.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with backup_restore_lock(fcntl.LOCK_SH), credential_mirror_lock(shared_guardian):
+            try:
+                escrow = propagate_backup_passphrase(shared_dir=shared_dir, secrets_path=secrets_path)
+            except Exception as exc:  # noqa: BLE001 — a failed escrow cannot suppress mirror work
+                logger.warning("backup passphrase propagation failed: %s", exc)
+            else:
+                if escrow:
+                    written.append(escrow)
+            mirror = mirror_credential_backup(shared_dir=shared_dir)
+            if mirror:
+                written.append(mirror)
+    except BlockingIOError:
+        logger.debug("Credential mirror waits for backup, restore or host archive to finish")
     except Exception as exc:  # noqa: BLE001 — must never break the tick
         logger.warning("credential backup mirror failed: %s", exc)
-        mirror = None
-    if mirror:
-        written.append(mirror)
 
     return written
+
+
+@contextlib.contextmanager
+def credential_mirror_lock(directory: Path):
+    """Keep the shared credential bundle stable for host archival."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _write_creds_atomic(out_dir: Path, filename: str, creds: dict[str, str]) -> Path:
@@ -586,6 +612,14 @@ def _needs_copy(src: Path, dest: Path) -> bool:
     except OSError:
         return True
     return s.st_size != d.st_size or int(s.st_mtime) != int(d.st_mtime)
+
+
+def _same_ciphertext(source: Path, destination: Path) -> bool:
+    try:
+        with source.open("rb") as src, destination.open("rb") as dst:
+            return hashlib.file_digest(src, "sha256").digest() == hashlib.file_digest(dst, "sha256").digest()
+    except OSError:
+        return False
 
 
 def _atomic_copy(src: Path, dest: Path, mode: int = 0o600) -> None:

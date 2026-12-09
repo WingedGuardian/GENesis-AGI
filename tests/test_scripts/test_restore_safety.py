@@ -319,6 +319,61 @@ def test_database_only_restore_skips_every_non_database_payload(sandbox):
     assert restored == "42"
 
 
+@pytest.mark.skipif(not shutil.which("gpg"), reason="gpg unavailable")
+def test_database_only_restore_uses_rotation_escrow_for_previous_snapshot(sandbox, monkeypatch):
+    home = sandbox["home"]
+    escrow = home / ".genesis" / "shared" / "guardian"
+    escrow.mkdir(parents=True)
+    (escrow / "backup_rotation_passphrase.env").write_text("GENESIS_BACKUP_PASSPHRASE=fixture-old-key\n")
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "fixture-new-key")
+    gpg_home = home / ".gnupg"
+    gpg_home.mkdir(mode=0o700)
+    monkeypatch.setenv("GNUPGHOME", str(gpg_home))
+    backup = _seed_backup(sandbox["tmp"])
+    encrypted = backup / "data" / "genesis.sql.gpg"
+    subprocess.run(
+        ["gpg", "--no-options", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+         "--symmetric", "--output", str(encrypted), str(backup / "data" / "genesis.sql")],
+        input=b"fixture-old-key", check=True, capture_output=True,
+    )
+
+    result = _run_restore(sandbox, "--database-only")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pending rotation credential" in result.stdout
+    db = sandbox["gd"] / "data" / "genesis.db"
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT x FROM t").fetchone() == (42,)
+
+
+@pytest.mark.skipif(not shutil.which("gpg"), reason="gpg unavailable")
+def test_restoring_older_secrets_preserves_the_pending_new_backup_key(sandbox, monkeypatch):
+    home = sandbox["home"]
+    guardian = home / ".genesis" / "shared" / "guardian"
+    guardian.mkdir(parents=True)
+    (guardian / "backup_rotation_passphrase.env").write_text("GENESIS_BACKUP_PASSPHRASE=fixture-old-key\n")
+    (guardian / "backup_passphrase.env").write_text("GENESIS_BACKUP_PASSPHRASE=fixture-new-key\n")
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "fixture-new-key")
+    gpg_home = home / ".gnupg"
+    gpg_home.mkdir(mode=0o700)
+    monkeypatch.setenv("GNUPGHOME", str(gpg_home))
+    backup = _seed_backup(sandbox["tmp"])
+    old_secrets = sandbox["tmp"] / "previous-secret-fixture"
+    old_secrets.write_text("FOO=original-value\nGENESIS_BACKUP_PASSPHRASE=fixture-old-key\n")
+    source = backup / "secrets" / "secrets.env.gpg"
+    source.parent.mkdir()
+    subprocess.run(
+        ["gpg", "--no-options", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+         "--symmetric", "--output", str(source), str(old_secrets)],
+        input=b"fixture-old-key", check=True, capture_output=True,
+    )
+
+    result = _run_restore(sandbox)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (sandbox["gd"] / "secrets.env").read_text() == "FOO=original-value\nGENESIS_BACKUP_PASSPHRASE=fixture-new-key\n"
+
+
 def test_database_only_restore_keeps_newer_guard_when_not_quarantined(sandbox):
     db = _seed_live_db(sandbox["gd"])
     backup = _seed_backup(sandbox["tmp"])

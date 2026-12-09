@@ -2,6 +2,11 @@
 # Immutable transcript objects with authenticated dated inventories.
 # Caller holds the host backup/restore lock. Host IDs must be unique.
 _pool_python() {
+    if [ "$1" = pool-read ] && [ -n "${_ROTATION_ALTERNATE:-}" ]; then
+        printf '%s\0%s' "$_BACKUP_PASSPHRASE" "$_ROTATION_ALTERNATE" \
+            | python3 "$_SCRIPT_DIR/lib/transcript_archive.py" "$@" --rotation-credential
+        return
+    fi
     printf '%s' "$_BACKUP_PASSPHRASE" | python3 "$_SCRIPT_DIR/lib/transcript_archive.py" "$@"
 }
 _pool_host_safe() { [[ "$1" =~ ^Genesis/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }

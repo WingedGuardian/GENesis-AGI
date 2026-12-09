@@ -2071,6 +2071,107 @@ def test_a_kept_copy_the_new_passphrase_cannot_open_is_a_gap(backup_env, tmp_pat
     assert len(list((repo / "identity" / "unopenable").iterdir())) == 1
 
 
+def test_rotation_reencrypts_retained_payloads_before_publishing(backup_env, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from genesis.guardian import backup_rotation, cred_watch
+    from genesis.guardian.credential_bridge import mirror_credential_backup
+
+    home = backup_env["home"]
+    monkeypatch.setenv("GNUPGHOME", str(home / ".gnupg"))
+    repo = _repo(backup_env)
+    project = home / ".claude" / "projects" / str(backup_env["gd"]).replace("/", "-")
+    transcript = project / "rotation-fixture.jsonl"
+    transcript.write_text('{"type":"fixture"}\n')
+    memory = project / "memory" / "note.md"
+    eval_file = home / ".genesis" / "eval" / "unopenable" / "rotation.json"
+    eval_file.parent.mkdir(parents=True)
+    eval_file.write_text('{"fixture":true}\n')
+    user = _seed_user_config(home)
+    credential = home / ".ssh" / "id_ed25519"
+    credential.parent.mkdir(mode=0o700)
+    credential.write_text("synthetic archived credential\n")
+    shared = home / ".genesis" / "shared"
+    guardian = shared / "guardian"
+    guardian.mkdir(parents=True)
+    escrow = guardian / backup_rotation._ROTATION_ESCROW
+    active_escrow = guardian / "backup_passphrase.env"
+    backup_rotation.stage_rotation_credential(active_escrow, "testpass")
+    host = SimpleNamespace(state_path=home / ".genesis")
+    offsite = tmp_path / "offsite"
+    offsite.mkdir()
+    first = _run_local(backup_env, offsite)
+    assert first.returncode == 0, first.stdout + first.stderr
+    mirror = mirror_credential_backup(shared_dir=shared, backup_dir=repo)
+    assert mirror is not None
+    cred_watch._archive_mirror(host, mirror, active_escrow)
+    for source in (transcript, memory, eval_file, user / "ego.local.yaml", credential):
+        source.unlink()
+    changed = project / "memory" / ".consolidate-lock"
+    original_capture = _repo(backup_env) / "memory" / ".consolidate-lock.gpg"
+    new_mtime = original_capture.stat().st_mtime + 2
+    changed.write_text("updated after the first backup\n")
+    os.utime(changed, (new_mtime, new_mtime))
+    backup_rotation.stage_rotation_credential(escrow, "testpass", require_guardian=True)
+    before = (repo / "secrets" / "secrets.env.gpg").read_bytes()
+    refused = _run_local(backup_env, offsite, {"GENESIS_BACKUP_PASSPHRASE": "newpass"})
+    assert refused.returncode != 0
+    assert "live settings and recovery escrow" in refused.stdout
+    assert (repo / "secrets" / "secrets.env.gpg").read_bytes() == before
+
+    backup_rotation.stage_rotation_credential(active_escrow, "newpass", replace=True)
+    snapshots = _snaps(offsite)
+    remote = tmp_path / "remote.git"
+    remote_head = ["git", "-C", str(remote), "rev-parse", "main"]
+    published_head = subprocess.check_output(remote_head)
+    override = guardian / "operator-recovery.env"
+    backup_rotation.stage_rotation_credential(override, "testpass")
+    stale_override = _run_local(backup_env, offsite, {
+        "GENESIS_BACKUP_PASSPHRASE": "newpass", "GENESIS_PASSPHRASE_ESCROW": str(override),
+    })
+    assert stale_override.returncode != 0
+    assert "configured recovery escrow" in stale_override.stdout
+    assert subprocess.check_output(remote_head) == published_head
+    assert _snaps(offsite) == snapshots
+
+    # An interrupted writer can leave a new-key ciphertext beside old-key files.
+    # A scheduled retry that lost its live setting must never publish this tree.
+    retained = repo / "memory" / "note.md.gpg"
+    assert backup_rotation.reencrypt_retained_payload(retained, b"testpass", b"newpass")
+    no_key = _run_local(backup_env, offsite, {"GENESIS_BACKUP_PASSPHRASE": ""})
+    assert no_key.returncode != 0
+    assert "pending backup rotation requires the live backup passphrase" in no_key.stdout
+    assert subprocess.check_output(remote_head) == published_head
+    assert _snaps(offsite) == snapshots
+
+    result = _run_local(backup_env, offsite, {"GENESIS_BACKUP_PASSPHRASE": "newpass"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert escrow.exists()
+    assert mirror_credential_backup(shared_dir=shared, backup_dir=repo) == mirror
+    cred_watch._archive_mirror(host, mirror, active_escrow)
+    assert backup_rotation.mirror_current(repo, mirror, b"newpass")
+    verified = (repo / "secrets" / "secrets.env.gpg").read_bytes()
+    retired = _run_local(backup_env, offsite, {"GENESIS_BACKUP_PASSPHRASE": "newpass"})
+    assert retired.returncode == 0, retired.stdout + retired.stderr
+    assert "Backup passphrase rotation verified" in retired.stdout
+    assert (repo / "secrets" / "secrets.env.gpg").read_bytes() != verified
+    for rel, expected in (
+        ("transcripts/rotation-fixture.jsonl.gpg", b'{"type":"fixture"}\n'),
+        ("memory/note.md.gpg", b"remembered\n"),
+        ("memory/.consolidate-lock.gpg", b"updated after the first backup\n"),
+        ("eval/unopenable/rotation.json.gpg", b'{"fixture":true}\n'),
+        ("creds/ssh/id_ed25519.gpg", b"synthetic archived credential\n"),
+    ):
+        plaintext = subprocess.run(
+            ["gpg", "--batch", "--no-symkey-cache", "--pinentry-mode", "loopback",
+             "--passphrase-fd", "0", "--decrypt", str(repo / rel)],
+            input=b"newpass", capture_output=True, check=True,
+        ).stdout
+        assert plaintext == expected
+    assert not escrow.exists()
+    assert _status(backup_env)["offsite_confirmed"] is True
+
+
 def test_a_kept_copy_that_fails_for_another_reason_stays_in_place(backup_env, tmp_path):
     """Only gpg's own wrong-passphrase verdict sets a copy aside. A damaged copy
     (or any other failure) is reported and left where restore can still try it."""
