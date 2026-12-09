@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiosqlite
 import pytest
@@ -23,81 +24,77 @@ _PAST = {"trigger": "2026-01-02", "recheck": "echo synthetic", "detail": "dated"
 _FUTURE = {"trigger": "2999-01-01", "recheck": "echo later", "detail": "not yet"}
 
 
-@pytest.mark.parametrize("column", ["evidence", "rechecks"])
-def test_log_keeps_raw_record_when_decode_succeeds_but_indented_encode_fails(
-    tmp_path, capsys, column
+@pytest.mark.parametrize(
+    ("fault", "column"),
+    [("decode", "rechecks"), ("encode", "evidence"), ("encode", "rechecks")],
+)
+def test_log_preserves_records_when_json_hits_recursion_limit(
+    tmp_path, capsys, monkeypatch, fault, column
 ):
-    import sys
+    from genesis.db.crud import pr_verifications as crud
 
     db = tmp_path / "synthetic.db"
     _build_rechecks(db, [_EVENT])
+    neighbor = "owner/z-next"
+    raw = ' [ "fixture" ] '
+    parsed = json.loads(raw)
 
-    def serialization_probe(raw):
-        try:
-            parsed = json.loads(raw)
-        except RecursionError:
-            return False
-        try:
-            json.dumps({column: parsed}, indent=2, sort_keys=True, ensure_ascii=True, default=str)
-        except RecursionError:
-            return True
-        return False
+    async def prepare_rows():
+        async with aiosqlite.connect(db) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                f"UPDATE pr_verifications SET {column} = ? WHERE repo = ?", (raw, REPO)
+            )
+            await crud.open_verification(
+                conn,
+                repo=neighbor,
+                pr_number=40,
+                pr_title="synthetic",
+                merged_at="2026-09-21T11:00:00+00:00",
+                now=NOW,
+            )
+            await crud.close_verification(
+                conn,
+                repo=neighbor,
+                pr_number=40,
+                verdict="pass-with-measured-gaps",
+                reason="synthetic",
+                evidence="{}",
+                now=NOW,
+                rechecks=[_EVENT],
+            )
+            stored, _ = await crud.list_for_pr(conn, pr_number=40)
+            return stored
 
-    def decode_succeeds_encode_fails(raw):
-        # Match the log entry point plus its record formatter's call depth.
-        return serialization_probe(raw)
+    stored = asyncio.run(prepare_rows())
+    failures = []
 
-    previous_limit = sys.getrecursionlimit()
-    try:
-        # Control the interpreter boundary, then sweep instead of guessing a
-        # magic nesting depth whose result depends on pytest's own call stack.
-        sys.setrecursionlimit(1000)
-        raw = None
-        for depth in range(600, 1000):
-            candidate = "[" * depth + "0" + "]" * depth
-            if decode_succeeds_encode_fails(candidate):
-                raw = candidate
-                break
-        assert raw is not None, "the controlled decoder/encoder boundary must be exercised"
+    def load(value, **kwargs):
+        if fault == "decode" and value == raw:
+            failures.append(fault)
+            raise RecursionError("fixture decoder limit")
+        return json.loads(value, **kwargs)
 
-        async def corrupt_and_add_neighbor():
-            from genesis.db.crud import pr_verifications as crud
+    def dump(record, **kwargs):
+        if fault == "encode" and record[column] == parsed:
+            failures.append(fault)
+            raise RecursionError("fixture encoder limit")
+        return json.dumps(record, **kwargs)
 
-            async with aiosqlite.connect(db) as conn:
-                await conn.execute(
-                    f"UPDATE pr_verifications SET {column} = ? WHERE repo = ?", (raw, REPO)
-                )
-                await crud.open_verification(
-                    conn,
-                    repo="owner/z-next",
-                    pr_number=40,
-                    pr_title="synthetic",
-                    merged_at=NOW,
-                    now=NOW,
-                )
-                await crud.close_verification(
-                    conn,
-                    repo="owner/z-next",
-                    pr_number=40,
-                    verdict="pass-with-measured-gaps",
-                    reason="synthetic",
-                    evidence="{}",
-                    now=NOW,
-                    rechecks=[_EVENT],
-                )
+    # Recursion thresholds differ across Python versions. Inject the fault at
+    # the reader's JSON boundary so the real database and output path still run.
+    monkeypatch.setattr(_w, "json", SimpleNamespace(loads=load, dumps=dump))
+    _w._print_verification_log(str(db), 40)
 
-        asyncio.run(corrupt_and_add_neighbor())
-        _w._print_verification_log(str(db), 40)
-    finally:
-        sys.setrecursionlimit(previous_limit)
-    records = {r["repo"]: r for r in _scoped_records(capsys.readouterr().out)}
-    assert records[REPO][column] == raw
-    assert records["owner/z-next"]["rechecks"][0]["recheck"] == _EVENT["recheck"]
+    assert failures == [fault]
+    first, later = _scoped_records(capsys.readouterr().out)
+    assert first == (dict(stored, evidence={}) if fault == "decode" else stored)
+    assert later["repo"] == neighbor
+    assert later["evidence"] == {}
+    assert later["rechecks"][0]["recheck"] == _EVENT["recheck"]
 
 
-@pytest.mark.parametrize(
-    "raw", ["not json", "[" * 10000 + "0" + "]" * 10000, '[{"results":[],"results":[]}]']
-)
+@pytest.mark.parametrize("raw", ["not json", '[{"results":[],"results":[]}]'])
 def test_log_preserves_unreadable_and_ambiguous_rechecks_verbatim(tmp_path, capsys, raw):
     db = tmp_path / "synthetic.db"
     _build_rechecks(db, [_EVENT])
