@@ -129,7 +129,7 @@ def load_aliases() -> dict[str, str]:
 _PROSE_BEFORE = r"(?<![^\s(\[\"'\u201c\u2018*\u2013\u2014<])"
 _PROSE_CLOSERS = "\\s)\\]\"'\u201d\u2019*\u2013\u2014>"
 _PROSE_AFTER = (
-    r"(?=$|[" + _PROSE_CLOSERS + r"-]|[.,;:!?\u2026]+(?:$|[" + _PROSE_CLOSERS + r"]))"
+    r"(?=$|[" + _PROSE_CLOSERS + r"\u2010\u2011-]|[.,;:!?\u2026]+(?:$|[" + _PROSE_CLOSERS + r"]))"
 )
 
 

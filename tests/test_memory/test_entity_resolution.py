@@ -374,6 +374,7 @@ _A = {"CC": "Claude Code", "claude-code": "Claude Code"}
         ("cc-4", "Claude Code-4"),
         ("CC-4", "Claude Code-4"),
         ("cc-update", "Claude Code-update"),
+        ("CC\u2011CLI fallback", "Claude Code\u2011CLI fallback"),
     ],
 )
 def test_aliases_expand_only_as_prose_words(text, expected):
