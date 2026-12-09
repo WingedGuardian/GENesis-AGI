@@ -1,0 +1,1 @@
+- Relayed browser clicks, fills, and key presses now report when they completed on the owner’s approval and include the request nonce for audit matching.

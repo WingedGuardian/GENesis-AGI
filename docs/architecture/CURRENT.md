@@ -5425,8 +5425,11 @@ logger or unrelated exceptions with copied text and no provenance.
   pending request per requesting process, and a grant consumed once within
   120 s for the exact host, action and label shown; `action_*` rows only.
   The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
-  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
-  turns it off.
+  per call). A successful rerun with a consumed grant returns `approved: true`
+  and the browser request `nonce`. That nonce joins `action_requested` and
+  `action_granted` via their `request` field to `action_consumed` via its
+  `nonce` field. `relay_purchase_approval.enabled` in `config/payments.yaml` turns
+  the approval flow off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite
