@@ -585,6 +585,20 @@ def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | N
     return resolved, None
 
 
+def _checked_rename_source(path: Path) -> str | None:
+    """Recheck the exact source pathname used by the filesystem calls."""
+    canonical = os.path.realpath(path)
+    if canonical != os.fspath(path):
+        return None
+    for allowed in _ALLOWED_ROOTS:
+        root = os.path.realpath(allowed)
+        if canonical == root:
+            return root
+        if canonical.startswith(root.rstrip(os.sep) + os.sep):
+            return canonical
+    return None
+
+
 def _file_info(p: Path) -> dict:
     """Return metadata dict for a single path."""
     try:
@@ -822,7 +836,10 @@ def file_rename():
 
     if "/" in new_name or "\\" in new_name:
         return jsonify({"error": "new_name must be a filename, not a path"}), 400
-    if not source.exists():
+    checked_source = _checked_rename_source(source)
+    if checked_source is None:
+        return jsonify({"error": "Path not allowed"}), 403
+    if not os.path.exists(checked_source):
         return jsonify({"error": "Source not found"}), 404
 
     # `_is_allowed` inspects a LEAF name, so it cannot see that a directory
@@ -831,7 +848,7 @@ def file_rename():
     # the same loss: the server keeps writing through descriptors whose
     # directory entry has moved, and the next connection creates a fresh empty
     # database at the original path. MEASURED reachable (200) before this guard.
-    if source.is_dir() and (reason := _directory_rename_refusal(source)):
+    if os.path.isdir(checked_source) and (reason := _directory_rename_refusal(source)):
         return jsonify({"error": reason}), 403
 
     dest = source.parent / new_name
@@ -854,7 +871,7 @@ def file_rename():
         return jsonify({"error": "Destination already exists"}), 409
 
     try:
-        source.rename(checked_path)
+        os.rename(checked_source, checked_path)
     except Exception:
         logger.exception("Failed to rename %s", source)
         return jsonify({"error": "Rename failed"}), 500
