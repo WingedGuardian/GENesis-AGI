@@ -317,7 +317,8 @@ async def recover_stale_resuming(
 
     A park whose retry started and was cut off (_CUT_OFF_RETRY) goes to
     'needs_user': the retry may have acted, so the owner decides whether it runs
-    again. Any other goes back to 'parked' for another try.
+    again. Any other goes back to 'parked' for another try. One statement picks
+    the destination, so the cut-off check and the live check see one state.
 
     A park whose retry is still live (see _live_retry) is never reclaimed,
     however old its claim: a retry can run up to 4 h, and reclaiming it would
@@ -328,23 +329,15 @@ async def recover_stale_resuming(
     live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cutoff = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
     now = _now()
-    stopped = await db.execute(
-        """UPDATE cc_rate_limit_parks
-           SET status = 'needs_user', claimed_at = NULL, updated_at = ?
-           WHERE status = 'resuming'
-             AND (claimed_at IS NULL OR claimed_at < ?)
-             AND EXISTS ("""
-        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
-        + """)
-             AND NOT """
-        + live_sql,
-        (now, cutoff, *live_params),
-    )
-    # Read again for the second statement: a callable is evaluated per clause.
-    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
+    # One statement chooses the destination: with two, a retry leaving the
+    # runner's live set between them would skip the first and be re-parked by
+    # the second.
     cursor = await db.execute(
         """UPDATE cc_rate_limit_parks
-           SET status = 'parked', claimed_at = NULL, updated_at = ?
+           SET status = CASE WHEN EXISTS ("""
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + """) THEN 'needs_user' ELSE 'parked' END,
+               claimed_at = NULL, updated_at = ?
            WHERE status = 'resuming'
              AND (claimed_at IS NULL OR claimed_at < ?)
              AND NOT """
@@ -352,7 +345,34 @@ async def recover_stale_resuming(
         (now, cutoff, *live_params),
     )
     await db.commit()
-    return stopped.rowcount + cursor.rowcount
+    return cursor.rowcount
+
+
+async def list_cut_off_needs_user(db: aiosqlite.Connection, *, limit: int = 50) -> list[dict]:
+    """needs_user parks whose retry was cut off, oldest first. Each is closed
+    once its alert is delivered, so older parks that ran out of attempts never
+    crowd one out of an alert."""
+    cursor = await db.execute(
+        "SELECT * FROM cc_rate_limit_parks WHERE status = 'needs_user' AND EXISTS ("
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + ") ORDER BY created_at LIMIT ?",
+        (limit,),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
+
+
+async def close_alerted_cut_off(db: aiosqlite.Connection, park_id: str) -> bool:
+    """Close a cut-off park once its owner alert is delivered (owner ruling
+    2026-12-09: alert once). It stays readable (terminal rows are pruned after
+    45 days) so its request can be run again on request."""
+    cursor = await db.execute(
+        """UPDATE cc_rate_limit_parks
+           SET status = 'cancelled', updated_at = ?
+           WHERE id = ? AND status = 'needs_user'""",
+        (_now(), park_id),
+    )
+    await db.commit()
+    return cursor.rowcount == 1
 
 
 async def was_cut_off(db: aiosqlite.Connection, park_id: str) -> bool:

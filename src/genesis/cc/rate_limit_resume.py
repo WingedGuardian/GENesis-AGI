@@ -96,15 +96,20 @@ async def _redispatch(db, park: dict) -> None:
     )
 
 
-async def _alert(rt, *, topic: str, context: str) -> None:
-    """Governed (deduped) owner alert — best-effort, never breaks a tick."""
+async def _alert(rt, *, topic: str, context: str) -> bool:
+    """Governed (deduped) owner alert — best-effort, never breaks a tick.
+
+    True when the alert will reach the owner: delivered now, or a failed send
+    the pipeline queued for retry (that retry is not deduped against a fresh
+    alert, so alerting again would send it twice). False when nothing was sent
+    or queued: no pipeline, no channel (ignored), refused, or quarantined."""
     pipeline = getattr(rt, "_outreach_pipeline", None)
     if pipeline is None:
-        return
+        return False
     try:
-        from genesis.outreach.types import OutreachCategory, OutreachRequest
+        from genesis.outreach.types import OutreachCategory, OutreachRequest, OutreachStatus
 
-        await pipeline.submit(
+        result = await pipeline.submit(
             OutreachRequest(
                 category=OutreachCategory.ALERT,
                 topic=topic,
@@ -115,8 +120,16 @@ async def _alert(rt, *, topic: str, context: str) -> None:
                 verbatim=True,
             )
         )
+        status = getattr(result, "status", None)
+        if status == OutreachStatus.DELIVERED:
+            return True
+        # A failed send is queued for retry, except a content-scan quarantine.
+        return status == OutreachStatus.FAILED and "quarantine" not in str(
+            getattr(result, "error", "") or ""
+        )
     except Exception:
         logger.warning("rate_limit_resume alert failed", exc_info=True)
+        return False
 
 
 def _safe_prompt(payload_json: str) -> str:
@@ -136,26 +149,44 @@ async def _escalate_needs_user(rt, db) -> None:
     Each park is isolated: a single corrupt row (bad payload_json, alert failure)
     must not abort the tick before the due-park loop runs (that would recur every
     10 min and block ALL resumes)."""
-    stuck = await parks.list_by_status(db, status="needs_user", limit=50)
+    # Cut-off parks first, by their own query: each closes once alerted, while
+    # parks that ran out of attempts stay and could fill a shared page.
+    cut_off = await parks.list_cut_off_needs_user(db, limit=50)
+    cut_ids = {p["id"] for p in cut_off}
+    stuck = cut_off + [
+        p
+        for p in await parks.list_by_status(db, status="needs_user", limit=50)
+        if p["id"] not in cut_ids
+    ]
     for park in stuck:
         try:
-            if await parks.was_cut_off(db, park["id"]):
+            if park["id"] in cut_ids:
                 why = (
-                    "A restart cut off the retry of a rate-limited request part-way, "
+                    "a restart cut off the retry of a rate-limited request part-way, "
                     "so it may already have acted. It will not run again on its own. "
                     "To run it again, ask Genesis: the full request is stored on "
-                    f"park {park['id']}. "
+                    "this park. "
                 )
             else:
                 why = (
-                    "A rate-limited request could not be auto-resumed after "
+                    "a rate-limited request could not be auto-resumed after "
                     f"{park['attempts']} attempts and needs you. "
                 )
-            await _alert(
+            # The park id leads: alert dedup compares the first 200 characters.
+            delivered = await _alert(
                 rt,
                 topic=f"Rate limit park {park['id']}",
-                context=f"{why}Original prompt: {_safe_prompt(park['payload_json'])}",
+                context=(
+                    f"Park {park['id']}: {why}"
+                    f"Original prompt: {_safe_prompt(park['payload_json'])}"
+                ),
             )
+            if delivered and park["id"] in cut_ids and not await parks.has_live_retry(
+                db, park["id"], live_session_ids=lambda: _runner_session_ids(rt)
+            ):
+                # Not while a retry still runs: relimit sets needs_user from
+                # inside a running retry, which then reads as cut off.
+                await parks.close_alerted_cut_off(db, park["id"])
         except Exception:
             logger.warning(
                 "needs_user escalation failed for park %s", park.get("id"), exc_info=True

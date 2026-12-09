@@ -686,3 +686,34 @@ async def test_only_the_newest_retry_decides(db):
     assert (await parks.get_by_id(db, pid))["status"] == "parked"
     assert await parks.was_cut_off(db, pid) is False
 
+
+async def test_the_live_set_is_read_once_so_a_leaving_retry_is_not_re_parked(db):
+    """A retry still in the runner's set when the settle runs stays resuming;
+    a second read in the same settle (which could miss it) never happens."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="failed")
+    await _set_error(db, "CancelledError: session cancelled")
+    sid = await _dispatched_session_id(db)
+    reads = []
+
+    def _live():
+        reads.append(1)
+        return frozenset({sid}) if len(reads) == 1 else frozenset()
+
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=_live)
+    assert len(reads) == 1
+    assert (await parks.get_by_id(db, pid))["status"] == "resuming"
+    await parks.recover_stale_resuming(db, max_age_s=0, live_session_ids=_live)
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+
+
+async def test_a_cut_off_park_closes_once_alerted_and_lists_apart(db):
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="expired")
+    await parks.recover_stale_resuming(db, max_age_s=0)
+    assert [p["id"] for p in await parks.list_cut_off_needs_user(db)] == [pid]
+    assert await parks.close_alerted_cut_off(db, pid) is True
+    assert (await parks.get_by_id(db, pid))["status"] == "cancelled"
+    assert await parks.list_cut_off_needs_user(db) == []
+    assert await parks.close_alerted_cut_off(db, pid) is False
+
