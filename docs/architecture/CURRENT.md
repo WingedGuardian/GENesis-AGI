@@ -303,7 +303,15 @@ Easy-to-forget mechanisms:
   EXTRACTED/INFERRED/AMBIGUOUS provenance, `merge_entity` tombstone-with-
   redirect), `memory/entity_registry.py` (string→ID resolution tiering; fuzzy
   matches queue `entity_adjudication`), `memory/entity_seed.py` (curated spine
-  incl. the repo-split rule). **Adjudication drainer**
+  incl. the repo-split rule). **Aliases** (`~/.genesis/config/entity_aliases.yaml`,
+  `entity_resolution.normalize_content`) shape entity name keys and session
+  keywords only, and expand an alias only where it stands as a prose word, so
+  paths and identifiers (`src/genesis/cc/x.py`, `~/.genesis/cc-tmp`, `--cc`, `cc:x`) keep their text;
+  stored memory text is kept as written (`MemoryStore` no longer rewrites it; until
+  the stored-text repair, dedup also checks the old rewritten form). Editing the
+  alias file re-keys nothing: existing `norm_name`s keep the old key until a
+  re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
   digit-guard rules out numeric-suffix pairs, then a two-model LLM judgment

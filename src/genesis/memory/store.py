@@ -404,25 +404,28 @@ class MemoryStore:
             await self._resolve_supersede_target(supersedes)
             if supersedes and supersedes.strip() else None
         )
-        raw_content = content
-        # Surface form normalization: expand known aliases before embedding
-        try:
-            from genesis.memory.entity_resolution import normalize_content
+        # Stored as written: no alias rewrite (it turned "cc" inside paths and
+        # identifiers into "Claude Code"). Aliases shape entity keys only.
+        # Dedup: the text as written first; then the form the old rule stored,
+        # so content already held in that form is not stored twice.
+        legacy_content = content
+        if dedup:
+            try:
+                from genesis.memory.entity_resolution import legacy_normalize_content
 
-            content = normalize_content(content)
-        except Exception:
-            pass  # best-effort — never block a store on normalization failure
+                legacy_content = legacy_normalize_content(content)
+            except Exception:
+                legacy_content = content  # best-effort: raw dedup still runs
 
-        # Dedup normalized identity first; retain legacy raw-text compatibility.
         existing = None
         try:
             if dedup:
                 existing = await memory_crud.find_exact_duplicate(
                     self._db, content=content, source_subsystem=source_subsystem,
                 )
-            if dedup and existing is None and content != raw_content:
+            if dedup and existing is None and legacy_content != content:
                 existing = await memory_crud.find_exact_duplicate(
-                    self._db, content=raw_content, source_subsystem=source_subsystem,
+                    self._db, content=legacy_content, source_subsystem=source_subsystem,
                 )
         except Exception:
             # Dedup check is best-effort — never block a store on lookup failure

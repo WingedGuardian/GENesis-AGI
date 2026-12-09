@@ -321,3 +321,66 @@ def test_survivor_tie_breaks_to_newer():
     survivor, deprecated = pick_duplicate_survivor("id_a", a, older, "id_b", b, _NOW)
     assert survivor == "id_b"
     assert deprecated == "id_a"
+
+
+# --- prose-only alias boundary (stored text is never rewritten; keys are) ---
+
+_A = {"CC": "Claude Code", "claude-code": "Claude Code"}
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        # identifiers keep their literal text
+        ("src/genesis/cc/x.py", "src/genesis/cc/x.py"),
+        ("~/.genesis/cc-tmp", "~/.genesis/cc-tmp"),
+        ("https://example.com/cc/x", "https://example.com/cc/x"),
+        ("a-cc", "a-cc"),
+        ("cc_sessions", "cc_sessions"),
+        ("cc.py", "cc.py"),
+        ("a.cc file", "a.cc file"),
+        ("cc:quota_exhausted", "cc:quota_exhausted"),
+        ("`cc`", "`cc`"),
+        ("?cc=1", "?cc=1"),
+        ("$CC", "$CC"),
+        ("CC=gcc", "CC=gcc"),
+        ("cc@host", "cc@host"),
+        ("#cc", "#cc"),
+        ("@cc", "@cc"),
+        ("--cc", "--cc"),
+        ("anthropics/claude-code", "anthropics/claude-code"),
+        ("claude-code/bin", "claude-code/bin"),
+        ("CC/Codex", "CC/Codex"),
+        ("CCNA", "CCNA"),
+        # prose still expands
+        ("the CC session", "the Claude Code session"),
+        ("Run CC.", "Run Claude Code."),
+        ("CC, then", "Claude Code, then"),
+        ("(CC)", "(Claude Code)"),
+        ('"CC" said', '"Claude Code" said'),
+        ("CC's hooks", "Claude Code's hooks"),
+        ("cc:", "Claude Code:"),
+        ("uses claude-code daily", "uses Claude Code daily"),
+        ("cc me later", "Claude Code me later"),
+        ("CC?!", "Claude Code?!"),
+        ("CC...", "Claude Code..."),
+        ("**CC**", "**Claude Code**"),
+        ("\u201cCC\u201d", "\u201cClaude Code\u201d"),
+        ("x\u2014CC\u2014y", "x\u2014Claude Code\u2014y"),
+        ("<CC>", "<Claude Code>"),
+        # an alias before a hyphen is prose in any case, so case never splits an
+        # entity key (owner, 2026-12-09)
+        ("CC-session", "Claude Code-session"),
+        ("cc-4", "Claude Code-4"),
+        ("CC-4", "Claude Code-4"),
+        ("cc-update", "Claude Code-update"),
+    ],
+)
+def test_aliases_expand_only_as_prose_words(text, expected):
+    assert normalize_content(text, _A) == expected
+
+
+def test_legacy_rule_is_kept_only_for_dedup():
+    from genesis.memory.entity_resolution import legacy_normalize_content
+
+    assert legacy_normalize_content("src/genesis/cc/x.py", _A) == "src/genesis/Claude Code/x.py"
