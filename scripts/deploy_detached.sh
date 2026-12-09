@@ -62,6 +62,13 @@
 
 set -euo pipefail
 
+# A stripped environment (HOME unset) would stop this script at its first $HOME.
+if [ -z "${HOME:-}" ]; then
+    HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)" || HOME=""
+    [ -n "$HOME" ] || { echo "deploy_detached: HOME is unset and could not be resolved from passwd." >&2; exit 1; }
+    export HOME
+fi
+
 die() { echo "deploy_detached: $*" >&2; exit 1; }
 usage() {
     echo "deploy_detached: $*" >&2
