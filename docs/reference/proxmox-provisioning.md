@@ -245,7 +245,12 @@ curl -sk -X PUT -H "Authorization: $AUD" "$H/nodes/<NODE>/qemu/<VMID>/config" -d
 - **Rate cap / ledger:** executed mutations are recorded in
   `<state_dir>/provisioning/ledger.json`; the gate refuses once
   `max_actions_per_week` is reached (grows; backups and limit sets have their
-  own caps). Autonomous pool-crit re-proposals are
+  own caps). Guardian serializes ledger updates across host processes. If the
+  existing ledger cannot be read or validated, capped actions are refused.
+  The file is kept for recovery. Restore a known-good copy and reconcile any
+  intervening provider actions before resuming provisioning. A missing ledger
+  is treated as a first run.
+  Autonomous pool-crit re-proposals are
   damped by `min_repropose_hours` (`proposal_state.json`).
 - **`require_recent_backup`:** the backup-age query IS implemented
   (`newest_backup_age_days()` reads the backup storage's `content=backup`
@@ -368,6 +373,7 @@ creates a real VM-level restore point and unblocks the grow gate's
   backup — restart-safe). The start is ledgered immediately: the row is the
   rate-cap entry (`max_backups_per_week`, separate from the grow budget), the
   in-flight latch, and the resume handle.
+  Backup verification must update the matching ledger row before rotation.
 - **Rotation is the only cleanup.** After a VERIFIED new backup, old ones are
   pruned to `backup_keep_last` via the standalone `prunebackups` endpoint
   (owner semantics — `Datastore.AllocateSpace` + `VM.Backup` suffice; the

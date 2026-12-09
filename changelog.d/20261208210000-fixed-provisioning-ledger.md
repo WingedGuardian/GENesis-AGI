@@ -1,0 +1,1 @@
+Guardian provisioning preserves unreadable ledger history and refuses capped changes until it can read the ledger again. Concurrent updates preserve each action and backup rotation requires a recorded result.

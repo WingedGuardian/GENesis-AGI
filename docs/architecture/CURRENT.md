@@ -3324,6 +3324,9 @@ verified: 204c69c1f 2026-11-22
   `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
   config and `/pending`, outcome applied / pending / failed / unverified /
   refused, never retried). A grep test locks each hop to its one caller.
+- The provisioning ledger serializes changes across host processes and
+  preserves unreadable history. Its failure disables capped provisioning
+  while read-only host capacity remains available to the container.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
