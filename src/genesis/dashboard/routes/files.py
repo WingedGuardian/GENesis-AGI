@@ -84,7 +84,7 @@ def _deduplicate_filename(directory_fd: int, name: str) -> str:
 def _directory_entry_exists(directory_fd: int, filename: str) -> bool:
     """Test occupancy in the open upload directory, including dangling links."""
     try:
-        os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        os.stat(os.path.basename(filename), dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
         return False
     return True
@@ -844,11 +844,17 @@ def file_rename():
         return jsonify(err[0]), err[1]
     # Rename operates in the source directory. An existing symlink also
     # occupies its name, regardless of whether its target exists.
-    if checked_dest != dest or checked_dest.exists():
+    if checked_dest != dest or checked_dest == source.parent:
+        return jsonify({"error": "Destination already exists"}), 409
+    checked_path = os.path.realpath(checked_dest)
+    source_prefix = os.fspath(source.parent).rstrip(os.sep) + os.sep
+    if not checked_path.startswith(source_prefix):
+        return jsonify({"error": "Path not allowed"}), 403
+    if checked_path != os.fspath(dest) or os.path.exists(checked_path):
         return jsonify({"error": "Destination already exists"}), 409
 
     try:
-        source.rename(checked_dest)
+        source.rename(checked_path)
     except Exception:
         logger.exception("Failed to rename %s", source)
         return jsonify({"error": "Rename failed"}), 500
@@ -996,8 +1002,12 @@ def file_upload():
             return jsonify(blocked[0]), blocked[1]
         if checked_dest.parent != resolved_dir or checked_dest != dest:
             return jsonify({"error": "Path not allowed"}), 403
+        checked_path = os.path.realpath(checked_dest)
+        upload_prefix = os.path.realpath(_UPLOAD_DIR).rstrip(os.sep) + os.sep
+        if not checked_path.startswith(upload_prefix) or checked_path != os.fspath(dest):
+            return jsonify({"error": "Path not allowed"}), 403
         # Save and verify size (content_length can be spoofed, so double-check)
-        with checked_dest.open("xb") as output:
+        with open(checked_path, "xb") as output:
             file.save(output)
             output.flush()
             file_size = os.fstat(output.fileno()).st_size
@@ -1008,7 +1018,7 @@ def file_upload():
         return jsonify({"error": "Could not save file"}), 400
 
     if file_size > _MAX_UPLOAD_SIZE:
-        checked_dest.unlink()
+        os.unlink(checked_path)
         return jsonify({"error": f"File too large (>{_MAX_UPLOAD_SIZE // (1024 * 1024)}MB)"}), 413
 
     rel_display = "/".join([*subdirs, safe_name])
