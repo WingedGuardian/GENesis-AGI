@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -105,8 +106,13 @@ async def test_ego_only_stdio_profiles_recall_bounded_own_source(tmp_path, monke
         **os.environ, **selected["env"], "GENESIS_DB_PATH": str(path),
         "HOME": str(home), "PYTHONPATH": str(_ROOT / "src"),
     }
+    assert selected["command"] == str(_ROOT / ".claude" / "mcp" / "run-mcp-server")
+    # For --server ego the wrapper only picks a venv interpreter, which CI does
+    # not have; run the script it launches with this test's interpreter.
+    script = str(_ROOT / "scripts" / "genesis_mcp_server.py")
+
     def client(env):
-        return Client(StdioTransport(command=selected["command"], args=selected["args"], env=env))
+        return Client(StdioTransport(command=sys.executable, args=[script, *selected["args"]], env=env))
 
     async with client(env) as call:
         assert [tool.name for tool in await call.list_tools()] == ["ego_cycle_recall"]
