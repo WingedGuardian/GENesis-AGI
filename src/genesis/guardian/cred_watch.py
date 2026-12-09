@@ -21,18 +21,33 @@ import json
 import logging
 import os
 import shlex
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from genesis.guardian import cred_integrity
 from genesis.guardian.alert.base import Alert, AlertSeverity
+from genesis.guardian.backup_rotation import (
+    _ROTATION_ESCROW,
+    _ROTATION_VERIFIED,
+    _authenticate,
+    _sync_directory,
+    reencrypt_retained_payload,
+    rotation_marker,
+    rotation_state,
+    stage_rotation_credential,
+)
 from genesis.guardian.cred_integrity import RESTORABLE_STATUSES, allowed_restore
 
 # Shared atomic-copy primitive lives in the credential_bridge module — imported
 # here so the host-only archive uses the identical copy discipline as the
 # container-side mirror. Import is side-effect-free.
-from genesis.guardian.credential_bridge import _atomic_copy
+from genesis.guardian.credential_bridge import (
+    _atomic_copy,
+    _atomic_write_text,
+    credential_mirror_lock,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -374,7 +389,7 @@ async def _check_mirror_and_archive(config, dispatcher) -> None:
         if _load_mirror_state(state_file).get("warned_at"):
             _save_mirror_state(state_file, {})
 
-    _archive_mirror(config, mirror_dir, escrow)
+    await asyncio.to_thread(_archive_mirror, config, mirror_dir, escrow)
 
 
 def _mirror_newest_mtime(mirror_dir: Path) -> datetime | None:
@@ -449,25 +464,94 @@ def _archive_mirror(config, mirror_dir: Path, escrow: Path) -> None:
     harmless on restore; losing the only surviving copy is not. Same-named creds
     are still refreshed in place, so rotations propagate."""
     stamp = mirror_dir / _MIRROR_STAMP
-    if not stamp.exists():
-        logger.debug("cred archive: mirror has no STAMP (incomplete/absent) — skipping")
+    if not stamp.is_file():
         return
-    gpg_files = [f for f in mirror_dir.rglob("*.gpg") if f.is_file()]
-    if not gpg_files:
-        logger.debug("cred archive: mirror has no encrypted files — skipping")
-        return
-
     archive = config.state_path / _ARCHIVE_SUBDIR
     try:
-        archive.mkdir(parents=True, exist_ok=True)
-        os.chmod(archive, 0o700)
-        for f in gpg_files:
-            _atomic_copy(f, archive / f.relative_to(mirror_dir))
-        _atomic_copy(stamp, archive / _MIRROR_STAMP)
-        if escrow.exists():
-            _atomic_copy(escrow, archive / _ESCROW_FILE)
-    except OSError:
+        with credential_mirror_lock(mirror_dir.parent):
+            gpg_files = [f for f in mirror_dir.rglob("*.gpg") if f.is_file()]
+            if not stamp.is_file() or not gpg_files:
+                return
+            archive.mkdir(parents=True, exist_ok=True)
+            os.chmod(archive, 0o700)
+            archived_escrow = archive / _ESCROW_FILE
+            pending = escrow.parent / _ROTATION_ESCROW
+            acknowledgement = escrow.parent / _ROTATION_VERIFIED
+            token, _ = rotation_state(pending)
+            active = escrow.read_bytes() if escrow.is_file() else None
+            previous = archived_escrow.read_bytes() if archived_escrow.is_file() else None
+            active_key = cred_integrity._backup_passphrase_value(active, escrow=True) if active else None
+            archived_key = cred_integrity._backup_passphrase_value(previous, escrow=True) if previous else None
+            if pending.is_file() and (
+                not active_key or active_key == cred_integrity._backup_passphrase_value(pending.read_bytes(), escrow=True)
+            ):
+                return
+            expected = rotation_marker(token, cred_integrity._gpg_password(active_key), "guardian") if token and active_key else None
+            acknowledged = expected is not None and acknowledgement.is_file() and acknowledgement.read_text().strip() == expected
+            if active_key and (
+                (pending.is_file() and not acknowledged) or (archived_key and active_key != archived_key)
+            ):
+                _archive_rotated_credentials(archive, mirror_dir, gpg_files, escrow, stamp)
+                if expected is not None:
+                    _atomic_write_text(acknowledgement, expected + "\n")
+                return
+            for f in gpg_files:
+                _atomic_copy(f, archive / f.relative_to(mirror_dir))
+            _atomic_copy(stamp, archive / _MIRROR_STAMP)
+            if escrow.exists():
+                _atomic_copy(escrow, archived_escrow)
+    except BlockingIOError:
+        logger.debug("Credential archive waits for the mirror writer")
+    except (OSError, ValueError):
         logger.warning("cred archive hop failed", exc_info=True)
+
+
+def _archive_rotated_credentials(
+    archive: Path, mirror: Path, files: list[Path], escrow: Path, stamp: Path,
+) -> None:
+    password = cred_integrity._backup_passphrase_value(escrow.read_bytes(), escrow=True)
+    if not password:
+        raise ValueError("Credential mirror escrow has no backup passphrase")
+    password_bytes = cred_integrity._gpg_password(password)
+    archived_escrow = archive / _ESCROW_FILE
+    previous = (
+        cred_integrity._backup_passphrase_value(archived_escrow.read_bytes(), escrow=True)
+        if archived_escrow.is_file() else None
+    )
+    candidate = archive / _ROTATION_ESCROW
+    mirrored = {source.relative_to(mirror): source for source in files}
+    archived = {
+        item.relative_to(archive): item
+        for section in ("creds", "secrets")
+        for item in (archive / section).rglob("*.gpg")
+        if item.is_file()
+    }
+    complete = archived | mirrored
+    with tempfile.TemporaryDirectory(dir=archive, prefix=".credential-rotation-") as directory:
+        stage = Path(directory)
+        for relative, source in complete.items():
+            _atomic_copy(source, stage / relative)
+            if relative not in mirrored and previous:
+                reencrypt_retained_payload(stage / relative, cred_integrity._gpg_password(previous), password_bytes)
+            else:
+                _authenticate(stage / relative, password_bytes)
+            with (stage / relative).open("rb") as ciphertext:
+                os.fsync(ciphertext.fileno())
+        if candidate.exists():
+            saved = cred_integrity._backup_passphrase_value(candidate.read_bytes(), escrow=True)
+            if saved != password:
+                raise ValueError("Credential archive still holds an interrupted rotation")
+        else:
+            stage_rotation_credential(candidate, password)
+        for relative in complete:
+            destination = archive / relative
+            destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.replace(stage / relative, destination)
+            _sync_directory(destination.parent)
+        _atomic_copy(stamp, archive / _MIRROR_STAMP)
+        _sync_directory(archive)
+        os.replace(candidate, archived_escrow)
+        _sync_directory(archive)
 
 
 def _load_mirror_state(path: Path) -> dict:

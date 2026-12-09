@@ -219,11 +219,36 @@ def _archive_window(
     expected_hash=None,
     expected_kind=None,
 ):
-    password = os.environ.get("GENESIS_BACKUP_PASSPHRASE")
+    from genesis.env import secrets_path
+    from genesis.guardian.cred_integrity import (
+        _backup_passphrase_value,
+        _pending_rotation_passphrase,
+    )
+
+    try:
+        configured = _backup_passphrase_value(secrets_path().read_bytes())
+    except (OSError, ValueError):
+        configured = None
+    password = configured or os.environ.get("GENESIS_BACKUP_PASSPHRASE")
+    alternate = _pending_rotation_passphrase(Path.home())
+    password = password or alternate
     if not password:
         return {"unavailable": "local encrypted archive requires GENESIS_BACKUP_PASSPHRASE"}
     if "\n" in password or "\0" in password:
         return {"unavailable": "backup passphrase must be a single line without a terminator"}
+    try:
+        return _authenticated_archive_window(archive, password, relative, line, surrounding, budget,
+                                             expected_id, expected_hash, expected_kind)
+    except (ValueError, tarfile.TarError, subprocess.SubprocessError):
+        if not alternate or alternate == password:
+            raise
+        return _authenticated_archive_window(archive, alternate, relative, line, surrounding, budget,
+                                             expected_id, expected_hash, expected_kind)
+
+
+def _authenticated_archive_window(
+    archive, password, relative, line, surrounding, budget, expected_id, expected_hash, expected_kind,
+):
     from genesis.guardian.cred_integrity import decrypt_backup_stream
 
     with decrypt_backup_stream(archive, password) as plaintext, tarfile.open(

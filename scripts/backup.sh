@@ -332,6 +332,10 @@ source "$_SCRIPT_DIR/lib/payment_vault_backup.sh"
 # shellcheck source=lib/secrets_path.sh
 source "$_SCRIPT_DIR/lib/secrets_path.sh"
 SECRETS_FILE="$(genesis_secrets_path "$GENESIS_DIR")"
+_ROTATION_SETTINGS_FILE="$SECRETS_FILE"
+if [[ "$_ROTATION_SETTINGS_FILE" != /* ]]; then
+    _ROTATION_SETTINGS_FILE="$(pwd -P)/$_ROTATION_SETTINGS_FILE"
+fi
 QDRANT_URL="${QDRANT_URL:-http://localhost:6333}"
 LOG_PREFIX="[genesis-backup]"
 
@@ -761,6 +765,91 @@ git config gc.autoDetach false 2>/dev/null || true
 
 _git_net pull --rebase --quiet 2>/dev/null || log "WARNING: git pull failed, continuing with local state"
 
+_ROTATION_GENERATION="$_GENESIS_HOME/backup-retained-generation.json"
+_ROTATION_ESCROW="$HOME/.genesis/shared/guardian/backup_rotation_passphrase.env"
+_ROTATION_PUBLICATION="$_GENESIS_HOME/backup-credentials/rotation-published"
+_ROTATION_PREVIOUS=""
+_ROTATING=false
+_ROTATION_CHANGED=false
+
+_rotation_command() {
+    PYTHONPATH="$_SCRIPT_DIR/../src" python3 -m genesis.guardian.backup_rotation "$@"
+}
+
+_verify_retained_generation() {
+    local -a proof_paths=()
+    if [ -f "$_SCRIPT_DIR/../src/genesis/guardian/backup_inventory.py" ]; then
+        proof_paths=(--inventory "$_GENESIS_HOME/backup-credentials/inventory.v1.json"
+            --receipts "$_GENESIS_HOME/backup-credentials/captures")
+    fi
+    printf '%s\0%s' "$_BACKUP_PASSPHRASE" "$_ROTATION_PREVIOUS" \
+        | _rotation_command verify "$_ROTATION_GENERATION" "$BACKUP_DIR" "${proof_paths[@]}"
+}
+
+_rotation_mirror_ready() {
+    printf '%s' "$_BACKUP_PASSPHRASE" \
+        | _rotation_command mirror-current "${_ROTATION_ESCROW%/*}/creds-mirror" "$BACKUP_DIR"
+}
+
+_rotation_publication() {
+    printf '%s' "$_BACKUP_PASSPHRASE" \
+        | _rotation_command "$1" "$_ROTATION_ESCROW" "$_ROTATION_PUBLICATION"
+}
+
+_finish_rotation() {
+    rm -f -- "$_ROTATION_ESCROW" || return 1
+    rm -f -- "$_ROTATION_PUBLICATION" || true
+    # Keep the old credential in memory for inventory authentication within
+    # this run. The verified backup is already recoverable from both stores.
+    _ROTATING=false
+    log "Backup passphrase rotation verified"
+}
+
+rm -f -- "${_ROTATION_ESCROW%/*}/.${_ROTATION_ESCROW##*/}.pending" \
+    || die "could not clear an unpublished backup rotation stage"
+if [ -e "$_ROTATION_ESCROW" ] || [ -L "$_ROTATION_ESCROW" ]; then
+    if ! _ROTATION_PREVIOUS="$(_rotation_command previous "$_ROTATION_ESCROW")"; then
+        die "could not read the backup rotation credential"
+    fi
+    [ -n "$_ROTATION_PREVIOUS" ] || die "pending backup rotation has no valid prior recovery key"
+    $_ENCRYPT_READY || die "pending backup rotation requires the live backup passphrase"
+    if [ -n "$_ROTATION_PREVIOUS" ]; then
+        if ! _ROTATION_ACTIVE="$(_rotation_command previous "${_ROTATION_ESCROW%/*}/backup_passphrase.env")"; then
+            die "could not read the active backup recovery escrow"
+        fi
+        if [ -n "$_ROTATION_ACTIVE" ] && [ "$_ROTATION_ACTIVE" != "$_BACKUP_PASSPHRASE" ]; then
+            die "pending rotation has different passphrases in live settings and recovery escrow"
+        fi
+    fi
+    if [ "$_ROTATION_PREVIOUS" = "$_BACKUP_PASSPHRASE" ]; then
+        # A process can die after staging the old key but before changing the
+        # settings. Confirm the persisted setting before releasing that stage.
+        if printf '%s' "$_BACKUP_PASSPHRASE" \
+            | _rotation_command reconcile-unchanged "$_ROTATION_ESCROW" "$_ROTATION_SETTINGS_FILE"; then
+            _ROTATION_PREVIOUS=""
+            log "Cleared the staged credential from an uncommitted backup rotation"
+        fi
+    else
+        if [ "$_ROTATION_ACTIVE" != "$_BACKUP_PASSPHRASE" ]; then
+            die "pending rotation requires the new passphrase in the shared recovery escrow before backup"
+        fi
+        passphrase_escrow_lookup
+        if [ "$ESCROW_PASSPHRASE" != "$_BACKUP_PASSPHRASE" ]; then
+            die "pending rotation requires the new passphrase in the configured recovery escrow before backup"
+        fi
+        # The host acknowledges a published backup between runs. Check its
+        # exact mirror before this run regenerates randomized ciphertext.
+        if _rotation_publication published \
+            && _rotation_mirror_ready && _finish_rotation; then
+            :
+        else
+            _ROTATING=true
+            # Recover archive-only files before sweeps can move them aside.
+            _verify_retained_generation >/dev/null || _ROTATION_CHANGED=true
+        fi
+    fi
+fi
+
 # --- 1. SQLite dump (encrypted — may hold memory-stored credentials/PII) ---
 log "Backing up SQLite database..."
 mkdir -p data
@@ -992,7 +1081,7 @@ if [ -d "$TRANSCRIPT_DIR" ]; then
         while IFS= read -r -d '' src; do
             name=$(basename "$src")
             dst="transcripts/${name}.gpg"
-            if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+            if ! $_ROTATION_CHANGED && [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
                 continue
             fi
             encrypt_file "$src" "$dst" stamp || log "WARNING: failed to encrypt $name"
@@ -1019,7 +1108,7 @@ if [ -d "$MEMORY_DIR" ]; then
             rel="${src#$MEMORY_DIR/}"
             dst="memory/${rel}.gpg"
             mkdir -p "$(dirname "$dst")"
-            if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+            if ! $_ROTATION_CHANGED && [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
                 continue
             fi
             encrypt_file "$src" "$dst" stamp || log "WARNING: failed to encrypt $rel"
@@ -1080,7 +1169,7 @@ if [ -d "$_EVAL_DIR" ]; then
             rel="${src#"$_EVAL_DIR"/}"
             dst="eval/${rel}.gpg"
             mkdir -p "$(dirname "$dst")"
-            if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+            if ! $_ROTATION_CHANGED && [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
                 continue
             fi
             encrypt_file "$src" "$dst" stamp || log "WARNING: failed to encrypt eval/$rel"
@@ -1156,7 +1245,8 @@ _sweep_kept_copies() {
         _rc=0
         _copy_opens "$_c" || _rc=$?
         [ "$_rc" -eq 0 ] && continue
-        if [ "$_rc" -eq 1 ] && ! $_SQL_ESCROW_DRIFT && _set_aside_unopenable "$_c"; then
+        if [ "$_rc" -eq 1 ] && ! $_SQL_ESCROW_DRIFT && ! $_ROTATING \
+            && _set_aside_unopenable "$_c"; then
             log "WARNING: $_dir/${_cn%.gpg}: kept copy was made under another passphrase and no source re-made it this run; set aside in $_dir/unopenable/, which restore does not use"
             "$_gap" "${_cn%.gpg}" "kept copy did not open with the current passphrase; set aside"
         else
@@ -1387,6 +1477,10 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
         _USER_CONFIG_COUNT=$(find user_config -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
         log "User config: $_USER_CONFIG_COUNT files (encrypted)"
     fi
+fi
+
+if [ ! -e "$_USER_CONFIG_SRC" ] && $_ENCRYPT_READY; then
+    _sweep_kept_copies user_config _ucfg_gap
 fi
 
 # --- 6f. Opt-in extra directories (encrypted, Tier 2 / off-site only) ---
@@ -1971,6 +2065,14 @@ else
     log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping creds backup (refusing plaintext)"
 fi
 
+if $_ROTATING && ! _rotation_gaps="$(_verify_retained_generation)"; then
+    if [ "$_FAILURE_CLASS" = none ]; then
+        _FAILURE_CLASS=non_db
+        _FAILURE_STAGE=retained_generation
+    fi
+    die "${_FAILURE_REASON:+$_FAILURE_REASON; }retained backup verification incomplete (${_rotation_gaps:-unknown} unresolved)"
+fi
+
 # --- Tier 2: upload large files to the off-site backend (pluggable) ---
 # Destination is selectable (none/local/smb) via GENESIS_BACKUP_TIER2_BACKEND —
 # the public repo prescribes no provider. The dated snapshot tree
@@ -2430,6 +2532,21 @@ else
         _FAILURE_STAGE="sqlite_not_verified"
     fi
     log "WARNING: Backup incomplete — marking as failure (reason: $_FAILURE_REASON)"
+fi
+
+if $_ROTATING && $_SUCCESS && $_TIER1_PUSHED && $_SQL_RESTORABLE \
+    && { [ "$_T2_STATUS" = ok ] || [ "$_T2_BACKEND" = none ]; } \
+    && [ "${#_IDENTITY_GAPS[@]}" -eq 0 ] \
+    && { [ -z "${ESCROW_SOURCE:-}" ] || [ "${ESCROW_PASSPHRASE:-}" = "$_BACKUP_PASSPHRASE" ]; }; then
+    # This run still holds the backup-restore lock acquired before the stage
+    # was read. A new dashboard rotation therefore cannot replace it here.
+    if _rotation_mirror_ready && _finish_rotation; then
+        :
+    elif _rotation_publication mark-published; then
+        log "Backup passphrase rotation is waiting for the Guardian credential mirror"
+    else
+        log "WARNING: could not checkpoint backup passphrase rotation publication"
+    fi
 fi
 
 # The backup-FAILED alert now fires from the EXIT trap (_alert_backup_failed),

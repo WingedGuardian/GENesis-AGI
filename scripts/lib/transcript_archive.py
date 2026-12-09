@@ -144,6 +144,15 @@ def crypt(source, target, password, decrypt=False):
     )
 
 
+def decrypt_with_rotation(source, target, password, alternate=None):
+    try:
+        crypt(source, target, password, decrypt=True)
+    except (ValueError, subprocess.CalledProcessError):
+        if not alternate or alternate == password:
+            raise
+        crypt(source, target, alternate, decrypt=True)
+
+
 def fingerprint(st):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
@@ -591,6 +600,8 @@ def restore_set(
     dry_run=False,
     selected=None,
     preferences=(),
+    *,
+    alternate=None,
 ):
     """Validate every candidate before choosing; legacy ciphertext has no source time."""
     preference = validate_preferences(preferences)
@@ -608,7 +619,7 @@ def restore_set(
                     raise ValueError("archive is not regular")
                 plain = Path(temp) / str(number)
                 if source.name.endswith(".gpg"):
-                    crypt(source, plain, password, decrypt=True)
+                    decrypt_with_rotation(source, plain, password, alternate)
                 else:
                     shutil.copyfile(source, plain)
                 if v2:
@@ -797,10 +808,10 @@ def pool_manifest(directory, target, snapshot, scratch, password):
     return rows
 
 
-def pool_read(source, snapshot, scratch, password, *, generation=None):
+def pool_read(source, snapshot, scratch, password, *, generation=None, alternate=None):
     with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-manifest-") as temp:
         plain = Path(temp) / "manifest.json"
-        crypt(source, plain, password, decrypt=True)
+        decrypt_with_rotation(source, plain, password, alternate)
         return pool_rows(json.loads(plain.read_text()), snapshot, generation=generation)
 
 
@@ -885,6 +896,7 @@ def main():
     parser.add_argument("--preference", action="append", default=[])
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--rotation-credential", action="store_true")
     args = parser.parse_args()
     if args.operation == "name":
         print(object_name(args.source))
@@ -912,6 +924,13 @@ def main():
             print(generation)
         return 0
     password = sys.stdin.buffer.read()
+    alternate = None
+    if args.rotation_credential:
+        if args.operation not in {"pool-read", "restore-set"}:
+            parser.error("the rotation credential applies to transcript recovery")
+        password, separator, alternate = password.partition(b"\0")
+        if not separator or not alternate:
+            parser.error("missing alternate rotation credential")
     if args.operation in ("pool-manifest", "pool-read"):
         if args.operation == "pool-manifest":
             rows = pool_manifest(
@@ -919,7 +938,8 @@ def main():
             )
         else:
             rows = pool_read(
-                Path(args.source), args.snapshot, args.scratch, password, generation=args.generation
+                Path(args.source), args.snapshot, args.scratch, password,
+                generation=args.generation, alternate=alternate,
             )
         for row in rows:
             print("\t".join(map(str, row)))
@@ -938,6 +958,7 @@ def main():
             args.dry_run,
             selected,
             args.preference,
+            alternate=alternate,
         )
     with tempfile.TemporaryDirectory(dir=args.scratch, prefix="transcript-restore-") as temp:
         plain = Path(temp) / "source.tar"

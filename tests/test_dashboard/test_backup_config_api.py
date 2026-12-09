@@ -373,7 +373,10 @@ def test_set_schedule_disabled_skips_interval_and_disables(client):
     assert resp.get_json()["schedule"] == "disabled"
 
 
-def test_set_secrets_only_written_when_provided(client):
+def test_set_secrets_only_written_when_provided(client, tmp_path, monkeypatch):
+    settings = tmp_path / "secrets.env"
+    settings.touch()
+    monkeypatch.setenv("SECRETS_PATH", str(settings))
     with (
         patch(f"{_SEC}._key_value", return_value=""),
         patch(f"{_SEC}._update_secrets_file") as wr,
@@ -388,7 +391,11 @@ def test_set_secrets_only_written_when_provided(client):
     assert "GENESIS_BACKUP_NAS_PASS" not in written
 
 
-def test_set_warns_on_passphrase_rotation(client):
+def test_set_warns_on_passphrase_rotation(client, tmp_path, monkeypatch):
+    (tmp_path / "shared" / "guardian").mkdir(parents=True)
+    settings = tmp_path / "secrets.env"
+    settings.write_text("GENESIS_BACKUP_PASSPHRASE=old-pass\n")
+    monkeypatch.setenv("SECRETS_PATH", str(settings))
     def keyval(k):
         return "old-pass" if k == "GENESIS_BACKUP_PASSPHRASE" else ""
 
@@ -396,12 +403,113 @@ def test_set_warns_on_passphrase_rotation(client):
         patch(f"{_SEC}._key_value", side_effect=keyval),
         patch(f"{_SEC}._update_secrets_file"),
         patch(f"{_BK}._set_timer_enabled", return_value=True),
+        patch("genesis.guardian.backup_rotation.genesis_home", return_value=tmp_path),
+        patch("genesis.guardian.backup_rotation._CONTAINER_SHARED_DIR", tmp_path / "shared"),
         patch.dict("os.environ", {}, clear=False),
     ):
         resp = client.post(
             "/api/genesis/backup/config", json={"passphrase": "new-pass", "schedule_enabled": False}
         )
     assert any("re-encrypt" in w for w in resp.get_json()["warnings"])
+    assert (tmp_path / "shared/guardian/backup_rotation_passphrase.env").read_text().splitlines()[0] == (
+        "GENESIS_BACKUP_PASSPHRASE=old-pass"
+    )
+
+
+def test_retry_completes_rotation_when_secrets_write_precedes_escrow_failure(client, tmp_path, monkeypatch):
+    from genesis.guardian import backup_rotation as rotation
+
+    shared = tmp_path / "shared"
+    guardian = shared / "guardian"
+    guardian.mkdir(parents=True)
+    secrets = tmp_path / "secrets.env"
+    old = "GENESIS_BACKUP_PASSPHRASE=old-pass\n"
+    new = "GENESIS_BACKUP_PASSPHRASE=new-pass\n"
+    secrets.write_text(old)
+    active = guardian / "backup_passphrase.env"
+    rotation.stage_rotation_credential(active, "old-pass")
+    write_escrow = rotation.stage_rotation_credential
+    monkeypatch.setenv("SECRETS_PATH", str(secrets))
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "old-pass")
+    monkeypatch.setattr(rotation, "_CONTAINER_SHARED_DIR", shared)
+    monkeypatch.setattr(rotation, "genesis_home", lambda: tmp_path)
+
+    def fail_active_write(path, *args, **kwargs):
+        if path == active:
+            raise OSError("interrupted ordinary escrow write")
+        write_escrow(path, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(rotation, "stage_rotation_credential", fail_active_write)
+        response = client.post("/api/genesis/backup/config", json={"passphrase": "new-pass"})
+    assert response.status_code == 500
+    assert secrets.read_text() == new
+    assert active.read_text() == old
+    staged = guardian / rotation._ROTATION_ESCROW
+    assert staged.read_text().splitlines(keepends=True)[0] == old
+    third = client.post("/api/genesis/backup/config", json={"passphrase": "third-pass"})
+    assert third.status_code == 409
+    assert third.get_json()["error"] == "Backup passphrase change is blocked by a running operation or unfinished rotation."
+    retry = client.post("/api/genesis/backup/config", json={"passphrase": "new-pass"})
+    assert retry.status_code == 200
+    assert active.read_text() == new
+    assert staged.read_text().splitlines(keepends=True)[0] == old
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+def test_failed_settings_write_reconciles_only_uncommitted_rotation(
+    client, tmp_path, monkeypatch, committed, configured,
+):
+    from genesis.guardian import backup_rotation as rotation
+
+    shared = tmp_path / "shared"
+    guardian = shared / "guardian"
+    guardian.mkdir(parents=True)
+    old = "GENESIS_BACKUP_PASSPHRASE=old-pass\n"
+    settings = tmp_path / "secrets.env"
+    settings.write_text(old if configured else "EXAMPLE_SETTING=present\n")
+    active = guardian / "backup_passphrase.env"
+    active.write_text(old)
+    monkeypatch.setenv("SECRETS_PATH", str(settings))
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "old-pass")
+    monkeypatch.setattr(rotation, "_CONTAINER_SHARED_DIR", shared)
+    monkeypatch.setattr(rotation, "genesis_home", lambda: tmp_path)
+
+    def write_then_fail(updates, *, path):
+        if committed:
+            path.write_text(f"GENESIS_BACKUP_PASSPHRASE={updates['GENESIS_BACKUP_PASSPHRASE']}\n")
+        raise OSError("fixture settings failure")
+
+    with patch(f"{_SEC}._update_secrets_file", side_effect=write_then_fail):
+        response = client.post("/api/genesis/backup/config", json={"passphrase": "new-pass"})
+    assert response.status_code == 500
+    assert active.read_text() == old
+    pending = guardian / rotation._ROTATION_ESCROW
+    assert pending.exists() is committed
+    if committed:
+        assert rotation.read_backup_escrow(pending) == b"old-pass"
+
+
+def test_missing_settings_file_never_stages_an_existing_environment_key(client, tmp_path, monkeypatch):
+    from genesis.guardian import backup_rotation as rotation
+
+    guardian = tmp_path / "shared/guardian"
+    guardian.mkdir(parents=True)
+    monkeypatch.setenv("SECRETS_PATH", str(tmp_path / "absent.env"))
+    monkeypatch.setenv("GENESIS_BACKUP_PASSPHRASE", "fixture-current")
+    monkeypatch.setattr(rotation, "_CONTAINER_SHARED_DIR", guardian.parent)
+    response = client.post("/api/genesis/backup/config", json={"passphrase": "fixture-requested"})
+    assert response.status_code == 409
+    assert not (guardian / rotation._ROTATION_ESCROW).exists()
+
+
+@pytest.mark.parametrize("passphrase", ['"first" second', "old-pass # changes the parsed value", "first\rsecond"])
+def test_set_refuses_passphrases_the_backup_secrets_parser_would_change(client, passphrase):
+    with patch(f"{_SEC}._update_secrets_file") as write:
+        response = client.post("/api/genesis/backup/config", json={"passphrase": passphrase})
+    assert response.status_code == 422
+    write.assert_not_called()
 
 
 def test_set_timer_enable_failure_returns_500(client):
