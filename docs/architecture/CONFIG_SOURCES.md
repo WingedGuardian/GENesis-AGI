@@ -246,6 +246,9 @@ YAML formatting, and refuses a save based on a stale read.
   in [#2436](https://github.com/WingedGuardian/GENesis-AGI/issues/2436).
 - Changing the raw autonomous CLI policy to disable the approval gate uses the
   same explicit confirmation and owner notification as structured settings.
+- Raw editing validates Telegram's per-model effort mapping and the proactive
+  recall profiles allowed in local YAML. Contributor work-log approval and
+  work-board arming still use their documented owner-controlled edits.
 
 ---
 

@@ -306,6 +306,58 @@ def test_raw_ego_edit_uses_runtime_defaults_for_a_partial_base(editor, monkeypat
     assert ego.load_ego_config().continuous_wake_base_seconds == 90
 
 
+def test_raw_channels_preserves_the_runtime_per_model_effort_setting(editor, monkeypatch):
+    from genesis.channels.config import default_effort_for_model
+    from genesis.mcp.health import settings as settings_runtime
+
+    client, base, user, _, _ = editor
+    name = "channels.yaml"
+    (base / name).write_text("telegram: {default_model: sonnet, default_effort: medium, default_effort_by_model: {}}\n")
+    monkeypatch.setattr(settings_runtime, "_CONFIG_DIR", base)
+    monkeypatch.setattr(settings_runtime, "_USER_CONFIG_DIR", user)
+    submitted = "telegram:\n  default_effort_by_model: {sonnet: high, opus: medium}\n"
+    response = _save(client, name, submitted)
+    assert response.status_code == 200, response.get_json()
+    assert default_effort_for_model("telegram", "sonnet") == "high"
+    assert default_effort_for_model("telegram", "opus") == "medium"
+    invalid = _save(client, name, submitted.replace("high", "not-an-effort"))
+    assert invalid.status_code == 422
+    assert (user / "channels.local.yaml").read_text() == submitted
+
+
+def test_raw_memory_recall_validates_documented_proactive_profile_overrides(editor, monkeypatch):
+    from genesis.mcp.health.settings import _validate_memory_recall
+    from genesis.memory import graph_expansion, proactive
+
+    client, base, user, _, _ = editor
+    name = "memory_recall.yaml"
+    (base / name).write_text("proactive: {enabled: true, profiles: {}}\n")
+    monkeypatch.setattr(graph_expansion, "_base_path", lambda: base / name)
+    monkeypatch.setattr(graph_expansion, "_config_cache", None)
+    settings_text = (
+        "proactive:\n  enabled: false\n  profiles:\n    cc_hook:\n"
+        "      rerank: off\n      budgets: {command: 0, max: 3}\n"
+    )
+    response = _save(client, name, settings_text)
+    assert response.status_code == 200, response.get_json()
+    assert not proactive.proactive_enabled()
+    assert proactive._budget_for("command", "cc_hook") == (0, 3)
+    assert not proactive._rerank_for("cc_hook")
+    invalid = _save(client, name, settings_text.replace("max: 3", "max: -1"))
+    assert invalid.status_code == 422
+    assert (user / "memory_recall.local.yaml").read_text() == settings_text
+    assert _validate_memory_recall({"proactive": {"enabled": False}})
+
+
+def test_raw_yaml_preserves_the_worklog_public_posting_approval_gate(editor):
+    client, base, user, _, _ = editor
+    name = "contributor_worklog.yaml"
+    (base / name).write_text("require_approval: true\n")
+    response = _save(client, name, "require_approval: false\n")
+    assert response.status_code == 422
+    assert not (user / "contributor_worklog.local.yaml").exists()
+
+
 def test_raw_roster_validates_against_the_complete_prospective_model(editor, monkeypatch):
     client, base, user, _, _ = editor
     name = "cc_roster.yaml"

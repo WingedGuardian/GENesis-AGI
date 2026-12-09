@@ -193,9 +193,10 @@ def validate(edit: YAMLEdit, previous: str, submitted: str) -> tuple[list[str], 
         from genesis.decisions import registry
 
         registry.parse_registry_overlay(edit.base.read_text(encoding="utf-8"), submitted)
-    if edit.domain == "github_discovery_topics" and "topics" in new:
-        if not isinstance(new["topics"], list) or any(not isinstance(topic, str) for topic in new["topics"]):
-            return ["topics must be a list of strings."], {}, {}
+    if edit.domain == "github_discovery_topics" and "topics" in new and (
+        not isinstance(new["topics"], list) or any(not isinstance(topic, str) for topic in new["topics"])
+    ):
+        return ["topics must be a list of strings."], {}, {}
     if edit.base.name in _WHOLE_FILE:
         if edit.domain == "outreach":
             from genesis.outreach.config import parse_outreach_config, validate_preferences
@@ -229,6 +230,8 @@ def validate(edit: YAMLEdit, previous: str, submitted: str) -> tuple[list[str], 
         if edit.domain == "graphstore":
             errors = validator(changes, effective_after_write=after, explicit_mode="mode" in new)
             return errors, before, after
+        if edit.domain == "memory_recall":
+            return settings._validate_memory_recall(changes, raw_editor=True), before, after
         return validator(changes), before, after
     return [], before, after
 

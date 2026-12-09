@@ -1341,9 +1341,10 @@ def _validate_channels(changes: dict) -> list[str]:
         errors.append("telegram must be a mapping")
         return errors
 
+    telegram_keys = ("default_model", "default_effort", "default_effort_by_model")
     for key in tg:
-        if key not in ("default_model", "default_effort"):
-            errors.append(f"Unknown key 'telegram.{key}'. Valid: default_model, default_effort")
+        if key not in telegram_keys:
+            errors.append(f"Unknown key 'telegram.{key}'. Valid: {', '.join(telegram_keys)}")
 
     if "default_model" in tg and tg["default_model"] not in valid_models:
         errors.append(
@@ -1356,6 +1357,13 @@ def _validate_channels(changes: dict) -> list[str]:
             f"telegram.default_effort must be one of {sorted(valid_efforts)}, "
             f"got '{tg['default_effort']}'"
         )
+    if "default_effort_by_model" in tg:
+        efforts = tg["default_effort_by_model"]
+        if not isinstance(efforts, dict) or any(
+            not isinstance(model, str) or not model or not isinstance(effort, str) or effort not in valid_efforts
+            for model, effort in efforts.items()
+        ):
+            errors.append(f"telegram.default_effort_by_model must map model names to {sorted(valid_efforts)}")
 
     return errors
 
@@ -1962,7 +1970,7 @@ def _validate_pr_watch(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_memory_recall(changes: dict) -> list[str]:
+def _validate_memory_recall(changes: dict, *, raw_editor: bool = False) -> list[str]:
     """Validate memory_recall changes (see genesis.memory.graph_expansion).
 
     Rejects anything ``load_recall_config`` would misread so a
@@ -1987,17 +1995,21 @@ def _validate_memory_recall(changes: dict) -> list[str]:
             if not isinstance(value, bool):
                 errors.append("'enabled' must be a boolean")
         elif key == "proactive":
-            # Only the trace kill switch is writable here; the rest of the
-            # proactive section (engine enable, per-profile budgets) stays
-            # file-edited until it gets its own validation.
             if not isinstance(value, dict):
                 errors.append("'proactive' must be a mapping like {trace: off}")
                 continue
             for sub_key, sub_value in value.items():
-                if sub_key != "trace":
-                    errors.append(f"Unknown key 'proactive.{sub_key}'. Valid: trace")
-                elif not (isinstance(sub_value, bool) or sub_value in ("on", "off")):
-                    errors.append(f"'proactive.trace' must be on/off or a boolean; got {sub_value!r}")
+                if sub_key == "trace":
+                    if not (isinstance(sub_value, bool) or sub_value in ("on", "off")):
+                        errors.append(f"'proactive.trace' must be on/off or a boolean; got {sub_value!r}")
+                elif raw_editor and sub_key == "enabled":
+                    if not isinstance(sub_value, bool):
+                        errors.append("'proactive.enabled' must be a boolean")
+                elif raw_editor and sub_key == "profiles":
+                    errors.extend(_validate_proactive_recall_profiles(sub_value))
+                else:
+                    fields = "trace, enabled, profiles" if raw_editor else "trace"
+                    errors.append(f"Unknown key 'proactive.{sub_key}'. Valid: {fields}")
         elif key in section_modes:
             if not isinstance(value, dict):
                 errors.append(f"'{key}' must be a mapping like {{mode: shadow}}")
@@ -2028,6 +2040,33 @@ def _validate_memory_recall(changes: dict) -> list[str]:
                 f"Unknown key '{key}'. Valid: enabled, graph_expansion, entity_lane, reranker, "
                 "proactive"
             )
+    return errors
+
+
+def _validate_proactive_recall_profiles(profiles: object) -> list[str]:
+    from genesis.memory.intent import STANCES
+
+    if not isinstance(profiles, dict):
+        return ["'proactive.profiles' must be a mapping"]
+    errors: list[str] = []
+    for name, profile in profiles.items():
+        if not isinstance(name, str) or not name or not isinstance(profile, dict):
+            errors.append("Each proactive profile must have a name and a mapping")
+            continue
+        for field, value in profile.items():
+            path = f"proactive.profiles.{name}.{field}"
+            if field == "rerank":
+                if not (isinstance(value, bool) or isinstance(value, str)
+                        and value.strip().lower() in {"on", "off", "true", "false", "yes", "no"}):
+                    errors.append(f"'{path}' must be on/off or a boolean")
+            elif field == "budgets":
+                if not isinstance(value, dict) or any(
+                    key not in (*STANCES, "max") or type(limit) is not int or limit < 0
+                    for key, limit in value.items()
+                ):
+                    errors.append(f"'{path}' must map known stances and max to nonnegative integers")
+            else:
+                errors.append(f"Unknown profile field '{path}'")
     return errors
 
 
