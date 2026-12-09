@@ -9,6 +9,21 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 
+_INSERT_LINK = (
+    "INSERT INTO memory_links (source_id, target_id, link_type, strength, created_at, "
+    "proposed_type, confidence, classifier, review_state, safe_for_boost) "
+)
+_VECTOR_LINK_GUARD = (
+    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+    "WHERE NOT EXISTS (SELECT 1 FROM memory_metadata WHERE memory_id = ? AND deprecated = 1) "
+    "AND NOT EXISTS (SELECT 1 FROM deferred_work_queue "
+    "WHERE work_type = 'memory_deferred_delete' "
+    "AND (status IN ('pending', 'processing') OR (status = 'completed' AND completed_at >= ?)) "
+    "AND CASE WHEN json_valid(payload_json) THEN "
+    "COALESCE(NULLIF(json_extract(payload_json, '$.memory_id'), ''), json_extract(payload_json, '$.topic')) "
+    "END IN (?, ?))"
+)
+
 
 async def create(
     db: aiosqlite.Connection,
@@ -23,7 +38,8 @@ async def create(
     classifier: str | None = None,
     review_state: str | None = None,
     safe_for_boost: int | None = None,
-) -> tuple[str, str]:
+    vector_search_started_at: str | None = None,
+) -> tuple[str, str] | None:
     """Insert a memory link. Returns (source_id, target_id).
 
     The five trailing kwargs are the MW-2 (0082) edge-metadata columns — the
@@ -31,26 +47,24 @@ async def create(
     default ``None``, which preserves legacy semantics exactly: NULL
     ``safe_for_boost`` = boost-eligible, NULL ``review_state`` = the
     ``link_type`` stands as written. No production caller passes them yet.
+
+    Vector search callers can skip targets retired after sampling and either
+    endpoint covered by an open delete intent or one completed since the search
+    started. The check is atomic with insertion and accepts legacy vector-only IDs.
     """
-    await db.execute(
-        "INSERT INTO memory_links (source_id, target_id, link_type, strength, created_at, "
-        "proposed_type, confidence, classifier, review_state, safe_for_boost) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            source_id,
-            target_id,
-            link_type,
-            strength,
-            created_at,
-            proposed_type,
-            confidence,
-            classifier,
-            review_state,
-            safe_for_boost,
-        ),
+    params = (
+        source_id, target_id, link_type, strength, created_at,
+        proposed_type, confidence, classifier, review_state, safe_for_boost,
     )
+    if vector_search_started_at is None:
+        cursor = await db.execute(_INSERT_LINK + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)
+    else:
+        cursor = await db.execute(
+            _INSERT_LINK + _VECTOR_LINK_GUARD,
+            (*params, target_id, vector_search_started_at, source_id, target_id),
+        )
     await db.commit()
-    return (source_id, target_id)
+    return (source_id, target_id) if cursor.rowcount else None
 
 
 async def get_links_for(db: aiosqlite.Connection, memory_id: str) -> list[dict]:

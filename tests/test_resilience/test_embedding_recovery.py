@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from genesis.db.crud import memory as memory_crud
 from genesis.db.crud import pending_embeddings as crud
+from genesis.memory.store import MemoryStore
 from genesis.resilience.embedding_recovery import EmbeddingRecoveryWorker
 
 
@@ -29,6 +34,104 @@ class TestDrainPending:
     async def test_empty_queue_returns_zero(self, worker):
         w, _, _ = worker
         assert await w.drain_pending() == 0
+
+    @pytest.mark.parametrize("cancel", [False, True])
+    @pytest.mark.parametrize("blocked_at", ["upsert", "link"])
+    async def test_fresh_supersession_waits_for_recovery_publication(
+        self, db, worker, cancel, blocked_at,
+    ):
+        w, embedder, qdrant = worker
+        store = MemoryStore(db=db, embedding_provider=embedder, qdrant_client=qdrant)
+        stamp = "2026-03-11T12:00:00+00:00"
+        await memory_crud.create_metadata(
+            db, memory_id="old", created_at=stamp, embedding_status="pending",
+        )
+        await memory_crud.create_metadata(
+            db, memory_id="replacement", created_at=stamp, embedding_status="embedded",
+        )
+        await crud.create(
+            db, id="pending-old", memory_id="old", content="synthetic",
+            collection="episodic_memory", memory_type="episodic", created_at=stamp,
+        )
+        qdrant.retrieve.return_value = [SimpleNamespace(id="old")]
+        entered, allow_link = asyncio.Event(), asyncio.Event()
+        allow_upsert = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        if blocked_at == "upsert":
+            def upsert(*args, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                assert allow_upsert.wait(5), "upsert must run off the event loop"
+
+            qdrant.upsert.side_effect = upsert
+        else:
+            async def link(*args, **kwargs):
+                entered.set()
+                await allow_link.wait()
+
+            w._linker = SimpleNamespace(auto_link=link)
+        original = store._mark_superseded
+        store._mark_superseded = AsyncMock(wraps=original)
+        recover = asyncio.create_task(w.drain_pending())
+        supersede = None
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            if cancel:
+                recover.cancel()
+            supersede = asyncio.create_task(store._apply_store_supersession(
+                "old", "replacement", existing=False, outcome=None, timestamp=stamp,
+            ))
+            await asyncio.sleep(0)
+            store._mark_superseded.assert_not_awaited()
+        finally:
+            allow_link.set()
+            allow_upsert.set()
+            result, = await asyncio.gather(recover, return_exceptions=True)
+            if supersede is not None:
+                await supersede
+        assert recover.cancelled() is cancel
+        assert isinstance(result, asyncio.CancelledError) if cancel else result == 1
+        assert (await memory_crud.get_metadata(db, "old"))["embedding_status"] == "embedded"
+        assert any(
+            call.kwargs["payload"] == {"deprecated": True, "merged_into": "replacement"}
+            for call in qdrant.set_payload.call_args_list
+        )
+
+    async def test_failed_upsert_after_repeated_cancel_leaves_batch_pending(self, db, worker):
+        w, embedder, qdrant = worker
+        stamp = "2026-03-11T12:00:00+00:00"
+        for mid in ("first", "second"):
+            await memory_crud.create_metadata(
+                db, memory_id=mid, created_at=stamp, embedding_status="pending",
+            )
+            await crud.create(
+                db, id=f"pending-{mid}", memory_id=mid, content=mid,
+                collection="episodic_memory", memory_type="episodic", created_at=stamp,
+            )
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def upsert(**kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            raise RuntimeError("synthetic failure after physical submission")
+
+        qdrant.upsert.side_effect = upsert
+        task = asyncio.create_task(w.drain_pending())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        embedder.embed.assert_awaited_once()
+        assert await crud.count_pending(db) == 2
 
     @pytest.mark.asyncio
     async def test_successful_drain(self, db, worker):

@@ -81,10 +81,22 @@ verifications cover weekly dream centrality and weekly worklist publication. The
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
+Linker and connection-pass Qdrant reads run off the event loop. The linker
+admits one search at a time per linker instance, retaining its slot through
+physical completion. Embedding recovery publishes its Qdrant point and SQLite
+status under the memory ID lock, which fresh-store supersession also takes for
+the old ID. Dream synthesis, entity retirement and rollback use the same
+locks through their SQLite and Qdrant updates. Rollback clears a removed
+synthesis's pending embedding after the vector delete succeeds. Its completed
+delete record lets delayed link searches recognize the removed synthesis.
+The guarded hard delete uses its own SQLite transaction on file-backed stores.
+The memory locks coordinate writers within one process.
+
 **Shared-owner prerequisite (not activated):** nine thread boundaries in
 `memory/store.py`, `retrieval.py`, `intent.py` and `proactive.py` retain actual
-physical completion through their RequestDatabase unit. Legacy connections keep
-ordinary thread cancellation. The retriever forwards the facade to tag expansion;
+physical completion through their RequestDatabase unit. Legacy callers keep
+ordinary thread cancellation by default and can opt in to settlement while
+holding a lock. The retriever forwards the facade to tag expansion;
 tag scans run in independently admitted background units, with accepted-task
 completion as the single-flight release. Pressure or draining serves the stale
 query. The explicit shared factory additionally owns the builtin embedding
@@ -5558,7 +5570,8 @@ logger or unrelated exceptions with copied text and no provenance.
   asyncio proxy, including joined-child work, before DB finalization/admission
   release. Ambiguous submission/canceled-before-start work retains its claim and
   fails shutdown; dependent provider closure requires positive settlement.
-  `run_resource_thread` preserves ordinary legacy thread cancellation. These are
+  `run_resource_thread` preserves ordinary legacy thread cancellation by default.
+  With `settle_on_cancel=True`, legacy workers settle before returning. These are
   internal prerequisites; the nine memory-consumer thread boundaries use them,
   and the explicit shared factory drains them before dependent provider closure.
   Lease budgets bound database
