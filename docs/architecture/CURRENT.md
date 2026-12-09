@@ -2852,8 +2852,10 @@ verified: 6b33f10fa 2026-12-05
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
   (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
   through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
-  layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. Captured steering rules are
+  layer, whose replace form says so in the text).
+  Runtime reads keep readable shipped text when a local layer is damaged and
+  include a recovery notice. Editors and steering writes require a strict read.
+  `cc/session_config` reads SOUL+VOICE through it. Captured steering rules are
   appended to the per-install `STEERING.local.md`, never to the tracked
   STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.

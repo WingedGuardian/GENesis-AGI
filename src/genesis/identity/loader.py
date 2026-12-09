@@ -470,7 +470,8 @@ class IdentityLoader:
             for _attempt in range(_APPEND_ATTEMPTS):
                 # First, so the resolver read below never opens a symlink or a FIFO.
                 _read_regular_file(path)
-                if _rule_key(safe_rule) in _in_force_keys(read_identity("STEERING.md", self._dir) or ""):
+                current = read_identity("STEERING.md", self._dir, strict=True)
+                if _rule_key(safe_rule) in _in_force_keys(current or ""):
                     if wrote:  # the file that replaced ours already carries this rule
                         break
                     logger.debug("Steering rule already in force (key %s)", _rule_tag(safe_rule))
