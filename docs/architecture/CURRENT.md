@@ -3344,6 +3344,13 @@ verified: 204c69c1f 2026-11-22
   re-alert window (state `memory_alert_state.json`: `tier` = that peak,
   `axes`, `blind_since`). Read-only `disk-status`/`ram-status` verbs expose
   the same raw measurement to the container.
+- **Capacity reporting** publishes host storage and memory pressure to the
+  optional Guardian shared mount. Genesis combines fresh readings with
+  local alerts as context, or shows a standalone advisory when only the host
+  sees pressure. Host-only alerts do not open a Sentinel approval while the
+  outage path may own the same incident. Live provisioning remains
+  owner-approved in Genesis. Opted-in Proxmox installs retain the
+  confirmed-outage fallback.
 - **Pool RELIEF** (`pool_relief.py`) runs every tick, BEFORE `_check_cycle`
   (during an outage's diagnosis that is about hourly, since the tick is a
   oneshot). The tiers above only alert, and a thin pool once filled to 100%

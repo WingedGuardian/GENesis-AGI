@@ -1,0 +1,1 @@
+Genesis includes fresh Guardian host storage and memory pressure in its health alerts, including on installs without a configured hypervisor. Normal provisioning continues through owner approval, and opted-in Proxmox installs retain the Guardian outage fallback.
