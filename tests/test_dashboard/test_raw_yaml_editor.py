@@ -91,6 +91,23 @@ def test_protected_file_and_direct_alias_are_refused(editor):
     assert structured.status_code == 403 and "recon_config" in structured.get_json()["error"]
 
 
+def test_yaml_requests_select_existing_canonical_checkout_paths(editor):
+    client, base, user, _, _ = editor
+    outside = user / "private.yaml"
+    outside.write_text("private: marker\n")
+    (base / "public_alias.yaml").symlink_to(outside)
+    (base / "alias").symlink_to(user, target_is_directory=True)
+    (base / "group").mkdir()
+    (base / "group" / "example.yaml").write_text("readable: fixture\n")
+    for name in ("public_alias.yaml", "alias/private.yaml", "../user/private.yaml", "group/../public_alias.yaml"):
+        assert client.get(_URL + name).status_code == 404
+        assert client.put(_URL + name, json={"content": "changed: fixture"}).status_code == 404
+    response = client.get(_URL + "group/example.yaml")
+    assert response.status_code == 200
+    assert response.get_json()["content"] == "readable: fixture\n"
+    assert outside.read_text() == "private: marker\n"
+
+
 def test_topics_save_updates_the_sibling_reader(editor):
     client, base, user, git, _ = editor
     name = "github_discovery_topics.yaml"
@@ -272,3 +289,45 @@ def test_graphstore_can_remove_an_explicit_mode(editor, monkeypatch):
     monkeypatch.setattr(graphstore_config, "engine_unit_present", lambda: False)
     assert _save(client, name, "").status_code == 200
     assert overlay.read_text() == ""
+
+
+def test_raw_ego_edit_uses_runtime_defaults_for_a_partial_base(editor, monkeypatch):
+    from genesis.ego import config as ego
+
+    client, base, user, _, _ = editor
+    name = "ego.yaml"
+    (base / name).write_text("cadence_minutes: 30\n")
+    (user / name).write_text("cadence_minutes: 45\n")
+    monkeypatch.setattr(ego, "_USER_CONFIG", user / name)
+    monkeypatch.setattr(ego, "_REPO_CONFIG", base / name)
+    content = "continuous_wake_base_seconds: 90\n"
+    response = _save(client, name, content)
+    assert response.status_code == 200, response.get_json()
+    assert ego.load_ego_config().continuous_wake_base_seconds == 90
+
+
+def test_raw_roster_validates_against_the_complete_prospective_model(editor, monkeypatch):
+    client, base, user, _, _ = editor
+    name = "cc_roster.yaml"
+    definitions = (
+        "models:\n  fixture:\n    anthropic_base_url: https://example.invalid\n"
+        "    model_id: model-a\n    auth_env: GENESIS_TEST_ROSTER_KEY\n"
+    )
+    (base / name).write_text("default: claude\nmodels: {claude: {native_subscription: true}}\n")
+    (user / "cc_roster.local.yaml").write_text(definitions)
+    monkeypatch.setenv("GENESIS_TEST_ROSTER_KEY", "synthetic")
+    response = _save(client, name, "default: fixture\n" + definitions.replace("model-a", "model-b"))
+    assert response.status_code == 200, response.get_json()
+    effective = _config_overlay.merge_local_overlay({}, base / name)
+    assert effective["default"] == "fixture" and effective["models"]["fixture"]["model_id"] == "model-b"
+    overlay = user / "cc_roster.local.yaml"
+    previous = overlay.read_text()
+    response = _save(client, name, previous.replace("    auth_env: GENESIS_TEST_ROSTER_KEY\n", ""))
+    assert response.status_code == 422
+    assert overlay.read_text() == previous
+    response = _save(client, name, previous + "    failover_order: invalid\n")
+    assert response.status_code == 422
+    assert overlay.read_text() == previous
+    response = _save(client, name, "default: claude\nmodels: {claude: false}\n")
+    assert response.status_code == 422
+    assert overlay.read_text() == previous

@@ -1440,7 +1440,7 @@ def _validate_observability(changes: dict) -> list[str]:
     return errors
 
 
-def _validate_cc_roster(changes: dict) -> list[str]:
+def _validate_cc_roster(changes: dict, *, effective_after_write: dict | None = None) -> list[str]:
     """Validate cc_roster updates: a new `default` must be a known roster model,
     and — for a non-native model — must be actually usable (base_url/model_id set
     and its auth_env present in the environment).
@@ -1450,30 +1450,43 @@ def _validate_cc_roster(changes: dict) -> list[str]:
     LOUDLY at config-write time so a user never believes they're on GLM while
     silently running on Claude (no-silent-degrade)."""
     errors: list[str] = []
-    if "default" in changes:
-        default = changes["default"]
+    selected = changes if effective_after_write is None else effective_after_write
+    if "default" in selected:
+        default = selected["default"]
         if not isinstance(default, str):
             errors.append("default must be a string (a roster model name)")
         else:
             import os
 
-            from genesis.cc.roster import load_roster
+            from genesis.cc.roster import load_roster, resolve
 
-            model_defs = dict(load_roster().get("models") or {})
-            chg_models = changes.get("models")
-            if isinstance(chg_models, dict):
-                model_defs.update(chg_models)
+            if effective_after_write is None:
+                model_defs = dict(load_roster().get("models") or {})
+                chg_models = changes.get("models")
+                if isinstance(chg_models, dict):
+                    model_defs.update(chg_models)
+            else:
+                model_defs = effective_after_write.get("models", {})
+                if not isinstance(model_defs, dict):
+                    return ["models must be a mapping"]
             if default not in model_defs:
                 avail = ", ".join(sorted(model_defs)) or "(none)"
                 errors.append(f"default '{default}' is not a roster model; available: {avail}")
             else:
-                entry = model_defs[default] or {}
-                native = bool(entry.get("native_subscription")) or default == "claude"
+                if not isinstance(model_defs[default], dict):
+                    return ["The default model definition must be a mapping"]
+                try:
+                    entry = resolve(default, {"models": model_defs})
+                except (TypeError, ValueError, OverflowError):
+                    return ["The default model has an invalid failover_order"]
+                if entry is None:
+                    return ["The default model definition is missing"]
+                native = entry.native_subscription or default == "claude"
                 if not native:
-                    base_url = entry.get("anthropic_base_url")
-                    model_id = entry.get("model_id")
-                    auth_env = entry.get("auth_env")
-                    if not (base_url and model_id and auth_env):
+                    base_url = entry.anthropic_base_url
+                    model_id = entry.model_id
+                    auth_env = entry.auth_env
+                    if not all(isinstance(value, str) and value for value in (base_url, model_id, auth_env)):
                         errors.append(
                             f"default '{default}' is missing anthropic_base_url/model_id/auth_env"
                         )

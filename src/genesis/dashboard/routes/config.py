@@ -331,9 +331,7 @@ def _save_yaml_file(name: str, content: str, data: dict):
         mark = getattr(exc, "problem_mark", None)
         detail = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
         return jsonify({"error": f"Invalid YAML{detail}"}), 422
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 422
-    except (OSError, RuntimeError, TypeError):
+    except (OSError, RuntimeError, TypeError, ValueError):
         return jsonify({"error": "Unable to validate or save the local configuration."}), 422
 
     if gate_is_off != gate_was_off:

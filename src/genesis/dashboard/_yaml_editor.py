@@ -61,13 +61,16 @@ class YAMLEdit:
 
 def resolve(config_dir: Path, name: str) -> YAMLEdit | None:
     """Resolve only canonical editor names; an overlay has no separate URL."""
-    rel = Path(name)
-    if (str(rel) != name or rel.is_absolute() or ".." in rel.parts
-            or name.endswith(".local.yaml")):
+    if name.endswith(".local.yaml"):
         return None
-    base = config_dir / rel
+    base = next((candidate for candidate in config_dir.rglob("*.yaml")
+                 if candidate.relative_to(config_dir).as_posix() == name), None)
+    if base is None:
+        return None
+    rel = base.relative_to(config_dir)
     if not base.is_file() or base.resolve() != config_dir.resolve() / rel:
         return None
+    name = rel.as_posix()
     domain = settings._DOMAIN_REGISTRY.get(rel.stem)
     if domain and domain.config_filename != name:
         domain = None
@@ -180,7 +183,12 @@ def validate(edit: YAMLEdit, previous: str, submitted: str) -> tuple[list[str], 
         # Repair an already invalid document. Its raw text and identity are
         # still covered by the version, and every new key is validated.
         old = {}
-    base = _mapping(edit.base.read_text(encoding="utf-8"))
+    if edit.domain == "ego":
+        from genesis.ego.config import load_ego_settings_base
+
+        base = load_ego_settings_base()
+    else:
+        base = _mapping(edit.base.read_text(encoding="utf-8"))
     if edit.domain == "decisions":
         from genesis.decisions import registry
 
@@ -211,6 +219,8 @@ def validate(edit: YAMLEdit, previous: str, submitted: str) -> tuple[list[str], 
 
     changes = _changes(old, new, base)
     validator = settings._DOMAIN_VALIDATORS.get(edit.domain)
+    if edit.domain == "cc_roster" and old != new:
+        return settings._validate_cc_roster(changes, effective_after_write=after), before, after
     if validator and changes:
         if edit.domain == "ego":
             from genesis.ego.config import validate_ego_config
