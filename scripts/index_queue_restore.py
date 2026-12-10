@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 import sys
+import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -157,15 +158,16 @@ def check_pair(artifacts):
 
 
 def write_record(directory, name, value):
-    temporary = "." + name + ".partial"
-    fd = os.open(temporary, CREATE, 0o600, dir_fd=directory)
-    with os.fdopen(fd, "w", encoding="ascii") as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(fd)
-    os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-    os.unlink(temporary, dir_fd=directory)
+    fd, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".partial", dir=f"/proc/self/fd/{directory}")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            json.dump(value, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(fd)
+        os.link(temporary, name, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        os.unlink(temporary)
 
 
 def capture(source, bundle):
@@ -220,8 +222,9 @@ def verify_database(directory, artifacts):
     if DB not in artifacts or artifacts[DB]["size"] == 0:
         return None
     # Recover only the verified disposable database, never the bundle.
-    uri = Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+    with closing(sqlite3.connect(
+        Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=rw", uri=True, timeout=5,
+    )) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("restored queue failed SQLite integrity check")

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import index_queue_restore as restore_tool
 from scripts.lib import index_marker
 from tests.test_scripts.test_index_marker_leg_migration import _old_database
 from tests.test_scripts.test_index_marker_legs import queue  # noqa: F401
@@ -130,6 +131,19 @@ def test_refuses_super_journal_before_recovery(tmp_path):
     assert "super-journal" in result.stderr
     assert external.read_bytes() == b"stay"
     assert not (bundle / "manifest").exists()
+
+
+def test_failed_receipt_publication_keeps_existing_record(tmp_path):
+    final = tmp_path / "manifest"
+    final.write_bytes(b"existing receipt")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            restore_tool.write_record(fd, final.name, {"version": 1})
+    finally:
+        os.close(fd)
+    assert final.read_bytes() == b"existing receipt"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["manifest"]
 
 
 @pytest.mark.parametrize("version", [0, 1, 2, 3, 4, 5])
