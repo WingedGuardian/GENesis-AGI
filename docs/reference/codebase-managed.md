@@ -669,10 +669,29 @@ locks. Preserve a consistent SQLite backup and the owned spool files, and
 verify restoration in disposable storage. Keep the freeze and provider
 disablement in place during this operation.
 
+From the deployed checkout, run the sequence below. It carries the same
+freeze invocation ID from the preflight into the check immediately after
+cutover. The check observes the timer, runner and native index writers,
+then checks the freeze process and both lock descriptors in the returned
+`lock_directory`. Confirm beforehand that the runner, freeze and manual
+index entrypoints use the same lock directory, including any systemd or shell
+`GENESIS_HOME` overrides. Keep the timer stopped and the freeze armed throughout.
+
 ```bash
-python3 scripts/lib/index_marker.py strict-cutover
-python3 scripts/lib/index_marker.py automatic-ready
+(
+    freeze_receipt=$(python3 scripts/code_intel_freeze_check.py) || exit $?
+    invocation_id=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["invocation_id"])' <<<"$freeze_receipt") || exit $?
+    cutover_status=0
+    python3 scripts/lib/index_marker.py strict-cutover || cutover_status=$?
+    python3 scripts/code_intel_freeze_check.py --expect-invocation "$invocation_id" || exit $?
+    [ "$cutover_status" -eq 0 ] || exit "$cutover_status"
+    python3 scripts/lib/index_marker.py automatic-ready
+)
 ```
+
+The second freeze check still runs if cutover exits with an error. If either
+command refuses, keep the timer stopped. Inspect readiness, import status and
+the retained evidence before deciding whether further cutover action is needed.
 
 `strict-cutover` takes the queue initialization and publication locks. It uses
 one SQLite write transaction to prepare older schemas, convert to schema 5,
