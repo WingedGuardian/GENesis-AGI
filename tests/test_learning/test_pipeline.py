@@ -316,141 +316,41 @@ class TestObservationOriginStamping:
         assert origins and all(o == "external_untrusted" for o in origins)
 
 
-class TestSteeringRuleExtraction:
-    """Steering rule extraction respects channel boundaries."""
+class TestOwnerCorrections:
+    """The pipeline never writes STEERING.local.md (spec S6): learned rules are
+    captured by the conversation loop, and only the owner edits that file."""
+
+    @staticmethod
+    def _build(db, outcome=OutcomeClass.SUCCESS, depth=TriageDepth.FULL_ANALYSIS):
+        return build_triage_pipeline(
+            db=db,
+            triage_classifier=_make_triage_classifier(depth),
+            outcome_classifier=_make_outcome_classifier(outcome),
+            delta_assessor=_make_delta_assessor(),
+            observation_writer=MagicMock(write=AsyncMock(return_value="o")),
+            router=MagicMock(route_call=AsyncMock()),
+        )
 
     @pytest.mark.asyncio
-    async def test_inbox_channel_does_not_write_steering(self, db):
-        """Inbox evaluations must never write to STEERING.md."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        await pipeline(FakeCCOutput(), "never do this wrong thing", "inbox")
-        loader.add_steering_rule.assert_not_called()
+    @pytest.mark.parametrize("channel", ["telegram", "terminal", "inbox", "web"])
+    async def test_a_former_steering_directive_writes_no_steering(self, db, monkeypatch, channel):
+        """The case that used to write a rule (approach failure, terse directive,
+        owner channel) leaves STEERING.local.md untouched; BIS still records it on
+        a foreground channel."""
+        from genesis.identity import loader as loader_mod
 
-    @pytest.mark.asyncio
-    async def test_mail_channel_does_not_write_steering(self, db):
-        """Mail evaluations must never write to STEERING.md."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        await pipeline(FakeCCOutput(), "stop doing this wrong thing", "mail")
-        loader.add_steering_rule.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_terminal_channel_does_write_steering(self, db):
-        """Foreground terminal sessions should extract steering rules."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        await pipeline(FakeCCOutput(), "never do that again", "terminal")
-        loader.add_steering_rule.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_telegram_channel_does_write_steering(self, db):
-        """Foreground Telegram sessions should extract steering rules."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        await pipeline(FakeCCOutput(), "don't ever do that", "telegram")
-        loader.add_steering_rule.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_a_rule_already_in_force_is_not_reported_as_written(self, db, caplog):
-        loader = MagicMock()
-        loader.add_steering_rule.return_value = False
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        with caplog.at_level("INFO", logger="genesis.learning.pipeline"):
-            await pipeline(FakeCCOutput(), "never do that again", "terminal")
-        loader.add_steering_rule.assert_called_once()
-        assert "Auto-added steering rule" not in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_a_long_rule_is_stored_whole(self, db):
-        """No 200-character cut: the directive filter already bounds a rule."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        rule = "never " + " ".join(["internationalization-configuration"] * 8)
-        assert len(rule) > 200
-        await pipeline(FakeCCOutput(), rule, "terminal")
-        loader.add_steering_rule.assert_called_once_with(rule)
-
-    @pytest.mark.asyncio
-    async def test_incident_message_does_not_write_steering(self, db):
-        """2026-06-30 incident regression: a mislabeled chatty status update must
-        NOT become a steering rule even on APPROACH_FAILURE via telegram."""
-        loader = MagicMock()
-        ow = MagicMock()
-        ow.write = AsyncMock(return_value="obs-1")
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=ow,
-            identity_loader=loader,
-        )
-        # Synthetic stand-in with the incident's structural shape (multi-sentence,
-        # chatty, "never" only inside "its never too late"). The real private DM
-        # is deliberately NOT committed to this public repo.
-        incident = (
-            "Yeah sorry for the delays on all that. The first thing fell "
-            "through, forget about it. The second went well, no action needed "
-            "there. I skipped the third entirely. And the write-up didn't "
-            "ship, but we should keep going on whatever's left--its never too late"
-        )
-        await pipeline(FakeCCOutput(), incident, "telegram")
-        loader.add_steering_rule.assert_not_called()
+        local = loader_mod._DEFAULT_DIR / "STEERING.local.md"
+        before = local.read_bytes() if local.exists() else None
+        writes = MagicMock()
+        monkeypatch.setattr(loader_mod.IdentityLoader, "add_steering_rule", writes)
+        monkeypatch.setattr("genesis.learning.pipeline.extract_procedure", AsyncMock())
+        pipeline = self._build(db, outcome=OutcomeClass.APPROACH_FAILURE)
+        await pipeline(FakeCCOutput(), "never do that again", channel)
+        writes.assert_not_called()
+        assert (local.read_bytes() if local.exists() else None) == before
+        cursor = await db.execute("SELECT raw_user_text FROM behavioral_corrections")
+        rows = [r[0] for r in await cursor.fetchall()]
+        assert rows == ([] if channel == "inbox" else ["never do that again"])
 
 
 class TestLegacyExtractionPromptIsFenced:
@@ -651,191 +551,6 @@ class TestSuccessExtractionChannelGate:
         )
         await pipeline(FakeCCOutput(), "q", "terminal")
         assert called["n"] == 1
-
-
-class TestSteeringWriteOwnerGate:
-    """The STEERING.md write is OWNER-only, and deliberately narrower than the
-    procedure-extraction allow-list.
-
-    STEERING.md is a user-sovereign identity file every session reads, so a rule
-    in it must be OWNER-authored. Procedure extraction also admits Genesis's own
-    cognition (reflection, surplus) because a procedure from Genesis's own work
-    is legitimate; Genesis authoring the USER's identity file is not. So the
-    steering gate is a STRICT SUBSET of both `_OWNER_CHANNELS` and the
-    extraction set -- the two are derived independently, from different
-    predicates, and `test_steering_set_is_owner_attended_only_and_narrower`
-    pins the difference (it is the one that fails if they are collapsed).
-    """
-
-    DIRECTIVE = "never run that command without asking"
-
-    @staticmethod
-    def _build(db, loader, monkeypatch):
-        called = {"n": 0}
-
-        async def fake_extract(*_args, **_kwargs):
-            called["n"] += 1
-            return None
-
-        monkeypatch.setattr("genesis.learning.pipeline.extract_procedure", fake_extract)
-        router = MagicMock()
-        router.route_call = AsyncMock()
-        pipeline = build_triage_pipeline(
-            db=db,
-            triage_classifier=_make_triage_classifier(TriageDepth.FULL_ANALYSIS),
-            outcome_classifier=_make_outcome_classifier(OutcomeClass.APPROACH_FAILURE),
-            delta_assessor=_make_delta_assessor(),
-            observation_writer=MagicMock(write=AsyncMock(return_value="o")),
-            identity_loader=loader,
-            router=router,
-        )
-        return pipeline, called
-
-    def test_directive_fixture_would_otherwise_pass(self):
-        """Guard-the-guard: the fixture text really IS a writable directive.
-
-        Without this, every "does not write" assertion below could be passing
-        because `_looks_like_directive` rejected the text, not because the
-        channel gate fired.
-        """
-        from genesis.learning.pipeline import _looks_like_directive
-
-        assert _looks_like_directive(self.DIRECTIVE) is True
-
-    @pytest.mark.asyncio
-    async def test_voice_does_not_write_steering(self, db, monkeypatch):
-        """Ambient multi-speaker STT: the speaker may not be the owner.
-
-        `voice` is absent from `_CHANNEL_ORIGIN` for exactly this reason, and
-        the block's own shadow record classifies such a write external_untrusted
-        -- then let it through, because `record_would_block` only OBSERVES.
-        """
-        loader = MagicMock()
-        pipeline, _ = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "voice")
-        loader.add_steering_rule.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_web_does_not_write_steering(self, db, monkeypatch):
-        """The live OpenClaw path, and the one this gate exists to stop.
-
-        `web` carries whatever the HTTP caller sent as user_text, and unlike
-        `voice` or `reflection` it is NOT in `_AUTONOMOUS_CHANNELS` — so the
-        §6.6 deny-list does not stop it and `_STEERING_CHANNELS` is the ONLY
-        thing between an HTTP caller and the user's identity file. Single-
-        guarded, which makes this the strongest test in the class: it fails
-        the moment the gate widens back to `_OWNER_CHANNELS`.
-
-        The second assertion pins the deliberate asymmetry — the same
-        interaction still reaches procedure extraction.
-        """
-        loader = MagicMock()
-        pipeline, called = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "web")
-        loader.add_steering_rule.assert_not_called()
-        assert called["n"] == 1
-
-    @pytest.mark.asyncio
-    async def test_unlisted_channel_does_not_write_steering(self, db, monkeypatch):
-        """Fail-closed: a channel nobody enumerated cannot write the user's
-        identity file. The old deny-list admitted every such channel."""
-        loader = MagicMock()
-        pipeline, _ = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "some_future_channel")
-        loader.add_steering_rule.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_terminal_still_writes_steering(self, db, monkeypatch):
-        """Control: an owner channel still writes."""
-        loader = MagicMock()
-        pipeline, _ = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "terminal")
-        loader.add_steering_rule.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_telegram_still_writes_steering(self, db, monkeypatch):
-        """Control: an owner channel still writes."""
-        loader = MagicMock()
-        pipeline, _ = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "telegram")
-        loader.add_steering_rule.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_reflection_extracts_but_does_not_steer(self, db, monkeypatch):
-        """The two gates differ on purpose; this shows the difference at runtime.
-
-        `reflection` is Genesis's own cognition: legitimate for a PROCEDURE,
-        never for the user's identity file. One interaction, both gates,
-        opposite answers.
-
-        Honest scope: reflection is ALSO in `_AUTONOMOUS_CHANNELS`, so the outer
-        deny-list at §6.6 blocks it before `_extract_steering_rule` runs. This
-        test is double-guarded and would still pass if the two predicates were
-        collapsed (MEASURED: setting
-        `_STEERING_CHANNELS = _PROCEDURE_EXTRACTION_CHANNELS` leaves it green).
-        `test_web_does_not_write_steering` is the single-guarded twin, and
-        `test_steering_set_is_owner_attended_only_and_narrower` is what catches
-        the collapse.
-        """
-        loader = MagicMock()
-        pipeline, called = self._build(db, loader, monkeypatch)
-        await pipeline(FakeCCOutput(), self.DIRECTIVE, "reflection")
-        loader.add_steering_rule.assert_not_called()
-        assert called["n"] == 1
-
-    def test_steering_set_is_owner_attended_only_and_narrower(self):
-        """Pinned literally, and pinned as a STRICT subset of the extraction set.
-
-        The steering gate derives from `cc.types.is_owner_attended_channel`
-        (terminal + telegram), NOT from `_CHANNEL_ORIGIN`'s owner map, which also
-        marks `web` and `whatsapp` owner. That gap is the point: every OpenClaw
-        HTTP completion arrives on `web` carrying caller-supplied user_text, and
-        that must not reach a user-sovereign identity file. The literal pin below
-        is what fails if someone widens this gate back to `_OWNER_CHANNELS`.
-        """
-        from genesis.learning.pipeline import (
-            _OWNER_CHANNELS,
-            _PROCEDURE_EXTRACTION_CHANNELS,
-            _STEERING_CHANNELS,
-        )
-
-        assert frozenset({"terminal", "telegram"}) == _STEERING_CHANNELS
-        assert _STEERING_CHANNELS < _PROCEDURE_EXTRACTION_CHANNELS
-        assert _STEERING_CHANNELS < _OWNER_CHANNELS
-        # web/whatsapp reach procedure extraction but NOT the identity file.
-        for gateway in ("web", "whatsapp"):
-            assert gateway in _PROCEDURE_EXTRACTION_CHANNELS
-            assert gateway not in _STEERING_CHANNELS
-        for excluded in ("voice", "reflection", "surplus", "inbox", "mail", "new_channel"):
-            assert excluded not in _STEERING_CHANNELS
-        # NOT asserted here: `all(is_owner_attended_channel(c) for c in
-        # _STEERING_CHANNELS)`. Every member of the literal above satisfies the
-        # predicate BY CONSTRUCTION, so that loop passes identically against a
-        # hardcoded set — it reads like a derivation test and tests nothing.
-        # test_steering_set_tracks_the_predicate_not_a_copy is the real one.
-
-    def test_steering_set_tracks_the_predicate_not_a_copy(self, monkeypatch):
-        """Reload with the predicate NARROWED: a copied literal survives, a
-        derivation does not.
-
-        This is the assertion the design rests on — that the gate DERIVES from
-        `is_owner_attended_channel` rather than duplicating its membership — and
-        it is the one a literal-set pin cannot make.
-        """
-        import importlib
-
-        import genesis.cc.types as cc_types
-        import genesis.learning.pipeline as pipeline_mod
-
-        monkeypatch.setattr(
-            cc_types, "is_owner_attended_channel", lambda ch: str(ch or "") == "terminal"
-        )
-        try:
-            reloaded = importlib.reload(pipeline_mod)
-            assert frozenset({"terminal"}) == reloaded._STEERING_CHANNELS
-        finally:
-            monkeypatch.undo()
-            importlib.reload(pipeline_mod)
 
 
 class TestProcedureExtractionChannelAllowList:
