@@ -2893,8 +2893,10 @@ verified: 6b33f10fa 2026-12-05
   tail is deliberately unbounded (user decision 2026-07-16), watched via
   that count line.
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
-  (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
-  through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
+  (wired via perception). Its cache refreshes when the resolver's source paths
+  or file metadata change, including atomic dashboard saves. Every reader
+  resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
+  (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
   SOUL+VOICE through it, not via the loader. Captured steering rules are
   appended to the per-install `STEERING.local.md`, never to the tracked
@@ -3391,6 +3393,13 @@ verified: 204c69c1f 2026-11-22
   re-alert window (state `memory_alert_state.json`: `tier` = that peak,
   `axes`, `blind_since`). Read-only `disk-status`/`ram-status` verbs expose
   the same raw measurement to the container.
+- **Capacity reporting** publishes host storage and memory pressure to the
+  optional Guardian shared mount. Genesis combines fresh readings with
+  local alerts as context, or shows a standalone advisory when only the host
+  sees pressure. Host-only alerts do not open a Sentinel approval while the
+  outage path may own the same incident. Live provisioning remains
+  owner-approved in Genesis. Opted-in Proxmox installs retain the
+  confirmed-outage fallback.
 - **Pool RELIEF** (`pool_relief.py`) runs every tick, BEFORE `_check_cycle`
   (during an outage's diagnosis that is about hourly, since the tick is a
   oneshot). The tiers above only alert, and a thin pool once filled to 100%
@@ -5485,8 +5494,11 @@ logger or unrelated exceptions with copied text and no provenance.
   pending request per requesting process, and a grant consumed once within
   120 s for the exact host, action and label shown; `action_*` rows only.
   The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
-  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
-  turns it off.
+  per call). A successful rerun with a consumed grant returns `approved: true`
+  and the browser request `nonce`. That nonce joins `action_requested` and
+  `action_granted` via their `request` field to `action_consumed` via its
+  `nonce` field. `relay_purchase_approval.enabled` in `config/payments.yaml` turns
+  the approval flow off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite
@@ -5981,7 +5993,10 @@ logger or unrelated exceptions with copied text and no provenance.
   awareness tick (`resilience/tailscale_watchdog_events.py`), never read into
   the annotation prompt.
 - **restore/**: thin CLI → `scripts/restore.sh` (counterpart of the 6h
-  encrypted `scripts/backup.sh` timer). `db/crud/peer_restore.py` resets peer
+  encrypted `scripts/backup.sh` timer). Normal restore keeps existing SQLite,
+  memory, eval, and local config overlay destinations unless forced. Verified
+  database-only recovery can replace a quarantined database.
+  `db/crud/peer_restore.py` resets peer
   permissions in staged backup restores and update's pre-migration rollback
   candidate: disabled mode, empty grants, renewed epochs; no credential reads.
   A connection-local SQLite authorizer refuses trigger/view execution and writes
