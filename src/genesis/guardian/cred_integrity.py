@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import stat
@@ -441,6 +442,36 @@ def _gpg_decrypt(src: Path, passphrase: str) -> bytes:
     return _gpg_run(src, passphrase, subprocess.PIPE, None, timeout=60)
 
 
+@contextlib.contextmanager
+def _restore_stage(directory: Path):
+    """Keep authenticated restore staging private and sweep abandoned stages."""
+    # The final component identifies credentials to file-serving tools even
+    # when they run under the same UID and could traverse a private directory.
+    stage_dir = directory / ".gpg-restore-credentials"
+    stage_dir.mkdir(mode=0o700, exist_ok=True)
+    dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            raise PermissionError("Restore staging directory is not private")
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        for name in os.listdir(dir_fd):
+            if not name.startswith("restore-") or not name.endswith(".tmp"):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid():
+                    os.unlink(name, dir_fd=dir_fd)
+        fd, name = tempfile.mkstemp(prefix="restore-", suffix=".tmp", dir=stage_dir)
+        try:
+            yield fd, Path(name)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name)
+    finally:
+        os.close(dir_fd)
+
+
 def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> None:
     """Publish authenticated plaintext atomically; failure preserves target.
 
@@ -448,8 +479,7 @@ def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> Non
     writes only to a private sibling staging file, never the live destination.
     """
     target = Path(target)
-    fd, name = tempfile.mkstemp(prefix=".gpg-restore-", dir=target.parent)
-    try:
+    with _restore_stage(target.parent) as (fd, name):
         with os.fdopen(fd, "wb") as stage:
             _gpg_run(src, passphrase, stage, target.parent)
             stage.flush()
@@ -460,9 +490,6 @@ def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> Non
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(name)
 
 
 @contextlib.contextmanager
@@ -524,33 +551,29 @@ def restore_file(
         )
 
     target_path = credential_path(target, home, repo_root)
-    tmp = target_path.with_name(f".{target_path.name}.restore-tmp-{os.getpid()}")
     aside: Path | None = None
     try:
         target_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if target.kind == "ssh_key":
             os.chmod(target_path.parent, 0o700)
 
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            _write_all(fd, data)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, target.file_mode)
+        with _restore_stage(target_path.parent) as (fd, tmp):
+            try:
+                _write_all(fd, data)
+                os.fchmod(fd, target.file_mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
-        if target_path.exists():
-            stamp = datetime.now(_UTC).strftime("%Y%m%dT%H%M%SZ")
-            aside = target_path.with_name(f"{target_path.name}.corrupt-{stamp}")
-            os.replace(target_path, aside)
-            with contextlib.suppress(OSError):
-                os.chmod(aside, 0o600)  # the corrupt original is still sensitive
+            if target_path.exists():
+                stamp = datetime.now(_UTC).strftime("%Y%m%dT%H%M%SZ")
+                aside = target_path.with_name(f"{target_path.name}.corrupt-{stamp}")
+                os.replace(target_path, aside)
+                with contextlib.suppress(OSError):
+                    os.chmod(aside, 0o600)  # the corrupt original is still sensitive
 
-        os.replace(tmp, target_path)
+            os.replace(tmp, target_path)
     except OSError as exc:
-        # Never leave a plaintext temp of the decrypted secret behind.
-        with contextlib.suppress(OSError):
-            if tmp.exists():
-                tmp.unlink()
         return RestoreResult(
             False, "error", aside_path=str(aside) if aside else None,
             detail=f"placement failed: {exc}",

@@ -3013,7 +3013,10 @@ verified: 204c69c1f 2026-11-22
   integrity-protected message for credential recovery and backup/restore.
   It runs under system Python without Genesis imports. File recovery replaces
   destinations only after successful authentication; the streaming API accepts
-  results only after checking the complete message. Native GPG controls cover
+  results only after checking the complete message. Both plaintext file-placement
+  paths stage under a private directory lock and clean abandoned temporary stages
+  before the next writer. Config backup skips those temporaries and recognizes
+  the old stage names. Native GPG controls cover
   this candidate; installed rollout and configured-NAS writes remain unverified.
 - **guard-layer watch** (`guardian/guard_layer_watch.py`, a SIDE-watch in
   `run_check`, not a `probe_*`): asks whether the AGENT TOOLING can still

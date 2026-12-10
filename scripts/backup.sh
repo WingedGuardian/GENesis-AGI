@@ -1326,6 +1326,10 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
             while IFS= read -r -d '' src; do
                 _ucfg_read=$((_ucfg_read + 1))
                 rel="${src#"$_USER_CONFIG_SRC"/}"
+                if [[ "$rel" =~ ^\.gpg-restore-[[:alnum:]_]{8}$ || "$rel" =~ ^\.genesis\.yaml\.restore-tmp-[0-9]+$ ]]; then
+                    # Legacy Guardian plaintext stages have no .tmp suffix.
+                    continue
+                fi
                 case "$rel" in
                     # genesis.yaml: §8 owns it. watchgod.conf and serena-shared.json are
                     # regenerated per box (bootstrap writes this box's paths into them).
