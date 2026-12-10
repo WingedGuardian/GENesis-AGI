@@ -651,6 +651,22 @@ def test_a_hand_move_at_its_target_is_finished_not_awaiting_bootstrap(guard, liv
         assert verdict == "safe" and "hand move finished" in reason, (phase, reason)
 
 
+def test_a_hand_move_at_its_target_with_tag_side_residue_is_a_mixed_tree(guard, live):
+    """HEAD on `live` at the target proves the move's switch finished, not that
+    nothing wrote toward the tag since (a later checkout killed partway): the
+    hand row is half-written there, as update.sh's row is (t4i)."""
+    root = live["root"]
+    _git(root, "checkout", "-q", "-B", "live", live["new"])
+    assert _live_verdict(guard, live, _hand_row(live))[0] == "safe", "control"
+    (root / "O").write_text("o\n")
+    verdict, reason = _live_verdict(guard, live, _hand_row(live))
+    assert verdict == "mixed_tree" and "  ?? O" in reason, reason
+    # Its remedy heals toward the target (owner ruling), never moving `live` back.
+    assert reason.startswith(guard._HAND_FORWARD), reason
+    text = guard.message("state.json", verdict, reason)
+    assert "keeps `live` there" in text and "moves `live` back" not in text, text
+
+
 def test_a_hand_move_killed_mid_switch_is_a_mixed_tree(guard, live):
     """At the tag a hand row is judged exactly as update.sh's: a killed switch
     that wrote part of the tree is half-written."""

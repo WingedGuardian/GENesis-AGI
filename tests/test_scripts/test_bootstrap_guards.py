@@ -1465,6 +1465,26 @@ def test_a_finished_hand_move_names_the_repair_not_post_merge(tmp_path):
     assert "no update ran" in out and "CRASHED" not in out, out
 
 
+def test_a_finished_hand_move_from_main_names_the_repair_not_post_merge(tmp_path):
+    """A first rebuild by hand starts on main and its switch ends on `live`: its
+    row records original_branch "main". Finished at its target, bootstrap still
+    names the repair as the remedy, never the generic advice with --post-merge."""
+    g = _guard_tests()
+    d = g.diverged_live(tmp_path / "repo")
+    _recovery_git(d["root"], "checkout", "-q", "-B", "live", d["new"])
+    state = {
+        **_live_state(d, "moving"),
+        "writer": "deploy_candidates",
+        "original_branch": "main",
+    }
+    state.pop("deploy_head", None)
+    proc, path = _recover_with(tmp_path, d["root"], state)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1 and path.exists(), out
+    assert "a hand move of the live engine finished here" in out, out
+    assert "repair-move" in out and "--post-merge" not in out, out
+
+
 def _stub_scripts(tmp_path: Path, rc: int) -> Path:
     """scripts/lib as shipped, with update_state_guard.py replaced by a stub that
     prints a line and exits ``rc`` (a guard that crashed or could not run)."""
@@ -1474,6 +1494,27 @@ def _stub_scripts(tmp_path: Path, rc: int) -> Path:
         f"import sys\nprint('STUB GUARD SAID THIS')\nsys.exit({rc})\n"
     )
     return scripts
+
+
+@pytest.mark.parametrize("rc", [1, 2, 126, 127])
+def test_a_hand_move_from_main_prints_what_a_crashed_guard_said(tmp_path, rc):
+    """A hand row that started on main, judged by a guard that crashed or could
+    not run: bootstrap refuses and prints what the guard said, never acting on
+    no verdict."""
+    g = _guard_tests()
+    d = g.diverged_live(tmp_path / "repo")
+    _recovery_git(d["root"], "checkout", "-q", "-B", "live", d["new"])
+    state = {
+        **_live_state(d, "moving"),
+        "writer": "deploy_candidates",
+        "original_branch": "main",
+    }
+    state.pop("deploy_head", None)
+    proc, path = _recover_with(tmp_path, d["root"], state, scripts=_stub_scripts(tmp_path, rc))
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 1 and path.exists(), out
+    assert "STUB GUARD SAID THIS" in out and "could not judge this hand move" in out, out
+    assert _recovery_git(d["root"], "rev-parse", "HEAD") == d["new"]
 
 
 @pytest.mark.parametrize("rc", [0, 1, 2, 4, 126, 127])

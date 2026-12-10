@@ -60,12 +60,14 @@ Verdicts, in order:
    nothing), else SAFE. HEAD on `live` at ``to``: MIXED_TREE (forward) when the
    two-dot residue back toward the tag is non-empty, else GUARDS (moved, not
    bootstrapped); a hand move's own row there (``writer`` "deploy_candidates":
-   the engine moved with no calling update.sh, under its own tag) is SAFE, the
-   move finished and nothing bootstraps it. Anywhere else, or a record of any other shape, or one under
+   the engine moved with no calling update.sh, under its own tag) with that
+   residue empty is SAFE, the move finished and nothing bootstraps it. Anywhere else, or a record of any other shape, or one under
    any phase but "merging": HOLD. The MIXED_TREE remedy is the same at either
    end: scripts/deploy_candidates repair-move (live_move_repair.py) returns the
    checkout to the tag, saving what it changes (#3492 PR D1); at the target it
-   also finishes the rollback that was killed, moving `live` back (PR D1f);
+   also finishes the rollback that was killed, moving `live` back (PR D1f),
+   except for a hand move's own row: its move finished, so the repair returns
+   those paths to the target instead and `live` stays (_HAND_FORWARD);
 7a. a "merging" row on `live` with no record and an own_head other than the
    tag (update.sh adopted the tip, and its row no longer carries the record)
    is judged the same way toward own_head, and that verdict is final (main's
@@ -378,6 +380,9 @@ _LIVE = "the live checkout is half-written"
 #: killed partway), which the repair finishes toward the tag (#3492 PR D1f).
 #: Main's forward case keeps _FORWARD and its --post-merge remedy.
 _LIVE_FORWARD = "the live checkout is at the rebuilt tip"
+#: ... and on a hand move's own row there (no update.sh ran): the move finished,
+#: so the repair heals toward the target and keeps `live` (owner ruling).
+_HAND_FORWARD = "the live checkout is at the hand move's target"
 #: ... and on a `live` row in a phase after `merging` (bootstrap, migrations,
 #: health_check) with HEAD on `live`: the update failed there or was killed
 #: there, and nothing finishes its rollback yet (#3722). Only the text differs
@@ -569,17 +574,23 @@ def _live_verdict(state: dict, repo: str, to: str, move_phase: str) -> tuple[str
             return _hold("tracked files changed that the move does not write", _NOT_MOVED)
         return SAFE, "the rebuild moved nothing"
     if head == to and _on_live(repo):
+        mixed = _forward(repo, tag, to, live=True)
+        if mixed and state.get("writer") == "deploy_candidates":
+            # HEAD at the target proves the move's own switch finished, never
+            # that nothing wrote toward the tag since (a checkout killed partway
+            # leaves HEAD where it was): a hand row is half-written there too,
+            # healed toward the target (its own wording, for its remedy).
+            return MIXED_TREE, _HAND_FORWARD + mixed[1][len(_LIVE_FORWARD) :]
+        if mixed:
+            return mixed
         if state.get("writer") == "deploy_candidates":
-            # A hand move's own row (the engine's, with no calling update.sh):
-            # HEAD reached the target, so git finished writing the tree. A hand
-            # move never bootstraps (--post-merge is not its remedy) and has no
+            # A hand move's own row (the engine's, with no calling update.sh),
+            # its tree whole at the target: the move finished. A hand move
+            # never bootstraps (--post-merge is not its remedy) and has no
             # rollback to finish; what is left is its record, which the repair
             # and the next move retire.
             return SAFE, "the hand move finished"
-        return _forward(repo, tag, to, live=True) or (
-            GUARDS,
-            f"it moved live to {to[:12]}, which bootstrap has not run on",
-        )
+        return GUARDS, f"it moved live to {to[:12]}, which bootstrap has not run on"
     return _hold(
         "the checkout is neither at its rollback tag nor at the rebuilt live tip", _MOVED_AWAY
     )
@@ -818,6 +829,19 @@ def message(state_path: str, verdict_: str, reason: str) -> str:
             "stale .git/index.lock if no git process is running. "
         )
         head = f"{state_path} records an update that stopped partway: {reason}\n"
+        if reason.startswith(_HAND_FORWARD):
+            # A hand move finished, then something wrote toward its tag: the
+            # repair heals forward, never moving `live` back (owner ruling).
+            return head + (
+                "Put it back with scripts/deploy_candidates repair-move. The hand move of "
+                "`live` finished, so the repair returns these paths to the move's target "
+                "(HEAD), keeps `live` there and syncs the git hooks to it. It saves every "
+                "path it changes under ~/.genesis/deploy-backups/ first, and reports any that "
+                "were not the move's with the command that puts them back (repair-move "
+                "--restore <ts>). If it cannot run (it says when its kit is not installed), "
+                "repair-move --explain prints the steps to do by hand (step 3 does not apply: "
+                "`live` stays)."
+            )
         if reason.startswith(_LIVE_FORWARD):
             # Restoring to HEAD would put back the rebuilt tip, code bootstrap
             # never ran on, so the by-hand steps are the repair's own

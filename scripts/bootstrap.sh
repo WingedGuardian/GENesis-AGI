@@ -302,6 +302,28 @@ PY
             # A rollback checkout killed partway back to the tag leaves HEAD at
             # the tip with tag-side files written: the guard's half-written
             # verdict, which --post-merge refuses, so its message is the remedy.
+            # A hand move's own row that started off `live` (a first rebuild
+            # from main switches there) is judged by the guard too: its move ends
+            # on `live`, and a half-written or finished move is never a case for
+            # --post-merge. Any other verdict goes on to the checks below.
+            if [ "${STATE_HAND_MOVE:-0}" = 1 ] && [ "$ORIGINAL_BRANCH" != live ] && [ -n "$LIVE_TO" ]; then
+                _crash_state_guard
+                if [ "$_guard_rc" -eq 4 ] || [ "$_guard_rc" -eq 6 ]; then
+                    printf '%s\n' "$_guard_msg" | sed 's/^/  /'
+                    _crash_recovery_refuse "a hand move of the live engine left its checkout half-written" guard
+                fi
+                if [ "$_guard_rc" -eq 10 ]; then
+                    _crash_recovery_refuse "a hand move of the live engine finished here (no update ran); scripts/deploy_candidates repair-move clears its record" guard
+                fi
+                case "$_guard_rc" in
+                    1 | 2 | 126 | 127)
+                        # A guard that crashed or could not run: what it said is
+                        # the only clue, and nothing below may act on no verdict.
+                        printf '%s\n' "${_guard_msg:-(the guard printed nothing; exit $_guard_rc)}" | sed 's/^/  /'
+                        _crash_recovery_refuse "the update state guard could not judge this hand move's row (exit $_guard_rc)" guard
+                        ;;
+                esac
+            fi
             if [ "$ORIGINAL_BRANCH" = live ]; then
                 _crash_state_guard
                 if [ "$_guard_rc" -eq 4 ] || [ "$_guard_rc" -eq 6 ]; then
