@@ -72,6 +72,20 @@ async def test_approve_dispatches_disk_grow():
     assert "scsi1" in ask.prompt and "32G" in ask.prompt  # user saw the proposal
 
 
+async def test_unresolved_grow_refuses_before_proposing_a_backup_chain():
+    status = _stale_status()
+    status["unresolved_operations"] = {"grow_": {"operation_id": "interrupted"}}
+    remote = FakeChainRemote(status)
+    ask = _ask("APPROVE")
+
+    result = await coordinate_grow_disk(remote, ask, disk="scsi1", add_gib=32)
+
+    assert result["stage"] == "reconciliation_required"
+    assert result["operation_id"] == "interrupted"
+    assert not hasattr(ask, "prompt")
+    assert remote.grow_disk_args is None
+
+
 async def test_deny_never_dispatches():
     remote = FakeRemote(_status_ok())
     res = await coordinate_grow_disk(remote, _ask("DENY"), disk="scsi1", add_gib=32)

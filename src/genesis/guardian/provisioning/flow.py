@@ -34,9 +34,12 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import wraps
 from html import escape as html_escape
+from inspect import signature
 
 from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
@@ -52,7 +55,11 @@ from genesis.guardian.provisioning.gate import (
     evaluate_memory_grow,
     evaluate_vzdump,
 )
-from genesis.guardian.provisioning.ledger import LedgerUnavailable, ProvisioningLedger
+from genesis.guardian.provisioning.ledger import (
+    LedgerUnavailable,
+    ProvisioningBusy,
+    ProvisioningLedger,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,41 @@ async def _ledger_refusal(dispatcher: AlertDispatcher, reason: str) -> dict:
         body=reason,
     ))
     return {"ok": False, "stage": "ledger_unavailable", "error": reason}
+
+
+def _pending_refusal(pending: dict) -> dict:
+    return {
+        "ok": False,
+        "stage": "reconciliation_required",
+        "operation_id": pending["row_id"],
+        "requested": pending.get("requested", ""),
+        "upid": pending.get("upid", ""),
+        "error": "An earlier operation may have reached the provider.",
+    }
+
+
+def _serialize_dispatch(action_prefix: str):
+    def decorate(func):
+        parameters = signature(func)
+
+        @wraps(func)
+        async def execute(*args, **kwargs):
+            bound = parameters.bind(*args, **kwargs).arguments
+            ledger = bound["ledger"]
+            try:
+                with ledger.execution_lock(action_prefix):
+                    pending = ledger.pending_dispatch(action_prefix)
+                    if pending and not (action_prefix == "vzdump" and pending.get("upid")):
+                        return _pending_refusal(pending)
+                    return await func(*args, **kwargs)
+            except ProvisioningBusy:
+                return {"ok": False, "stage": "busy", "error": "Another approved operation is running."}
+            except LedgerUnavailable as exc:
+                return await _ledger_refusal(bound["dispatcher"], str(exc))
+
+        return execute
+
+    return decorate
 
 
 @dataclass
@@ -167,13 +209,18 @@ async def _wait_for_provision_reply(
     return None
 
 
-async def _execute(request: ProvisionRequest, adapter: ProvisioningAdapter):
+async def _execute(
+    request: ProvisionRequest, adapter: ProvisioningAdapter,
+    before_put: Callable[[str, int | None], None],
+    on_task: Callable[[str], None],
+):
     if request.kind == "disk":
-        return await adapter.grow_vm_disk(request.disk, request.add_gib)
-    return await adapter.grow_vm_memory(request.new_mib)
+        return await adapter.grow_vm_disk(request.disk, request.add_gib, before_put, on_task)
+    return await adapter.grow_vm_memory(request.new_mib, before_put, on_task)
 
 
-async def execute_provisioning_action(
+@_serialize_dispatch("grow_")
+async def _dispatch_grow(
     config: GuardianConfig,
     request: ProvisionRequest,
     adapter: ProvisioningAdapter,
@@ -182,11 +229,9 @@ async def execute_provisioning_action(
 ) -> dict:
     """Execute an ALREADY-APPROVED provisioning action. No approval gate here.
 
-    Shared execute-only core for both owners of approval (container-when-up,
-    guardian-when-down). Re-runs the due-diligence gate FRESH (state may have
-    moved since approval; also enforces the rate cap), executes exactly once,
-    ledgers even an unverified mutation, optionally absorbs a disk grow, and
-    emits a result alert (CRITICAL on failure/unverified — never auto-retries).
+    Shared admission and dispatch for both owners of approval. Re-runs
+    due diligence against fresh state, records intent, and attempts one
+    provider mutation.
 
     Callers MUST have obtained a fresh APPROVE before invoking this.
     """
@@ -231,16 +276,48 @@ async def execute_provisioning_action(
             return {"ok": True, "stage": "already_landed", "action": "grow_vm_disk",
                     "requested": f"{request.disk} +{request.add_gib}G", "verified": True}
 
-    # 2. Execute once + ledger (even if unverified — it may have landed).
-    result = await _execute(request, adapter)
-    if not ledger.record_action(
-        result.action, result.requested, result.ok, result.verified,
-        target_bytes=result.target_bytes,
-    ):
-        return await _ledger_refusal(
-            dispatcher, "Could not record the grow result. Check the provider before retrying.",
-        )
+    row_id = uuid.uuid4().hex
+    recorded = False
 
+    def before_put(requested: str, target_bytes: int | None) -> None:
+        nonlocal recorded
+        recorded = ledger.record_action(
+            f"grow_vm_{request.kind}", requested, False, False,
+            target_bytes=target_bytes, outcome="unverified", row_id=row_id, dispatch_pending=True,
+        )
+        if not recorded:
+            raise LedgerUnavailable("Could not record grow intent before dispatch.")
+
+    def on_task(upid: str) -> None:
+        if not ledger.finish_dispatch(row_id, outcome="unverified", ok=False, verified=False, upid=upid):
+            logger.warning("Could not record task %s for operation %s", upid, row_id)
+
+    result = await _execute(request, adapter, before_put, on_task)
+    if recorded:
+        outcome = "unverified"
+        if result.verified:
+            outcome = "applied"
+        elif result.definitely_refused:
+            outcome = "failed"
+        if not ledger.finish_dispatch(
+            row_id, outcome=outcome, ok=result.ok, verified=result.verified, upid=result.upid,
+        ):
+            return {
+                **await _ledger_refusal(dispatcher, "Could not record the grow result."),
+                "operation_id": row_id, "upid": result.upid,
+            }
+    return result, row_id if recorded else ""
+
+
+async def execute_provisioning_action(
+    config: GuardianConfig, request: ProvisionRequest, adapter: ProvisioningAdapter,
+    dispatcher: AlertDispatcher, ledger: ProvisioningLedger,
+) -> dict:
+    """Run a previously approved grow, then perform its local follow-up."""
+    execution = await _dispatch_grow(config, request, adapter, dispatcher, ledger)
+    if isinstance(execution, dict):
+        return execution
+    result, operation_id = execution
     expand_result = None
     if request.kind == "disk" and request.absorb_after and result.ok and result.verified:
         # Bound the absorb to exactly the approved grow amount (btrfs substrate
@@ -268,12 +345,15 @@ async def execute_provisioning_action(
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
             title=f"Provisioning FAILED/unverified: {result.requested}",
-            body=f"{result.error or 'unknown'}\nNo auto-retry — manual check needed.",
+            body=f"{result.error or 'unknown'}\nNo auto-retry — manual check needed."
+                 + (f"\nOperation: {operation_id}" if operation_id else ""),
         ))
 
     return {
         "ok": result.ok and result.verified,
-        "stage": "executed",
+        "stage": "reconciliation_required" if operation_id and not (
+            result.verified or result.definitely_refused
+        ) else "executed",
         "action": result.action,
         "requested": result.requested,
         "before": result.before,
@@ -282,6 +362,8 @@ async def execute_provisioning_action(
         "requires_reboot": result.requires_reboot,
         "error": result.error,
         "expand": expand_result,
+        "operation_id": operation_id,
+        "upid": result.upid,
     }
 
 
@@ -291,6 +373,7 @@ def _limits_text(limits: dict[str, str] | None) -> str:
     return ", ".join(f"{k}={v}" for k, v in sorted(limits.items())) or "none"
 
 
+@_serialize_dispatch("set_disk_limits")
 async def execute_disk_limits_action(
     config: GuardianConfig,
     disk: str,
@@ -340,7 +423,7 @@ async def execute_disk_limits_action(
     def ledger_intent(_req: dict[str, str]) -> None:
         if not ledger.record_action(
             "set_disk_limits", requested, ok=False, verified=False,
-            outcome="unverified", row_id=row_id,
+            outcome="unverified", row_id=row_id, dispatch_pending=True,
         ):
             raise RuntimeError("the provisioning ledger row could not be written")
 
@@ -349,7 +432,10 @@ async def execute_disk_limits_action(
     )
     marked = True
     if result.attempted:
-        marked = ledger.mark_limits_result(row_id, result.outcome)
+        marked = ledger.finish_dispatch(
+            row_id, outcome=result.outcome, ok=result.outcome in ("applied", "pending"),
+            verified=result.outcome == "applied",
+        )
         if not marked:
             return {
                 **await _ledger_refusal(
@@ -389,7 +475,7 @@ async def execute_disk_limits_action(
             title=f"Disk limits {result.outcome.upper()}: {requested}",
             body=f"{result.error or 'unknown'}\n"
                  + ("Proxmox applied nothing." if result.outcome == "failed"
-                    else "The change may have landed; check the disk's Bandwidth tab.")
+                    else f"The change may have landed; check the disk's Bandwidth tab. Operation: {row_id}.")
                  + "\nNo auto-retry.",
         ))
 
@@ -404,6 +490,7 @@ async def execute_disk_limits_action(
         "after": result.after,
         "error": result.error,
         "ledger_marked": marked,
+        "operation_id": row_id if result.attempted else "",
     }
 
 
@@ -428,6 +515,14 @@ async def run_provisioning_flow(
     backup_age = await adapter.newest_backup_age_days()
     try:
         grow_count = ledger.actions_in_window(action_prefix="grow_")
+        if pending := ledger.pending_dispatch("grow_"):
+            await dispatcher.send(Alert(
+                severity=AlertSeverity.CRITICAL,
+                title="Disk grow requires reconciliation",
+                body=f"Operation {pending['row_id']} may have reached the provider. "
+                     "Check the provider and reconcile the operation before requesting another grow.",
+            ))
+            return _pending_refusal(pending)
     except LedgerUnavailable as exc:
         return await _ledger_refusal(dispatcher, str(exc))
     report = _evaluate(request, cap, config, grow_count, backup_age)
@@ -519,13 +614,15 @@ def _vzdump_in_flight_upid(config: GuardianConfig, ledger: ProvisioningLedger) -
     without one is a failed start — nothing to resume, must never latch), is
     NOT yet resolved (a terminal-failed row carries ``resolved_ts`` while
     staying ``verified: false`` — the task is over, so it must not latch), and
-    is younger than the vzdump wall bound. Past the wall bound the latch
-    self-expires: the operation ends as UNVERIFIED, never blocks forever.
+    legacy rows cease to latch at the configured wall bound. Durable intents
+    continue to hold until a terminal result or operator reconciliation.
     """
     entry = ledger.latest_backup()
     if (not entry or entry.get("verified") or entry.get("resolved_ts")
             or not entry.get("upid")):
         return ""
+    if entry.get("dispatch_pending"):
+        return str(entry["upid"])
     try:
         started = datetime.fromisoformat(str(entry.get("ts")))
     except (TypeError, ValueError):
@@ -536,6 +633,7 @@ def _vzdump_in_flight_upid(config: GuardianConfig, ledger: ProvisioningLedger) -
     return str(entry.get("upid"))
 
 
+@_serialize_dispatch("vzdump")
 async def execute_vzdump_start(
     config: GuardianConfig,
     adapter: ProvisioningAdapter,
@@ -545,9 +643,8 @@ async def execute_vzdump_start(
     """START an ALREADY-APPROVED vzdump (phase 1 of 2). No approval gate here.
 
     Mirrors :func:`execute_provisioning_action`'s execute-only contract: fresh
-    gate re-check → launch once → ledger AT START (the POST consumed real
-    hypervisor work whether or not verification ever runs — the start row is
-    the rate-cap entry, the in-flight latch, and the restart-resume handle).
+    gate re-check → record intent → launch once → record the task handle.
+    The row counts towards the rate cap and supports restart recovery.
     Returns immediately with the UPID; verification is
     :func:`verify_vzdump_step`, driven on the caller's cadence.
     """
@@ -569,28 +666,44 @@ async def execute_vzdump_start(
                 "checks": report.as_lines(),
                 "failed_checks": report.failed_names()}
 
-    res = await adapter.vzdump_start()
-    # A failed launch can still have begun work. Record any attempted POST.
-    if res.attempted and not ledger.record_action(
-        "vzdump", res.requested, ok=res.ok, verified=False, upid=res.upid,
+    row_id = uuid.uuid4().hex
+
+    def before_post(requested: str) -> None:
+        if not ledger.record_action(
+            "vzdump", requested, False, False, outcome="unverified",
+            row_id=row_id, dispatch_pending=True,
+        ):
+            raise LedgerUnavailable("Could not record backup intent before dispatch.")
+
+    res = await adapter.vzdump_start(before_post)
+    outcome = "unverified"
+    if res.ok:
+        outcome = "started"
+    elif res.definitely_refused:
+        outcome = "failed"
+    if res.attempted and not ledger.finish_dispatch(
+        row_id, outcome=outcome, ok=res.ok, verified=False, upid=res.upid,
     ):
         return {
             **await _ledger_refusal(
                 dispatcher, "Could not record the backup start. Check the provider before retrying.",
             ),
             "upid": res.upid,
+            "operation_id": row_id,
         }
     if not res.ok:
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
             title=f"Backup start FAILED: {res.requested}",
-            body=f"{res.error or 'unknown'}\nNo auto-retry — manual check needed.",
+            body=f"{res.error or 'unknown'}\nNo auto-retry — manual check needed."
+                 + (f"\nOperation: {row_id}" if res.attempted else ""),
         ))
-        return {"ok": False, "stage": "start_failed", "requested": res.requested,
-                "error": res.error}
+        stage = "reconciliation_required" if res.attempted and not res.definitely_refused else "start_failed"
+        return {"ok": False, "stage": stage, "requested": res.requested,
+                "error": res.error, "operation_id": row_id if res.attempted else ""}
     logger.info("vzdump started: %s (%s)", res.requested, res.upid)
     return {"ok": True, "stage": "started", "requested": res.requested,
-            "upid": res.upid}
+            "upid": res.upid, "operation_id": row_id}
 
 
 async def verify_vzdump_step(

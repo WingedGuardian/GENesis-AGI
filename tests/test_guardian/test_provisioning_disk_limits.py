@@ -357,19 +357,25 @@ def test_intent_row_reads_unverified_until_marked(tmp_path):
     [("applied", True, True), ("pending", True, False),
      ("failed", False, False), ("unverified", False, False)],
 )
-def test_mark_limits_result_matches_the_id_only(tmp_path, outcome, ok, verified):
+def test_finishing_a_limits_dispatch_matches_the_id_only(tmp_path, outcome, ok, verified):
     from genesis.guardian.provisioning.ledger import ProvisioningLedger
 
     led = ProvisioningLedger(tmp_path)
-    led.record_action("set_disk_limits", "scsi1 iops=5", False, False, outcome="unverified", row_id="old")
-    led.record_action("set_disk_limits", "scsi1 iops=6", False, False, outcome="unverified", row_id="new")
-    assert led.mark_limits_result("old", outcome)
+    led.record_action(
+        "set_disk_limits", "scsi1 iops=5", False, False, row_id="old", dispatch_pending=True,
+    )
+    led.record_action(
+        "set_disk_limits", "scsi1 iops=6", False, False,
+        outcome="unverified", row_id="new", dispatch_pending=True,
+    )
+    assert led.finish_dispatch("old", outcome=outcome, ok=ok, verified=verified)
     rows = {r["row_id"]: r for r in led._read_json(led._ledger, [])}
     assert (rows["old"]["outcome"], rows["old"]["ok"], rows["old"]["verified"]) == (outcome, ok, verified)
-    assert "resolved_ts" in rows["old"]
+    assert rows["old"]["dispatch_pending"] == (outcome == "unverified")
+    assert ("resolved_ts" in rows["old"]) == (outcome != "unverified")
     assert rows["new"]["outcome"] == "unverified" and "resolved_ts" not in rows["new"]
-    assert not led.mark_limits_result("absent", "applied")
-    assert not led.mark_limits_result("", "applied")
+    assert not led.finish_dispatch("absent", outcome="applied", ok=True, verified=True)
+    assert not led.finish_dispatch("", outcome="applied", ok=True, verified=True)
 
 
 def test_record_action_reports_a_failed_write(tmp_path, monkeypatch):
@@ -771,7 +777,7 @@ async def test_flow_pending_after_an_error_warns_with_the_error(tmp_path):
 async def test_flow_reports_an_unmarked_ledger_row(tmp_path, monkeypatch):
     from genesis.guardian.provisioning.ledger import ProvisioningLedger
 
-    monkeypatch.setattr(ProvisioningLedger, "mark_limits_result", lambda *a, **k: False)
+    monkeypatch.setattr(ProvisioningLedger, "finish_dispatch", lambda *a, **k: False)
     out, _disp, _led = await _run(_LimitsAdapter("applied"), tmp_path)
     assert out["outcome"] == "applied" and out["ledger_marked"] is False
 

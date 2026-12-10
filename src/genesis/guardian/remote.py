@@ -320,7 +320,9 @@ class GuardianRemote:
         if ok:
             return parsed
         # Preserve the provider handle when local result persistence fails.
-        if isinstance(parsed, dict) and parsed.get("stage") == "ledger_unavailable":
+        if isinstance(parsed, dict) and parsed.get("stage") in (
+            "ledger_unavailable", "reconciliation_required", "busy",
+        ):
             return {**parsed, "ok": False, "action": action}
         return {"ok": False, "action": action, "error": output[:300]}
 
@@ -432,6 +434,11 @@ class GuardianRemote:
             result = None
         if isinstance(result, dict) and result.get("outcome"):
             return result
+        if isinstance(result, dict) and result.get("stage") in (
+            "ledger_unavailable", "reconciliation_required", "busy",
+        ):
+            return {**result, "ok": False, "action": "set_disk_limits", "outcome": "refused",
+                    "disk": disk, "requested": limits}
         if isinstance(result, dict) and result.get("error") == "denied":
             # The gateway's unknown-verb answer: it predates this verb, nothing ran.
             return {"ok": False, "action": "set_disk_limits", "outcome": "refused",

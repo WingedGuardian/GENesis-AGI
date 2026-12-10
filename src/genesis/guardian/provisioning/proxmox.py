@@ -395,7 +395,10 @@ class ProxmoxAdapter(ProvisioningAdapter):
         return st == 200 and isinstance(data, dict)
 
     # ── grow disk (provision token, verify by re-read) ───────────────────
-    async def grow_vm_disk(self, disk: str, add_gib: int) -> ProvisionResult:
+    async def grow_vm_disk(
+        self, disk: str, add_gib: int, before_put: Callable[[str, int], None] | None = None,
+        on_task: Callable[[str], None] | None = None,
+    ) -> ProvisionResult:
         action = "grow_vm_disk"
         requested = f"{disk} +{add_gib}G"
         cfg = self._config
@@ -405,7 +408,8 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 error="add_gib must be positive (grow-only)",
             )
         st, vm_cfg, e = await self._request(
-            "GET", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config", token=self._audit,
+            "GET", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config",
+            params={"current": 1}, token=self._audit,
         )
         if st != 200 or not isinstance(vm_cfg, dict):
             return ProvisionResult(
@@ -418,7 +422,13 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 ok=False, action=action, requested=requested,
                 error=f"disk {disk} not found on VM {cfg.vmid}",
             )
+        volume = vm_cfg[disk].split(",", 1)[0]
         expected = before + add_gib * _GIB
+        if before_put is not None:
+            try:
+                before_put(requested, expected)
+            except RuntimeError as exc:
+                return ProvisionResult(ok=False, action=action, requested=requested, error=str(exc))
         # The one mutating PUT — provision token.
         stp, put_data, ep = await self._request(
             "PUT", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/resize",
@@ -429,29 +439,37 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 ok=False, action=action, requested=requested,
                 before=_human(before), target_bytes=expected,
                 error=f"resize PUT failed: {ep or stp}",
+                definitely_refused=stp in (401, 403),
             )
         # The resize runs as an async PVE task: the 200 above only means
         # "accepted". When data is a UPID string, await the task so a resize
         # that FAILS in the worker (e.g. a storage permission error) is
         # reported as a failure — not misread as a slow-but-pending success by
         # the config re-read below.
-        if isinstance(put_data, str) and put_data.startswith("UPID:"):
-            task_ok, exitstatus = await self._await_task(put_data)
+        upid = put_data if isinstance(put_data, str) and put_data.startswith("UPID:") else ""
+        if upid:
+            if on_task is not None:
+                on_task(upid)
+            task_ok, exitstatus = await self._await_task(upid)
             if not task_ok:
                 return ProvisionResult(
                     ok=False, action=action, requested=requested,
                     before=_human(before), target_bytes=expected, verified=False,
                     error=f"resize task failed: {exitstatus}",
+                    upid=upid,
                 )
         # Verify by re-read ONLY — never re-issue the PUT.
         after: int | None = None
         for _ in range(3):
             await asyncio.sleep(3)
             stc, vm_cfg2, _ec = await self._request(
-                "GET", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config", token=self._audit,
+                "GET", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config",
+                params={"current": 1}, token=self._audit,
             )
             if stc == 200 and isinstance(vm_cfg2, dict):
-                after = self._disk_entries(vm_cfg2).get(disk)
+                line = vm_cfg2.get(disk)
+                if isinstance(line, str) and line.split(",", 1)[0] == volume:
+                    after = self._disk_entries(vm_cfg2).get(disk)
                 if after is not None and after >= expected:
                     break
         verified = after is not None and after >= expected
@@ -459,6 +477,7 @@ class ProxmoxAdapter(ProvisioningAdapter):
             ok=verified, action=action, requested=requested,
             before=_human(before), after=_human(after),
             verified=verified, target_bytes=expected,
+            upid=upid,
             error="" if verified else "resize issued but re-read did not confirm the new size",
         )
 
@@ -573,7 +592,10 @@ class ProxmoxAdapter(ProvisioningAdapter):
         )
 
     # ── grow memory (provision token, grow-only, may need reboot) ─────────
-    async def grow_vm_memory(self, new_mib: int) -> ProvisionResult:
+    async def grow_vm_memory(
+        self, new_mib: int, before_put: Callable[[str, int | None], None] | None = None,
+        on_task: Callable[[str], None] | None = None,
+    ) -> ProvisionResult:
         action = "grow_vm_memory"
         requested = f"{new_mib}MiB"
         cfg = self._config
@@ -603,6 +625,11 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 before=f"{current}MiB",
                 error=f"grow-only: requested {new_mib} <= current {current} MiB",
             )
+        if before_put is not None:
+            try:
+                before_put(requested, None)
+            except RuntimeError as exc:
+                return ProvisionResult(ok=False, action=action, requested=requested, error=str(exc))
         stp, put_data, ep = await self._request(
             "PUT", f"/nodes/{cfg.node}/qemu/{cfg.vmid}/config",
             params={"memory": new_mib}, token=self._provision,
@@ -612,16 +639,21 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 ok=False, action=action, requested=requested,
                 before=f"{current}MiB",
                 error=f"config PUT failed: {ep or stp}",
+                definitely_refused=stp in (401, 403),
             )
         # A config PUT is normally synchronous (data=null), but await defensively
         # if PVE ever returns a task UPID so a failed worker isn't misread as ok.
-        if isinstance(put_data, str) and put_data.startswith("UPID:"):
-            task_ok, exitstatus = await self._await_task(put_data)
+        upid = put_data if isinstance(put_data, str) and put_data.startswith("UPID:") else ""
+        if upid:
+            if on_task is not None:
+                on_task(upid)
+            task_ok, exitstatus = await self._await_task(upid)
             if not task_ok:
                 return ProvisionResult(
                     ok=False, action=action, requested=requested,
                     before=f"{current}MiB", verified=False,
                     error=f"config task failed: {exitstatus}",
+                    upid=upid,
                 )
         # Confirm the config accepted the new value; the running VM needs a
         # reboot to actually use it (hotplug is off on this install → default
@@ -651,6 +683,7 @@ class ProxmoxAdapter(ProvisioningAdapter):
             ok=verified, action=action, requested=requested,
             before=f"{current}MiB", after=f"{new_mib}MiB",
             verified=verified, requires_reboot=requires_reboot,
+            upid=upid,
             error="" if verified else "memory PUT issued but re-read did not confirm",
         )
 
@@ -691,7 +724,7 @@ class ProxmoxAdapter(ProvisioningAdapter):
             return None
         return max(0.0, (time.time() - newest) / 86400.0)
 
-    async def vzdump_start(self) -> BackupStartResult:
+    async def vzdump_start(self, before_post: Callable[[str], None] | None = None) -> BackupStartResult:
         """Launch a vzdump of this VM (backup token). Returns the UPID only.
 
         Deliberately NOT awaited here: a full-VM dump runs for tens of
@@ -706,6 +739,11 @@ class ProxmoxAdapter(ProvisioningAdapter):
                 ok=False, requested=requested, attempted=False,
                 error="no backup token configured (PROXMOX_BACKUP_TOKEN)",
             )
+        if before_post is not None:
+            try:
+                before_post(requested)
+            except RuntimeError as exc:
+                return BackupStartResult(ok=False, requested=requested, error=str(exc))
         st, data, err = await self._request(
             "POST", f"/nodes/{cfg.node}/vzdump",
             params={
@@ -720,6 +758,7 @@ class ProxmoxAdapter(ProvisioningAdapter):
             return BackupStartResult(
                 ok=False, requested=requested, attempted=True,
                 error=f"vzdump POST failed: {err or st}",
+                definitely_refused=st in (401, 403),
             )
         return BackupStartResult(ok=True, upid=data, requested=requested, attempted=True)
 

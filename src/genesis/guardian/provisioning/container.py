@@ -165,6 +165,18 @@ async def _poll_vzdump(
     return {"ok": False, "stage": "wall_bound", "upid": upid}
 
 
+def _unresolved_operation(status: dict, action_prefix: str) -> dict | None:
+    operations = status.get("unresolved_operations") or {}
+    pending = operations.get(action_prefix)
+    if not pending:
+        return None
+    return {
+        "ok": False, "stage": "reconciliation_required",
+        "operation_id": pending["operation_id"],
+        "error": "An earlier operation may have reached the provider. Reconcile it first.",
+    }
+
+
 async def coordinate_grow_disk(
     remote, ask: AskFn, *, disk: str, add_gib: int,
     notify: NotifyFn | None = None,
@@ -189,6 +201,8 @@ async def coordinate_grow_disk(
         return {"ok": False, "stage": "ledger_unavailable", "error": error}
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
+    if blocked := _unresolved_operation(status, "grow_"):
+        return blocked
 
     backup = status.get("backup") or {}
     if _backup_is_stale(backup):
@@ -197,6 +211,8 @@ async def coordinate_grow_disk(
                     "upid": backup["in_flight_upid"],
                     "detail": "a backup is already running — retry the grow "
                               "after it verifies"}
+        if blocked := _unresolved_operation(status, "vzdump"):
+            return blocked
         reply = await ask(_chain_proposal(
             status.get("capacity", {}), backup, disk, add_gib, vzdump_wall_s,
         ))
@@ -247,6 +263,8 @@ async def coordinate_vzdump(
     if backup.get("in_flight_upid"):
         return {"ok": False, "stage": "backup_in_flight",
                 "upid": backup["in_flight_upid"]}
+    if blocked := _unresolved_operation(status, "vzdump"):
+        return blocked
     age = backup.get("age_days")
     age_s = f"{age:.1f}d old" if isinstance(age, (int, float)) else "none exists"
     proposal = (
@@ -283,6 +301,8 @@ async def coordinate_grow_memory(remote, ask: AskFn, *, new_mib: int) -> dict:
         return {"ok": False, "stage": "ledger_unavailable", "error": error}
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "detail": status}
+    if blocked := _unresolved_operation(status, "grow_"):
+        return blocked
     cur = status.get("capacity", {}).get("vm_memory_mib")
     proposal = (
         f"🔧 Grow VM memory to {new_mib} MiB (current {cur} MiB).\n"
@@ -326,6 +346,8 @@ async def coordinate_disk_limits(remote, ask: AskFn, *, disk: str, limits: str) 
         return refused(error)
     if not status.get("ok"):
         return {"ok": False, "stage": "no_capacity", "outcome": "refused", "detail": status}
+    if blocked := _unresolved_operation(status, "set_disk_limits"):
+        return {**refused(blocked["error"]), **blocked}
     cap = status.get("capacity") or {}
     if not cap.get("detected"):
         return refused(f"host capacity not detected: {cap.get('detail') or 'unknown'}")
