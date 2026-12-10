@@ -50,6 +50,7 @@ async def _funnel(db, days=30):
 async def test_no_writer_rows_is_empty(db):
     m = await _funnel(db)
     assert m["loop"] == "EMPTY" and m["coverage_start"] is None and m["calls"] == 0
+    assert (m["sessions"], m["share_sessions"], m["trend_ready"]) == (0, 0, False)
 
 
 @pytest.mark.asyncio
@@ -149,19 +150,34 @@ async def test_a_reworded_guard_shows_as_a_script_level_repeat(db):
     day = T0 + timedelta(days=1)
     pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
     await _row(db, sid="a", cls="hook_block", snippet=pfx + "BLOCKED: old words.", when=day)
-    await _row(db, sid="b", cls="hook_block", snippet=pfx + "BLOCKED: new words.",
-               when=day + timedelta(hours=1))
+    await _row(
+        db,
+        sid="b",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: new words.",
+        when=day + timedelta(hours=1),
+    )
     # A different guard in a third session is not a repeat of g.py.
-    await _row(db, sid="c", cls="hook_block",
-               snippet="PreToolUse:Bash hook error: [/h/hooks/other.py]: BLOCKED: x.",
-               when=day + timedelta(hours=2))
+    await _row(
+        db,
+        sid="c",
+        cls="hook_block",
+        snippet="PreToolUse:Bash hook error: [/h/hooks/other.py]: BLOCKED: x.",
+        when=day + timedelta(hours=2),
+    )
     # An unnamed hook in two sessions is left out of the script-level share.
     for i, sid in enumerate("de"):
-        await _row(db, sid=sid, cls="hook_block", snippet="Stop hook error: [x]: BLOCKED: y.",
-                   when=day + timedelta(hours=3 + i))
+        await _row(
+            db,
+            sid=sid,
+            cls="hook_block",
+            snippet="Stop hook error: [x]: BLOCKED: y.",
+            when=day + timedelta(hours=3 + i),
+        )
     m = await _funnel(db)
     assert m["repeat_share_hook"] == round(1 / 5, 4)  # only the unnamed pair repeats
     assert m["repeat_share_hook_script"] == round(1 / 3, 4)
+
 
 @pytest.mark.asyncio
 async def test_an_unknown_reason_is_counted_but_never_a_repeat_or_a_seam(db):
@@ -192,6 +208,258 @@ async def test_history_older_than_the_lookback_does_not_make_a_repeat(db):
     )
     assert (m["misses"], m["repeats"]) == (1, 0)
     assert m["window"]["lookback_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_long_session_meeting_its_own_reason_again_later_is_a_repeat(db):
+    """Sessions here run for weeks: the same session hitting the same failure
+    in a later window has not learned, so its pair is a repeat."""
+    await _row(db, sid="a", when=T0 + timedelta(days=1), snippet="disk full on write.")
+    await _row(db, sid="a", when=NOW - timedelta(days=2), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["misses"], m["repeatable_pairs"], m["repeats"]) == (1, 1, 1)
+    assert m["repeat_share"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_a_retry_across_the_window_start_is_not_a_repeat(db):
+    """A session's own failure just before the window is the same retry loop,
+    not a failure met again later."""
+    start = NOW - timedelta(days=7)
+    await _row(db, sid="a", when=start - timedelta(seconds=1), snippet="disk full on write.")
+    await _row(db, sid="a", when=start + timedelta(seconds=1), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
+    await _row(db, sid="a", when=start - lc.OWN_REPEAT_GAP, snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert m["repeats"] == 1
+
+
+@pytest.mark.asyncio
+async def test_another_session_just_before_the_window_still_makes_a_repeat(db):
+    start = NOW - timedelta(days=7)
+    await _row(db, sid="a", when=start - timedelta(hours=3), snippet="disk full on write.")
+    await _row(db, sid="b", when=start - timedelta(hours=2), snippet="disk full on write.")
+    await _row(db, sid="a", when=start + timedelta(hours=1), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_session_hit_just_before_the_window_does_not_hide_a_later_session(db):
+    """a met the failure just before the window, b met it inside the window,
+    then a met it again: b hit it before a's in-window hit, so both repeat."""
+    start = NOW - timedelta(days=7)
+    pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
+    for sid, at in (("a", -3), ("b", 1), ("a", 2)):
+        await _row(
+            db,
+            sid=sid,
+            cls="hook_block",
+            snippet=pfx + "BLOCKED: same words.",
+            when=start + timedelta(hours=at),
+        )
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (2, 2)  # each met the other first
+    assert m["repeat_share_hook_script"] == 1.0
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: same words.",
+        when=start + timedelta(hours=-3, minutes=1),
+    )
+    m = await _funnel(db, days=7)
+    assert m["repeats"] == 2  # a's own extra hit before the window changes nothing
+
+
+@pytest.mark.asyncio
+async def test_the_gap_is_measured_to_the_window_start(db):
+    """An own hit less than a day before the window start is not old enough,
+    however long before the in-window hit it was."""
+    start = NOW - timedelta(days=7)
+    await _row(
+        db,
+        sid="a",
+        when=start - lc.OWN_REPEAT_GAP + timedelta(hours=1),
+        snippet="disk full on write.",
+    )
+    await _row(db, sid="a", when=start + timedelta(days=2), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_row_python_cannot_read_is_skipped_and_an_empty_session_is_no_session(db):
+    start = NOW - timedelta(days=7)
+    await db.execute(
+        "INSERT INTO tool_call_outcomes (session_id, tool_name, success, error_class,"
+        " error_snippet, timestamp, recorded_at) VALUES ('b', 'Bash', 0, 'other',"
+        " 'disk full on write.', ?, ?)",
+        ("2461389.5", _iso(T0)),
+    )
+    await db.commit()
+    await _row(db, sid="a", when=start + timedelta(days=2), snippet="disk full on write.")
+    await _row(db, sid=None, ok=True, when=start + timedelta(days=2))
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
+    assert (m["sessions"], m["share_sessions"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_naive_since_reads_as_utc(db):
+    await _row(db, sid="a", when=NOW - timedelta(days=2), snippet="boom.")
+    m = await lc.miss_funnel(
+        db,
+        since=(NOW - timedelta(days=7)).replace(tzinfo=None).isoformat(),
+        until=_iso(NOW),
+        lookback_days=30,
+    )
+    assert m["misses"] == 1
+
+
+@pytest.mark.asyncio
+async def test_retries_inside_the_window_still_count_once(db):
+    """The new rule reaches back before the window only: a session failing
+    twice inside the window, with no earlier history, is not a repeat."""
+    day = NOW - timedelta(days=3)
+    await _row(db, sid="a", when=day, snippet="disk full on write.")
+    await _row(db, sid="a", when=day + timedelta(hours=1), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["misses"], m["repeatable_pairs"], m["repeats"]) == (2, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_non_repeatable_miss_never_makes_a_repeat_of_the_same_text(db):
+    day = T0 + timedelta(days=1)
+    await _row(db, sid="a", cls="exit_nonzero", snippet="same text here.", when=day)
+    await _row(db, sid="b", cls="other", snippet="same text here.", when=day + timedelta(hours=1))
+    m = await _funnel(db)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_sensor_timestamp_with_z_and_milliseconds_is_read(db):
+    """The Stop-hook sensor writes '...123Z' stamps; they land in the window."""
+    when = (NOW - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.123Z")
+    await db.execute(
+        "INSERT INTO tool_call_outcomes (session_id, tool_name, success, timestamp,"
+        " recorded_at) VALUES ('s', 'Edit', 1, ?, ?)",
+        (when, _iso(T0)),
+    )
+    await db.commit()
+    m = await _funnel(db, days=7)
+    assert m["calls"] == 1 and m["sessions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_guard_met_before_the_window_makes_its_reworded_block_a_script_repeat(db):
+    """The script-keyed share reaches back before the window too: the guard is
+    the same, only its wording changed."""
+    pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: old words.",
+        when=T0 + timedelta(days=1),
+    )
+    await _row(
+        db,
+        sid="b",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: new words.",
+        when=NOW - timedelta(days=2),
+    )
+    m = await _funnel(db, days=7)
+    assert m["repeat_share_hook"] == 0.0
+    assert m["repeat_share_hook_script"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_a_session_meeting_its_own_guard_again_later_is_a_script_repeat(db):
+    pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: old words.",
+        when=T0 + timedelta(days=1),
+    )
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: new words.",
+        when=NOW - timedelta(days=2),
+    )
+    m = await _funnel(db, days=7)
+    assert m["repeat_share_hook_script"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_another_session_meeting_the_guard_just_before_the_window_is_a_script_repeat(db):
+    """Session a met the guard first, but less than a day before the window;
+    session b met it after a did, still before the window."""
+    start = NOW - timedelta(days=7)
+    pfx = "PreToolUse:Bash hook error: [/h/hooks/g.py]: "
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: old words.",
+        when=start - timedelta(hours=3),
+    )
+    await _row(
+        db,
+        sid="b",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: old words.",
+        when=start - timedelta(hours=2),
+    )
+    await _row(
+        db,
+        sid="a",
+        cls="hook_block",
+        snippet=pfx + "BLOCKED: new words.",
+        when=start + timedelta(hours=1),
+    )
+    m = await _funnel(db, days=7)
+    assert m["repeat_share_hook_script"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_a_non_repeatable_miss_before_the_window_makes_no_repeat(db):
+    await _row(
+        db, sid="a", cls="exit_nonzero", snippet="same text here.", when=T0 + timedelta(days=1)
+    )
+    await _row(db, sid="b", cls="other", snippet="same text here.", when=NOW - timedelta(days=2))
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_sessions_counts_the_sessions_the_shares_rest_on(db):
+    day = NOW - timedelta(days=3)
+    await _row(db, sid="a", ok=True, when=day)
+    await _row(db, sid="b", when=day, snippet="boom.")
+    await _row(db, sid="old", ok=True, when=T0 + timedelta(days=1))
+    m = await _funnel(db, days=7)
+    assert (m["sessions"], m["share_sessions"], m["trend_ready"]) == (2, 1, False)
+
+
+@pytest.mark.asyncio
+async def test_a_share_is_trend_ready_from_the_minimum_session_count(db):
+    day = NOW - timedelta(days=3)
+    for i in range(lc.TREND_MIN_SESSIONS - 1):
+        await _row(db, sid=f"s{i}", snippet="boom.", when=day + timedelta(minutes=i))
+    await _row(db, sid="clean", ok=True, when=day)
+    m = await _funnel(db, days=7)
+    # Twenty sessions with calls, nineteen behind the share: not yet a trend.
+    assert (m["sessions"], m["trend_ready"]) == (lc.TREND_MIN_SESSIONS, False)
+    await _row(db, sid="last", snippet="boom.", when=day + timedelta(hours=2))
+    m = await _funnel(db, days=7)
+    assert m["share_sessions"] == lc.TREND_MIN_SESSIONS and m["trend_ready"] is True
 
 
 @pytest.mark.asyncio
@@ -295,6 +563,8 @@ async def test_the_weekly_dimension_reports_numerators_and_denominators(db):
     )
     assert metrics["definition_version"] == lc.DEFINITION_VERSION
     assert metrics["lookback_complete"] is False
+    assert (metrics["sessions"], metrics["share_sessions"]) == (2, 2)
+    assert metrics["trend_ready"] is False
 
 
 @pytest.mark.asyncio

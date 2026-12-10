@@ -971,6 +971,12 @@ async def _compute_misses(
     the week, each with its numerator and denominator (None on zero). A falling
     repeat share over the weeks is the prediction loop's measure of learning.
 
+    Its miss rate will not match dev_quality's failure rate, which reads the
+    same table: this one counts only calls since the transcript writer's first
+    insert (coverage_start), dev_quality counts every row. ``sessions`` counts
+    sessions with a call, ``share_sessions`` the ones the week's shares rest on;
+    a few sessions make a noisy share.
+
     Snapshot-only dimension (writes no eval_events).
     """
     from genesis.db.crud import loop_closure
@@ -979,6 +985,9 @@ async def _compute_misses(
     window = m.get("window", {})
     metrics = {
         "definition_version": m["definition_version"],
+        "sessions": m.get("sessions", 0),
+        "share_sessions": m.get("share_sessions", 0),
+        "trend_ready": m.get("trend_ready", False),
         "calls": m["calls"],
         "misses": m["misses"],
         "miss_rate": m.get("miss_rate"),

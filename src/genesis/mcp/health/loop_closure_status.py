@@ -109,7 +109,8 @@ async def _impl_loop_closure_status() -> dict:
             f"behaviour. 'stale' = >{_STALE_DAYS}d un-actuated. Subsumes the "
             "former self_improvement_status (now the outcome_bus section). "
             f"misses = failed tool calls over {_MISS_WINDOW_DAYS}d and the share "
-            "that repeat a reason another session already hit; see its "
+            "that repeat a reason another session hit earlier, or the same one at "
+            "least a day before the window; see its "
             "reason_definition and limits."
         ),
     }
@@ -124,7 +125,9 @@ async def loop_closure_status() -> dict:
     across procedures, skills, observations, reflections, follow-ups and ego
     proposals, plus Outcome Bus health (signal tiers, per-domain success, ego
     calibration ECE trend), plus ``misses``: failed tool calls over 30 days and
-    the share that repeat a failure reason another session already hit. ``open_seams`` names exactly what is captured but
-    never acted on or measured. Read-only; does NOT change behaviour.
+    the share that repeat a failure reason another session hit earlier, or the
+    same one at least a day before the window. ``open_seams`` names exactly
+    what is captured but never acted on or measured. Read-only; does NOT
+    change behaviour.
     """
     return await _impl_loop_closure_status()

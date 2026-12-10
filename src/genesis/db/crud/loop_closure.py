@@ -355,6 +355,13 @@ _NOT_REPEATABLE = frozenset({"exit_nonzero", "user_rejected"})
 # A reason seen in this many distinct sessions within the lookback is an open
 # seam: the same failure keeps coming back.
 SEAM_SESSIONS = 3
+# Fewer sessions than this in the window and a share is noise, not a trend
+# (owner ruling 2026-12-10): the result says so in trend_ready.
+TREND_MIN_SESSIONS = 20
+# A session's own earlier failure makes a repeat only when it is at least
+# this old at the window start, so a retry across the window boundary is
+# not one (owner ruling 2026-12-10).
+OWN_REPEAT_GAP = timedelta(days=1)
 TOP_REASONS = 15
 _REASON_CHARS = 160
 # Bumped whenever the reason key or the repeat rule changes, so a weekly series
@@ -374,6 +381,9 @@ _FOLLOWED_BY = re.compile(r"followed by:.*", re.S)
 _ABBREVIATION = re.compile(r"\b(e\.g|i\.e|etc)\.", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s|\n")
 
+# A session meeting its own reason again counts as a repeat when its earlier
+# hit is at least OWN_REPEAT_GAP before the window start: sessions here run
+# for weeks (owner ruling 2026-12-10).
 REASON_DEFINITION = (
     "reason = the hook script plus the first sentence of its first non-NOTE line "
     "for a hook refusal, otherwise the tool plus the first sentence of the stored "
@@ -382,7 +392,10 @@ REASON_DEFINITION = (
     f"sentence is kept to {_REASON_CHARS} characters. A miss with no stored "
     "snippet has an unknown reason: counted, never a repeat or a seam. A repeat "
     "is a (session, reason) pair whose reason an earlier, different session "
-    "already had within the lookback; retries inside one session count once."
+    "already hit within the lookback, or the same session hit at least a day "
+    "before the window; retries inside one session count once. Reasons from "
+    "exit_nonzero and user_rejected misses are kept apart, so they never make "
+    "another class's miss a repeat."
 )
 
 
@@ -423,7 +436,7 @@ async def miss_funnel(
     db: aiosqlite.Connection, *, since: str, until: str, lookback_days: int = 30
 ) -> dict:
     """Failed tool calls in ``[since, until)`` and how many repeat a reason
-    another session already hit.
+    seen earlier.
 
     Coverage starts at the transcript writer's first insert (the earliest
     ``recorded_at``), never at the earliest call: a resumed session's first parse
@@ -436,14 +449,23 @@ async def miss_funnel(
 
     Repeats count (session, reason) pairs, not events, so retries inside one
     session count once and the share does not depend on which session happened
-    to hit a failure first. A pair is a repeat when an earlier, different session
-    within the lookback already had that reason. ``exit_nonzero``,
-    ``user_rejected`` and unknown reasons are counted but never repeats.
+    to hit a failure first. A pair is a repeat when an earlier, different
+    session already hit its reason within the lookback, or the same session hit
+    it at least ``OWN_REPEAT_GAP`` before the window (a long session that hits
+    the same failure again a week later counts; a retry across the window
+    start does not). ``exit_nonzero``, ``user_rejected`` and unknown reasons
+    are counted but never repeats, and the first two are keyed apart, so they
+    never make another class's miss a repeat. A row whose timestamp Python
+    cannot read is skipped, and rows with no session id count in no session.
     ``repeat_share`` is repeats over repeatable pairs (None when there are none),
     also split into hook refusals and everything else, since hook refusals are
     most of it and a reworded guard message mints new reasons by itself.
     ``repeat_share_hook_script`` repeats the hook share keyed on the hook script
-    alone (unnamed hooks left out), which a rewording cannot move.
+    alone (unnamed hooks left out), which a rewording cannot move. ``sessions``
+    counts the distinct sessions with a call in the window and
+    ``share_sessions`` those with a repeatable pair, which the shares rest
+    on; ``trend_ready`` is False below ``TREND_MIN_SESSIONS`` share
+    sessions: a share over a handful of sessions is not a trend.
     """
     coverage_start = await _scalar_text(
         db, "SELECT MIN(recorded_at) FROM tool_call_outcomes WHERE recorded_at IS NOT NULL"
@@ -465,14 +487,30 @@ async def miss_funnel(
             "without any learning: repeat_share_hook_script keys hook refusals on "
             "the script alone, so a drop in repeat_share_hook that it does not "
             "share is a rewording",
+            "hook refusals on Edit and Write are written first by the Stop-hook "
+            "sensor with no class, so they count as unclassified, not in the hook "
+            "share",
+            "read the shares against sessions: a few sessions make a noisy share",
+            "a session's own repeat needs a hit a day before the window, so a "
+            "short window's share is not comparable with a long one's",
         ],
         "verifications": await _verification_totals(db, since=since, until=until),
     }
     if coverage_start is None:
-        return {**base, "calls": 0, "misses": 0, "loop": "EMPTY"}
+        return {
+            **base,
+            "sessions": 0,
+            "share_sessions": 0,
+            "trend_ready": False,
+            "calls": 0,
+            "misses": 0,
+            "loop": "EMPTY",
+        }
 
     floor = max(since, coverage_start)
-    floor_dt = datetime.fromisoformat(floor.replace("Z", "+00:00"))
+    floor_dt = _parse_ts(floor)  # a naive since reads as UTC
+    if floor_dt is None:
+        raise ValueError(f"unreadable since: {floor!r}")
     full_history = floor_dt - timedelta(days=lookback_days)
     history_from = max(full_history.isoformat(), coverage_start)
     cur = await db.execute(
@@ -484,12 +522,19 @@ async def miss_funnel(
     )
     rows = await cur.fetchall()
 
-    first_session: dict[str, str] = {}
+    # Every session that hit a key so far, keyed on (repeatable, reason) so an
+    # exit_nonzero or user_rejected miss never makes another class's miss with
+    # the same text a repeat. Hook refusals are also keyed on the hook script
+    # alone: rewording a guard's message cannot move that share, so a drop seen
+    # only in the message-level share is a rewording, not learning.
+    seen: dict[tuple[bool, str], set[str]] = {}
+    seen_scripts: dict[str, set[str]] = {}
+    # (session, key) pairs whose own earlier hit is old enough to repeat.
+    own_early: set[tuple[str, str]] = set()
+    own_early_scripts: set[tuple[str, str]] = set()
+    own_cutoff = floor_dt - OWN_REPEAT_GAP
+    window_sessions: set[str] = set()
     pairs: set[tuple[str, str]] = set()
-    # Hook refusals again, keyed on the hook script alone: rewording a guard's
-    # message cannot move this one, so a drop seen only in the message-level
-    # share is a rewording, not learning.
-    first_script_session: dict[str, str] = {}
     script_pairs: set[tuple[str, str]] = set()
     script_counts = [0, 0]  # [repeatable pairs, repeats]
     calls = misses = unknown = 0
@@ -497,44 +542,56 @@ async def miss_funnel(
     by_class: dict[str, int] = {}
     reasons: dict[str, dict] = {}
     for session_id, tool, success, error_class, snippet, ts in rows:
-        sid = session_id or ""
         when = _parse_ts(ts)
-        in_window = when is not None and when >= floor_dt
+        if when is None:  # SQLite read it, Python cannot: neither window nor history
+            continue
+        sid = session_id or ""
+        in_window = when >= floor_dt
+        if in_window and sid:
+            window_sessions.add(sid)
         if success:
             calls += in_window
             continue
         cls = error_class or "unclassified"
         reason = miss_reason(tool or "unknown", error_class, snippet)
         known = not reason.endswith(f": {_UNKNOWN}")
-        seen_in = first_session.setdefault(reason, sid) if known else sid
+        repeatable_cls = cls not in _NOT_REPEATABLE
+        prior = seen.setdefault((repeatable_cls, reason), set()) if known else set()
         script = reason.split(":", 1)[0] if cls == "hook_block" and known else None
         if script == "hook":  # no script name found; unnamed guards must not merge
             script = None
-        script_seen_in = first_script_session.setdefault(script, sid) if script else sid
+        prior_scripts = seen_scripts.setdefault(script, set()) if script else set()
         if not in_window:
-            continue
-        calls += 1
-        misses += 1
-        by_class[cls] = by_class.get(cls, 0) + 1
-        entry = reasons.setdefault(
-            reason, {"reason": reason, "class": cls, "events": 0, "sessions": set()}
-        )
-        entry["events"] += 1
-        entry["sessions"].add(sid)
-        if not known:
-            unknown += 1
-            continue
-        if cls in _NOT_REPEATABLE or (sid, reason) in pairs:
-            continue
-        pairs.add((sid, reason))
-        bucket = pair_counts["hook" if cls == "hook_block" else "other"]
-        bucket[0] += 1
-        bucket[1] += seen_in != sid
-        if script and (sid, script) not in script_pairs:
-            script_pairs.add((sid, script))
-            script_counts[0] += 1
-            script_counts[1] += script_seen_in != sid
+            if known and repeatable_cls and when <= own_cutoff:
+                own_early.add((sid, reason))
+                if script:
+                    own_early_scripts.add((sid, script))
+        else:
+            calls += 1
+            misses += 1
+            by_class[cls] = by_class.get(cls, 0) + 1
+            entry = reasons.setdefault(
+                reason, {"reason": reason, "class": cls, "events": 0, "sessions": set()}
+            )
+            entry["events"] += 1
+            entry["sessions"].add(sid)
+            if not known:
+                unknown += 1
+            elif repeatable_cls and (sid, reason) not in pairs:
+                pairs.add((sid, reason))
+                bucket = pair_counts["hook" if cls == "hook_block" else "other"]
+                bucket[0] += 1
+                bucket[1] += bool(prior - {sid}) or (sid, reason) in own_early
+                if script and (sid, script) not in script_pairs:
+                    script_pairs.add((sid, script))
+                    script_counts[0] += 1
+                    script_counts[1] += (
+                        bool(prior_scripts - {sid}) or (sid, script) in own_early_scripts
+                    )
+        prior.add(sid)
+        prior_scripts.add(sid)
 
+    share_sessions = {s for s, _ in pairs if s}
     repeatable = pair_counts["hook"][0] + pair_counts["other"][0]
     repeats = pair_counts["hook"][1] + pair_counts["other"][1]
     ranked = sorted(
@@ -557,6 +614,9 @@ async def miss_funnel(
             "history_from": history_from,
             "lookback_complete": history_from <= full_history.isoformat(),
         },
+        "sessions": len(window_sessions),
+        "share_sessions": len(share_sessions),
+        "trend_ready": len(share_sessions) >= TREND_MIN_SESSIONS,
         "calls": calls,
         "misses": misses,
         "miss_rate": _share(misses, calls),

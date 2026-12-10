@@ -1771,7 +1771,7 @@
     },
     {
       "name": "loop_closure_status",
-      "description": "Is Genesis's self-learning loop actually closed, or is learning falling\nthrough the cracks?\n\nPer-artifact funnel — captured → surfaced → actuated → measured → leak —\nacross procedures, skills, observations, reflections, follow-ups and ego\nproposals, plus Outcome Bus health (signal tiers, per-domain success, ego\ncalibration ECE trend), plus ``misses``: failed tool calls over 30 days and\nthe share that repeat a failure reason another session already hit. ``open_seams`` names exactly what is captured but\nnever acted on or measured. Read-only; does NOT change behaviour.",
+      "description": "Is Genesis's self-learning loop actually closed, or is learning falling\nthrough the cracks?\n\nPer-artifact funnel — captured → surfaced → actuated → measured → leak —\nacross procedures, skills, observations, reflections, follow-ups and ego\nproposals, plus Outcome Bus health (signal tiers, per-domain success, ego\ncalibration ECE trend), plus ``misses``: failed tool calls over 30 days and\nthe share that repeat a failure reason another session hit earlier, or the\nsame one at least a day before the window. ``open_seams`` names exactly\nwhat is captured but never acted on or measured. Read-only; does NOT\nchange behaviour.",
       "inputSchema": {
         "properties": {},
         "type": "object"
