@@ -1,0 +1,1 @@
+- The round reflection now accepts a thread-less `No-defect: <key>` comment that opens with one exact `(aside)` line (and an optional blank line), so a Devin-built PR can record the disposition without starting a paid Devin session.

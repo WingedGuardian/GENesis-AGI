@@ -1743,7 +1743,8 @@ above (full definitions in `.claude/agents/genesis-architect.md`):
   (a maintainer reply to that inline finding), or `Disposition: r<reviewID>:<count>
   no-defect comment=<ID>` / `Disposition: i<ID> no-defect comment=<ID>` (a maintainer
   issue comment on the same PR whose first line is `No-defect: <full-key>`, then
-  a nonempty rationale). The `r` key covers the entire counted review-body group.
+  a nonempty rationale; on a Devin-built PR one exact `(aside)` line, and an optional
+  blank line, may come before it). The `r` key covers the entire counted review-body group.
   The citation, including edits, must predate the reflection. `Decision: acknowledge`
   is available only when every disposition is no-defect. Offline `validate` checks
   syntax; online coverage verifies the citations. All existing evidence, ancestry,
