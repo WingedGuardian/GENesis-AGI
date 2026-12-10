@@ -348,28 +348,47 @@ async def recover_stale_resuming(
     return cursor.rowcount
 
 
-async def list_cut_off_needs_user(db: aiosqlite.Connection, *, limit: int = 50) -> list[dict]:
+async def list_cut_off_needs_user(
+    db: aiosqlite.Connection, *, limit: int = 50, live_session_ids=None
+) -> list[dict]:
     """needs_user parks whose retry was cut off, oldest first. Each is closed
     once its alert is delivered, so older parks that ran out of attempts never
-    crowd one out of an alert."""
+    crowd one out of an alert.
+
+    A park whose retry is still live is not cut off: relimit sets needs_user from
+    inside a retry that ran out of attempts, before its session is marked failed.
+    """
+    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cursor = await db.execute(
         "SELECT * FROM cc_rate_limit_parks WHERE status = 'needs_user' AND EXISTS ("
         + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
-        + ") ORDER BY created_at LIMIT ?",
-        (limit,),
+        + ") AND NOT "
+        + live_sql
+        + " ORDER BY created_at LIMIT ?",
+        (*live_params, limit),
     )
     return [dict(r) for r in await cursor.fetchall()]
 
 
-async def close_alerted_cut_off(db: aiosqlite.Connection, park_id: str) -> bool:
+async def close_alerted_cut_off(
+    db: aiosqlite.Connection, park_id: str, *, live_session_ids=None
+) -> bool:
     """Close a cut-off park once its owner alert is delivered (owner ruling
     2026-12-09: alert once). It stays readable (terminal rows are pruned after
-    45 days) so its request can be run again on request."""
+    45 days) so its request can be run again on request.
+
+    The cut-off condition is checked again in this statement, with no live
+    retry: a retry that re-limited while the alert was sent is no longer cut
+    off, and its park keeps its own repeating alert."""
+    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cursor = await db.execute(
         """UPDATE cc_rate_limit_parks
            SET status = 'cancelled', updated_at = ?
-           WHERE id = ? AND status = 'needs_user'""",
-        (_now(), park_id),
+           WHERE id = ? AND status = 'needs_user' AND EXISTS ("""
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + ") AND NOT "
+        + live_sql,
+        (_now(), park_id, *live_params),
     )
     await db.commit()
     return cursor.rowcount == 1

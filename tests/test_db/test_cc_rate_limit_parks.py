@@ -717,3 +717,21 @@ async def test_a_cut_off_park_closes_once_alerted_and_lists_apart(db):
     assert await parks.list_cut_off_needs_user(db) == []
     assert await parks.close_alerted_cut_off(db, pid) is False
 
+
+async def test_a_live_retry_s_park_is_not_listed_or_closed_as_cut_off(db):
+    """relimit sets needs_user from inside a retry that ran out of attempts,
+    before its session is marked failed: that park is not cut off."""
+    pid = await _resuming_park(db)
+    await _retry_for(db, pid, queue_status="dispatched", session_status="active")
+    await db.execute("UPDATE cc_rate_limit_parks SET status='needs_user' WHERE id=?", (pid,))
+    await db.commit()
+    sid = await _dispatched_session_id(db)
+    assert await parks.list_cut_off_needs_user(db, live_session_ids=lambda: frozenset({sid})) == []
+    assert await parks.close_alerted_cut_off(db, pid, live_session_ids=lambda: frozenset({sid})) is False
+    # The retry then ends as a re-limit, not a cut-off: still not closable.
+    await _set_error(db, "rate_limited: parked for resume")
+    await db.execute("UPDATE cc_sessions SET status='failed'")
+    await db.commit()
+    assert await parks.close_alerted_cut_off(db, pid, live_session_ids=lambda: frozenset()) is False
+    assert (await parks.get_by_id(db, pid))["status"] == "needs_user"
+

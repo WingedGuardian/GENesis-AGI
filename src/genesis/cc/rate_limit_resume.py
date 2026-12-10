@@ -164,7 +164,10 @@ async def _escalate_needs_user(rt, db) -> None:
     10 min and block ALL resumes)."""
     # Cut-off parks first, by their own query: each closes once alerted, while
     # parks that ran out of attempts stay and could fill a shared page.
-    cut_off = await parks.list_cut_off_needs_user(db, limit=50)
+    def live():
+        return _runner_session_ids(rt)
+
+    cut_off = await parks.list_cut_off_needs_user(db, limit=50, live_session_ids=live)
     cut_ids = {p["id"] for p in cut_off}
     stuck = cut_off + [
         p
@@ -194,12 +197,9 @@ async def _escalate_needs_user(rt, db) -> None:
                     f"Original prompt: {_safe_prompt(park['payload_json'])}"
                 ),
             )
-            if delivered and park["id"] in cut_ids and not await parks.has_live_retry(
-                db, park["id"], live_session_ids=lambda: _runner_session_ids(rt)
-            ):
-                # Not while a retry still runs: relimit sets needs_user from
-                # inside a running retry, which then reads as cut off.
-                await parks.close_alerted_cut_off(db, park["id"])
+            if delivered and park["id"] in cut_ids:
+                # Re-checked as it closes: still cut off, and no retry running.
+                await parks.close_alerted_cut_off(db, park["id"], live_session_ids=live)
         except Exception:
             logger.warning(
                 "needs_user escalation failed for park %s", park.get("id"), exc_info=True
