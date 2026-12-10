@@ -550,6 +550,36 @@ def _resolve_or_none(path: Path) -> Path | None:
         return None
 
 
+def _gate_files() -> list[Path]:
+    """The files the approval gate loads: its policy and both overlay spots."""
+    from genesis._config_overlay import _user_config_dir
+    from genesis.autonomy.cli_policy import _CONFIG_PATH
+
+    name = _CONFIG_PATH.with_suffix(".local.yaml").name
+    return [_CONFIG_PATH, _CONFIG_PATH.with_suffix(".local.yaml"), _user_config_dir() / name]
+
+
+def _touches_gate(path: Path) -> bool:
+    """*path* is one of the approval gate's files, or a directory holding one.
+    The browser never writes, creates, deletes or renames them: the gate is
+    changed on the settings page, which asks before turning it off."""
+    target = _resolve_or_none(path)
+    if target is None:
+        return True  # unresolvable: refuse rather than guess
+    for gate in _gate_files():
+        resolved = _resolve_or_none(gate)
+        if resolved is None:
+            continue
+        if target == resolved or resolved.is_relative_to(target):
+            return True
+    return False
+
+
+_GATE_REFUSAL = {
+    "error": "the approval gate's policy files are changed on the settings page, not via the browser"
+}
+
+
 def _sanitize_path(raw: str | None) -> tuple[Path | None, tuple | None]:
     """Resolve and validate a user-supplied path.
 
@@ -723,6 +753,8 @@ def file_write():
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.is_local_layer(target):
         return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
     if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
@@ -765,6 +797,8 @@ def file_create():
     target, err = _sanitize_path(data.get("path"))
     if err:
         return jsonify(err[0]), err[1]
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if target.exists():
         return jsonify({"error": "Already exists"}), 409
     if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
@@ -818,6 +852,8 @@ def file_rename():
         return jsonify({"error": "Directory contains a live database"}), 403
 
     dest = source.parent / new_name
+    if _touches_gate(source) or _touches_gate(dest):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.holds_identity_dir(source) or any(
         identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
     ):
@@ -851,6 +887,8 @@ def file_delete():
         return jsonify({"error": "Not found"}), 404
     if target.is_dir():
         return jsonify({"error": "Cannot delete directories via browser — use terminal"}), 400
+    if _touches_gate(target):
+        return jsonify(_GATE_REFUSAL), 403
     if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
         # The shipped file is tracked; its local layer is written under the
         # identity lock. Edit the shipped file's text instead.
