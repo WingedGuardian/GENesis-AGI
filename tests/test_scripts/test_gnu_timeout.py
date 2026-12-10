@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,9 +23,12 @@ from genesis.guardian import guard_layer_watch as glw
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 _HELPER = _SCRIPTS / "lib" / "gnu_timeout.sh"
-# Options may come first, and the upstream defect covers a KILL sent as the main signal too.
+# Options or shell parameter expansions may precede the kill-after flag, and the
+# upstream defect covers a KILL sent as the main signal too.
 _KILL_AFTER = re.compile(
-    r"(?<![\w-])timeout\s+(?:-\S*\s+)*?(-k\b|--kill-after\b|-s\s*(?:SIG)?KILL\b|--signal[= ](?:SIG)?KILL\b)"
+    r"(?<![\w-])timeout\s+"
+    r"(?:(?:-\S*|\"?\$(?:\{[A-Za-z_]\w*[^}\n]*\}|[A-Za-z_]\w*)\"?)\s+)*?"
+    r"(-k\b|--kill-after\b|-s\s*(?:SIG)?KILL\b|--signal[= ](?:SIG)?KILL\b)"
 )
 #: Scripts with no sourcing of their own, and the script that gives them the helper.
 _LOADED_THROUGH = {
@@ -72,6 +76,24 @@ def test_the_sweep_finds_the_known_users():
         "lib/watchgod_act.sh",
         "lib/watchgod_runaway.sh",
     } <= set(_users())
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('timeout "${opts[@]}" -k 10 30 cmd', True),
+        ("timeout $OPTS -k 10 30 cmd", True),
+        ('timeout "$OPTS" --kill-after=10 30 cmd', True),
+        ('timeout --foreground "${opts[@]}" -s KILL 30 cmd', True),
+        ("timeout 30 sort -k 2", False),
+        ('timeout "$DUR" sort -k 2', False),
+        ('# timeout "${opts[@]}" -k 10 30 cmd', False),
+    ],
+)
+def test_the_sweep_matches_expansions_before_kill_after(tmp_path, monkeypatch, line, expected):
+    (tmp_path / "sample.sh").write_text(f"#!/usr/bin/env bash\n{line}\n")
+    monkeypatch.setattr(sys.modules[__name__], "_SCRIPTS", tmp_path)
+    assert ("sample.sh" in _users()) is expected
 
 
 #: Files whose kill-after picks GNU's `timeout` inline instead of loading the
