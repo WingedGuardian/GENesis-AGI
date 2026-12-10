@@ -66,3 +66,42 @@ async def test_credential_tag_migration_preserves_unrelated_json_tag_text(db):
     assert memory_rows[0][0] == knowledge_rows[0][0] == expected
     assert await credential_ids_among(db, ["legacy"]) == {"legacy"}
     assert await db.execute_fetchall("SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?", ('tags:"café"',))
+
+
+def test_taxonomy_backfill_preserves_unrelated_fts_tag_text(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from scripts import backfill_memory_taxonomy
+
+    monkeypatch.setattr(backfill_memory_taxonomy, "Path", SimpleNamespace(home=lambda: tmp_path))
+    monkeypatch.setattr("qdrant_client.QdrantClient", Mock())
+    monkeypatch.setattr(
+        backfill_memory_taxonomy, "classify",
+        lambda *_args, **_kwargs: SimpleNamespace(wing="fixture", room="fixture"),
+    )
+    path = tmp_path / "genesis" / "data" / "genesis.db"
+    path.parent.mkdir(parents=True)
+    arrays = r'["\u0063redentials", "café", "fran\u00e7ais", "\ud800"]'
+    rows = [("array", arrays), ("string", '"café"'), ("empty", "[]"), ("flat", _PADDED_TEXT)]
+    expected = [
+        ("array", arrays.replace(r"\u0063redentials", "credentials")[:-1] + ', "wing:fixture"]'),
+        ("string", '["café", "wing:fixture"]'),
+        ("empty", '["wing:fixture"]'),
+        ("flat", "router credentials other wing:fixture"),
+    ]
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE memory_metadata (memory_id TEXT, wing TEXT, room TEXT)")
+        db.execute("CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id, content, source_type, tags, collection)")
+        db.executemany("INSERT INTO memory_fts (memory_id, tags) VALUES (?, ?)", rows)
+        db.commit()
+
+        for _ in range(2):
+            backfill_memory_taxonomy.main()
+            assert db.execute("SELECT memory_id, tags FROM memory_fts ORDER BY rowid").fetchall() == expected
+            assert db.execute(
+                "SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rowid",
+                ('tags:"café"',),
+            ).fetchall() == [("array",), ("string",)]

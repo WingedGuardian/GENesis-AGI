@@ -102,12 +102,15 @@ def main() -> None:
                     raw_tags = json.loads(current_tags)
                 except (ValueError, RecursionError):
                     raw_tags = None
-                if isinstance(raw_tags, str):
-                    raw_tags = [raw_tags]
-                new_tags = (
-                    json.dumps([*raw_tags, wing_tag])
-                    if isinstance(raw_tags, list) else f"{current_tags} {wing_tag}".strip()
-                )
+                # Keep existing JSON text so FTS sees the same spellings and escapes.
+                if isinstance(raw_tags, list):
+                    end = current_tags.rfind("]")
+                    separator = ", " if raw_tags else ""
+                    new_tags = f"{current_tags[:end]}{separator}{json.dumps(wing_tag)}{current_tags[end:]}"
+                elif isinstance(raw_tags, str):
+                    new_tags = f"[{current_tags}, {json.dumps(wing_tag)}]"
+                else:
+                    new_tags = f"{current_tags} {wing_tag}".strip()
                 # FTS5 update requires delete + reinsert of the row
                 content_row = db.execute(
                     "SELECT content, source_type, collection FROM memory_fts WHERE memory_id = ?",
