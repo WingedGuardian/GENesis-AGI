@@ -1588,6 +1588,42 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             UNIQUE (tool_use_id, question_index)
         )
     """,
+    # The shadow ruling judge's verdict on each candidate (memory spec 3a):
+    # kind with its probabilities, scope, and a one-sentence restatement.
+    # SHADOW: nothing that reads rulings selects from here yet. One row per
+    # source item; a stage left not_run is retried by the next run, and a
+    # changed judge_version (wording, prompt) re-judges the row.
+    "ruling_verdicts": """
+        CREATE TABLE IF NOT EXISTS ruling_verdicts (
+            source_kind     TEXT NOT NULL
+                CHECK (source_kind IN ('structured', 'extraction', 'agreement')),
+            source_id       TEXT NOT NULL,
+            judge_version   TEXT NOT NULL,
+            source_hash     TEXT NOT NULL,
+            scrub_stamp     TEXT,
+            status          TEXT NOT NULL
+                CHECK (status IN ('done', 'incomplete', 'failed', 'skipped_secret')),
+            stage_jev       TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_jev IN ('done', 'failed', 'not_run')),
+            stage_haiku     TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_haiku IN ('done', 'failed', 'not_run')),
+            stage_anchor    TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_anchor IN ('done', 'failed', 'not_run')),
+            jev_kind        TEXT,
+            kind_probs_json TEXT,
+            kind_confidence REAL,
+            session_only    REAL,
+            scope_json      TEXT,
+            restatement     TEXT,
+            quote           TEXT,
+            quote_verified  INTEGER,
+            jev_model       TEXT,
+            haiku_model     TEXT,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            judged_at       TEXT NOT NULL,
+            PRIMARY KEY (source_kind, source_id)
+        )
+    """,
     "tool_call_outcomes": """
         CREATE TABLE IF NOT EXISTS tool_call_outcomes (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,

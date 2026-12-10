@@ -911,3 +911,207 @@ class TestWiringFunctions:
             assert wiring_mod.read_skill("missing") is None
         finally:
             wiring_mod._GENESIS_SKILLS_DIR = original_dir
+
+
+# ---------------------------------------------------------------------------
+# Proposal alert (#5354)
+# ---------------------------------------------------------------------------
+
+def _sentence(text: str, length: int = 137) -> str:
+    """``text`` padded to exactly ``length`` characters, ending in a period."""
+    body = (text + " and the reviewer should weigh this" * 4)[: length - 1]
+    return body[:-1] + "s." if body.endswith(" ") else body + "."
+
+
+# 137-char sentences joined by single spaces: no fixed slice in 200..1500
+# (step 100) lands on a sentence end, so a plain ``[:N]`` cut is mid-sentence.
+# S01 holds a numbered list, so a cut must not end on a bare "1." marker.
+_ALERT_SENTENCES = [
+    _sentence("S00 The skill keeps failing when the remote branch has diverged from the local one"),
+    _sentence("S01 It changes three things: 1. drop the retry guard, 2. remove the owner check, 3. rewrite cleanup"),
+] + [
+    _sentence(f"S{i:02d} Evidence item {i} from the failing sessions shows the same regression pattern")
+    for i in range(2, 26)
+]
+_LONG_RATIONALE = " ".join(_ALERT_SENTENCES)
+
+_FLAGGED_CRITIC = {
+    "verdict": "flagged",
+    "score": 0.5,
+    "rationale": "drops prior constraints",
+    "pathologies": ["catastrophic_forgetting", "constraint_stripping"],
+    "change_size": "major",
+}
+
+
+class TestProposalAlert:
+    """#5354: the staged-proposal alert must read as a complete message."""
+
+    @staticmethod
+    async def _alert(db, monkeypatch, *, critic, via="run"):
+        async def fake_critic(**kw):
+            return dict(critic) if critic is not None else None
+
+        monkeypatch.setattr(
+            "genesis.learning.skills.skill_edit_critic.run_critic", fake_critic
+        )
+        import genesis.learning.skills.pipeline as pipeline_mod
+        monkeypatch.setattr(pipeline_mod, "load_skill", lambda name: "old content")
+
+        router = MagicMock()
+        router.route_call = AsyncMock(return_value=MagicMock(
+            success=True, content='{"approved": false, "reason": "x"}', error=None,
+        ))
+        outreach_fn = AsyncMock()
+        pipeline = SkillEvolutionPipeline(db=db, router=router, outreach_fn=outreach_fn)
+        report = SkillReport(skill_name="git-sync", usage_count=5, success_count=2,
+                             failure_count=3, success_rate=0.4)
+        pipeline._analyzer.analyze_all = AsyncMock(return_value=[report])
+        pipeline._analyzer.analyze = AsyncMock(return_value=report)
+        pipeline._analyzer.needs_review = lambda r: True
+        pipeline._refiner.propose = AsyncMock(return_value=SkillProposal(
+            skill_name="git-sync",
+            proposed_content="new content",
+            rationale=_LONG_RATIONALE,
+            change_size=ChangeSize.MAJOR,
+        ))
+
+        if via == "run":
+            await pipeline.run()
+        else:
+            await pipeline.propose_for_skill("git-sync")
+
+        outreach_fn.assert_awaited_once()
+        request = outreach_fn.await_args.args[0]
+        cursor = await db.execute(
+            "SELECT id FROM observations WHERE type='skill_proposal' AND category='git-sync'"
+        )
+        rows = await cursor.fetchall()
+        assert len(rows) == 1
+        return request, rows[0]["id"]
+
+    @pytest.mark.asyncio
+    async def test_rationale_ends_on_sentence_boundary_within_budget(self, db, monkeypatch):
+        request, _ = await self._alert(db, monkeypatch, critic=_FLAGGED_CRITIC)
+        ctx = request.context
+        # Each sentence starts with a unique "Snn " tag: a tag without its whole
+        # sentence means the cut landed mid-sentence.
+        partial = [s[:3] for s in _ALERT_SENTENCES if s[:4] in ctx and s not in ctx]
+        assert not partial, f"alert cut the rationale mid-sentence (in {partial}); context={ctx!r}"
+        whole = [s for s in _ALERT_SENTENCES if s in ctx]
+        assert len(whole) >= 4, (
+            f"alert keeps only {len(whole)} whole rationale sentence(s); "
+            f"expected a budget well beyond 200 chars; context={ctx!r}"
+        )
+        assert len(whole) < len(_ALERT_SENTENCES), "a long rationale must still be clipped"
+        assert len(ctx) <= 2000, f"alert must stay bounded, got {len(ctx)} chars"
+
+    @pytest.mark.asyncio
+    async def test_flagged_verdict_leads_with_score_and_pathologies(self, db, monkeypatch):
+        request, _ = await self._alert(db, monkeypatch, critic=_FLAGGED_CRITIC)
+        ctx = request.context
+        low = ctx.lower()
+        assert "flagged" in low, f"critic verdict missing from alert: {ctx!r}"
+        assert "0.5" in ctx, f"critic score missing from alert: {ctx!r}"
+        assert "catastrophic" in low and "forgetting" in low, f"pathology missing: {ctx!r}"
+        assert "constraint" in low and "stripping" in low, f"pathology missing: {ctx!r}"
+        assert low.index("flagged") < ctx.index(_ALERT_SENTENCES[0][:25]), (
+            f"a flagged verdict must be stated before the rationale: {ctx!r}"
+        )
+        # governance dedups on context[:200]; the skill must be named there.
+        assert "git-sync" in ctx[:200]
+
+    @pytest.mark.asyncio
+    async def test_alert_states_staged_not_applied(self, db, monkeypatch):
+        import re
+
+        request, _ = await self._alert(db, monkeypatch, critic=_FLAGGED_CRITIC)
+        ctx = request.context
+        assert re.search(r"\bstaged\b", ctx, re.I), f"no staged-for-review line: {ctx!r}"
+        assert re.search(r"\b(not|nothing)\b[^.\n]{0,30}\bapplied\b", ctx, re.I), (
+            f"alert must say nothing was applied: {ctx!r}"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("via", ["run", "propose_for_skill"])
+    async def test_alert_carries_observation_id(self, db, monkeypatch, via):
+        request, obs_id = await self._alert(db, monkeypatch, critic=_FLAGGED_CRITIC, via=via)
+        assert obs_id in request.context, (
+            f"alert must carry the staged observation id {obs_id}: {request.context!r}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_critic_omits_verdict_but_keeps_size_and_id(self, db, monkeypatch):
+        request, obs_id = await self._alert(db, monkeypatch, critic=None)
+        ctx = request.context
+        assert "flagged" not in ctx.lower()
+        assert "major" in ctx.lower()
+        assert obs_id in ctx, f"alert must carry the staged observation id: {ctx!r}"
+        assert request.verbatim is True
+        assert request.signal_type == "skill_proposal"
+
+    @pytest.mark.asyncio
+    async def test_clean_verdict_follows_rationale_with_score(self, db, monkeypatch):
+        critic = {"verdict": "clean", "score": 0.9, "pathologies": []}
+        request, obs_id = await self._alert(db, monkeypatch, critic=critic)
+        ctx = request.context
+        assert "Critic verdict: clean (score 0.9)." in ctx
+        assert ctx.index(_ALERT_SENTENCES[0][:25]) < ctx.index("Critic verdict")
+        assert "flagged" not in ctx.lower()
+        assert ctx.endswith(f"observation {obs_id}; nothing was applied.")
+
+    @pytest.mark.asyncio
+    async def test_unavailable_verdict_has_no_score(self, db, monkeypatch):
+        critic = {"verdict": "unavailable", "score": None, "pathologies": None}
+        request, _ = await self._alert(db, monkeypatch, critic=critic)
+        assert "Critic verdict: unavailable." in request.context
+        assert "score" not in request.context.lower()
+
+    @pytest.mark.asyncio
+    async def test_flagged_with_no_pathologies(self, db, monkeypatch):
+        critic = {"verdict": "flagged", "score": 0.4, "pathologies": []}
+        request, _ = await self._alert(db, monkeypatch, critic=critic)
+        assert request.context.splitlines()[0] == (
+            "Skill 'git-sync': major improvement proposal FLAGGED by the critic (score 0.4)."
+        )
+
+
+@pytest.mark.asyncio
+async def test_stage_returns_observation_id_and_critic(db, monkeypatch):
+    """#5354: the staged id and critic summary leave the applicator for the alert."""
+    async def fake_critic(**kw):
+        return {
+            "verdict": "flagged",
+            "score": 0.15,
+            "rationale": "x",
+            "pathologies": ["constraint_stripping"],
+        }
+
+    monkeypatch.setattr(
+        "genesis.learning.skills.skill_edit_critic.run_critic", fake_critic
+    )
+    from genesis.learning.skills.types import ValidationResult
+
+    applicator = SkillApplicator(autonomy_level=2)
+    applicator._validator.validate = lambda *a, **kw: ValidationResult(
+        passed=True, test_results={}, blocking_failures=[], warnings=[],
+    )
+    proposal = SkillProposal(
+        skill_name="git-sync",
+        proposed_content="new",
+        rationale="r",
+        change_size=ChangeSize.MINOR,
+    )
+    result = await applicator.apply(
+        proposal, db, router=MagicMock(), current_content="old"
+    )
+    cursor = await db.execute(
+        "SELECT id FROM observations WHERE type='skill_proposal' AND category='git-sync'"
+    )
+    assert result["observation_id"] == (await cursor.fetchone())["id"]
+    assert result["critic"] == {
+        "verdict": "flagged",
+        "score": 0.15,
+        "pathologies": ["constraint_stripping"],
+    }
+    assert result["critic_verdict"] == "flagged"

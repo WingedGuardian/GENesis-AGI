@@ -1,0 +1,1 @@
+- Keep background memory searches and recovery vector writes off the event loop. Coordinate recovery with fresh supersession, dream retirement, and rollback so recovered vectors reflect deprecation and removed syntheses stay deleted.

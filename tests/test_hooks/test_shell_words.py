@@ -120,6 +120,10 @@ def test_segment_command_word(text, at, expected):
         # backtick inside backticks all hold separators this reader cannot place.
         "echo ${x:-a;scp -u alice:/host;echo y}",
         "[[ -n x && scp == host:/d ]]",
+        # A continuation inside or right after `[[` still opens a conditional.
+        "[[\\\n -n x && scp == host:/d ]]",
+        "[\\\n[ -n x && scp == host:/d ]]",
+        "echo hi; [[\\\n -n x && scp == host:/d ]]",
         'echo "${x:-"a;scp -u alice:/host;echo y"}"',
         "echo x$(echo # )\nscp f host:/d\n)",
         "echo x`echo \\`printf x\\`;scp f host:/d;echo y`",

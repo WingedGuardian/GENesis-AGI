@@ -69,6 +69,7 @@ But what I can tell you is this: Genesis is far closer to AGI than anything else
 - [Memory](#memory)
 - [Learning](#self-learning)
 - [Autonomy](#earned-autonomy)
+- [The software factory](#the-software-factory)
 - [Keeping itself honest](#keeping-itself-honest)
 - [Infrastructure](#infrastructure)
 - [Real-world integration · Modules](#real-world-integration)
@@ -97,7 +98,8 @@ With personal AI, you're the intelligence directing the tool. With personal AGI,
 **How it does this:**
 
 - **An autonomous cognitive cycle.** Two egos wake up, assess the situation, propose actions and earn the right to execute them.
-- **A big capability layer.** 150+ MCP tools out of the box: browser automation, an outreach pipeline, research, content creation, infrastructure monitoring and campaign execution. It works on day one; you don't have to build on it first.
+- **A massive capability layer.** 150+ MCP tools out of the box: browser automation, an outreach pipeline, research, content creation, infrastructure monitoring and campaign execution. It works on day one; you don't have to build on it first.
+- **A software factory.** Genesis builds much of itself: a spec you approve, a build session in an isolated worktree, a review gate run by a different model, a merge gate, and an obligation after merge to verify that the change works in the running system.
 - **Four-layer memory over three stores.** SQLite with full-text search, Qdrant vectors and a FalkorDB graph, fused at recall time. It compounds over months.
 - **Closed-loop learning.** Outcome classification, causal attribution and procedure extraction, with Laplace-smoothed confidence instead of vibes.
 - **Earned autonomy.** Trust is granted per action category through demonstrated competence, and Genesis can show you the receipts.
@@ -370,6 +372,14 @@ To be straight about where this stands: most edges today come from similarity li
 
 A weekly dream cycle clusters related memories and ranks the clusters by how much merging them would be worth, and a daily job works through the top of that list on a budget. The daily merges are hard-wired to dry-run today: Genesis records what it *would* consolidate, and switching to live merging is a separate change that needs your approval. The weekly cycle's own destructive steps (entity resolution, link repair) also run as dry-runs unless an environment variable turns them on. A salience shield, built on weekly centrality scoring, keeps well-connected memories from being merged away.
 
+### Next: the Morrowind menu
+
+The next piece of the memory system is the one we're proudest of. We call it the Morrowind menu, after the dialogue system in *The Elder Scrolls III: Morrowind*: every conversation shows a list of topics you can click, and every answer adds more.
+
+It's in design, and first on the memory roadmap. As designed, when a prompt arrives Genesis finds the known topics it mentions and shows the model a short menu of them, about a hundred tokens. The model opens the ones it wants. Each topic card carries your live rulings on that topic, its typed links to other topics and its most recent memories, and every link on it is another topic to open. So instead of hoping the one memory it needs ranked into the top five, the model follows the thread itself. Model judgment runs in the background, once per item; the prompt path only does lookups.
+
+The pieces under it are already landing: neighbours that come back labelled with a few words of their own text (#5054), your structured answers captured as ruling candidates (#5158), and a store for rules learned from your corrections (#5372). The entity graph it reads is already large: on one long-running install, over 50,000 entities and 40,000 typed links between them (measured 2026-11-14).
+
 ### Activation and lifecycle
 
 Relevance isn't just cosine similarity. Activation scoring blends time-aware decay (half-lives of 30-60 days by source type), access frequency (log scale, capping at 20 retrievals), graph connectivity and class weighting. A steering rule from month one outranks a casual observation from yesterday.
@@ -510,6 +520,23 @@ Four drives shape behavior beneath the autonomy system: Preservation, Curiosity,
 You have override authority. Always.
 
 ---
+
+## The software factory
+
+Genesis is also a software factory: a repeatable system that turns incoming work into merged, deployed and verified software, with agents doing the work at each stage and you keeping intent and the approval points. Much of Genesis is built this way, by Genesis.
+
+| Stage | How Genesis does it today |
+|---|---|
+| **Intake** | Issues Genesis files open with a premise form (what happens, what should, the cost, what was searched, what must hold afterwards). A sweep across branches, pull requests and worktrees finds work that was dropped. A defect detector fingerprints Genesis's own exceptions (its intake ships off). |
+| **Spec** | A spec session shapes the change, and you approve it before anyone plans or builds. |
+| **Build** | A build session works in an isolated git worktree against the approved spec and plan. Work can also start from the work board (off by default) or go to Devin. |
+| **Verification the builder can't game** | CI, plus hidden holdout scenarios the builder never sees, written from the spec's intent. |
+| **Independent review** | A different model (Codex) is the review gate, with CodeRabbit and Devin scored alongside. How many findings a change can carry depends on its risk class: hooks, CI and migrations get the least room. |
+| **Merge** | A merge gate that reads every reviewer, the review-round budget and the required checks. You authorize merges. |
+| **Deploy** | A locked deploy path; candidates are staged, and a half-finished move can be repaired or rolled back. |
+| **After merge** | Every merged change opens an obligation to verify, in the running system, that it does what it claimed. |
+
+What keeps it from being a factory in the strict sense is that a person still starts most of the sessions and walks the work between stages. Closing that gap is a V4 prerequisite (see [Where it's headed](#where-its-headed)).
 
 ## Keeping itself honest
 
@@ -678,13 +705,13 @@ V3 is the foundation, and it's running: the ego loop, goal tracking, four-layer 
 
 Genesis has memory, learning and autonomy, but until recently only through text and only as one instance. V3.x makes it ambient and lets instances work together.
 
-- **Real-time voice conversation** *(live)*: talk to Genesis through a speaker the way you'd talk to a smart speaker, except with full memory, knowledge and action behind it. A speech-to-speech model handles the conversation; Genesis handles the thinking.
-- **Genesis HTTP tool API** *(live)*: Genesis's capabilities (memory, health, knowledge, actions) over HTTP, so any client (speech models, Home Assistant, external agents) can call its tools directly.
-- **Ambient transcription** *(in progress)*: continuous listening and extraction of decisions, action items, names and topics, stored without explicit commands.
-- **Coordination between Genesis instances** *(next)*: built on the A2A layer that already handles identity, credentials, transport and privacy between owners. Instances share a summary of what each is working on, and a lease makes sure only one acts on a shared item.
-- **Proactive awareness** *(in progress)*: Genesis speaks up when it has something worth contributing. It hears you mention a broken deployment and tells you what it knows.
+- **Real-time voice conversation** *(live)*: talk to Genesis through a Home Assistant Voice PE device. A speech-to-speech model handles the dialogue while Genesis supplies memory, knowledge and tools, and every conversation lands as a transcript that memory extraction mines like any other.
+- **Genesis HTTP API** *(live)*: authenticated OpenAI-compatible chat endpoints and a voice tool-call endpoint, so speech models, Home Assistant and other clients can reach memory, knowledge and actions.
+- **Ambient capture** *(capture live, memory next)*: edge bridges capture speech from a room microphone (transcribed locally) or a wearable (transcribed by its own service), and a foreground session can already search those transcripts by date and text. Turning them into memory (decisions, action items, names and topics, stored without being asked) is the next step and is not built yet.
+- **Coordination between Genesis instances** *(planned)*: shared status summaries, and a lease so only one instance acts on a shared item, built on the A2A peer layer that already carries conversations and requests between agents.
+- **Proactive awareness** *(planned)*: Genesis woken by outside events rather than its own schedule, deciding for itself when something is worth interrupting you for. Today it reaches out on the ego's cycles and through scheduled outreach, calibrated by how you engage.
 
-The voice interface uses Home Assistant as the front end (wake word, mic, speaker) with Genesis as the cognitive back end. Voice and edge-device code lives in the separate `GENesis-Voice` repo.
+Device firmware and the edge bridges (speech-to-speech, ambient capture, wearable) live in the separate `GENesis-Voice` repo; Genesis is the cognitive back end.
 
 ### V4: one coherent mind, measured
 
@@ -692,16 +719,20 @@ V4 draws on **Global Workspace Theory** (Baars, 1988) and the **LIDA cognitive c
 
 **Sense → Perceive → Attend → Broadcast → Propose → Select → Act → Learn**
 
-Most of that cycle already exists in pieces. The ego loop senses, picks a focus and proposes; your approval is the select step; the learning pipeline learns. V4 makes it one cycle instead of several loops that happen to share a database:
+**A prerequisite first: a software factory by a strict definition.** Every stage of the [software factory](#the-software-factory) runs as a standing process rather than a session someone starts, with you approving at defined points. The gaps are known and tracked: a defect detector that feeds intake (#1741), the work board with plan approval (#4400, #5033), standing sessions for building, closing and verifying (#3618), holdout scenarios bound to the spec a change was built from (#5034), a deny on merges started by background sessions (#1672), deploy after merge (#5414), and factory metrics such as lead time and the rate of defects that escape to the running system (#5415).
+
+Most of the cycle itself already exists in pieces. The ego loop senses, picks a focus and proposes; your approval is the select step; the learning pipeline learns. V4 makes it one cycle instead of several loops that happen to share a database:
 
 - **A shared workspace.** An explicit, capacity-limited picture of what Genesis is attending to right now, written by the ego's attention step and broadcast to every session. Reflection, surplus research and outreach stop acting on their own and feed the same propose step the egos use.
-- **Adaptation that actually learns.** Signal weights and drive weights tuned from graded outcomes, inside the bounded learned-settings registry that already exists: at most 5% per step, 20% in total, every change snapshotted and reversible. The machinery is built; what's missing is a grading lane that feeds it real outcomes.
-- **Judgment that's graded.** Each ego's confidence scored against what actually happened, using the prediction ledger Genesis already keeps, and its proposals weighted by how well-calibrated that ego has been.
+- **Adaptation that actually learns.** Signal weights tuned from graded outcomes inside the bounded learned-settings registry that already exists (at most 5% per step, 20% in total, every change snapshotted and reversible), and drive weights that settle instead of saturating, then tune on outcome quality. The registry is built; what's missing is a grading lane that feeds it real outcomes.
+- **Judgment that's graded.** Each kind of proposal scored against what actually happened, using the prediction ledger Genesis already keeps, and proposals presented to you in order of how well that kind has turned out.
 - **Six measurable workspace markers.** Computed and charted on the dashboard. They're V4's acceptance test: if we can't measure whether the architecture is working, we're building in the dark.
 
-### V5: self-evolution
+### V5: self-evolution, the dark factory
 
-**Autonomous codebase evolution.** Genesis proposes changes to its own source code, researches developments in AI, evaluates them against its own architecture, and integrates what makes it better. The route is the one its own development already uses: a scoped proposal, a build session in an isolated worktree, the same review gates every human-written change passes, and verification after merge that the change does what it claimed. It unlocks per category through earned autonomy, and the switch for it ships off.
+A dark factory, in manufacturing, runs with the lights off because nobody works the line. Applied to software, it usually means no human writes, reviews or inspects the code. V4's factory already takes people out of how work gets built; it still waits for you to say what to build. V5's dark factory starts its own work: Genesis decides what to change about itself, builds it, reviews it, merges it and verifies it in the running system. Merges are autonomous at V5: a change that passes the review gates and its checks lands without waiting for your yes. One human role stays on purpose: the sessions that do the work still start from your approval. How code changes fit into the earned-autonomy ladder is a question V5 will settle when it gets there.
+
+**Autonomous codebase evolution.** Genesis proposes changes to its own source code, researches developments in AI, evaluates them against its own architecture, and integrates what makes it better. The route is the one its own development already uses: a scoped proposal, a build session in an isolated worktree, the same review gates every human-written change passes, and verification after merge that the change does what it claimed. The switch for it ships off.
 
 *The groundwork is built.* Genesis can A/B-test a change to its own reflection prompt against a held-out benchmark and recommend the winner, and an approved change goes through a rollback ledger that snapshots the file first. Genesis builds much of itself today through supervised Claude Code sessions. V5 is about letting it start that work on its own.
 
@@ -713,7 +744,7 @@ Most of that cycle already exists in pieces. The ego loop senses, picks a focus 
 | L6 | Learning modification | Changing its own review schedules and calibration targets |
 | L7 | Identity evolution | Proposing changes to its own operating principles |
 
-Every change is proposed to you first. Genesis backs itself up before modifying itself, tests in isolation, and rolls back automatically if something breaks.
+A change at any of these levels is proposed to you first. Genesis backs itself up before modifying itself, tests in isolation, and rolls back automatically if something breaks.
 
 Few people are attempting this. Giving a system a framework and the capability to upgrade itself may end up being the pinnacle of an "AGI-like" system, or the downfall of the whole thing. We're bold enough to build it and find out which.
 

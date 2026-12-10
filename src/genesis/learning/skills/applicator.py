@@ -202,9 +202,10 @@ class SkillApplicator:
         flagged = bool(critic and critic.get("verdict") == "flagged")
         priority = "high" if (proposal.change_size == ChangeSize.MAJOR or flagged) else "medium"
 
+        obs_id = str(uuid.uuid4())
         await observations.create(
             db,
-            id=str(uuid.uuid4()),
+            id=obs_id,
             source="skill_evolution",
             type="skill_proposal",
             category=proposal.skill_name,  # indexed dampening/dedup key
@@ -225,6 +226,18 @@ class SkillApplicator:
             "skill_name": proposal.skill_name,
             "validated": validated,
             "critic_verdict": (critic or {}).get("verdict"),
+            # For the staged-proposal alert: the record a reviewer opens, and
+            # the verdict details it should state.
+            "observation_id": obs_id,
+            "critic": (
+                {
+                    "verdict": critic.get("verdict"),
+                    "score": critic.get("score"),
+                    "pathologies": critic.get("pathologies"),
+                }
+                if critic is not None
+                else None
+            ),
         }
 
     async def _llm_validate(self, proposal: SkillProposal, *, router: object) -> bool:

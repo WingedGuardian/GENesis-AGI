@@ -1,0 +1,1 @@
+- Ordinary Codex sessions apply more of the shared shell safeguards and report tracked changes to the primary checkout after a shell command. Individual guard failures produce a warning, and completed denials still stop the action.

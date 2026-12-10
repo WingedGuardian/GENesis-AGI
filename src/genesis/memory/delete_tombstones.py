@@ -41,6 +41,41 @@ _CATEGORY = "memory_delete"
 _PRIORITY = 50  # mid-band: behind resilience retries, ahead of batch worklists
 
 
+async def _record_tombstone(
+    db: aiosqlite.Connection,
+    memory_id: str,
+    reason: str,
+    *,
+    completed: bool = False,
+    commit: bool = True,
+) -> None:
+    now = datetime.now(UTC).isoformat()
+    await deferred_crud.create(
+        db,
+        id=uuid.uuid4().hex,
+        work_type=WORK_TYPE,
+        priority=_PRIORITY,
+        payload_json=json.dumps({
+            "topic": memory_id,
+            "category": _CATEGORY,
+            "signal_type": None,
+            "memory_id": memory_id,
+        }),
+        deferred_at=now,
+        deferred_reason=reason,
+        created_at=now,
+        staleness_policy="drain",
+        status="completed" if completed else "pending",
+        completed_at=now if completed else None,
+        _commit=commit,
+    )
+
+
+async def record_completed_delete(db: aiosqlite.Connection, *, memory_id: str, reason: str) -> None:
+    """Record a confirmed delete in the caller's SQLite cleanup transaction."""
+    await _record_tombstone(db, memory_id, reason, completed=True, commit=False)
+
+
 async def enqueue_tombstone(db: aiosqlite.Connection, *, memory_id: str, reason: str) -> bool:
     """Record a delete intent for *memory_id*.
 
@@ -65,25 +100,7 @@ async def enqueue_tombstone(db: aiosqlite.Connection, *, memory_id: str, reason:
         )
         if open_count:
             return True  # intent already durably recorded
-        now = datetime.now(UTC).isoformat()
-        await deferred_crud.create(
-            db,
-            id=uuid.uuid4().hex,
-            work_type=WORK_TYPE,
-            priority=_PRIORITY,
-            payload_json=json.dumps(
-                {
-                    "topic": memory_id,
-                    "category": _CATEGORY,
-                    "signal_type": None,
-                    "memory_id": memory_id,
-                }
-            ),
-            deferred_at=now,
-            deferred_reason=reason,
-            created_at=now,
-            staleness_policy="drain",
-        )
+        await _record_tombstone(db, memory_id, reason)
         return True
     except Exception:
         # Best-effort: the delete already reported deferred=True; a failed

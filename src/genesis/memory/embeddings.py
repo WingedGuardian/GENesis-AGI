@@ -29,6 +29,9 @@ from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
+from genesis.env import embedding_cache_size_bytes
+from genesis.memory.embedding_disk_cache import EmbeddingDiskCache
+
 if TYPE_CHECKING:
     from genesis.observability.events import GenesisEventBus
     from genesis.observability.provider_activity import ProviderActivityTracker
@@ -487,61 +490,18 @@ class EmbeddingProvider:
         self._remote_calls: int = 0
         self._consecutive_backend_failures: dict[str, int] = {}
 
-        # L2 shared disk cache
-        self._disk_cache = None
-        if cache_dir is not None:
-            try:
-                import json as _json
+        # The disk handle opens on first use, on its owning worker.
+        self._disk_cache = (
+            EmbeddingDiskCache(cache_dir, embedding_cache_size_bytes())
+            if cache_dir is not None else None
+        )
+        self._pending_cache_reads: dict[str, object] = {}
+        logger.info("Embedding provider initialized: chain=%s", [b.name for b in self._backends])
 
-                import diskcache
-                import diskcache.core
-
-                class _SafeDisk(diskcache.Disk):
-                    """Disk using JSON instead of pickle (CVE-2025-69872)."""
-
-                    def store(self, value, read, key=diskcache.core.UNKNOWN):
-                        if isinstance(value, (list, dict)):
-                            value = _json.dumps(value)
-                        return super().store(value, read, key=key)
-
-                    def fetch(self, mode, filename, value, read):
-                        if mode == diskcache.core.MODE_PICKLE:
-                            return None
-                        data = super().fetch(mode, filename, value, read)
-                        if isinstance(data, str):
-                            try:
-                                return _json.loads(data)
-                            except (ValueError, _json.JSONDecodeError):
-                                return data
-                        return data
-
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                self._disk_cache = diskcache.Cache(
-                    str(cache_dir), size_limit=100_000_000,  # 100 MB
-                    disk=_SafeDisk,
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to initialize diskcache at %s, using L1-only",
-                    cache_dir, exc_info=True,
-                )
-
-        try:
-            backend_names = [b.name for b in self._backends]
-            logger.info("Embedding provider initialized: chain=%s", backend_names)
-        except BaseException:
-            self.close_cache()
-            raise
-
-    def close_cache(self) -> None:
-        """Close only this provider's L2 handle, on its owning thread.
-
-        Call after resource users settle. Backends are borrowed here; their
-        separate owner decides which builtin clients it may close.
-        """
+    async def close_cache(self) -> None:
+        """Release the L2 lease after resource users settle."""
         if self._disk_cache is not None:
-            self._disk_cache.close()
-            self._disk_cache = None
+            await self._disk_cache.close()
 
     @staticmethod
     def build_chain(
@@ -754,7 +714,7 @@ class EmbeddingProvider:
         """
         return self._last_backend
 
-    def _cache_get(self, text: str) -> list[float] | None:
+    async def _cache_get(self, text: str) -> list[float] | None:
         key = self._cache_key(text)
 
         # L1: in-process dict
@@ -768,14 +728,20 @@ class EmbeddingProvider:
 
         # L2: shared diskcache
         if self._disk_cache is not None:
+            read = object()
+            self._pending_cache_reads[key] = read
             try:
-                vec = self._disk_cache.get(key)
+                vec = await self._disk_cache.call("get", key)
                 if vec is not None:
                     self._l2_hits += 1
-                    self._l1_put(key, vec)
+                    if self._pending_cache_reads.get(key) is read:
+                        self._l1_put(key, vec)
                     return vec
             except Exception:
                 logger.debug("diskcache get failed for key %s", key[:12], exc_info=True)
+            finally:
+                if self._pending_cache_reads.get(key) is read:
+                    del self._pending_cache_reads[key]
 
         self._misses += 1
         return None
@@ -786,19 +752,20 @@ class EmbeddingProvider:
             del self._cache[oldest_key]
         self._cache[key] = (vec, time.monotonic())
 
-    def _cache_put(self, text: str, vec: list[float]) -> None:
+    async def _cache_put(self, text: str, vec: list[float]) -> None:
         key = self._cache_key(text)
+        self._pending_cache_reads.pop(key, None)
         self._l1_put(key, vec)
         if self._disk_cache is not None:
             try:
-                self._disk_cache.set(key, vec, expire=604800)
+                await self._disk_cache.call("set", key, vec, 604800)
             except Exception:
                 logger.debug("diskcache set failed for key %s", key[:12], exc_info=True)
 
     def cache_stats(self) -> dict:
         return {
             "l1_size": len(self._cache),
-            "l2_size": len(self._disk_cache) if self._disk_cache is not None else 0,
+            "l2_size": self._disk_cache.size if self._disk_cache is not None else 0,
             "l1_hits": self._l1_hits,
             "l2_hits": self._l2_hits,
             "misses": self._misses,
@@ -851,7 +818,7 @@ class EmbeddingProvider:
 
     async def embed(self, text: str) -> list[float]:
         """Embed single text, returns 1024-dim vector."""
-        cached = self._cache_get(text)
+        cached = await self._cache_get(text)
         if cached is not None:
             if self._tracker:
                 self._tracker.record(
@@ -860,7 +827,7 @@ class EmbeddingProvider:
             return cached
 
         vec = await self._embed_remote(text)
-        self._cache_put(text, vec)
+        await self._cache_put(text, vec)
         return vec
 
     async def _embed_remote(self, text: str) -> list[float]:

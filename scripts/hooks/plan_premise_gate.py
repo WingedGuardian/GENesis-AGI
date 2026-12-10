@@ -96,8 +96,9 @@ _QUESTIONS = (
 #: Problem block, which every issue owes; 6 to 9 the Change block, which plans
 #: and an issue handed to a paid builder owe as well. Kept beside the six above,
 #: not in place of them: ``premise_gate`` counts issue completeness by these
-#: tables, and the Action that runs it fetches only five files, so the form's
-#: rules live here rather than in a module of their own.
+#: tables, and the Action that runs it fetches a fixed short list of files
+#: (``.github/workflows/premise-gate.yml``), so the form's rules live here rather
+#: than in a module of their own.
 FORM = (
     (
         "Observed",

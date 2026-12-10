@@ -77,7 +77,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--force", action="store_true",
-        help="Overwrite destinations newer than the backup (skip confirmations)",
+        help="Replace existing destinations where supported (skip confirmations)",
     )
     p.add_argument(
         "--database-only", action="store_true",

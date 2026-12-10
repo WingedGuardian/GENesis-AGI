@@ -1,0 +1,1 @@
+- Ordinary Codex terminals can use Genesis’s shared shell and patch guards. Actions that require owner approval stop for handoff.
