@@ -2893,8 +2893,10 @@ verified: 6b33f10fa 2026-12-05
   tail is deliberately unbounded (user decision 2026-07-16), watched via
   that count line.
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
-  (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
-  through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
+  (wired via perception). Its cache refreshes when the resolver's source paths
+  or file metadata change, including atomic dashboard saves. Every reader
+  resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
+  (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
   SOUL+VOICE through it, not via the loader. Captured steering rules are
   appended to the per-install `STEERING.local.md`, never to the tracked
