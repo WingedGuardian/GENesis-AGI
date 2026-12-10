@@ -100,9 +100,11 @@ async def _alert(rt, *, topic: str, context: str) -> bool:
     """Governed (deduped) owner alert — best-effort, never breaks a tick.
 
     True when the alert will reach the owner: delivered now, or a failed send
-    the pipeline queued for retry (that retry is not deduped against a fresh
-    alert, so alerting again would send it twice). False when nothing was sent
-    or queued: no pipeline, no channel (ignored), refused, or quarantined."""
+    whose retry is confirmed open in the deferred-work queue (that retry is not
+    deduped against a fresh alert, so alerting again would send it twice). The
+    pipeline does not report whether it queued the retry (its enqueue failure is
+    swallowed), so the queue itself is read. False otherwise: no pipeline, no
+    channel (ignored), refused, quarantined, or a retry that was not queued."""
     pipeline = getattr(rt, "_outreach_pipeline", None)
     if pipeline is None:
         return False
@@ -123,9 +125,20 @@ async def _alert(rt, *, topic: str, context: str) -> bool:
         status = getattr(result, "status", None)
         if status == OutreachStatus.DELIVERED:
             return True
-        # A failed send is queued for retry, except a content-scan quarantine.
-        return status == OutreachStatus.FAILED and "quarantine" not in str(
-            getattr(result, "error", "") or ""
+        db = getattr(rt, "_db", None)
+        if status != OutreachStatus.FAILED or db is None:
+            return False
+        from genesis.db.crud import deferred_work
+
+        return (
+            await deferred_work.count_open_by_identity(
+                db,
+                work_type="outreach_delivery",
+                topic=topic,
+                category=OutreachCategory.ALERT.value,
+                signal_type="rate_limit_park",
+            )
+            > 0
         )
     except Exception:
         logger.warning("rate_limit_resume alert failed", exc_info=True)

@@ -12,6 +12,8 @@ import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from genesis.cc.rate_limit_resume import run_resume_tick
 from genesis.db.crud import cc_rate_limit_parks as parks
 from genesis.db.crud import direct_session_queue as dsq
@@ -366,19 +368,44 @@ async def test_a_new_cut_off_park_is_alerted_past_fifty_older_ones(db, monkeypat
     assert any(c.startswith(f"Park {pid}: ") for c in contexts)
 
 
-async def test_a_failed_alert_queued_for_retry_closes_the_park(db, monkeypatch):
-    """The pipeline queued the failed send for retry; alerting again would
-    reach the owner twice, so the park closes."""
+@pytest.mark.parametrize("queued", [True, False])
+async def test_a_failed_alert_closes_the_park_only_when_its_retry_is_queued(
+    db, monkeypatch, queued
+):
+    """A failed send whose retry is open in the deferred queue will reach the
+    owner, and alerting again would send it twice: the park closes. A failure
+    whose retry was never queued (the pipeline swallows that) leaves it open."""
+    import json as _json
     from types import SimpleNamespace
 
+    from genesis.db.crud import deferred_work
     from genesis.outreach.types import OutreachStatus
 
     _force(monkeypatch, "live")
     rt = _rt(db)
-    pid = await _cut_off_needs_user(db, dedup="k-queued")
-    rt._outreach_pipeline.submit = AsyncMock(
-        return_value=SimpleNamespace(status=OutreachStatus.FAILED, error="telegram timeout")
-    )
+    pid = await _cut_off_needs_user(db, dedup=f"k-queued-{queued}")
+
+    async def _submit(request):
+        if queued:
+            await deferred_work.create(
+                db,
+                id=f"dw-{pid}",
+                work_type="outreach_delivery",
+                priority=50,
+                payload_json=_json.dumps(
+                    {
+                        "topic": request.topic,
+                        "category": request.category.value,
+                        "signal_type": request.signal_type,
+                    }
+                ),
+                deferred_at="2026-12-09T00:00:00+00:00",
+                deferred_reason="telegram timeout",
+                created_at="2026-12-09T00:00:00+00:00",
+            )
+        return SimpleNamespace(status=OutreachStatus.FAILED, error="telegram timeout")
+
+    rt._outreach_pipeline.submit = _submit
     await run_resume_tick(rt, now=NOW)
-    assert (await parks.get_by_id(db, pid))["status"] == "cancelled"
+    assert (await parks.get_by_id(db, pid))["status"] == ("cancelled" if queued else "needs_user")
 
