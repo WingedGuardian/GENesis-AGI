@@ -27,7 +27,7 @@ _HELPER = _SCRIPTS / "lib" / "gnu_timeout.sh"
 # upstream defect covers a KILL sent as the main signal too.
 _KILL_AFTER = re.compile(
     r"(?<![\w-])timeout\s+"
-    r"(?:(?:-\S*|\"?\$(?:\{[A-Za-z_]\w*[^}\n]*\}|[A-Za-z_]\w*)\"?)\s+)*?"
+    r"(?:(?:-[^\s]*|\"\$\{[A-Za-z_][^}\"\s]*\}\"|\$\{[A-Za-z_][^}\"\s]*\}|\"\$[A-Za-z_]\w*\"|\$[A-Za-z_]\w*)\s+)*?"
     r"(-k\b|--kill-after\b|-s\s*(?:SIG)?KILL\b|--signal[= ](?:SIG)?KILL\b)"
 )
 #: Scripts with no sourcing of their own, and the script that gives them the helper.
