@@ -212,6 +212,11 @@ latest-release or PATH fallback, and no queue/settings migration for this select
 
 Future compatible releases add small reviewed records after isolated native
 qualification of configuration, daemon/frontend, worker containment and indexing.
+Each record declares its worker index policy. Legacy workers use their original
+request. A worker that requires a trusted policy receives both `index_max_files`
+and `index_max_source_mb` from the immutable record, in upstream's string format.
+Measure the eligible corpus and qualify the proposed discovery limits on the
+same build. These limits complement the separate worker memory cap.
 An upgrade uses fresh state and preserves the old binary/settings/cache bundle.
 Rollback restores that bundle after quiescing the candidate; do not open a cache
 written by a newer format with an older binary. Adding support does not upgrade

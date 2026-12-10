@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -16,9 +17,14 @@ from tests.test_scripts.test_code_intel_source import isolated_modules as isolat
 from tests.test_scripts.test_index_marker_legs import queue as queue
 
 
-@pytest.mark.parametrize("variant", ["first", "second"])
-def test_qualified_selection_reaches_actual_child_and_durable_source(bound, queue, tmp_path, monkeypatch, variant):
-    value = bound(variant=variant)
+@pytest.mark.parametrize("variant,index_policy", [
+    ("legacy", None),
+    ("policy", MappingProxyType(dict(index_max_files="12000", index_max_source_mb="192"))),
+])
+def test_qualified_selection_reaches_actual_child_and_durable_source(
+    bound, queue, tmp_path, monkeypatch, variant, index_policy
+):
+    value = bound(variant=variant, index_policy=index_policy)
     monkeypatch.setattr(worker, "BUILD", "f" * 64)
     factory = value.queued["cbm_factory"](value.snapshot, value.modules, value.claimed["context"], value.policy)
     assert worker._execute_stock_worker(tmp_path / "settings", value.args, worker.JOB_CAP,
@@ -29,6 +35,16 @@ def test_qualified_selection_reaches_actual_child_and_durable_source(bound, queu
     assert state["native_intent"]["executable"]["sha256"] == value.config["build"]
     assert state["native_intent"]["source"] == state["launch_reservation"]["source"]
     assert state["terminal"]["data"]["provider_ok"] is True
+
+
+def test_invalid_compiled_policy_settles_without_launch(bound, queue, tmp_path):
+    value = bound(index_policy=MappingProxyType(dict(index_max_files="12000")))
+    factory = value.queued["cbm_factory"](value.snapshot, value.modules, value.claimed["context"], value.policy)
+    with pytest.raises(ValueError, match="worker index policy"):
+        worker._execute_stock_worker(tmp_path / "settings", value.args, worker.JOB_CAP, queued_factory=factory)
+    state = queue.execution_status(value.claimed["context"])
+    assert state["native_intent"] is None
+    assert state["terminal"]["data"]["report"]["payload_started"] is False
 
 
 def test_other_qualified_image_at_configured_path_cannot_spawn(bound, queue, tmp_path, monkeypatch):
