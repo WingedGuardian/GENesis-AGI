@@ -36,10 +36,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Processing limits
-# Sized to keep up with arrivals (~2,780 observable/day measured 2026-12-09) with
-# room for backlog: the run is out-of-band and single-flight (awareness loop), so a
+# Sized to keep up with arrivals (~2,780 observable/day measured 2026-12-09; 50 per
+# 5-minute run is ~14,400/day): the run is out-of-band and single-flight (awareness loop), so a
 # long run makes the next 5-minute tick skip rather than overlap.
-MAX_OBS_PER_TICK = 200  # Observations sent per run
+MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
 MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
 # Files older than this are cleaned up (stale sessions)
