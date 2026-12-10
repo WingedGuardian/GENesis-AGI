@@ -77,6 +77,12 @@ def _child(root, evidence, expected, owner_window):
     dispatched_ids = set(ids)
     if ids != tuple(row["id"] for row in expected["attempts"] if row["id"] in dispatched_ids):
         raise Incomplete("interrupted screen dispatch order changed")
+    # Each contract dispatches its own schedule in order until it is decided, so
+    # within a contract the dispatched attempts are a prefix of its schedule.
+    for contract in {row["contract"] for row in expected["attempts"]}:
+        scheduled = [row["id"] in dispatched_ids for row in expected["attempts"] if row["contract"] == contract]
+        if scheduled != sorted(scheduled, reverse=True):
+            raise Incomplete("interrupted screen skipped an attempt within a contract")
     if any(row.get("reserved_at") is not None and not row["dispatched"] for row in state.attempts.values()):
         raise Incomplete("interrupted screen has a reservation without dispatch")
     for line in dispatched:

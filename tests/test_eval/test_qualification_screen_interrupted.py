@@ -1,7 +1,9 @@
 """Interrupted screen custody cannot settle or reuse the conflicting answer."""
 
 from contextlib import ExitStack
+from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,3 +209,24 @@ async def test_relevance_billing_stop_can_be_quarantined(tmp_path, monkeypatch):
         archive = screen_interrupted.read(refs, rendered, set(), stack)
         assert archive.charges_and_reserves == Decimal(spec["max_charge"])
         assert not archive.states[alias].answers
+
+
+@pytest.mark.parametrize(("dispatched", "reason"), [
+    (["b"], "skipped an attempt within a contract"),
+    (["a", "d"], "skipped an attempt within a contract"),
+    (["a", "c"], "dispatch credential"),
+])
+def test_dispatches_are_a_prefix_of_each_contract(monkeypatch, dispatched, reason):
+    """A later attempt in a contract never runs without the earlier ones; contracts stop independently."""
+    expected = {"attempts": [{"id": "a", "contract": "one"}, {"id": "b", "contract": "one"},
+                             {"id": "c", "contract": "two"}, {"id": "d", "contract": "two"}],
+                "binding": {"transports": {}}}
+    at = datetime(2026, 1, 1, tzinfo=UTC).isoformat()
+    lines = [{"kind": "manifest", "at": at}, *({"kind": "dispatch", "attempt": i, "at": at} for i in dispatched)]
+    attempts = {i: {"spec": {"alias": "x"}, "reserved_at": None, "dispatched": True} for i in "abcd"}
+    monkeypatch.setattr(screen_interrupted, "_events", lambda root, evidence: lines)
+    monkeypatch.setattr(screen_interrupted.accounting, "reconstruct",
+                        lambda _lines: SimpleNamespace(manifest=expected, attempts=attempts))
+    monkeypatch.setitem(expected["binding"]["transports"], "x", {})
+    with pytest.raises(Incomplete, match=reason):
+        screen_interrupted._child(None, None, expected, (datetime(2026, 1, 1, tzinfo=UTC),) * 2)
