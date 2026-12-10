@@ -785,12 +785,12 @@ def test_a_line_naming_the_file_or_id_accepts_it(tmp_path, pair, line):
     [
         "Skip-added: the engine is not on the runner",
         "Skip-added: tests/sub/gone.py: names a file that does not exist",
-        "Skip-added: tests.sub.test_gone::nope: names an id in no existing file",
+        "Skip-added: tests.sub.test_b::nope: names an id nothing skipped",
     ],
 )
 def test_a_body_line_naming_nothing_is_refused_never_accept_all(tmp_path, pair, line, capsys):
     assert _body_compare(tmp_path, pair, f"{line}\n") == 2
-    assert "names no test file, skipped id or id in a test file" in capsys.readouterr().out
+    assert "names no test file or skipped id" in capsys.readouterr().out
 
 
 def test_a_line_naming_another_file_does_not_excuse(tmp_path, pair):
@@ -922,7 +922,7 @@ def test_a_long_reason_is_refused_not_a_crash(tmp_path, pair, capsys):
     bytes must read as no file, never raise."""
     line = "Skip-added: tests.test_typo::t1: " + "x" * 300 + ": more"
     assert _body_compare(tmp_path, pair, line + "\n") == 2
-    assert "names no test file, skipped id or id in a test file" in capsys.readouterr().out
+    assert "names no test file or skipped id" in capsys.readouterr().out
 
 
 def test_a_pytest_id_whose_parameter_holds_double_colons():
@@ -1375,17 +1375,17 @@ def test_the_weekly_run_arms_and_keeps_its_retry_ledger():
     )
 
 
-def test_a_body_id_that_skips_only_on_314_is_not_refused_here(tmp_path):
-    """The weekly floor reads the squash message, which carries the PR body, so
-    the body names an id that this 3.12 run never skips (review of round 2)."""
+def test_a_skip_only_314_sees_is_named_by_its_file(tmp_path):
+    """Owner ruling 2026-12-10: an id this run does not skip is refused, even in
+    an existing file; a skip only the weekly 3.14 run sees is named by its file."""
     root = _tree(tmp_path, "tests/test_a.py")
     base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
     head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "pass")])
     body = tmp_path / "body.txt"
     args = ["--base", str(base), "--changed", str(_changed(tmp_path)), "--root", str(root)]
-    body.write_text("Skip-added: tests/test_a.py::t: no 3.14 wheel yet\n")
+    body.write_text("Skip-added: tests/test_a.py: no 3.14 wheel yet\n")
     assert _compare(str(head), *args, "--body-file", str(body)) == 0
-    body.write_text("Skip-added: tests/test_typo.py::t: no 3.14 wheel yet\n")
+    body.write_text("Skip-added: tests/test_a.py::t: no 3.14 wheel yet\n")
     assert _compare(str(head), *args, "--body-file", str(body)) == 2
 
 

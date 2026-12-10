@@ -165,10 +165,11 @@ main run (`scripts/ci/skip_floor.py`):
   names its file or id, in the PR body or in the message of a commit since the
   base. A line excuses only what it names, one line per file. A squash merge
   carries its PR's body, so a skip another PR already explained is not charged
-  to the next one. In the PR body, a line that names no test file, no skipped
-  id and no id in an existing test file is refused; in another commit's message
-  it is ignored with a notice. (An id that skips only on 3.14 is named in the
-  body for the weekly floor, which reads the squash message.)
+  to the next one. In the PR body, a line that names no test file and no skipped
+  id is refused; in another commit's message it is ignored with a notice. A skip
+  only the weekly 3.14 run sees is named by its test file: the 3.12 PR run can
+  check the file, and the weekly floor reads the squash message, which carries
+  the body.
 - On main, a run becomes a base only when its own floor compared and passed,
   or found no qualified base within the 14-day report retention (the bootstrap:
   every report there expired, or every run there was disqualified). A run with a

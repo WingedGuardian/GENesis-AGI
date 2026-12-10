@@ -14,9 +14,9 @@ fails, unless a visible line ``Skip-added: <test file or id>: <reason>`` names
 its file or id, in the PR body or in the message of any commit in the window (a
 squash merge carries its PR's body, so a skip another PR explained is not charged
 to the next PR whose base predates it). A line excuses only what it names, with a
-loud warning. In the PR body a line naming no test file, no skipped id and no
-id in an existing test file is refused; in another commit's message it is
-ignored with a notice. A changed
+loud warning. In the PR body a line naming no test file and no skipped id is
+refused (a skip only the weekly 3.14 run sees is named by its file); in another
+commit's message it is ignored with a notice. A changed
 ``conftest.py`` above the file is named as the likely cause but explains nothing:
 ``tests/conftest.py`` sits above the whole suite, so letting it explain would
 switch the check off for every PR that edits it (the rule ``collected_floor.py``
@@ -710,9 +710,8 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
     """Every bound Skip-added line, or why refused (owner ruling, 2026-12-06).
 
     A line names ``<test file or id>: <reason>`` and excuses only that. In the PR
-    body, a line that does not parse, or names no existing test file, no id
-    skipped in this run and no id in an existing test file (a skip only the 3.14
-    run sees), is refused: an accept-all line is how a mass skip hides
+    body, a line that does not parse, or names no existing test file and no id
+    skipped in this run, is refused: an accept-all line is how a mass skip hides
     (#3338). In another commit's message it is skipped with a notice instead:
     that line was written for its own change, and refusing it here would hold
     every later run red for a line nobody can now edit."""
@@ -735,30 +734,22 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
         for line in lines:
             # os.path.isfile, not Path.is_file: a reason past 255 bytes makes the
             # candidate a too-long name, which Path.is_file raises on (3.12).
+            # Owner ruling 2026-12-10: an id must be skipped in this run; a skip
+            # only the weekly 3.14 run sees is named by its test FILE, which
+            # this run can check and which excuses that file there.
             def names(t: str) -> bool:
                 return t in head or os.path.isfile(root / t)
 
-            def in_a_test_file(t: str) -> bool:
-                # An id whose test file exists counts too: a skip that happens
-                # only on 3.14 is named in the PR body for the weekly floor
-                # (its squash message carries the body), and this 3.12 run
-                # never skips it. A typo naming no existing file is still refused.
-                return "::" in t and resolve_file(t.partition("::")[0], root) is not None
-
-            # The strict reading picks the split first, so an id holding ": " in
-            # its parameter is still named whole when this run skips it.
             parsed = parse_escape(line, names)
             resolvable = bool(parsed) and names(parsed[0])
-            if not resolvable:
-                parsed = parse_escape(line, in_a_test_file)
-                resolvable = bool(parsed) and in_a_test_file(parsed[0])
             if resolvable:
                 found.append(_Escape(*parsed, where))
                 continue
             why = (
-                f"Skip-added line in {where} names no test file, skipped id or id in a test file: {line!r}; "
+                f"Skip-added line in {where} names no test file or skipped id: {line!r}; "
                 "write 'Skip-added: <test file or id>: <reason>', one line per file "
-                "(name the id when the summary says the file was not resolved)"
+                "(name the id when the summary says the file was not resolved; name the "
+                "file for a skip only the 3.14 run sees)"
             )
             if strict:
                 return why
