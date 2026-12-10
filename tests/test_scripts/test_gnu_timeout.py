@@ -23,11 +23,16 @@ from genesis.guardian import guard_layer_watch as glw
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 _HELPER = _SCRIPTS / "lib" / "gnu_timeout.sh"
-# Options or shell parameter expansions may precede the kill-after flag, and the
-# upstream defect covers a KILL sent as the main signal too.
+# Options and at most one shell parameter expansion may precede the kill-after flag,
+# and the upstream defect covers a KILL sent as the main signal too.
+_EXPANSION = (
+    r'(?:"\$\{(?:[A-Za-z_]|[0-9]|[@*])[^}"\n]*\}"'
+    r'|\$\{(?:[A-Za-z_]|[0-9]|[@*])[^}"\s]*\}'
+    r'|"\$(?:[A-Za-z_]\w*|[0-9]+|[@*])"'
+    r'|\$(?:[A-Za-z_]\w*|[0-9]+|[@*]))'
+)
 _KILL_AFTER = re.compile(
-    r"(?<![\w-])timeout\s+"
-    r"(?:(?:-[^\s]*|\"\$\{[A-Za-z_][^}\"\s]*\}\"|\$\{[A-Za-z_][^}\"\s]*\}|\"\$[A-Za-z_]\w*\"|\$[A-Za-z_]\w*)\s+)*?"
+    rf"(?<![\w-])timeout\s+(?:-\S*\s+)*?(?:{_EXPANSION}\s+(?:-\S*\s+)*?)?"
     r"(-k\b|--kill-after\b|-s\s*(?:SIG)?KILL\b|--signal[= ](?:SIG)?KILL\b)"
 )
 #: Scripts with no sourcing of their own, and the script that gives them the helper.
@@ -85,8 +90,11 @@ def test_the_sweep_finds_the_known_users():
         ("timeout $OPTS -k 10 30 cmd", True),
         ('timeout "$OPTS" --kill-after=10 30 cmd', True),
         ('timeout --foreground "${opts[@]}" -s KILL 30 cmd', True),
+        ('timeout "${opts[@]:0: 1}" -k 1 30 true', True),
+        ('timeout "$@" -k 1 30 true', True),
         ("timeout 30 sort -k 2", False),
         ('timeout "$DUR" sort -k 2', False),
+        ('timeout "$DUR" "$CMD" -k 2', False),
         ('# timeout "${opts[@]}" -k 10 30 cmd', False),
     ],
 )
