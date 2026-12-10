@@ -613,6 +613,118 @@ def test_stage_lock_prevents_active_cleanup(tmp_path):
     assert not active.exists()
 
 
+def _abandon_stage(directory: Path) -> Path:
+    """A child enters _restore_stage, writes plaintext and dies with no cleanup."""
+    child = r"""
+import os
+import sys
+from pathlib import Path
+from genesis.guardian import cred_integrity as ci
+
+with ci._restore_stage(Path(sys.argv[1])) as (fd, name):
+    os.write(fd, b"plaintext")
+    os._exit(87)
+"""
+    directory.mkdir(parents=True, exist_ok=True)
+    src = Path(ci.__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(directory)],
+        capture_output=True, timeout=25, env={**os.environ, "PYTHONPATH": str(src)},
+    )
+    assert result.returncode == 87, result.stderr
+    (leftover,) = (directory / ".gpg-restore-credentials").iterdir()
+    return leftover
+
+
+def test_sweep_removes_an_abandoned_stage_and_then_its_directory(tmp_path):
+    _abandon_stage(tmp_path)
+    assert ci.sweep_restore_stages(tmp_path) is True
+    assert not (tmp_path / ".gpg-restore-credentials").exists()
+    assert ci.sweep_restore_stages(tmp_path) is True  # nothing there: still clean
+
+
+def test_sweep_keeps_an_unrelated_entry_and_the_directory_holding_it(tmp_path):
+    leftover = _abandon_stage(tmp_path)
+    unrelated = leftover.parent / "operator-note"
+    unrelated.write_bytes(b"preserve")
+    assert ci.sweep_restore_stages(tmp_path) is True
+    assert list(leftover.parent.iterdir()) == [unrelated]
+
+
+def test_sweep_never_touches_a_live_stage(tmp_path):
+    abandoned = _abandon_stage(tmp_path)
+    with ci._restore_stage(tmp_path) as (fd, active):
+        os.close(fd)
+        # The holder swept the abandoned stage when it took the lock.
+        assert not abandoned.exists()
+        assert ci.sweep_restore_stages(tmp_path) is False
+        assert ci.main(["sweep-stages", str(tmp_path)]) == 1
+        assert active.exists()
+    assert not active.parent.exists()
+
+
+def test_sweep_never_removes_a_staging_directory_that_replaced_the_one_it_locked(
+    tmp_path, monkeypatch
+):
+    """Between the sweep's open and its lock, a finishing restore removes the
+    staging directory and a new restore creates and locks a fresh one (still
+    empty: its stage is not made yet). The sweep's lock is then on the removed
+    directory, so it must re-check identity and leave the fresh, live one."""
+    import fcntl
+
+    _abandon_stage(tmp_path)
+    stage_dir = tmp_path / ".gpg-restore-credentials"
+    real_flock = fcntl.flock
+    held: list[int] = []
+
+    def flock(fd, op):
+        if not held:
+            stage_dir.rename(tmp_path / "removed-by-a-finishing-restore")
+            stage_dir.mkdir(mode=0o700)
+            live = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY)
+            real_flock(live, fcntl.LOCK_EX)
+            held.append(live)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(ci.fcntl, "flock", flock)
+    try:
+        assert ci.sweep_restore_stages(tmp_path) is False
+        assert stage_dir.is_dir()
+        assert os.stat(stage_dir).st_ino == os.fstat(held[0]).st_ino
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def test_sweep_does_not_follow_symlinks(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    leftover = _abandon_stage(elsewhere)
+    linked_stage = tmp_path / "a"
+    linked_stage.mkdir()
+    (linked_stage / ".gpg-restore-credentials").symlink_to(leftover.parent)
+    linked_dir = tmp_path / "b"
+    linked_dir.symlink_to(elsewhere)
+    assert ci.sweep_restore_stages(linked_stage) is False
+    assert ci.sweep_restore_stages(linked_dir) is False
+    assert leftover.exists()
+
+
+def test_sweep_leaves_a_staging_directory_that_is_not_private(tmp_path):
+    leftover = _abandon_stage(tmp_path)
+    leftover.parent.chmod(0o755)
+    assert ci.sweep_restore_stages(tmp_path) is False
+    assert leftover.exists()
+
+
+def test_sweep_stages_cli_sweeps_every_named_directory(tmp_path):
+    first, second, absent = tmp_path / "one", tmp_path / "two", tmp_path / "absent"
+    _abandon_stage(first)
+    _abandon_stage(second)
+    assert ci.main(["sweep-stages", str(first), str(second), str(absent)]) == 0
+    assert not (first / ".gpg-restore-credentials").exists()
+    assert not (second / ".gpg-restore-credentials").exists()
+
+
 def test_default_targets_match_backup_paths():
     """Guard: EVERY target's backup_rel matches scripts/backup.sh §8 naming.
 

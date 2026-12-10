@@ -1167,6 +1167,149 @@ def test_a_restore_killed_while_the_set_is_checked_leaves_no_decrypted_copy(tmp_
     _assert_no_plaintext_tar(fresh)
 
 
+_STAGE_MARK = "decrypted-plaintext-left-by-a-killed-decrypt"
+
+
+def _killed_decrypt_stub(bind: Path, match: str) -> None:
+    """python3 that, for a decrypt-backup whose destination matches `match`, leaves
+    a plaintext stage the way cred_integrity does and then dies by SIGKILL, so no
+    finally of its own runs. Every other python3 call is the real one."""
+    real = shutil.which("python3")
+    assert real
+    dated._make_stub(
+        bind / "python3",
+        "#!/usr/bin/env bash\n"
+        'if [ "${2:-}" = decrypt-backup ]; then\n'
+        f'  case "${{4:-}}" in {match})\n'
+        '    d="$(dirname -- "$4")/.gpg-restore-credentials"\n'
+        '    mkdir -p -- "$d" && chmod 0700 -- "$d"\n'
+        f"    (umask 077; printf '%s' '{_STAGE_MARK}' > \"$d/restore-killed$$.tmp\")\n"
+        "    kill -KILL $$ ;;\n"
+        "  esac\n"
+        "fi\n"
+        f'exec {real} "$@"\n',
+    )
+
+
+def _stage_dirs_under(root: Path) -> list[str]:
+    return (
+        sorted(str(p.relative_to(root)) for p in root.rglob(".gpg-restore-credentials"))
+        if root.exists()
+        else []
+    )
+
+
+@pytest.mark.parametrize(
+    "killed, match, sources, says",
+    [
+        ("card vault", "*/.payment_vault.tar.*", None, f"decrypting {ARCHIVE} failed"),
+        (
+            "credential in the creds stage",
+            "*/gh_hosts.yml",
+            ("creds/gh_hosts.yml.gpg", "creds/ssh/id_ed25519.gpg"),
+            "Creds: decrypt failed for gh_hosts.yml.gpg",
+        ),
+        (
+            "credential in a creds subdirectory",
+            "*/ssh/id_ed25519",
+            ("creds/gh_hosts.yml.gpg", "creds/ssh/id_ed25519.gpg"),
+            "Creds: decrypt failed for ssh/id_ed25519.gpg",
+        ),
+        ("secrets.env", "*/secrets.env", ("secrets/secrets.env.gpg",), "Secrets: decrypt failed"),
+        (
+            "memory file",
+            "*/memory/note.md",
+            ("memory/note.md.gpg",),
+            "memory decrypt failed: note.md.gpg",
+        ),
+    ],
+)
+def test_a_killed_decrypt_leaves_no_plaintext_stage(tmp_path, killed, match, sources, says):
+    """A decrypt child SIGKILLed (OOM, kill -9) mid-write leaves its stage in
+    <dir>/.gpg-restore-credentials; cred_integrity sweeps that only on the next
+    restore into the same dir. decrypt_file records every dir it decrypts into and
+    restore.sh's EXIT trap sweeps them, so no plaintext survives the run, inside
+    the creds stage or outside it. Each killed decrypt is the only one into its
+    dir, so no later decrypt in this run sweeps it on the way in."""
+    bind = _bind(tmp_path)
+    _killed_decrypt_stub(bind, match)
+    fresh = tmp_path / "fresh"
+    if sources is None:
+        src = _source_with_archive(tmp_path)
+    else:
+        src = tmp_path / "source"
+        (tmp_path / "x").write_text("x\n")
+        for rel in sources:
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            _gpg_encrypt(tmp_path / "x", src / rel, tmp_path / "srcgnupg")
+    r = _restore(fresh, src, bind)
+    # The stub really ran and the decrypt really failed.
+    assert says in r.stdout, r.stdout[-3000:]
+    assert _stage_dirs_under(fresh) == []
+    leaked = [
+        str(p) for p in fresh.rglob("*") if p.is_file() and _STAGE_MARK.encode() in p.read_bytes()
+    ]
+    assert leaked == []
+
+
+def test_a_killed_decrypt_into_a_symlinked_dir_leaves_no_plaintext_stage(tmp_path):
+    """The decrypt follows a destination dir that is a symlink and stages in the
+    dir it points to; the sweep opens what it is given without following a link.
+    decrypt_file records the resolved dir, so the stage there is still swept."""
+    bind = _bind(tmp_path)
+    _killed_decrypt_stub(bind, "*/memory/linked/note.md")
+    fresh = tmp_path / "fresh"
+    src = tmp_path / "source"
+    (src / "memory" / "linked").mkdir(parents=True)
+    (tmp_path / "x").write_text("x\n")
+    _gpg_encrypt(tmp_path / "x", src / "memory" / "linked" / "note.md.gpg", tmp_path / "srcgnupg")
+    project = str(fresh / "genesis").replace("/", "-")
+    memory = fresh / ".claude" / "projects" / project / "memory"
+    memory.mkdir(parents=True)
+    elsewhere = fresh / "elsewhere"
+    elsewhere.mkdir()
+    (memory / "linked").symlink_to(elsewhere)
+    r = _restore(fresh, src, bind)
+    assert "memory decrypt failed: linked/note.md.gpg" in r.stdout, r.stdout[-3000:]
+    assert (memory / "linked").is_symlink()
+    assert _stage_dirs_under(fresh) == []
+    assert "Stage sweep:" not in r.stdout
+
+
+def test_a_stage_the_sweep_cannot_clear_is_reported_and_left(tmp_path):
+    """A staging dir that is not private is refused by the decrypt and left alone by
+    the sweep; the EXIT trap says a stage may remain instead of staying silent."""
+    bind = _bind(tmp_path)
+    fresh = tmp_path / "fresh"
+    src = tmp_path / "source"
+    (src / "memory").mkdir(parents=True)
+    (tmp_path / "x").write_text("x\n")
+    _gpg_encrypt(tmp_path / "x", src / "memory" / "note.md.gpg", tmp_path / "srcgnupg")
+    project = str(fresh / "genesis").replace("/", "-")
+    stages = fresh / ".claude" / "projects" / project / "memory" / ".gpg-restore-credentials"
+    stages.mkdir(parents=True)
+    stages.chmod(0o755)
+    (stages / "restore-other.tmp").write_bytes(b"x")
+    r = _restore(fresh, src, bind)
+    assert "memory decrypt failed: note.md.gpg" in r.stdout, r.stdout[-3000:]
+    assert "Stage sweep: a decrypt stage may remain" in r.stdout, r.stdout[-3000:]
+    assert (stages / "restore-other.tmp").exists()
+
+
+def test_a_restore_that_decrypts_nothing_under_the_creds_stage_leaves_its_stages(tmp_path):
+    """The sweep is gated on this run decrypting there: a dry run decrypts nothing,
+    so a stage it finds (possibly another process's) is not its to touch."""
+    bind = _bind(tmp_path)
+    fresh = tmp_path / "fresh"
+    stages = fresh / ".genesis" / "restore-creds" / ".gpg-restore-credentials"
+    stages.mkdir(parents=True)
+    stages.chmod(0o700)
+    (stages / "restore-other.tmp").write_bytes(b"x")
+    r = _restore(fresh, _source_with_archive(tmp_path), bind, args=("--dry-run",))
+    assert "would stage the card vault" in r.stdout, r.stdout[-3000:]
+    assert (stages / "restore-other.tmp").exists()
+
+
 def test_an_earlier_staged_symlink_into_the_live_vault_is_moved_aside(tmp_path):
     """A staged copy that is a symlink into the live vault is moved aside, not
     reported as an overlap and not followed (class audit on #3211)."""
