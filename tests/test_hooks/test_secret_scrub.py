@@ -1193,10 +1193,18 @@ class TestQuotedKeyCredentials:
     def test_quoted_key_shapes_scale_linearly(self, unit):
         import time
 
-        def cost(n):
-            start = time.perf_counter()
-            s.scrub(unit * n)
-            return time.perf_counter() - start
+        def cost(n, runs=3):
+            # Best of three. The assertion is about the algorithm's growth, not
+            # the runner: in the 82k-test CI process one sample was measured at
+            # 2.5 s against 1.1 s locally, while the same unit scaled 2.00x per
+            # 2x input up to 8.3 MB on an idle machine. A stalled sample in
+            # either direction must not decide the verdict.
+            best = float("inf")
+            for _ in range(runs):
+                start = time.perf_counter()
+                s.scrub(unit * n)
+                best = min(best, time.perf_counter() - start)
+            return best
 
         small, large = cost(10000), cost(40000)
         assert large < 5.0

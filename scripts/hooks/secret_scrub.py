@@ -374,18 +374,38 @@ _BARE_LABEL_IS_PATTERN = re.compile(
 _LABEL_VALUE_RULES = (
     (_TOKEN_FLOOR_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+]*")),
     (_PASSWORD_FLOOR_PATTERN, re.compile(r"[^\s,;]*")),
+)
+_BARE_LABEL_VALUE_RULES = (
     (_BARE_LABEL_EXPLICIT_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
     (_BARE_LABEL_IS_PATTERN, re.compile(r"[A-Za-z0-9_\-\./+=]*")),
 )
+_ALL_LABEL_VALUE_RULES = _LABEL_VALUE_RULES + _BARE_LABEL_VALUE_RULES
+# Every bare arm needs one of these two words, so one cheap scan decides
+# whether the two sweeps can match at all. Without it the sweeps ran on every
+# text, including the large transcripts the exit capture filter scrubs on a
+# ten-second budget, where they are pure overhead: measured 8% of ``scrub`` on
+# a text that carries neither word.
+_BARE_LABEL_HINT = re.compile(r"secret|token", re.IGNORECASE)
 
 
 def _label_value_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
-    for pattern, run in _LABEL_VALUE_RULES:
+    if _BARE_LABEL_HINT.search(text) is not None:
+        rules = _ALL_LABEL_VALUE_RULES
+    else:
+        rules = _LABEL_VALUE_RULES
+    for pattern, run in rules:
         pos, run_start, run_end = 0, -1, -1
         while (m := pattern.search(text, pos)) is not None:
-            pos = m.start() + 1
             start, end = m.span("value")
+            # Resume at the VALUE, not one character after the label. A label
+            # starting inside this value is still seen, while the label and its
+            # separator are scanned once. Restarting at ``m.start() + 1``
+            # re-scanned them at every candidate, so a record of labels sharing
+            # one run was walked again from each start (the overlap Devin
+            # reported on #5417). The exact floor made that walk linear; this
+            # removes the wasted rescan as well.
+            pos = start
             if "quoted" in pattern.groupindex and m.group("quoted") is not None:
                 spans.append((start, end))
                 continue
