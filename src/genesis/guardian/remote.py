@@ -13,7 +13,8 @@ update, sync-gateway, redeploy, update-cc, update-node, test-approval, test-aler
 disk-status, host-profile, cc-tmp-apply, reharden-key, ping, provision-status,
 provision-grow-disk, provision-grow-memory, provision-disk-limits, provision-vzdump,
 provision-vzdump-status, storage-expand, grow-root,
-set-container-limits, sent-log, set-timezone.
+set-container-limits, sent-log, set-timezone, bundle-status, ram-status,
+canary-status.
 """
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ import asyncio
 import json
 import logging
 import re
+import sys
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from genesis.util.proc_kill import kill_process_group, reap_bounded
@@ -341,6 +345,20 @@ class GuardianRemote:
         ok, out = await self._ssh_command("bundle-status", timeout=_STATUS_TIMEOUT)
         return self._as_json(ok, out, "bundle-status")
 
+    async def canary_status(self) -> dict:
+        """Read-only: the recovery brain's CC auth canary and the guardian's deployed_at.
+
+        Returns the gateway's JSON (``canary`` is the last result or None when it
+        never ran; ``guardian_deployed_at`` is None when unknown). Never runs the
+        canary. A gateway older than the verb answers its unknown-verb default,
+        which is reported as ``predates canary-status``.
+        """
+        ok, out = await self._ssh_command("canary-status", timeout=_STATUS_TIMEOUT)
+        if not ok and _gateway_denied(out):
+            return {"ok": False, "action": "canary-status",
+                    "error": "gateway predates canary-status (redeploy the guardian)"}
+        return self._as_json(ok, out, "canary-status")
+
     async def ram_status(self) -> dict:
         """Read-only RAM view (E-rest PR-E1) — what the guardian's out-of-band
         RAM alert sees: container cgroup + host-VM axes and the worst-of tier.
@@ -500,3 +518,119 @@ class GuardianRemote:
             f"set-container-limits {mem_tok} {cpu_tok}", timeout=_SET_LIMITS_TIMEOUT,
         )
         return self._as_json(ok, out, "set-container-limits")
+
+
+def _gateway_denied(output: str) -> bool:
+    """True only for the gateway's own unknown-verb answer, never for an ssh
+    error (``Permission denied (publickey)``), which reaches the caller too."""
+    try:
+        return json.loads(output).get("error") == "denied"
+    except (ValueError, AttributeError):
+        return False
+
+
+# The changes that can break CC auth, as the canary-status verb reports them.
+_CANARY_CHANGES = ("guardian_deployed_at", "cc_binary_changed_at", "cc_token_changed_at")
+
+
+def canary_freshness(payload: dict) -> str:
+    """``yes`` when the canary last ran at or after every reported change (the
+    guardian deploy, the CC binary it ran, the token), ``no`` when any change is
+    newer, the synced token present at its run has since been removed, or its
+    recorded binary path now reaches a different file, ``unknown`` when the
+    run time, the deploy time or the CC binary's time is missing: a binary the
+    canary did not record (a result from before it recorded one) or that has
+    since vanished, or a deploy_state.json read torn by a deploy in progress, is
+    never read as "unchanged". Only the token time may be absent (an install with
+    no synced token file is normal), and then it is skipped."""
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return "unknown"
+    canary = payload.get("canary")
+    try:
+        last = datetime.fromisoformat(canary.get("last_run_at") if isinstance(canary, dict) else None)
+        changes = [datetime.fromisoformat(v) for k in _CANARY_CHANGES if isinstance(v := payload.get(k), str)]
+        if any(last < c for c in changes):
+            return "no"
+        # A removed file leaves no ctime to compare, so removal is its own change.
+        if canary.get("cc_token_present") is True and payload.get("cc_token_present") is False:
+            return "no"
+        # The recorded path now reaches a different file (a symlinked directory in
+        # it repointed, or a version directory swapped): no ctime it walks moves.
+        ran, now = canary.get("cc_binary_id"), payload.get("cc_binary_id")
+        if isinstance(ran, list) and isinstance(now, list) and ran != now:
+            return "no"
+        required = ("guardian_deployed_at", "cc_binary_changed_at")
+        return "yes" if all(isinstance(payload.get(k), str) for k in required) else "unknown"
+    except (TypeError, ValueError):
+        return "unknown"
+
+
+def canary_verified(payload: dict) -> str:
+    """``yes`` only when the result is fresh AND the run passed; ``no`` when the
+    last run failed (fresh or not: nothing verified it), or it is stale;
+    ``unknown`` when freshness cannot be told of a run that passed."""
+    canary = payload.get("canary") if isinstance(payload, dict) else None
+    if isinstance(canary, dict) and payload.get("ok") is True and canary.get("ok") is False:
+        return "no"
+    fresh = canary_freshness(payload)
+    if fresh != "yes":
+        return "no" if fresh == "no" else "unknown"
+    return "yes" if payload["canary"].get("ok") is True else "no"
+
+
+# The read-only verbs the CLI exposes: what a session needs to verify a deploy.
+_CLI_VERBS = {"canary-status": "canary_status", "status": "status", "version": "version"}
+_REMOTE_CONFIG = Path.home() / ".genesis" / "guardian_remote.yaml"
+_DEFAULT_KEY = "~/.ssh/genesis_guardian_ed25519"
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    config_path: Path | None = None,
+    remote_factory: Callable[[str, str, str], object] | None = None,
+) -> int:
+    """``python -m genesis.guardian.remote canary-status|status|version``: print the
+    gateway's JSON for one read-only verb (canary-status adds ``fresh:`` and
+    ``verified:`` lines). Exit 0 when the gateway answered, 1 with no usable host
+    link or when the call failed (``ok: false``, unreachable), 2 on usage."""
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1 or argv[0] not in _CLI_VERBS:
+        print(f"usage: python -m genesis.guardian.remote {{{'|'.join(_CLI_VERBS)}}}", file=sys.stderr)
+        return 2
+    path = config_path or _REMOTE_CONFIG
+    try:
+        import yaml
+
+        config = yaml.safe_load(path.read_text()) or {}
+    except FileNotFoundError:
+        print(f"no host link configured ({path.name} absent)", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 — any unreadable config is "no host link"
+        print(f"cannot read {path.name}: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    host_ip, host_user = config.get("host_ip"), config.get("host_user")
+    if not host_ip or not host_user:
+        print(f"{path.name} lacks host_ip/host_user", file=sys.stderr)
+        return 1
+    # Both go into ssh's argv as "user@ip": a leading "-" would be read as an option.
+    if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._:-]+", v) and not v.startswith("-")
+               for v in (host_ip, host_user)):
+        print(f"{path.name} has an invalid host_ip/host_user", file=sys.stderr)
+        return 1
+    factory = remote_factory or (lambda ip, user, key: GuardianRemote(host_ip=ip, host_user=user, key_path=key))
+    remote = factory(host_ip, host_user, config.get("ssh_key") or _DEFAULT_KEY)
+    payload = asyncio.run(getattr(remote, _CLI_VERBS[argv[0]])())
+    print(json.dumps(payload, indent=2))
+    if argv[0] == "canary-status":
+        print(f"fresh: {canary_freshness(payload)}")
+        print(f"verified: {canary_verified(payload)}")
+    # ok:false, unreachable, or a reply the client could not parse ("raw"/"error").
+    failed = (not isinstance(payload, dict) or payload.get("ok") is False
+              or "unreachable" in (payload.get("current_state"), payload.get("cc_version"))
+              or "raw" in payload or "error" in payload)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

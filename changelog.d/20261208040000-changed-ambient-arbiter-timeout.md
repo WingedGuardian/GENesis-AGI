@@ -1,0 +1,1 @@
+- **The ambient drift arbiter waits up to 300 s instead of 90 s.** Its limit only guards against a hung Claude process. Successful runs on a live install took 14-66 s, and 4 of about 80 runs hit the old 90 s limit, each raising a CRITICAL call-site alert until the next run. The verdict is shadow-logged, so a slower answer adds no user-facing delay.

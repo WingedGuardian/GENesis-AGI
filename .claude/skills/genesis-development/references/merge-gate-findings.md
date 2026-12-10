@@ -259,6 +259,22 @@
    is written last, after every check and a strict re-read. Any other extra text
    is refused.
 
+   **Tabulate them with `scripts/merge_receipts.py --since <date>`** (add
+   `--repo <owner/name> --rounds` for each PR's review-round count, `--json` for
+   the rows). It reads the raw message, not git's lenient trailer reader, and
+   puts each first-parent merge in one class: a receipt exactly as the gate
+   writes it, in the `Squashed-From` paragraph (a verdict named in
+   `Gate-incomplete` reads `unknown`); a malformed one (a value off its grammar,
+   a repeated or miscased key, a folded line, a missing key, a verdict its rows
+   contradict, or `Gate-*` lines with no `Squashed-From`, which is receipt-shaped
+   text from a PR body); a merge that used the gate's body file but has no
+   receipt; and a merge with no gate record. The third class means the merge ran without this
+   gate: an owner's `!` command (hooks never see it), a merge outside any session,
+   or an install whose hook copy predates the receipt. Over the first 27 merges
+   after the receipt shipped, 9 of the 12 in that class came from an install that
+   had not yet pulled it, 1 was an owner `!` merge, and 2 had no session on either
+   install (measured 2026-12-06).
+
 ## Scheduled-review inventory
 
   Why an inventory and not a diagnosis: the previous shape picked one cause per kind and

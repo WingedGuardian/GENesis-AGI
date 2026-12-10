@@ -120,10 +120,16 @@ HOOK_SURFACE_FILES = frozenset(
         # The issue premise gate: an Action script that hooks/issue_premise_gate.py
         # imports, so its rule decides a block.
         "scripts/premise_gate.py",
+        # The required-label rule and its file: the same hook imports the rule and
+        # reads the file, so a change to either changes what it blocks.
+        "scripts/issue_labels.py",
+        "config/issue_labels.yaml",
         # The delivery marker's parser and selection: the --check-pr delivery row
         # imports them, so a change to either changes what that row reports.
         "scripts/delivery_marker.py",
         ".claude/settings.json",
+        ".codex/config.toml",
+        "scripts/codex_shared_guards.py",
         "scripts/behavioral_linter.py",
         "scripts/check_stale_pending.py",
         "scripts/content_safety_hook.py",

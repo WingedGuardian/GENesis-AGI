@@ -1,0 +1,6 @@
+# The shadow ruling judge (memory spec 3a): verdicts on captured owner answers.
+# off    - the worker does nothing
+# shadow - verdicts are stored in ruling_verdicts; nothing reads them as rulings
+# Override in ~/.genesis/config/ruling_judge.local.yaml. The kill switch
+# GENESIS_RULING_JUDGE_DISABLED=1 also stops the Stop hook from spawning it.
+mode: shadow

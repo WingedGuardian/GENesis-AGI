@@ -90,7 +90,7 @@ def test_the_label_is_created_first_and_an_existing_one_is_no_failure(tmp_path, 
     # exists, gh refuses the create and the issue is still opened.
     gh = FakeGh(label_exists=label_exists)
     assert _file(tmp_path, gh) == "opened an issue"
-    assert [a[:3] for a in gh.label_creates] == [["label", "create", "premises-missing"]]
+    assert [a[2] for a in gh.label_creates] == ["premises-missing", *gi.AXIS_LABELS]
     assert gh.writes[0][:2] == ["issue", "create"]
 
 
@@ -279,3 +279,18 @@ def test_the_issue_job_does_not_install_or_run_the_tests():
     run = "\n".join(s.get("run", "") for s in _jobs()["file-issue"]["steps"])
     assert "gate_corpus_issue.py" in run
     assert "pip" not in run and "pytest" not in run and "mutation_sweep" not in run
+
+
+def test_the_issue_carries_one_label_per_required_axis(tmp_path):
+    """premise-gate never runs on this workflow's own issue, so the axis labels
+    come with the create, and they are exactly one valid value per axis."""
+    sys.path.insert(0, str(_REPO / "scripts"))
+    import issue_labels  # noqa: PLC0415
+
+    axes = issue_labels.load()
+    assert issue_labels.gaps(gi.AXIS_LABELS, axes) == {}
+    gh = FakeGh()
+    _file(tmp_path, gh)
+    argv = gh.writes[0]
+    got = [argv[i + 1] for i, a in enumerate(argv) if a == "--label"]
+    assert got == ["premises-missing", *gi.AXIS_LABELS]

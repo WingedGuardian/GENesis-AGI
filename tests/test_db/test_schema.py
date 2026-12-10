@@ -107,6 +107,12 @@ async def test_all_tables_exist(db):
 async def test_no_unexpected_tables(db):
     tables = await _get_tables(db)
     known = set(EXPECTED_TABLES) | {
+        "ego_cycle_search_keys",
+        "ego_cycle_fts",
+        "ego_cycle_fts_data",
+        "ego_cycle_fts_idx",
+        "ego_cycle_fts_docsize",
+        "ego_cycle_fts_config",
         "memory_fts",
         "memory_fts_data",
         "memory_fts_idx",
@@ -151,6 +157,7 @@ async def test_no_unexpected_tables(db):
         "user_contacts",
         "ego_directives",
         "ruling_candidates",
+        "ruling_verdicts",
         "tool_call_outcomes",
         "user_jobs",
         "user_job_runs",

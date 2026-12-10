@@ -30,19 +30,20 @@ _POLL_INTERVAL_S = 5
 _RECOVERY_EVERY_N_POLLS = max(1, 60 // _POLL_INTERVAL_S)
 
 
-async def _recover_stale_claims(db) -> None:
-    """Reset items stuck in 'claimed' (claimed but never dispatched) back to pending.
+async def _recover_stale_claims(db, held: dict[str, str] | None = None) -> None:
+    """Settle items stuck in 'claimed': linked to their session if one started,
+    otherwise back to pending (dsq.recover_stale_claims).
 
     Items in 'dispatched' status are intentionally excluded — they track a running
-    session in cc_sessions. Because 'claimed' is a sub-second transient between
-    claim_next() and mark_dispatched(), this is safe to run repeatedly on a live
-    server: it only frees a claim orphaned by a crash mid-dispatch, never an
-    in-flight session. Best-effort — a failure here must not kill the poll loop.
+    session in cc_sessions. 'claimed' is a sub-second transient between
+    claim_next() and mark_dispatched(), except for a started claim whose
+    dispatched write failed: the poller holds those (*held*), and they are
+    skipped. Best-effort — a failure here must not kill the poll loop.
     """
     from genesis.db.crud import direct_session_queue as dsq
 
     try:
-        recovered = await dsq.recover_stale_claims(db)
+        recovered = await dsq.recover_stale_claims(db, exclude_ids=frozenset(held or ()))
         if recovered:
             logger.info("Recovered %d stale direct session queue claims", recovered)
     except Exception:
@@ -86,6 +87,32 @@ def request_from_payload(payload: dict):
     )
 
 
+async def _record_dispatch(db, queue_id: str, session_id: str, held: dict[str, str]) -> bool:
+    """Mark a started session's queue row dispatched; True once it is written.
+
+    The session is already running, so a failed write must never mark the row
+    failed, or leave it for stale-claim recovery to re-pend: either would let it
+    run a second time. It is held instead and retried on every poll; a held row
+    stays 'claimed', which a rate-limit park also counts as a live retry.
+    """
+    from genesis.db.crud import direct_session_queue as dsq
+
+    try:
+        await dsq.mark_dispatched(db, queue_id, session_id)
+    except Exception:
+        held[queue_id] = session_id
+        logger.error(
+            "Could not record direct session %s as dispatched (%s); its session "
+            "is running, retrying the write next poll",
+            queue_id,
+            session_id,
+            exc_info=True,
+        )
+        return False
+    held.pop(queue_id, None)
+    return True
+
+
 async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
     """Poll direct_session_queue for pending items, dispatch to runner."""
     from genesis.db.crud import direct_session_queue as dsq
@@ -93,17 +120,25 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
     # Crash recovery on boot: reset claims orphaned before a crash/restart.
     await _recover_stale_claims(db)
 
+    # Claims whose session started but whose dispatched write failed (queue id
+    # -> session id), retried each poll. Across a restart, recovery finds the
+    # session through the queue id spawn wrote on its row, and links the claim
+    # to it instead of re-pending it.
+    held: dict[str, str] = {}
     poll_count = 0
     while True:
         try:
             await asyncio.sleep(_POLL_INTERVAL_S)
+
+            for queue_id, session_id in list(held.items()):
+                await _record_dispatch(db, queue_id, session_id, held)
 
             # Periodic re-run so a claim younger than the 120s floor at a fast
             # restart doesn't stay stuck. Runs BEFORE the capacity check so a
             # saturated runner can't starve recovery.
             poll_count += 1
             if poll_count % _RECOVERY_EVERY_N_POLLS == 0:
-                await _recover_stale_claims(db)
+                await _recover_stale_claims(db, held)
 
             # Don't over-claim: if runner is at capacity, wait for a slot.
             # spawn() returns immediately but sessions queue behind the
@@ -119,14 +154,7 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
             try:
                 payload = json.loads(row["payload_json"])
                 request = request_from_payload(payload)
-                session_id = await runner.spawn(request)
-                await dsq.mark_dispatched(db, queue_id, session_id)
-                logger.info(
-                    "Dispatched direct session %s → %s (profile=%s)",
-                    queue_id,
-                    session_id,
-                    request.profile,
-                )
+                session_id = await runner.spawn(request, queue_id=queue_id)
             except Exception as exc:
                 await dsq.mark_failed(db, queue_id, str(exc))
                 logger.error(
@@ -135,11 +163,95 @@ async def _direct_session_poll(runner: DirectSessionRunner, db) -> None:
                     exc,
                     exc_info=True,
                 )
+                continue
+            if await _record_dispatch(db, queue_id, session_id, held):
+                logger.info(
+                    "Dispatched direct session %s → %s (profile=%s)",
+                    queue_id,
+                    session_id,
+                    request.profile,
+                )
 
         except asyncio.CancelledError:
             break
         except Exception:
             logger.error("Direct session poll loop error", exc_info=True)
+
+
+# A session completed less than this long ago whose result never went out is
+# sent at startup; older results are left to the transcript and dashboard.
+_RESEND_LOOKBACK_S = 24 * 3600
+# The outreach pipeline is wired later in startup than this module, and the
+# Telegram channel later still (the host registers it after bootstrap); a send
+# before then is dropped, not retried. The re-send waits for the channel,
+# checking every _RESEND_POLL_S, for at most _RESEND_WAIT_S.
+_RESEND_POLL_S = 10.0
+_RESEND_WAIT_S = 1800.0
+
+
+def _telegram_ready(rt) -> bool:
+    pipeline = getattr(rt, "_outreach_pipeline", None)
+    try:
+        return pipeline is not None and bool(pipeline.channel_configured("telegram"))
+    except Exception:
+        return False
+
+
+async def _resend_cut_off_results(runner: DirectSessionRunner, db) -> None:
+    """Send the results a restart cut off mid-delivery (once, after startup).
+
+    A restart during a finished session's result send leaves the session
+    completed with nothing delivered, and nothing else retries it: re-running
+    the work could repeat it, so the stored result is sent instead. Only RESULT
+    mode sessions that came through the queue are covered (the payload is the
+    original request); one still running in this process is skipped.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from genesis.cc.types import DeliveryMode
+    from genesis.db.crud import direct_session_queue as dsq
+
+    try:
+        rt = getattr(runner, "_rt", None)
+        waited = 0.0
+        while not _telegram_ready(rt):
+            if waited >= _RESEND_WAIT_S:
+                if getattr(rt, "_outreach_pipeline", None) is None:
+                    logger.warning("Cut-off results not re-sent: no outreach pipeline after startup")
+                    return
+                # No Telegram channel: a result whose origin is unaddressable goes
+                # to the default surface; one addressed to a Telegram chat is
+                # dropped, and a later restart within the lookback tries again.
+                break
+            await asyncio.sleep(_RESEND_POLL_S)
+            waited += _RESEND_POLL_S
+        since = (datetime.now(UTC) - timedelta(seconds=_RESEND_LOOKBACK_S)).isoformat()
+        # Live ids first: a session that has left the set has finished its
+        # delivery writes, so the query below already excludes a result it sent.
+        live = runner.active_session_ids()
+        # A restart can cut off a session whose dispatched write had failed; its
+        # claim is linked here, since the poller's recovery may not have run yet.
+        await dsq.link_started_claims(db)
+        rows = await dsq.list_unsent_results(db, since=since)
+        sent = 0
+        for row in rows:
+            if row["id"] in live:
+                continue
+            try:
+                request = request_from_payload(json.loads(row["payload_json"]))
+            except Exception:
+                logger.warning("Unsent result %s: unreadable payload", row["id"], exc_info=True)
+                continue
+            if request.delivery_mode != DeliveryMode.RESULT:
+                continue
+            await runner.redeliver_result(request, row["id"], row)
+            sent += 1
+        if sent:
+            logger.warning("Re-sent %d result(s) a restart had cut off", sent)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.error("Re-sending cut-off results failed", exc_info=True)
 
 
 async def init(rt: GenesisRuntime) -> None:
@@ -197,6 +309,11 @@ async def init(rt: GenesisRuntime) -> None:
         rt._direct_session_poll = tracked_task(
             _direct_session_poll(runner, rt._db),
             name="direct-session-poll",
+        )
+
+        rt._direct_session_resend = tracked_task(
+            _resend_cut_off_results(runner, rt._db),
+            name="direct-session-resend",
         )
 
         logger.info("Direct session spawner initialized (with queue poll loop)")

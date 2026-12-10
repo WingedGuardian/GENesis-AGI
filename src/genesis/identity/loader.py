@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from genesis.identity.paths import SEPARATOR, STRUCTURE_LINE, read_identity, split_blocks
+from genesis.identity.paths import SEPARATOR, STRUCTURE_LINE, read_identity, sources, split_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +128,8 @@ class IdentityLoader:
 
     Expected files: SOUL.md (who Genesis is), USER.md (user profile),
     STEERING.md (hard behavioural constraints set by user).
-    Files are read once and cached. Call reload() to clear cache.
+    Text is cached while the resolver's sources and file metadata stay stable.
+    Call reload() to clear the cache explicitly.
     """
 
     def __init__(
@@ -136,7 +137,7 @@ class IdentityLoader:
         identity_dir: Path = _DEFAULT_DIR,
     ) -> None:
         self._dir = identity_dir
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, tuple[tuple, str]] = {}
 
     def soul(self) -> str:
         return self._load("SOUL.md")
@@ -470,7 +471,8 @@ class IdentityLoader:
             for _attempt in range(_APPEND_ATTEMPTS):
                 # First, so the resolver read below never opens a symlink or a FIFO.
                 _read_regular_file(path)
-                if _rule_key(safe_rule) in _in_force_keys(read_identity("STEERING.md", self._dir) or ""):
+                current = read_identity("STEERING.md", self._dir, strict=True)
+                if _rule_key(safe_rule) in _in_force_keys(current or ""):
                     if wrote:  # the file that replaced ours already carries this rule
                         break
                     logger.debug("Steering rule already in force (key %s)", _rule_tag(safe_rule))
@@ -492,16 +494,32 @@ class IdentityLoader:
         self._cache.clear()
 
     def _load(self, filename: str) -> str:
-        if filename in self._cache:
-            return self._cache[filename]
+        signature = self._source_signature(filename)
+        cached = self._cache.get(filename)
+        if signature is not None and cached is not None and cached[0] == signature:
+            return cached[1]
+        self._cache.pop(filename, None)
         text = read_identity(filename, self._dir)
         if text is None:
             logger.debug("Identity file not found: %s", self._dir / filename)
-            self._cache[filename] = ""
-            return ""
-        text = text.strip()
-        self._cache[filename] = text
+        text = (text or "").strip()
+        if signature is not None and signature == self._source_signature(filename):
+            self._cache[filename] = (signature, text)
         return text
+
+    def _source_signature(self, filename: str) -> tuple | None:
+        """Fingerprint source selection and file versions without reading text."""
+        try:
+            signature = []
+            paths = [self._dir, *sources(filename, self._dir)]
+            for path in paths:
+                st = path.stat()
+                signature.append(
+                    (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                )
+        except OSError:
+            return None
+        return tuple(signature)
 
 
 def _rule_key(rule: str) -> str:

@@ -1,1 +1,0 @@
-- A SessionEnd hook takes the done-marker's "✓ " off a `/resume` session title when you come back to the session and type in it; the ✓ comes off when that session exits. Nothing marks sessions yet: the morning sweep that adds the ✓ follows separately.

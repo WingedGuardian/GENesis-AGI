@@ -1,1 +1,0 @@
-- A verification recorded through the `pr_verification_close` MCP tool after a resume or `/clear` no longer names the conversation from before. It names the live conversation when the caller passes its own `session_id` (the skill tells Claude Code validators to pass `$CLAUDE_CODE_SESSION_ID` read from Bash), and otherwise no session.

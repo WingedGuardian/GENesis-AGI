@@ -29,9 +29,9 @@
 #                                when only one host exists on the NAS)
 #
 # Behavior:
-#   - Skips destinations that already exist AND are newer than the backup
-#     (avoid clobbering live data). Override with --force. Database-only recovery
-#     may replace a currently quarantined DB regardless of its meaningless mtime.
+#   - Keeps existing SQLite, memory, eval and config overlay destinations.
+#     Use --force to replace them. Database-only recovery may replace a
+#     quarantined database after verifying the staged replacement.
 #   - Reads both encrypted (*.gpg) and legacy plaintext forms for backward
 #     compatibility with backups predating the encryption hardening.
 #   - Writes ~/.genesis/restore_status.json on every run (success or failure).
@@ -796,9 +796,8 @@ fi
 # N5: a restore that finds NO payloads at all (empty/wrong BACKUP_DIR, no
 # off-site) used to log "no payload" per section and exit 0 "success" having
 # restored nothing — dangerous for an unattended DR run pointed at the wrong
-# place. Fail loudly up front instead. (A backup that IS present but whose
-# destinations are all newer legitimately no-ops later — that's found-but-
-# skipped, not this empty case, so it still succeeds.)
+# place. Fail loudly up front instead. A backup that is present with existing
+# destinations can be skipped later because those copies are being preserved.
 # Any-file (not just *.gpg): §4/§4b restore memory/eval with `find -type f`, so a
 # legacy plaintext memory file (arbitrary extension) IS restorable and must count
 # here — matching what the sections actually accept, or the guard false-fails a
@@ -892,7 +891,7 @@ PY
         case "$_QUARANTINE_CHECK_RC" in
             0)
                 _RECOVERING_QUARANTINED_DB=true
-                log "SQLite: live database is quarantined; verified recovery may replace it regardless of mtime"
+                log "SQLite: live database is quarantined; verified recovery may replace it"
                 ;;
             1) ;;
             *)
@@ -900,9 +899,9 @@ PY
                 ;;
         esac
     fi
-    if [ -f "$DB_FILE" ] && [ "$DB_FILE" -nt "$src" ] \
+    if { [ -e "$DB_FILE" ] || [ -L "$DB_FILE" ]; } \
         && ! $FORCE && ! $_RECOVERING_QUARANTINED_DB; then
-        log "SQLite: destination is newer than backup — skipping (use --force to override)"
+        log "SQLite: existing destination kept (use --force to replace)"
     else
         if $DRY_RUN; then
             log "SQLite: would restore from $src → $DB_FILE"
@@ -1472,7 +1471,8 @@ if [ -d "$BACKUP_DIR/memory" ]; then
         rel="${src#$BACKUP_DIR/memory/}"
         dst_rel="${rel%.gpg}"
         dst="$MEMORY_DIR/$dst_rel"
-        if [ -f "$dst" ] && [ "$dst" -nt "$src" ] && ! $FORCE; then
+        if { [ -e "$dst" ] || [ -L "$dst" ]; } && ! $FORCE; then
+            log "Memory: existing $dst_rel kept (use --force to replace)"
             continue
         fi
         if $DRY_RUN; then
@@ -1502,7 +1502,8 @@ if [ -d "$BACKUP_DIR/eval" ]; then
         rel="${src#"$BACKUP_DIR"/eval/}"
         dst_rel="${rel%.gpg}"
         dst="$_EVAL_TARGET/$dst_rel"
-        if [ -f "$dst" ] && [ "$dst" -nt "$src" ] && ! $FORCE; then
+        if { [ -e "$dst" ] || [ -L "$dst" ]; } && ! $FORCE; then
+            log "Eval: existing $dst_rel kept (use --force to replace)"
             continue
         fi
         if $DRY_RUN; then
@@ -1596,7 +1597,7 @@ fi
 # ~/.genesis/config (backup §6g): the settings overlays and the other files this
 # install set for itself. Copies are flat, `__` standing for `/`. Every decoded
 # segment is checked, and no parent on the way may be a symlink, so a payload name
-# can never write outside the directory. A newer local file is kept unless --force.
+# can never write outside the directory. Existing local files are kept unless --force.
 log "--- User config ---"
 if [ -d "$BACKUP_DIR/user_config" ]; then
     _UCFG_TARGET="$HOME/.genesis/config"
@@ -1910,7 +1911,8 @@ if [ -d "$BACKUP_DIR/config_overrides" ]; then
         name=$(basename "$src")
         dst="$GENESIS_DIR/config/$name"
 
-        if [ -f "$dst" ] && [ "$dst" -nt "$src" ] && ! $FORCE; then
+        if { [ -e "$dst" ] || [ -L "$dst" ]; } && ! $FORCE; then
+            log "Overlay: existing $name kept (use --force to replace)"
             continue
         fi
         if $DRY_RUN; then

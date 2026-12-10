@@ -59,7 +59,8 @@ DRAFT="$(mktemp -d)"                       # per-invocation, never a shared path
 # its own, so the relative path below resolves to nothing there.
 .venv/bin/python scripts/file_tracker_issue.py \
   --title-file "$DRAFT/title.txt" --body-file "$DRAFT/body.md" \
-  --area area:memory --difficulty "help wanted" --dry-run   # drop --dry-run to post
+  --kind kind:gap --area area:memory --source source:session \
+  --priority priority:normal --difficulty "help wanted" --dry-run   # drop --dry-run to post
 # KEEP $DRAFT until the real filing reaches a known outcome — see below
 # rm -f "$DRAFT"/*.txt "$DRAFT"/*.md && rmdir "$DRAFT"
 ```
@@ -85,14 +86,19 @@ live in code with `tests/test_scripts/test_file_tracker_issue.py` pinning each o
   `is:` / `label:` inside a title as query syntax. The script compares normalized
   titles over structured output, and REFUSES if the lookup fails — a failed lookup
   is not evidence of no duplicate.
-- **Validates both labels against the real sets.** `area:docs` and `area:infra` do
+- **Validates the labels against the real sets.** One each of `--kind`,
+  `--area`, `--source` and `--priority` from `config/issue_labels.yaml` (the rule
+  every filing path shares; see `.claude/docs/premise-check.md`, "Every issue
+  carries four labels"), plus a difficulty label. `area:docs` and `area:infra` do
   not exist; a nonexistent mandatory label makes `gh issue create` fail. Use
-  `area:other` when nothing fits.
+  `area:tooling` for hooks, gates, CI and review machinery, and `area:other` only
+  when nothing fits.
 - **Records validator provenance.** Pass `--validation-pr N --validation-client
   codex` or use `claude-code` for a Claude Code validator. The draft is checked
   as written; the filer then adds the attribution just before the first section
-  heading and the `source:validation` label. After filing, verify the posted
-  body and area, difficulty and source labels.
+  heading, and the filing's source is `source:validation` (omit `--source`).
+  After filing, verify the posted body and kind, area, source, priority and
+  difficulty labels.
 
 **A raw `gh issue create` gets a near-match note right after it files.** The advisory
 hook `scripts/hooks/issue_dup_advisory.py` reads the new issue's URL from the command's
@@ -119,7 +125,11 @@ in full passes, and the server label still applies afterwards. The same hook ref
 with fewer than 200 characters of prose before its first section heading: an issue opens with a
 plain-words summary, and the premise answers support it (`premise-check.md`, "An issue
 opens with a summary"). It also refuses a body without a `## What happens` and an
-`## Expected` section, each with prose under it. `scripts/file_tracker_issue.py` applies the same checks itself,
+`## Expected` section, each with prose under it. And it refuses a create whose `-l`
+labels do not carry exactly one `kind:`, `area:`, `source:` and `priority:` label from
+`config/issue_labels.yaml` (it reads the labels even when it cannot read the body), e.g.
+`-l kind:gap -l area:memory -l source:session -l priority:normal`
+(`premise-check.md`, "Every issue carries four labels"). `scripts/file_tracker_issue.py` applies the same checks itself,
 since it calls gh from Python where the hook cannot see it: after its privacy scan and
 before any network call, it refuses such a body with exit `2`, nothing posted.
 

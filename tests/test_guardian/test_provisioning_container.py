@@ -8,6 +8,8 @@ is shown to the user; APPROVE dispatches the correct host verb.
 
 from __future__ import annotations
 
+import pytest
+
 import genesis.guardian.provisioning.container as container_mod
 from genesis.guardian.provisioning.container import (
     _poll_vzdump,
@@ -86,6 +88,21 @@ async def test_capacity_read_failure_short_circuits():
     res = await coordinate_grow_disk(remote, ask, disk="scsi1", add_gib=32)
     assert res["stage"] == "no_capacity"
     assert called["asked"] is False  # never even asked
+    assert remote.grow_disk_args is None
+
+
+@pytest.mark.parametrize("disk", ["![" * 1000, "scsi1\n", None, 1, ["scsi1"]])
+async def test_invalid_disk_is_refused_before_anything_is_asked(disk):
+    remote = FakeRemote(_status_ok())
+    called = {"asked": False}
+
+    async def ask(text):
+        called["asked"] = True
+        return "APPROVE"
+
+    res = await coordinate_grow_disk(remote, ask, disk=disk, add_gib=32)
+    assert res["ok"] is False and res["stage"] == "refused"
+    assert called["asked"] is False  # the name never reaches the proposal text
     assert remote.grow_disk_args is None
 
 

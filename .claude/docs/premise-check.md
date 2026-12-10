@@ -133,6 +133,24 @@ is judged. The gate judges only a create bound for the configured public repo,
 and passes everything else.
 Dispatched sessions are never blocked.
 
+**Every issue carries four labels.** Exactly one each of `kind:`, `area:`,
+`source:` and `priority:`, from `config/issue_labels.yaml` (one file names the
+axes and their values; other labels stay free). The same pre-filing hook refuses a
+`gh issue create` whose `-l` labels miss an axis, carry two values on one, or use a
+value the file does not list, and names the allowed values; it reads the labels
+even when it cannot read the body. `scripts/file_tracker_issue.py` takes them as
+`--kind`, `--area`, `--source` and `--priority` (a validator filing is
+`source:validation`). The server label job adds what it can derive, on an empty
+axis only: `kind:defect` for a bug report (the bug form also applies it), and
+`source:contributor` for an outside author. Whatever is still missing gets
+`labels-missing` until a hand fix completes it; issues opened before the rule are
+not labelled. A typical session filing: `-l kind:gap -l area:memory
+-l source:session -l priority:normal`. `area:tooling` covers the development
+machinery (hooks, gates, CI, review and merge, dev scripts); `area:other` is for
+work that truly has no single domain. If gh says a label was not found, run
+`python3 scripts/sync_issue_labels.py` once: it creates the missing labels and
+never edits an existing one.
+
 **A bug report filed before the switch answered different questions.** Its
 question is whether the bug is real, not how to build a change, so an issue
 labelled `bug` and created before `FORM_EPOCH` carries a `## Verification`

@@ -27,7 +27,7 @@ from genesis.db.crud.session_charters import MAX_LEDGER_TEXT_CHARS
 from genesis.session_awareness.headless import HEADLESS_JUDGE_MODEL
 
 EXTRACTOR_MODEL = HEADLESS_JUDGE_MODEL  # the CC ``haiku`` alias (see headless.py)
-EXTRACTOR_TIMEOUT_S = 120.0  # arbiter is 90s at ~300ch candidates; this prompt is ~24k ch
+EXTRACTOR_TIMEOUT_S = 120.0  # this prompt is ~24k ch (the arbiter, ~300ch candidates, has its own)
 # Bumped with the prompt: proposals carry their version, so a change in what
 # the extractor was ASKED for stays distinguishable in the shadow store rather
 # than silently mixing two populations in one precision number.
