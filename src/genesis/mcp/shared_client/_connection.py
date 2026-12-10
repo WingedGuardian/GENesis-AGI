@@ -15,6 +15,8 @@ from mcp.shared.inbound import NAME_BEARING_METHODS, encode_header_value
 from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR
 
+from genesis.mcp.shared_paths import SharedPathError, forwarder_url, prepare_params
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,6 +87,7 @@ class _Negotiation:
 class RemotePeer:
     def __init__(self, group, settings, header_factory):
         self.group, self.settings, self.header_factory = group, settings, header_factory
+        self.url = forwarder_url(settings.http.url)
         self.current, self.front, self.initialization, self.version = None, None, None, None
         self.initialized, self.negotiation = False, None
         self.lock = anyio.Lock()
@@ -153,7 +156,7 @@ class RemotePeer:
         # Accept check. JSON-only Accept avoids opening a second SSE stream.
         try:
             with anyio.move_on_after(MCP_DEFAULT_TIMEOUT), suppress(httpx2.HTTPError):
-                async with generation.client.stream("GET", self.settings.http.url, headers=headers):
+                async with generation.client.stream("GET", self.url, headers=headers):
                     pass
         except anyio.get_cancelled_exc_class():
             generation.recheck_session = True
@@ -164,7 +167,7 @@ class RemotePeer:
             generation.cleanup_attempted = True
             try:
                 with anyio.fail_after(self.settings.shutdown_grace_s):
-                    response = await client.delete(self.settings.http.url, headers=self._session_headers(generation))
+                    response = await client.delete(self.url, headers=self._session_headers(generation))
                     if response.status_code not in {200, 204, 404}:
                         logger.warning("Shared MCP session cleanup refused (%s)", response.status_code)
             except Exception as error:
@@ -211,7 +214,7 @@ class RemotePeer:
                 event_hooks={"response": [observe_response]},
             ) as client:
                 async with streamable_http_client(
-                    self.settings.http.url, http_client=client,
+                    self.url, http_client=client,
                     terminate_on_close=False, max_sse_event_size=None,
                 ) as (incoming, outgoing):
                     generation = _Generation(JSONRPCDispatcher(incoming, outgoing), client)
@@ -256,6 +259,7 @@ class RemotePeer:
     async def request(self, context, method, params):
         generation, gate = None, self.negotiation if method == "initialize" else None
         try:
+            params = prepare_params(self.settings.http.service, method, params)
             if method != "initialize":
                 await self._wait_initialize()
             headers = self._stamp(method, params)
@@ -276,6 +280,8 @@ class RemotePeer:
                 if gate is not None:
                     gate.succeeded = True
             return reply
+        except SharedPathError as error:
+            raise MCPError(INVALID_REQUEST, str(error)) from None
         except MCPError as error:
             uncertain = _unknown_outcome(error)
             if generation is not None:

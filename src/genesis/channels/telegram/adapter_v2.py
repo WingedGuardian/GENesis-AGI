@@ -66,8 +66,10 @@ class TelegramAdapterV2(ChannelAdapter):
         engagement_tracker: object | None = None,
         autonomous_cli_gate: object | None = None,
         proposal_workflow: object | None = None,
+        owner_id: int | None = None,
     ):
         self.token = token
+        self.owner_id = owner_id
         self.conversation_loop = conversation_loop
         self.allowed_users = allowed_users or set()
         self.whisper_model = whisper_model
@@ -148,6 +150,7 @@ class TelegramAdapterV2(ChannelAdapter):
             autonomous_cli_gate=self._autonomous_cli_gate,
             proposal_workflow=self._proposal_workflow,
             payment_approvals=self.payment_approvals,
+            owner_id=self.owner_id,
         )
 
         self._app = (

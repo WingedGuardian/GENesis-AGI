@@ -1,8 +1,10 @@
 """HandlerContext — shared state for V2 Telegram handlers."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -25,6 +27,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # The argument that says what a tool call is doing, in the order tools use them.
+# The voice handler echoes the transcript as a bot message: owner words, never
+# Genesis text, so a reply to it is not a reply to Genesis.
+TRANSCRIPT_ECHO = "\U0001f3a4 "
 _PREVIEW_KEYS = ("description", "command", "file_path", "path", "pattern", "query", "url")
 
 
@@ -37,6 +42,44 @@ def _tool_preview(tool_input: object) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+_QUOTED_KINDS = frozenset({"blockquote", "expandable_blockquote", "pre"})
+
+
+def quoted_as_markdown(text: str, entities) -> str:
+    """*text* with each blockquote or pre entity span as a Markdown block, padded
+    with blank lines (an unpadded quote would absorb the next line). Entity
+    offsets are UTF-16 code units, as Telegram counts them."""
+    # Outer span first on equal starts, so a span nested at its start is skipped
+    # inside it rather than cutting it short.
+    spans = sorted(
+        (
+            (e.offset, e.offset + e.length, str(e.type))
+            for e in entities
+            if str(getattr(e, "type", "")) in _QUOTED_KINDS
+        ),
+        key=lambda span: (span[0], -span[1]),
+    )
+    if not spans:
+        return text
+    units = text.encode("utf-16-le")
+    out, pos = [], 0
+    for start, end, kind in spans:
+        if start < pos:  # nested in a span already written
+            continue
+        out.append(units[2 * pos : 2 * start].decode("utf-16-le", "replace"))
+        body = units[2 * start : 2 * end].decode("utf-16-le", "replace")
+        if kind == "pre":
+            longest = max((len(run) for run in re.findall(r"`+", body)), default=0)
+            fence = "`" * max(3, longest + 1)
+            block = f"{fence}\n{body}\n{fence}"
+        else:
+            block = "\n".join(f"> {line}" for line in body.split("\n"))
+        out.append(f"\n\n{block}\n\n")
+        pos = end
+    out.append(units[2 * pos :].decode("utf-16-le", "replace"))
+    return "".join(out)
 
 
 @dataclass
@@ -68,6 +111,8 @@ class HandlerContext:
     proposal_workflow: object | None = None
     # Card-release approval (payments/approval.py); None on the legacy bridge.
     payment_approvals: object | None = None
+    # The owner: the first TELEGRAM_ALLOWED_USERS id as written (bridge_config).
+    owner_id: int | None = None
 
     draft_streaming_enabled: bool = True
     typing_breaker_instance: TypingCircuitBreaker = field(init=False)
@@ -100,6 +145,43 @@ class HandlerContext:
             return True
         return user_id in self.allowed_users
 
+    @staticmethod
+    def capture_text(msg, *, caption: bool = False) -> str:
+        """The owner's text (or caption) for learned-rules capture, with Telegram's
+        own quote and code-block spans written as Markdown quote and fence blocks,
+        so capture treats them as pasted, not as the owner's words. Inline code
+        stays: owners type commands inline."""
+        text = (msg.caption if caption else msg.text) or ""
+        entities = (msg.caption_entities if caption else msg.entities) or ()
+        return quoted_as_markdown(text, entities)
+
+    @staticmethod
+    def reply_target_text(msg) -> str | None:
+        """The text (or caption) of the Genesis message *msg* replies to, read from
+        the update itself, so a voice or caption reply and a reply to one chunk of a
+        split answer get the message the owner chose. None when *msg* replies to no
+        message of this bot, or its id cannot be read."""
+        target = getattr(msg, "reply_to_message", None)
+        sender = getattr(target, "from_user", None)
+        try:
+            ours = sender is not None and sender.is_bot and sender.id == msg.get_bot().id
+        except Exception:
+            log.debug("Reply target not read; the stored row is used", exc_info=True)
+            return None
+        text = (getattr(target, "text", None) or getattr(target, "caption", None)) if ours else None
+        if not isinstance(text, str) or not text.strip() or text.startswith(TRANSCRIPT_ECHO):
+            return None
+        return text
+
+    def owner_message_id(self, msg, user) -> int | None:
+        """*msg*'s id when the OWNER wrote it (not another allowed user, not a
+        forward): the key learned-rules capture reads it by. Else None."""
+        if self.owner_id is None or getattr(user, "id", None) != self.owner_id:
+            return None
+        if getattr(msg, "forward_origin", None) is not None:
+            return None
+        return msg.message_id
+
     def thread_id(self, update: Update) -> str | None:
         msg = update.message or update.effective_message
         if msg and msg.message_thread_id is not None:
@@ -118,6 +200,7 @@ class HandlerContext:
         progress: TurnProgress | None = None,
     ):
         """Factory for CC event routing callbacks."""
+
         async def _on_event(event: StreamEvent) -> None:
             if interrupt_event.is_set():
                 return
@@ -138,9 +221,7 @@ class HandlerContext:
                     # retitle does not restore the stored effort for a model
                     # that never ran with it. An init without the key keeps it.
                     effort = (event.raw or {}).get("effort")
-                    streamer.set_running_model(
-                        running, effort if isinstance(effort, str) else None
-                    )
+                    streamer.set_running_model(running, effort if isinstance(effort, str) else None)
                     # A fresh draft still shows the requested model until the
                     # next text event: flush the retitle at once (#5151). The
                     # draft dedup makes a no-change flush a no-op, and a
@@ -170,4 +251,5 @@ class HandlerContext:
                 elif event.event_type == "tool_use":
                     tool_name = event.tool_name or "tool"
                     await streamer.on_tool_use(tool_name, _tool_preview(event.tool_input))
+
         return _on_event
