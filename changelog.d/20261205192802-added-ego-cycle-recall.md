@@ -1,0 +1,1 @@
+- Ego cycles can explicitly search their prior journal entries. They can request the cycle output when needed.

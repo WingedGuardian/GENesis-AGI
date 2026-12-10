@@ -444,17 +444,41 @@ def _gpg_decrypt(src: Path, passphrase: str) -> bytes:
 
 @contextlib.contextmanager
 def _restore_stage(directory: Path):
-    """Keep authenticated restore staging private and sweep abandoned stages."""
+    """Keep authenticated restore staging private and sweep abandoned stages.
+
+    The staging directory exists only while a stage is live or abandoned: a
+    restore that finishes, either way, removes it when it is empty, so a
+    restore adds nothing beside its target. A killed restore leaves it holding
+    the stage, and the next restore into the same directory sweeps that stage
+    and then the directory.
+    """
     # The final component identifies credentials to file-serving tools even
     # when they run under the same UID and could traverse a private directory.
     stage_dir = directory / ".gpg-restore-credentials"
-    stage_dir.mkdir(mode=0o700, exist_ok=True)
-    dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    while True:
+        stage_dir.mkdir(mode=0o700, exist_ok=True)
+        try:
+            dir_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue  # removed by a finishing restore between mkdir and open
+        try:
+            st = os.fstat(dir_fd)
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+                raise PermissionError("Restore staging directory is not private")
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            # A restore that held the lock before us may have removed the
+            # directory; a lock on an unlinked one excludes nobody, so retry.
+            try:
+                linked = os.stat(stage_dir, follow_symlinks=False)
+            except FileNotFoundError:
+                linked = None
+            if linked is not None and (linked.st_dev, linked.st_ino) == (st.st_dev, st.st_ino):
+                break
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        os.close(dir_fd)
     try:
-        st = os.fstat(dir_fd)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
-            raise PermissionError("Restore staging directory is not private")
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
         for name in os.listdir(dir_fd):
             if not name.startswith("restore-") or not name.endswith(".tmp"):
                 continue
@@ -469,7 +493,13 @@ def _restore_stage(directory: Path):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(name)
     finally:
-        os.close(dir_fd)
+        try:
+            # Still under the lock. A directory holding anything else (a stage
+            # the sweep could not remove, an unrelated file) is left in place.
+            with contextlib.suppress(OSError):
+                os.rmdir(stage_dir)
+        finally:
+            os.close(dir_fd)
 
 
 def decrypt_backup_file(src: Path, target: Path, passphrase: str | bytes) -> None:

@@ -479,7 +479,8 @@ def test_restore_placement_failure_leaves_no_plaintext_temp(tmp_path, monkeypatc
     monkeypatch.setattr(os, "replace", failing_replace)
     r = restore_file(DEFAULT_TARGETS[0], home=home, backup_dir=backup, passphrase=_PASS)
     assert not r.ok and r.action == "error"
-    assert not list((target_path.parent / ".gpg-restore-credentials").iterdir())
+    # No plaintext stage, and no empty staging directory either.
+    assert not (target_path.parent / ".gpg-restore-credentials").exists()
 
 
 @pytest.mark.skipif(not _HAS_GPG, reason="gpg not available")
@@ -516,9 +517,12 @@ else:
     item = next(item for item in ci.DEFAULT_TARGETS if item.name == "genesis_yaml")
     ci.restore_file(item, home=Path(home), backup_dir=Path(backup), passphrase=password)
 """
+    # The child must import the module under test, not whichever checkout the
+    # interpreter's editable install points at.
+    src = Path(ci.__file__).resolve().parents[2]
     result = subprocess.run(
         [sys.executable, "-c", child, mode, str(home), str(backup), str(source), str(target), _PASS],
-        capture_output=True, timeout=25,
+        capture_output=True, timeout=25, env={**os.environ, "PYTHONPATH": str(src)},
     )
     assert result.returncode == 87, result.stderr
     stages = target.parent / ".gpg-restore-credentials"
@@ -531,6 +535,67 @@ else:
     ci.decrypt_backup_file(source, target, _PASS)
     assert list(stages.iterdir()) == [unrelated]
     assert target.read_bytes() == b"restored: true\n"
+
+
+@pytest.mark.skipif(not _HAS_GPG, reason="gpg not available")
+def test_a_finished_restore_adds_nothing_beside_its_target(tmp_path):
+    """Success and refusal alike leave the target's directory as they found it:
+    restore.sh stages the card vault there and promises a refused archive adds
+    nothing (test_payment_vault_backup)."""
+    source = tmp_path / "src" / "x.gpg"
+    _encrypt(b"restored: true\n", source, _PASS)
+    out = tmp_path / "out"
+    out.mkdir()
+    ci.decrypt_backup_file(source, out / "x", _PASS)
+    assert sorted(p.name for p in out.iterdir()) == ["x"]
+    bogus = tmp_path / "src" / "bogus.gpg"
+    bogus.write_bytes(os.urandom(256))
+    with pytest.raises(ci._DecryptError):
+        ci.decrypt_backup_file(bogus, out / "y", _PASS)
+    assert sorted(p.name for p in out.iterdir()) == ["x"]
+
+
+def test_a_waiting_restore_relocks_when_the_holder_removes_the_stage_dir(tmp_path, monkeypatch):
+    """The holder removes the emptied staging directory on exit. A restore that
+    opened the directory before that and waited on its lock must not stage into
+    the removed one: it re-creates the directory and locks the linked copy."""
+    import fcntl
+    import threading
+
+    real_flock = fcntl.flock
+    waiting = threading.Event()
+
+    def flock(fd, op):
+        waiting.set()
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(ci.fcntl, "flock", flock)
+    seen: list = []
+
+    def second():
+        try:
+            with ci._restore_stage(tmp_path) as (fd, stage):
+                os.close(fd)
+                lock = os.open(stage.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    seen.append((stage.exists(), stage.parent.is_dir()))
+                    with pytest.raises(BlockingIOError):
+                        real_flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(lock)
+        except Exception as exc:  # surfaced below; a thread cannot fail the test
+            seen.append(exc)
+
+    with ci._restore_stage(tmp_path) as (fd, _active):
+        os.close(fd)
+        waiting.clear()
+        worker = threading.Thread(target=second)
+        worker.start()
+        assert waiting.wait(10)
+    worker.join(10)
+    assert not worker.is_alive()
+    assert seen == [(True, True)], seen
+    assert not (tmp_path / ".gpg-restore-credentials").exists()
 
 
 def test_stage_lock_prevents_active_cleanup(tmp_path):
