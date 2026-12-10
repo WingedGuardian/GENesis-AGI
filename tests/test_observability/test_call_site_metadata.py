@@ -402,3 +402,10 @@ async def test_model_fusion_active_with_recorded_run(tmp_path):
     assert mf["routing"] is False
     assert mf["last_run_model"] == "fusion:budget"
     assert mf["last_response"] == "verdict text"
+
+
+def test_correction_classify_names_both_capture_paths():
+    # Genesis chat calls it per owner message, between extraction cycles too.
+    meta = _CALL_SITE_META["correction_classify"]
+    assert "Genesis chat" in meta["description"]
+    assert meta["frequency"].startswith("Per owner chat message")

@@ -4395,6 +4395,8 @@ async def _relay_driven(run, ctx, rerun=None) -> dict:
             await _end_relay_ask(nonce)
     if isinstance(final, dict):
         final.pop("_relay_ask", None)  # a second purchase in one call: the refusal
+        if approval.binding is not None and "error" not in final:
+            final.update(approved=True, nonce=nonce)
     return final
 
 
