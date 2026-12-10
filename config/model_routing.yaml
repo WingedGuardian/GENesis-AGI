@@ -326,9 +326,8 @@ providers:
   # other NIM models answered on the same key in 0.4-38 s. Of 50 chat
   # models NVIDIA's /v1/models lists, 6 answered, 4 hung and 38 returned 404
   # "Function ... Not found for account" (a per-account entitlement), so
-  # listing proves nothing. The same model is served by DeepSeek's own API
-  # (deepseek-flash) and OpenRouter (openrouter-deepseek-flash). Kept so a
-  # chain can return to it once NVIDIA serves it to this account.
+  # listing proves nothing. NVIDIA later deprecated this endpoint. Keep the
+  # alias for existing overlays. Shipped chains use the Flash routes below.
   nvidia-nim-deepseek:
     type: nvidia_nim
     model: deepseek-ai/deepseek-v4.1-flash
@@ -378,17 +377,20 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # Deliberately PINNED, not '~deepseek/deepseek-flash-latest': this route is in
-  # the eval `judge` chain, whose longitudinal baseline must not move silently,
-  # and eval qualification (eval/qualification/pinned.py) freezes the route's
-  # model id and rejects any response from a different one.
+  # Pin 1017 to align with DeepSeek's native Flash alias. The previous
+  # OpenRouter slug selects the September 10 snapshot. Keep judge revision
+  # changes explicit so the qualification baseline cannot drift silently.
   openrouter-deepseek-flash:
     type: openrouter
-    model: deepseek/deepseek-v4.1-flash
+    model: deepseek/deepseek-v4.1-flash-1017
     profile: deepseek-v4.1-flash
     free: false
     rpm_limit: 20
     open_duration_s: 120
+    params:
+      extra_body:
+        provider:
+          ignore: [deepinfra]  # DeepInfra is reserved for embeddings.
   # The frontier GPT lane: hard reasoning where correctness outweighs cost.
   openrouter-gpt-max:
     type: openrouter
@@ -407,9 +409,9 @@ providers:
     free: false
     rpm_limit: 20
     open_duration_s: 120
-  # DeepSeek's own API. `deepseek-flash` IS DeepSeek-V4.1-Flash (DeepSeek's
-  # pricing page, read 2026-10-07; the legacy deepseek-v4-flash name is served
-  # by it too). Answered in 0.8 s on 2026-10-07. Price (pricing page, same day):
+  # DeepSeek's own API. `deepseek-flash` resolves to DeepSeek-V4.1-Flash-1017
+  # (DeepSeek's pricing page, read 2026-12-01). The native Flash route
+  # answered in 0.8 s on 2026-10-07. Published uncached price:
   # $0.30 in / $1.20 out per MTok, half that off-peak; litellm records the full
   # rate, so off-peak spend reads up to 2x high. Measured against the OpenRouter
   # rung: openrouter-deepseek-flash recorded $2.19 for 5.59 M in / 1.21 M out over

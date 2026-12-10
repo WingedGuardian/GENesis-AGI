@@ -82,7 +82,10 @@ PUBLISHING_TEST_SHA256 = (
 #: which). A function the arm starts calling later is not covered until this list
 #: is re-traced; a listed name that disappears fails closed (the digest names it).
 #: Sibling modules the guard imports (shell_parse, push_allowlist, ...) were never
-#: pinned, before or after this. Issue #3628.
+#: pinned, before or after this. Issue #3628. #5212 added `_cwd_walk_table`,
+#: `_WalkRaised` and `_cd_target`: the directory walk is now built whole for the
+#: command, so it also runs `_cd_target` on the target and every later segment,
+#: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunBlock",
     "_DryRunRef",
@@ -90,11 +93,14 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_FixEvidence",
     "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WalkRaised",
     "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
+    "_cd_target",
     "_check_codex_round_escalation",
     "_current_branch",
+    "_cwd_walk_table",
     "_effective_cwd",
     "_effective_push_remote",
     "_flush_overrides",
@@ -150,8 +156,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # plain push, so it returns False) and the carried and found-program refusals, which
 # fire only on launcher segments; the allowances themselves are unchanged. Recomputed
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
-# Re-pinned for #5315: low-level publishing is refused before push allowances.
-PUBLISHING_GUARD_DIGEST = "288b013d5b9f26ac4b3518ef104ac167181bd91e7347719cd6006b91c6e0e58f"
+# Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
+# command and its failure is `_WalkRaised`; the allowances are unchanged.
+# Re-pinned for #5315 over its merge with main (#5234's walk and #5470): low-level
+# publishing is refused before push allowances.
+PUBLISHING_GUARD_DIGEST = "3161d5267b94264e9ff320bb50f39f46edbbda330f459982833dd78fe95054d1"
 
 
 def direct_publishing_allowance(request, guard):

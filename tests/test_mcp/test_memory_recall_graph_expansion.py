@@ -433,3 +433,40 @@ async def test_full_live_dedups_neighbor_crag_already_added(
     ids = [d["memory_id"] for d in out]
     assert ids.count(point_id("nbr-1")) == 1  # CRAG's copy kept, expansion did not duplicate
     assert set(ids) == {point_id("seed-1"), point_id("nbr-1")}
+async def test_budgeted_path_defers_the_expansion_metric_and_the_tool_does_not(
+    db, qdrant, expansion_config, record_spy, monkeypatch
+):
+    """Only the latency-budgeted caller (``defer_side_effects=True``) asks
+    ``maybe_expand`` to write its metric off the request path."""
+    from genesis.mcp.memory import core
+    from genesis.memory import graph_expansion
+
+    expansion_config("shadow")
+    await _seed_neighbor(db, qdrant, point_id("seed-1"), point_id("nbr-1"))
+    seen: list[dict] = []
+    real = graph_expansion.maybe_expand
+
+    async def _spy(*args, **kwargs):
+        seen.append(kwargs)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(graph_expansion, "maybe_expand", _spy)
+    stats: dict = {}
+    with _SwappedState(db, qdrant, [_rr(point_id("seed-1"))]):
+        tools = await _get_tools()
+        await tools["memory_proactive"].fn(current_message="hello")
+        await core._proactive_impl("hello", defer_side_effects=True, stats=stats)
+
+    assert [k.get("defer_metric") for k in seen] == [False, True]
+    assert seen[1]["stats"] is stats
+    assert "graph_ms" in stats
+    # The deferred metric write must not outlive the db fixture.
+    import asyncio
+
+    from genesis.memory import retrieval
+
+    for _ in range(100):
+        if retrieval._deferred_side_effects_inflight() == 0:
+            break
+        await asyncio.sleep(0.02)
+    assert retrieval._deferred_side_effects_inflight() == 0

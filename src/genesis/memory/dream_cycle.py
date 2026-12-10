@@ -42,6 +42,7 @@ import statistics
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -51,10 +52,12 @@ if TYPE_CHECKING:
     from genesis.memory.store import MemoryStore
     from genesis.routing.router import Router
 
+from genesis.memory._locks import memory_id_lock, write_memory_ids
 from genesis.memory.adversarial_review import SynthesisBlockedError
 from genesis.observability.failure_details import error_summary
 
 logger = logging.getLogger(__name__)
+
 
 # ── Configuration ────────────────────────────────────────────────────────
 
@@ -1275,6 +1278,8 @@ async def _synthesize_and_deprecate(
     store: MemoryStore,
 ) -> dict[str, Any]:
     """Synthesize a cluster into one canonical memory, deprecate originals."""
+    from genesis.db.crud import memory as memory_crud
+
     wing = cluster[0]["wing"]
     room = cluster[0]["room"]
 
@@ -1298,9 +1303,12 @@ async def _synthesize_and_deprecate(
         # They reached us live in Qdrant: a failed earlier mirror. Re-assert
         # only the flag; their successor and run stay as SQLite records them.
         for mid in retired:
-            update_payload(
-                qdrant, collection=COLLECTION, point_id=mid, payload={"deprecated": True},
-            )
+            async with memory_id_lock(mid):
+                meta = await memory_crud.get_metadata(db, mid)
+                if meta and meta["deprecated"]:
+                    update_payload(
+                        qdrant, collection=COLLECTION, point_id=mid, payload={"deprecated": True},
+                    )
         cluster = [item for item in cluster if item["id"] not in retired]
         if len(cluster) < 2:
             raise SynthesisBlockedError(
@@ -1405,117 +1413,126 @@ async def _synthesize_and_deprecate(
             error=f"synthesis deduplicated onto existing memory {new_memory_id[:8]}",
         )
 
-    # Set synthesized_from on the new memory's Qdrant payload
-    from genesis.qdrant.collections import update_payload
-    update_payload(
-        qdrant,
-        collection=COLLECTION,
-        point_id=new_memory_id,
-        payload={"synthesized_from": original_ids},
-    )
+    async def publish() -> tuple[int, int]:
+        from genesis.memory.delete_tombstones import has_open_tombstone
 
-    # Stamp synthesis memory with run_id for rollback (prefixed to
-    # distinguish from deprecated originals in the same column)
-    await db.execute(
-        "UPDATE memory_metadata SET dream_cycle_run_id = ? WHERE memory_id = ?",
-        (f"synthesis:{run_id}", new_memory_id),
-    )
+        meta = await memory_crud.get_metadata(db, new_memory_id)
+        deprecated_at = datetime.now(UTC).isoformat()
+        if (
+            meta is None or meta["deprecated"]
+            or (meta["invalid_at"] is not None and meta["invalid_at"] <= deprecated_at)
+            or await has_open_tombstone(db, memory_id=new_memory_id)
+        ):
+            raise SynthesisBlockedError(error="new synthesis is no longer eligible for publication")
+        # Set synthesized_from on the new memory's Qdrant payload
+        from genesis.qdrant.collections import update_payload
+        update_payload(
+            qdrant,
+            collection=COLLECTION,
+            point_id=new_memory_id,
+            payload={"synthesized_from": original_ids},
+        )
 
-    # Deprecate originals
-    from genesis.db.crud import memory as memory_crud
+        # Stamp synthesis memory with run_id for rollback (prefixed to
+        # distinguish from deprecated originals in the same column)
+        await db.execute(
+            "UPDATE memory_metadata SET dream_cycle_run_id = ? WHERE memory_id = ?",
+            (f"synthesis:{run_id}", new_memory_id),
+        )
 
-    deprecated_count = 0
-    deprecated_at = datetime.now(UTC).isoformat()
-    for original_id in original_ids:
-        try:
-            # SQLite first, and only a LIVE row: one SQLite already retired
-            # keeps its successor and run, and its Qdrant point is left for
-            # that retirement's own repair. deprecated_at is the authoritative
-            # deprecation time for link aging — the synthesis's created_at is
-            # unreliable (store()'s exact-dedup can return an old memory).
-            # superseded_by/superseded_at record the synthesis as successor in
-            # SQLite (same columns as memory_crud.mark_superseded), not only in
-            # Qdrant's synthesized_into. No recall path reads it yet; the edge
-            # re-attach (#2993) and forward-pointing recall will.
-            outcome = await memory_crud.mark_dream_retired(
-                db,
-                original_id,
-                run_id=run_id,
-                successor_id=new_memory_id,
-                timestamp=deprecated_at,
-                deprecated_at=deprecated_at,
-            )
-            if outcome == "already_retired":
-                # Keep that retirement's successor and run; only re-assert
-                # Qdrant's flag, which a failed earlier mirror leaves false.
-                logger.info(
-                    "Dream cycle: %s was already retired in SQLite; kept",
+        # Deprecate originals.
+        deprecated_count = 0
+        for original_id in original_ids:
+            try:
+                # SQLite first, and only a LIVE row: one SQLite already retired
+                # keeps its successor and run, and its Qdrant point is left for
+                # that retirement's own repair. deprecated_at is the authoritative
+                # deprecation time for link aging — the synthesis's created_at is
+                # unreliable (store()'s exact-dedup can return an old memory).
+                # superseded_by/superseded_at record the synthesis as successor in
+                # SQLite (same columns as memory_crud.mark_superseded), not only in
+                # Qdrant's synthesized_into. No recall path reads it yet; the edge
+                # re-attach (#2993) and forward-pointing recall will.
+                outcome = await memory_crud.mark_dream_retired(
+                    db,
                     original_id,
+                    run_id=run_id,
+                    successor_id=new_memory_id,
+                    timestamp=deprecated_at,
+                    deprecated_at=deprecated_at,
                 )
+                if outcome == "already_retired":
+                    # Keep that retirement's successor and run; only re-assert
+                    # Qdrant's flag, which a failed earlier mirror leaves false.
+                    logger.info(
+                        "Dream cycle: %s was already retired in SQLite; kept",
+                        original_id,
+                    )
+                    update_payload(
+                        qdrant,
+                        collection=COLLECTION,
+                        point_id=original_id,
+                        payload={"deprecated": True},
+                    )
+                    continue
+                if outcome == "successor_retired":
+                    continue
                 update_payload(
                     qdrant,
                     collection=COLLECTION,
                     point_id=original_id,
-                    payload={"deprecated": True},
+                    payload={
+                        "deprecated": True,
+                        "synthesized_into": new_memory_id,
+                    },
                 )
-                continue
-            if outcome == "successor_retired":
-                continue
-            update_payload(
-                qdrant,
-                collection=COLLECTION,
-                point_id=original_id,
-                payload={
-                    "deprecated": True,
-                    "synthesized_into": new_memory_id,
-                },
+                deprecated_count += 1
+            except Exception:
+                logger.warning(
+                    "Failed to deprecate memory %s", original_id, exc_info=True,
+                )
+
+        # Rewire the originals' external edges onto the synthesis (COPY): without
+        # this, deprecating the originals leaves every external neighbour's edge
+        # dangling on a soft-deleted node. COPY (not MOVE) keeps the originals'
+        # edges in place so the dream rollback stays reversible — it hard-deletes
+        # the synthesis's links (including these copies); the originals' now-stale
+        # edges are pruned later, aged, by dream_link_repair. Best-effort: a rewire
+        # failure must not undo a completed merge.
+        links_copied = 0
+        try:
+            from genesis.db.crud import memory_links as links_crud
+            links_copied = await links_crud.copy_external_links(
+                db, from_ids=original_ids, to_id=new_memory_id,
             )
-            deprecated_count += 1
         except Exception:
             logger.warning(
-                "Failed to deprecate memory %s", original_id, exc_info=True,
+                "Dream cycle: external link rewire failed for %s",
+                new_memory_id, exc_info=True,
             )
-    await db.commit()
 
-    # Rewire the originals' external edges onto the synthesis (COPY): without
-    # this, deprecating the originals leaves every external neighbour's edge
-    # dangling on a soft-deleted node. COPY (not MOVE) keeps the originals'
-    # edges in place so the dream rollback stays reversible — it hard-deletes
-    # the synthesis's links (including these copies); the originals' now-stale
-    # edges are pruned later, aged, by dream_link_repair. Best-effort: a rewire
-    # failure must not undo a completed merge.
-    links_copied = 0
-    try:
-        from genesis.db.crud import memory_links as links_crud
-        links_copied = await links_crud.copy_external_links(
-            db, from_ids=original_ids, to_id=new_memory_id,
-        )
-    except Exception:
-        logger.warning(
-            "Dream cycle: external link rewire failed for %s",
-            new_memory_id, exc_info=True,
-        )
+        # Create links from synthesis to originals
+        if store.linker:
+            for original_id in original_ids:
+                try:
+                    from genesis.db.crud import memory_links as links_crud
+                    now_iso = datetime.now(UTC).isoformat()
+                    await links_crud.create(
+                        db,
+                        source_id=new_memory_id,
+                        target_id=original_id,
+                        link_type="extends",
+                        strength=1.0,
+                        created_at=now_iso,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Dream cycle: link %s → %s failed",
+                        new_memory_id, original_id, exc_info=True,
+                    )
+        return deprecated_count, links_copied
 
-    # Create links from synthesis to originals
-    if store.linker:
-        for original_id in original_ids:
-            try:
-                from genesis.db.crud import memory_links as links_crud
-                now_iso = datetime.now(UTC).isoformat()
-                await links_crud.create(
-                    db,
-                    source_id=new_memory_id,
-                    target_id=original_id,
-                    link_type="extends",
-                    strength=1.0,
-                    created_at=now_iso,
-                )
-            except Exception:
-                logger.debug(
-                    "Dream cycle: link %s → %s failed",
-                    new_memory_id, original_id, exc_info=True,
-                )
-
+    deprecated_count, links_copied = await write_memory_ids(db, publish, new_memory_id, *original_ids)
     logger.info(
         "Dream cycle: synthesized %d memories into %s (%s/%s)",
         len(cluster), new_memory_id[:8], wing, room,
@@ -1563,7 +1580,10 @@ async def rollback(
     The run's restored originals then sit beside a kept synthesis in recall: a
     duplicate, not a dangling pointer.
     """
-    from genesis.qdrant.collections import update_payload
+    from genesis.db.connection import ConnectionCleanupError, get_db
+    from genesis.db.crud import pending_embeddings
+    from genesis.memory.delete_tombstones import record_completed_delete
+    from genesis.qdrant.collections import delete_point, update_payload
 
     report: dict[str, Any] = {
         "run_id": run_id,
@@ -1580,7 +1600,7 @@ async def rollback(
     )
     deprecated_ids = [row[0] for row in await cursor.fetchall()]
 
-    for mid in deprecated_ids:
+    async def restore(mid: str) -> None:
         try:
             # Conditional on the row still being this run's retirement: an
             # explicit supersede that committed after the SELECT above clears
@@ -1593,7 +1613,7 @@ async def rollback(
                 (mid, run_id),
             )
             if cursor.rowcount == 0:
-                continue
+                return
             update_payload(
                 qdrant,
                 collection=COLLECTION,
@@ -1603,8 +1623,8 @@ async def rollback(
             report["restored"] += 1
         except Exception as exc:
             report["errors"].append({"memory_id": mid, "error": str(exc)})
-
-    await db.commit()
+    for mid in deprecated_ids:
+        await write_memory_ids(db, partial(restore, mid), mid)
 
     # 2. Delete synthesized memories created by this run
     # Syntheses are stamped with "synthesis:{run_id}" in dream_cycle_run_id
@@ -1613,43 +1633,86 @@ async def rollback(
         (f"synthesis:{run_id}",),
     )
     synthesis_ids = [row[0] for row in await cursor.fetchall()]
+    databases = await db.execute_fetchall("PRAGMA database_list") if synthesis_ids else ()
+    path = next((row[2] for row in databases if row[1] == "main"), "")
+    cleanup_failed = False
 
-    for sid in synthesis_ids:
+    async def delete_synthesis(sid: str) -> None:
+        nonlocal cleanup_failed
+        writer = None
+        committed = False
         try:
-            from genesis.qdrant.collections import delete_point
-            # Conditional, and before Qdrant: an explicit supersede of the
-            # synthesis that committed after the SELECT clears its stamp, and
-            # the memory it now names as superseded must survive the rollback.
-            # Nor while any row still names it as its successor (docstring).
-            cursor = await db.execute(
-                "DELETE FROM memory_metadata WHERE memory_id = ? "
+            # A runtime connection is shared. Its next unrelated commit can
+            # release the guard while Qdrant still has the synthesis.
+            writer = await get_db(path, existing_only=True, reconnect=False) if path else db
+            if path:
+                async with writer.execute("BEGIN IMMEDIATE"):
+                    pass
+            # A pathless database has only the process-local ordering. Keep
+            # its stamp until Qdrant succeeds without rolling back shared work.
+            guard = (
+                "DELETE FROM memory_metadata" if path
+                else "UPDATE memory_metadata SET dream_cycle_run_id = dream_cycle_run_id"
+            )
+            cursor = await writer.execute(
+                f"{guard} WHERE memory_id = ? "  # noqa: S608 - fixed statements
                 "AND dream_cycle_run_id = ? AND NOT EXISTS ("
                 "SELECT 1 FROM memory_metadata WHERE superseded_by = ?)",
                 (sid, f"synthesis:{run_id}", sid),
             )
             if cursor.rowcount == 0:
-                continue
+                await writer.commit()
+                return
             delete_point(qdrant, collection=COLLECTION, point_id=sid)
-            await db.execute(
+            await record_completed_delete(writer, memory_id=sid, reason="dream rollback")
+            await pending_embeddings.delete_by_memory(writer, memory_id=sid, _commit=False)
+            await writer.execute(
                 "DELETE FROM memory_fts WHERE memory_id = ?", (sid,),
             )
-            await db.execute(
+            await writer.execute(
                 "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
                 (sid, sid),
             )
+            if not path:
+                await writer.execute("DELETE FROM memory_metadata WHERE memory_id = ?", (sid,))
+            await writer.commit()
+            committed = True
             report["syntheses_deleted"] += 1
         except Exception as exc:
             report["errors"].append({"synthesis_id": sid, "error": str(exc)})
+            if isinstance(exc, ConnectionCleanupError):
+                cleanup_failed = True
+            if writer is not None:
+                try:
+                    if path:
+                        await writer.rollback()
+                    else:
+                        await writer.commit()
+                except Exception as cleanup_error:
+                    cleanup_failed = True
+                    report["errors"].append({
+                        "synthesis_id": sid,
+                        "phase": "writer_rollback" if path else "writer_commit",
+                        "error": str(cleanup_error),
+                    })
+        finally:
+            try:
+                if path and writer is not None:
+                    await writer.close()
+            except Exception as close_error:
+                cleanup_failed = True
+                report["errors"].append({
+                    "synthesis_id": sid, "phase": "writer_close", "error": str(close_error),
+                })
+            finally:
+                if committed:
+                    from genesis.memory.graph import invalidate_graph_cache
 
-    await db.commit()
-
-    # Invalidate graph cache since we deleted links
-    if report["syntheses_deleted"] > 0:
-        try:
-            from genesis.memory.graph import invalidate_graph_cache
-            invalidate_graph_cache()
-        except ImportError:
-            pass
+                    invalidate_graph_cache()
+    for sid in synthesis_ids:
+        await write_memory_ids(db, partial(delete_synthesis, sid), sid, commit=False)
+        if cleanup_failed:
+            break
 
     logger.info(
         "Dream cycle rollback %s: restored %d, deleted %d syntheses, %d errors",

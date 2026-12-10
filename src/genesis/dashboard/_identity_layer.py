@@ -77,7 +77,7 @@ def read_layer(identity_dir: Path, name: str) -> tuple[dict, int]:
         # shipped or local path is refused before the resolver opens it.
         identity_paths.read_regular(identity_dir / name)
         identity_paths.read_regular(local)
-        content = identity_paths.read_identity(name, identity_dir)
+        content = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to read identity file %s: %s", name, exc, exc_info=True)
         return {"name": name, "content": "(failed to read file)"}, 500
@@ -100,7 +100,7 @@ def save_layer(
             # resolver opens it, so the lock is never held across a blocking read.
             existing = identity_paths.read_regular(local)
             default = identity_paths.read_regular(shipped)
-            current = identity_paths.read_identity(name, identity_dir)
+            current = identity_paths.read_identity(name, identity_dir, strict=True)
             if base_version != version(current):
                 return {
                     "error": f"{name} changed since you opened it; reload it and edit again"
@@ -120,7 +120,7 @@ def save_layer(
                     }, 422
                 if layer or existing is not None:
                     identity_paths.write_atomic(local, layer)
-                saved = identity_paths.read_identity(name, identity_dir)
+                saved = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to save identity layer %s: %s", name, exc, exc_info=True)
         return {"error": "write failed"}, 500

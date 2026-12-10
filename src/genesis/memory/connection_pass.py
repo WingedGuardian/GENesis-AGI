@@ -16,6 +16,8 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from genesis.db.request_database import run_resource_thread
+
 if TYPE_CHECKING:
     import aiosqlite
     from qdrant_client import QdrantClient
@@ -66,6 +68,7 @@ async def run_connection_pass(
         if total_links >= max_total_links:
             break
         result["memories_scanned"] += 1
+        search_started_at = datetime.now(UTC).isoformat()
 
         try:
             # Embed with the same enrichment pattern as MemoryStore
@@ -88,7 +91,9 @@ async def run_connection_pass(
             continue
 
         try:
-            neighbors = _find_cross_session_neighbors(
+            neighbors = await run_resource_thread(
+                db, _find_cross_session_neighbors,
+                settle_on_cancel=True,
                 qdrant_client=qdrant_client,
                 query_vector=vector,
                 source_session_id=source_session_id,
@@ -114,14 +119,17 @@ async def run_connection_pass(
             try:
                 from genesis.db.crud import memory_links
 
-                await memory_links.create(
+                created = await memory_links.create(
                     db,
                     source_id=memory_id,
                     target_id=target_id,
                     link_type="related_to",
                     strength=round(score, 4),
                     created_at=now_iso,
+                    vector_search_started_at=search_started_at,
                 )
+                if created is None:
+                    continue
                 links_this_memory += 1
                 total_links += 1
                 result["connections_created"] += 1

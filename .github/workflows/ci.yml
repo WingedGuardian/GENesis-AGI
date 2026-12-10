@@ -422,7 +422,7 @@ jobs:
 
   atomic-write-check:
     # An atomic write that orphans its temp on the exception path leaks a file
-    # into a directory nothing sweeps. MEASURED 2026-12-03: 94 sites, 31 dirty --
+    # into a directory nothing sweeps. MEASURED 2026-12-08: 95 sites, 31 dirty --
     # and a 0-byte temp had sat in ~/.genesis for 3.5 months, a root no reaper
     # covers. ALLOWLIST polarity against a shrinking debt ledger, so instance 32
     # cannot arrive silently FROM A NEW FUNCTION while the existing 31 are fixed
@@ -1014,9 +1014,11 @@ jobs:
         # Ordinary Codex shared guards (#5388): run 47591515241 measured fourteen
         # native integration skips in test_codex_shared_guards_native.py without
         # GENESIS_CODEX_NATIVE_TESTS=1. All 736 other skip identities stayed the same.
+        # Main run 48200072180 measured 750 skips. This change adds six cases
+        # under the same ordinary Codex native integration skip marker.
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 750
+        run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 756
 
   test-ubuntu-2404:
     # ubuntu-latest is moving to 26.04, so `test` alone stops showing a break on

@@ -350,6 +350,28 @@ async def test_a_create_without_write_config_is_refused(fake_pv, dirs, capsys):
     assert "--write-config" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("competing_project", [False, True])
+async def test_project_creation_rechecks_the_overlay(fake_pv, dirs, monkeypatch, capsys, competing_project):
+    _legacy, user = dirs
+    changed = {"enabled": True, "mode": "live"}
+    if competing_project:
+        changed.update(project_owner="owner", project_number=10)
+
+    async def create(owner_id, title, repo, **_k):
+        user.write_text(yaml.safe_dump(changed))
+        return {"id": "P9", "number": 9, "public": False}
+
+    monkeypatch.setattr(pv, "create_project", create)
+    result = await setup.run(setup.DEFAULT_TITLE, apply=True, write_config=True)
+    if competing_project:
+        assert result == 2
+        assert yaml.safe_load(user.read_text()) == changed
+        assert "Created project #9" in capsys.readouterr().out
+    else:
+        assert result == 3
+        assert yaml.safe_load(user.read_text()) == {**changed, "project_owner": "owner", "project_number": 9}
+
+
 async def test_the_legacy_overlay_is_carried_into_the_user_overlay(
     fake_pv, dirs, monkeypatch, capsys
 ):
