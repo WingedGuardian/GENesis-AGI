@@ -39,8 +39,10 @@ def _run(
     status="completed",
     title="Finished",
     url="https://app.coderabbit.ai/change-stack/o/r/pull/1?scope=x",
+    api_url="https://api.github.com/repos/o/r/check-runs/1",
 ):
     return {
+        "url": api_url,
         "name": name,
         "head_sha": head,
         "status": status,
@@ -307,3 +309,56 @@ def test_a_run_bound_to_another_pr_is_not_called_a_format_change(guard, monkeypa
     block, msg, _verified, out = _check(guard)
     assert block and not out
     assert "names no pull request" not in msg and "another repository" not in msg
+
+
+def test_a_dismissed_review_at_head_is_not_revived_by_its_check_run(guard, monkeypatch):
+    """A dismissal is about the review; the check run is the same review (round 1)."""
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _runs(_run()))
+    monkeypatch.setenv(
+        "_TEST_GH_CODEX_REVIEWS",
+        json.dumps(
+            {
+                "login": CODERABBIT,
+                "commit_id": HEAD,
+                "state": "DISMISSED",
+                "body": "Actionable comments posted: 1",
+            }
+        ),
+    )
+    assert guard._substitute_reviewers_at_head("1", HEAD) == ([], [])
+    # A dismissal on an earlier head says nothing about this one.
+    monkeypatch.setenv(
+        "_TEST_GH_CODEX_REVIEWS",
+        json.dumps(
+            {
+                "login": CODERABBIT,
+                "commit_id": OTHER,
+                "state": "DISMISSED",
+                "body": "Actionable comments posted: 1",
+            }
+        ),
+    )
+    assert guard._substitute_reviewers_at_head("1", HEAD) == ([CODERABBIT], [])
+
+
+def test_a_malformed_link_is_said_as_unbound_not_a_crash(guard, monkeypatch):
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _runs(_run(url="https://[invalid/o/r/pull/1")))
+    assert guard._check_run_reviewers_at_head(HEAD, "1") == []
+    assert guard._CHECK_RUN_UNBOUND == [CODERABBIT]
+
+
+def test_a_bare_merge_compares_the_link_with_the_runs_own_repo(guard, monkeypatch):
+    """No --repo: the link must name the repository GitHub says the run lives in,
+    the same comparison an explicit repo gets (round 1)."""
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _runs(_run()))
+    assert guard._check_run_reviewers_at_head(HEAD, "1") == [CODERABBIT]
+    monkeypatch.setenv(
+        "_TEST_GH_CHECK_RUNS",
+        _runs(_run(url="https://app.coderabbit.ai/change-stack/other/repo/pull/1?scope=x")),
+    )
+    assert guard._check_run_reviewers_at_head(HEAD, "1") == []
+    assert [CODERABBIT] == guard._CHECK_RUN_OTHER_REPO
+    # A run whose own url names no repository is not counted.
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _runs(_run(api_url="")))
+    assert guard._check_run_reviewers_at_head(HEAD, "1") == []
+    assert guard._CHECK_RUN_UNBOUND == [CODERABBIT]

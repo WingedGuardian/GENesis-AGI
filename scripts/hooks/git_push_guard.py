@@ -10063,10 +10063,13 @@ def _substitute_reviewers_at_head(
         return None
     at_head: list[str] = []
     elsewhere: list[tuple[str, str]] = []
+    dismissed_at_head: set[str] = set()
     for r in records:
         login = r["login"]
         if not is_substitute_candidate(login, r["type"]):
             continue
+        if r["state"] == "DISMISSED" and r["commit_id"] == head:
+            dismissed_at_head.add(login)
         if r["state"] in ("DISMISSED", "PENDING"):
             continue
         # A review record with an EMPTY body is, on this repo, the wrapper
@@ -10089,8 +10092,15 @@ def _substitute_reviewers_at_head(
     # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
     # #4634), so a reviewer whose finished review is a check run counts by that.
     # A reviewer the review objects already counted needs no read: it could not
-    # change the answer and would spend shared merge budget.
-    pending = [login for login in _check_run_logins() if login not in at_head]
+    # change the answer and would spend shared merge budget. A reviewer whose
+    # review at this head was dismissed is not revived by its check run: the run
+    # cannot say which review it records, so a dismissal at the head blocks it
+    # (a clean re-review of the same head is then refused too, the safe side).
+    pending = [
+        login
+        for login in _check_run_logins()
+        if login not in at_head and login not in dismissed_at_head
+    ]
     for login in _check_run_reviewers_at_head(head, pr_num, repo=repo, logins=pending):
         if login not in at_head and is_substitute_candidate(login, "Bot"):
             at_head.append(login)
@@ -10122,8 +10132,8 @@ def _check_run_trouble() -> str:
     if _CHECK_RUN_UNBOUND:
         parts.append(
             f"a finished check run by {', '.join(_CHECK_RUN_UNBOUND)} is at this head but "
-            f"its details_url names no pull request this gate can read (has the URL "
-            f"format changed?), so it was not counted"
+            f"its details_url names no pull request this gate can read, or the run's own "
+            f"url names no repository (has the URL format changed?), so it was not counted"
         )
     if _CHECK_RUN_OTHER_REPO:
         parts.append(
@@ -10140,9 +10150,23 @@ def _check_run_logins() -> list[str]:
 def _check_run_link(run: dict) -> tuple[str, str] | None:
     """``(owner/repo, PR number)`` a check run's ``details_url`` names
     (``.../<owner>/<repo>/pull/<N>``, query dropped), or None when it names none."""
-    path = urlsplit(str(run.get("details_url") or "")).path
+    try:
+        path = urlsplit(str(run.get("details_url") or "")).path
+    except ValueError:  # a malformed link (an unmatched bracket) names nothing
+        return None
     match = re.search(r"/([^/]+/[^/]+)/pull/(\d+)/?$", path)
     return (match.group(1), match.group(2)) if match else None
+
+
+def _check_run_repo(run: dict) -> str | None:
+    """The ``owner/repo`` a check run was read from, from its own API ``url``
+    (``.../repos/<owner>/<repo>/check-runs/<id>``, set by GitHub), or None."""
+    try:
+        path = urlsplit(str(run.get("url") or "")).path
+    except ValueError:
+        return None
+    match = re.search(r"/repos/([^/]+/[^/]+)/check-runs/\d+/?$", path)
+    return match.group(1) if match else None
 
 
 def _check_run_reviewers_at_head(
@@ -10186,11 +10210,15 @@ def _check_run_reviewers_at_head(
             ):
                 continue
             link = _check_run_link(run)
-            if link is None:
+            # The repository the link must name: the one asked about, or, on a
+            # bare merge (no --repo), the one GitHub says this run lives in. So
+            # every caller gets the same comparison and no extra gh call.
+            own = repo or _check_run_repo(run)
+            if link is None or own is None:
                 unbound = True
                 continue
             # GitHub compares owner/repo case-blind; links carry the display case.
-            if repo and link[0].lower() != repo.lower():
+            if link[0].lower() != own.lower():
                 # The login only: the link text is vendor-set, and this list reaches
                 # the --check-pr row, which carries validated logins and nothing else.
                 _CHECK_RUN_OTHER_REPO.append(sig.login)
