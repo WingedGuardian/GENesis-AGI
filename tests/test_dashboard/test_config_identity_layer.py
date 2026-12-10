@@ -46,6 +46,18 @@ def test_get_returns_the_resolved_text_and_a_version(cfg):
     assert "local rule" in data["content"] and data["version"]
 
 
+def test_dashboard_cannot_replace_a_damaged_local_layer(cfg):
+    client, identity = cfg
+    version = _open(client)["version"]
+    local = identity / "STEERING.local.md"
+    local.write_bytes(b"fixture \xff\n")
+    response = client.put("/api/genesis/config-files/STEERING.md", json={
+        "content": "# replacement", "version": version,
+    })
+    assert response.status_code == 500
+    assert local.read_bytes() == b"fixture \xff\n"
+
+
 def test_an_added_rule_becomes_an_append_layer(cfg):
     client, identity = cfg
     loaders = [IdentityLoader(identity_dir=identity) for _ in range(2)]

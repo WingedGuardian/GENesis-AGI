@@ -2902,6 +2902,8 @@ verified: 6b33f10fa 2026-12-05
   appended to the per-install `STEERING.local.md`, never to the tracked
   STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
+  A damaged local layer leaves readable shipped text in force and displays a
+  recovery notice. Editors and steering writes require a successful strict read.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
   never-raises. On-demand, not a default judgment path.
