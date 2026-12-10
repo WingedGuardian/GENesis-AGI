@@ -38,25 +38,41 @@ class TestDrainPending:
     @pytest.mark.parametrize("cancel", [False, True])
     @pytest.mark.parametrize("blocked_at", ["upsert", "link"])
     async def test_fresh_supersession_waits_for_recovery_publication(
-        self, db, worker, cancel, blocked_at,
+        self, db, worker, cancel, blocked_at, monkeypatch,
     ):
+        from genesis.memory._locks import memory_id_lock
+
         w, embedder, qdrant = worker
         store = MemoryStore(db=db, embedding_provider=embedder, qdrant_client=qdrant)
         stamp = "2026-03-11T12:00:00+00:00"
+        # Contended asyncio locks bind to an event loop. Each pytest case
+        # runs on its own loop even when another case still holds references.
+        old_id = f"fixture-old-{blocked_at}-{cancel}"
+        new_id = f"fixture-replacement-{blocked_at}-{cancel}"
         await memory_crud.create_metadata(
-            db, memory_id="old", created_at=stamp, embedding_status="pending",
+            db, memory_id=old_id, created_at=stamp, embedding_status="pending",
         )
         await memory_crud.create_metadata(
-            db, memory_id="replacement", created_at=stamp, embedding_status="embedded",
+            db, memory_id=new_id, created_at=stamp, embedding_status="embedded",
         )
         await crud.create(
-            db, id="pending-old", memory_id="old", content="synthetic",
+            db, id=f"pending-{old_id}", memory_id=old_id, content="synthetic",
             collection="episodic_memory", memory_type="episodic", created_at=stamp,
         )
-        qdrant.retrieve.return_value = [SimpleNamespace(id="old")]
+        qdrant.retrieve.return_value = [SimpleNamespace(id=old_id)]
         entered, allow_link = asyncio.Event(), asyncio.Event()
         allow_upsert = threading.Event()
         loop = asyncio.get_running_loop()
+        contended = asyncio.Event()
+        old_lock = memory_id_lock(old_id)
+        acquire = old_lock.acquire
+
+        async def observe_acquire():
+            if old_lock.locked():
+                contended.set()
+            return await acquire()
+
+        monkeypatch.setattr(old_lock, "acquire", observe_acquire)
 
         if blocked_at == "upsert":
             def upsert(*args, **kwargs):
@@ -79,9 +95,9 @@ class TestDrainPending:
             if cancel:
                 recover.cancel()
             supersede = asyncio.create_task(store._apply_store_supersession(
-                "old", "replacement", existing=False, outcome=None, timestamp=stamp,
+                old_id, new_id, existing=False, outcome=None, timestamp=stamp,
             ))
-            await asyncio.sleep(0)
+            await asyncio.wait_for(contended.wait(), 3)
             store._mark_superseded.assert_not_awaited()
         finally:
             allow_link.set()
@@ -91,9 +107,9 @@ class TestDrainPending:
                 await supersede
         assert recover.cancelled() is cancel
         assert isinstance(result, asyncio.CancelledError) if cancel else result == 1
-        assert (await memory_crud.get_metadata(db, "old"))["embedding_status"] == "embedded"
+        assert (await memory_crud.get_metadata(db, old_id))["embedding_status"] == "embedded"
         assert any(
-            call.kwargs["payload"] == {"deprecated": True, "merged_into": "replacement"}
+            call.kwargs["payload"] == {"deprecated": True, "merged_into": new_id}
             for call in qdrant.set_payload.call_args_list
         )
 

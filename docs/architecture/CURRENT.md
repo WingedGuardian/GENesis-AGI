@@ -99,7 +99,10 @@ the old ID. Dream synthesis, entity retirement and rollback use the same
 locks through their SQLite and Qdrant updates. Rollback clears a removed
 synthesis's pending embedding after the vector delete succeeds. Its completed
 delete record lets delayed link searches recognize the removed synthesis.
+The late link insert checks retirement at both endpoints. An entity retirement
+that exits before its update leaves pending shared SQLite writes alone.
 The guarded hard delete uses its own SQLite transaction on file-backed stores.
+Rollback reports completed deletions and stops opening writers if cleanup fails.
 The memory locks coordinate writers within one process.
 
 **Shared-owner prerequisite (not activated):** nine thread boundaries in

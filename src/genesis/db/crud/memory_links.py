@@ -15,7 +15,7 @@ _INSERT_LINK = (
 )
 _VECTOR_LINK_GUARD = (
     "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
-    "WHERE NOT EXISTS (SELECT 1 FROM memory_metadata WHERE memory_id = ? AND deprecated = 1) "
+    "WHERE NOT EXISTS (SELECT 1 FROM memory_metadata WHERE memory_id IN (?, ?) AND deprecated = 1) "
     "AND NOT EXISTS (SELECT 1 FROM deferred_work_queue "
     "WHERE work_type = 'memory_deferred_delete' "
     "AND (status IN ('pending', 'processing') OR (status = 'completed' AND completed_at >= ?)) "
@@ -48,9 +48,9 @@ async def create(
     ``safe_for_boost`` = boost-eligible, NULL ``review_state`` = the
     ``link_type`` stands as written. No production caller passes them yet.
 
-    Vector search callers can skip targets retired after sampling and either
-    endpoint covered by an open delete intent or one completed since the search
-    started. The check is atomic with insertion and accepts legacy vector-only IDs.
+    Vector search callers can skip retired endpoints and endpoints covered by
+    an open delete intent or one completed since the search started. The check
+    is atomic with insertion and accepts legacy vector-only IDs.
     """
     params = (
         source_id, target_id, link_type, strength, created_at,
@@ -61,7 +61,7 @@ async def create(
     else:
         cursor = await db.execute(
             _INSERT_LINK + _VECTOR_LINK_GUARD,
-            (*params, target_id, vector_search_started_at, source_id, target_id),
+            (*params, source_id, target_id, vector_search_started_at, source_id, target_id),
         )
     await db.commit()
     return (source_id, target_id) if cursor.rowcount else None

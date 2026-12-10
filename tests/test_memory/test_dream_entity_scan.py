@@ -9,6 +9,8 @@ memory.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -318,6 +320,29 @@ async def test_a_live_loser_refused_by_a_retired_survivor_can_still_merge(db, mo
     assert merged["deprecated"] == 1
     assert merged["superseded_by"] == "b"
     assert (await _meta(db, "b"))["deprecated"] == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_survivor_leaves_unrelated_shared_write_pending(file_db):
+    db = file_db
+    await db.execute("CREATE TABLE fixture_pending (id INTEGER)")
+    await db.execute(
+        "INSERT INTO memory_metadata (memory_id, created_at) VALUES ('original', ?)", (NOW.isoformat(),),
+    )
+    await db.commit()
+    path = next(row[2] for row in await db.execute_fetchall("PRAGMA database_list") if row[1] == "main")
+    qdrant = MagicMock()
+    qdrant.retrieve.return_value = []
+    await db.execute("INSERT INTO fixture_pending VALUES (1)")
+    try:
+        result = await dream_entity_scan._deprecate_memory(
+            qdrant, db, "original", survivor_id="missing", run_id="fixture",
+        )
+        assert result == "missing"
+        with closing(sqlite3.connect(path)) as peer:
+            assert peer.execute("SELECT id FROM fixture_pending").fetchall() == []
+    finally:
+        await db.rollback()
 
 
 @pytest.mark.asyncio

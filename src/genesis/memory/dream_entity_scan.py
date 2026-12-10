@@ -542,4 +542,6 @@ async def _deprecate_memory(
         )
         return None
 
-    return await write_memory_ids(db, retire, memory_id, survivor_id)
+    # The callback commits its own update before mirroring it. Early exits
+    # must leave a pending transaction on the shared connection alone.
+    return await write_memory_ids(db, retire, memory_id, survivor_id, commit=False)

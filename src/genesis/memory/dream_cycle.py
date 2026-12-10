@@ -1580,7 +1580,7 @@ async def rollback(
     The run's restored originals then sit beside a kept synthesis in recall: a
     duplicate, not a dangling pointer.
     """
-    from genesis.db.connection import get_db
+    from genesis.db.connection import ConnectionCleanupError, get_db
     from genesis.db.crud import pending_embeddings
     from genesis.memory.delete_tombstones import record_completed_delete
     from genesis.qdrant.collections import delete_point, update_payload
@@ -1635,8 +1635,10 @@ async def rollback(
     synthesis_ids = [row[0] for row in await cursor.fetchall()]
     databases = await db.execute_fetchall("PRAGMA database_list") if synthesis_ids else ()
     path = next((row[2] for row in databases if row[1] == "main"), "")
+    cleanup_failed = False
 
     async def delete_synthesis(sid: str) -> None:
+        nonlocal cleanup_failed
         writer = None
         committed = False
         try:
@@ -1677,15 +1679,31 @@ async def rollback(
             committed = True
             report["syntheses_deleted"] += 1
         except Exception as exc:
-            if path and writer is not None:
-                await writer.rollback()
-            elif writer is not None:
-                await writer.commit()
             report["errors"].append({"synthesis_id": sid, "error": str(exc)})
+            if isinstance(exc, ConnectionCleanupError):
+                cleanup_failed = True
+            if writer is not None:
+                try:
+                    if path:
+                        await writer.rollback()
+                    else:
+                        await writer.commit()
+                except Exception as cleanup_error:
+                    cleanup_failed = True
+                    report["errors"].append({
+                        "synthesis_id": sid,
+                        "phase": "writer_rollback" if path else "writer_commit",
+                        "error": str(cleanup_error),
+                    })
         finally:
             try:
                 if path and writer is not None:
                     await writer.close()
+            except Exception as close_error:
+                cleanup_failed = True
+                report["errors"].append({
+                    "synthesis_id": sid, "phase": "writer_close", "error": str(close_error),
+                })
             finally:
                 if committed:
                     from genesis.memory.graph import invalidate_graph_cache
@@ -1693,6 +1711,8 @@ async def rollback(
                     invalidate_graph_cache()
     for sid in synthesis_ids:
         await write_memory_ids(db, partial(delete_synthesis, sid), sid, commit=False)
+        if cleanup_failed:
+            break
 
     logger.info(
         "Dream cycle rollback %s: restored %d, deleted %d syntheses, %d errors",

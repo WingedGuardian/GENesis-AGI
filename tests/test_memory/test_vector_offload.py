@@ -297,7 +297,9 @@ async def test_failed_cross_session_query_after_cancel_does_not_process_more_ite
 
 
 @pytest.mark.parametrize("entry", ["auto_link", "connection_pass"])
-@pytest.mark.parametrize("operation", ["retirement", "target-delete", "source-delete", "target-rollback", "source-rollback"])
+@pytest.mark.parametrize("operation", [
+    "target-retirement", "source-retirement", "target-delete", "source-delete", "target-rollback", "source-rollback",
+])
 async def test_link_search_skips_an_endpoint_changed_during_sampling(db, entry, operation):
     from genesis.db.crud import memory, memory_links
     from genesis.memory.delete_tombstones import complete_open_tombstones, enqueue_tombstone
@@ -333,10 +335,10 @@ async def test_link_search_skips_an_endpoint_changed_during_sampling(db, entry, 
     links = asyncio.create_task(call)
     try:
         await asyncio.wait_for(captured.wait(), 3)
-        if operation == "retirement":
-            await _deprecate_memory(qdrant, db, "retired", survivor_id="survivor", run_id="fixture")
+        removed = "retired" if operation.startswith("target-") else "origin"
+        if operation.endswith("-retirement"):
+            await _deprecate_memory(qdrant, db, removed, survivor_id="survivor", run_id="fixture")
         else:
-            removed = "retired" if operation.startswith("target-") else "origin"
             if operation.endswith("-rollback"):
                 await db.execute(
                     "UPDATE memory_metadata SET dream_cycle_run_id = 'synthesis:fixture' WHERE memory_id = ?",

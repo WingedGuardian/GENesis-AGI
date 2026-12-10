@@ -1247,6 +1247,49 @@ class TestRollback:
         )
         assert len(rows) == 1 and rows[0][0] == "completed" and rows[0][1]
 
+    @pytest.mark.parametrize("delete_fails", [False, True])
+    async def test_rollback_reports_writer_close_failure_without_deleting_more(self, db, monkeypatch, delete_fails):
+        from genesis.db import connection
+        from genesis.memory.dream_cycle import rollback
+
+        await db.executemany(
+            "INSERT INTO memory_metadata (memory_id, created_at, dream_cycle_run_id) "
+            "VALUES (?, '2026-01-01', 'synthesis:fixture')",
+            [("synth-1",), ("synth-2",)],
+        )
+        await db.commit()
+        get_db = connection.get_db
+
+        class OwnedWriter:
+            def __init__(self, writer):
+                self.writer = writer
+
+            def __getattr__(self, name):
+                return getattr(self.writer, name)
+
+            async def close(self):
+                await self.writer.close()
+                raise OSError("synthetic writer close error")
+
+        async def open_owned(*args, **kwargs):
+            return OwnedWriter(await get_db(*args, **kwargs))
+
+        monkeypatch.setattr(connection, "get_db", open_owned)
+        qdrant = MagicMock()
+        if delete_fails:
+            qdrant.delete.side_effect = RuntimeError("synthetic vector outage")
+        report = await rollback("fixture", qdrant=qdrant, db=db)
+        qdrant.delete.assert_called_once()
+        assert report["syntheses_deleted"] == (0 if delete_fails else 1)
+        assert report["errors"][-1]["phase"] == "writer_close"
+        assert "synthetic writer close error" in report["errors"][-1]["error"]
+        if delete_fails:
+            assert report["errors"][0]["error"] == "synthetic vector outage"
+        rows = await db.execute_fetchall(
+            "SELECT memory_id FROM memory_metadata WHERE dream_cycle_run_id = 'synthesis:fixture'",
+        )
+        assert len(rows) == (2 if delete_fails else 1)
+
     async def test_unrelated_commit_cannot_release_the_rollback_delete_guard(self, db, monkeypatch):
         from genesis.db import connection
         from genesis.memory.dream_cycle import rollback
