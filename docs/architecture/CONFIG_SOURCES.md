@@ -115,6 +115,7 @@ root ignores the whole file (warning); a non-mapping section ignores that sectio
 | `ollama_enabled()` | env `GENESIS_ENABLE_OLLAMA` | yaml `network.ollama_enabled` | `False` | non-empty |
 | `embed_priority_tier()` | env `GENESIS_EMBED_PRIORITY_TIER` | yaml `memory.embed_priority_tier` | `True` | non-empty |
 | `embed_local_first()` | env `GENESIS_EMBED_LOCAL_FIRST` | yaml `memory.embed_local_first` | `False` | non-empty |
+| `embedding_cache_size_bytes()` | yaml `memory.embedding_cache_size_bytes` | default | `1000000000` | positive integer |
 | `build_lane_enabled()` | env `GENESIS_BUILD_LANE_ENABLED` | yaml `build_lane.enabled` | `False` | **present** |
 | `models_md_synthesis_enabled()` | env `GENESIS_MODELS_MD_SYNTHESIS_OFF` (inverted) | yaml `models_md_synthesis.enabled` | `True` | present |
 | `github_user()` | env `GENESIS_GITHUB_USER` | yaml `github.user` | `""` | non-empty |
@@ -184,6 +185,14 @@ the domain's `needs_restart` flag is the stated contract.
   save copies a repo-sibling overlay into the user dir, which then shadows it.
   `outreach` and `confidence_gates` have no validator, so their values are written
   unchecked (#2446).
+- **Concurrent saves:** the MCP settings tool, dashboard Settings and Surplus
+  endpoints, and Board setup acquire an exclusive advisory lock at
+  `~/.genesis/.config-write.lock` before reading the overlay they will update.
+  The lock lives alongside the config tree and outside its backup inventory.
+  A waiting save can be cancelled, and the lock wait is limited to five seconds.
+  Board setup publishes the new project number only after re-reading the
+  overlay following GitHub project creation. If another project was recorded
+  meanwhile, setup leaves the recorded project and reports the new project number.
 - **Ego settings:** when `~/.genesis/config/ego.yaml` exists, it is the base.
   The runtime and both settings surfaces use the overlay selected for that
   base, so a save cannot activate a repo-local value the Ego was ignoring.

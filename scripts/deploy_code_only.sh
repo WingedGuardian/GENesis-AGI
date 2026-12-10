@@ -95,7 +95,11 @@
 # It is long-running (up to the lock wait plus the health window) and restarts
 # the server the calling session may depend on, so launch deploy and restart
 # DETACHED, as a transient systemd unit, never under a tool timeout or a session's
-# background job (both die with the session). Substitute your checkout for
+# background job (both die with the session).
+#   scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items>]
+# does that in one command: it checks linger, forwards only the variables that
+# are set (`--setenv=NAME` with NAME unset hands the unit NAME="", MEASURED on
+# systemd 255), and verifies the launch. By hand: substitute your checkout for
 # $HOME/genesis, and the mode you want for `deploy`. The unit name carries the
 # time to the nanosecond, so a second launch queues on the lock instead of
 # failing on a name in use. It needs linger

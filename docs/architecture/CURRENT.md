@@ -66,6 +66,16 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
+One worker thread per process opens the disk cache on first use and owns one
+connection per cache directory. It also handles reads, writes, eviction, and
+sampling the entry count. The disk tier expires entries after seven days and
+defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
+every cache-opening process after a deployment or size change. Older processes
+can continue evicting using their previous limit until they exit.
+The server runtime waits up to two seconds per cache lease during shutdown.
+The cache worker retains the queued close if the runtime continues teardown.
+
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance
 side.
@@ -274,7 +284,14 @@ Easy-to-forget mechanisms:
   blocked frame on stderr, instead of being killed silently. Every run also
   writes one `[hook-phases]` stderr line (`scripts/hooks/hook_phases.py`): the
   milliseconds each step took, the container's pressure stall averages, and,
-  on a hard stop, the step that was cut. The
+  on a hard stop, the step that was cut. On the server side every recall's
+  `timings_ms` (log line and `recall_trace` row) names where a cancelled request
+  was: the second query embed, each vector search's queue and call time with
+  planned/submitted/started/done counts written from the worker thread, graph
+  expansion split into its link, point and pair reads, and the container's CPU,
+  I/O and memory stall time during the request (`psi_*_ms`, null when
+  unreadable). Graph expansion's metric row is written after the response on
+  this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
@@ -878,6 +895,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   cause. Missing/unusable overload turn counts remain retryable by explicit
   policy, not proof of pre-work failure. See `cc/exceptions.py`,
   `cc/transient_retry.py` and `docs/reference/inbox-replay-safety.md`.
+- The continuous Ego window driver wraps the Claude Agent SDK. A launcher
+  owns the process group and waits for a durable run receipt before starting
+  Claude Code. The driver groups results at the CLI's idle boundary, reports
+  per-turn usage, and reports whether replay is safe after a transient error.
 
 - **`gh` holds NO GitHub credential in any dispatched session — the SESSION may
   still reach one** (`cc/invoker.py` `_sealed_gh_config_dir` / `_gh_hardening` /
@@ -1871,6 +1892,17 @@ other intake evidence retains its dated basis.
   contrast the intake bypass in entry 4. A distilled batch's credential units
   go through the credential chokepoint; its other units are stored as written
   (uploaded documents are not redacted, owner ruling 2026-11-23).
+  Scoped caller-file change: optional orchestrator read locations keep original
+  source/directory identities in manifest/cache/tree keys; actual file extraction,
+  original copies and PageIndex uploads use the read location. Omitted options
+  retain ordinary processor origins and traversal behavior. The existing HOME
+  guard applies to the automatic tree upload. Ordinary and shared file
+  writers claim the canonical origin before publishing under a stored key.
+  An incompatible or unverified legacy origin refuses replacement. Existing
+  records stay readable. The install owner can preview and confirm a legacy
+  key's file origin with `python -m genesis.knowledge.reconcile_source`.
+  This stamp covers that path contract; other intake
+  mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1
   `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.
@@ -2133,9 +2165,15 @@ The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
 credentials and forwards shared-only RPC through the qualified SDK dispatcher.
 It preserves request IDs, reports uncertain outcomes without resending tools,
 retires failed generations for later requests and handles stdin EOF with
-cancellable pipe output. This remains inert groundwork: caller-path integration,
-the local/bookmark union, per-tool stages, native-client checks and matched
-measurements still gate registration changes. See
+cancellable pipe output. Its versioned `/mcp/v1` endpoint shares the same SDK
+manager and guards as `/mcp`; nine immediate file fields use caller-cwd
+interpretation, and ingestion keeps original cache/manifest identities while
+reading the caller file. The caller's resume file/text decision travels with
+the request. Task submission validates required input before path interpretation.
+Missing shared scope and invalid supplied hints refuse before file consumers.
+Ordinary stdio retains its defaults.
+This remains inert groundwork: the local/bookmark union, per-tool stages,
+native-client checks and matched measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
 
 The neural monitor includes the non-routing **Fallback** observation, and the
@@ -2727,11 +2765,16 @@ modules: [ego, identity, deliberation]
 verified: 6b33f10fa 2026-12-05
 ```
 
-- **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
-  and Genesis ego (COO, Sonnet, profile `reflection`), sharing `EgoSession`
+- There are two Egos. The User Ego (CEO, Opus) uses the `ego_cycle_user`
+  MCP profile and the Genesis Ego (COO, Sonnet) uses `ego_cycle_genesis`.
+  Both share `EgoSession`
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- The two Ego cycle profiles expose `ego_cycle_recall` through a per-session
+  stdio server. The tool defaults to that Ego's journal and can explicitly
+  search both journals. It returns bounded results and includes cycle output
+  on request. The FTS5 index refers to the existing journal.
 - Continuous-window settings and storage are groundwork. Both Egos default to
   classic cycles. The window and turn tables hold lifecycle and usage, and
   continuous journal entries can point back to a window and turn. Existing
