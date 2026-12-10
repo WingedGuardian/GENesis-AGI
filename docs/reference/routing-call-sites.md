@@ -54,6 +54,7 @@ runtime path.
 | `36_code_auditor` | Surplus codebase review | Idle time |
 | `cc_update_analysis` | Analyze CC version changes | On CC update |
 | `outreach_email_triage` | Weekly email batch filter | Per email batch |
+| `correction_classify` | Judge the owner's typed turns for corrections and draft scoped learned rules | Per extraction cycle with new owner turns |
 
 ## Partially Wired (5) — Code Exists, Not Yet Triggered
 
@@ -159,6 +160,14 @@ see the linked commit / PR.
 | 2026-07-13 | Removed orphaned legacy ego sites `7_ego_cycle` + `8_ego_compaction` from YAML, `ESSENTIAL_CLOUD_SITES`, and `_TMP_HIGH_SKIP`; marked both `DEPRECATED_REMOVED` in `_call_site_meta.py`; snapshot builder now skips `DEPRECATED_REMOVED` sites even with a stale `last_run` row. Ego group refreshed to the live `7_user`/`7_genesis_ego_cycle` + `40_ego_focus_selection`; dead `2_triage`/`bookmark_enrichment` tiles dropped. | ✅ Done |
 
 ## Changelog
+
+### 2026-12-07 — Learned-rules capture call site
+
+Added `correction_classify` (66 → 67 call sites): one batched call per memory
+extraction cycle judges the owner's typed turns in foreground Claude Code
+sessions for corrections; `learning/corrections.py` checks each result in code
+before storing a learned rule. Workhorse chain led by `glm`, background retry
+profile; grouped under Awareness on the neural monitor.
 
 ### 2026-12-02 — /resume done-marker sweep wired
 

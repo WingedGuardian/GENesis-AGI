@@ -20,6 +20,7 @@ from typing import Any
 import aiosqlite
 
 from genesis.awareness.types import USER_FACING_SIGNALS
+from genesis.ego.context import ContextReceipts, ContextSections
 from genesis.ego.domain_classifier import is_genesis_internal as _is_genesis_internal
 from genesis.ego.types import NEUTRAL_STATUS
 
@@ -93,6 +94,17 @@ class UserEgoContextBuilder:
         context_weights: dict[str, str] | None = None,
         focus_id: str | None = None,
     ) -> str:
+        return "\n".join(text for _, text in await self.build_sections(
+            context_weights=context_weights, focus_id=focus_id, receipts=None,
+        ))
+
+    async def build_sections(
+        self,
+        *,
+        context_weights: dict[str, str] | None = None,
+        focus_id: str | None = None,
+        receipts: ContextReceipts | None,
+    ) -> ContextSections:
         """Assemble the full user ego context.
 
         Parameters
@@ -121,13 +133,13 @@ class UserEgoContextBuilder:
             if weights.get(section) in ("skip", "light"):
                 weights[section] = "deep"
 
-        sections: list[str] = []
-        sections.append("# USER_EGO_CONTEXT — What Does the User Need?\n")
-        sections.append(
+        sections: ContextSections = [
+            ("title", "# USER_EGO_CONTEXT — What Does the User Need?\n"),
+            ("identity",
             "*You are Genesis's user-facing intelligence. "
             "This is your user's world. What would they ask you "
-            "to do if they were here right now?*\n"
-        )
+            "to do if they were here right now?*\n"),
+        ]
 
         # Map weight keys → section methods. Order matches the original
         # build() order for deterministic output.
@@ -167,14 +179,18 @@ class UserEgoContextBuilder:
             if depth == "skip":
                 continue
             is_async = asyncio.iscoroutinefunction(method)
-            if depth == "light":
+            if key == "escalations" and receipts is not None:
+                result = await self._genesis_escalations_section(
+                    depth=depth, receipt_ids=receipts.setdefault(key, []),
+                )
+            elif depth == "light":
                 result = await method(depth="light") if is_async else method(depth="light")
             else:
                 # "deep" or "always" — full depth (default behavior)
                 result = await method() if is_async else method()
-            sections.append(result)
+            sections.append((key, result))
 
-        return "\n".join(sections)
+        return sections
 
     # -- Section builders --
 
@@ -783,7 +799,9 @@ class UserEgoContextBuilder:
         }
     )
 
-    async def _genesis_escalations_section(self, *, depth: str = "deep") -> str:
+    async def _genesis_escalations_section(
+        self, *, depth: str = "deep", receipt_ids: list[str] | None = None,
+    ) -> str:
         """Escalations from the Genesis ego that need user ego attention.
 
         Pure infrastructure escalations (matching ``_INFRA_ESCALATION_KEYWORDS``)
@@ -827,12 +845,15 @@ class UserEgoContextBuilder:
         # Read-receipt (non-fatal): these escalations were pulled into the user
         # ego's context this cycle; already-seen ones demote below unread next
         # cycle. r[0] is the observation id.
-        try:
-            from genesis.db.crud import observations as _obs_crud
+        if receipt_ids is not None:
+            receipt_ids.extend(row[0] for row in rows)
+        else:
+            try:
+                from genesis.db.crud import observations as _obs_crud
 
-            await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
-        except Exception:
-            logger.debug("Failed to record escalation read-receipts", exc_info=True)
+                await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
+            except Exception:
+                logger.debug("Failed to record escalation read-receipts", exc_info=True)
 
         if not rows:
             lines.append("*No escalations from Genesis ego.*\n")

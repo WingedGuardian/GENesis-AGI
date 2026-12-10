@@ -1073,9 +1073,9 @@
             "description": "low | medium | high | xhigh | max."
           },
           "timeout_minutes": {
-            "default": 15,
+            "default": 120,
             "type": "integer",
-            "description": "Max runtime (default 15, max 60)."
+            "description": "Max runtime (default 120, max 240)."
           },
           "notify": {
             "default": true,

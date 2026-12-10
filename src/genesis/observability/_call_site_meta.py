@@ -619,6 +619,13 @@ _CALL_SITE_META: dict[str, dict] = {
         "status_reason": "WIRED",
         "see_also": ["7_task_retrospective"],
     },
+    "correction_classify": {
+        "description": "Learned-rules capture: one batched call per memory-extraction cycle judges the owner's typed turns in foreground Claude Code sessions (each with the Genesis turn before it) for corrections, with scope, rule and verbatim quote. Code checks every result before learning/corrections.py stores it.",
+        "category": "classification",
+        "frequency": "Per extraction cycle with new owner turns (every 2h at most)",
+        "model_tier": "frontier",
+        "wired": True,
+    },
     "autonomous_executor_reasoning": {
         "description": "Non-tooling reasoning for autonomous executor steps (research/analysis/synthesis). API-first via AutonomousDispatchRouter.",
         "category": "reasoning",

@@ -192,7 +192,9 @@ def test_load_full_yaml(monkeypatch):
     # control-tag turns, fast for turns composed during a live call).
     # 2026-12-02: 63 → 66 after resume_done_judge_a / _judge_b / _auditor added
     # (the /resume done-marker classifier; headless CC, repo_pulse shape).
-    assert len(cfg.call_sites) == 66
+    # 2026-12-07: 66 → 67 after correction_classify added (learned-rules capture).
+    assert len(cfg.call_sites) == 67
+    assert "correction_classify" in cfg.call_sites
     for site in ("resume_done_judge_a", "resume_done_judge_b", "resume_done_auditor"):
         # Session excerpts go only to Anthropic via headless CC: no API chain.
         assert cfg.call_sites[site].dispatch == "cli"

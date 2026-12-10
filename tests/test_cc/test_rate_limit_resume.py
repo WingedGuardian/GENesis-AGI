@@ -199,3 +199,57 @@ async def test_wire_rate_limit_resume_registers_job():
         assert job.max_instances == 1
     finally:
         sched.shutdown(wait=False)
+
+
+async def test_the_tick_reclaims_with_the_runners_live_sessions(db, monkeypatch):
+    """The resume tick asks the direct-session runner which sessions it holds,
+    so a park's retry is judged live exactly, not by its claim's age."""
+    from unittest.mock import AsyncMock as _AM
+
+    _force(monkeypatch, "off")
+    rt = _rt(db)
+    rt._direct_session_runner = MagicMock()
+    rt._direct_session_runner.active_session_ids = MagicMock(return_value=frozenset({"s-1"}))
+    recover = _AM(return_value=0)
+    monkeypatch.setattr(parks, "recover_stale_resuming", recover)
+
+    await run_resume_tick(rt, now=NOW)
+
+    assert recover.await_args.kwargs["live_session_ids"]() == frozenset({"s-1"})
+
+
+async def test_the_tick_falls_back_when_there_is_no_runner(db, monkeypatch):
+    from unittest.mock import AsyncMock as _AM
+
+    _force(monkeypatch, "off")
+    rt = _rt(db)
+    rt._direct_session_runner = None
+    recover = _AM(return_value=0)
+    monkeypatch.setattr(parks, "recover_stale_resuming", recover)
+
+    await run_resume_tick(rt, now=NOW)
+
+    assert recover.await_args.kwargs["live_session_ids"]() is None
+
+
+async def test_the_tick_closes_delivered_parks_before_it_reclaims(db, monkeypatch):
+    """A park whose retry completed is closed first, so the reclaim that follows
+    cannot send its work again."""
+    from unittest.mock import AsyncMock as _AM
+
+    _force(monkeypatch, "off")
+    order: list[str] = []
+    monkeypatch.setattr(
+        parks,
+        "close_delivered_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("close") or 0),
+    )
+    monkeypatch.setattr(
+        parks,
+        "recover_stale_resuming",
+        _AM(side_effect=lambda *a, **k: order.append("reclaim") or 0),
+    )
+
+    await run_resume_tick(_rt(db), now=NOW)
+
+    assert order == ["close", "reclaim"]

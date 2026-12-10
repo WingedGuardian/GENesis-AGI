@@ -244,7 +244,7 @@ _OPTIONS = (
     | _TITLE
 )
 
-sp = pg = plan_doc = discarded_write = pr_body_reader = issue_labels = None  # bound by _load()
+sp = pg = plan_doc = discarded_write = pr_body_reader = issue_labels = issue_evidence = None  # bound by _load()
 #: Parse seconds spent so far, and the creates the clock stopped (reset per call).
 _parse_spent = 0.0
 _unchecked: list[str] = []

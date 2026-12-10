@@ -1452,6 +1452,10 @@ async def _proactive_impl(
         recall_event_id=trace.get("trace_id") if trace is not None else None,
         # Every COMPUTED neighbor, including shadow mode's (not injected).
         neighbor_sink=_graph_seen,
+        # The budgeted path never waits on the expansion's metric row; the MCP
+        # tool (defer_side_effects=False) keeps the inline write.
+        defer_metric=defer_side_effects,
+        stats=stats,
     )
     if trace is not None:
         trace["graph_mode"] = graph_expansion.expansion_mode()

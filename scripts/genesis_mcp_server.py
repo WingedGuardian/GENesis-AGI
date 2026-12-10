@@ -28,7 +28,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot"}
+_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot", "ego"}
 
 _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     "health": frozenset(
@@ -56,6 +56,9 @@ _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     ),
     "recon": frozenset(),  # No additional secret reads beyond _MCP_VARS.
     "discord-bot": frozenset(),  # DISCORD_BOT_TOKEN is already in _MCP_VARS.
+    # mcp/ego_recall.py reads the database via _MCP_VARS. Its scope, GENESIS_EGO_SOURCE,
+    # comes from the session config and is deliberately not loadable from secrets.env.
+    "ego": frozenset(),
 }
 
 _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -64,6 +67,7 @@ _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
     "outreach": ("DISCORD_WEBHOOK_",),  # mcp/outreach_mcp.py via _discord_webhook_env
     "recon": (),  # No additional dynamic key families.
     "discord-bot": (),  # No additional dynamic key families.
+    "ego": (),  # No dynamic key families.
 }
 
 _STANDALONE_ROUTER_SERVERS = frozenset({"health", "memory", "outreach", "recon"})
@@ -197,6 +201,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.host = "127.0.0.1"
     if args.external_client and args.server not in {"health", "memory"}:
         parser.error("External client profiles support only health and memory servers")
+    if args.server == "ego" and args.transport != "stdio":
+        parser.error("The Ego recall server supports stdio only")
     return args
 
 
@@ -399,6 +405,7 @@ def _bootstrap_memory(
                 )
                 read_pool = None
 
+        storage_embedding = recall_embedding = None
         try:
 
             # Bootstrap standalone router for LLM-dependent tools
@@ -444,15 +451,22 @@ def _bootstrap_memory(
             clear_mcp_crash("memory")
             yield
         finally:
-            # Pool FIRST, then db: an in-flight read that loses the close race
-            # gets ReadPoolClosed from acquire() and falls back to the shared
-            # connection, which must therefore still be open. Nested so a pool
-            # close failure can never leak the db handle.
             try:
-                if read_pool is not None:
-                    await read_pool.close()
+                for embedder in (storage_embedding, recall_embedding):
+                    if embedder is not None:
+                        try:
+                            await embedder.close_cache()
+                        except Exception:
+                            logger.exception("Embedding cache close failed")
             finally:
-                await db.close()
+                # An in-flight read may fall back to the shared connection
+                # when the pool closes. Keep the shared connection open until
+                # pool shutdown finishes, even if cache cleanup was interrupted.
+                try:
+                    if read_pool is not None:
+                        await read_pool.close()
+                finally:
+                    await db.close()
 
     if not _DEFAULT_DB.exists():
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)
@@ -821,6 +835,17 @@ def main(argv: list[str] | None = None) -> None:
         )
     except Exception:
         logger.warning("Could not install MCP environment read recorder", exc_info=True)
+
+    # The Ego recall server runs its own stdio app, after the secrets load (it
+    # reads GENESIS_DB_PATH) and the environment-read recorder, like every server.
+    if args.server == "ego":
+        if not is_genesis_enabled():
+            _run_disabled_stub({"transport": "stdio"})
+            return
+        from genesis.mcp.ego_recall import mcp
+
+        mcp.run(transport="stdio")
+        return
 
     if args.shared_service is not None:
         from genesis.env import genesis_home

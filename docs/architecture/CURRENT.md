@@ -66,6 +66,16 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
+One worker thread per process opens the disk cache on first use and owns one
+connection per cache directory. It also handles reads, writes, eviction, and
+sampling the entry count. The disk tier expires entries after seven days and
+defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
+every cache-opening process after a deployment or size change. Older processes
+can continue evicting using their previous limit until they exit.
+The server runtime waits up to two seconds per cache lease during shutdown.
+The cache worker retains the queued close if the runtime continues teardown.
+
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance
 side.
@@ -274,7 +284,14 @@ Easy-to-forget mechanisms:
   blocked frame on stderr, instead of being killed silently. Every run also
   writes one `[hook-phases]` stderr line (`scripts/hooks/hook_phases.py`): the
   milliseconds each step took, the container's pressure stall averages, and,
-  on a hard stop, the step that was cut. The
+  on a hard stop, the step that was cut. On the server side every recall's
+  `timings_ms` (log line and `recall_trace` row) names where a cancelled request
+  was: the second query embed, each vector search's queue and call time with
+  planned/submitted/started/done counts written from the worker thread, graph
+  expansion split into its link, point and pair reads, and the container's CPU,
+  I/O and memory stall time during the request (`psi_*_ms`, null when
+  unreadable). Graph expansion's metric row is written after the response on
+  this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
@@ -878,6 +895,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   cause. Missing/unusable overload turn counts remain retryable by explicit
   policy, not proof of pre-work failure. See `cc/exceptions.py`,
   `cc/transient_retry.py` and `docs/reference/inbox-replay-safety.md`.
+- The continuous Ego window driver wraps the Claude Agent SDK. A launcher
+  owns the process group and waits for a durable run receipt before starting
+  Claude Code. The driver groups results at the CLI's idle boundary, reports
+  per-turn usage, and reports whether replay is safe after a transient error.
 
 - **`gh` holds NO GitHub credential in any dispatched session — the SESSION may
   still reach one** (`cc/invoker.py` `_sealed_gh_config_dir` / `_gh_hardening` /
@@ -1871,6 +1892,17 @@ other intake evidence retains its dated basis.
   contrast the intake bypass in entry 4. A distilled batch's credential units
   go through the credential chokepoint; its other units are stored as written
   (uploaded documents are not redacted, owner ruling 2026-11-23).
+  Scoped caller-file change: optional orchestrator read locations keep original
+  source/directory identities in manifest/cache/tree keys; actual file extraction,
+  original copies and PageIndex uploads use the read location. Omitted options
+  retain ordinary processor origins and traversal behavior. The existing HOME
+  guard applies to the automatic tree upload. Ordinary and shared file
+  writers claim the canonical origin before publishing under a stored key.
+  An incompatible or unverified legacy origin refuses replacement. Existing
+  records stay readable. The install owner can preview and confirm a legacy
+  key's file origin with `python -m genesis.knowledge.reconcile_source`.
+  This stamp covers that path contract; other intake
+  mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1
   `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.
@@ -2133,9 +2165,15 @@ The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
 credentials and forwards shared-only RPC through the qualified SDK dispatcher.
 It preserves request IDs, reports uncertain outcomes without resending tools,
 retires failed generations for later requests and handles stdin EOF with
-cancellable pipe output. This remains inert groundwork: caller-path integration,
-the local/bookmark union, per-tool stages, native-client checks and matched
-measurements still gate registration changes. See
+cancellable pipe output. Its versioned `/mcp/v1` endpoint shares the same SDK
+manager and guards as `/mcp`; nine immediate file fields use caller-cwd
+interpretation, and ingestion keeps original cache/manifest identities while
+reading the caller file. The caller's resume file/text decision travels with
+the request. Task submission validates required input before path interpretation.
+Missing shared scope and invalid supplied hints refuse before file consumers.
+Ordinary stdio retains its defaults.
+This remains inert groundwork: the local/bookmark union, per-tool stages,
+native-client checks and matched measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
 
 The neural monitor includes the non-routing **Fallback** observation, and the
@@ -2727,16 +2765,25 @@ modules: [ego, identity, deliberation]
 verified: 6b33f10fa 2026-12-05
 ```
 
-- **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
-  and Genesis ego (COO, Sonnet, profile `reflection`), sharing `EgoSession`
+- There are two Egos. The User Ego (CEO, Opus) uses the `ego_cycle_user`
+  MCP profile and the Genesis Ego (COO, Sonnet) uses `ego_cycle_genesis`.
+  Both share `EgoSession`
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- The two Ego cycle profiles expose `ego_cycle_recall` through a per-session
+  stdio server. The tool defaults to that Ego's journal and can explicitly
+  search both journals. It returns bounded results and includes cycle output
+  on request. The FTS5 index refers to the existing journal.
 - Continuous-window settings and storage are groundwork. Both Egos default to
   classic cycles. The window and turn tables hold lifecycle and usage, and
   continuous journal entries can point back to a window and turn. Existing
   classic journal rows have no window attribution. The dashboard settings
   editor and owner-attended settings calls can change window settings.
+  The context builders also expose keyed sections for window wakes. The
+  structured history reads the latest assessment plus outcome and proposal
+  counts for the same Ego. Observation receipts can be deferred until the
+  corresponding section is sent.
 - **Questions channel (`questions[]` in both output contracts)**: the ego can
   ASK the user directly — no approval gate (asking is NOTIFY_USER-class).
   `_process_questions` → ONE sequential background task → outreach
@@ -4602,6 +4649,32 @@ verified: 242ea4a32 2026-11-30
   to 8 attempts and then raises `procedure_extraction_lost`. Each lesson built
   from a part also logs its grounding against the part alone, to measure
   lessons built from the context turns.
+- **Learned-rules capture** (`learning/corrections.py`, router site
+  `correction_classify`): after each memory-extraction cycle saves its
+  watermarks, one background call judges the owner-typed turns of foreground
+  Claude Code sessions newly read that cycle (last 7 days, newest 40), each with
+  the Genesis turn before it. Code keeps a result only if its quote is the
+  owner's verbatim words in that turn and in no Genesis or context message
+  before it (the delta and up to 200 earlier messages; compaction summaries
+  excluded; light markdown stripped), and the rule survives credential
+  redaction. A restatement adds evidence;
+  `global`/`dev` rules at confidence 0.7 or more that the owner's steering does
+  not already state are stored under `max_new_per_day`. Results that would relax
+  a gate, rest on quoted material (a blockquote or fenced block counts; stored
+  `external_untrusted`), have a quote under 3 words or sharing no word with the
+  rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
+  cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
+  the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules files** (`identity/learned.py`): `render_all` writes each
+  scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
+  (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
+  start and after a capture batch adds a rule or evidence, under a fixed
+  header (never grants approval, never waives a gate, loses to owner text); one
+  `- rule [source; added; id]` line each, within 3,000 UTF-16 units per scope,
+  oldest that do not fit left out of the file with a count notice. The store
+  refuses rule text that looks like file structure or a `[x; y; z]` entry.
+  `learned_text(scope)` (`identity/learned_read.py`, no database imports)
+  returns the file only in `live`; nothing calls it yet.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -5016,6 +5089,9 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **DeepSeek V4.1 Flash 1017**: the native `deepseek-flash` alias already resolves
+  to 1017. The OpenRouter rung explicitly pins the same revision and excludes
+  DeepInfra text-inference endpoints. Chain order and membership are unchanged.
 - **litellm loads on first use, not on import** (#3558): `litellm_delegate`
   imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
   worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing
@@ -6836,6 +6912,11 @@ verified: 81bbdb0a9 2026-11-08
   confirmation consumption, findings, reflection keys, marks and reviewer
   attribution participate; real policy changes still return unknown, and an
   exhausted budget still requires approval. Head/review/ancestry checks remain.
+  Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
+  for the shared shell safety decisions and file guards on patch targets.
+  Native hook errors and approval-required decisions stop the tool. The
+  project loads guard code from the primary checkout and passes the native
+  tool's working directory into the shared guards.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator

@@ -850,3 +850,206 @@ def test_reranker_env_kill_various_truthy(config_dirs, monkeypatch):
         assert graph_expansion.reranker_enabled() is False
     monkeypatch.setenv("GENESIS_MEMORY_RERANK_OFF", "0")
     assert graph_expansion.reranker_enabled() is True
+
+
+# --- the metric write is deferred on the budgeted path (recall-reliability P1) ---
+
+
+async def _drain_tasks() -> None:
+    import asyncio
+
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def test_maybe_expand_deferred_metric_returns_before_the_write(
+    db, qdrant, config_dirs, monkeypatch
+):
+    import asyncio
+
+    await _seed_linked_pair(db, qdrant)
+    gate = asyncio.Event()
+    real = graph_expansion.j9_eval.insert_event
+
+    async def _slow(*args, **kwargs):
+        await gate.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(graph_expansion.j9_eval, "insert_event", _slow)
+    stats: dict = {}
+
+    # Bounded: an inline write would wait on the gate forever, so a regression
+    # fails here instead of hanging the run.
+    out = await asyncio.wait_for(
+        graph_expansion.maybe_expand(
+            db,
+            qdrant,
+            [_result(point_id("seed-1"))],
+            surface="proactive",
+            defer_metric=True,
+            stats=stats,
+        ),
+        timeout=5,
+    )
+
+    assert [r.memory_id for r in out] == [point_id("seed-1")]
+    assert await _event_rows(db) == []  # returned while the write is still blocked
+    assert stats["graph_emit_deferred"] == 1
+    assert "graph_emit_ms" not in stats and "graph_emit_inline" not in stats
+    gate.set()
+    await _drain_tasks()
+    assert len(await _event_rows(db)) == 1
+
+
+async def test_maybe_expand_deferred_metric_runs_inline_at_the_cap(
+    db, qdrant, config_dirs, monkeypatch
+):
+    from genesis.memory import retrieval
+
+    await _seed_linked_pair(db, qdrant)
+    monkeypatch.setattr(
+        retrieval, "_deferred_side_effects_count", retrieval._DEFERRED_SIDE_EFFECT_CAP
+    )
+    stats: dict = {}
+
+    await graph_expansion.maybe_expand(
+        db,
+        qdrant,
+        [_result(point_id("seed-1"))],
+        surface="proactive",
+        defer_metric=True,
+        stats=stats,
+    )
+
+    assert len(await _event_rows(db)) == 1  # written before the call returned
+    assert stats["graph_emit_inline"] == 1
+    assert "graph_emit_ms" in stats and "graph_emit_deferred" not in stats
+
+
+async def test_maybe_expand_deferred_metric_runs_inline_under_queue_pressure(
+    db, qdrant, config_dirs, monkeypatch
+):
+    from genesis.memory import retrieval
+
+    await _seed_linked_pair(db, qdrant)
+
+    def _refuse(coro, *, name, db=None):
+        coro.close()
+        return False
+
+    monkeypatch.setattr(retrieval, "_schedule_deferred_side_effects", _refuse)
+    stats: dict = {}
+
+    await graph_expansion.maybe_expand(
+        db,
+        qdrant,
+        [_result(point_id("seed-1"))],
+        surface="proactive",
+        defer_metric=True,
+        stats=stats,
+    )
+
+    assert len(await _event_rows(db)) == 1
+    assert stats["graph_emit_inline"] == 1
+
+
+async def test_maybe_expand_shutdown_refusal_writes_nothing_inline(
+    db, qdrant, config_dirs, monkeypatch
+):
+    from genesis.memory import retrieval
+
+    await _seed_linked_pair(db, qdrant)
+
+    def _shutdown(coro, *, name, db=None):
+        coro.close()
+        return None
+
+    monkeypatch.setattr(retrieval, "_schedule_deferred_side_effects", _shutdown)
+    stats: dict = {}
+
+    await graph_expansion.maybe_expand(
+        db,
+        qdrant,
+        [_result(point_id("seed-1"))],
+        surface="proactive",
+        defer_metric=True,
+        stats=stats,
+    )
+
+    assert await _event_rows(db) == []
+    # Nothing was written, so neither flag may claim a write.
+    assert "graph_emit_deferred" not in stats and "graph_emit_inline" not in stats
+
+
+async def test_maybe_expand_without_defer_writes_inline_and_times_the_stages(
+    db, qdrant, config_dirs
+):
+    await _seed_linked_pair(db, qdrant)
+    stats: dict = {}
+
+    await graph_expansion.maybe_expand(
+        db, qdrant, [_result(point_id("seed-1"))], surface="full", stats=stats
+    )
+
+    assert len(await _event_rows(db)) == 1
+    assert stats["graph_emit_inline"] == 1
+    for key in (
+        "graph_ms",
+        "graph_links_ms",
+        "graph_hydrate_ms",
+        "graph_pairs_ms",
+        "graph_emit_ms",
+    ):
+        assert isinstance(stats[key], float), key
+    assert stats["graph_links_ms"] + stats["graph_hydrate_ms"] <= stats["graph_ms"] + 0.5
+
+
+async def test_maybe_expand_deferred_metric_failure_never_raises(
+    db, qdrant, config_dirs, monkeypatch, caplog
+):
+    await _seed_linked_pair(db, qdrant)
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("eval_events unavailable")
+
+    monkeypatch.setattr(graph_expansion.j9_eval, "insert_event", _boom)
+
+    out = await graph_expansion.maybe_expand(
+        db, qdrant, [_result(point_id("seed-1"))], surface="proactive", defer_metric=True
+    )
+    await _drain_tasks()
+
+    assert [r.memory_id for r in out] == [point_id("seed-1")]
+    assert any("graph expansion metric emit failed" in r.getMessage() for r in caplog.records)
+
+
+
+async def test_a_request_cancelled_inside_the_inline_write_still_says_it_was_inline(
+    db, qdrant, config_dirs, monkeypatch
+):
+    """The inline flag is set BEFORE the write is awaited, so a request cut off
+    inside the write is told apart from one cut off inside the expansion."""
+    import asyncio
+
+    await _seed_linked_pair(db, qdrant)
+    entered = asyncio.Event()
+
+    async def _stuck(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(graph_expansion.j9_eval, "insert_event", _stuck)
+    stats: dict = {}
+    task = asyncio.ensure_future(
+        graph_expansion.maybe_expand(
+            db, qdrant, [_result(point_id("seed-1"))], surface="full", stats=stats
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert stats["graph_emit_inline"] == 1
+    assert "graph_ms" in stats and "graph_emit_ms" not in stats
