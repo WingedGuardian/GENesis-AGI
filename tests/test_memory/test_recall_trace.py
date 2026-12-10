@@ -305,7 +305,7 @@ async def test_proactive_impl_records_drops_and_joins_graph_expansion():
     )
     seen = {}
 
-    async def _maybe_expand(db, qdrant, kept, surface, recall_event_id=None, neighbor_sink=None):
+    async def _maybe_expand(db, qdrant, kept, surface, recall_event_id=None, neighbor_sink=None, **_kw):
         seen["recall_event_id"] = recall_event_id
         nb = _rr("nb1")
         if neighbor_sink is not None:
@@ -351,7 +351,7 @@ async def test_shadow_mode_graph_neighbors_reach_the_trace():
         _retriever=_Retriever(), _db=MagicMock(), _qdrant=MagicMock(), _require_init=lambda: None
     )
 
-    async def _shadow_expand(db, qdrant, kept, surface, recall_event_id=None, neighbor_sink=None):
+    async def _shadow_expand(db, qdrant, kept, surface, recall_event_id=None, neighbor_sink=None, **_kw):
         if neighbor_sink is not None:
             neighbor_sink.append(_rr("nb-shadow"))
         return list(kept)  # shadow: computed, not injected

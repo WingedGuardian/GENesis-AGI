@@ -66,6 +66,16 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
+One worker thread per process opens the disk cache on first use and owns one
+connection per cache directory. It also handles reads, writes, eviction, and
+sampling the entry count. The disk tier expires entries after seven days and
+defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
+every cache-opening process after a deployment or size change. Older processes
+can continue evicting using their previous limit until they exit.
+The server runtime waits up to two seconds per cache lease during shutdown.
+The cache worker retains the queued close if the runtime continues teardown.
+
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance
 side.
@@ -302,7 +312,14 @@ Easy-to-forget mechanisms:
   blocked frame on stderr, instead of being killed silently. Every run also
   writes one `[hook-phases]` stderr line (`scripts/hooks/hook_phases.py`): the
   milliseconds each step took, the container's pressure stall averages, and,
-  on a hard stop, the step that was cut. The
+  on a hard stop, the step that was cut. On the server side every recall's
+  `timings_ms` (log line and `recall_trace` row) names where a cancelled request
+  was: the second query embed, each vector search's queue and call time with
+  planned/submitted/started/done counts written from the worker thread, graph
+  expansion split into its link, point and pair reads, and the container's CPU,
+  I/O and memory stall time during the request (`psi_*_ms`, null when
+  unreadable). Graph expansion's metric row is written after the response on
+  this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
@@ -906,6 +923,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   cause. Missing/unusable overload turn counts remain retryable by explicit
   policy, not proof of pre-work failure. See `cc/exceptions.py`,
   `cc/transient_retry.py` and `docs/reference/inbox-replay-safety.md`.
+- The continuous Ego window driver wraps the Claude Agent SDK. A launcher
+  owns the process group and waits for a durable run receipt before starting
+  Claude Code. The driver groups results at the CLI's idle boundary, reports
+  per-turn usage, and reports whether replay is safe after a transient error.
 
 - **`gh` holds NO GitHub credential in any dispatched session — the SESSION may
   still reach one** (`cc/invoker.py` `_sealed_gh_config_dir` / `_gh_hardening` /
@@ -2755,11 +2776,16 @@ modules: [ego, identity, deliberation]
 verified: 6b33f10fa 2026-12-05
 ```
 
-- **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
-  and Genesis ego (COO, Sonnet, profile `reflection`), sharing `EgoSession`
+- There are two Egos. The User Ego (CEO, Opus) uses the `ego_cycle_user`
+  MCP profile and the Genesis Ego (COO, Sonnet) uses `ego_cycle_genesis`.
+  Both share `EgoSession`
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- The two Ego cycle profiles expose `ego_cycle_recall` through a per-session
+  stdio server. The tool defaults to that Ego's journal and can explicitly
+  search both journals. It returns bounded results and includes cycle output
+  on request. The FTS5 index refers to the existing journal.
 - Continuous-window settings and storage are groundwork. Both Egos default to
   classic cycles. The window and turn tables hold lifecycle and usage, and
   continuous journal entries can point back to a window and turn. Existing
@@ -4650,6 +4676,16 @@ verified: 242ea4a32 2026-11-30
   rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
   cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
   the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules files** (`identity/learned.py`): `render_all` writes each
+  scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
+  (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
+  start and after a capture batch adds a rule or evidence, under a fixed
+  header (never grants approval, never waives a gate, loses to owner text); one
+  `- rule [source; added; id]` line each, within 3,000 UTF-16 units per scope,
+  oldest that do not fit left out of the file with a count notice. The store
+  refuses rule text that looks like file structure or a `[x; y; z]` entry.
+  `learned_text(scope)` (`identity/learned_read.py`, no database imports)
+  returns the file only in `live`; nothing calls it yet.
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -5064,6 +5100,9 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **DeepSeek V4.1 Flash 1017**: the native `deepseek-flash` alias already resolves
+  to 1017. The OpenRouter rung explicitly pins the same revision and excludes
+  DeepInfra text-inference endpoints. Chain order and membership are unchanged.
 - **litellm loads on first use, not on import** (#3558): `litellm_delegate`
   imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
   worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing
@@ -5074,6 +5113,14 @@ verified: 9a95483a8e7f 2026-10-09
   `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
   re-add a module-level `import litellm` (locked by
   `tests/test_routing/test_litellm_lazy.py`).
+- **Checked provider attempts** (`Router.route_call(before_attempt=...)`): A
+  checked LiteLLM request authorizes each HTTP send, including redirects and
+  connection retries. The delegate admits verified model and adapter pairs on
+  the tested SDK version and checks the provider's HTTPS origin at dispatch.
+  An unverified model, SDK version, or dispatch setting skips that provider
+  locally. Genesis owns fallback and keeps checked prompts
+  out of the replay queue. When changing a model in `crag_grade` or `judge`, verify
+  the new pair with the recording transport test in `test_litellm_delegate.py`.
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while

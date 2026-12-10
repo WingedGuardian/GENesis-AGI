@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 # because its ``timings`` key drops the ``_ms`` suffix like the rest but is set on its
 # own stage. Keep in sync with the writers in ``retrieval.py``.
 _RECALL_SUBSTAGE_KEYS: tuple[str, ...] = (
+    "reembed_ms",
+    "vector_queue_ms",
+    "vector_call_ms",
     "vector_ms",
     "event_ms",
     "expand_ms",
@@ -56,6 +59,30 @@ _RECALL_SUBSTAGE_KEYS: tuple[str, ...] = (
     "activation_ms",
     "breadcrumbs_ms",
     "assembly_ms",
+    "graph_links_ms",
+    "graph_hydrate_ms",
+    "graph_pairs_ms",
+    "graph_ms",
+    "graph_emit_ms",
+)
+# Counters, not times: where the vector searches and the graph metric write were
+# when the request ended. Written by ``retrieval._gather_vector_candidates`` /
+# ``_timed_search`` and ``graph_expansion.maybe_expand``; read as documented
+# there (e.g. vector_started > vector_done = inside the vector store call).
+_RECALL_COUNT_KEYS: tuple[str, ...] = (
+    "vector_planned",
+    "vector_submitted",
+    "vector_started",
+    "vector_done",
+    "graph_emit_deferred",
+    "graph_emit_inline",
+)
+# timings key -> cgroup pressure counter (``hostmetrics.readings.read_psi_totals``).
+_PRESSURE_KEYS: tuple[tuple[str, str], ...] = (
+    ("psi_cpu_ms", "cpu_some"),
+    ("psi_io_ms", "io_some"),
+    ("psi_io_full_ms", "io_full"),
+    ("psi_mem_ms", "memory_some"),
 )
 
 
@@ -66,11 +93,48 @@ def _fold_engine_substages(timings: dict[str, Any], engine_stats: dict[str, Any]
     mid-recall cancellation the completed stages are already present — this surfaces
     them (minus the ``_ms`` suffix) so the 503 log attributes the stall to a stage.
     """
+    # Counts BEFORE durations: the vector worker thread may still be writing,
+    # and it writes each duration before its count, so a count read here always
+    # has its duration in place by the time the duration is read.
+    for key in _RECALL_COUNT_KEYS:
+        if key in engine_stats:
+            timings[key] = engine_stats[key]
     for key in _RECALL_SUBSTAGE_KEYS:
         if key in engine_stats:
             timings[key.removesuffix("_ms")] = engine_stats[key]
     if "rerank_ms" in engine_stats:
         timings["rerank"] = engine_stats["rerank_ms"]
+
+
+def _pressure_totals() -> dict[str, int] | None:
+    """This container's cumulative stall counters (microseconds), or None.
+
+    cgroup files only: ``/proc/pressure`` is host-wide inside a container and
+    must not be mixed in. Three small cgroupfs reads (measured 0.4 ms).
+    """
+    try:
+        from genesis.hostmetrics.readings import read_psi_totals
+
+        return read_psi_totals(cgroup_only=True)
+    except Exception:
+        logger.debug("pressure totals unreadable", exc_info=True)
+        return None
+
+
+def _pressure_deltas(start: dict[str, int] | None, cpu_start: float) -> dict[str, float | None]:
+    """How long tasks in this container were stalled on CPU, I/O and memory
+    since *start*, in ms (``None`` when unreadable, never 0), plus
+    ``proc_cpu_ms``: CPU this whole server process used meanwhile (all threads
+    and concurrent requests, not this request alone)."""
+    now = _pressure_totals() if start is not None else None
+    out: dict[str, float | None] = {
+        name: round((now[key] - start[key]) / 1000, 1)
+        if now is not None and start is not None and key in now and key in start
+        else None
+        for name, key in _PRESSURE_KEYS
+    }
+    out["proc_cpu_ms"] = round((time.process_time() - cpu_start) * 1000, 1)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -831,6 +895,9 @@ async def proactive_context(
     a hard failure propagates so the route can 5xx and the hook falls back.
     """
     t0 = time.monotonic()
+    # Read once here and again when the request ends (either way), so a slow or
+    # cancelled recall says how stalled the box was while it ran.
+    pressure0, cpu0 = _pressure_totals(), time.process_time()
     if profile not in _PROFILES:
         profile = DEFAULT_PROFILE
     prof = _PROFILES[profile]
@@ -1069,6 +1136,7 @@ async def proactive_context(
         _fold_engine_substages(timings, engine_stats)
         timings["phase_wall_ms"] = round((time.monotonic() - phase_started_at) * 1000, 1)
         timings["cancelled_after_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        timings.update(_pressure_deltas(pressure0, cpu0))
         logger.warning(
             "proactive recall CANCELLED at phase=%s; executor=%s; partial timings=%s",
             phase,
@@ -1102,6 +1170,7 @@ async def proactive_context(
     # populated them. Same fold the cancellation path uses (PR-2c) so both the
     # success and 503 logs carry an identical sub-stage vocabulary.
     _fold_engine_substages(timings, engine_stats)
+    timings.update(_pressure_deltas(pressure0, cpu0))
     if total_ms > _SLOW_RECALL_LOG_MS:
         # One INFO line per slow call so a latency regression is diagnosable
         # from the journal alone (the 503 path discards timings_ms entirely —
