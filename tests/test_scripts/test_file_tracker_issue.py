@@ -2318,3 +2318,59 @@ def test_evidence_a_dry_run_promotes_nothing(tmp_path, monkeypatch):
     body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
     t, b = _draft(tmp_path, body)
     assert _main(t, b, _scan_runner([]), "--dry-run") == 0
+
+
+def _reconciling_runner(found: int | None):
+    """The create's response is lost (exit 1); the reconciling title lookup then
+    finds issue ``found`` (the pre-create duplicate check found nothing)."""
+    inner = _scan_runner([])
+    lookups = []
+
+    def run(argv):
+        joined = " ".join(argv)
+        if "issue create" in joined:
+            return _proc(returncode=1, stderr="connection reset")
+        if "gh api" in joined and "/issues?" in joined:
+            lookups.append(1)
+            if len(lookups) > 1 and found is not None:
+                return _proc(json.dumps({"number": found, "title": "A real title"}) + "\n")
+        return inner(argv)
+
+    return run
+
+
+def test_evidence_a_reconciled_filing_promotes_with_the_issue_url(tmp_path, capsys, monkeypatch):
+    """A reconciled create returns display text (`Org/Repo#77 (reconciled: ...)`),
+    never stored as the link: the follow-up gets issue 77's URL."""
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, url, timeout: seen.append((fid, url)) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _reconciling_runner(77)) == 0
+    assert seen == [(_TABLED, "https://github.com/Org/Repo/issues/77")]
+    assert "Org/Repo#77 (reconciled:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("posted", "url"),
+    [
+        ("https://github.com/Org/Repo/issues/5", "https://github.com/Org/Repo/issues/5"),
+        ("Org/Repo#77 (reconciled: gh exited 1, but the issue EXISTS)",
+         "https://github.com/Org/Repo/issues/77"),
+        ("Other/Repo#77 (reconciled: x)", None),
+        ("Org/Repo#77", None),
+        ("created, see the tracker", None),
+    ],
+)
+def test_evidence_only_an_issue_url_is_ever_promoted(posted, url, capsys, monkeypatch):
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, u, timeout: seen.append(u) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    fti._promote_tabled(body, posted, "Org/Repo", validation=False)
+    assert seen == ([url] if url else [])
+    if url is None:
+        err = capsys.readouterr().err
+        assert "not completed, because the filing returned no issue URL" in err
+        assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in err

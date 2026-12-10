@@ -319,3 +319,71 @@ async def test_promote_leaves_a_closed_or_escalated_row_alone(file_db, tmp_path,
     note = ev.promote(fid[:7], _URL, timeout=2.0)
     assert "left as it is" in note and "follow_up_update(" in note
     assert await _row(file_db, fid) == before
+
+
+# -- a field is read as it renders ------------------------------------------------
+
+
+@pytest.mark.parametrize("no", ["`no`", "**no**", "__no__", "*no*"])
+def test_a_formatted_no_is_a_no(no):
+    """Formatting never changes the answer: a formatted `no` still owes a reason,
+    and with one it passes (no closing marker is left in the value)."""
+    assert any("below the filing bar" in p for p in _problems(f"Seen in operation: {no}"))
+    assert _problems(f"Seen in operation: {no}", "Exempt: owner") == []
+
+
+def test_a_whole_bold_line_reads_like_a_plain_one():
+    assert _problems("**Seen in operation: no**", "Exempt: owner") == []
+    assert ev.tabled_id(_body("Seen in operation: a run", "Tabled: `" + _ID + "`")) == _ID
+
+
+def test_check_reads_the_body_once(monkeypatch):
+    calls = []
+    real = ev.read
+    monkeypatch.setattr(ev, "read", lambda body: calls.append(1) or real(body))
+    found, tabled = ev.check(_body("Seen in operation: a run", "Tabled: " + _ID))
+    assert (found, tabled, len(calls)) == ([], _ID, 1)
+
+
+# -- the database the server uses (genesis.env.genesis_db_path) -----------------
+
+
+def test_the_database_follows_the_runtime_path_rules(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_DB_PATH", raising=False)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(tmp_path / "elsewhere"))
+    assert ev._db_path() == tmp_path / "elsewhere" / "data" / "genesis.db"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GENESIS_DB_PATH", "~/override.db")
+    assert ev._db_path() == tmp_path / "override.db"
+
+
+def test_from_a_linked_worktree_the_database_is_the_main_checkouts(tmp_path, monkeypatch):
+    """A filing from a worktree reaches the serving install, even when the
+    worktree holds a stray database of its own."""
+    import subprocess
+
+    main = tmp_path / "main"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q", str(main)], check=True)
+    subprocess.run([*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    linked = tmp_path / "linked"
+    subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", str(linked)], check=True)
+    (linked / "scripts").mkdir()
+    (linked / "data").mkdir()
+    (linked / "data" / "genesis.db").write_bytes(b"")  # a stray copy
+    monkeypatch.delenv("GENESIS_DB_PATH", raising=False)
+    monkeypatch.delenv("GENESIS_REPO_ROOT", raising=False)
+    monkeypatch.setattr(ev, "__file__", str(linked / "scripts" / "issue_evidence.py"))
+    assert ev._db_path() == main / "data" / "genesis.db"
+    monkeypatch.setattr(ev, "__file__", str(tmp_path / "plain" / "scripts" / "issue_evidence.py"))
+    assert ev._db_path() == tmp_path / "plain" / "data" / "genesis.db"  # outside git
+
+
+async def test_promote_reaches_a_relocated_install(file_db, tmp_path, monkeypatch):
+    """An install outside ~/genesis, named only by GENESIS_REPO_ROOT, as the
+    server resolves it."""
+    (tmp_path / "data").symlink_to(tmp_path)  # <root>/data/genesis.db is the fixture's
+    monkeypatch.delenv("GENESIS_DB_PATH", raising=False)
+    monkeypatch.setenv("GENESIS_REPO_ROOT", str(tmp_path))
+    fid = await _tabled(file_db)
+    assert ev.promote(fid[:7], _URL, timeout=2.0) == f"Tabled {fid}: completed, filed as {_URL}."

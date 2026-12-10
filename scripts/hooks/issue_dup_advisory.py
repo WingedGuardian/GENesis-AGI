@@ -62,7 +62,8 @@ line completes that tabled follow-up with the issue's URL (``issue_evidence.prom
 one guarded statement, never a pinned or non-tabled row, timeout capped to this
 hook's deadline, nothing when the database is missing or fenced), and a body without
 a valid Evidence section gets an advisory note: it reached GitHub by a shape the
-pre-filing hook could not read. Both run before the semantic search and never block.
+pre-filing hook could not read. Both run before the semantic search and never block;
+the body is parsed once, under a timer that keeps the search's reserve.
 
 The ranking, MEASURED by replay: for 12 known duplicate pairs, the closed duplicate's
 title surfaced the kept issue in the top 3 every time (11 at rank 1; one kept issue
@@ -103,6 +104,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -263,6 +265,15 @@ def _read_back(url: str, deadline: float) -> tuple[datetime, str, str, list[str]
     return created, str(data.get("title", "")), str(data.get("body") or ""), labels
 
 
+class _ParseTimeout(BaseException):
+    """Reading the body ran past what the deadline leaves. A BaseException, as in
+    ``issue_premise_gate``: no ``except Exception`` in a reader may swallow it."""
+
+
+def _on_alarm(_signum, _frame):
+    raise _ParseTimeout
+
+
 def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
                     deadline: float) -> list[str]:
     """For a new issue on the configured public repo: complete the tabled finding
@@ -283,8 +294,27 @@ def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
         return []
     notes = []
     defect = bool({x.casefold() for x in labels} & {"kind:defect", "bug"})
-    found = issue_evidence.problems(body, defect=defect)
-    tabled = issue_evidence.tabled_id(body)
+    # One parse, bounded by what is left before the search's reserve: a hostile
+    # body the pre-filing hook let through on its parse limit reaches here too.
+    unread = (
+        f"{repo}#{num}: the Evidence check after filing did not run (reading the body "
+        "outlasted this hook's deadline); check its Evidence section and any `Tabled:` "
+        "line by hand."
+    )
+    left = deadline - time.monotonic() - _SEARCH_RESERVE_S
+    if left <= 0:
+        return [unread]
+    previous = signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, left)
+            found, tabled = issue_evidence.check(body, defect=defect)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except _ParseTimeout:
+        return [unread]
+    finally:
+        signal.signal(signal.SIGALRM, previous)
     if tabled and not found:
         left = deadline - time.monotonic() - _SEARCH_RESERVE_S
         notes.append(issue_evidence.promote(tabled, url, timeout=min(2.0, max(0.05, left))))
@@ -297,7 +327,7 @@ def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
         notes.append(
             f"{repo}#{num} was filed without a valid Evidence section (the pre-filing "
             "check could not read this body). Add it with `gh issue edit "
-            f"{num} --body-file <file>`, or close the issue and table the finding:\n"
+            f"{url} --body-file <file>`, or close the issue and table the finding:\n"
             + issue_evidence.message(found)
         )
     return notes

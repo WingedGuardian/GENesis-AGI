@@ -1572,6 +1572,24 @@ def test_labels_a_bug_form_body_supplies_the_kind(monkeypatch, capsys, tmp_path)
     assert _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))[0] == 0
 
 
+def test_evidence_a_bug_form_body_that_supplies_the_kind_owes_the_cause(
+    monkeypatch, capsys, tmp_path
+):
+    """The labels rule accepts a bug-form body as `kind:defect`, which the server
+    then assigns, so the Evidence rule must treat it as a defect too."""
+    body = _bug_form_body().replace(
+        "Cause: suspected, 60%: falsified if a fresh main does not reproduce it\n", ""
+    )
+    assert "Cause:" not in body and "Verification" not in body
+    f = _file(tmp_path, body)
+    rest = "-l area:memory -l source:session -l priority:normal"
+    code, _, err = _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))
+    assert code == 2 and "needs a `Cause:` line" in err
+    # A kind the author chose is not overridden by the form: no defect, no Cause owed.
+    rest = "-l kind:gap -l area:memory -l source:session -l priority:normal"
+    assert _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))[0] == 0
+
+
 def test_labels_are_judged_when_the_body_cannot_be_read(monkeypatch, capsys):
     cmd = _create('-b "$BODY"', labels=())
     code, _, err = _call(monkeypatch, capsys, cmd)

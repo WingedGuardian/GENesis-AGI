@@ -678,7 +678,33 @@ def test_evidence_a_body_without_it_gets_the_backstop_note(monkeypatch, capsys):
     note, seen, _ = _filed(monkeypatch, capsys, "Summary only.\n\n## Expected\n\ny\n")
     assert seen == []
     assert "was filed without a valid Evidence section" in note
-    assert "gh issue edit 77" in note
+    assert "gh issue edit https://github.com/acme/widgets/issues/77 --body-file" in note
+
+
+def test_evidence_the_edit_command_names_the_issue_not_just_its_number(monkeypatch, capsys):
+    """A bare number edits that number in the checkout's default repository, which
+    `-R` filings name away from."""
+    note, _, url = _filed(monkeypatch, capsys, "Summary only.\n\n## Expected\n\ny\n")
+    assert f"gh issue edit {url} " in note and "gh issue edit 77 " not in note
+
+
+def test_evidence_a_slow_parse_is_bounded_and_the_search_still_runs(monkeypatch, capsys):
+    """The body is read once, under a timer that leaves the search its reserve: a
+    hostile body the pre-filing hook let through on its own limit reaches here too."""
+    import time
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import issue_evidence
+
+    reads = []
+    monkeypatch.setattr(issue_evidence, "read", lambda body: reads.append(1) or time.sleep(3))
+    monkeypatch.setattr(hook, "_DEADLINE_S", hook._SEARCH_RESERVE_S + 0.5)
+    started = time.monotonic()
+    note, _, _ = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n")
+    assert time.monotonic() - started < 2.0
+    assert len(reads) == 1
+    assert "the Evidence check after filing did not run" in note
+    assert "Duplicate check for acme/widgets#77" in note  # the search still answered
 
 
 def test_evidence_a_valid_body_gets_no_backstop_note(monkeypatch, capsys):

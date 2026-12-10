@@ -187,14 +187,32 @@ def evidence_refusal(body: str, labels: list[str]) -> str:
     return rule.message(found) if found else ""
 
 
-def _promote_tabled(body: str, url: str, *, validation: bool) -> None:
-    """Complete the tabled finding a ``Tabled:`` line names, now filed as
-    ``url`` (spec R-45); a validator filing only prints the call, because
-    validators write private rows through the MCP tools alone. Never raises:
-    the issue is already filed."""
+def _issue_url(slug: str, posted: str) -> str | None:
+    """The issue URL in what ``create_issue`` returned, or None. That is the URL
+    gh printed, or, for a reconciled create (``<slug>#<n> (reconciled: ...)``),
+    issue ``n``'s canonical URL on ``slug``, the form ``_comment_identity`` binds.
+    Anything else is display text, which never becomes a follow-up's link."""
+    if re.fullmatch(r"https://[^\s/]+/[^\s/]+/[^\s/]+/issues/[1-9][0-9]*", posted):
+        return posted
+    m = re.fullmatch(re.escape(slug) + r"#([1-9][0-9]*) \(reconciled: .*\)", posted, re.DOTALL)
+    return f"https://github.com/{slug}/issues/{m.group(1)}" if m else None
+
+
+def _promote_tabled(body: str, posted: str, slug: str, *, validation: bool) -> None:
+    """Complete the tabled finding a ``Tabled:`` line names, now filed as the
+    issue ``posted`` names (spec R-45); a validator filing only prints the call,
+    because validators write private rows through the MCP tools alone. Never
+    raises: the issue is already filed."""
     rule = _issue_evidence()
     tabled = rule.tabled_id(body) if rule else None
     if not tabled:
+        return
+    url = _issue_url(slug, posted)
+    if url is None:
+        _warn(
+            f"Tabled {tabled}: not completed, because the filing returned no issue URL; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url="<the issue URL>")
+        )
         return
     if validation:
         note = (
@@ -1358,7 +1376,7 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
                     file=sys.stderr,
                 )
         try:
-            _promote_tabled(body, posted.strip(), validation=args.validation_pr is not None)
+            _promote_tabled(body, posted.strip(), slug, validation=args.validation_pr is not None)
         except Exception as exc:  # noqa: BLE001 - the issue is posted; never report otherwise
             _warn(f"the tabled follow-up was not completed ({type(exc).__name__}); finish it by hand")
         return _finish(0)

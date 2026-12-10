@@ -552,9 +552,15 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
 
 def _evidence_problems(issue: dict, body: str) -> list[str] | None:
     """``issue_evidence.problems`` for the body. A defect (``kind:defect`` or
-    ``bug``, or a Verification section) also owes a Cause line."""
-    labels = {x.casefold() for x in issue.get("labels") or []}
-    return issue_evidence.problems(body, defect=bool(labels & {"kind:defect", pg.BUG_LABEL}))
+    ``bug``, or a Verification section) also owes a Cause line, and so does a
+    bug-form body with no ``kind:`` label, which ``_label_reason`` accepts as
+    ``kind:defect`` (``issue_labels.derived``)."""
+    given = issue.get("labels") or []
+    labels = {x.casefold() for x in given}
+    derived = not issue_labels._on_axis(given, "kind") and pg.is_bug_form(body)
+    return issue_evidence.problems(
+        body, defect=derived or bool(labels & {"kind:defect", pg.BUG_LABEL})
+    )
 
 
 def _evidence_reason(found: list[str] | None, where: str, source: str) -> str | None:

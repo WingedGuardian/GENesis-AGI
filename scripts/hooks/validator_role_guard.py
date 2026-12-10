@@ -480,6 +480,15 @@ def _genesis_module(module, rest):
         raise Refused('Validator resource-governor runs are limited to pytest batches')
 
 
+def _filer(rest):
+    # The filer completes a tabled follow-up in the live database unless the
+    # filing is a validator's (--validation-pr), which only prints the call.
+    # The attribution is optional to the filer, so the role requires it: an
+    # issue create without it, in any spelling, refuses. A comment writes no row.
+    if not any(arg.split('=', 1)[0] in {'--validation-pr', '--comment-on'} for arg in rest):
+        raise Refused('Validator filings pass --validation-pr; the filer writes the live ledger without it')
+
+
 def _scripts(segment):
     argv, name = segment.argv, segment.exe
     operand, rest = argv[0], argv[1:]
@@ -500,6 +509,8 @@ def _scripts(segment):
                 _genesis_writer(rest)
             elif operand.startswith('genesis.'):
                 _genesis_module(operand, rest)
+            elif operand == 'file_tracker_issue':
+                _filer(rest)
             return
     elif name == 'genesis':
         _genesis_writer(rest)  # The console script is the same entry point.
@@ -510,6 +521,8 @@ def _scripts(segment):
             return
         operand, rest = operands[0], operands[1:]
     script = Path(operand).name
+    if script == 'file_tracker_issue.py':
+        _filer(rest)
     if (script in DEPLOYS or (script == 'deploy_code_only.sh' and list(rest) != ['status'])
             or (script == 'watchgod' and rest and rest[0] in {'kill', 'thaw'})):
         raise Refused('Validators cannot deploy, restore, or change live services')

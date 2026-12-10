@@ -110,6 +110,7 @@ def read(body: str) -> Evidence | None:
     if parsed is None:
         return None
     lines, offset, tokens = parsed
+    md = plan_doc._parser()
     lines = list(lines)
     for tok in tokens:
         if tok.type in plan_doc._QUOTED and tok.map:
@@ -133,7 +134,12 @@ def read(body: str) -> Evidence | None:
         found.after_expected = expected_at is None or expected_at < line
         end = next((ln for ln, d, _ in headings[n + 1 :] if d <= depth), len(lines))
         for raw in lines[line + 1 : end]:
-            m = _FIELD.match(raw)
+            if not raw.strip():
+                continue
+            # The line as it renders, one line at a time: `no`, **no** and no
+            # all read as no, and no closing marker is left in the value.
+            inline = md.parseInline(raw)
+            m = _FIELD.match(plan_doc._visible_text(inline[0]) if inline else raw)
             if m:
                 label = m.group("label").casefold()
                 found.fields.setdefault(label, []).append(m.group("value"))
@@ -146,9 +152,16 @@ def problems(body: str, *, defect: bool = False) -> list[str] | None:
     it cannot be read (no markdown parser). A defect owes a Cause line: the caller
     says so from the labels (``kind:defect`` or ``bug``), and a body with a
     Verification section is one whatever the labels say."""
+    return check(body, defect=defect)[0]
+
+
+def check(body: str, *, defect: bool = False) -> tuple[list[str] | None, str | None]:
+    """``(problems(body), tabled_id(body))`` from one read of ``body``."""
     ev = read(body)
-    if ev is None:
-        return None
+    return (_problems(ev, defect=defect), _tabled(ev)) if ev is not None else (None, None)
+
+
+def _problems(ev: Evidence, *, defect: bool) -> list[str]:
     defect = defect or ev.verification
     if not ev.present:
         return ["the body has no `## Evidence` section"]
@@ -221,8 +234,11 @@ def problems(body: str, *, defect: bool = False) -> list[str] | None:
 
 def tabled_id(body: str) -> str | None:
     """The id prefix a ``Tabled:`` line in the Evidence section names, or None."""
-    ev = read(body)
-    value = ev.one("tabled") if ev else None
+    return check(body)[1]
+
+
+def _tabled(ev: Evidence) -> str | None:
+    value = ev.one("tabled")
     return value.casefold() if value and TABLED_ID.fullmatch(value.casefold()) else None
 
 
@@ -241,11 +257,33 @@ _UPDATE_CALL = (
 
 
 def _db_path() -> Path:
-    """The Genesis DB, without importing genesis (as ``hooks/emit_bugfix_audit.py``)."""
+    """The Genesis DB the server uses, by ``genesis.env.genesis_db_path``'s
+    precedence: ``GENESIS_DB_PATH`` (``~`` expanded), then ``GENESIS_REPO_ROOT``
+    (``~`` expanded) plus ``data/genesis.db``. With neither set, the root is the
+    MAIN checkout of the repository this script sits in, found through git's
+    common directory: a session filing from a linked worktree must reach the
+    serving install's database, not a worktree path (where a stray copy may
+    exist). Outside git, this script's own checkout."""
     import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
 
     override = os.environ.get("GENESIS_DB_PATH")
-    return Path(override) if override else Path.home() / "genesis" / "data" / "genesis.db"
+    if override:
+        return Path(override).expanduser()
+    root = os.environ.get("GENESIS_REPO_ROOT")
+    if root:
+        return Path(root).expanduser() / "data" / "genesis.db"
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        common = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        common = ""
+    if common:
+        repo = Path(common).parent
+    return repo / "data" / "genesis.db"
 
 
 def promote(prefix: str, issue_url: str, *, timeout: float) -> str:
