@@ -74,15 +74,22 @@ def test_contract_screen_rejects_a_ceiling_baseline_before_paid_admission():
         screen_progress.require_improvement_headroom(cases, baseline)
 
 
-@pytest.mark.asyncio
-async def test_contract_screen_dispatches_and_replays_the_same_subsequence(tmp_path, monkeypatch, probe_packet):
+@pytest.fixture
+def screen_replay(tmp_path, monkeypatch, probe_packet):
     import json
     import socket
     from dataclasses import replace
+    from types import SimpleNamespace
 
     import httpx
 
-    from genesis.eval.qualification import corpus, pinned, run, screen_plan, screen_progress
+    from genesis.eval.qualification import (
+        corpus,
+        pinned,
+        run,
+        screen_plan,
+        screen_progress,
+    )
     from genesis.eval.qualification.evidence import digest
     from tests.test_eval.qualification_transport_fixtures import Gateway
 
@@ -134,17 +141,57 @@ async def test_contract_screen_dispatches_and_replays_the_same_subsequence(tmp_p
         return {"prediction": json.loads(result.content)["decision"], "error": None}
 
     monkeypatch.setattr(run, "_case", grade)
-    output = await screen_acquisition._acquire(
-        plan, schedule, {alias: manifest}, config, {alias: settings}, cases, baseline, set(),
-        Decimal(0), [pin["credential_fingerprint"]], (), transport=httpx.MockTransport(respond),
-    )
-    sent = [json.loads(request.content)["messages"][0]["content"] for request in gateway.requests]
+
+    async def acquire(plan, *, resume=None):
+        result = await screen_acquisition._acquire(
+            plan, schedule, {alias: manifest}, config, {alias: settings}, cases, baseline, set(),
+            Decimal(0), [pin["credential_fingerprint"]], (), transport=httpx.MockTransport(respond), resume=resume,
+        )
+        sent = [json.loads(request.content)["messages"][0]["content"] for request in gateway.requests]
+        assert len(sent) == gateway.receipt_reads
+        assert result["closure"] == "verified"
+        return result, sent
+
+    return SimpleNamespace(plan=plan, schedule=schedule, baseline=baseline, attempts=attempts,
+                           alias=alias, acquire=acquire, gateway=gateway)
+
+
+@pytest.mark.asyncio
+async def test_contract_screen_dispatches_and_replays_the_same_subsequence(screen_replay):
+    output, sent = await screen_replay.acquire(screen_replay.plan)
+    schedule = screen_replay.schedule
     assert sent == [f"Synthetic case {i}" for i in range(30)
                     if schedule[i].contract != screen.CONTRACTS[0] or i in (0, 1, 6)]
-    assert len(sent) == gateway.receipt_reads == 23
-    assert output["closure"] == "verified" and output["status"] == "pass"
-    scores = output["models"][alias]["contracts"]
+    assert len(sent) == 23 and output["status"] == "pass"
+    scores = output["models"][screen_replay.alias]["contracts"]
     assert [scores[contract]["outcome"] for contract in screen.CONTRACTS] == ["eliminated", "survives", "survives"]
+
+
+@pytest.mark.asyncio
+async def test_continuation_dispatches_only_eligible_remaining_rows_and_never_relaunches(screen_replay):
+    from genesis.eval.qualification import screen_plan, screen_progress, screen_resume
+
+    data = screen_replay
+    progress = screen_progress.ArmProgress(data.schedule, data.baseline, independent=True)
+    progress.record(0, True)
+    progress.record(1, True)
+    progress.skip_acquired((0, 1, 2))
+    progress.quarantine(screen.CONTRACTS[1])
+    resumed = [row for index, row in enumerate(data.attempts) if progress.pending(index)]
+    resume = screen_resume.Resume({data.alias: progress}, {data.alias: resumed}, {data.alias: 2},
+                                  (data.alias, screen.CONTRACTS[1]), Decimal("0.1"))
+    plan = {**data.plan, "version": 3, "protocol": screen_plan.RESUME_PROTOCOL, "max_new_attempts": len(resumed)}
+    output, sent = await data.acquire(plan, resume=resume)
+    assert sent == [f"Synthetic case {i}" for i in range(30)
+                    if i == 6 or data.schedule[i].contract == screen.CONTRACTS[2]]
+    assert len(sent) == 11 and output["status"] == "incomplete"
+    assert output["continuation"]["retained_verified_attempts"] == {data.alias: 2}
+    scores = output["models"][data.alias]["contracts"]
+    assert [scores[contract]["outcome"] for contract in screen.CONTRACTS] == [
+        "eliminated", "incomplete", "survives"]
+    with pytest.raises(Incomplete, match="already launched"):
+        await data.acquire(plan, resume=resume)
+    assert len(data.gateway.requests) == 11
 
 
 def test_exact_combined_budget():
@@ -343,6 +390,11 @@ def test_exact_plan_consent_and_cli_require_spending_decision():
     for change in ({"max_new_attempts": 151}, {"plan_hash": "a" * 64}, {"author": "grader"}):
         with pytest.raises(Incomplete, match="approval"):
             screen_plan.verify_consent(plan, {**approval, **change})
+    plan.update(protocol=screen_plan.RESUME_PROTOCOL, max_new_attempts=78)
+    approval.update(protocol=plan["protocol"], max_new_attempts=78, plan_hash=digest(plan))
+    screen_plan.verify_consent(plan, approval)
+    with pytest.raises(Incomplete, match="approval"):
+        screen_plan.verify_consent(plan, {**approval, "max_new_attempts": 150})
 
 
 def test_native_rates_bind_the_pro_column_even_when_flash_is_cheaper():

@@ -21,6 +21,7 @@ from .evidence import Incomplete, canonical, digest, load_json
 
 PROTOCOL = "judge_screen_v1"
 CONTRACT_PROTOCOL = "judge_screen_v2"
+RESUME_PROTOCOL = "judge_screen_v3"
 HOLDOUT_OFFSETS = (5, 10, 15, 20)
 PROBE_PROTOCOL = "judge_screen_gateway_probe_v1"
 PROBE_CONTINUATION = "judge_screen_gateway_probe_v2"
@@ -47,7 +48,7 @@ def valid_authority(refs, fields):
 def configuration(plan):
     if not isinstance(plan, dict) or type(plan.get("version")) is not int:
         raise Incomplete("invalid or stale judge screen plan")
-    if plan["version"] == 2:
+    if plan["version"] >= 2:
         required, protocol = KEYS | {"prior_screen", "holdout_offset"}, CONTRACT_PROTOCOL
         authority = plan.get("prior_screen")
         offset = plan.get("holdout_offset")
@@ -56,8 +57,12 @@ def configuration(plan):
             raise Incomplete("invalid judge screen holdout or prior-screen authority")
     else:
         required, protocol = KEYS, PROTOCOL
-    if (set(plan) != required or plan["version"] not in (1, 2) or plan["protocol"] != protocol
-            or type(plan["max_new_attempts"]) is not int or plan["max_new_attempts"] != MAX_NEW_ATTEMPTS
+    if plan["version"] == 3:
+        required, protocol = required | {"interrupted_screen"}, RESUME_PROTOCOL
+    maximum = plan.get("max_new_attempts")
+    if (set(plan) != required or plan["version"] not in (1, 2, 3) or plan["protocol"] != protocol
+            or type(maximum) is not int or not 0 < maximum <= MAX_NEW_ATTEMPTS
+            or (plan["version"] != 3 and maximum != MAX_NEW_ATTEMPTS)
             or plan["financial_promise"] != "operating_budget_with_overrun_risk"
             or plan["source"] != study_report.source_identity()
             or not lineage.is_hash(plan["baseline_owner_plan_sha256"])
@@ -337,7 +342,8 @@ def manifests(plan, checked, cases, config, params, prices):
 
 
 def verify_consent(plan, consent):
-    _verify_consent(plan, consent, plan["protocol"], MAX_NEW_ATTEMPTS)
+    maximum = plan["max_new_attempts"] if plan["protocol"] == RESUME_PROTOCOL else MAX_NEW_ATTEMPTS
+    _verify_consent(plan, consent, plan["protocol"], maximum)
 
 
 def _verify_consent(plan, consent, protocol, max_attempts):
