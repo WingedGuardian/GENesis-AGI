@@ -5151,6 +5151,14 @@ verified: 9a95483a8e7f 2026-10-09
   `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
   re-add a module-level `import litellm` (locked by
   `tests/test_routing/test_litellm_lazy.py`).
+- **Checked provider attempts** (`Router.route_call(before_attempt=...)`): A
+  checked LiteLLM request authorizes each HTTP send, including redirects and
+  connection retries. The delegate admits verified model and adapter pairs on
+  the tested SDK version and checks the provider's HTTPS origin at dispatch.
+  An unverified model, SDK version, or dispatch setting skips that provider
+  locally. Genesis owns fallback and keeps checked prompts
+  out of the replay queue. When changing a model in `crag_grade` or `judge`, verify
+  the new pair with the recording transport test in `test_litellm_delegate.py`.
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while
