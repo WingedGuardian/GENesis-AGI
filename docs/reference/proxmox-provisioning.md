@@ -49,6 +49,14 @@ Any other driver (e.g. `dir`) is refused without touching anything.
 
 ## Approval ownership (one shared bot, two owners)
 
+Guardian reports host storage and memory pressure through the existing shared
+mount when available. Genesis adds fresh measurements as local alert context
+or surfaces a host-only advisory. Reporting works without provisioning
+credentials. If the shared mount is absent, Genesis uses its local checks and
+Guardian continues to send its own out-of-band alerts. Expired or unavailable
+host measurements are omitted from the active response. A fresh healthy sample
+resolves the advisory in alert history.
+
 Telegram allows exactly one `getUpdates` consumer per bot token, and the main
 Genesis bot polls continuously while it is up. So **whoever can read your reply
 right now owns approval** — there is no second bot:
