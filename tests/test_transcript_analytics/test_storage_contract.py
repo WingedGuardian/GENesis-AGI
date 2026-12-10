@@ -155,7 +155,9 @@ def test_unknown_historical_signature_is_excluded_not_current(tmp_path):
     assert len(list(data.rglob("*.parquet"))) == 6
 
 
-def test_source_growth_during_extraction_fails_closed(tmp_path, monkeypatch):
+def test_source_growth_during_extraction_keeps_the_read_prefix(tmp_path, monkeypatch):
+    """A growing live source is stored as read, under its starting fingerprint,
+    so the next ingest rebuilds it with the appended tail."""
     projects, data, path = seed(tmp_path)
     original = store.extract_source
 
@@ -166,8 +168,8 @@ def test_source_growth_during_extraction_fails_closed(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(store, "extract_source", grow)
-    assert store.ingest(projects, data)["failed"] == 1
-    assert store.compatible_sources(data) == ([], [])
+    assert store.ingest(projects, data)["failed"] == 0
+    assert len(store.compatible_sources(data)[0]) == 1
     monkeypatch.setattr(store, "extract_source", original)
     assert store.ingest(projects, data)["rebuilt"] == 1
 

@@ -42,3 +42,16 @@ def test_ready_cancellation_preserves_buffered_ack(minimum):
     finally:
         os.close(descriptor)
         os.close(writer)
+
+
+def test_the_scope_child_exits_cleanly_on_sigterm():
+    """The unit's start timeout reaches the scope as SIGTERM: it must leave through
+    SystemExit so the spill folders' finalizers run."""
+    import signal
+
+    from genesis.transcript_analytics import resources
+
+    with pytest.raises(SystemExit) as raised:
+        resources._exit_on_term(signal.SIGTERM, None)
+    assert raised.value.code == 128 + signal.SIGTERM
+

@@ -106,6 +106,17 @@ historical identity is unresolved, not attributed to a current executor.
 
 Each connection uses its own 0700 spill directory under `TA_DUCKDB_TMP` or
 `~/tmp/transcript-analytics/duckdb`; an unowned or symlinked root is rejected.
+The connection holds an exclusive lock on `.owner.lock` inside its directory for
+its life. A run killed outright (OOM, or the timeout's SIGKILL) skips the Python
+cleanup, so each ingest first removes directories whose lock it can take, up to
+25 per run, paced; a directory with no lock file is removed only once it is over
+2 hours old. Interactive queries never sweep. The scope child turns the timeout's SIGTERM into a normal
+exit, so that path cleans up on its own.
+
+A source that grows while it is extracted (a live transcript) is stored as read,
+up to its size at the start, under that size's fingerprint; the next ingest sees
+the change and rebuilds it with the tail. A source that shrank, was replaced, or
+whose bytes below the old end changed still fails closed for that run.
 The independent storage tests require no query/reconciliation modules.
 
 ## Disposable snapshots

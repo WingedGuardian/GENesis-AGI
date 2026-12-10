@@ -8,12 +8,15 @@ never a mix. Sources that fail validation are excluded, not half-read.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import tempfile
+import time
 import weakref
 from datetime import UTC, datetime
 from pathlib import Path
@@ -171,6 +174,71 @@ def derived_current(data, *, selection=None):
         return False
 
 
+# Each spill folder holds this file open under an exclusive flock for its
+# connection's life. A run killed by SIGKILL or a timeout never reaches the
+# Python cleanup, so the folder stays; the lock is released by the kill, and
+# the next ingest's sweep (sweep_orphaned_spill) removes the folder.
+_OWNER = ".owner.lock"
+# A folder from before the lock existed is removed only once it is older than
+# any run can live (the capped scope's RuntimeMaxSec is 1 h).
+_UNLOCKED_MIN_AGE_S = 2 * 3600
+# Folders removed per sweep, with a pause between: one burst of large deletes
+# stalls this kind of host's btrfs commit; the rest go on later sweeps.
+_SWEEP_MAX = 25
+_SWEEP_PAUSE_S = 0.2
+
+
+def _sweep_orphaned(root: Path) -> int:
+    """Remove spill folders no live connection owns. Returns how many."""
+    removed = 0
+    for folder in sorted(root.glob("private-*")):
+        if removed >= _SWEEP_MAX:
+            break
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            lock = folder / _OWNER
+            try:
+                fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                if time.time() - info.st_mtime < _UNLOCKED_MIN_AGE_S:
+                    continue
+                fd = None
+            try:
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue  # a live connection owns it
+                shutil.rmtree(folder, ignore_errors=True)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            removed += 1
+            time.sleep(_SWEEP_PAUSE_S)
+        except OSError:
+            continue
+    return removed
+
+
+def _spill_root() -> Path:
+    return Path(os.environ.get("TA_DUCKDB_TMP", Path.home() / "tmp/transcript-analytics/duckdb")).absolute()
+
+
+def sweep_orphaned_spill() -> int:
+    """Remove spill folders no live connection owns (the ingest job runs this
+    first, so interactive queries never pay for a backlog)."""
+    root = _spill_root()
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+        return 0
+    return _sweep_orphaned(root)
+
+
 def _spill_directory():
     root = Path(os.environ.get("TA_DUCKDB_TMP", Path.home() / "tmp/transcript-analytics/duckdb")).absolute()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -186,6 +254,14 @@ def _spill_directory():
     if not stat.S_ISDIR(child.st_mode) or child.st_uid != os.getuid() or child.st_mode & 0o077:
         temporary.cleanup()
         raise ValueError("DuckDB spill directory is not private")
+    staged = Path(temporary.name) / f"{_OWNER}.new"
+    owner = os.open(staged, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    fcntl.flock(owner, fcntl.LOCK_EX)
+    # Locked before it takes its name, so a sweeper never sees it unlocked.
+    os.rename(staged, Path(temporary.name) / _OWNER)
+    # Released (and the folder removed) when the connection is collected or the
+    # interpreter exits; a kill releases it with the process.
+    weakref.finalize(temporary, os.close, owner)
     return temporary
 
 
