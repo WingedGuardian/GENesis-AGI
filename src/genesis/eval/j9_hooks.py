@@ -14,6 +14,7 @@ import aiosqlite
 from genesis.db.crud import j9_eval
 
 logger = logging.getLogger(__name__)
+RECALL_QUERY_CAP = 500
 
 
 def _resolve_session_id(explicit: str | None) -> str | None:
@@ -71,7 +72,7 @@ async def emit_recall_fired(
     """
     try:
         metrics: dict = {
-            "query": query[:500],
+            "query": query[:RECALL_QUERY_CAP],
             "result_count": result_count,
             "top_scores": top_scores[:10],
             "memory_ids": memory_ids[:10],

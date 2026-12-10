@@ -198,6 +198,10 @@ Easy-to-forget mechanisms:
   would otherwise use the shared writer. The final snapshot can race with a
   concurrent credential commit. Query embeddings use a separate path. Model
   qualification uses the exact request fingerprints of its approved corpus.
+  The daily J-9 judge also checks credential tags in the two Qdrant collections
+  and committed SQLite state before grading and again at each provider attempt.
+  It skips recorded queries at the capture limit because a credential value
+  could have been clipped. The local usage pass still processes those events.
 - **A credential reference's value and description are held out of its own
   indexes** (#2426). For `reference.credentials`, `ingest_knowledge_unit` (the
   one chokepoint every reference writer passes) indexes only the header (the
