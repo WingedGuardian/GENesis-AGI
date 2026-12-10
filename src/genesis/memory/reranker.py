@@ -21,6 +21,11 @@ from weakref import WeakValueDictionary
 import httpx
 
 from genesis.db.physical_work import PhysicalWork
+from genesis.db.request_database import (
+    BackgroundTaskCapacityError,
+    RequestDatabase,
+    spawn_database_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +60,17 @@ def outbound_text(text: str, values: frozenset[str], *, limit: int | None = None
     return wire, False
 
 
-async def run_outbound_scrub[T](scrub: Callable[[], T]) -> T:
+async def run_outbound_scrub[T](db, scrub: Callable[[], T]) -> T:
     """Bound pure scrub work through physical completion, including timeouts."""
     loop = asyncio.get_running_loop()
     slots = _scrub_slots.get(loop)
     if slots is None:
         slots = asyncio.Semaphore(4)
         _scrub_slots[loop] = slots
+    if isinstance(db, RequestDatabase):
+        async with slots:
+            return await db.run_in_thread(scrub)
+
     await slots.acquire()
     work = PhysicalWork(scrub, (), {})
     # Keep admission if submission raises after starting the physical work.
@@ -76,6 +85,20 @@ async def run_outbound_scrub[T](scrub: Callable[[], T]) -> T:
 
     result.add_done_callback(release)
     return await asyncio.shield(result)
+
+
+async def run_outbound_preparation(db, slots: asyncio.Semaphore, prepare, /, *args, **kwargs):
+    """Admit optional work once and keep its lease until the task settles."""
+    if slots.locked():
+        raise BackgroundTaskCapacityError("outbound preparation is saturated")
+    await slots.acquire()
+    try:
+        task = spawn_database_task(db, prepare(*args, **kwargs), name="recall-outbound-holdout")
+    except BaseException:
+        slots.release()
+        raise
+    task.add_done_callback(lambda _: slots.release())
+    return await asyncio.shield(task)
 
 
 def merged_order(candidates: list[str], reranked: list[str], held: set[str]) -> list[str]:

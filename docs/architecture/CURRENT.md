@@ -162,7 +162,7 @@ Easy-to-forget mechanisms:
   runtime stack and the hermetic LongMemEval harness (both pass explicit
   `rerank` kwargs) are unaffected.
 - **Credential hold-out for memory ranking and grading.** Primary and
-  corrective reranking, corrective grading, and J-9 relevance judging hold
+  corrective reranking and corrective grading hold
   credentials locally. The check uses canonical unit or vector IDs, each
   candidate's header and exact tags, and both normalized FTS tag indexes for
   missing tags. The migration normalizes existing credential tags in the
@@ -184,11 +184,20 @@ Easy-to-forget mechanisms:
   returns the original results. Its web fallback uses the scrubbed query for
   search and checks it again with the fetched chunks before chunk reranking.
   The fetch chain can follow redirects. Chunk reranking sends the newly checked
-  query and eligible chunks and records failed checks and held chunks. J-9 checks
-  full available memory before prompt truncation. A query at the recording cap skips external
-  scoring, while the batch still runs its local usage pass. Query embeddings
-  use a separate path. Model qualification uses the exact request fingerprints
-  of its separately approved reference corpus.
+  query and eligible chunks and records failed checks and held chunks. A web
+  snippet with a held or unchecked paragraph stays local during merged reranking.
+  Canonical knowledge-index tags identify credential references even when a vector
+  copy carries default tags. Corrective web fallback and routed grading
+  check authorization at each provider attempt. For OpenRouter, DeepSeek, Groq,
+  Mistral and Gemini, the LiteLLM HTTP hook covers retries and redirects. Protected
+  calls skip adapters and dispatch settings outside the checked transport. Genesis
+  owns provider fallback and keeps checked prompts out of the replay queue. Optional
+  preparation keeps its claimed resources through caller expiry and skips if the
+  credential values change during scrubbing. Request-database shutdown waits for
+  admitted scrub work to settle. Authorization uses a separate committed reader when it
+  would otherwise use the shared writer. The final snapshot can race with a
+  concurrent credential commit. Query embeddings use a separate path. Model
+  qualification uses the exact request fingerprints of its approved corpus.
 - **A credential reference's value and description are held out of its own
   indexes** (#2426). For `reference.credentials`, `ingest_knowledge_unit` (the
   one chokepoint every reference writer passes) indexes only the header (the

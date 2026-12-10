@@ -35,7 +35,12 @@ import math
 import re
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from typing import Any
+from weakref import WeakValueDictionary
+
+from genesis.db.request_database import BackgroundTaskCapacityError
+from genesis.routing.types import BeforeAttemptError
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,8 @@ _GRADE_TIMEOUT_S = 8.0
 # Max concurrent grader calls. Keeps load on the router bounded while still
 # grading the top-N in parallel.
 _GRADE_CONCURRENCY = 3
+_OUTBOUND_PREPARATION_S = 1.0
+_outbound_preparations: WeakValueDictionary = WeakValueDictionary()
 
 # Web fallback is slow (search + fetch + rerank); give it a generous bound
 # and skip silently on timeout.
@@ -113,6 +120,38 @@ def _result_id(r: dict) -> str:
 async def prepare_outbound(
     db: Any, query: str, items: list[dict], *,
     query_cap: int | None = None, document_cap: int | None = None,
+    wire_prompt: tuple[str, str] | None = None,
+) -> tuple[str, list[str | None]] | None:
+    """Bound caller wait while admitted preparation keeps its ownership."""
+    from genesis.memory.reranker import run_outbound_preparation
+
+    loop = asyncio.get_running_loop()
+    slots = _outbound_preparations.get(loop)
+    if slots is None:
+        slots = asyncio.Semaphore(4)
+        _outbound_preparations[loop] = slots
+    deadline = loop.time() + _OUTBOUND_PREPARATION_S
+    try:
+        async with asyncio.timeout_at(deadline):
+            prepared = await run_outbound_preparation(
+                db, slots, _prepare_outbound, db, query, items,
+                query_cap=query_cap, document_cap=document_cap, wire_prompt=wire_prompt,
+            )
+        if loop.time() >= deadline:
+            raise TimeoutError
+        return prepared
+    except BackgroundTaskCapacityError:
+        logger.info("Recall send skipped_holdout_capacity")
+    except TimeoutError:
+        logger.info("Recall send skipped_holdout_timeout")
+    except Exception:
+        logger.info("Recall send skipped_holdout_check_failed")
+    return None
+
+
+async def _prepare_outbound(
+    db: Any, query: str, items: list[dict], *,
+    query_cap: int | None, document_cap: int | None, wire_prompt: tuple[str, str] | None,
 ) -> tuple[str, list[str | None]] | None:
     """What of a grading or reranking request may leave the box.
 
@@ -122,10 +161,7 @@ async def prepare_outbound(
     overall means send nothing: a credential read failed, the scrubber is not
     loaded, or the query holds a stored value or cannot be scrubbed.
     """
-    from genesis.memory.neighbour_labels import (
-        credential_flags,
-        stored_credential_values,
-    )
+    from genesis.memory.neighbour_labels import carries_value, credential_snapshot
     from genesis.memory.reranker import outbound_text, run_outbound_scrub
 
     entries = []
@@ -138,8 +174,7 @@ async def prepare_outbound(
         entry["content"] = normalized["content"]
         entries.append((normalized["id"], entry))
     try:
-        held = await credential_flags(db, entries)
-        values = await stored_credential_values(db)
+        held, values = await credential_snapshot(db, entries)
     except Exception:
         logger.warning("Recall send skipped: credential lookup failed")
         return None
@@ -154,10 +189,45 @@ async def prepare_outbound(
         ]
 
     try:
-        return await run_outbound_scrub(_scrub_all)
+        outbound = await run_outbound_scrub(db, _scrub_all)
+        if outbound is None:
+            return None
+        current_flags, current_values = await credential_snapshot(db, entries)
+        if values != current_values:
+            logger.info("Recall send skipped_holdout_snapshot_changed")
+            return None
+        query_out, texts = outbound
+        texts = [None if flag else text for flag, text in zip(current_flags, texts, strict=True)]
+        if wire_prompt is not None and all(text is not None for text in texts):
+            rendered, scaffold = wire_prompt
+            # The templates are public. Only new text introduced by filling
+            # their fields is subject to the additional whole-prompt check.
+            values_not_in_scaffold = frozenset(v for v in current_values if not carries_value(scaffold, frozenset({v})))
+            if carries_value(rendered, values_not_in_scaffold):
+                logger.info("Recall send skipped_holdout_prompt_value")
+                return None
+        return query_out, texts
     except Exception:
         logger.warning("Recall send skipped: credential scrub failed")
         return None
+
+
+class OutboundRejected(RuntimeError):
+    """Prepared text lost authorization before an optional provider attempt."""
+
+    def __init__(self, *, held: bool = False) -> None:
+        super().__init__("Recall send authorization was rejected")
+        self.held = held
+
+
+async def require_prepared_outbound(
+    db: Any, query: str, item: dict, wire_query: str, wire_document: str, **limits,
+) -> None:
+    checked = await prepare_outbound(db, query, [item], **limits)
+    if checked is not None and checked[1][0] is None:
+        raise OutboundRejected(held=True)
+    if checked != (wire_query, [wire_document]):
+        raise OutboundRejected
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +318,7 @@ async def _grade_one(
     query: str,
     content: str,
     prompt_template: str,
+    before_attempt: Callable[[tuple[str, str]], Awaitable[None]],
 ) -> float | None:
     """Grade a single (query, content) pair. Returns score or None on failure.
 
@@ -256,6 +327,14 @@ async def _grade_one(
     returns ``None`` — that is NOT an Incorrect verdict, it is missing data.
     """
     prompt = prompt_template.format(query=query, actual=content)
+    checking = False
+
+    async def authorize() -> None:
+        nonlocal checking
+        checking = True
+        await before_attempt((prompt, prompt_template.format(query="", actual="")))
+        checking = False
+
     async with semaphore:
         try:
             result = await asyncio.wait_for(
@@ -263,12 +342,19 @@ async def _grade_one(
                     call_site_id="crag_grade",
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.0,
+                    before_attempt=authorize,
                 ),
                 timeout=_GRADE_TIMEOUT_S,
             )
         except TimeoutError:
+            if checking:
+                raise OutboundRejected from None
             logger.debug("CRAG: grade timed out")
             return None
+        except BeforeAttemptError:
+            raise OutboundRejected from None
+        except OutboundRejected:
+            raise
         except Exception:
             logger.debug("CRAG: grade call raised", exc_info=True)
             return None
@@ -283,6 +369,10 @@ async def _grade_results(
     router: Any,
     query: str,
     texts: list[str | None],
+    *,
+    db: Any,
+    raw_query: str,
+    results: list[dict],
 ) -> list[float | None]:
     """Grade the top-N normalized results in parallel. Returns aligned grades.
 
@@ -300,13 +390,26 @@ async def _grade_results(
     async def _no_grade() -> None:
         return None
 
+    async def _grade_at(index: int, text: str) -> float | None:
+        async def authorize(prompt: tuple[str, str]) -> None:
+            await require_prepared_outbound(db, raw_query, results[index], query, text, wire_prompt=prompt)
+
+        try:
+            return await _grade_one(router, semaphore, query, text, template, authorize)
+        except OutboundRejected as exc:
+            if not exc.held:
+                raise
+            texts[index] = None
+            logger.info("CRAG: held one item at grade dispatch")
+            return None
+
     # A held-out item (``None``) is not sent and simply not graded.
     grades = await asyncio.gather(
         *(
-            _grade_one(router, semaphore, query, text, template)
+            _grade_at(index, text)
             if text is not None
             else _no_grade()
-            for text in to_grade
+            for index, text in enumerate(to_grade)
         ),
         return_exceptions=True,
     )
@@ -314,6 +417,8 @@ async def _grade_results(
     # coerce anything that isn't a float|None into None.
     cleaned: list[float | None] = []
     for g in grades:
+        if isinstance(g, OutboundRejected):
+            raise g
         if isinstance(g, float):
             cleaned.append(g)
         else:
@@ -345,7 +450,10 @@ def _bucket(grades: list[float | None]) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> list[dict]:
+async def _web_augment(
+    query: str, *, db: Any, rerank_enabled: bool = True, held_snippets: set[int] | None = None,
+    raw_query: str | None = None,
+) -> list[dict]:
     """Search + fetch + web-strip refine into result-shaped dicts.
 
     ONLY called for ``path == "knowledge"``. Search the web, fetch the top 1-2
@@ -360,14 +468,20 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
     from genesis.memory.reranker import VoyageReranker
 
     out: list[dict] = []
+    original_query = query if raw_query is None else raw_query
     # Grading and the two retries can outlive a credential rotation. Verify
     # the exact query again before crossing into the separate web search.
-    checked_query = await prepare_outbound(db, query, [])
-    if checked_query is None or checked_query[0] != query:
+    async def authorize_query(candidate: str) -> bool:
+        checked = await prepare_outbound(db, original_query, [])
+        if checked is not None and checked[0].strip() == candidate.strip():
+            return True
         logger.info("CRAG: web search skipped_holdout_check_failed")
+        return False
+
+    if not await authorize_query(query):
         return out
     try:
-        search = await _impl_web_search(query, max_results=5)
+        search = await _impl_web_search(query, max_results=5, authorize_query=authorize_query)
     except Exception:
         logger.debug("CRAG: web_search failed", exc_info=True)
         return out
@@ -400,14 +514,14 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
             chunks = [c.strip() for c in re.split(r"\n\s*\n", text) if c.strip()]
             if not chunks:
                 continue
-            snippet = ""
             score = 0.0
             reranked = []
+            screened: set[int] = set()
             if reranker is not None:
                 # The generic fetch chain follows redirects and does not establish
                 # that the returned chunks qualify for the public-text exemption.
                 try:
-                    checked = await prepare_outbound(db, query, [{"content": c} for c in chunks])
+                    checked = await prepare_outbound(db, original_query, [{"content": c} for c in chunks])
                 except Exception:
                     checked = None
                 if checked is None:
@@ -415,6 +529,7 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
                 else:
                     checked_query, checked_chunks = checked
                     docs = [{"id": str(i), "text": c} for i, c in enumerate(checked_chunks) if c is not None]
+                    screened = {int(d["id"]) for d in docs}
                     held = len(chunks) - len(docs)
                     if held:
                         logger.info("CRAG: web chunk rerank held %d of %d items", held, len(chunks))
@@ -426,13 +541,13 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
                         except Exception:
                             reranked = []
             if reranked:
-                by_id = {d["id"]: chunks[int(d["id"])] for d in docs}
+                by_id = {str(i): i for i in screened}
                 picked = [by_id[r["id"]] for r in reranked if r["id"] in by_id]
                 score = float(reranked[0].get("score", 0.0) or 0.0)
             else:
                 # Reranker degraded — fall back to leading chunks.
-                picked = chunks[:_WEB_TOP_CHUNKS]
-            snippet = "\n\n".join(picked)[:_WEB_SNIPPET_MAX_CHARS]
+                picked = list(range(min(len(chunks), _WEB_TOP_CHUNKS)))
+            snippet = "\n\n".join(chunks[i] for i in picked)[:_WEB_SNIPPET_MAX_CHARS]
             if snippet.strip():
                 # Match the knowledge_recall result shape (unit_id/origin) so web
                 # candidates survive merge + don't KeyError downstream consumers.
@@ -446,6 +561,8 @@ async def _web_augment(query: str, *, db: Any, rerank_enabled: bool = True) -> l
                         "source_pipeline": "crag_web",
                     }
                 )
+                if held_snippets is not None and any(i not in screened for i in picked):
+                    held_snippets.add(id(out[-1]))
     finally:
         if reranker is not None:
             with contextlib.suppress(Exception):
@@ -507,6 +624,7 @@ async def _augment(
     rerank_on = reranker_enabled()
 
     candidates: list[dict] = list(kept)
+    held_snippets: set[int] = set()
 
     # 1. Relaxed re-retrieve via the raw retriever (wide net, no filters).
     try:
@@ -536,7 +654,10 @@ async def _augment(
     if path == "knowledge" and web_query:
         try:
             web = await asyncio.wait_for(
-                _web_augment(web_query, db=db, rerank_enabled=rerank_on), timeout=_WEB_TIMEOUT_S
+                _web_augment(
+                    web_query, db=db, rerank_enabled=rerank_on, held_snippets=held_snippets, raw_query=query,
+                ),
+                timeout=_WEB_TIMEOUT_S,
             )
             candidates.extend(web)
         except TimeoutError:
@@ -560,19 +681,23 @@ async def _augment(
     # scrubber cannot process is held out and keeps its place (merged_order);
     # a failed check sends nothing and keeps this order.
     with_content = [i for i, c in enumerate(deduped) if _norm(c)["content"]]
+    eligible = [i for i in with_content if id(deduped[i]) not in held_snippets]
     outbound = (
-        await prepare_outbound(db, query, [deduped[i] for i in with_content])
-        if with_content and rerank_on
+        await prepare_outbound(db, query, [deduped[i] for i in eligible])
+        if eligible and rerank_on
         else None
     )
-    if with_content and rerank_on and outbound is None:
+    if eligible and rerank_on and outbound is None:
         logger.info("CRAG: merged rerank skipped_holdout_check_failed")
+    if with_content and rerank_on and not eligible:
+        logger.info("CRAG: merged rerank skipped_all_held_out")
     if outbound is not None:
         query_out, texts = outbound
-        held = {str(i) for i, t in zip(with_content, texts, strict=True) if t is None}
+        held = {str(i) for i in with_content if id(deduped[i]) in held_snippets}
+        held.update(str(i) for i, t in zip(eligible, texts, strict=True) if t is None)
         docs = [
             {"id": str(i), "text": t}
-            for i, t in zip(with_content, texts, strict=True)
+            for i, t in zip(eligible, texts, strict=True)
             if t is not None
         ]
         if held:
@@ -700,16 +825,9 @@ async def maybe_correct_recall(
         # Grade the top-N. If grading can't run at all, keep original.
         outbound = await prepare_outbound(db, query, results)
         if outbound is None:
-            await _log(
-                db=db,
-                recall_event_id=recall_event_id,
-                bucket="skipped",
-                grades=[],
-                action_taken="skipped_holdout_check_failed",
-                result_count_before=len(results),
-                result_count_after=len(results),
-                latency_ms=_ms(),
-            )
+            # The connection used for calibration may still be occupied by
+            # expired preparation. Record this skip without waiting on it.
+            logger.info("CRAG: skipped_holdout_check_failed", extra={"holdout_skip_count": 1})
             return results
         query_out, texts = outbound
         held_count = sum(text is None for text in texts)
@@ -728,7 +846,10 @@ async def maybe_correct_recall(
             )
             return results
         try:
-            grades = await _grade_results(active_router, query_out, texts)
+            grades = await _grade_results(active_router, query_out, texts, db=db, raw_query=query, results=results)
+        except OutboundRejected:
+            logger.info("CRAG: grade skipped_holdout_check_failed at dispatch", extra={"holdout_skip_count": 1})
+            return results
         except Exception:
             logger.debug("CRAG: grading failed", exc_info=True)
             return results
@@ -740,7 +861,10 @@ async def maybe_correct_recall(
                 recall_event_id=recall_event_id,
                 bucket="skipped",
                 grades=grades,
-                action_taken="skipped_grader_unavailable",
+                action_taken=(
+                    "skipped_all_held_out" if all(text is None for text in texts[:_GRADE_TOP_N])
+                    else "skipped_grader_unavailable"
+                ),
                 result_count_before=len(results),
                 result_count_after=len(results),
                 latency_ms=_ms(),
@@ -749,73 +873,42 @@ async def maybe_correct_recall(
 
         bucket = _bucket(grades)
 
+        held_idx = {i for i, text in enumerate(texts) if text is None}
         if bucket == "Correct":
-            # Keep only items graded >= _RELEVANT, preserve order. Items beyond
-            # the graded top-N have no grade → conservatively keep them.
-            kept: list[dict] = []
-            for i, r in enumerate(results):
-                if i < len(grades):
-                    g = grades[i]
-                    if g is None or g >= _RELEVANT:
-                        kept.append(r)
-                else:
-                    kept.append(r)
-            out = kept if kept else results
-            await _log(
-                db=db,
-                recall_event_id=recall_event_id,
-                bucket=bucket,
-                grades=grades,
-                action_taken="keep_relevant",
-                result_count_before=len(results),
-                result_count_after=len(out),
-                latency_ms=_ms(),
-            )
-            return out
-
-        if bucket == "Ambiguous":
-            # DARK: take NO action. Log only what would have happened.
-            await _log(
-                db=db,
-                recall_event_id=recall_event_id,
-                bucket=bucket,
-                grades=grades,
-                action_taken="dark_ambiguous",
-                result_count_before=len(results),
-                result_count_after=len(results),
-                latency_ms=_ms(),
-            )
-            return results
-
-        # bucket == "Incorrect" → ACT: one round of corrective augmentation.
-        # Keep any items that DID grade relevant (usually none for Incorrect).
-        # A held-out item was never graded (``None`` text): keep it, as the
-        # Correct bucket does, so holding it out never drops it.
-        held_idx = {i for i, t in enumerate(texts) if t is None}
-        kept_relevant: list[dict] = [
-            r for i, r in enumerate(results)
-            if i in held_idx or (i < len(grades) and grades[i] is not None and grades[i] >= _RELEVANT)
-        ]
-        try:
-            corrected = await _augment(
-                db=db,
-                query=query,
-                kept=kept_relevant,
-                retriever=retriever,
-                path=path,
-                web_query=query_out,
-            )
-        except Exception:
-            logger.debug("CRAG: augmentation failed", exc_info=True)
-            corrected = results
-
-        held_occurrences = Counter(id(results[i]) for i in held_idx)
-        if held_occurrences - Counter(map(id, corrected)):
-            corrected = results
-            action = "skipped_held_occurrence_lost"
+            # Preserve ungraded results and the order of relevant results.
+            out = [
+                item for i, item in enumerate(results)
+                if i >= len(grades) or grades[i] is None or grades[i] >= _RELEVANT
+            ] or results
+            action = "keep_relevant"
+        elif bucket == "Ambiguous":
+            out = results
+            action = "dark_ambiguous"
         else:
+            kept = [
+                item for i, item in enumerate(results)
+                if i in held_idx or (i < len(grades) and grades[i] is not None and grades[i] >= _RELEVANT)
+            ]
+            try:
+                out = await _augment(
+                    db=db, query=query, kept=kept, retriever=retriever, path=path, web_query=query_out,
+                ) or results
+            except Exception:
+                logger.debug("CRAG: augmentation failed", exc_info=True)
+                out = results
             action = "augment"
-        out = corrected if corrected else results
+
+        if out is not results:
+            latest = await prepare_outbound(db, query, results)
+            if latest is None:
+                logger.info("CRAG: replacement skipped_holdout_check_failed", extra={"holdout_skip_count": 1})
+                return results
+            held_idx.update(i for i, text in enumerate(latest[1]) if text is None)
+            held_occurrences = Counter(id(results[i]) for i in held_idx)
+            if held_occurrences - Counter(map(id, out)):
+                out = results
+                action = "skipped_held_occurrence_lost"
+
         await _log(
             db=db,
             recall_event_id=recall_event_id,

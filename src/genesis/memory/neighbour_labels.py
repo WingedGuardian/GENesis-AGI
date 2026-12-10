@@ -104,62 +104,75 @@ async def credential_ids_among(db, ids, payloads: dict | None = None) -> set[str
 
 
 async def credential_flags(db, entries: list[tuple[str, dict]]) -> list[bool]:
-    """Check canonical IDs, then each occurrence's own text and tags.
+    flags, _ = await credential_snapshot(db, entries, include_values=False)
+    return flags
 
-    The stored-tag fallback only applies where an occurrence has no tags.
-    Failed lookups raise so callers can suppress the entire outbound request.
+
+async def credential_snapshot(
+    db, entries: list[tuple[str, dict]], *, include_values: bool = True,
+) -> tuple[list[bool], frozenset[str]]:
+    """Read canonical IDs, stored tags and values in one SQLite snapshot.
+
+    Knowledge tags identify a reference even if its vector has default tags.
+    Episodic FTS fills in missing occurrence tags. A failed read cannot authorize
+    a send, and nothing holds the snapshot open across provider I/O.
     """
+    from genesis.db.connection import SerializedConnection
     from genesis.db.crud.knowledge import CREDENTIAL_DOMAIN
 
-    ids = list(dict.fromkeys(mid for mid, _ in entries if mid))
-    found = set()
-    for sql in _CREDENTIAL_ROW_SQL:
-        found |= await _ids_where(db, sql, ids, CREDENTIAL_DOMAIN)
-    held = [mid in found or _reads_as_credential(payload, CREDENTIAL_DOMAIN) for mid, payload in entries]
-    needs_tags = [bool(mid and not flag and not tag_values(payload.get("tags")))
-                  for (mid, payload), flag in zip(entries, held, strict=True)]
-    untagged = {mid for (mid, _), needed in zip(entries, needs_tags, strict=True) if needed}
-    if untagged:
-        rows = await db.execute_fetchall(
-            "SELECT memory_fts.memory_id, memory_fts.tags, ku.id FROM memory_fts "
-            "LEFT JOIN knowledge_units ku ON ku.qdrant_id = memory_fts.memory_id "
-            "WHERE memory_fts MATCH 'tags:credentials' "
-            "UNION ALL "
-            "SELECT ku.qdrant_id, knowledge_fts.tags, knowledge_fts.unit_id FROM knowledge_fts "
-            "LEFT JOIN knowledge_units ku ON ku.id = knowledge_fts.unit_id "
+    flags = [_reads_as_credential(payload, CREDENTIAL_DOMAIN) for _, payload in entries]
+    unchecked = {mid for (mid, _), held in zip(entries, flags, strict=True) if mid and not held}
+    missing = [bool(mid in unchecked and not tag_values(payload.get("tags"))) for mid, payload in entries]
+    if not unchecked and not include_values:
+        return flags, frozenset()
+
+    sql = _VALUE_ROWS_SQL if include_values else _CREDENTIAL_IDENTITIES_SQL
+    if unchecked:
+        sql += (
+            " UNION ALL SELECT 1, ku.qdrant_id, knowledge_fts.unit_id, knowledge_fts.tags, NULL, NULL, NULL "
+            "FROM knowledge_fts LEFT JOIN knowledge_units ku ON ku.id = knowledge_fts.unit_id "
             "WHERE knowledge_fts MATCH 'tags:credentials'"
         )
-        tagged = {
-            stored_id for mid, tags, unit_id in rows for stored_id in (mid, unit_id)
-            if stored_id in untagged and contains_credential_tag(tag_values(tags) or ())
-        }
-        held = [
-            flag or (needed and mid in tagged)
-            for (mid, _), flag, needed in zip(entries, held, needs_tags, strict=True)
-        ]
-    return held
+    if any(missing):
+        sql += (
+            " UNION ALL SELECT 0, memory_fts.memory_id, ku.id, memory_fts.tags, NULL, NULL, NULL "
+            "FROM memory_fts LEFT JOIN knowledge_units ku ON ku.qdrant_id = memory_fts.memory_id "
+            "WHERE memory_fts MATCH 'tags:credentials'"
+        )
+    canonical, fallback = set(), set()
+    value_rows = []
+    read_committed = include_values and isinstance(db, SerializedConnection)
+    read = db.execute_committed_fetchall if read_committed else db.execute_fetchall
+    for kind, mid, uid, ref_or_tags, body, secret_id, value in await read(sql, (CREDENTIAL_DOMAIN,)):
+        if kind == 2:
+            canonical.update((mid, uid))
+            if include_values:
+                value_rows.append((uid, ref_or_tags, body, secret_id, value))
+        elif contains_credential_tag(tag_values(ref_or_tags) or ()):
+            (canonical if kind else fallback).update((mid, uid))
+    flags = [
+        held or mid in canonical or (needs_tags and mid in fallback)
+        for (mid, _), held, needs_tags in zip(entries, flags, missing, strict=True)
+    ]
+    return flags, _resolved_values(sorted(value_rows)) if include_values else frozenset()
 
 
 _VALUE_ROWS_SQL = (
-    "SELECT ku.id, ku.secret_ref, ku.body, secret.id, secret.value FROM knowledge_units ku "  # noqa: S608 - static predicate
+    "SELECT 2, ku.qdrant_id, ku.id, ku.secret_ref, ku.body, secret.id, secret.value FROM knowledge_units ku "  # noqa: S608 - static predicate
     "LEFT JOIN reference_secrets secret ON secret.id = ku.secret_ref "
-    f"WHERE {CREDENTIAL_WHERE} ORDER BY ku.id"
+    f"WHERE {CREDENTIAL_WHERE}"
+)
+_CREDENTIAL_IDENTITIES_SQL = (
+    f"SELECT 2, ku.qdrant_id, ku.id, NULL, NULL, NULL, NULL FROM knowledge_units ku WHERE {CREDENTIAL_WHERE}"  # noqa: S608 - static predicate
 )
 _VALUE_SHORT = 6
 _values_cache: tuple[bytes, frozenset[str]] | None = None
 
 
-async def stored_credential_values(db) -> frozenset[str]:
-    """Resolve and cache values from one credential and held-secret snapshot."""
-    from genesis.db.crud.knowledge import CREDENTIAL_DOMAIN
+def _resolved_values(rows: list[tuple]) -> frozenset[str]:
     from genesis.memory.reference_ops import credential_snapshot_value
 
     global _values_cache  # noqa: PLW0603
-    cursor = await db.execute(_VALUE_ROWS_SQL, (CREDENTIAL_DOMAIN,))
-    try:
-        rows = [tuple(row) for row in await cursor.fetchall()]
-    finally:
-        await cursor.close()
     key = hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode()).digest()
     if _values_cache is not None and _values_cache[0] == key:
         return _values_cache[1]

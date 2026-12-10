@@ -219,7 +219,7 @@ def _degraded_reasons(
     if engine_stats.get("rerank_skipped_ratelimited"):
         reasons.append("rerank_ratelimited")
     for reason in (
-        "holdout_timeout", "holdout_capacity", "holdout_error", "scrubber_unavailable",
+        "holdout_timeout", "holdout_capacity", "holdout_error", "holdout_snapshot_changed", "scrubber_unavailable",
         "query_holds_value", "query_unscrubbable", "all_held_out",
     ):
         if engine_stats.get(f"rerank_skipped_{reason}"):

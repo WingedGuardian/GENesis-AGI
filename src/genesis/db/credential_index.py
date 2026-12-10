@@ -37,17 +37,31 @@ def contains_credential_tag(tags) -> bool:
 
 def normalize_indexed_tags(raw: str | None) -> str | None:
     """Give exact credential tags ASCII token boundaries in the FTS copy."""
-    if not raw or not contains_credential_tag(tag_values(raw) or ()):
+    if not raw:
         return raw
     try:
         decoded = json.loads(raw)
     except (ValueError, RecursionError):
         # These are already separate tags under the whitespace-delimited format.
-        return " ".join(raw.split())
+        tags = raw.split()
+        return " ".join(tags) if contains_credential_tag(tags) else raw
     if isinstance(decoded, str):
-        return json.dumps(decoded.strip().lower())
-    indexed = [
-        tag.strip().lower() if isinstance(tag, str) and tag.strip().lower() in _CREDENTIAL_TAGS else tag
-        for tag in decoded
-    ]
-    return json.dumps(indexed)
+        return json.dumps(decoded.strip().lower()) if contains_credential_tag((decoded,)) else raw
+    if not isinstance(decoded, list) or not contains_credential_tag(decoded):
+        return raw
+
+    # Preserve the FTS spelling of every other JSON value, including escapes.
+    decoder = json.JSONDecoder()
+    cursor = raw.index("[") + 1
+    last = 0
+    pieces = []
+    for tag in decoded:
+        while raw[cursor] in " ,\t\r\n":
+            cursor += 1
+        _, end = decoder.raw_decode(raw, cursor)
+        if isinstance(tag, str) and (canonical := tag.strip().lower()) in _CREDENTIAL_TAGS:
+            pieces.extend((raw[last:cursor], json.dumps(canonical)))
+            last = end
+        cursor = end
+    pieces.append(raw[last:])
+    return "".join(pieces)

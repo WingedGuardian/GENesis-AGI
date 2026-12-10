@@ -23,7 +23,7 @@ from genesis.memory import corrective
 from genesis.memory.neighbour_labels import (
     carries_value,
     credential_ids_among,
-    stored_credential_values,
+    credential_snapshot,
 )
 from genesis.memory.reference_ops import SECRET_PLACEHOLDER
 from genesis.memory.reranker import merged_order
@@ -96,7 +96,7 @@ async def test_legacy_unicode_whitespace_uses_reference_store_key_rules(ref_db):
         ("\u00a0Reference\u3000", "\u2003REFERENCE.CREDENTIALS\u0085"),
     )
     assert await credential_ids_among(ref_db, ["q-cred", "u-cred"]) == {"q-cred", "u-cred"}
-    assert await stored_credential_values(ref_db) == frozenset({_FAKE_SECRET})
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset({_FAKE_SECRET})
 
 
 async def test_credential_payload_header_or_tag_alone_is_enough(ref_db):
@@ -360,16 +360,10 @@ async def test_default_recall_holds_a_credential_entry_out(
     fn, seen = _reverse_of_sent()
     retriever, _ = _retriever(MagicMock(spec_set=["execute", "commit"]), fn)
 
-    async def _lookup(_db, ids, payloads=None):  # the real check, on the reference rows
-        return await credential_ids_among(ref_db, ids, payloads)
+    async def _snapshot(_db, entries):
+        return await credential_snapshot(ref_db, entries)
 
-    async def _values(_db):
-        return await stored_credential_values(ref_db)
-
-    with (
-        patch("genesis.memory.neighbour_labels.credential_ids_among", _lookup),
-        patch("genesis.memory.neighbour_labels.stored_credential_values", _values),
-    ):
+    with patch("genesis.memory.neighbour_labels.credential_snapshot", _snapshot):
         results = await retriever.recall("q", limit=5)  # rerank not passed
 
     assert "m1" not in {d["id"] for d in seen["docs"]}
@@ -495,7 +489,7 @@ async def test_stored_tag_lookup_uses_fts_search_and_requires_an_exact_tag(fts_d
         " ('structured', '{\"credentials\":false}')"
     )
     assert await credential_ids_among(fts_db, ["m-tagged", "broad", "structured"]) == {"m-tagged"}
-    tag_reads = [sql for sql in statements if sql.startswith("SELECT memory_fts.memory_id, memory_fts.tags")]
+    tag_reads = [sql for sql in statements if "MATCH 'tags:credentials'" in sql]
     assert len(tag_reads) == 1
     assert "WHERE memory_fts MATCH 'tags:credentials'" in tag_reads[0]
     assert "WHERE knowledge_fts MATCH 'tags:credentials'" in tag_reads[0]
@@ -565,13 +559,13 @@ def test_carries_value_matches_long_values_anywhere_and_short_ones_as_tokens():
 
 
 async def test_stored_values_are_read_and_refreshed_when_a_credential_changes(ref_db):
-    assert await stored_credential_values(ref_db) == frozenset({_FAKE_SECRET})
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset({_FAKE_SECRET})
     await ref_db.execute(
         "UPDATE knowledge_units SET body = ? WHERE id = 'u-cred'",
         ("[reference.credentials] lab router\n\nValue: Pp9rotatedFake",),
     )
     await ref_db.commit()
-    assert await stored_credential_values(ref_db) == frozenset({"Pp9rotatedFake"})
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset({"Pp9rotatedFake"})
 
 
 async def test_values_refresh_when_the_same_held_secret_changes_or_disappears(ref_db):
@@ -579,13 +573,13 @@ async def test_values_refresh_when_the_same_held_secret_changes_or_disappears(re
         "UPDATE knowledge_units SET body = ?, secret_ref = 'held' WHERE id = 'u-cred'",
         (f"[reference.credentials] lab router\n\nValue: {SECRET_PLACEHOLDER}",),
     )
-    assert await stored_credential_values(ref_db) == frozenset()
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset()
     await ref_db.execute("INSERT INTO reference_secrets VALUES ('held', 'red   maple')")
-    assert await stored_credential_values(ref_db) == frozenset({"red maple"})
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset({"red maple"})
     await ref_db.execute("UPDATE reference_secrets SET value = 'blue fern' WHERE id = 'held'")
-    assert await stored_credential_values(ref_db) == frozenset({"blue fern"})
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset({"blue fern"})
     await ref_db.execute("DELETE FROM reference_secrets WHERE id = 'held'")
-    assert await stored_credential_values(ref_db) == frozenset()
+    assert (await credential_snapshot(ref_db, []))[1] == frozenset()
 
 
 async def test_an_ordinary_memory_carrying_a_stored_value_is_held_in_place(ref_db):
@@ -609,7 +603,7 @@ async def test_scrubbed_representation_is_checked_for_values_revealed_by_reseria
         ("[reference.credentials] note\n\nValue: maple orchard",),
     )
     escaped = r'{"note":"maple \u006frchard","password":"synthetic-password"}'
-    values = await stored_credential_values(ref_db)
+    values = (await credential_snapshot(ref_db, []))[1]
     assert not carries_value(escaped, values)
     scrubbed, failed = scrub.scrub_text(escaped)
     assert not failed and carries_value(scrubbed, values)
@@ -694,6 +688,141 @@ async def test_grader_never_sees_a_copied_stored_value(ref_db):
     assert [r["memory_id"] for r in out] == ["m0", "m1"]
 
 
+async def test_queued_grade_keeps_memory_whose_value_became_a_credential(ref_db):
+    value = "invented rotating marker"
+    results = [
+        {"memory_id": f"m{i}", "content": text, "score": 0.2}
+        for i, text in enumerate(["first", "second", "third", value])
+    ]
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    sent = []
+
+    async def route_call(**kwargs):
+        if authorize := kwargs.get("before_attempt"):
+            await authorize()
+        sent.append(kwargs["messages"][0]["content"])
+        if len(sent) == 3:
+            started.set()
+        await resume.wait()
+        return _routing_result(0.05)
+
+    router = MagicMock(route_call=AsyncMock(side_effect=route_call))
+    augment = AsyncMock(side_effect=lambda **kwargs: kwargs["kept"])
+    with patch.object(corrective, "_log", AsyncMock()), patch.object(corrective, "_augment", augment):
+        task = asyncio.create_task(corrective.maybe_correct_recall(
+            query="sample question", results=results, retriever=MagicMock(), db=ref_db, router=router, path="memory",
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await ref_db.execute(
+                "UPDATE knowledge_units SET body = ? WHERE id = 'u-cred'",
+                (f"[reference.credentials] fixture\n\nValue: {value}",),
+            )
+        finally:
+            resume.set()
+            out = await asyncio.wait_for(task, 5)
+
+    assert len(sent) == 3
+    assert out == [results[-1]]
+    assert augment.await_args.kwargs["kept"] == [results[-1]]
+
+
+async def test_corrective_replacement_keeps_an_original_tagged_during_augmentation(ref_db):
+    results = [{"memory_id": f"m{i}", "content": f"fixture {i}", "score": 0.2} for i in range(5)]
+    await ref_db.execute(
+        "INSERT INTO knowledge_units VALUES ('late-unit', 'm4', 'general', 'fixture', 'doc', NULL)"
+    )
+    router = MagicMock(route_call=AsyncMock(return_value=_routing_result(0.05)))
+
+    async def augment(**kwargs):
+        await ref_db.execute("INSERT INTO knowledge_fts VALUES ('late-unit', 'credentials')")
+        return [{"memory_id": "replacement", "content": "ordinary fixture"}]
+
+    with patch.object(corrective, "_log", AsyncMock()), patch.object(corrective, "_augment", augment):
+        out = await corrective.maybe_correct_recall(
+            query="fixture question", results=results, retriever=MagicMock(),
+            db=ref_db, router=router, path="memory",
+        )
+    assert out is results
+
+
+async def test_corrective_keeps_low_grade_item_tagged_before_high_grade_returns(ref_db):
+    results = [
+        {"memory_id": "m0", "content": "low grade fixture", "score": 0.2},
+        {"memory_id": "m1", "content": "high grade fixture", "score": 0.2},
+    ]
+    await ref_db.execute(
+        "INSERT INTO knowledge_units VALUES ('late-unit', 'm0', 'general', 'fixture', 'doc', NULL)"
+    )
+    low_graded = asyncio.Event()
+
+    async def route_call(**kwargs):
+        await kwargs["before_attempt"]()
+        if "low grade fixture" in kwargs["messages"][0]["content"]:
+            low_graded.set()
+            return _routing_result(0.05)
+        await low_graded.wait()
+        await ref_db.execute("INSERT INTO knowledge_fts VALUES ('late-unit', 'credentials')")
+        return _routing_result(0.9)
+
+    router = MagicMock(route_call=AsyncMock(side_effect=route_call))
+    calibration = AsyncMock()
+    with patch.object(corrective, "_log", calibration):
+        out = await corrective.maybe_correct_recall(
+            query="fixture question", results=results, retriever=MagicMock(),
+            db=ref_db, router=router, path="memory",
+        )
+
+    assert out is results
+    assert calibration.await_args.kwargs["bucket"] == "Correct"
+    assert calibration.await_args.kwargs["action_taken"] == "skipped_held_occurrence_lost"
+
+
+@pytest.mark.parametrize(("value", "held"), [("prefix Memory content: suffix", True), ("Memory content", False)])
+async def test_whole_prompt_matching_accounts_for_public_scaffold(ref_db, value, held):
+    await ref_db.execute(
+        "UPDATE knowledge_units SET body = ? WHERE id = 'u-cred'",
+        (f"[reference.credentials] fixture\n\nValue: {value}",),
+    )
+    prepared = await corrective.prepare_outbound(
+        ref_db, "prefix", [{"content": "suffix"}],
+        wire_prompt=("Query: prefix\n\nMemory content: suffix", "Query: \n\nMemory content: "),
+    )
+    assert (prepared is None) is held
+
+
+async def test_corrective_preparation_deadline_returns_without_calibration_db_wait(ref_db, monkeypatch, caplog):
+    release = asyncio.Event()
+    settled = asyncio.Event()
+    monkeypatch.setattr(corrective, "_OUTBOUND_PREPARATION_S", 0.01)
+
+    async def blocked(*args, **kwargs):
+        await release.wait()
+        settled.set()
+        return "query", ["ordinary note"]
+
+    results = [{"memory_id": "m1", "content": "ordinary note", "score": 0.2}]
+    router = MagicMock(route_call=AsyncMock())
+    with (
+        caplog.at_level("INFO", logger=corrective.__name__),
+        patch.object(corrective, "_prepare_outbound", side_effect=blocked),
+        patch.object(corrective, "_log", AsyncMock()) as calibration,
+    ):
+        try:
+            out = await asyncio.wait_for(corrective.maybe_correct_recall(
+                query="query", results=results, retriever=MagicMock(), db=ref_db, router=router, path="memory",
+            ), 2)
+            assert out is results
+            assert not settled.is_set()
+            calibration.assert_not_awaited()
+            assert "Recall send skipped_holdout_timeout" in caplog.messages
+        finally:
+            release.set()
+            await asyncio.wait_for(settled.wait(), 2)
+    router.route_call.assert_not_awaited()
+
+
 async def test_duplicate_ids_each_get_their_own_credential_test(ref_db):
     # Same id twice: the first is a credential by its header only, the second is
     # ordinary. The second payload must not vouch for the first.
@@ -714,6 +843,19 @@ async def test_duplicate_uses_missing_tag_fallback_only_on_the_untagged_occurren
         {"memory_id": "m-tagged", "content": "has tags", "payload": {"tags": ["wing:memory"]}},
     ]
     assert await corrective.prepare_outbound(fts_db, "q", items) == ("q", [None, "has tags"])
+
+
+@pytest.mark.parametrize("identity", ["unit", "vector"])
+async def test_knowledge_fts_credential_tag_holds_a_copy_with_default_tags(ref_db, identity):
+    await ref_db.execute(
+        "INSERT INTO knowledge_units VALUES ('unit', 'vector', 'general', 'fixture', 'doc', NULL)"
+    )
+    await ref_db.execute("INSERT INTO knowledge_fts VALUES ('unit', 'credentials')")
+    item = {"memory_id": identity, "content": "fictional fact", "payload": {"tags": ["general"]}}
+
+    assert await corrective.prepare_outbound(ref_db, "sample question", [item]) == (
+        "sample question", [None],
+    )
 
 
 @pytest.mark.parametrize("source", ["vector-payload", "vector-index", "knowledge-index", "knowledge-fts"])
@@ -835,11 +977,11 @@ async def test_holdout_deadline_retains_the_busy_sqlite_checkout(file_db, monkey
         assert release.wait(5)
         return 1
 
-    async def read_values(db):
+    async def read_snapshot(db, entries):
         await db.execute_fetchall("SELECT pause_holdout()")
-        return frozenset()
+        return [False] * len(entries), frozenset()
 
-    monkeypatch.setattr(neighbour_labels, "stored_credential_values", read_values)
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", read_snapshot)
     retriever, reranker = _retriever(file_db, AsyncMock())
     retriever._read_pool = pool
     fused, qbi = _candidates(3)
@@ -983,6 +1125,47 @@ async def test_web_fallback_rechecks_authorization_after_lookup_changes(ref_db):
     search.assert_not_awaited()
 
 
+@pytest.mark.parametrize("after", ["tinyfish", "searxng"])
+async def test_web_search_stops_fallback_after_a_reference_change(ref_db, monkeypatch, after):
+    from genesis.mcp.health import web_tools
+    from genesis.web.search import WebSearcher
+
+    query = "fictional rotating label"
+    searcher = WebSearcher()
+    monkeypatch.setenv("API_KEY_BRAVE", "synthetic-key")
+    brave = AsyncMock()
+
+    async def rotate():
+        await ref_db.execute(
+            "UPDATE knowledge_units SET body = ? WHERE id = 'u-cred'",
+            (f"[reference.credentials] fixture\n\nValue: {query}",),
+        )
+
+    async def tinyfish(*args, **kwargs):
+        if after == "tinyfish":
+            await rotate()
+        return None, "fixture miss"
+
+    async def searxng(*args):
+        await rotate()
+        raise ValueError("fixture miss")
+
+    try:
+        with (
+            patch.object(web_tools, "_tinyfish_search_with_reason", side_effect=tinyfish) as primary,
+            patch.object(web_tools, "_get_searcher", return_value=searcher),
+            patch.object(searcher, "_search_searxng", side_effect=searxng) as fallback,
+            patch.object(searcher, "_search_brave", brave),
+        ):
+            assert await corrective._web_augment(query, db=ref_db) == []
+    finally:
+        await searcher._client.aclose()
+
+    primary.assert_awaited_once()
+    assert fallback.await_count == int(after == "searxng")
+    brave.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("checked", "skip_reason", "held_count"),
     [
@@ -1036,6 +1219,135 @@ async def test_augment_without_a_web_query_skips_the_web():
     ):
         await corrective._augment(query="q", kept=[], retriever=retriever, path="knowledge")
     web.assert_not_awaited()
+
+
+async def test_held_web_paragraph_remains_local_after_merged_rerank(ref_db):
+    from genesis.mcp.health import web_tools
+
+    query = "fictional manual"
+    leading = "Ordinary background context for preparing a completely fictional routing manual. " * 2
+    hidden = "[reference.credentials] fictional opaque paragraph datum"
+    search = AsyncMock(return_value={"results": [{"url": "https://fixture.example/manual"}]})
+    fetch = AsyncMock(return_value={"content": leading + "\n\n" + hidden})
+    reranker = MagicMock(rerank=AsyncMock(return_value=[]), close=AsyncMock())
+    retriever = MagicMock(recall=AsyncMock(return_value=[]))
+
+    with (
+        patch.object(web_tools, "_impl_web_search", search),
+        patch.object(web_tools, "_impl_web_fetch", fetch),
+        patch("genesis.memory.reranker.VoyageReranker", return_value=reranker),
+        patch("genesis.memory.graph_expansion.reranker_enabled", lambda: True),
+    ):
+        out = await corrective._augment(
+            query=query, kept=[], retriever=retriever, path="knowledge", db=ref_db, web_query=query,
+        )
+
+    assert hidden in out[0]["content"]
+    reranker.rerank.assert_awaited_once_with(query, [{"id": "0", "text": leading.strip()}], top_k=3)
+
+
+async def test_corrective_authorization_reads_committed_credentials_on_shared_writer(ref_db, tmp_path):
+    from genesis.db.connection import get_db
+
+    path = tmp_path / "authorization.db"
+    async with aiosqlite.connect(path) as file_db:
+        await ref_db.backup(file_db)
+    shared = await get_db(path)
+    items = [{"content": _FAKE_SECRET}, {"content": "ordinary fixture"}]
+    try:
+        await shared.execute("DELETE FROM knowledge_units WHERE id = 'u-cred'")
+        assert shared.in_transaction
+        prepared = await corrective.prepare_outbound(shared, "fixture query", items)
+        assert prepared == ("fixture query", [None, "ordinary fixture"])
+        await shared.rollback()
+    finally:
+        await shared.close()
+
+
+async def test_pathless_shared_writer_cannot_authorize_from_a_transaction(ref_db):
+    from genesis.db.connection import SerializedConnection
+
+    shared = SerializedConnection(ref_db)
+    items = [{"content": "ordinary fixture"}]
+    assert await corrective.prepare_outbound(shared, "fixture query", items) == (
+        "fixture query", ["ordinary fixture"],
+    )
+    await shared.execute("DELETE FROM knowledge_units WHERE id = 'u-cred'")
+    assert await corrective.prepare_outbound(shared, "fixture query", items) is None
+    await shared.rollback()
+
+
+async def test_corrective_scrub_owns_database_preparation_until_shutdown_settles(tmp_path, monkeypatch):
+    import threading
+
+    from genesis.db.request_database import RequestDatabase
+    from genesis.memory import neighbour_labels, reranker
+
+    path = tmp_path / "recall.db"
+    path.touch()
+    db = RequestDatabase(path, max_units=1, max_background_units=1, max_background_jobs=1)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+
+    def scrub_text(text, *_args, **_kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5), "test did not release the scrub worker"
+        return text, False
+
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", AsyncMock(return_value=([False], frozenset())))
+    monkeypatch.setattr(reranker, "outbound_text", scrub_text)
+    caller = asyncio.create_task(corrective.prepare_outbound(db, "fixture query", [{"content": "fixture memory"}]))
+    draining = None
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        draining = asyncio.create_task(db.drain(grace_s=0))
+        done, _ = await asyncio.wait({draining}, timeout=0.25)
+        assert not done, "database shutdown returned while the scrub was physically in flight"
+    finally:
+        release.set()
+        await asyncio.gather(caller, return_exceptions=True)
+        if draining is not None:
+            await asyncio.wait_for(draining, 5)
+        else:
+            await db.close()
+
+
+async def test_rerank_cancels_send_if_credential_snapshot_changes_during_scrub(ref_db, monkeypatch):
+    from genesis.memory import retrieval
+
+    value = "invented rotated label"
+    fused, qbi = _candidates(2)
+    qbi["m0"]["payload"]["content"] = value
+    original = retrieval.run_outbound_scrub
+
+    async def rotate(db, fn):
+        await ref_db.execute(
+            "UPDATE knowledge_units SET body = ? WHERE id = 'u-cred'",
+            (f"[reference.credentials] fixture\n\nValue: {value}",),
+        )
+        return await original(db, fn)
+
+    monkeypatch.setattr(retrieval, "run_outbound_scrub", rotate)
+    rerank = AsyncMock(return_value=[])
+    retriever, _ = _retriever(ref_db, rerank)
+    stats = {}
+
+    assert await _rerank(retriever, fused, qbi, stats=stats) == fused
+    assert stats["rerank_skipped_holdout_snapshot_changed"] is True
+    rerank.assert_not_awaited()
+
+
+async def test_default_rerank_has_a_local_capacity_skip(ref_db):
+    fused, qbi = _candidates(2)
+    rerank = AsyncMock(return_value=[])
+    retriever, _ = _retriever(ref_db, rerank)
+    retriever._rerank_preparations = asyncio.Semaphore(0)
+    stats = {}
+
+    assert await asyncio.wait_for(_rerank(retriever, fused, qbi, stats=stats), 0.5) == fused
+    assert stats["rerank_skipped_holdout_capacity"] is True
+    rerank.assert_not_awaited()
 async def test_grader_gets_nothing_when_the_query_carries_a_stored_value(ref_db):
     results = [{"memory_id": "m0", "content": "ordinary note", "score": 0.2, "payload": {}}]
     router = MagicMock()

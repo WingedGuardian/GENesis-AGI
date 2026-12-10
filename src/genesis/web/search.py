@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Awaitable, Callable
 
 import httpx
 
@@ -43,6 +44,7 @@ class WebSearcher:
         *,
         max_results: int | None = None,
         backends: tuple[SearchBackend, ...] = (SearchBackend.SEARXNG, SearchBackend.BRAVE),
+        authorize_query: Callable[[str], Awaitable[bool]] | None = None,
     ) -> SearchResponse:
         """Search the web, trying ``backends`` in order. Returns SearchResponse (never raises).
 
@@ -61,6 +63,8 @@ class WebSearcher:
             except ValueError:
                 reasons.append(f"{requested}: not a supported search backend")
                 continue
+            if authorize_query is not None and not await authorize_query(query):
+                return SearchResponse(query="", error="Search authorization was rejected")
             try:
                 if backend == SearchBackend.SEARXNG:
                     response = await self._search_searxng(query, limit)
@@ -89,6 +93,9 @@ class WebSearcher:
                 if isinstance(exc, httpx.HTTPStatusError):
                     reason += f": HTTP {exc.response.status_code}"
                 reasons.append(reason)
+                if authorize_query is not None:
+                    logger.warning("Protected search failed: %s", reason)
+                    continue
                 logger.warning("%s search failed (%s)", backend.value, exc)
                 if backend == SearchBackend.SEARXNG and self._event_bus:
                     await self._event_bus.emit(
@@ -99,6 +106,8 @@ class WebSearcher:
                     )
 
         detail = "; ".join(reasons) or "no backend requested"
+        if authorize_query is not None:
+            return SearchResponse(query="", error=f"Protected search failed — {detail}")
         logger.warning("All search backends failed for %r — %s", query, detail)
         if self._event_bus:
             await self._event_bus.emit(

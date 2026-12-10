@@ -18,21 +18,16 @@ def _no_credential_rows(monkeypatch):
 
     from genesis.memory import neighbour_labels
 
-    real = neighbour_labels.credential_ids_among
+    real = neighbour_labels.credential_snapshot
 
     class _NoRows:
         async def execute_fetchall(self, *_a, **_k):
             return []
 
-    async def _no_rows(_db, ids, payloads=None):  # the payload check still runs
-        return await real(_NoRows(), ids, payloads)
+    async def _snapshot(_db, entries, **kwargs):  # Keep real payload checks.
+        return await real(_NoRows(), entries, **kwargs)
 
-    monkeypatch.setattr(neighbour_labels, "credential_ids_among", _no_rows)
-
-    async def _no_values(_db):  # no stored credential value to match
-        return frozenset()
-
-    monkeypatch.setattr(neighbour_labels, "stored_credential_values", _no_values)
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", _snapshot)
 
 
 # --- RRF unit tests ---
@@ -989,17 +984,17 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     reranker = MagicMock()
     reranker.enabled = True
 
-    async def _slow_rerank(*args, **kwargs):
-        await asyncio.sleep(5)
-        return [{"id": "mem-2"}]
+    async def pending_provider(*args, **kwargs):
+        await asyncio.Event().wait()
 
-    reranker.rerank = AsyncMock(side_effect=_slow_rerank)
+    reranker.rerank = AsyncMock(side_effect=pending_provider)
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
         db=MagicMock(spec_set=["execute", "commit"]),
         reranker=reranker,
     )
+    retriever._prepare_rerank = AsyncMock(side_effect=lambda query, docs, *_: (query, docs, set()))
 
     mock_qdrant.search.return_value = [
         _make_qdrant_hit("mem-1", 0.95),
@@ -1014,7 +1009,7 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
         "test query",
         limit=5,
         rerank=True,
-        rerank_timeout_s=0.15,
+        rerank_timeout_s=0.3,
         stats=stats,
     )
 
@@ -1023,8 +1018,6 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     assert stats["rerank_executed"] is False
     assert stats["rerank_timed_out"] is True
     reranker.rerank.assert_awaited_once()
-    # This metric times the provider stage. Preparation consumed part of the
-    # absolute timebox before the call started.
     assert stats["rerank_ms"] > 0
 
 

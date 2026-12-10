@@ -49,3 +49,20 @@ async def test_normalized_fts_writes_preserve_source_tags_and_replacements(db):
     await memory.upsert(db, memory_id="memo", content="router replacement", tags="router")
     await knowledge.upsert(db, **fields, tags='["router"]', qdrant_id="point")
     assert await credential_ids_among(db, ids) == set()
+
+
+async def test_credential_tag_migration_preserves_unrelated_json_tag_text(db):
+    migration = import_module("genesis.db.migrations.20261209020715_credential_tag_index")
+    stored = r'["\u0063redentials", "café", "fran\u00e7ais", "\ud800"]'
+    expected = stored.replace(r"\u0063redentials", "credentials")
+    await db.execute("INSERT INTO memory_fts (memory_id, tags) VALUES ('legacy', ?)", (stored,))
+    await db.execute("INSERT INTO knowledge_fts (unit_id, tags) VALUES ('legacy', ?)", (stored,))
+
+    await migration.up(db)
+    await db.commit()
+
+    memory_rows = await db.execute_fetchall("SELECT tags FROM memory_fts WHERE memory_id = 'legacy'")
+    knowledge_rows = await db.execute_fetchall("SELECT tags FROM knowledge_fts WHERE unit_id = 'legacy'")
+    assert memory_rows[0][0] == knowledge_rows[0][0] == expected
+    assert await credential_ids_among(db, ["legacy"]) == {"legacy"}
+    assert await db.execute_fetchall("SELECT memory_id FROM memory_fts WHERE memory_fts MATCH ?", ('tags:"café"',))

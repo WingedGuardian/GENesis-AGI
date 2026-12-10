@@ -32,21 +32,16 @@ def _no_credential_rows(monkeypatch):
 
     from genesis.memory import neighbour_labels
 
-    real = neighbour_labels.credential_ids_among
+    real = neighbour_labels.credential_snapshot
 
     class _NoRows:
         async def execute_fetchall(self, *_a, **_k):
             return []
 
-    async def _no_rows(_db, ids, payloads=None):  # the payload check still runs
-        return await real(_NoRows(), ids, payloads)
+    async def _snapshot(_db, entries, **kwargs):  # Keep real payload checks.
+        return await real(_NoRows(), entries, **kwargs)
 
-    monkeypatch.setattr(neighbour_labels, "credential_ids_among", _no_rows)
-
-    async def _no_values(_db):  # no stored credential value to match
-        return frozenset()
-
-    monkeypatch.setattr(neighbour_labels, "stored_credential_values", _no_values)
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", _snapshot)
 
 
 def _real_gate(rpm: int = 3) -> ProviderRateGate:

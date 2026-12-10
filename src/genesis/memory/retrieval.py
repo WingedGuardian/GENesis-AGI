@@ -44,6 +44,7 @@ from genesis.memory.reranker import (
     VoyageReranker,
     merged_order,
     outbound_text,
+    run_outbound_preparation,
     run_outbound_scrub,
 )
 from genesis.memory.types import RetrievalResult
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from genesis.routing.rate_gate import ProviderRateGate
 
 logger = logging.getLogger(__name__)
+_DEFAULT_HOLDOUT_PREPARATION_S = 1.0
 
 # Backstop for deferred recall side effects (follow-up ac27b693). Each deferred
 # task pins its recall's ``results`` + candidate maps until it drains, so an
@@ -1788,23 +1790,21 @@ class HybridRetriever:
         not loaded or failed, or the query itself holds a stored value or
         cannot be scrubbed.
         """
-        from genesis.memory.neighbour_labels import (
-            credential_ids_among,
-            stored_credential_values,
-        )
+        from genesis.memory.neighbour_labels import credential_snapshot
 
         def _skip(key: str) -> None:
             if stats is not None:
                 stats[key] = True
 
         ids = [d["id"] for d in docs]
+        entries = [(mid, payloads.get(mid) or {}) for mid in ids]
         try:
-            held = await self._ro_read(credential_ids_among, ids, {i: payloads.get(i) for i in ids})
-            values = await self._ro_read(stored_credential_values)
+            flags, values = await self._ro_read(credential_snapshot, entries)
         except Exception:
             logger.warning("rerank skipped: credential lookup failed")
             _skip("rerank_skipped_holdout_error")
             return None
+        held = {mid for mid, flag in zip(ids, flags, strict=True) if flag}
 
         def _scrub_all() -> tuple[str | None, bool, list[tuple[str | None, bool]]]:
             # Pure and CPU-bound (measured ~16 ms p50 for 30 texts): off the loop.
@@ -1815,7 +1815,7 @@ class HybridRetriever:
             return query_out, query_holds_value, texts
 
         try:
-            query_out, query_holds_value, texts = await run_outbound_scrub(_scrub_all)
+            query_out, query_holds_value, texts = await run_outbound_scrub(self._db, _scrub_all)
         except ScrubberUnavailable:
             logger.warning("rerank skipped: credential scrubber unavailable")
             _skip("rerank_skipped_scrubber_unavailable")
@@ -1827,6 +1827,16 @@ class HybridRetriever:
             return None
         if query_out is None:
             _skip("rerank_skipped_query_holds_value" if query_holds_value else "rerank_skipped_query_unscrubbable")
+            return None
+        try:
+            current_flags, current_values = await self._ro_read(credential_snapshot, entries)
+            held.update(mid for mid, flag in zip(ids, current_flags, strict=True) if flag)
+            if values != current_values:
+                _skip("rerank_skipped_holdout_snapshot_changed")
+                return None
+        except Exception:
+            logger.warning("rerank skipped: credential recheck failed")
+            _skip("rerank_skipped_holdout_error")
             return None
         sent: list[dict[str, str]] = []
         unscrubbable = 0
@@ -1848,25 +1858,16 @@ class HybridRetriever:
 
     async def _prepare_rerank(self, query, docs, payloads, stats):
         """Keep the DB checkout and admission with preparation past caller expiry."""
-        slots = self._rerank_preparations
-        await slots.acquire()
         preparation_stats = {}
         try:
-            checked = spawn_database_task(
-                self._db, self._outbound_rerank_docs(query, docs, payloads, preparation_stats),
-                name="rerank-holdout",
+            outbound = await run_outbound_preparation(
+                self._db, self._rerank_preparations, self._outbound_rerank_docs,
+                query, docs, payloads, preparation_stats,
             )
         except (BackgroundTaskCapacityError, DatabaseScopeError, ValueError):
-            slots.release()
             if stats is not None:
                 stats["rerank_skipped_holdout_capacity"] = True
             return None
-        except BaseException:
-            slots.release()
-            raise
-        checked.add_done_callback(lambda _: slots.release())
-        try:
-            outbound = await asyncio.shield(checked)
         except Exception:
             logger.warning("rerank skipped: credential preparation task failed")
             if stats is not None:
@@ -1951,10 +1952,13 @@ class HybridRetriever:
                 candidate_ids = [d["id"] for d in rerank_docs]
                 loop = asyncio.get_running_loop()
                 deadline = None if timeout_s is None else loop.time() + timeout_s
+                prep_deadline = loop.time() + _DEFAULT_HOLDOUT_PREPARATION_S
+                if deadline is not None:
+                    prep_deadline = min(deadline, prep_deadline)
                 try:
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout_at(prep_deadline):
                         outbound = await self._prepare_rerank(query, rerank_docs, payloads, stats)
-                    if deadline is not None and loop.time() >= deadline:
+                    if loop.time() >= prep_deadline:
                         raise TimeoutError
                 except TimeoutError:
                     if stats is not None:
