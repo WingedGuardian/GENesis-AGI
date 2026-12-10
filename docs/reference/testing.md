@@ -165,10 +165,14 @@ main run (`scripts/ci/skip_floor.py`):
   names its file or id, in the PR body or in the message of a commit since the
   base. A line excuses only what it names, one line per file. A squash merge
   carries its PR's body, so a skip another PR already explained is not charged
-  to the next one. In the PR body, a line that names no test file and no skipped
-  id is refused; in another commit's message it is ignored with a notice.
+  to the next one. In the PR body, a line that names no test file, no skipped
+  id and no id in an existing test file is refused; in another commit's message
+  it is ignored with a notice. (An id that skips only on 3.14 is named in the
+  body for the weekly floor, which reads the squash message.)
 - On main, a run becomes a base only when its own floor compared and passed,
-  or found no base at all within the 14-day report retention (the bootstrap). The
+  or found no qualified base within the 14-day report retention (the bootstrap:
+  every report there expired, or every run there was disqualified). A run with a
+  floor also needs its retry ledger. The
   step `Skip floor seeds a base` records that. A red floor, one cancelled before
   it judged, or one that warned because GitHub's API failed seeds nothing, so a
   skip nobody explained keeps main red until a commit explains it, flagged at
@@ -194,8 +198,11 @@ minute), not the suite.
 The weekly Python 3.14 workflow runs the same comparison against its own
 previous run, because its skip set differs from 3.12's by design. That base is
 the newest earlier 3.14 run whose test step finished, passed or failed, and
-whose own `Skip floor` step did not fail; only commit messages can carry the
-escape there.
+whose own `Skip floor seeds a base` step succeeded. Its retry ledger must show
+`missing == 0`, the positive record that every collected test reached a result:
+a run that stopped early (a pytest internal error) has a partial skip set. Both
+searches list runs the same way, so a listing cut off by its page cap warns and
+seeds nothing. Only commit messages can carry the escape there.
 
 **Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
 pytest-rerunfailures, pinned beside xdist). The forced count outranks any

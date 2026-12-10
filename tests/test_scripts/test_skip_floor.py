@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import zipfile
@@ -374,7 +375,7 @@ class _FakeGh:
             arts = [
                 {"id": 1000 + i, "name": "junit-test-report", "expired": run.get("expired", False)}
             ]
-            if run.get("ledger") is not None:
+            if _ledger(run) is not None:
                 arts.append({"id": 2000 + i, "name": "rerun-ledger-1"})
             return json.dumps({"artifacts": arts}).encode()
         art = int(path.split("/artifacts/")[1].split("/")[0])
@@ -389,7 +390,7 @@ class _FakeGh:
                 }
             ).encode()
         if art >= 2000:
-            return _zip("rerun-ledger.json", json.dumps({"missing": run["ledger"]}).encode())
+            return _zip("rerun-ledger.json", json.dumps({"missing": _ledger(run)}).encode())
         if "report" in run:
             return run["report"]
         return _zip(run.get("member", "junit.xml"), _report(run["sha"]))
@@ -397,6 +398,14 @@ class _FakeGh:
 
 def _day(i: int) -> str:
     return f"2026-01-{i + 1:02d}T00:00:00Z"
+
+
+def _ledger(run: dict):
+    """A run with a floor postdates both workflows arming the ledger, so it has
+    one (missing 0) unless the spec says otherwise; "ledger": None means absent."""
+    if "ledger" in run:
+        return run["ledger"]
+    return 0 if ("floor" in run or "floor_step" in run) else None
 
 
 def _seed(run: dict, key: str) -> str:
@@ -776,12 +785,12 @@ def test_a_line_naming_the_file_or_id_accepts_it(tmp_path, pair, line):
     [
         "Skip-added: the engine is not on the runner",
         "Skip-added: tests/sub/gone.py: names a file that does not exist",
-        "Skip-added: tests.sub.test_b::nope: names an id nothing skipped",
+        "Skip-added: tests.sub.test_gone::nope: names an id in no existing file",
     ],
 )
 def test_a_body_line_naming_nothing_is_refused_never_accept_all(tmp_path, pair, line, capsys):
     assert _body_compare(tmp_path, pair, f"{line}\n") == 2
-    assert "names no test file or skipped id" in capsys.readouterr().out
+    assert "names no test file, skipped id or id in a test file" in capsys.readouterr().out
 
 
 def test_a_line_naming_another_file_does_not_excuse(tmp_path, pair):
@@ -913,7 +922,7 @@ def test_a_long_reason_is_refused_not_a_crash(tmp_path, pair, capsys):
     bytes must read as no file, never raise."""
     line = "Skip-added: tests.test_typo::t1: " + "x" * 300 + ": more"
     assert _body_compare(tmp_path, pair, line + "\n") == 2
-    assert "names no test file or skipped id" in capsys.readouterr().out
+    assert "names no test file, skipped id or id in a test file" in capsys.readouterr().out
 
 
 def test_a_pytest_id_whose_parameter_holds_double_colons():
@@ -1164,3 +1173,235 @@ def test_a_full_page_reaching_past_the_horizon_ends_the_listing(chain, tmp_path)
     assert isinstance(got, str) and not isinstance(got, skip_floor.ApiMiss)
     assert "report retention" in got
     assert len(asked) == 1 and "page=1" in asked[0]
+
+
+# ── review round 2: one search, a positive record of a whole run ────────────
+
+
+def test_a_run_with_a_floor_but_no_ledger_is_not_a_base(chain, tmp_path, capsys):
+    """Both workflows arm the retry ledger before any run has a floor, so a floor
+    run without one never finished writing it: nothing shows the run was whole."""
+    s = chain
+    runs = [
+        {"sha": s[3], "test": "success", "floor": "success", "ledger": None},
+        {"sha": s[2], "test": "success", "floor": "success"},
+    ]
+    got = skip_floor.find_base("o/r", s[3], tmp_path / "b.xml", gh=_FakeGh(runs), green_floor=True)
+    assert got[0] == s[2]
+    assert "no retry ledger" in capsys.readouterr().out
+
+
+def test_a_weekly_run_whose_ledger_lost_tests_is_not_a_base(chain, tmp_path):
+    """A pytest internal error stops the run with tests never reaching a result."""
+    s = chain
+    got = _previous(
+        chain,
+        tmp_path,
+        [
+            {"sha": s[2], "step": "failure", "floor_step": "success", "ledger": 41},
+            {"sha": s[1], "step": "failure", "floor_step": "success"},
+        ],
+    )
+    assert got[0] == s[1]
+
+
+def test_a_report_with_a_pytest_internal_error_is_partial(tmp_path):
+    p = tmp_path / "j.xml"
+    p.write_text(
+        "<testsuites><testsuite>"
+        "<testcase classname='tests.test_a' name='t'><skipped/></testcase>"
+        "<testcase classname='pytest' name='internal'><error message='internal error'/></testcase>"
+        "</testsuite></testsuites>"
+    )
+    assert "pytest internal error" in skip_floor.report_problem(p)
+    p.write_text(
+        "<testsuites><testsuite>"
+        "<testcase classname='tests.test_a' name='t'><error message='boom'/></testcase>"
+        "</testsuite></testsuites>"
+    )
+    assert skip_floor.report_problem(p) is None, "an ordinary test error is a whole report"
+
+
+def _page_of(path: str) -> int:
+    return int(re.search(r"[?&]page=(\d+)", path).group(1))
+
+
+def _paged(pages):
+    """A gh fake whose workflow listing returns pages[n-1] for page=n."""
+    seen = []
+
+    def gh(args):
+        path = args[1]
+        seen.append(path)
+        if "/actions/workflows/" in path:
+            n = _page_of(path)
+            return json.dumps({"workflow_runs": pages[n - 1] if n <= len(pages) else []}).encode()
+        return None
+
+    return gh, seen
+
+
+def test_a_weekly_listing_cut_short_by_its_page_cap_seeds_nothing(chain, tmp_path):
+    full = [
+        {
+            "id": 50_000 - i,
+            "head_sha": "f" * 40,
+            "status": "completed",
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        for i in range(100)
+    ]
+    gh, seen = _paged([full] * skip_floor.MAX_RUN_PAGES)
+    got = skip_floor.find_previous(
+        "o/r",
+        "test-python-314.yml",
+        0,
+        "HEAD",
+        tmp_path / "b.xml",
+        gh=gh,
+        job="test-python-314",
+        step="Run tests",
+    )
+    assert isinstance(got, skip_floor.ApiMiss) and "stopped after" in got
+    assert sum("/actions/workflows/" in x for x in seen) == skip_floor.MAX_RUN_PAGES
+
+
+def test_the_weekly_search_reads_past_its_first_page(chain, tmp_path):
+    """Review round 2: 30 newer unqualified runs used to hide a good one."""
+    s = chain
+    runs = [{"sha": "f" * 40, "step": "success"} for _ in range(100)]  # off this history
+    runs.append({"sha": s[1], "step": "success"})
+    fake = _FakeGh(runs, job="test-python-314")
+    listing = json.loads(fake(["api", "repos/o/r/actions/workflows/x/runs"]))["workflow_runs"]
+
+    def gh(args):
+        path = args[1]
+        if "/actions/workflows/" in path:
+            n = _page_of(path)
+            return json.dumps({"workflow_runs": listing[(n - 1) * 100 : n * 100]}).encode()
+        return fake(args)
+
+    got = skip_floor.find_previous(
+        "o/r",
+        "test-python-314.yml",
+        0,
+        "HEAD",
+        tmp_path / "b.xml",
+        gh=gh,
+        job="test-python-314",
+        step="Run tests",
+    )
+    assert got[0] == s[1]
+
+
+@pytest.mark.parametrize("key", ["jobs", "artifacts"])
+def test_a_run_whose_jobs_or_artifacts_fill_a_page_is_unreadable(key):
+    """A page that may hide the rest would read a missing ledger, floor job or
+    step as "from before the feature"."""
+    full = {"total_count": 120, key: [{"name": "x"}] * 100}
+    reader = skip_floor._jobs if key == "jobs" else skip_floor._artifacts
+    with pytest.raises(skip_floor._Unreadable):
+        reader("o/r", 1, lambda args: json.dumps(full).encode())
+
+
+def test_an_unbound_body_line_is_refused_even_when_nothing_needs_it(tmp_path):
+    """Review round 2: the documented rule held only when a skip was unexplained."""
+    root = _tree(tmp_path, "tests/test_a.py")
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
+    body = tmp_path / "body.txt"
+    body.write_text("Skip-added: tests/typo.py: deliberate\n")
+    args = [
+        "--base",
+        str(base),
+        "--changed",
+        str(_changed(tmp_path, "tests/test_a.py")),
+        "--root",
+        str(root),
+    ]
+    assert _compare(str(head), *args, "--body-file", str(body)) == 2
+    body.write_text("No skip lines here.\n")
+    assert _compare(str(head), *args, "--body-file", str(body)) == 0
+
+
+def test_a_truncated_summary_points_to_this_job_s_log(tmp_path, capsys, monkeypatch):
+    import collected_floor
+
+    monkeypatch.setattr(collected_floor, "_SUMMARY_BUDGET", 4000)
+    root = _tree(tmp_path, *[f"tests/test_{i}.py" for i in range(3)])
+    base = _junit(
+        tmp_path,
+        "base.xml",
+        [(f"tests.test_{i}", "t" * 200 + str(j), "pass") for i in range(3) for j in range(400)],
+    )
+    head = _junit(
+        tmp_path,
+        "head.xml",
+        [(f"tests.test_{i}", "t" * 200 + str(j), "skip") for i in range(3) for j in range(400)],
+    )
+    summary = tmp_path / "summary.md"
+    changed = _changed(tmp_path, *[f"tests/test_{i}.py" for i in range(3)])
+    rc = _compare(
+        str(head),
+        "--base",
+        str(base),
+        "--changed",
+        str(changed),
+        "--root",
+        str(root),
+        "--no-body",
+        "--summary",
+        str(summary),
+    )
+    assert rc == 0
+    text = summary.read_text()
+    assert "not listed (summary budget spent)" in text
+    assert "this job's log" in text and "collected-floor" not in text
+    assert capsys.readouterr().out.count("explained new skip:") == 1200
+
+
+def test_the_weekly_run_arms_and_keeps_its_retry_ledger():
+    job = _jobs("test-python-314.yml")["test-python-314"]
+    steps = {s.get("name"): s for s in job["steps"]}
+    assert (
+        steps["Run tests"]["env"]["GENESIS_RERUN_LEDGER"] == "${{ runner.temp }}/rerun-ledger.json"
+    )
+    keep = steps["Preserve the retry ledger"]
+    assert keep["with"]["name"].startswith("rerun-ledger-")
+    assert keep["with"]["path"] == "${{ runner.temp }}/rerun-ledger.json"
+    names = [s.get("name") for s in job["steps"]]
+    assert names.index("Preserve the retry ledger") < names.index(
+        "Find the previous 3.14 run's report"
+    )
+
+
+def test_a_body_id_that_skips_only_on_314_is_not_refused_here(tmp_path):
+    """The weekly floor reads the squash message, which carries the PR body, so
+    the body names an id that this 3.12 run never skips (review of round 2)."""
+    root = _tree(tmp_path, "tests/test_a.py")
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "pass")])
+    body = tmp_path / "body.txt"
+    args = ["--base", str(base), "--changed", str(_changed(tmp_path)), "--root", str(root)]
+    body.write_text("Skip-added: tests/test_a.py::t: no 3.14 wheel yet\n")
+    assert _compare(str(head), *args, "--body-file", str(body)) == 0
+    body.write_text("Skip-added: tests/test_typo.py::t: no 3.14 wheel yet\n")
+    assert _compare(str(head), *args, "--body-file", str(body)) == 2
+
+
+def test_an_unscannable_body_refuses_nothing_when_nothing_needs_it(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(skip_floor, "skip_added_lines", lambda body: False)
+    root = _tree(tmp_path, "tests/test_a.py")
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "pass")])
+    body = tmp_path / "body.txt"
+    body.write_text("anything\n")
+    args = ["--base", str(base), "--changed", str(_changed(tmp_path)), "--root", str(root)]
+    assert _compare(str(head), *args, "--body-file", str(body)) == 0
+    assert "nothing here needs a Skip-added line" in capsys.readouterr().out
+
+
+def test_a_page_short_of_its_stated_total_is_unreadable():
+    data = {"total_count": 5, "jobs": [{"name": "x"}] * 3}
+    with pytest.raises(skip_floor._Unreadable):
+        skip_floor._jobs("o/r", 1, lambda args: json.dumps(data).encode())

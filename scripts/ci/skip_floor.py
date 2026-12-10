@@ -14,8 +14,9 @@ fails, unless a visible line ``Skip-added: <test file or id>: <reason>`` names
 its file or id, in the PR body or in the message of any commit in the window (a
 squash merge carries its PR's body, so a skip another PR explained is not charged
 to the next PR whose base predates it). A line excuses only what it names, with a
-loud warning. In the PR body a line naming no test file and no skipped id is
-refused; in another commit's message it is ignored with a notice. A changed
+loud warning. In the PR body a line naming no test file, no skipped id and no
+id in an existing test file is refused; in another commit's message it is
+ignored with a notice. A changed
 ``conftest.py`` above the file is named as the likely cause but explains nothing:
 ``tests/conftest.py`` sits above the whole suite, so letting it explain would
 switch the check off for every PR that edits it (the rule ``collected_floor.py``
@@ -26,10 +27,12 @@ marks at setup, so collecting the base tree yields no skip ids.
 ``find-base --start`` lists main's ``CI`` push runs back past the 14-day report
 retention, walks the first-parent ancestors of the commit the change lands on,
 newest first, and takes the first run whose ``test`` job concluded ``success``
-and which uploaded a usable ``junit-test-report`` (parsed, no collection error). The
-floor runs in its own job, so a base's ``test`` verdict never includes the floor's
-own. When that run also uploaded a retry ledger (every run since #5024), its
-``missing`` must be 0: a run that lost a test result cannot seed the comparison.
+and which uploaded a usable ``junit-test-report`` (parsed, no collection or
+internal error). The floor runs in its own job, so a base's ``test`` verdict never
+includes the floor's own. Its retry ledger (#5024) must show ``missing`` 0: a run
+that lost a test result cannot seed the comparison. A run with a skip floor must
+have one, since both workflows armed it before any run had a floor; an older run
+without one still qualifies.
 With ``--require-green-floor`` (main push runs) and for ``--workflow-file``, a run
 with a skip floor is a base only when its ``Skip floor seeds a base`` step
 succeeded: the floor compared and passed, or found no base at all. A red,
@@ -39,8 +42,9 @@ on main whose ``--step`` finished (passed or failed: a failing test does not cha
 what skipped) and whose head is an ancestor of this one; the weekly 3.14 run uses
 it. Finding no base, or failing to read GitHub's API, is a warning and a pass, said
 in the summary: the skip axis was not compared (owner ruling, 2026-12-06). Only
-"no base in reach" seeds the next base (the bootstrap after every report expired);
-an API failure or a search cut short by its page cap does not.
+"no qualified base in reach" seeds the next base (the bootstrap: every report in
+reach expired, or every run there was disqualified); an API failure or a search
+cut short by its page cap does not.
 
 IDS. ``classname::name``, or ``name`` alone for a collection skip, whose classname
 is empty and whose name is the dotted module. The file is the dotted path with
@@ -77,11 +81,11 @@ _SKIP_ADDED_RE = re.compile(r"^\s*(?:[-*+]\s+)?skip-added\s*:\s*(\S.*)$", re.IGN
 #: ci.yml keeps `junit-test-report` for 14 days. The base search reaches back
 #: that far (plus a day), so "no base" means every report really expired.
 REPORT_RETENTION_DAYS = 14
-#: Pages of 100 main push runs the base search may list before it calls itself
+#: Pages of 100 runs either base search may list before it calls itself
 #: incomplete. MEASURED: 169 completed main push runs over 15 days
-#: (2026-11-23 to 12-07), so 2 pages cover the horizon.
+#: (2026-11-23 to 12-07), so 2 pages cover the horizon; the weekly 3.14
+#: workflow had 6 runs in all.
 MAX_RUN_PAGES = 10
-MAX_PREVIOUS_RUNS = 30
 REPORT = "junit-test-report"
 _GH_TIMEOUT_S = 60
 
@@ -272,9 +276,20 @@ def _download_report(repo: str, artifacts: list[dict], out: Path, gh) -> str | N
     return None
 
 
+def _whole_page(data: dict, key: str, what: str) -> list[dict]:
+    """``data[key]`` when it is the whole list. A page that may hide the rest
+    would read a missing ledger, job or step as "before the feature"."""
+    items = data.get(key, [])
+    total = data.get("total_count", len(items))
+    if not isinstance(total, int) or total > len(items) or len(items) >= 100:
+        raise _Unreadable(f"{what}: more than one page")
+    return items
+
+
 def _artifacts(repo: str, run_id: int, gh) -> list[dict]:
     path = f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
-    return _read(gh, path, f"the artifacts of run {run_id}").get("artifacts", [])
+    what = f"the artifacts of run {run_id}"
+    return _whole_page(_read(gh, path, what), "artifacts", what)
 
 
 def run_report(
@@ -351,20 +366,43 @@ def report_problem(junit: Path) -> str | None:
     """Why a downloaded base report is no usable skip census, or None.
 
     A report with a collection error (pytest's testcase with no classname and an
-    ``<error>``) stopped before it ran the suite, so its skip set is partial."""
+    ``<error>``) or an internal error (``classname="pytest" name="internal"``,
+    ``_pytest/junitxml.py`` ``pytest_internalerror``) stopped before it ran the
+    whole suite, so its skip set is partial. These are the shapes the report can
+    show; the positive record of a whole run is the retry ledger (``_take``)."""
     ids = skip_ids(str(junit))
     if isinstance(ids, str):
         return ids
     root = ET.parse(junit).getroot()  # noqa: S314 - parsed above already, same file
-    errors = sum(
-        1 for c in root.iter("testcase") if not c.get("classname") and c.find("error") is not None
-    )
+    errors = internal = 0
+    for case in root.iter("testcase"):
+        if case.find("error") is None:
+            continue
+        if not case.get("classname"):
+            errors += 1
+        elif case.get("classname") == "pytest" and case.get("name") == "internal":
+            internal += 1
+    if internal:
+        return "records a pytest internal error, so its skip set is partial"
     return f"records {errors} collection error(s), so its skip set is partial" if errors else None
+
+
+def _has_floor(jobs: list[dict], job: str, step: str | None) -> bool:
+    """Whether the run postdates the skip floor: its floor job, or its floor step."""
+    if step is None:
+        return any(j.get("name") == FLOOR_JOB for j in jobs)
+    return any(
+        s.get("name") == FLOOR_STEP
+        for j in jobs
+        if j.get("name") == job
+        for s in j.get("steps", [])
+    )
 
 
 def _jobs(repo: str, run_id: int, gh) -> list[dict]:
     path = f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
-    return _read(gh, path, f"the jobs of run {run_id}").get("jobs", [])
+    what = f"the jobs of run {run_id}"
+    return _whole_page(_read(gh, path, what), "jobs", what)
 
 
 def _take(
@@ -380,6 +418,10 @@ def _take(
     missing = _ledger_missing(repo, arts, gh)
     if missing not in (None, 0):
         return f"retry ledger missing={missing}"
+    # A run with a floor postdates both workflows arming the ledger, so its
+    # absence means the tests never finished writing it: no proof the run is whole.
+    if missing is None and _has_floor(jobs, job, step):
+        return "no retry ledger, so nothing shows every collected test reached a result"
     why = _download_report(repo, arts, out, gh)
     if why:
         return why
@@ -394,22 +436,26 @@ def _say_skipped(skipped: list[str]) -> None:
         _say(f"skipped base candidate {line}")
 
 
-def _main_push_runs(repo: str, gh, horizon: str) -> tuple[dict[str, list[dict]], bool]:
-    """Completed CI push runs on main created since ``horizon``, by head sha, and
-    whether the listing stopped at its page cap before reaching ``horizon``."""
-    by_sha: dict[str, list[dict]] = {}
+def _list_runs(
+    repo: str, gh, workflow_file: str, query: str, what: str, horizon: str = ""
+) -> tuple[list[dict], bool]:
+    """Completed runs of ``workflow_file`` on main, newest first, and whether the
+    listing stopped at its page cap before it ended. It ends at a short page, or
+    at a page reaching back past ``horizon`` when one is given. Both base searches
+    use it, so a search cut short is always an incomplete search (ApiMiss, which
+    seeds nothing), never "no base" (which may seed)."""
+    found: list[dict] = []
     for page in range(1, MAX_RUN_PAGES + 1):
         path = (
-            f"repos/{repo}/actions/workflows/ci.yml/runs"
-            f"?branch=main&event=push&status=completed&per_page=100&page={page}"
+            f"repos/{repo}/actions/workflows/{workflow_file}/runs"
+            f"?{query}&status=completed&per_page=100&page={page}"
         )
-        runs = _read(gh, path, f"page {page} of main's CI push runs").get("workflow_runs", [])
-        for run in runs:
-            by_sha.setdefault(str(run.get("head_sha", "")), []).append(run)
+        runs = _read(gh, path, f"page {page} of {what}").get("workflow_runs", [])
+        found += runs
         oldest = min((str(r.get("created_at") or "") for r in runs), default="")
-        if len(runs) < 100 or oldest < horizon:
-            return by_sha, False
-    return by_sha, True
+        if len(runs) < 100 or (horizon and oldest < horizon):
+            return found, False
+    return found, True
 
 
 def find_base(
@@ -427,8 +473,10 @@ def find_base(
     Bounded by report retention, not by a commit count: main's CI push runs are
     listed once, back past the retention window, and the first-parent ancestors
     of ``start`` are walked newest first against that list. So "no qualified
-    base" means every report in reach really expired, the one case that may seed
-    the next base. A count bound was reached first: 50 commits is about 3.5 days
+    base" means no run in reach qualified: its report expired, or every run within
+    retention was disqualified (a red test job, a floor that did not seed, a ledger
+    with missing tests, a bad report). That is the one case that may seed the next
+    base, so the floor restarts. A count bound was reached first: 50 commits is about 3.5 days
     of merges, after which a red floor's skip would have seeded uncharged (review
     round 1). A listing cut off by its page cap is an incomplete search: it warns
     and passes like an API failure, and seeds nothing."""
@@ -444,7 +492,12 @@ def find_base(
     horizon = (when - timedelta(days=REPORT_RETENTION_DAYS + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     skipped: list[str] = []
     try:
-        by_sha, truncated = _main_push_runs(repo, gh, horizon)
+        runs, truncated = _list_runs(
+            repo, gh, "ci.yml", "branch=main&event=push", "main's CI push runs", horizon
+        )
+        by_sha: dict[str, list[dict]] = {}
+        for run in runs:
+            by_sha.setdefault(str(run.get("head_sha", "")), []).append(run)
         for sha in log.stdout.split():
             for run in sorted(by_sha.get(sha, []), key=lambda r: r.get("id", 0), reverse=True):
                 why = _take(repo, run, out, gh, job, None, green_floor=green_floor)
@@ -486,12 +539,13 @@ def find_previous(
     job: str,
     step: str,
 ) -> tuple[str, str] | str:
-    """(sha, junit path) of the newest earlier qualified run of ``workflow_file``."""
-    path = (
-        f"repos/{repo}/actions/workflows/{workflow_file}/runs"
-        f"?branch=main&status=completed&per_page={MAX_PREVIOUS_RUNS}"
-    )
+    """(sha, junit path) of the newest earlier qualified run of ``workflow_file``.
+
+    Listed by the same helper as ``find_base``: a listing cut off at its page cap
+    is an incomplete search (ApiMiss, seeds nothing). Review round 2: this used to
+    read one page of 30 and call the rest "no base", which seeds."""
     skipped: list[str] = []
+    truncated = False
     try:
         # Only a run created before this one: a later run at the same commit (a
         # dispatch overlapping the schedule) would hand this run its own skips.
@@ -501,7 +555,9 @@ def find_previous(
             mine = str(me.get("created_at") or "")
             if not mine:
                 raise _Unreadable(f"run {exclude_run} has no creation time")
-        runs = _read(gh, path, f"the runs of {workflow_file}").get("workflow_runs", [])
+        runs, truncated = _list_runs(
+            repo, gh, workflow_file, "branch=main", f"the runs of {workflow_file}"
+        )
         for run in sorted(runs, key=lambda r: r.get("id", 0), reverse=True):
             sha = str(run.get("head_sha", ""))
             if run.get("id") == exclude_run:
@@ -522,7 +578,11 @@ def find_previous(
         _say_skipped(skipped)
         return ApiMiss(f"{exc} (GitHub API)")
     _say_skipped(skipped)
-    return f"no qualified earlier run among the last {MAX_PREVIOUS_RUNS} of {workflow_file}"
+    if truncated:
+        return ApiMiss(
+            f"the search for a base stopped after {MAX_RUN_PAGES} pages of {workflow_file} runs"
+        )
+    return f"no qualified earlier run of {workflow_file}"
 
 
 # ── command line ─────────────────────────────────────────────────────────────
@@ -650,8 +710,9 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
     """Every bound Skip-added line, or why refused (owner ruling, 2026-12-06).
 
     A line names ``<test file or id>: <reason>`` and excuses only that. In the PR
-    body, a line that does not parse, or names no existing test file and no id
-    skipped in this run, is refused: an accept-all line is how a mass skip hides
+    body, a line that does not parse, or names no existing test file, no id
+    skipped in this run and no id in an existing test file (a skip only the 3.14
+    run sees), is refused: an accept-all line is how a mass skip hides
     (#3338). In another commit's message it is skipped with a notice instead:
     that line was written for its own change, and refusing it here would hold
     every later run red for a line nobody can now edit."""
@@ -677,13 +738,25 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
             def names(t: str) -> bool:
                 return t in head or os.path.isfile(root / t)
 
+            def in_a_test_file(t: str) -> bool:
+                # An id whose test file exists counts too: a skip that happens
+                # only on 3.14 is named in the PR body for the weekly floor
+                # (its squash message carries the body), and this 3.12 run
+                # never skips it. A typo naming no existing file is still refused.
+                return "::" in t and resolve_file(t.partition("::")[0], root) is not None
+
+            # The strict reading picks the split first, so an id holding ": " in
+            # its parameter is still named whole when this run skips it.
             parsed = parse_escape(line, names)
             resolvable = bool(parsed) and names(parsed[0])
+            if not resolvable:
+                parsed = parse_escape(line, in_a_test_file)
+                resolvable = bool(parsed) and in_a_test_file(parsed[0])
             if resolvable:
                 found.append(_Escape(*parsed, where))
                 continue
             why = (
-                f"Skip-added line in {where} names no test file or skipped id: {line!r}; "
+                f"Skip-added line in {where} names no test file, skipped id or id in a test file: {line!r}; "
                 "write 'Skip-added: <test file or id>: <reason>', one line per file "
                 "(name the id when the summary says the file was not resolved)"
             )
@@ -728,6 +801,17 @@ def compare(args) -> int:
     )
     verdict, accepted = OK, {}
     still: list[str] = []
+    # A PR body's Skip-added lines are held to the bound form even when nothing
+    # needs them: the documented rule is that an unbound body line is refused, and
+    # a typo there would otherwise sit unnoticed until a skip relied on it.
+    if args.body_file and not unexplained:
+        checked = _escapes(args, head, root)
+        if isinstance(checked, str):
+            if checked.startswith("Skip-added line in"):
+                return _refuse(checked)
+            # Nothing needs a Skip-added line, so a body or scanner that cannot
+            # be read changes no verdict: said, not refused.
+            print(f"::warning::{TAG}: {checked}; nothing here needs a Skip-added line")
     if unexplained:
         conftest_dirs = {
             p.rpartition("/")[0] for p in changed if p.rpartition("/")[2] == "conftest.py"
@@ -763,7 +847,12 @@ def compare(args) -> int:
             )
     if gone:
         print(f"::notice::{TAG}: {len(gone)} test(s) no longer skip")
-    summary = _Summary()
+    # Every id the summary lists is also in the log, which has no budget.
+    for i in explained:
+        _say(f"explained new skip: {i} ({file_of[i]})")
+    for i in gone:
+        _say(f"no longer skipped: {i}")
+    summary = _Summary(full_list="this job's log, which prints every id listed here")
     state = "FAIL" if verdict == FAIL else ("OK, skip accepted" if accepted else "OK")
     summary.add(
         f"## Skipped tests: {state}\n\nBase {len(base)}, here {len(head)}: +{len(new)} new "

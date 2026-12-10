@@ -324,9 +324,11 @@ def _fence(lines: list[str]) -> str:
 class _Summary:
     """Markdown for the step summary, spent on WHOLE rows within a budget."""
 
-    def __init__(self) -> None:
+    def __init__(self, full_list: str = "the job's `collected-floor` artifact") -> None:
         self.parts: list[str] = []
         self.used = 0
+        # Where a reader finds the ids the budget left out; each job names its own.
+        self.full_list = full_list
 
     def add(self, text: str) -> bool:
         # Sized as it will be written (the summary file escapes surrogates too),
@@ -354,7 +356,7 @@ class _Summary:
         if shown < len(ids):
             self.parts.append(
                 f"\n{len(ids) - shown} of {len(ids)} not listed (summary budget spent); "
-                "every id is in the job's `collected-floor` artifact.\n"
+                f"every id is in {self.full_list}.\n"
             )
 
 

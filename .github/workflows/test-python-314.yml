@@ -54,6 +54,11 @@ jobs:
         env:
           GENESIS_TESTING: "1"
           GENESIS_ACTIVE_TEST_FILE: active-test.txt
+          # tests/_rerun_ledger.py (#5024) records whether every collected test
+          # reached a result. The skip floor takes a run as the next base only with
+          # this ledger at missing == 0: a run that stopped early (a pytest internal
+          # error) has a partial skip set.
+          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
       - name: Name the failures where truncation cannot reach
         if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
         run: python scripts/ci/failure_summary.py junit.xml >> "$GITHUB_STEP_SUMMARY"
@@ -66,6 +71,15 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
+      - name: Preserve the retry ledger
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rerun-ledger-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rerun-ledger.json
+          # No file means the tests never finished writing it; the next run's
+          # floor then passes this run over as a base, which is the point.
+          if-no-files-found: ignore
       # A package that fails to import on 3.14 skips rather than fails, so a run with its
       # tests gone would read as clean. This compares the ids skipped here with the
       # previous run of THIS workflow (#5025): 3.14's skip set differs from 3.12's by
