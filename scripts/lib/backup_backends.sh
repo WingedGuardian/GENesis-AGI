@@ -82,9 +82,11 @@ _BACKEND_DEL_TIMEOUT="${GENESIS_BACKUP_DEL_TIMEOUT:-600}"
 # until the kernel IO returns — no userland timeout can escape that; the -k
 # just bounds the SIGTERM-ignoring case.)
 _BACKEND_TIMEOUT_OPTIONS=()
-_t_ctl()  { timeout "${_BACKEND_TIMEOUT_OPTIONS[@]}" -k 10 "$_BACKEND_CTL_TIMEOUT"  "$@"; }
-_t_xfer() { timeout "${_BACKEND_TIMEOUT_OPTIONS[@]}" -k 10 "$_BACKEND_XFER_TIMEOUT" "$@"; }
-_t_del()  { timeout "${_BACKEND_TIMEOUT_OPTIONS[@]}" -k 10 "$_BACKEND_DEL_TIMEOUT"  "$@"; }
+# Keep `-k 10` first: tests/test_scripts/test_gnu_timeout.py finds kill-after
+# callers by `timeout -k`, and an expansion before it hides this file from that guard.
+_t_ctl()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_CTL_TIMEOUT"  "$@"; }
+_t_xfer() { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_XFER_TIMEOUT" "$@"; }
+_t_del()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_DEL_TIMEOUT"  "$@"; }
 
 _backend_resolve() {
     local b="${GENESIS_BACKUP_TIER2_BACKEND:-}"
@@ -136,7 +138,7 @@ backend_available() {
 # _SMB_OP_TIMEOUT is dynamically scoped: put/get/delete override it per-call
 # (bash `local` in the caller is visible here); everything else gets ctl.
 _smb_run() {
-    timeout "${_BACKEND_TIMEOUT_OPTIONS[@]}" -k 10 "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
+    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
         smbclient "$_BACKEND_NAS" -A "$_BACKEND_CREDS" "$@"
 }
 
