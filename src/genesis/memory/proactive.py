@@ -369,6 +369,10 @@ def render_cc_hook(enriched: list[dict]) -> list[str]:
             parts = [f"KB·{short_source(r.get('source_pipeline'))}"]
         elif r.get("origin_class") == "external_untrusted":
             parts = ["Memory·external"]
+        elif "session_note" in (r.get("tags") or ()):
+            # Written by the session observer: its inference from a session's
+            # tool activity, not a record a session wrote itself.
+            parts = ["Memory·observed"]
         else:
             parts = ["Memory"]
         if age != "?" and not is_kb:

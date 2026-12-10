@@ -320,6 +320,15 @@ Easy-to-forget mechanisms:
   appended after the snapshot are re-read under the hook's flock. Notes are
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
+  Each note carries an `outcome:` tag (`completed`, `attempted` or `observed`;
+  missing means `observed`) under an evidence rule in the prompt, and a
+  `completed` note that claims a pull request merged or closed keeps that
+  outcome only if its batch ran the merge/close command for that pull request
+  and the forge (`gh pr view`, the command's repo) shows it merged/closed by
+  the batch's end; otherwise it is stored as `observed` and its text marked
+  `[unconfirmed]`. Server-path recall labels these notes
+  `Memory·observed` (from the `session_note` tag, which `RetrievalResult.tags`
+  now carries for keyword-only hits too).
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)

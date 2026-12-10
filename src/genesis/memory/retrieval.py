@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import re
@@ -60,6 +61,23 @@ logger = logging.getLogger(__name__)
 # means the write-back path itself is too slow (surface, don't silently cap).
 _DEFERRED_SIDE_EFFECT_CAP = 256
 _deferred_side_effects_count = 0
+
+
+def _result_tags(source: dict | None) -> tuple[str, ...]:
+    """Tags from a vector payload (a list) or an FTS row (stored as a JSON list
+    or as space-separated words)."""
+    raw = (source or {}).get("tags")
+    if isinstance(raw, list):
+        return tuple(str(t) for t in raw if t)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return tuple(raw.split())
+        if isinstance(parsed, list):
+            return tuple(str(t) for t in parsed if t)
+        return tuple(raw.split())
+    return ()
 
 
 def _timed_search(stats: dict | None, submitted: float, client: Any, **kwargs: Any) -> list[dict]:
@@ -578,6 +596,7 @@ def _assemble_results(
                 transcript_path=_p.get("transcript_path"),
                 source_line_range=tuple(_line_range) if _line_range else None,
                 source_pipeline=_p.get("source_pipeline"),
+                tags=_result_tags(payload if qdrant_hit else fts_hit),
                 # WS-3 stored provenance: read from ``payload`` (not ``_p``)
                 # so FTS5-only hits recover it too — their row dict carries
                 # ``origin_class`` from the search_ranked LEFT JOIN. COALESCE

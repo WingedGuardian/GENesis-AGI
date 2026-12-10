@@ -1053,3 +1053,17 @@ async def test_a_request_cancelled_inside_the_inline_write_still_says_it_was_inl
 
     assert stats["graph_emit_inline"] == 1
     assert "graph_ms" in stats and "graph_emit_ms" not in stats
+
+
+async def test_a_neighbour_carries_its_stored_tags(db, qdrant):
+    """An observer note reached by a link is labelled like a direct recall hit."""
+    await _seed_linked_pair(db, qdrant)
+    qdrant.put(
+        "episodic_memory", point_id("nbr-1"), content="content of nbr-1",
+        source_type="memory", tags=["session_note", "feature"],
+    )
+
+    out = await graph_expansion.expand_neighbors(db, qdrant, [point_id("seed-1")], cap=5)
+
+    assert [r.memory_id for r in out] == [point_id("nbr-1")]
+    assert "session_note" in out[0].tags

@@ -817,3 +817,138 @@ async def test_a_file_that_is_not_utf8_is_left_whole_and_others_go_on(sessions_r
 
     assert raw.read_bytes() == b"\xff\xfe not utf-8\n"  # back where the hook writes
     assert result.observations_sent == 3
+
+
+# ── evidence rule: completed-state claims are checked (plan rev 3, PR 2) ──
+
+
+def _note_router(note: dict):
+    response = MagicMock(success=True, error=None, content=json.dumps({"notes": [note]}))
+    router = AsyncMock()
+    router.route_call.return_value = response
+    return router
+
+
+def _gh(monkeypatch, answer):
+    """Fake forge at the real seam: records each full command line; answer(number)."""
+    calls = []
+
+    async def run_gh_checked(*args, timeout=None):
+        calls.append(args)
+        return answer(int(args[3]))
+
+    monkeypatch.setattr("genesis.recon.gh_cli.run_gh_checked", run_gh_checked)
+    monkeypatch.setattr("genesis.env.github_user", lambda: "owner")
+    monkeypatch.setattr("genesis.env.github_public_repo", lambda: "repo")
+    return calls
+
+
+async def _store_one(sessions_root, monkeypatch, note, ts=1_000.0, command="gh pr view 5391"):
+    import genesis.memory.session_observer as mod
+
+    d = sessions_root / "sid-a"
+    d.mkdir()
+    f = d / "tool_observations.jsonl"
+    f.write_text(json.dumps({"tool_name": "Bash", "key_info": {"command": command},
+                             "ts": ts, "session_id": "sid-a"}) + "\n")
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    store = AsyncMock()
+    await process_pending_observations(store=store, router=_note_router(note))
+    return store.store.await_args.kwargs
+
+
+def _merge_note(outcome="completed"):
+    return {"title": "Merged PR #5391", "type": "feature", "outcome": outcome,
+            "narrative": "PR #5391 was merged.", "files": [], "concepts": []}
+
+
+_MERGE = "gh pr merge 5391 --squash --admin"
+
+
+@pytest.mark.asyncio
+async def test_a_merge_claim_without_a_merge_command_is_observed_without_asking(
+    sessions_root, monkeypatch
+):
+    calls = _gh(monkeypatch, lambda n: (True, "{}"))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note())  # batch only read the PR
+    assert calls == []
+    assert "outcome:observed" in kw["tags"]
+    assert kw["content"].startswith("[feature] [unconfirmed] Merged PR #5391")
+
+
+@pytest.mark.asyncio
+async def test_the_forge_is_asked_with_the_real_command_and_owner_repo(sessions_root, monkeypatch):
+    calls = _gh(monkeypatch, lambda n: (True, json.dumps({"state": "MERGED",
+                                                          "mergedAt": "1970-01-01T00:10:00Z"})))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(), command=_MERGE)
+    assert calls[0][:4] == ("gh", "pr", "view", "5391")
+    assert calls[0][calls[0].index("--repo") + 1] == "owner/repo"
+    assert "outcome:completed" in kw["tags"]
+    assert kw["content"].startswith("[feature] Merged PR #5391")
+
+
+@pytest.mark.asyncio
+async def test_a_merge_command_naming_another_repo_is_checked_there(sessions_root, monkeypatch):
+    calls = _gh(monkeypatch, lambda n: (True, json.dumps({"mergedAt": "1970-01-01T00:10:00Z"})))
+    await _store_one(sessions_root, monkeypatch, _merge_note(),
+                     command="gh pr merge 5391 --repo other/voice --squash")
+    assert calls[0][calls[0].index("--repo") + 1] == "other/voice"
+
+
+@pytest.mark.asyncio
+async def test_a_merge_the_forge_does_not_confirm_is_unconfirmed(sessions_root, monkeypatch):
+    _gh(monkeypatch, lambda n: (True, json.dumps({"state": "OPEN", "mergedAt": None})))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(), command=_MERGE)
+    assert "outcome:observed" in kw["tags"]
+    assert "[unconfirmed]" in kw["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_merge_well_after_the_batch_ended_does_not_count(sessions_root, monkeypatch):
+    # merged at t=1,800 s; the batch ended at t=1,000 s (slack 120 s)
+    _gh(monkeypatch, lambda n: (True, json.dumps({"mergedAt": "1970-01-01T00:30:00Z"})))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(), ts=1_000.0, command=_MERGE)
+    assert "outcome:observed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_forge_stores_the_weaker_claim(sessions_root, monkeypatch):
+    _gh(monkeypatch, lambda n: (False, ""))
+    kw = await _store_one(sessions_root, monkeypatch, _merge_note(), command=_MERGE)
+    assert "outcome:observed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+async def test_a_note_without_a_pr_state_claim_is_not_checked(sessions_root, monkeypatch):
+    calls = _gh(monkeypatch, lambda n: (False, ""))
+    note = {"title": "Edited core.py", "type": "bugfix", "outcome": "completed",
+            "narrative": "Over-fetch when filters are active.", "files": [], "concepts": []}
+    kw = await _store_one(sessions_root, monkeypatch, note, command=_MERGE)
+    assert calls == []
+    assert "outcome:completed" in kw["tags"]
+
+
+@pytest.mark.asyncio
+async def test_missing_outcome_is_stored_as_observed(sessions_root, monkeypatch):
+    _gh(monkeypatch, lambda n: (False, ""))
+    note = {"title": "Ran the deploy", "type": "configuration", "narrative": "n",
+            "files": [], "concepts": []}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert "outcome:observed" in kw["tags"]
+    assert "[unconfirmed]" not in kw["content"]
+
+
+@pytest.mark.asyncio
+async def test_an_attempted_note_says_so_after_its_type(sessions_root, monkeypatch):
+    _gh(monkeypatch, lambda n: (False, ""))
+    note = {"title": "Deploy failed", "type": "configuration", "outcome": "attempted",
+            "narrative": "n", "files": [], "concepts": []}
+    kw = await _store_one(sessions_root, monkeypatch, note)
+    assert kw["content"].startswith("[configuration] [attempted] Deploy failed")
+    assert "outcome:attempted" in kw["tags"]
+
+
+def test_the_prompt_states_the_evidence_rule():
+    from genesis.memory.session_observer import OBSERVER_PROMPT
+
+    assert "Evidence rule" in OBSERVER_PROMPT and '"outcome"' in OBSERVER_PROMPT

@@ -64,9 +64,18 @@ For each batch of tool uses below, produce a JSON object with:
 - "notes": array of structured notes, each with:
   - "title": one-line summary (under 80 chars)
   - "type": one of: decision, bugfix, feature, refactor, discovery, investigation, configuration
+  - "outcome": one of: completed, attempted, observed
+    - completed: the activity shows the command that did it AND its success output
+    - attempted: it was tried and failed, or the result is not shown
+    - observed: it was read, reviewed, discussed or planned, not done
   - "narrative": 1-3 sentence description of what happened and why
   - "files": array of file paths involved (deduplicated)
   - "concepts": array of key technical concepts/terms (max 5)
+
+Evidence rule: never write that something was merged, closed, pushed,
+deployed, fixed or passed unless the activity shows the command that did it
+and its success output. Reading a pull request, its review comments or a
+diff is "observed", not "completed"; say what was actually seen.
 
 Focus on SUBSTANCE:
 - What files were read/modified and why
@@ -83,9 +92,10 @@ Respond with JSON inside triple backticks:
 {
   "notes": [
     {
-      "title": "Fixed memory_recall compact mode filtering",
+      "title": "Over-fetch 3x when memory_recall filters are active",
       "type": "bugfix",
-      "narrative": "Wing/room post-retrieval filter was returning too few results because it filtered after limiting. Fixed by over-fetching 3x when filters are active.",
+      "outcome": "completed",
+      "narrative": "Wing/room post-retrieval filter returned too few results because it filtered after limiting. Edited core.py to over-fetch 3x when filters are active; the test run shown passed.",
       "files": ["src/genesis/mcp/memory/core.py"],
       "concepts": ["memory_recall", "post-retrieval filtering", "wing/room taxonomy"]
     }
@@ -111,6 +121,8 @@ class SessionNote:
     narrative: str
     files: list[str] = field(default_factory=list)
     concepts: list[str] = field(default_factory=list)
+    # completed | attempted | observed; anything else is stored as observed.
+    outcome: str = "observed"
 
 
 @dataclass
@@ -211,6 +223,7 @@ def _parse_notes(response_text: str) -> list[SessionNote]:
             narrative=item.get("narrative", ""),
             files=[str(f) for f in item.get("files", []) if f],
             concepts=[str(c) for c in item.get("concepts", []) if c],
+            outcome=_outcome(item.get("outcome")),
         ))
     return notes
 
@@ -425,6 +438,90 @@ def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
         backlog.unlink(missing_ok=True)
 
 
+_OUTCOMES = frozenset({"completed", "attempted", "observed"})
+# A claim that a pull request reached a final state: a merge/close word and a PR number.
+_STATE_WORD_RE = re.compile(r"\b(merg(?:e|ed|es|ing)|clos(?:e|ed|es|ing))\b", re.IGNORECASE)
+_PR_REF_RE = re.compile(r"(?:#|\bPR\s*#?\s*)(\d{1,6})\b", re.IGNORECASE)
+# The state-changing command itself, as the hook recorded it (key_info.command).
+_GH_STATE_CMD_RE = re.compile(r"\bgh\s+pr\s+(?:merge|close)\s+(\d{1,6})\b")
+_GH_REPO_RE = re.compile(r"(?:--repo|-R)[ =](\S+/\S+)")
+# A merge the forge records a little after the command's observation is still it.
+_CLOCK_SLACK_S = 120.0
+
+
+def _outcome(value: object) -> str:
+    """The model's outcome, or ``observed`` (the weaker claim) when missing or unknown."""
+    text = str(value or "").strip().lower()
+    return text if text in _OUTCOMES else "observed"
+
+
+def _state_commands(observations: list[dict]) -> dict[int, str | None]:
+    """PR number -> repo (or None for the configured one) for every
+    ``gh pr merge|close N`` command this batch ran."""
+    found: dict[int, str | None] = {}
+    for obs in observations:
+        if obs.get("tool_name") != "Bash":
+            continue
+        command = str((obs.get("key_info") or {}).get("command") or "")
+        for match in _GH_STATE_CMD_RE.finditer(command):
+            repo = _GH_REPO_RE.search(command)
+            found[int(match.group(1))] = repo.group(1) if repo else None
+    return found
+
+
+async def _checked_outcome(
+    note: SessionNote, observations: list[dict], batch_end: float | None
+) -> str:
+    """Keep ``completed`` for a pull-request merge/close claim only when this
+    batch ran the merge/close command for that pull request AND the forge says
+    it reached that state by the batch's end.
+
+    A claim with no such command in the batch has no evidence here, so it is
+    stored as ``observed`` without asking the forge (reading a PR's comments
+    is not merging it). Command output does not settle the rest: a
+    non-interactive merge prints no success line and a failed one can look like
+    it, so the forge is asked. Not merged/closed by then, not found, or the
+    forge unreachable all store ``observed``. Notes with no such claim are
+    unchanged.
+    """
+    text = f"{note.title}\n{note.narrative}"
+    words = {m.group(1).lower()[:4] for m in _STATE_WORD_RE.finditer(text)}
+    refs = sorted({int(n) for n in _PR_REF_RE.findall(text)})
+    if not words or not refs:
+        return note.outcome
+    ran = _state_commands(observations)
+    claimed = [n for n in refs if n in ran]
+    if not claimed:
+        return "observed"
+    from genesis.env import github_public_repo, github_user
+    from genesis.recon.gh_cli import run_gh_checked
+
+    default_repo = f"{github_user()}/{github_public_repo()}"
+    for number in claimed:
+        ok, out = await run_gh_checked(
+            "gh", "pr", "view", str(number), "--repo", ran[number] or default_repo,
+            "--json", "state,mergedAt,closedAt",
+        )
+        if not ok:
+            return "observed"
+        try:
+            pr = json.loads(out or "{}")
+            when = pr.get("mergedAt") if "merg" in words else pr.get("mergedAt") or pr.get("closedAt")
+            if not when:
+                return "observed"
+            if batch_end is not None and _epoch(when) > batch_end + _CLOCK_SLACK_S:
+                return "observed"
+        except (ValueError, TypeError, AttributeError):
+            return "observed"
+    return note.outcome
+
+
+def _epoch(iso: str) -> float:
+    from datetime import datetime
+
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
 def _session_id(processing_path: Path, lines: list[str]) -> str:
     """The session a file belongs to: the hook writes one file per session,
     at ``sessions/<session_id>/tool_observations.jsonl``, and stamps each line."""
@@ -479,10 +576,24 @@ async def _send_batch(
         result.errors += 1
         return False
     result.notes_extracted += len(notes)
+    batch_end = max((o.get("ts") for o in observations if isinstance(o.get("ts"), (int, float))),
+                    default=None)
+    unconfirmed: set[int] = set()
+    for note in notes:
+        if note.outcome == "completed":
+            note.outcome = await _checked_outcome(note, observations, batch_end)
+            if note.outcome != "completed":
+                unconfirmed.add(id(note))
     for note in notes:
         try:
-            content = f"[{note.note_type}] {note.title}\n{note.narrative}"
-            tags = ["session_note", note.note_type]
+            if id(note) in unconfirmed:
+                marker = "[unconfirmed] "  # the text claims more than the batch shows
+            elif note.outcome == "attempted":
+                marker = "[attempted] "
+            else:
+                marker = ""
+            content = f"[{note.note_type}] {marker}{note.title}\n{note.narrative}"
+            tags = ["session_note", note.note_type, f"outcome:{note.outcome}"]
             tags.extend(note.concepts[:3])
             await store.store(
                 content=content,
