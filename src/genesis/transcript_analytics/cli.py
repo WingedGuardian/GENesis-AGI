@@ -75,7 +75,10 @@ def cmd_ingest(args) -> int:
         # Spill folders a killed run left behind (paced, bounded per run).
         swept = query.sweep_orphaned_spill()
         if swept:
-            print(f"transcript-analytics: removed {swept} orphaned spill folder(s)")
+            # stderr: stdout carries the ingest's JSON summary.
+            print(
+                f"transcript-analytics: removed {swept} orphaned spill folder(s)", file=sys.stderr
+            )
     except Exception as exc:  # noqa: BLE001 - housekeeping never blocks the ingest
         print(f"transcript-analytics: spill sweep skipped: {exc!r}", file=sys.stderr)
     try:

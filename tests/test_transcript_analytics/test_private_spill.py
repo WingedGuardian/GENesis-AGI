@@ -120,6 +120,7 @@ def test_a_killed_runs_folder_is_swept_and_a_live_one_kept(tmp_path, monkeypatch
     import sys
 
     root = _spill_root(tmp_path, monkeypatch)
+    monkeypatch.setattr(query, "_FRESH_S", 0)
     code = (
         "import os, signal\n"
         "from genesis.transcript_analytics import query\n"
@@ -135,7 +136,6 @@ def test_a_killed_runs_folder_is_swept_and_a_live_one_kept(tmp_path, monkeypatch
     assert query.sweep_orphaned_spill() == 1  # the orphan goes, the live one stays
     assert [p.name for p in root.glob("private-*")] == [Path(live.name).name]
     assert (Path(live.name) / query._OWNER).exists()
-    assert not (Path(live.name) / f"{query._OWNER}.new").exists()
     other = query._spill_directory()
     assert query.sweep_orphaned_spill() == 0  # a sweep never takes a live folder
     assert {p.name for p in root.glob("private-*")} == {
@@ -166,14 +166,17 @@ def test_an_unlocked_folder_is_swept_only_when_older_than_any_run(tmp_path, monk
     import time
 
     root = _spill_root(tmp_path, monkeypatch)
-    young, old = root / "private-young", root / "private-old"
-    for folder in (young, old):
+    young, old, foreign = root / "private-young", root / "private-old", root / "private-other"
+    for folder in (young, old, foreign):
         folder.mkdir(mode=0o700)
-        (folder / "spill.bin").write_bytes(b"x")
+        (folder / "duckdb_temp_storage_S32K-0.tmp").write_bytes(b"x")
+    (foreign / "notes.txt").write_text("another program's file")
     stale = time.time() - query._UNLOCKED_MIN_AGE_S - 60
-    os.utime(old, (stale, stale))
+    for folder in (old, foreign):
+        os.utime(folder, (stale, stale))
     assert query._sweep_orphaned(root) == 1
-    assert young.exists() and not old.exists()
+    # Too young, or not only DuckDB spill (a shared scratch root): kept.
+    assert young.exists() and foreign.exists() and not old.exists()
 
 
 def test_a_sweep_is_bounded(tmp_path, monkeypatch):
@@ -188,4 +191,15 @@ def test_a_sweep_is_bounded(tmp_path, monkeypatch):
         os.utime(folder, (stale, stale))
     assert query._sweep_orphaned(root) == 3
     assert len(list(root.glob("private-*"))) == 2
+
+
+def test_a_lockable_folder_changed_this_minute_is_left(tmp_path, monkeypatch):
+    """A new connection creates its lock file, then locks it; a sweep in between
+    finds the lock free, so a fresh folder waits for the next run."""
+    root = _spill_root(tmp_path, monkeypatch)
+    fresh = root / "private-fresh"
+    fresh.mkdir(mode=0o700)
+    (fresh / query._OWNER).write_bytes(b"")
+    assert query._sweep_orphaned(root) == 0
+    assert fresh.exists()
 

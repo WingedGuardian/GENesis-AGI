@@ -123,6 +123,24 @@ def test_ingest_returns_deferred_when_snapshot_lock_busy(tmp_path, monkeypatch, 
     assert json.loads(capsys.readouterr().out)["derived"] == "skipped: lock busy"
 
 
+def test_ingest_stdout_stays_json_when_the_sweep_removes_folders(tmp_path, monkeypatch, capsys):
+    """The sweep's housekeeping line goes to stderr; stdout is the JSON summary."""
+    import argparse
+
+    from genesis.transcript_analytics import derive, query, store
+
+    monkeypatch.setattr(query, "sweep_orphaned_spill", lambda: 3)
+    monkeypatch.setattr(store, "ingest", lambda *a, **kw: {"failed": 0})
+    monkeypatch.setattr(derive, "is_current", lambda *a: True)
+    args = argparse.Namespace(
+        timer=False, projects=tmp_path, data=tmp_path, since=None, no_derive=False
+    )
+    cli.cmd_ingest(args)
+    out, err = capsys.readouterr()
+    assert json.loads(out)["failed"] == 0
+    assert "removed 3 orphaned spill folder(s)" in err
+
+
 @pytest.fixture
 def timer_store(tmp_path, monkeypatch):
     from genesis.transcript_analytics import resources

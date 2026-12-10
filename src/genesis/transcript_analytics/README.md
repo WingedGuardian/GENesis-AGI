@@ -109,8 +109,10 @@ Each connection uses its own 0700 spill directory under `TA_DUCKDB_TMP` or
 The connection holds an exclusive lock on `.owner.lock` inside its directory for
 its life. A run killed outright (OOM, or the timeout's SIGKILL) skips the Python
 cleanup, so each ingest first removes directories whose lock it can take, up to
-25 per run, paced; a directory with no lock file is removed only once it is over
-2 hours old. Interactive queries never sweep. The scope child turns the timeout's SIGTERM into a normal
+25 per run, paced. A directory with no lock file is removed only once it is over
+2 hours old and holds nothing but DuckDB spill files, since the root may be a
+shared scratch directory; a lockable directory changed in the last minute is left
+for the next run. Interactive queries never sweep. The scope child turns the timeout's SIGTERM into a normal
 exit, so that path cleans up on its own.
 
 A source that grows while it is extracted (a live transcript) is stored as read,
