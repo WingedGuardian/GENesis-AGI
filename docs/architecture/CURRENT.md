@@ -5989,7 +5989,10 @@ logger or unrelated exceptions with copied text and no provenance.
   awareness tick (`resilience/tailscale_watchdog_events.py`), never read into
   the annotation prompt.
 - **restore/**: thin CLI → `scripts/restore.sh` (counterpart of the 6h
-  encrypted `scripts/backup.sh` timer). `db/crud/peer_restore.py` resets peer
+  encrypted `scripts/backup.sh` timer). Normal restore keeps existing SQLite,
+  memory, eval, and local config overlay destinations unless forced. Verified
+  database-only recovery can replace a quarantined database.
+  `db/crud/peer_restore.py` resets peer
   permissions in staged backup restores and update's pre-migration rollback
   candidate: disabled mode, empty grants, renewed epochs; no credential reads.
   A connection-local SQLite authorizer refuses trigger/view execution and writes
