@@ -45,6 +45,9 @@ MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
 # Files older than this are cleaned up (stale sessions)
 STALE_FILE_AGE_S = 7 * 24 * 3600  # 7 days
 BACKLOG_WARN_LINES = 300  # kept lines in one session file worth a warning
+# Unsent observations wait here, beside the hook's file: only the observer writes
+# it, so the hook's size gate on its own file never counts the backlog.
+BACKLOG_NAME = "tool_observations.backlog.jsonl"
 
 # A .processing file older than this cannot belong to a live tick (45s budget,
 # single-flight) — it was stranded by a crash/restart mid-tick and no future
@@ -140,9 +143,17 @@ def _find_observation_files() -> list[Path]:
         if not session_dir.is_dir():
             continue
         obs_file = session_dir / "tool_observations.jsonl"
-        if obs_file.exists() and obs_file.stat().st_size > 0:
+        backlog = session_dir / BACKLOG_NAME
+        if _non_empty(obs_file) or _non_empty(backlog):
             files.append(obs_file)
     return files
+
+
+def _non_empty(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def _format_observations_for_prompt(observations: list[dict]) -> str:
@@ -251,8 +262,12 @@ async def process_pending_observations(
     # the hook appends between our read and truncate.
     processing_files: list[tuple[Path, Path]] = []  # (original, processing)
     age: dict[Path, float] = {}
+    backlog_only: list[Path] = []
     for obs_file in obs_files:
         processing_path = obs_file.with_suffix(".jsonl.processing")
+        if not obs_file.exists():
+            backlog_only.append(obs_file)  # nothing new; its backlog still waits
+            continue
         try:
             age[processing_path] = obs_file.stat().st_mtime
             os.rename(obs_file, processing_path)
@@ -268,31 +283,33 @@ async def process_pending_observations(
             os.utime(processing_path)
         processing_files.append((obs_file, processing_path))
 
-    if not processing_files:
+    if not processing_files and not backlog_only:
         _cleanup_stale_files(obs_files)
         return result
 
-    # Per session, least recently written first: send that session's lines, in
-    # the order the hook stamped them, in batches until the run's budget (time,
-    # or MAX_OBS_PER_TICK sent) runs out. A batch counts as sent only when its
-    # model call succeeded, and progress is recorded batch by batch, so every
-    # line not sent stays in the file for a later run (the read position):
-    # nothing read is discarded, and a cancel never re-sends a sent batch.
-    sessions: list[tuple[Path, str, list[str]]] = []
-    for _original, processing_path in sorted(
-        processing_files, key=lambda pair: age.get(pair[1], 0.0)
-    ):
-        lines = _read_lines(processing_path)
-        if lines is None:
-            continue  # unreadable now: left whole for the restore below
-        lines.sort(key=_line_ts)
-        result.observations_read += len(lines)
-        sessions.append((processing_path, _session_id(processing_path, lines), lines))
-
+    # Per session, least recently written first: send that session's waiting
+    # lines (its backlog, then what the hook wrote since), in the order the hook
+    # stamped them, in batches until the run's budget (time, or MAX_OBS_PER_TICK
+    # sent) runs out. A batch counts as sent only when its model call succeeded,
+    # and progress is recorded batch by batch; every line not sent goes to the
+    # session's backlog file for a later run, so nothing read is discarded and a
+    # cancel never re-sends a sent batch.
+    sessions: list[_Session] = []
     sent_upto: dict[Path, int] = {}
     failed_sessions = 0
     try:
-        for processing_path, session_id, lines in sessions:
+        # A session with only a backlog waits longest: it goes first.
+        candidates = [(o.with_suffix(".jsonl.processing"), 0.0) for o in backlog_only]
+        candidates += [(proc, age.get(proc, 0.0)) for _orig, proc in processing_files]
+        for processing_path, _age in sorted(candidates, key=lambda c: c[1]):
+            session = _load_session(processing_path)
+            if session is None:
+                continue  # unreadable now: its files are left as they are
+            result.observations_read += len(session.lines)
+            sessions.append(session)
+
+        for session in sessions:
+            lines = session.lines
             position = 0
             while position < len(lines):
                 if time.monotonic() - start > MAX_PROCESSING_TIME_S:
@@ -309,7 +326,7 @@ async def process_pending_observations(
                     except json.JSONDecodeError:
                         result.invalid_lines += 1
                 if observations and not await _send_batch(
-                    observations, session_id, store=store, router=router, result=result
+                    observations, session.session_id, store=store, router=router, result=result
                 ):
                     # Keep this session's batch for a later run and move on: one
                     # batch that keeps failing must not hold up other sessions.
@@ -317,7 +334,7 @@ async def process_pending_observations(
                     break
                 position += len(chunk)
                 result.observations_sent += len(observations)
-                sent_upto[processing_path] = position
+                sent_upto[session.processing_path] = position
             if (
                 failed_sessions >= 2
                 or time.monotonic() - start > MAX_PROCESSING_TIME_S
@@ -325,25 +342,20 @@ async def process_pending_observations(
             ):
                 break  # two sessions failed: the provider is down; or out of budget
     finally:
-        # Settle every file read, also on cancellation: keep exactly the lines
-        # not sent; a fully sent file is removed. Then put the remaining
-        # `.processing` files back where the hook writes (appending if the hook
-        # recreated the file; the next run re-sorts by stamp).
-        for processing_path, _sid, lines in sessions:
-            rest = lines[sent_upto.get(processing_path, 0):]
-            result.observations_kept += len(rest)
-            if len(rest) >= BACKLOG_WARN_LINES:
+        # Settle every session read, also on cancellation. Anything still not
+        # settled (an unreadable file) goes back where the hook writes.
+        for session in sessions:
+            try:
+                kept = _settle(session, sent_upto.get(session.processing_path, 0))
+            except (OSError, ValueError):
+                logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
+                continue
+            result.observations_kept += kept
+            if kept >= BACKLOG_WARN_LINES:
                 logger.warning(
                     "Session observer backlog: %d lines kept for session %s",
-                    len(rest), processing_path.parent.name,
+                    kept, session.processing_path.parent.name,
                 )
-            try:
-                if rest:
-                    _rewrite_lines(processing_path, rest)
-                else:
-                    processing_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Failed to settle %s", processing_path, exc_info=True)
         _restore_processing_files(processing_files)
 
     result.files_processed = len(sessions)
@@ -356,6 +368,61 @@ async def process_pending_observations(
         result.elapsed_s,
     )
     return result
+
+
+@dataclass
+class _Session:
+    processing_path: Path  # the hook's file, renamed for this run (may not exist)
+    session_id: str
+    lines: list[str]  # backlog + snapshot, in stamp order
+    snapshot: int  # lines read from the renamed hook file (late appends follow them)
+
+
+def _load_session(processing_path: Path) -> _Session | None:
+    backlog = processing_path.with_name(BACKLOG_NAME)
+    waiting = _read_lines(backlog) if backlog.exists() else []
+    fresh = _read_lines(processing_path) if processing_path.exists() else []
+    if waiting is None or fresh is None:
+        return None
+    lines = sorted(waiting + fresh, key=_line_ts)
+    return _Session(processing_path, _session_id(processing_path, lines), lines, len(fresh))
+
+
+def _settle(session: _Session, sent: int) -> int:
+    """Move everything not sent to the session's backlog; return how many lines.
+
+    The hook opens its file and then takes an exclusive flock to append, so a
+    hook that opened the file before this run renamed it can still append to the
+    renamed file. Taking the same lock and re-reading picks those lines up; the
+    renamed file is removed while the lock is held.
+    """
+    import fcntl
+
+    from genesis.util.atomic import atomic_write_text
+
+    rest = session.lines[sent:]
+    backlog = session.processing_path.with_name(BACKLOG_NAME)
+    path = session.processing_path
+    if not path.exists():
+        _write_backlog(backlog, rest, atomic_write_text)
+        return len(rest)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            now = [line.rstrip("\n") for line in f if line.strip()]
+            rest = sorted(rest + now[session.snapshot:], key=_line_ts)
+            _write_backlog(backlog, rest, atomic_write_text)
+            path.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return len(rest)
+
+
+def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
+    if lines:
+        atomic_write_text(backlog, "\n".join(lines) + "\n", encoding="utf-8")
+    else:
+        backlog.unlink(missing_ok=True)
 
 
 def _session_id(processing_path: Path, lines: list[str]) -> str:
@@ -404,7 +471,13 @@ async def _send_batch(
         result.errors += 1
         return False
 
-    notes = _parse_notes(response.content)
+    try:
+        notes = _parse_notes(response.content)
+    except Exception:
+        # A malformed reply keeps the batch for a later run, like a failed call.
+        logger.warning("Session observer could not parse a reply", exc_info=True)
+        result.errors += 1
+        return False
     result.notes_extracted += len(notes)
     for note in notes:
         try:
@@ -436,9 +509,9 @@ def _read_lines(path: Path) -> list[str] | None:
     """Every non-empty line of a file, as written; None when it cannot be read
     (the caller then leaves the file untouched rather than settling it as empty)."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return [line.rstrip("\n") for line in f if line.strip()]
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         logger.warning("Failed to read observations from %s", path, exc_info=True)
         return None
 
@@ -451,14 +524,6 @@ def _line_ts(raw: str) -> float:
     except (json.JSONDecodeError, AttributeError):
         return float("inf")
     return float(ts) if isinstance(ts, (int, float)) else float("inf")
-
-
-def _rewrite_lines(path: Path, lines: list[str]) -> None:
-    """Replace *path* with *lines*, atomically (a crash leaves old or new)."""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, path)
 
 
 def _recover_stale_processing_files() -> None:
