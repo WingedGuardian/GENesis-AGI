@@ -2487,7 +2487,10 @@ the shared banner is not an assertion about all concurrent sessions.
   OOM observations survive the handoff; either hierarchical or local sampled
   kills refuse startup. The existing private output carries framed control
   data, with provider output routed to logging. Watchdog/CPU/IO policy binds
-  the same source identity. The private initial-owner endpoint takes the
+  the same source identity. On Incus, the timer gates on container cgroup PSI
+  and the scoped watchdog uses local I/O and memory stalls with a verified CPU
+  quota and spare core. Unproved bounds retain the local CPU stall check.
+  The private initial-owner endpoint takes the
   canonical locks, reserves its actual self once, owns scoped reporter and
   monitor children, and sends ACK only after fresh child checks. Its sole
   private cancellation-pipe writer retires the monitor through EOF. Required

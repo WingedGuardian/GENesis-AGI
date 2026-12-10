@@ -1056,6 +1056,26 @@ The shared policy identity includes watchdog, CPU and I/O settings; a partial
 full-policy value cannot silently become the earlier five-field recipe. These
 reporter checks do not enable automatic readiness or qualify native containment.
 
+On Incus/LXC, the runner uses pressure stall information (PSI) at the visible
+container cgroup root. Host load can include unrelated jobs. The runner
+defers above 10% CPU `some` or I/O `full` avg10, with a 20% threshold for
+starved requests. Memory `full` avg10 above 10% defers in both cases. The
+watchdog uses I/O `full` avg10 above 25% and memory `full` avg10 above 10% in
+a worker scope. A worker's own quota can increase ancestor CPU PSI. The
+scoped watchdog handles CPU-only contention through CPUQuota when the
+scope's `cpu.max` proves a quota at or below both the requested quota and two
+cores, and its effective CPU set and every visible ancestor's quota leave
+at least one additional core. The scope can inherit its effective CPU set
+when the intervening parents are verified to have left cpuset disabled for
+their children. The watchdog also pauses above 25% CPU `some` avg10
+when it cannot prove these bounds or uses the isolated process-group
+fallback. A missing or malformed sample defers a
+new tick, blocks typed worker startup, or counts as a bad sample in an
+active watchdog. Host and VM paths retain the existing load and iowait
+settings. The Incus starting thresholds require busy-host, local stalls,
+healthy quota-throttled worker and CPU-starved sibling controls during
+native acceptance.
+
 The captured runner exposes a private initial-owner endpoint for both providers. It
 validates the inherited canonical runner lock, takes the existing repository
 flock itself, and commits its actual process identity before creating workload

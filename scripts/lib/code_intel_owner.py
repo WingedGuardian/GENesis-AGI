@@ -55,7 +55,8 @@ def monitor_command(snapshot, modules, child_pid):
                  iowait_max='_WD_IOWAIT_MAX', bad_samples='_WD_BAD_SAMPLES',
                  continuous_pause_max='_WD_CONT_PAUSE_MAX')
     settings = {names[key]: raw for key, raw in policy['watchdog'].items()}
-    settings.update(MODE=reserved['run_mode'], _WD_WALL_FAST=str(policy['wall_seconds']),
+    settings.update(MODE=reserved['run_mode'], CPU_QUOTA=policy['cpu_quota'],
+                    _WD_WALL_FAST=str(policy['wall_seconds']),
                     _WD_WALL_FULL=str(policy['wall_seconds']))
     program = '\n'.join(snapshot.buffers[name].decode('utf-8') for name in (
         'scripts/lib/proc_pressure.sh', 'scripts/lib/code_intel_scope.sh'))
@@ -88,9 +89,19 @@ _wd_kill() {
         *) exit 125 ;;
     esac
 }
+_WD_PRESSURE_SOURCE="$(pressure_source)"
+if [ "$_WD_PRESSURE_SOURCE" = incus ]; then
+    _WD_SAMPLE_STATUS=0
+    pressure_sample incus idle "$_WD_LOAD_MAX" "$_WD_IOWAIT_MAX" >/dev/null || _WD_SAMPLE_STATUS=$?
+    if [ "$_WD_SAMPLE_STATUS" -eq 2 ]; then
+        _log "watchdog: container pressure unavailable before startup"
+        exit 125
+    fi
+fi
 _wd_send ready
 '''
-    program += '_watchdog scope ' + shlex.quote(reserved['unit']) + ' ' + str(child_pid) + ' || exit "$?"\n'
+    program += ('_watchdog scope ' + shlex.quote(reserved['unit']) + ' ' + str(child_pid)
+                + ' "$_WD_PRESSURE_SOURCE" || exit "$?"\n')
     # Even a completed policy request waits for owner-requested retirement.
     # EOF interrupts policy/retirement waits; a sampler remains a live producer.
     program += 'while ! _wd_cancelled; do _wd_wait "$_WD_INTERVAL"; done\n'
