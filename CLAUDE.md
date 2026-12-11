@@ -882,8 +882,18 @@ gate works, its exemption categories, and the unit rules for size bounds:
   **Actionable work is PUBLIC BY DEFAULT**, including install-local compatibility,
   operations, security-related code and compliance/guard gaps. Route by the harm
   of publishing the useful task, not by its owner or subsystem label. File a GitHub
-  issue whenever a useful description can be written safely. Filing needs no
-  per-instance approval within the session's authorized scope.
+  issue whenever a useful description can be written safely and the finding meets
+  the filing bar. Filing needs no per-instance approval within the session's
+  authorized scope.
+
+  **The filing bar (agent-found work).** An agent session files an issue only when
+  the finding cites something that happened in real operation (a live run, a real
+  session, a CI run, a query on a real install), or shows how normal use reaches
+  the trigger, or the owner asked for it. A finding that meets none of these is
+  recorded as a tabled item with a `dedup_key`, not an issue, and is promoted to an
+  issue when it is later seen in real operation. The bar does not apply to issues
+  the owner files or to security holes an attacker can reach. It never weakens FIX
+  NOW: it governs only what is filed for later.
 
   **Scrub the title, body and comments before publishing:** personal identifiers,
   private configuration, user-specific sensitive or reputationally damaging details
@@ -898,7 +908,9 @@ gate works, its exemption categories, and the unit rules for size bounds:
   avoid it. If it cannot be decided from the evidence, ask that concrete question.
   A genuinely private task goes through `follow_up_create`; plain text or a run log
   is not a task receipt. Nonactionable ideas consciously not pursued may be tabled
-  (`work_state="deferred_cold"`), but this is no exemption for unfinished real work.
+  (`work_state="deferred_cold"`), but this is no exemption for unfinished real work,
+  except a finding below the filing bar, which is tabled until it is seen in real
+  operation.
 
   Persist the measurement, route each actionable concern, verify its task readback,
   then claim it handled. Reuse a matching issue rather than duplicating it. If a
@@ -948,13 +960,16 @@ gate works, its exemption categories, and the unit rules for size bounds:
 - **NEVER hide broken things — FIX THEM.** Fix the root cause, not the
   symptom. This is a thinking rule, not just a code rule.
 - **Bugs you see get fixed or tracked — never ignored.** Fix now by default; a
-  deferred bug follows the routing above — a Genesis-repo bug becomes an ISSUE, a
-  someday/not-pursuing one becomes `tabled` — never a silent drop.
-- **Found a Genesis bug or defect? Track it on the repo's issue tracker — in
-  addition to fixing it, never instead.** Foreground: offer to file it (a
-  courtesy, not an approval gate). Background/dispatched: never post; record it
-  per your profile and state it in your returned output so the foreground files
-  it (`.claude/docs/mcp-tools-guide.md`, "Dispatched / background sessions").
+  deferred bug follows the routing above — a Genesis-repo bug that meets the filing
+  bar becomes an ISSUE, one below the bar or a someday/not-pursuing one becomes
+  `tabled` — never a silent drop.
+- **Found a Genesis bug or defect that meets the filing bar? Track it on the
+  repo's issue tracker — in addition to fixing it, never instead. One below the
+  bar is recorded as a tabled item: the filing hook refuses it as an issue and says
+  how.** Foreground: offer to file it (a courtesy, not an approval gate).
+  Background/dispatched: never post; record it per your profile and state it in
+  your returned output so the foreground files it, or tables it when it is below
+  the bar (`.claude/docs/mcp-tools-guide.md`, "Dispatched / background sessions").
   The privacy scrub and the disclosure-harm limit in "Where deferred work
   goes" (keep an item private only when its useful description necessarily
   reveals protected information or enables exploitation) apply.
