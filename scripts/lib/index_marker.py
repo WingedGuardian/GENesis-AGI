@@ -650,6 +650,30 @@ def list_markers() -> list[dict]:
         db.close()
 
 
+def deferred_seconds(h: str, provider: str) -> int:
+    """Seconds since this request's first still-unresolved typed attempt (#5498).
+
+    Counts from the control closure of the oldest ``pending`` execution after the
+    last ``consumed``/``failed`` one, so time spent waiting for an idle host is
+    not counted. 0 when no attempt is unresolved. Read-only.
+    """
+    db = _connect()
+    try:
+        last = db.execute(
+            "SELECT coalesce(max(execution_seq), 0) FROM executions WHERE hash=? AND provider=? "
+            "AND typed_applied_state IN ('consumed','failed')", (h, provider)).fetchone()[0]
+        row = db.execute(
+            "SELECT control_closure FROM executions WHERE hash=? AND provider=? AND execution_seq>? "
+            "AND typed_applied_state='pending' AND control_closure IS NOT NULL "
+            "ORDER BY execution_seq LIMIT 1", (h, provider, last)).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return 0
+    since = _native._receipt_time(json.loads(row[0])["recorded_at"])
+    return int(min(_legs.INTEGER_MAX, max(0, time.time() - since)))
+
+
 def _spool_native_event(event):
     context = event["context"]
     return _write_durable_event(

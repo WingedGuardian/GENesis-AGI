@@ -43,6 +43,10 @@ def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
         p.add_argument("--hash", required=True)
         p.add_argument("--provider", choices=api['_legs'].PROVIDERS, required=True)
         p.add_argument("--nul", action="store_true")
+    p = sub.add_parser("deferral-age")
+    p.add_argument("--hash", required=True)
+    p.add_argument("--provider", choices=api['_legs'].PROVIDERS, required=True)
+    p.add_argument("--nul", action="store_true")
     for name in ("consume", "restore", "remember-outcome", "apply-outcome"):
         p = sub.add_parser(name)
         p.add_argument("--context", required=True)
@@ -82,8 +86,15 @@ def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
     if args.cmd in api['_native'].COMMANDS:
         return api['_native'].dispatch(args, api, api['_proof'])
     machine = getattr(args, "nul", False)
-    if machine and args.cmd in ("claim", "claim-native", "should-escalate"):
+    if machine and args.cmd in ("claim", "claim-native", "should-escalate", "deferral-age"):
         api['_machine_hash'](args.hash)
+    if args.cmd == "deferral-age":
+        seconds = api['deferred_seconds'](args.hash, args.provider)
+        if machine:
+            api['_write_machine']([("1", "deferral-age", args.hash, args.provider, str(seconds))])
+        else:
+            print(seconds)
+        return 0
     if args.cmd in ("automatic-ready", "import-status"):
         automatic = args.cmd == "automatic-ready"
         try:

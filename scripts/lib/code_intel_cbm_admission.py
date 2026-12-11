@@ -16,7 +16,20 @@ MAX_NUMBER = 10**18 - 1
 
 
 class AdmissionRefused(ValueError):
-    """Capacity or scope identity could not be proved."""
+    """Capacity or scope identity could not be proved.
+
+    ``public_reason`` is set only for a measured capacity shortfall and holds a
+    fixed check name and integers, never a path, so a reporter may log it (#5498).
+    """
+
+    public_reason = None
+
+
+def _short(check: str, **mib: int) -> AdmissionRefused:
+    reason = check + ": " + ", ".join(f"{key} {value // 1024**2} MiB" for key, value in mib.items())
+    error = AdmissionRefused("insufficient " + check)
+    error.public_reason = reason
+    return error
 
 
 def number(value: str, label: str, *, maximum: int = MAX_NUMBER) -> int:
@@ -149,7 +162,9 @@ def assess(
     self_path: Path = Path("/proc/self/cgroup"),
     mountinfo_path: Path = Path("/proc/self/mountinfo"),
     meminfo_path: Path = Path("/proc/meminfo"),
+    headroom: bool = True,
 ) -> None:
+    """Scope identity and containment; then capacity unless ``headroom`` is False."""
     if provider not in ("cbm", "gitnexus"):
         raise AdmissionRefused("invalid admission provider")
     if not re.fullmatch(r"code-intel-[a-f0-9]{12}-" + provider + r"-[0-9]+", unit):
@@ -173,8 +188,9 @@ def assess(
     elif read_number(leaf / "memory.memsw.limit_in_bytes") != effective_cap:
         raise AdmissionRefused("worker scope permits swap")
 
-    assess_headroom(leaf.parent, root, version, effective_cap, reserve,
-                    cache_reserve=cache_reserve, meminfo_path=meminfo_path)
+    if headroom:
+        assess_headroom(leaf.parent, root, version, effective_cap, reserve,
+                        cache_reserve=cache_reserve, meminfo_path=meminfo_path)
 
 
 def assess_headroom(
@@ -191,7 +207,7 @@ def assess_headroom(
             or not group.is_relative_to(root) or not group.is_dir():
         raise AdmissionRefused("cannot observe destination memory hierarchy")
     limit_file = "memory.max" if version == 2 else "memory.limit_in_bytes"
-    parent = group
+    parent, depth = group, 0
     while root == parent or root in parent.parents:
         limit_path = parent / limit_file
         try:
@@ -211,12 +227,18 @@ def assess_headroom(
                                             else "memory.usage_in_bytes"))
             charge = _working_charge(current, parent / "memory.stat", cache_reserve, version)
             if limit - charge - reserve < cap:
-                raise AdmissionRefused(f"insufficient headroom in {parent}")
+                error = _short(f"headroom at cgroup level {depth}", limit=limit, charge=charge,
+                               reserve=reserve, need=cap)
+                # The private message keeps its existing wording; only
+                # public_reason (numbers, no path) is ever logged by a reporter.
+                error.args = (f"insufficient headroom in {parent}",)
+                raise error
         if parent == root:
             break
-        parent = parent.parent
-    if _host_available(meminfo_path) - reserve < cap:
-        raise AdmissionRefused("insufficient host available memory")
+        parent, depth = parent.parent, depth + 1
+    available = _host_available(meminfo_path)
+    if available - reserve < cap:
+        raise _short("host available memory", available=available, reserve=reserve, need=cap)
 
 
 def verify_workload_scope(

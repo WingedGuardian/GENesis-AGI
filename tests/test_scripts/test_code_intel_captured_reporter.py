@@ -55,7 +55,7 @@ def main(*args, **kwargs):
     if stock_error:
         actual = Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_cbm_worker.py'
         worker.write_text(actual.read_text() + '''
-def verify_scope(env):
+def verify_scope(env, **kwargs):
     raise FileNotFoundError(2, 'synthetic settings read failure', 'capsule-fixture-private-value')
 ''')
     environment = {key: entry for key, entry in os.environ.items() if not key.startswith('GIT_')}
