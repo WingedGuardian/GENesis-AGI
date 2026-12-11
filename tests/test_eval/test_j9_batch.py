@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from genesis.db.crud import j9_eval
+from genesis.db.crud import j9_eval, pending_embeddings
 from genesis.eval.j9_batch import J9EvalBatchExecutor
+from genesis.eval.j9_hooks import RECALL_QUERY_CAP, emit_recall_fired
+from genesis.memory.knowledge_ingest import ingest_knowledge_unit
 
 
 class _FakeRouter:
@@ -22,11 +25,13 @@ class _FakeRouter:
     def __init__(self, relevance: float = 0.9) -> None:
         self.calls = 0
         self.chain_offsets: list[int] = []
+        self.prompts: list[str] = []
         self._relevance = relevance
 
     async def route_call(self, call_site_id, messages, *, chain_offset=0, **kwargs):
         self.calls += 1
         self.chain_offsets.append(chain_offset)
+        self.prompts.append(messages[0]["content"])
         return SimpleNamespace(
             success=True,
             provider_used="fake",
@@ -84,6 +89,193 @@ async def test_judges_all_memories_happy_path(db):
     assert result.success
     assert router.calls == 3  # one judge call per memory
     assert await _relevance_pairs(db) == {(eid, "m1"), (eid, "m2"), (eid, "m3")}
+
+
+@pytest.mark.parametrize("tag_after_admission", [False, True])
+async def test_judge_holds_legacy_credential_tag_found_only_in_qdrant(file_db, monkeypatch, tag_after_admission):
+    from pathlib import Path
+    from uuid import uuid4
+
+    import httpx
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from qdrant_client import QdrantClient, models
+
+    from genesis.qdrant.collections import ensure_collections
+    from genesis.routing.circuit_breaker import CircuitBreakerRegistry
+    from genesis.routing.config import load_config_from_string
+    from genesis.routing.cost_tracker import CostTracker
+    from genesis.routing.degradation import DegradationTracker
+    from genesis.routing.litellm_delegate import LiteLLMDelegate
+    from genesis.routing.router import Router
+
+    db = file_db
+    tagged, ordinary = str(uuid4()), str(uuid4())
+    event = await _seed_recall(db, query="example question", memory_ids=[tagged, ordinary])
+    prompts = []
+    unexpected_network = []
+
+    async def record(request):
+        body = json.loads(request.content)
+        prompts.append(body["messages"][0]["content"])
+        return httpx.Response(200, json={
+            "id": "fixture",
+            "model": body["model"],
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": '{"relevance": 0.9, "rationale": "fixture"}'},
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        })
+
+    def create_client(self, *args, event_hooks=None, **kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(record), event_hooks=event_hooks)
+
+    def reject_network(*args, **kwargs):
+        unexpected_network.append(True)
+        raise AssertionError("judge must use the recording transport")
+
+    monkeypatch.delenv("OPENROUTER_API_BASE", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_BASE", raising=False)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject_network)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_network)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", reject_network)
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", create_client)
+    monkeypatch.setattr("genesis.routing.litellm_delegate._resolve_api_key", lambda _: "fixture-key")
+    routing_file = Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml"
+    config = load_config_from_string(routing_file.read_text(encoding="utf-8"), check_api_keys=False)
+    delegate = LiteLLMDelegate(config)
+    router = Router(config, CircuitBreakerRegistry(config.providers), CostTracker(db), DegradationTracker(), delegate)
+    qdrant = QdrantClient(":memory:")
+    try:
+        ensure_collections(qdrant)
+        vector = [1.0] + [0.0] * 1023
+        qdrant.upsert("episodic_memory", points=[
+            models.PointStruct(id=tagged, vector=vector, payload={
+                "tags": ["ordinary" if tag_after_admission else "credentials"],
+            }),
+        ])
+
+        call = delegate.call
+
+        async def retag_then_call(provider, model, messages, **kwargs):
+            if tag_after_admission and tagged in messages[0]["content"]:
+                qdrant.set_payload("episodic_memory", {"tags": ["credentials"]}, [tagged])
+            return await call(provider, model, messages, **kwargs)
+
+        monkeypatch.setattr(delegate, "call", retag_then_call)
+        executor = J9EvalBatchExecutor(db=db, router=router, qdrant=qdrant)
+        result = await executor.execute(_task())
+    finally:
+        qdrant.close()
+
+    assert result.success
+    assert await _relevance_pairs(db) == {(event, ordinary)}
+    assert "1 held-out items" in result.content
+    assert len(prompts) == 1 and ordinary in prompts[0] and tagged not in prompts[0]
+    assert unexpected_network == []
+
+
+async def test_judge_skips_an_unavailable_vector_tag_lookup(db):
+    from uuid import uuid4
+
+    vector_id, fts_id = str(uuid4()), "fixture-fts-only"
+    event = await _seed_recall(db, query="example question", memory_ids=[vector_id, fts_id])
+    qdrant = SimpleNamespace(retrieve=MagicMock(side_effect=OSError("fixture vector store unavailable")))
+    router = _FakeRouter()
+    result = await J9EvalBatchExecutor(db=db, router=router, qdrant=qdrant).execute(_task())
+
+    assert result.success
+    assert await _relevance_pairs(db) == {(event, fts_id)}
+    assert "1 outbound-check skips" in result.content
+    assert router.calls == 1
+
+
+async def test_judge_revalidates_after_routing_admission(db):
+    await _seed_recall(db, query="example question", memory_ids=["changed"])
+    router = _FakeRouter()
+    send = router.route_call
+    store = SimpleNamespace(
+        store=AsyncMock(return_value="late-vector"),
+        delete=AsyncMock(),
+        _embeddings=SimpleNamespace(model_name="fixture-model"),
+    )
+
+    async def route(*args, **kwargs):
+        await ingest_knowledge_unit(
+            db=db, store=store,
+            content="[reference.credentials] fixture\n\nValue: content for changed",
+            project="reference", domain="reference.credentials", concept="late fixture",
+        )
+        if authorize := kwargs.get("before_attempt"):
+            await authorize()
+        return await send(*args, **kwargs)
+
+    router.route_call = route
+    result = await J9EvalBatchExecutor(db=db, router=router).execute(_task())
+
+    assert result.success
+    assert not router.prompts
+    assert "1 held-out items" in result.content
+    assert await _relevance_pairs(db) == set()
+
+
+async def test_clipped_query_and_full_held_memory_skip_only_external_judging(db):
+    planted = "fake-lab-fob-7342wm"
+    store = SimpleNamespace(
+        store=AsyncMock(return_value="fob-vector"),
+        delete=AsyncMock(),
+        _embeddings=SimpleNamespace(model_name="fixture-model"),
+    )
+    await ingest_knowledge_unit(
+        db=db, store=store,
+        content=f"[reference.credentials] lab fob\n\nValue: {planted}",
+        project="reference", domain="reference.credentials", concept="fake fob",
+    )
+    short_value = "nzx"
+    await ingest_knowledge_unit(
+        db=db, store=store,
+        content=f"[reference.credentials] short fixture\n\nValue: {short_value}",
+        project="reference", domain="reference.credentials", concept="short fixture",
+    )
+    eligible = await _seed_recall(
+        db, query="Where is the common phrase?", memory_ids=["held", "ok", "clip-edge"],
+    )
+    hidden = ("ordinary notes " * 80) + planted
+    await db.execute("UPDATE memory_fts SET content = ? WHERE memory_id = 'held'", (hidden,))
+    await db.execute(
+        "UPDATE memory_fts SET content = ? WHERE memory_id = 'clip-edge'",
+        ("x" * 996 + " " + short_value + "Z",),
+    )
+    local_text = "local usage phrase continues"
+    await db.execute("INSERT INTO memory_fts (memory_id, content) VALUES ('local', ?)", (local_text,))
+    await pending_embeddings.create(
+        db, id="local-queue", memory_id="local", content=local_text,
+        collection="episodic_memory", memory_type="episodic", created_at="2026-12-08T12:00:00+00:00",
+        source_session_id="fixture",
+    )
+    await pending_embeddings.mark_embedded(db, "local-queue", embedded_at="2026-12-08T12:00:00+00:00")
+    clipped = await emit_recall_fired(
+        db, query="x" * (RECALL_QUERY_CAP - 3) + planted, memory_ids=["local"],
+        result_count=1, top_scores=[0.5], latency_ms=5, source="test", session_id="fixture",
+    )
+
+    router = _FakeRouter()
+    result = await J9EvalBatchExecutor(db=db, router=router).execute(_task())
+    assert result.success
+    assert "1 capped-query skips" in result.content
+    assert "2 held-out items" in result.content
+    assert len(router.prompts) == 1
+    assert planted not in router.prompts[0]
+    event, = await j9_eval.get_events(db, dimension="memory", event_type="recall_relevance")
+    assert event["metrics"]["recall_event_id"] == eligible
+    assert event["metrics"]["rank"] == 2
+    usage, = await j9_eval.get_events(db, dimension="memory", event_type="recall_used")
+    assert usage["metrics"]["recall_event_id"] == clipped
+    assert usage["metrics"]["used"] is True
 
 
 @pytest.mark.parametrize("has_served_model", [False, True])

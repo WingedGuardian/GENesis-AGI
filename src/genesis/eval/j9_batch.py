@@ -14,15 +14,22 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from uuid import UUID
 
+from genesis.db.credential_index import contains_credential_tag, tag_values
 from genesis.db.crud import j9_eval
+from genesis.eval.j9_hooks import RECALL_QUERY_CAP
 from genesis.eval.scorers import judge_served_model
+from genesis.qdrant.collections import COLLECTIONS
+from genesis.routing.types import BeforeAttemptError
 from genesis.surplus.types import ExecutorResult, SurplusTask
 
 if TYPE_CHECKING:
     import aiosqlite
+    from qdrant_client import QdrantClient
 
     from genesis.routing.router import Router
 
@@ -34,6 +41,7 @@ logger = logging.getLogger(__name__)
 # semaphore just bounds in-flight coroutines (≈ response_latency/interval),
 # so going higher only queues on the rate-gate lock.
 _MAX_CONCURRENT_JUDGES = 4
+_RELEVANCE_DOCUMENT_CAP = 1000
 
 # Internal wall-clock budget for one batch run. Chosen to sit comfortably below
 # the surplus "running" reaper threshold (2h, surplus/queue.py:recover_stuck
@@ -96,9 +104,11 @@ class J9EvalBatchExecutor:
         *,
         db: aiosqlite.Connection | None = None,
         router: Router | None = None,
+        qdrant: QdrantClient | None = None,
     ) -> None:
         self._db = db
         self._router = router
+        self._qdrant = qdrant
 
     async def execute(self, task: SurplusTask) -> ExecutorResult:
         if self._db is None:
@@ -151,12 +161,21 @@ class J9EvalBatchExecutor:
         scored = 0
         errors = 0
         deferred = 0
+        clipped_queries = 0
+        held_out = 0
+        check_failed = 0
         sem = asyncio.Semaphore(_MAX_CONCURRENT_JUDGES)
 
         async def _judge_and_store(
             index: int, event: dict, query: str, mid: str, rank: int,
         ) -> None:
-            nonlocal scored, errors, deferred
+            from genesis.memory.corrective import (
+                OutboundRejected,
+                prepare_outbound,
+                require_prepared_outbound,
+            )
+
+            nonlocal scored, errors, deferred, clipped_queries, held_out, check_failed
             # Deadline check before acquiring a slot — past the budget, defer
             # the rest to the next (checkpointed) run rather than risk the
             # 2h reaper.
@@ -167,15 +186,50 @@ class J9EvalBatchExecutor:
                 if time.monotonic() > deadline:
                     deferred += 1
                     return
+                # The stored prefix cannot distinguish a complete query from
+                # a credential value cut in half at recording time.
+                if len(query) >= RECALL_QUERY_CAP:
+                    clipped_queries += 1
+                    return
                 content = await self._get_memory_content(mid)
                 if not content:
+                    return
+                item = {"memory_id": mid, "content": content}
+                outbound = await prepare_outbound(
+                    self._db, query, [item],
+                    query_cap=RECALL_QUERY_CAP, document_cap=_RELEVANCE_DOCUMENT_CAP,
+                    vector_tag_hold=self._vector_has_credential_tag,
+                )
+                if outbound is None:
+                    check_failed += 1
+                    return
+                query_out, (text,) = outbound
+                if text is None:
+                    held_out += 1
+                    return
+                if time.monotonic() > deadline:
+                    deferred += 1
                     return
                 # chain_offset rotates the judge provider chain per item so
                 # concurrent calls spread across providers (same pattern as
                 # knowledge.distillation).
-                relevance, rationale, model_used, served_model = await self._judge_relevance(
-                    query, content, chain_offset=index,
-                )
+                async def authorize(prompt: tuple[str, str]) -> None:
+                    await require_prepared_outbound(
+                        self._db, query, item, query_out, text,
+                        query_cap=RECALL_QUERY_CAP, document_cap=_RELEVANCE_DOCUMENT_CAP, wire_prompt=prompt,
+                        vector_tag_hold=self._vector_has_credential_tag,
+                    )
+
+                try:
+                    relevance, rationale, model_used, served_model = await self._judge_relevance(
+                        query_out, text, chain_offset=index, before_attempt=authorize,
+                    )
+                except (OutboundRejected, BeforeAttemptError) as exc:
+                    if isinstance(exc, OutboundRejected) and exc.held:
+                        held_out += 1
+                    else:
+                        check_failed += 1
+                    return
                 if relevance is not None:
                     await j9_eval.insert_event(
                         self._db,
@@ -222,6 +276,8 @@ class J9EvalBatchExecutor:
         content = (
             f"J9 eval batch: scored {scored} memory-query pairs "
             f"({errors} errors, {len(already_judged)} already-judged skipped, "
+            f"{clipped_queries} capped-query skips, {held_out} held-out items, "
+            f"{check_failed} outbound-check skips, "
             f"{deferred} deferred to next run), {used_count} recall_used events"
             + (" [PARTIAL — resumes next run]" if partial else "")
         )
@@ -365,8 +421,31 @@ class J9EvalBatchExecutor:
 
         return used_count, cut_short
 
+    def _vector_has_credential_tag(self, memory_id: str) -> bool:
+        """Read exact payload tags in both memory collections."""
+        point_id: str | int
+        try:
+            point_id = str(UUID(memory_id))
+        except ValueError:
+            if len(memory_id) > 20 or not (memory_id.isascii() and memory_id.isdecimal()):
+                return False  # a legacy FTS-only ID cannot identify a Qdrant point
+            point_id = int(memory_id)
+            if point_id >= 2**64:
+                return False
+        if self._qdrant is None:
+            raise RuntimeError("Vector tags unavailable for daily judge")
+        for collection in COLLECTIONS:
+            points = self._qdrant.retrieve(collection, [point_id], with_payload=["tags"], with_vectors=False)
+            for point in points:
+                tags = tag_values((point.payload or {}).get("tags"))
+                if tags is None:
+                    raise ValueError("Unrecognized vector tag representation")
+                if contains_credential_tag(tags):
+                    return True
+        return False
+
     async def _get_memory_content(self, memory_id: str) -> str | None:
-        """Fetch memory content from Qdrant payload or FTS5."""
+        """Fetch full available memory content from FTS5."""
         if self._db is None:
             return None
         try:
@@ -383,23 +462,31 @@ class J9EvalBatchExecutor:
 
     async def _judge_relevance(
         self, query: str, memory_content: str, *, chain_offset: int = 0,
+        before_attempt: Callable[[tuple[str, str]], Awaitable[None]] | None = None,
     ) -> tuple[float | None, str, str, str | None]:
         """Ask the judge model to score relevance via the router.
 
         Returns (relevance_score, rationale_or_error, model_label, served_model).
         The label falls back to configured identity when served_model is absent.
+        The daily batch supplies checked text. The qualification runner supplies
+        fixtures from its separately approved reference corpus.
         ``chain_offset`` rotates the provider chain so concurrent callers
         spread across the judge chain's providers.
         """
+        from genesis.memory.corrective import OutboundRejected
+
         if self._router is None:
             return (None, "no router configured", "none", None)
 
         prompt = _RELEVANCE_PROMPT.format(
-            query=query[:500],
-            memory_content=memory_content[:1000],
+            query=query[:RECALL_QUERY_CAP],
+            memory_content=memory_content[:_RELEVANCE_DOCUMENT_CAP],
         )
         model_used = "router:judge"
         served_model = None
+        dispatch = {} if before_attempt is None else {
+            "before_attempt": lambda: before_attempt((prompt, _RELEVANCE_PROMPT.format(query="", memory_content=""))),
+        }
         try:
             result = await self._router.route_call(
                 call_site_id="judge",
@@ -407,6 +494,7 @@ class J9EvalBatchExecutor:
                 temperature=0.0,
                 max_tokens=150,
                 chain_offset=chain_offset,
+                **dispatch,
             )
             model_used = result.model_id or result.provider_used or "router:judge"
             if not result.success:
@@ -425,6 +513,8 @@ class J9EvalBatchExecutor:
             relevance = float(parsed["relevance"])
             rationale = parsed.get("rationale", "")
             return (max(0.0, min(1.0, relevance)), rationale, model_used, served_model)
+        except (OutboundRejected, BeforeAttemptError):
+            raise
         except (json.JSONDecodeError, KeyError, ValueError) as exc:
             logger.debug("J9 relevance parse error (model observed=%s): %s", served_model is not None, exc)
             return (None, str(exc), model_used, served_model)

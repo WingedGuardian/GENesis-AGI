@@ -121,6 +121,7 @@ async def prepare_outbound(
     db: Any, query: str, items: list[dict], *,
     query_cap: int | None = None, document_cap: int | None = None,
     wire_prompt: tuple[str, str] | None = None,
+    vector_tag_hold: Callable[[str], bool] | None = None,
 ) -> tuple[str, list[str | None]] | None:
     """Bound caller wait while admitted preparation keeps its ownership."""
     from genesis.memory.reranker import run_outbound_preparation
@@ -136,6 +137,7 @@ async def prepare_outbound(
             prepared = await run_outbound_preparation(
                 db, slots, _prepare_outbound, db, query, items,
                 query_cap=query_cap, document_cap=document_cap, wire_prompt=wire_prompt,
+                vector_tag_hold=vector_tag_hold,
             )
         if loop.time() >= deadline:
             raise TimeoutError
@@ -152,6 +154,7 @@ async def prepare_outbound(
 async def _prepare_outbound(
     db: Any, query: str, items: list[dict], *,
     query_cap: int | None, document_cap: int | None, wire_prompt: tuple[str, str] | None,
+    vector_tag_hold: Callable[[str], bool] | None,
 ) -> tuple[str, list[str | None]] | None:
     """What of a grading or reranking request may leave the box.
 
@@ -192,11 +195,19 @@ async def _prepare_outbound(
         outbound = await run_outbound_scrub(db, _scrub_all)
         if outbound is None:
             return None
+        query_out, texts = outbound
+        if vector_tag_hold is not None:
+            def _hold_vector_tags() -> list[str | None]:
+                return [
+                    None if text is not None and vector_tag_hold(mid) else text
+                    for (mid, _), text in zip(entries, texts, strict=True)
+                ]
+
+            texts = await run_outbound_scrub(db, _hold_vector_tags)
         current_flags, current_values = await credential_snapshot(db, entries)
         if values != current_values:
             logger.info("Recall send skipped_holdout_snapshot_changed")
             return None
-        query_out, texts = outbound
         texts = [None if flag else text for flag, text in zip(current_flags, texts, strict=True)]
         if wire_prompt is not None and all(text is not None for text in texts):
             rendered, scaffold = wire_prompt
