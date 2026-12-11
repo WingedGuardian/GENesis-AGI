@@ -123,6 +123,8 @@ HOOK_SURFACE_FILES = frozenset(
         # The required-label rule and its file: the same hook imports the rule and
         # reads the file, so a change to either changes what it blocks.
         "scripts/issue_labels.py",
+        # The Evidence-section rule (#5345), which the same hook imports.
+        "scripts/issue_evidence.py",
         "config/issue_labels.yaml",
         # The delivery marker's parser and selection: the --check-pr delivery row
         # imports them, so a change to either changes what that row reports.

@@ -341,6 +341,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
 
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
+
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
 2. Intended: it passes. Stated: docs/x.md:40
@@ -2246,3 +2250,127 @@ def test_a_repeated_axis_flag_is_refused_not_last_one_wins(tmp_path, capsys):
                   "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session",
                   "--priority", "priority:low", "--difficulty", "help wanted"], lambda argv: None)
     assert "--kind given more than once" in capsys.readouterr().err
+
+
+# -- the Evidence section and Cause line (#5345; spec R-40 to R-43, R-45) -------
+
+_NO_EVIDENCE = _GOOD_BODY.replace(
+    _GOOD_BODY[_GOOD_BODY.index("## Evidence") : _GOOD_BODY.index("## Premise checks")], ""
+)
+_TABLED = "0123abc"
+
+
+def test_evidence_a_body_without_it_is_refused_and_nothing_is_posted(tmp_path, capsys):
+    t, b = _draft(tmp_path, _NO_EVIDENCE)
+    calls: list = []
+    assert _main(t, b, _scan_runner(calls)) == 2
+    assert "no `## Evidence` section" in capsys.readouterr().err
+    assert not any("issue create" in " ".join(c) for c in calls)
+
+
+def test_evidence_a_defect_owes_a_cause_line(tmp_path, capsys, monkeypatch):
+    body = _GOOD_BODY.replace(
+        "Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)\n", ""
+    )
+    t, b = _draft(tmp_path, body)
+    argv = [
+        "--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:other",
+        "--source", "source:session", "--priority", "priority:normal",
+        "--difficulty", "help wanted", "--dry-run",
+    ]
+    assert fti.main(argv, run=_scan_runner([])) == 2
+    assert "needs a `Cause:` line" in capsys.readouterr().err
+    t, b = _draft(tmp_path, _GOOD_BODY)
+    argv[3] = b
+    assert fti.main(argv, run=_scan_runner([])) == 0
+
+
+def test_evidence_an_unloadable_rule_files_with_a_warning(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(fti, "_issue_evidence", lambda: None)
+    t, b = _draft(tmp_path, _NO_EVIDENCE)
+    assert _main(t, b, _scan_runner([])) == 0
+    assert "Evidence section was not checked" in capsys.readouterr().err
+
+
+def test_evidence_a_tabled_line_promotes_the_finding_after_filing(tmp_path, capsys, monkeypatch):
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, url, timeout: seen.append((fid, url)) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _scan_runner([])) == 0
+    assert seen == [(_TABLED, "https://github.com/Org/Repo/issues/1")]
+    assert "done" in capsys.readouterr().err
+
+
+def test_evidence_a_validator_filing_only_prints_the_call(tmp_path, capsys, monkeypatch):
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda *a, **k: pytest.fail("a validator wrote the DB"))
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _creating_runner({}), *_VALIDATOR) == 0
+    assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in capsys.readouterr().err
+
+
+def test_evidence_a_dry_run_promotes_nothing(tmp_path, monkeypatch):
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda *a, **k: pytest.fail("a dry run promoted"))
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _scan_runner([]), "--dry-run") == 0
+
+
+def _reconciling_runner(found: int | None):
+    """The create's response is lost (exit 1); the reconciling title lookup then
+    finds issue ``found`` (the pre-create duplicate check found nothing)."""
+    inner = _scan_runner([])
+    lookups = []
+
+    def run(argv):
+        joined = " ".join(argv)
+        if "issue create" in joined:
+            return _proc(returncode=1, stderr="connection reset")
+        if "gh api" in joined and "/issues?" in joined:
+            lookups.append(1)
+            if len(lookups) > 1 and found is not None:
+                return _proc(json.dumps({"number": found, "title": "A real title"}) + "\n")
+        return inner(argv)
+
+    return run
+
+
+def test_evidence_a_reconciled_filing_promotes_with_the_issue_url(tmp_path, capsys, monkeypatch):
+    """A reconciled create returns display text (`Org/Repo#77 (reconciled: ...)`),
+    never stored as the link: the follow-up gets issue 77's URL."""
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, url, timeout: seen.append((fid, url)) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _reconciling_runner(77)) == 0
+    assert seen == [(_TABLED, "https://github.com/Org/Repo/issues/77")]
+    assert "Org/Repo#77 (reconciled:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("posted", "url"),
+    [
+        ("https://github.com/Org/Repo/issues/5", "https://github.com/Org/Repo/issues/5"),
+        ("Org/Repo#77 (reconciled: gh exited 1, but the issue EXISTS)",
+         "https://github.com/Org/Repo/issues/77"),
+        ("Other/Repo#77 (reconciled: x)", None),
+        ("Org/Repo#77", None),
+        ("created, see the tracker", None),
+    ],
+)
+def test_evidence_only_an_issue_url_is_ever_promoted(posted, url, capsys, monkeypatch):
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, u, timeout: seen.append(u) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    fti._promote_tabled(body, posted, "Org/Repo", validation=False)
+    assert seen == ([url] if url else [])
+    if url is None:
+        err = capsys.readouterr().err
+        assert "not completed, because the filing returned no issue URL" in err
+        assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in err

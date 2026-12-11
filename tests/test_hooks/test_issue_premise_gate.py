@@ -62,6 +62,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
 
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
+
 ## Premise checks
 1. n/a — no outside behaviour.
 2. Searched scripts/ for x; nothing.
@@ -80,6 +84,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
 
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
+
 ## Premise checks
 1. n/a — no outside behaviour.
 2.
@@ -97,6 +105,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
+
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
 
 ## Verification
 1. Reproduced on a fresh main.
@@ -118,6 +130,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
 
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
+
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
 2. Intended: it passes. Stated: docs/x.md:40
@@ -129,9 +145,15 @@ NEW_PARTIAL = NEW_PROBLEM.replace(" Wrong fix: pinning the base to HEAD.", "")
 
 
 def _bug_form_body() -> str:
+    """A bug-form body as a session would file it: the form's headings, then the
+    Evidence section every agent filing carries (a defect, so with its Cause)."""
     headings = gate._bug_form_headings()
     filler = "some text that a reporter wrote about what they saw " * 2
-    return "\n\n".join(f"{h}\n\n{filler}" for h in headings) + "\n"
+    return (
+        "\n\n".join(f"{h}\n\n{filler}" for h in headings)
+        + "\n\n### Evidence\n\nSeen in operation: a real session on main\n"
+        "Cause: suspected, 60%: falsified if a fresh main does not reproduce it\n"
+    )
 
 
 # -- harness -----------------------------------------------------------------
@@ -434,6 +456,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
+
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
 
 ## Premise checks
 1. Observed: the guard reports a merged migration as deleted (main at abc123); not a stale tree.
@@ -905,6 +931,39 @@ def test_19b_a_hostile_body_is_answered_within_the_limit(monkeypatch, capsys, tm
         assert err == "" and "did not run" in out
     else:
         assert code == 2 and "no `## Premise checks` section" in err and out == ""
+
+
+def test_19b_a_timeout_swallowed_once_still_ends_the_parse(monkeypatch, capsys):
+    """CI, 2026-12-10: the alarm landed in a GC weakref callback, where Python
+    reports the raise as "Exception ignored" and drops it, and the hostile body
+    then took 2.1 s. One swallowed alarm must not lose the limit: the timer
+    repeats until it is cancelled."""
+    import signal
+
+    monkeypatch.setattr(hook, "_PARSE_LIMIT_S", 0.2)
+    hook._load()
+    swallowed = []
+
+    def slow(issue):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                while time.monotonic() < deadline:
+                    pass
+            except hook._ParseTimeout:
+                if swallowed:
+                    raise
+                swallowed.append(1)  # as an unraisable in a weakref callback
+        return None
+
+    monkeypatch.setattr(hook.pg, "owed_message", slow)
+    started = time.monotonic()
+    code, out, err = _call(monkeypatch, capsys, _create(_b(MISSING)))
+    elapsed = time.monotonic() - started
+    assert swallowed == [1]
+    assert elapsed < 2, elapsed
+    assert (code, err) == (0, "") and "did not run" in out
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
 
 
 def test_19c_a_normal_body_is_judged_under_the_limit_and_the_timer_is_cancelled(
@@ -1546,6 +1605,24 @@ def test_labels_a_bug_form_body_supplies_the_kind(monkeypatch, capsys, tmp_path)
     assert _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))[0] == 0
 
 
+def test_evidence_a_bug_form_body_that_supplies_the_kind_owes_the_cause(
+    monkeypatch, capsys, tmp_path
+):
+    """The labels rule accepts a bug-form body as `kind:defect`, which the server
+    then assigns, so the Evidence rule must treat it as a defect too."""
+    body = _bug_form_body().replace(
+        "Cause: suspected, 60%: falsified if a fresh main does not reproduce it\n", ""
+    )
+    assert "Cause:" not in body and "Verification" not in body
+    f = _file(tmp_path, body)
+    rest = "-l area:memory -l source:session -l priority:normal"
+    code, _, err = _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))
+    assert code == 2 and "needs a `Cause:` line" in err
+    # A kind the author chose is not overridden by the form: no defect, no Cause owed.
+    rest = "-l kind:gap -l area:memory -l source:session -l priority:normal"
+    assert _call(monkeypatch, capsys, _create(rest, "-F", str(f), labels=()))[0] == 0
+
+
 def test_labels_are_judged_when_the_body_cannot_be_read(monkeypatch, capsys):
     cmd = _create('-b "$BODY"', labels=())
     code, _, err = _call(monkeypatch, capsys, cmd)
@@ -1635,3 +1712,102 @@ def test_labels_a_value_gh_reads_differently_passes_unread(monkeypatch, capsys, 
     passes the create unread and the server flag is the backstop."""
     cmd = _create("-l", shlex.quote(value), _b(NEW_PROBLEM), labels=())
     assert _call(monkeypatch, capsys, cmd)[0] == 0
+
+
+# -- the Evidence section and Cause line (#5345; spec R-40 to R-43) -------------
+
+_NO_EVIDENCE = NEW_PROBLEM.replace(
+    NEW_PROBLEM[NEW_PROBLEM.index("## Evidence") : NEW_PROBLEM.index("## Premise checks")], ""
+)
+
+
+def _filed(tmp_path, body: str) -> str:
+    """``-F <file>``: an inline ``-b`` value holding a backtick is left unread."""
+    return "-F " + shlex.quote(str(_file(tmp_path, body)))
+
+
+def _with_evidence(*lines: str) -> str:
+    return _NO_EVIDENCE.replace(
+        "## Premise checks", "## Evidence\n" + "\n".join(lines) + "\n\n## Premise checks"
+    )
+
+
+def test_evidence_a_complete_body_without_it_is_blocked(monkeypatch, capsys, tmp_path):
+    code, out, err = _call(monkeypatch, capsys, _create(_filed(tmp_path, _NO_EVIDENCE)))
+    assert code == 2 and out == ""
+    assert "BLOCKED (issue evidence)" in err and "no `## Evidence` section" in err
+    assert "BLOCKED (issue premise check)" not in err  # nothing else is owed
+
+
+def test_evidence_seen_no_alone_prints_the_tabling_call(monkeypatch, capsys, tmp_path):
+    body = _with_evidence("Seen in operation: no")
+    code, _, err = _call(monkeypatch, capsys, _create(_filed(tmp_path, body)))
+    assert code == 2 and "below the filing bar" in err
+    assert 'follow_up_create(' in err and 'work_state="deferred_cold"' in err and "dedup_key=" in err
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("Seen in operation: a CI run on main",),
+        ("Seen in operation: no", "Reachable because: every heredoc-body filing reaches it"),
+        ("Seen in operation: no", "Exempt: owner"),
+        ("Seen in operation: no", "Exempt: security"),
+    ],
+)
+def test_evidence_each_valid_form_passes(monkeypatch, capsys, tmp_path, lines):
+    body = _with_evidence(*lines)
+    assert _call(monkeypatch, capsys, _create(_filed(tmp_path, body)))[0] == 0
+
+
+@pytest.mark.parametrize("labels", [["kind:defect"], ["bug"], ["Bug"]])
+def test_evidence_a_defect_label_owes_a_cause_line(monkeypatch, capsys, tmp_path, labels):
+    body = _with_evidence("Seen in operation: a CI run on main")
+    rest = ["area:memory", "source:session", "priority:normal"]
+    labelled = rest + labels + ([] if "kind:defect" in labels else ["kind:defect"])
+    code, _, err = _call(monkeypatch, capsys, _create(_filed(tmp_path, body), labels=labelled))
+    assert code == 2 and "needs a `Cause:` line" in err
+    fixed = _with_evidence("Seen in operation: a CI run on main", "Cause: confirmed: the log shows it")
+    assert _call(
+        monkeypatch, capsys, _create(_filed(tmp_path, fixed), labels=labelled)
+    )[0] == 0
+
+
+def test_evidence_a_dispatched_session_exits_early(monkeypatch, capsys, tmp_path):
+    command = _create(_filed(tmp_path, _NO_EVIDENCE))
+    assert _call(monkeypatch, capsys, command, dispatched=True)[0] == 0
+    assert _call(monkeypatch, capsys, command)[0] == 2  # the control: it blocks in the foreground
+
+
+def test_evidence_an_unread_body_is_not_judged_for_it(monkeypatch, capsys):
+    """A body the hook cannot read passes this rule unread (the post-filing hook's
+    advisory is the backstop); only the labels are judged."""
+    code, _, err = _call(monkeypatch, capsys, _create("--body-file", "/nonexistent/x.md"))
+    assert "BLOCKED (issue evidence)" not in err
+
+
+@pytest.mark.parametrize(
+    "body", ["missing", "partial", "complete", "no_evidence", "below_bar", "bugform"]
+)
+def test_evidence_the_hook_blocks_when_the_server_labels_or_the_rule_finds_a_problem(
+    monkeypatch, capsys, tmp_path, body
+):
+    """Parity, restated for the Evidence rule, which only the hook applies: the hook
+    refuses exactly when the server would label the issue OR ``issue_evidence``
+    finds a problem."""
+    text = {
+        "missing": MISSING,
+        "partial": NEW_PARTIAL,
+        "complete": NEW_PROBLEM,
+        "no_evidence": _NO_EVIDENCE,
+        "below_bar": _with_evidence("Seen in operation: no"),
+        "bugform": _bug_form_body(),
+    }[body]
+    issue = {"number": 1, "body": text, "labels": [], "created_at": "2999-01-01T00:00:00Z"}
+    plan = gate.decide({"action": "opened", "issue": issue})
+    labelled = {"premises-missing", gate.SUMMARY_LABEL, gate.SECTIONS_LABEL} & set(plan.add)
+    hook._load()
+    rule = bool(hook.issue_evidence.problems(text))
+    code, _, err = _call(monkeypatch, capsys, _create(_filed(tmp_path, text)))
+    assert (code == 2) == (bool(labelled) or rule), (body, plan.add, rule, err)
+    assert ("BLOCKED (issue evidence)" in err) == rule

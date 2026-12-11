@@ -96,6 +96,41 @@ def test_denied_role_operations(role, command):
         check(role, command)
 
 
+# The filer completes a tabled follow-up in the live database unless the filing
+# carries --validation-pr, which the filer itself treats as optional: the role
+# requires it, so a validator filing never writes the ledger (#5444).
+_FILE = '--title-file t.md --body-file b.md --kind kind:gap --area area:other --priority priority:normal'
+
+
+@pytest.mark.parametrize('command', [
+    f'python3 scripts/file_tracker_issue.py {_FILE} --source source:session --difficulty x',
+    f'.venv/bin/python scripts/file_tracker_issue.py {_FILE} --source=source:session',
+    f'scripts/file_tracker_issue.py {_FILE}',
+    f'bash -c "python3 scripts/file_tracker_issue.py {_FILE}"',
+    f'PYTHONPATH=scripts python3 -m file_tracker_issue {_FILE}',
+    f'python3 -m scripts.file_tracker_issue {_FILE}',
+    f'python3 -I -E -m scripts.file_tracker_issue {_FILE}',
+    f'python3 -mscripts.file_tracker_issue {_FILE}',
+    f'python3 -m runpy scripts.file_tracker_issue {_FILE}',
+    f'PYTHONPATH=scripts python3 -m runpy file_tracker_issue {_FILE}',
+    f'python3 scripts/file_tracker_issue.py {_FILE} --validation-p 1 --validation-client codex',
+])
+def test_a_filing_without_validator_attribution_is_denied(role, command):
+    with pytest.raises(role[0].Refused, match='--validation-pr'):
+        check(role, command)
+
+
+@pytest.mark.parametrize('command', [
+    f'python3 scripts/file_tracker_issue.py {_FILE} --validation-pr 7 --validation-client codex',
+    f'python3 scripts/file_tracker_issue.py {_FILE} --validation-pr=7 --validation-client=codex',
+    'python3 scripts/file_tracker_issue.py --comment-on 7 --body-file b.md',
+    f'python3 -m scripts.file_tracker_issue {_FILE} --validation-pr 7 --validation-client codex',
+    'python3 -m runpy scripts.file_tracker_issue --comment-on 7 --body-file b.md',
+])
+def test_an_attributed_filing_or_a_comment_stays_allowed(role, command):
+    check(role, command)
+
+
 # A refused program carried by a launcher the shared parser opens (#2997): the
 # payload is a segment of its own, so the role checks classify it. Each of these
 # was ALLOWED before (measured on main); the flock hold build-session prescribes
