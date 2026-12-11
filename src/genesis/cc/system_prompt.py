@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from genesis.db.crud import cognitive_state
+from genesis.identity.learned_read import learned_text
 from genesis.identity.paths import read_identity
 
 #: First part of an assembled prompt when model/effort/session are given.
@@ -56,6 +57,12 @@ class SystemPromptAssembler:
         steering = self._read("STEERING.md")
         if steering:
             parts.append(steering)
+
+        # Rules learned from the owner's corrections, after the owner's own:
+        # empty unless the learned_rules lever is live.
+        learned = learned_text("global")
+        if learned:
+            parts.append(learned.strip())
 
         # Layer 2: Protected paths awareness for relay sessions
         protection_block = self._build_protection_block()

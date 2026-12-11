@@ -37,6 +37,7 @@ from genesis.cc.reflection_bridge._prompts import (
 from genesis.cc.reflection_bridge.reflection_models_config import effort_for_depth, model_for_depth
 from genesis.cc.types import CCInvocation, CCModel, EffortLevel, SessionType, background_session_dir
 from genesis.db.crud import cc_sessions as cc_sessions_crud
+from genesis.identity.learned_read import learned_text
 from genesis.identity.paths import read_identity
 from genesis.observability.call_site_recorder import record_last_run
 from genesis.observability.session_context import set_session_id as _set_obs_session
@@ -940,12 +941,16 @@ class CCReflectionBridge:
         return depth_prompt
 
     def _load_identity_block(self) -> str:
-        """Load SOUL.md + USER.md + STEERING.md from identity directory."""
+        """Load SOUL.md + USER.md + STEERING.md from identity directory, then the
+        rules learned from the owner's corrections (empty unless the lever is live)."""
         parts: list[str] = []
         for fname in ("SOUL.md", "USER.md", "STEERING.md"):
             content = (read_identity(fname, self._prompt_dir) or "").strip()
             if content:
                 parts.append(content)
+        learned = learned_text("global").strip()
+        if learned:
+            parts.append(learned)
         return "\n\n".join(parts)
 
     def _load_prompt_file(self, filename: str) -> str:

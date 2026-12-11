@@ -4723,7 +4723,15 @@ verified: 242ea4a32 2026-11-30
   oldest that do not fit left out of the file with a count notice. The store
   refuses rule text that looks like file structure or a `[x; y; z]` entry.
   `learned_text(scope)` (`identity/learned_read.py`, no database imports)
-  returns the file only in `live`; nothing calls it yet.
+  returns the file only in `live`, and only a file the renderer could have
+  written (its header first, within the 3,000-unit budget), and never raises.
+  Every `SystemPromptAssembler` user (Genesis chat over channels, the
+  terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
+  (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
+  the global rules right after STEERING. Chat gets them in new conversations
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). The session-start hook and dispatched sessions do not read
+  them yet. Do not switch the lever to `live` before consolidation and the
+  undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus

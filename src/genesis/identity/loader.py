@@ -13,6 +13,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
+from genesis.identity.learned_read import learned_text
 from genesis.identity.paths import SEPARATOR, STRUCTURE_LINE, read_identity, sources, split_blocks
 
 logger = logging.getLogger(__name__)
@@ -171,7 +172,12 @@ class IdentityLoader:
         return [b.strip() for b in split_blocks(text)[1:] if b.strip()]
 
     def identity_block(self) -> str:
-        """Full identity context: SOUL + USER + STEERING."""
+        """Full identity context: SOUL + USER + STEERING, then the rules learned
+        from the owner's corrections (empty unless the learned_rules lever is live).
+
+        The learned file lives outside the identity directory, so it is read on
+        every call and never through this loader's cache.
+        """
         parts = []
         soul = self.soul()
         if soul:
@@ -182,6 +188,9 @@ class IdentityLoader:
         steering = self.steering()
         if steering:
             parts.append(steering)
+        learned = learned_text("global").strip()
+        if learned:
+            parts.append(learned)
         return "\n\n".join(parts)
 
     def write_user_md(
