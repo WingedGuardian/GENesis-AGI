@@ -32,7 +32,7 @@
 #   backend_verify_empty_directory <remote-dir>   succeeds only on a checked empty listing
 #   backend_mkdir_exclusive <remote-dir>    create the exact dir, fail on collision
 #   backend_get_probe <remote-file> <local-file>   0 transferred, 3 absent, 1 unknown
-#   backend_check_atomic_new <remote-dir>   0 create-only publish works, 4 unsupported, 1 unknown
+#   backend_check_atomic_new <remote-dir> <scratch>   0 create-only publish works, 4 unsupported, 1 unknown
 #   backend_put_atomic_new <local-file> <remote-file> <scratch>   verify stage, publish without replacement
 #   backend_exists <remote-path>             exit 0 if present, else 1
 #   backend_delete <remote-path-or-dir>      recursive delete
@@ -524,11 +524,68 @@ sys.exit(4 if ctypes.get_errno() in UNSUPPORTED else 1)
 PY
 }
 
+# SMB has no capability query, so ask the server: put two fresh files, rename
+# one onto the other without -f, and read both back. Only smbclient's collision
+# diagnostic with both files intact proves refusal; 4 when the server replaced
+# the target, 1 for any other outcome. The names are random and proved absent
+# first, so the cleanup deletes only what the probe wrote. A result of 1 after
+# the probe files were written says why on stderr. smbclient runs with -d 0 and
+# reads its credentials from a file, so what it prints is a status and paths.
+_smb_check_atomic_new() (
+    local relative="$1" scratch="$2" nonce work a b name output="" rename_rc=0 renamed="" probe_rc result=1
+    [ -n "$scratch" ] && _smb_paths_ok "$scratch" || return 1
+    nonce=$(LC_ALL=C od -An -N16 -tx1 /dev/urandom) || return 1
+    nonce=${nonce// /}
+    [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
+    a=".partial-$nonce-probe-a" b=".partial-$nonce-probe-b"
+    work=$(mktemp -d -p "$scratch" .backend-atomic-probe.XXXXXXXXXX) || return 1
+    trap 'rm -f -- "$work/a" "$work/b" "$work/readback"; rmdir -- "$work"' EXIT
+    printf 'create-only probe A %s\n' "$nonce" >"$work/a" &&
+        printf 'create-only probe B %s\n' "$nonce" >"$work/b" || return 1
+    for name in "$a" "$b"; do
+        probe_rc=0
+        backend_get_probe "$relative/$name" "$work/readback" || probe_rc=$?
+        [ "$probe_rc" -eq 3 ] || return 1
+    done
+    if _smb_silent_success "$relative" "put \"$work/a\" \"$a\"" &&
+        _smb_silent_success "$relative" "put \"$work/b\" \"$b\""; then
+        output=$(_smb_checked_command "$relative" "rename \"$a\" \"$b\"") || rename_rc=$?
+        renamed=yes
+        if backend_get_probe "$relative/$b" "$work/readback"; then
+            if cmp -s -- "$work/a" "$work/readback"; then
+                result=4
+            elif cmp -s -- "$work/b" "$work/readback" && [ "$rename_rc" -le 1 ] &&
+                [[ "$output" =~ ^NT_STATUS_OBJECT_NAME_COLLISION\ renaming\ files\  ]] &&
+                backend_get_probe "$relative/$a" "$work/readback" &&
+                cmp -s -- "$work/a" "$work/readback"; then
+                result=0
+            fi
+        fi
+    fi
+    if [ "$result" -eq 1 ] && [ -n "$renamed" ]; then
+        output=${output//$'\r'/}
+        output=${output//$'\n'/ | }
+        printf 'backend: smb rename probe (exit %s): %s\n' "$rename_rc" "${output:-<no rename output>}" >&2
+    elif [ "$result" -eq 1 ]; then
+        printf 'backend: smb rename probe: not reached, a probe upload to %s failed\n' "$relative" >&2
+    fi
+    for name in "$a" "$b"; do
+        # After a replacing or failed rename a probe name can be absent, so a
+        # failed delete is reported only when it is what turns 0 into 1.
+        _smb_silent_success "$relative" "del \"$name\"" || [ "$result" -ne 0 ] || {
+            printf 'backend: smb rename probe: could not confirm the deletion of %s/%s\n' "$relative" "$name" >&2
+            result=1
+        }
+    done
+    return "$result"
+)
+
 # Prove create-only publication works in <remote-dir> before a caller reserves
 # anything there: 0 it works, 4 the destination supports neither primitive,
-# 1 it could not be established. The local probe leaves no entry behind.
+# 1 it could not be established. The SMB probe keeps its local files in the
+# caller-owned <scratch> directory. Neither probe leaves an entry behind.
 backend_check_atomic_new() {
-    local relative="$1" stage rc=0
+    local relative="$1" scratch="${2:-}" stage rc=0
     _backend_generated_path_ok "$relative" || return 1
     case "$_BACKEND" in
         local)
@@ -538,8 +595,7 @@ backend_check_atomic_new() {
             _t_ctl rm -f -- "$stage" "$stage.probe" || { [ "$rc" -ne 0 ] || rc=1; }
             return "$rc"
             ;;
-        # smbclient's rename without -f asks the server not to replace.
-        smb) return 0 ;;
+        smb) _smb_check_atomic_new "$relative" "$scratch" ;;
         *) return 1 ;;
     esac
 }

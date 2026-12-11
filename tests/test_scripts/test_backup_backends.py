@@ -436,26 +436,41 @@ _SMB_ATOMIC_STUB = textwrap.dedent(r"""
         source = share / names[0]
         if source.exists():
             Path(names[1]).write_bytes(source.read_bytes())
-        elif mode == "stage-collision":
+        elif mode == "stage-collision" or (mode == "probe-exists" and names[0].endswith("-probe-a")):
             source.write_bytes(b"existing stage")
             Path(names[1]).write_bytes(source.read_bytes())
         else:
             remote = "\\" + str(source.relative_to(root)).replace("/", "\\")
             print(f"NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file {remote}")
     elif op == "put":
+        if mode == "put-denied":
+            print(f"NT_STATUS_ACCESS_DENIED opening remote file \\Genesis\\host\\{names[1]}")
+            sys.exit(1)
         data = Path(names[0]).read_bytes()
         (share / names[1]).write_bytes(data if mode != "corrupt" else b"x" * len(data))
     elif op == "rename":
         assert len(names) == 2
         source, target = (share / name for name in names)
-        if target.exists():
-            print("NT_STATUS_OBJECT_NAME_COLLISION renaming files")
+        if mode == "rename-denied":
+            print(f"NT_STATUS_ACCESS_DENIED renaming files \\Genesis\\host\\{names[0]} -> \\Genesis\\host\\{names[1]} ")
+        elif target.exists() and mode != "replace":
+            # smbclient 4.x: "%s renaming files %s -> %s \\n".
+            print(f"NT_STATUS_OBJECT_NAME_COLLISION renaming files \\Genesis\\host\\{names[0]} -> \\Genesis\\host\\{names[1]} ")
+            if mode == "collision-alters-target":
+                target.write_bytes(b"altered by the server")
+            if mode == "collision-exit-2":
+                sys.exit(2)
         else:
             source.rename(target)
             if mode == "uncertain-rename":
                 print("NT_STATUS_CONNECTION_DISCONNECTED renaming files")
     elif op == "del":
-        (share / names[0]).unlink(missing_ok=True)
+        if mode == "del-fails":
+            print(f"NT_STATUS_ACCESS_DENIED deleting remote file \\Genesis\\host\\{names[0]}")
+        elif (share / names[0]).is_file():
+            (share / names[0]).unlink()
+        else:
+            print(f"NT_STATUS_NO_SUCH_FILE listing \\Genesis\\host\\{names[0]}")
     else:
         sys.exit(2)
 """).lstrip()
@@ -506,6 +521,77 @@ def test_smb_atomic_new_preserves_existing_and_uncertain_targets(
         assert [stage.read_bytes() for stage in stages] == [b"existing stage"]
     else:
         assert not stages
+
+
+# The SMB capability check asks the server: two fresh probe files, a rename of
+# one onto the other without -f, then both read back. Only the collision
+# diagnostic with both files intact counts as refusal. `left` is the probe
+# files the share still holds (by content prefix); `diagnostic` the stderr line
+# a result of 1 explains itself with (None: no probe line at all).
+_CHECKED = ["get", "get", "put", "put", "rename", "get"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "operations", "left", "diagnostic"),
+    [
+        ("refuse", 0, [*_CHECKED, "get", "del", "del"], [], None),
+        ("replace", 4, [*_CHECKED, "del", "del"], [], None),
+        ("put-denied", 1, ["get", "get", "put", "del", "del"], [],
+         "backend: smb rename probe: not reached, a probe upload to Genesis/host failed"),
+        ("rename-denied", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 0): NT_STATUS_ACCESS_DENIED renaming files \\Genesis\\host\\.partial-"),
+        # A refusal is proved, but the probe files could not be removed.
+        ("del-fails", 1, [*_CHECKED, "get", "del", "del"],
+         [b"create-only probe A ", b"create-only probe B "],
+         "backend: smb rename probe: could not confirm the deletion of Genesis/host/.partial-"),
+        # Something already holds a probe name: nothing is written over it.
+        ("probe-exists", 1, ["get"], [b"existing stage"], None),
+        ("collision-exit-2", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 2): NT_STATUS_OBJECT_NAME_COLLISION renaming files "),
+        ("collision-alters-target", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 0): NT_STATUS_OBJECT_NAME_COLLISION renaming files "),
+    ],
+)
+def test_smb_check_atomic_new_proves_refusal_on_the_server(
+    tmp_path, mode, expected, operations, left, diagnostic,
+):
+    root = tmp_path / "offsite"
+    parent = root / "Genesis/host"
+    scratch = tmp_path / "scratch"
+    log = tmp_path / "smb.log"
+    parent.mkdir(parents=True)
+    scratch.mkdir()
+    (parent / "record.gpg").write_bytes(b"existing")
+    _make_stub(tmp_path / "smbclient", _SMB_ATOMIC_STUB)
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "smb",
+        "GENESIS_BACKUP_NAS": "//nas/share",
+        "SCRATCH": str(scratch),
+        "SMB_ROOT": str(root),
+        "SMB_LOG": str(log),
+        "SMB_MODE": mode,
+    }
+    proc = _run_bash(textwrap.dedent("""
+        backend_init
+        trap backend_cleanup EXIT
+        rc=0; backend_check_atomic_new Genesis/host "$SCRATCH" || rc=$?; echo "CHECK=$rc"
+        rc=0; backend_check_atomic_new Genesis/host || rc=$?; echo "UNSCRATCHED=$rc"
+    """), env, extra_path=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == [f"CHECK={expected}", "UNSCRATCHED=1"]
+    assert [line.split()[1] for line in log.read_text().splitlines()] == operations
+    probes = sorted(parent.glob(".partial-*-probe-*"))
+    assert sorted(p.name for p in parent.iterdir()) == sorted(["record.gpg", *(p.name for p in probes)])
+    assert len(probes) == len(left)
+    for probe, prefix in zip(probes, left, strict=True):
+        assert probe.read_bytes().startswith(prefix)
+    assert (parent / "record.gpg").read_bytes() == b"existing"
+    assert list(scratch.iterdir()) == []
+    probe_lines = [line for line in proc.stderr.splitlines() if line.startswith("backend: smb rename probe")]
+    if diagnostic is None:
+        assert probe_lines == []
+    else:
+        assert any(line.startswith(diagnostic) for line in probe_lines), proc.stderr
 
 
 def test_smb_command_shapes_and_list_parsing(tmp_path):

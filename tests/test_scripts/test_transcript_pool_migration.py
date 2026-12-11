@@ -303,6 +303,93 @@ def test_commission_publishes_on_a_destination_without_hard_links(migration, tmp
     assert (family / "active.json.gpg").read_bytes() == locator_before
 
 
+# A minimal SMB server behind a fake smbclient, speaking the diagnostics the
+# backend classifies. FIXTURE_SMB_REPLACES makes rename overwrite its target.
+_SMB_SERVER = r'''#!/usr/bin/env python3
+import os
+import shlex
+import sys
+from pathlib import Path
+
+args = sys.argv
+root = Path(os.environ["FIXTURE_SMB_ROOT"])
+here = root / (args[args.index("-D") + 1] if "-D" in args else "")
+op, *names = shlex.split(args[args.index("-c") + 1])
+
+
+def smb(path):
+    return "\\" + str(path.relative_to(root)).replace("/", "\\")
+
+
+if not here.is_dir():
+    print(f"cd {smb(here)}: NT_STATUS_OBJECT_PATH_NOT_FOUND")
+    sys.exit(1)
+if op == "pwd":
+    print(f"Current directory is \\\\nas\\share{smb(here)}\\")
+elif op == "mkdir":
+    if (here / names[0]).exists():
+        print(f"NT_STATUS_OBJECT_NAME_COLLISION making remote directory {smb(here / names[0])}")
+    else:
+        (here / names[0]).mkdir()
+elif op == "ls":
+    for entry in sorted(here.iterdir()):
+        kind = "D" if entry.is_dir() else "A"
+        print(f"  {entry.name}  {kind}  0  Sat Dec  5 11:08:15 2026")
+    print("\n\t\t65211 blocks of size 4096. 12345 blocks available")
+elif op == "get":
+    if (here / names[0]).is_file():
+        Path(names[1]).write_bytes((here / names[0]).read_bytes())
+    else:
+        print(f"NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file {smb(here / names[0])}")
+elif op == "put":
+    (here / names[1]).write_bytes(Path(names[0]).read_bytes())
+elif op == "rename":
+    source, target = here / names[0], here / names[1]
+    if target.exists() and not os.environ.get("FIXTURE_SMB_REPLACES"):
+        print(f"NT_STATUS_OBJECT_NAME_COLLISION renaming files {smb(source)} -> {smb(target)} ")
+    else:
+        source.rename(target)
+elif op == "del":
+    if (here / names[0]).is_file():
+        (here / names[0]).unlink()
+    else:
+        print(f"NT_STATUS_NO_SUCH_FILE listing {smb(here / names[0])}")
+else:
+    sys.exit(2)
+'''
+
+
+@pytest.mark.parametrize("replaces", [False, True])
+def test_smb_commission_proves_rename_refusal_before_reserving(migration, tmp_path, replaces):
+    command, target, _, _ = migration
+    server = tmp_path / "smb-server"
+    server.mkdir()
+    (server / "smbclient").write_text(_SMB_SERVER)
+    (server / "smbclient").chmod(0o700)
+    env = {
+        "PATH": f"{server}:{os.environ['PATH']}", "GENESIS_BACKUP_TIER2_BACKEND": "smb",
+        "GENESIS_BACKUP_NAS": "//nas/share", "FIXTURE_SMB_ROOT": str(target),
+    }
+    if replaces:
+        env["FIXTURE_SMB_REPLACES"] = "1"
+    family = target / "Genesis/unit-host/transcript-verified"
+    result = command("commission", **env)
+    if replaces:
+        assert result.returncode == 1
+        assert (
+            "the smb server replaced an existing file on rename without the replace flag, "
+            "so records cannot be published without overwriting"
+        ) in result.stderr
+        assert "hard link" not in result.stderr
+        assert list(family.iterdir()) == []
+        assert command("status", **env).returncode == 3
+    else:
+        assert result.returncode == 0, result.stderr
+        generation = result.stdout.strip()
+        assert sorted(path.name for path in family.iterdir()) == sorted((generation, "active.json.gpg"))
+        assert command("status", **env).stdout.strip() == generation
+
+
 def test_destination_without_create_only_publication_refuses_before_reserving(migration, tmp_path):
     command, target, _, _ = migration
     env = _without_hard_links(tmp_path / "no-links", rename_noreplace=False)

@@ -159,10 +159,15 @@ migrate() {
     # Prove create-only publication before reserving a generation, so an
     # unsupported destination leaves nothing that every retry would repeat.
     local capability=0
-    backend_check_atomic_new "$_family" || capability=$?
+    backend_check_atomic_new "$_family" "$_work" || capability=$?
     case "$capability" in
         0) ;;
-        4) fail "the $(backend_name) backup destination supports neither hard links nor rename without replacement, so records cannot be published without overwriting" ;;
+        4)
+            if [ "$(backend_name)" = smb ]; then
+                fail "the smb server replaced an existing file on rename without the replace flag, so records cannot be published without overwriting"
+            fi
+            fail "the $(backend_name) backup destination supports neither hard links nor rename without replacement, so records cannot be published without overwriting"
+            ;;
         *) fail "create-only publication could not be verified on the $(backend_name) backup destination" ;;
     esac
     directory="$_family/$generation"

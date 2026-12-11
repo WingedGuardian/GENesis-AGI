@@ -122,8 +122,12 @@ mounted shares), with a rename that refuses to replace an existing name
 (`renameat2` with `RENAME_NOREPLACE`, Linux local filesystems). Before it
 reserves a generation, commissioning tries this on the destination and stops
 with an error naming the backend when neither works, leaving no generation
-behind. The SMB backend uses the server's rename, which fails rather than
-replace an existing file.
+behind. The SMB backend publishes with the server's rename without the
+replace flag. Before it reserves a generation, commissioning proves that the
+server refuses such a rename onto an existing file: it writes two temporary
+probe files, renames one onto the other, reads both back and deletes them. It
+stops with an error naming the backend when the server replaced the file, and
+also when the refusal could not be confirmed.
 
 ## Historical snapshot retention
 
