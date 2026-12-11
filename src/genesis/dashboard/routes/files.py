@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import stat
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -71,22 +70,35 @@ def _sanitize_filename(name: str) -> str:
     return name or "unnamed"
 
 
-def _deduplicate_filename(directory_fd: int, name: str) -> str:
+def _deduplicate_filename(directory: str, name: str) -> str:
     """If *name* already exists in *directory*, append -1, -2, etc."""
-    if not _directory_entry_exists(directory_fd, name):
+    if not _directory_entry_exists(directory, name):
         return name
     stem = Path(name).stem
     suffix = Path(name).suffix
     counter = 1
-    while _directory_entry_exists(directory_fd, f"{stem}-{counter}{suffix}"):
+    while _directory_entry_exists(directory, f"{stem}-{counter}{suffix}"):
         counter += 1
     return f"{stem}-{counter}{suffix}"
 
 
-def _directory_entry_exists(directory_fd: int, filename: str) -> bool:
-    """Test occupancy in the open upload directory, including dangling links."""
+def _directory_entry_exists(directory: str, filename: str) -> bool:
+    """Test occupancy of *filename* in the upload *directory*, including dangling links.
+
+    The candidate is normalised and proven to lie inside the uploads root, and
+    directly inside *directory*, BEFORE it reaches the filesystem; anything else
+    raises ``PermissionError``, which the upload route reports as a 400
+    "Could not save file" with nothing written.
+    ``lstat`` needs only search permission on the directory, so a write-and-search
+    only uploads directory still deduplicates.
+    """
+    candidate = os.path.normpath(os.path.join(directory, filename))
+    if not candidate.startswith(os.path.realpath(_UPLOAD_DIR).rstrip(os.sep) + os.sep):
+        raise PermissionError("upload name leaves the uploads directory")
+    if os.path.dirname(candidate) != directory:
+        raise PermissionError("upload name is not a plain file name")
     try:
-        os.stat(os.path.basename(filename), dir_fd=directory_fd, follow_symlinks=False)
+        os.lstat(candidate)
     except FileNotFoundError:
         return False
     return True
@@ -581,34 +593,110 @@ def _is_git_metadata(path: Path) -> bool:
     return any(part.lower() in {".git", ".gitattributes"} for part in path.parts)
 
 
-def _has_git_admin_layout(directory: Path) -> bool:
+def _entry_present(path: Path) -> bool:
+    """Does a directory entry exist at *path*, of any type, link or not?
+
+    Unlike ``os.path.lexists`` this does not read an inspection failure as
+    absence: only "no such entry" is False, and any other ``OSError`` propagates
+    so the caller refuses.
+    """
     try:
-        mode = (directory / "HEAD").lstat().st_mode
+        path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False
-    return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and (
-        (directory / "commondir").is_file()
-        or ((directory / "objects").is_dir() and (directory / "refs").is_dir())
+    return True
+
+
+def _has_git_admin_layout(directory: Path) -> bool:
+    """Does *directory* hold the entries Git requires of a Git directory?
+
+    HEAD, plus ``commondir`` or both ``objects`` and ``refs``, judged by PRESENCE
+    and never by type. Git checks ``objects`` and ``refs`` only with an access
+    test, so a link to a store elsewhere and an executable regular file both pass
+    it; a type check that follows links stopped seeing a real Git directory as
+    soon as its ``objects`` link dangled. The HEAD check in
+    :func:`_probe_git_admin_directory` decides the rest.
+    """
+    if not _entry_present(directory / "HEAD"):
+        return False
+    return _entry_present(directory / "commondir") or (
+        _entry_present(directory / "objects") and _entry_present(directory / "refs")
     )
 
 
-def _probe_git_admin_directory(directory: Path) -> bool:
-    from genesis.session_awareness.zero_drop_git import scrubbed_git_env
+#: A superset of what Git's own HEAD check (``validate_headref``) accepts:
+#: ``ref:``, any whitespace including newlines, then a name; or a 40-digit object
+#: id in either case, followed by anything (Git parses only the id, and a
+#: SHA-256 id begins with 40 hex digits too). MEASURED against
+#: ``git rev-parse --resolve-git-dir`` 2.43: an uppercase id, ``ref:\nrefs/...``,
+#: ``ref:refs/...`` and an id followed by other text are all accepted.
+#: Broader than Git is the safe direction, since a match means "refuse".
+_GIT_HEAD_SHAPE = re.compile(rb"\A(?:ref:\s*\S|[0-9a-fA-F]{40})")
 
+
+def _probe_git_admin_directory(directory: Path) -> bool:
+    """Is *directory*, which already has Git's administrative layout, live Git state?
+
+    FAILS CLOSED. Exactly one outcome clears a directory: its HEAD is a readable
+    regular file whose content is not a HEAD at all, i.e. an ordinary file that
+    happens to be called HEAD. An unreadable HEAD, a link, a non-regular file or
+    any HEAD-shaped content counts as Git state.
+
+    No Git process is consulted. An earlier revision asked
+    ``git rev-parse --resolve-git-dir`` and read its exit status as the answer,
+    but Git exits 128 both for "not a Git directory" and for "could not read
+    it", and so accepted writes to the ``config`` of a repository whose HEAD was
+    unreadable. With the HEAD reading as broad as Git's own check, a yes from
+    Git implies a HEAD-shaped HEAD, so Git could only ever add a shortcut, never
+    a different answer.
+    """
+    return not _is_readable_git_lookalike(directory)
+
+
+def _is_readable_git_lookalike(directory: Path) -> bool:
+    """Is *directory*'s HEAD a readable regular file that is plainly not a HEAD?
+
+    Opened without following a link and without blocking, so a link or a FIFO
+    swapped in after the layout check is refused rather than followed or waited on.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--resolve-git-dir", os.fspath(directory)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2, env=scrubbed_git_env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        # A directory with HEAD may carry live Git state when validation is unavailable.
-        return True
-    return result.returncode == 0
+        fd = os.open(directory / "HEAD", flags)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        content = os.read(fd, 256)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return _GIT_HEAD_SHAPE.match(content) is None
 
 
 def _inside_git_admin_directory(path: Path, resolved: Path) -> bool:
-    roots = tuple(_resolved_allowed_roots())
+    """Does *resolved* lie inside any Git administrative directory?
+
+    ONE QUESTION for the whole class: a path is Git metadata when some directory
+    containing it, judged by REAL path, is a Git directory. That covers a
+    ``.git`` directory, the separate directory a ``.git`` FILE or
+    ``--separate-git-dir`` points to, a linked worktree's and a submodule's
+    administrative directory, and a bare repository, whatever they are named and
+    whether or not anything still points at them. The layout pre-check asks
+    only that HEAD and ``commondir``, or HEAD, ``objects`` and ``refs``, EXIST
+    as entries of any type; Git requires at least that much, so a directory Git
+    would accept is never skipped, and a dangling ``objects`` link cannot hide
+    one either.
+
+    Every ancestor is judged, including those above the allowed root: a root
+    that lies inside a Git directory is all metadata. The candidates are the
+    ancestors of the REAL path, so a link anywhere along the way is judged by
+    where it lands, plus the real locations of the lexical path's ancestors, so
+    a link stored inside a Git directory is refused too.
+
+    Fails closed: an ancestor that cannot be inspected counts as metadata.
+    """
     directories = {resolved, *resolved.parents}
     if path != resolved:
         for directory in path.absolute().parents:
@@ -619,7 +707,6 @@ def _inside_git_admin_directory(path: Path, resolved: Path) -> bool:
         return any(
             _has_git_admin_layout(directory) and _probe_git_admin_directory(directory)
             for directory in directories
-            if any(directory.is_relative_to(root) for root in roots)
         )
     except OSError:
         return True
@@ -1071,11 +1158,7 @@ def file_upload():
     # 500 stack trace.
     try:
         resolved_dir.mkdir(parents=True, exist_ok=True)
-        directory_fd = os.open(resolved_dir, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY)
-        try:
-            safe_name = _deduplicate_filename(directory_fd, base_name)
-        finally:
-            os.close(directory_fd)
+        safe_name = _deduplicate_filename(os.fspath(resolved_dir), base_name)
         dest = resolved_dir / safe_name
         checked_dest, blocked = _sanitize_path(str(dest), mutation=True)
         if blocked is not None:
