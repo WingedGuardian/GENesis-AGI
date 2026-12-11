@@ -13,16 +13,22 @@ Directory structure:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from genesis.knowledge.file_sources import FileSourceError, open_verified_file
+from genesis.util.atomic import atomic_write_text
+
+if TYPE_CHECKING:
+    from genesis.knowledge.credential_retry import RetryReceipt
 
 logger = logging.getLogger(__name__)
 
@@ -44,32 +50,39 @@ class ManifestManager:
         self.sources_dir = self.root / "sources"
         self.originals_dir = self.root / "originals"
         self.manifest_path = self.root / "manifest.json"
-        self._manifest: dict[str, dict] | None = None
 
     def ensure_dirs(self) -> None:
         """Create directory structure on first use."""
         self.sources_dir.mkdir(parents=True, exist_ok=True)
         self.originals_dir.mkdir(parents=True, exist_ok=True)
 
-    def _load(self) -> dict[str, dict]:
-        if self._manifest is not None:
-            return self._manifest
-        if self.manifest_path.exists():
-            try:
-                self._manifest = json.loads(self.manifest_path.read_text())
-            except (json.JSONDecodeError, OSError):
-                logger.warning("Corrupt manifest.json — starting fresh")
-                self._manifest = {}
-        else:
-            self._manifest = {}
-        return self._manifest
+    def _load(self, *, strict: bool = False) -> dict[str, dict]:
+        try:
+            manifest = json.loads(self.manifest_path.read_text())
+            if not isinstance(manifest, dict):
+                raise ValueError("Knowledge manifest must be a JSON object")
+            return manifest
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError):
+            if strict:
+                raise
+            logger.warning("Corrupt manifest.json — cannot read sources")
+            return {}
 
-    def _save(self) -> None:
-        manifest = self._load()
+    @contextmanager
+    def _edit(self):
+        """Serialize brief edits and reread to preserve other processes' entries."""
         self.ensure_dirs()
-        tmp = self.manifest_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(manifest, indent=2, default=str))
-        tmp.replace(self.manifest_path)
+        fd = os.open(self.root / "manifest.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield self._load(strict=True)
+        finally:
+            os.close(fd)
+
+    def _save(self, manifest: dict) -> None:
+        atomic_write_text(self.manifest_path, json.dumps(manifest, indent=2, default=str))
 
     @staticmethod
     def source_hash(source: str) -> str:
@@ -78,9 +91,10 @@ class ManifestManager:
 
     def has_source(self, source: str) -> bool:
         """Check if a source has already been ingested."""
-        return self.source_hash(source) in self._load()
+        entry = self._load().get(self.source_hash(source))
+        return entry is not None and not entry.get("tombstoned")
 
-    def has_unchanged_source(self, source: str, content_hash: str) -> bool:
+    def has_unchanged_source(self, source: str, content_hash: str, *, ingest_options: str | None = None) -> bool:
         """True iff the source is already ingested AND its stored ``content_hash``
         matches (i.e. the content has NOT changed since the last ingest).
 
@@ -91,7 +105,19 @@ class ManifestManager:
         if entry is None:
             return False
         stored = entry.get("content_hash")
-        return stored is not None and stored == content_hash
+        return (
+            stored is not None and stored == content_hash and not entry.get("incomplete")
+            and (
+                entry.get("ingest_options") == ingest_options
+                or (not entry.get("retry_generation") and entry.get("ingest_options") is None)
+            )
+        )
+
+    def source_record(self, source: str, *, include_tombstone: bool = False) -> dict | None:
+        entry = self._load(strict=True).get(self.source_hash(source))
+        if entry is not None and entry.get("tombstoned") and not include_tombstone:
+            return None
+        return entry
 
     def save_extracted_text(self, source: str, text: str, source_type: str) -> Path:
         """Save extracted text to sources/ directory. Returns the file path."""
@@ -156,6 +182,9 @@ class ManifestManager:
         original_path: Path | None = None,
         unit_ids: list[str] | None = None,
         content_hash: str | None = None,
+        ingest_options: str | None = None,
+        incomplete: bool = False,
+        retry_generation: str | None = None,
     ) -> None:
         """Register a source in the manifest.
 
@@ -165,30 +194,76 @@ class ManifestManager:
         entries written before this existed carry no ``content_hash`` and read as
         *changed* the first time (re-distill once, then stabilize).
         """
-        manifest = self._load()
-        h = self.source_hash(source)
-        manifest[h] = {
+        with self._edit() as manifest:
+            manifest[self.source_hash(source)] = self._source_entry(
+                source, source_type, extracted_path, original_path, unit_ids or [], content_hash,
+                ingest_options, incomplete, retry_generation,
+            )
+            self._save(manifest)
+
+    @staticmethod
+    def _source_entry(
+        source, source_type, extracted_path, original_path, unit_ids, content_hash,
+        ingest_options, incomplete, retry_generation,
+    ) -> dict:
+        entry = {
             "source": source,
             "source_type": source_type,
             "extracted_path": str(extracted_path),
             "original_path": str(original_path) if original_path else None,
-            "unit_ids": unit_ids or [],
+            "unit_ids": unit_ids,
             "content_hash": content_hash,
             "ingested_at": datetime.now(UTC).isoformat(),
         }
-        self._save()
+        if ingest_options is not None:
+            entry["ingest_options"] = ingest_options
+        if incomplete:
+            entry["incomplete"] = True
+        if retry_generation is not None:
+            entry["retry_generation"] = retry_generation
+        return entry
+
+    def project_retry(self, receipt: RetryReceipt, unit_ids: list[str]) -> tuple[str | None, bool]:
+        """Reconcile a receipt against the same locked manifest snapshot."""
+        key = self.source_hash(receipt.source)
+        incomplete = bool(receipt.pending)
+        with self._edit() as manifest:
+            entry = manifest.get(key)
+            same = entry is not None and entry.get("retry_generation") == receipt.generation
+            if receipt.projected and not same:
+                raise RuntimeError("Knowledge manifest generation changed during retry")
+            tombstoned = same and entry.get("tombstoned")
+            if (tombstoned or receipt.unit_ids) and not unit_ids:
+                if not tombstoned:
+                    manifest[key] = {"retry_generation": receipt.generation, "tombstoned": True}
+                    self._save(manifest)
+                return None, True
+            if not same or entry.get("tombstoned"):
+                manifest[key] = entry = self._source_entry(
+                    receipt.source, receipt.source_type, receipt.extracted_path, receipt.original_path,
+                    unit_ids, receipt.content_hash, receipt.options, incomplete, receipt.generation,
+                )
+            else:
+                entry["unit_ids"] = unit_ids
+                entry["incomplete"] = incomplete
+            self._save(manifest)
+            return entry.get("pageindex_doc_id"), False
 
     def add_unit_ids(self, source: str, unit_ids: list[str]) -> None:
         """Append unit IDs to an existing source entry."""
-        manifest = self._load()
         h = self.source_hash(source)
-        if h in manifest:
-            existing = manifest[h].get("unit_ids", [])
-            manifest[h]["unit_ids"] = existing + unit_ids
-            self._save()
+        with self._edit() as manifest:
+            if h in manifest:
+                existing = manifest[h].get("unit_ids", [])
+                manifest[h]["unit_ids"] = existing + unit_ids
+                self._save(manifest)
 
     def remove_unit(self, unit_id: str) -> bool:
-        """Drop a knowledge ``unit_id`` from whichever source entry owns it.
+        removed, _ = self.remove_unit_with_tombstones(unit_id)
+        return removed
+
+    def remove_unit_with_tombstones(self, unit_id: str) -> tuple[bool, list[tuple[str, str]]]:
+        """Drop a knowledge ``unit_id`` from its source entries.
 
         Knowledge units are deleted one at a time (the dashboard DELETE route is
         per-unit), but the manifest tracks whole sources. We pop ``unit_id`` from
@@ -203,28 +278,33 @@ class ManifestManager:
         ``unit_ids=[]``) already has an empty list, contains no ``unit_id`` to
         match, and is therefore left untouched.
 
-        The entry is removed even if it carries a ``pageindex_doc_id`` — keeping
-        it would keep ``has_source`` True and re-block ingest, and the tree index
-        is rebuilt (and its on-disk cache overwritten, keyed by ``source_hash``)
-        on re-ingest. Physical artifacts (extracted text, originals) are left in
-        place; re-ingest overwrites them and unlinking only adds failure modes.
+        A pending receipt keeps only a hidden generation marker to distinguish
+        a deletion from an interrupted first projection. Physical artifacts
+        are left in place and re-ingest can replace them.
 
-        Returns True if a matching entry was found and mutated, else False
-        (idempotent: a repeat delete of the same ``unit_id`` is a no-op).
+        Returns whether an entry changed and the source generations tombstoned.
         """
-        manifest = self._load()
-        for h, entry in list(manifest.items()):  # snapshot: we may del during loop
-            unit_ids = entry.get("unit_ids", [])
-            if unit_id not in unit_ids:
-                continue
-            remaining = [u for u in unit_ids if u != unit_id]
-            if remaining:
-                entry["unit_ids"] = remaining
-            else:
-                del manifest[h]  # last live unit gone → tombstone the source
-            self._save()
-            return True
-        return False
+        if not self.manifest_path.is_file():
+            return False, []
+        removed = False
+        tombstones = []
+        with self._edit() as manifest:
+            for h, entry in list(manifest.items()):
+                unit_ids = entry.get("unit_ids", [])
+                if unit_id not in unit_ids:
+                    continue
+                remaining = [u for u in unit_ids if u != unit_id]
+                if remaining:
+                    entry["unit_ids"] = remaining
+                elif entry.get("incomplete") and entry.get("retry_generation"):
+                    tombstones.append((entry["source"], entry["retry_generation"]))
+                    manifest[h] = {"retry_generation": entry["retry_generation"], "tombstoned": True}
+                else:
+                    del manifest[h]
+                removed = True
+            if removed:
+                self._save(manifest)
+        return removed, tombstones
 
     def get_units_for_source(self, source: str) -> list[str]:
         """Get all knowledge unit IDs produced from a source."""
@@ -235,11 +315,11 @@ class ManifestManager:
 
     def add_tree_index(self, source: str, *, doc_id: str) -> None:
         """Associate a PageIndex doc_id with an existing source entry."""
-        manifest = self._load()
         h = self.source_hash(source)
-        if h in manifest:
-            manifest[h]["pageindex_doc_id"] = doc_id
-            self._save()
+        with self._edit() as manifest:
+            if h in manifest and not manifest[h].get("tombstoned"):
+                manifest[h]["pageindex_doc_id"] = doc_id
+                self._save(manifest)
 
     def get_tree_index_doc_id(self, source: str) -> str | None:
         """Look up the PageIndex doc_id for a source, if any."""
@@ -253,5 +333,5 @@ class ManifestManager:
         manifest = self._load()
         return [
             {"hash": h, **entry}
-            for h, entry in manifest.items()
+            for h, entry in manifest.items() if not entry.get("tombstoned")
         ]

@@ -224,6 +224,8 @@ def _rt(db=None):
     rt = MagicMock()
     rt.is_bootstrapped = True
     rt.db = db if db is not None else MagicMock()
+    if db is None:
+        rt.db.execute_fetchall = AsyncMock(return_value=[(0, "main", "")])
     return rt
 
 
@@ -388,7 +390,8 @@ async def test_stats_composes_both_filters_rather_than_dropping_one(db):
 # ── The partition has exactly one writer ─────────────────────────────
 
 
-def test_upload_refuses_the_reference_partition(client):
+@pytest.mark.parametrize("mode", ["extract", "store"])
+def test_upload_refuses_the_reference_partition(client, mode):
     """A document upload must not be able to land in the reference store.
 
     Excluding the partition from the knowledge browser closed the last door on
@@ -405,7 +408,7 @@ def test_upload_refuses_the_reference_partition(client):
         MockRT.instance.return_value = _rt()
         resp = client.post(
             "/api/genesis/knowledge/ingest",
-            json={"upload_id": "u-1", "project_type": REFERENCE_PROJECT, "domain": "auto"},
+            json={"upload_id": "u-1", "project_type": REFERENCE_PROJECT, "domain": "auto", "mode": mode},
         )
 
     assert resp.status_code == 400

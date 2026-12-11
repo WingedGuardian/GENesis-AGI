@@ -1021,6 +1021,14 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             meta       TEXT
         )
     """,
+    # Exact transiently failed credential payloads are held privately here.
+    # This receipt is consumed only by the matching source's ingest retry.
+    "knowledge_credential_retries": """
+        CREATE TABLE IF NOT EXISTS knowledge_credential_retries (
+            source_key TEXT PRIMARY KEY,
+            receipt    TEXT NOT NULL
+        )
+    """,
     # Append-only log of the MCP tool calls a labelled client makes (owner-mode
     # Codex): never the arguments. New-Store justification + retention in
     # migration 20261108071709_client_tool_calls; DDL byte-identical to it.

@@ -13,9 +13,10 @@ import hashlib
 import json
 import logging
 import typing
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from pathlib import Path
 
+from genesis.knowledge import CREDENTIAL_NOT_STORED, RETRY_UNAVAILABLE, IngestResult
 from genesis.knowledge.distillation import MIN_EXTRACTION_RATIO, DistillationPipeline
 from genesis.knowledge.file_sources import (
     FileSourceError,
@@ -38,21 +39,6 @@ _BACKGROUND_COMPENSATIONS: set[asyncio.Task] = set()
 _SANITIZER = ContentSanitizer()
 #: A distilled (non-credential) unit's concept is stored up to this long.
 _MAX_CONCEPT = 200
-#: The quality flag of a credential unit that could not be stored (by reason).
-CREDENTIAL_NOT_STORED = "credential_unit_not_stored:"
-
-
-@dataclass
-class IngestResult:
-    """Result of a single source ingestion."""
-
-    source: str
-    source_type: str
-    units_created: int
-    unit_ids: list[str] = field(default_factory=list)
-    quality_flags: list[str] = field(default_factory=list)
-    error: str | None = None
-    tree_index_doc_id: str | None = None
 
 
 class _CommittedBatchCloseError(Exception):
@@ -125,6 +111,28 @@ class KnowledgeOrchestrator:
         read_path: str | None = None,
     ) -> IngestResult:
         """Ingest source identity, optionally reading its file from read_path."""
+        from genesis.knowledge.lifetime import writer
+
+        # A separate lock from vector publication. Serialize source generations
+        # across independently constructed orchestrators, including MCP workers.
+        async with writer(path=self._manifest.root / "ingest-locks" / self._manifest.source_hash(source)):
+            return await self._ingest_source(
+                source, project_type=project_type, domain=domain, purpose=purpose,
+                user_context=user_context, on_chunk_done=on_chunk_done, read_path=read_path,
+            )
+
+    async def _ingest_source(
+        self, source: str, *, project_type: str, domain: str, purpose: list[str] | None,
+        user_context: str | None, on_chunk_done: typing.Callable | None, read_path: str | None,
+    ) -> IngestResult:
+        from genesis.db.request_database import settle_resource_task
+        from genesis.knowledge.credential_retry import (
+            RetryReceipt,
+            fingerprint,
+            publish_source_generation,
+            replay_credentials,
+        )
+
         read_source = source if read_path is None else read_path
         # NB: dedup is content-hash based and runs AFTER extraction (the
         # "content-hash dedup gate" below). The old source-identity gate that lived
@@ -141,6 +149,34 @@ class KnowledgeOrchestrator:
                 error=f"No processor found for source: {source}",
             )
 
+        retry_enabled = project_type.strip().lower() == "reference"
+        file_before = None
+        try:
+            receipt = await RetryReceipt.load(source)
+            previous = self._manifest.source_record(source, include_tombstone=True)
+            if receipt is not None:
+                matching_generation = previous is not None and previous.get("retry_generation") == receipt.generation
+                discarded = matching_generation and previous.get("tombstoned") and not await receipt.live_unit_ids()
+                if discarded or (receipt.projected and not matching_generation):
+                    await receipt.remove()
+                    receipt = None
+                    if previous is not None and previous.get("tombstoned"):
+                        previous = None
+        except Exception as exc:
+            logger.warning("Could not inspect credential retry state (%s)", type(exc).__name__)
+            return IngestResult(source, "error", 0, error="Credential retry state is unavailable.")
+        managed = retry_enabled or receipt is not None or bool(previous and previous.get("retry_generation"))
+        options = fingerprint(project_type, domain, purpose, user_context) if managed else None
+        if retry_enabled or receipt is not None:
+            file_before = await self._retry_file_revision(source, read_path)
+            if (
+                retry_enabled and receipt is not None and receipt.options == options and file_before is not None
+                and receipt.file_digest == file_before[0]
+            ):
+                return await settle_resource_task(asyncio.create_task(
+                    replay_credentials(self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose)
+                ))
+
         try:
             content, origin = await self._prepare_ingest_input(source, read_path, processor)
         except FileSourceError as exc:
@@ -148,7 +184,16 @@ class KnowledgeOrchestrator:
         if isinstance(content, IngestResult):
             return content
 
-        if not content.text.strip():
+        file_verified = False
+        if origin is not None and file_before is not None:
+            file_verified = file_before == await self._retry_file_revision(source, read_path)
+        if receipt is not None and origin is not None and not file_verified:
+            return IngestResult(
+                source, content.source_type, 0, unit_ids=await receipt.live_unit_ids(),
+                quality_flags=["credential_retry_source_unverified"],
+            )
+        empty_source = not content.text.strip()
+        if empty_source and not (receipt or (previous and previous.get("retry_generation"))):
             return IngestResult(
                 source=source,
                 source_type=content.source_type,
@@ -161,7 +206,24 @@ class KnowledgeOrchestrator:
         # changed content falls through and re-distills. sha256[:32] mirrors the
         # content-hash pattern in recon/web_monitoring.py.
         content_hash = hashlib.sha256(content.text.encode()).hexdigest()[:32]
-        if self._manifest.has_unchanged_source(source, content_hash):
+        processing_metadata = tuple(content.metadata.get(name) for name in (
+            "title", "channel", "page_count", "duration", "source_date", "upload_date",
+        ))
+        revision = fingerprint(content.source_type, content.text, content.sections, processing_metadata) if retry_enabled else ""
+        if (
+            retry_enabled and receipt is not None and receipt.options == options and receipt.revision == revision
+            and origin is None and receipt.file_digest is None
+        ):
+            return await settle_resource_task(asyncio.create_task(
+                replay_credentials(self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose)
+            ))
+        if receipt is None and retry_enabled:
+            entry = self._manifest.source_record(source)
+            if entry and entry.get("incomplete") and entry.get("content_hash") == content_hash and (
+                entry.get("ingest_options") == options
+            ):
+                return IngestResult(source, "cached", 0, unit_ids=entry["unit_ids"], quality_flags=[RETRY_UNAVAILABLE])
+        if receipt is None and self._manifest.has_unchanged_source(source, content_hash, ingest_options=options):
             return IngestResult(
                 source=source,
                 source_type="cached",
@@ -224,7 +286,7 @@ class KnowledgeOrchestrator:
                 original_path = self._manifest.save_original(source, origin, suffix=Path(read_source).suffix)
 
             # 6. Distill
-            units = await self._distillation.distill(
+            units = [] if empty_source else await self._distillation.distill(
                 content,
                 project_type=project_type,
                 domain=domain,
@@ -241,37 +303,24 @@ class KnowledgeOrchestrator:
                     await tree_task
             raise
 
-        if not units:
-            self._manifest.add_source(
-                source,
-                source_type=content.source_type,
-                extracted_path=extracted_path,
-                original_path=original_path,
-                content_hash=content_hash,
-            )
-            # Still collect tree result if started
-            flags = ["no_units_extracted"]
-            tree_doc_id = await self._collect_tree_result(tree_task, source, flags)
-            return IngestResult(
-                source=source,
-                source_type=content.source_type,
-                units_created=0,
-                quality_flags=flags,
-                tree_index_doc_id=tree_doc_id,
-            )
-
         # 7. Store each unit
         quality_flags = []
+        if not units:
+            quality_flags.append("empty_content" if empty_source else "no_units_extracted")
+        pending = []
+        unit_ids = []
         try:
-            async with self._store_lock:
-                unit_ids = await self._store_units(
-                    units,
-                    project_type=project_type,
-                    source=source,
-                    content=content,
-                    purpose=purpose,
-                    flags=quality_flags,
-                )
+            if units:
+                async with self._store_lock:
+                    unit_ids = await self._store_units(
+                        units,
+                        project_type=project_type,
+                        source=source,
+                        content=content,
+                        purpose=purpose,
+                        flags=quality_flags,
+                        **({"retry_failures": pending} if retry_enabled else {}),
+                    )
         except _CommittedBatchCloseError as exc:
             # Commit is authoritative. Finish provenance with these exact ids;
             # never retry extraction or compensate a successfully stored batch.
@@ -294,19 +343,7 @@ class KnowledgeOrchestrator:
                 error=f"Storage failed: {exc}",
             )
 
-        # 8. Update manifest. A credential unit that could not be stored is
-        # reported in the quality flags (``credential_unit_not_stored:<reason>``)
-        # and the source is registered as ingested.
-        self._manifest.add_source(
-            source,
-            source_type=content.source_type,
-            extracted_path=extracted_path,
-            original_path=original_path,
-            unit_ids=unit_ids,
-            content_hash=content_hash,
-        )
-
-        if scan_result and scan_result.detected_patterns:
+        if units and scan_result and scan_result.detected_patterns:
             quality_flags.append(
                 f"injection_patterns_detected:{len(scan_result.detected_patterns)}"
             )
@@ -322,9 +359,33 @@ class KnowledgeOrchestrator:
             quality_flags.append(f"{len(low_conf)}_low_confidence_units")
 
         # Flag thin extraction (output much smaller than input)
-        ratio = self._distillation.last_extraction_ratio
-        if ratio < MIN_EXTRACTION_RATIO and units:
+        if units and self._distillation.last_extraction_ratio < MIN_EXTRACTION_RATIO:
             quality_flags.append("thin_extraction")
+
+        generation = RetryReceipt(
+            source, options, revision, file_before[0] if file_verified else None,
+            content.source_type, str(extracted_path), str(original_path) if original_path else None,
+            content_hash, unit_ids, pending,
+            [
+                flag for flag in quality_flags if not flag.startswith(CREDENTIAL_NOT_STORED)
+                or flag == f"{CREDENTIAL_NOT_STORED}card_number"
+            ],
+        )
+        try:
+            unit_ids, created_count = await settle_resource_task(asyncio.create_task(publish_source_generation(
+                self._manifest, generation, managed=managed,
+                can_retry=origin is None or file_verified, flags=quality_flags,
+            )))
+        except Exception as exc:
+            if tree_task is not None:
+                tree_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await tree_task
+            logger.warning("Could not publish knowledge source provenance (%s)", type(exc).__name__)
+            return IngestResult(
+                source, content.source_type, 0, quality_flags=[*quality_flags, RETRY_UNAVAILABLE],
+                error="Knowledge source provenance is unavailable.",
+            )
 
         # 9. Collect tree indexing result (if started)
         tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)
@@ -332,11 +393,27 @@ class KnowledgeOrchestrator:
         return IngestResult(
             source=source,
             source_type=content.source_type,
-            units_created=len(unit_ids),
+            units_created=created_count,
             unit_ids=unit_ids,
             quality_flags=quality_flags,
             tree_index_doc_id=tree_doc_id,
         )
+
+    async def _retry_file_revision(self, source: str, read_path: str | None):
+        from genesis.knowledge.credential_retry import file_revision
+
+        if read_path is None and self._registry.get_url_processor(source) is not None:
+            return None
+        try:
+            origin, missing = await asyncio.to_thread(_resolve_file_input, Path(read_path or source))
+            if missing is not None:
+                return None
+            await asyncio.to_thread(check_file_origin, self._manifest, source, origin)
+            return await asyncio.to_thread(file_revision, origin)
+        except (OSError, RuntimeError, ValueError):
+            # The regular processor path still applies the complete origin
+            # policy and reports its ordinary error if the source is unusable.
+            return None
 
     async def _prepare_ingest_input(
         self, source: str, read_path: str | None, processor: ContentProcessor,
@@ -377,9 +454,13 @@ class KnowledgeOrchestrator:
             # A contender may have claimed the key while extraction was active.
             await asyncio.to_thread(check_file_origin, self._manifest, source, origin, legacy_read=missing)
         logger.warning("Re-ingest of %s failed extraction (%s) — serving cached units", source, exc)
+        flags = ["duplicate_source", "source_unreachable_served_cache"]
+        entry = self._manifest.source_record(source)
+        if entry and entry.get("incomplete"):
+            flags.append("credential_retry_source_unverified")
         return IngestResult(
             source, "cached", 0, unit_ids=self._manifest.get_units_for_source(source),
-            quality_flags=["duplicate_source", "source_unreachable_served_cache"],
+            quality_flags=flags,
         )
 
     async def ingest_batch(
@@ -442,7 +523,9 @@ class KnowledgeOrchestrator:
         try:
             doc_id = await tree_task
             if doc_id:
-                self._manifest.add_tree_index(source, doc_id=doc_id)
+                from genesis.knowledge.credential_retry import publish_manifest
+
+                await publish_manifest(self._manifest.add_tree_index, source, doc_id=doc_id)
         except TreeIndexOutsideHome:
             return None
         except Exception as exc:
@@ -481,6 +564,7 @@ class KnowledgeOrchestrator:
         content: ProcessedContent,
         purpose: list[str] | None,
         flags: list[str] | None = None,
+        retry_failures: list | None = None,
     ) -> list[str]:
         """Store knowledge units via the existing knowledge_ingest MCP internals.
 
@@ -649,6 +733,14 @@ class KnowledgeOrchestrator:
                     card = isinstance(exc, ValueError) and "payment card number" in str(exc)
                     if attempt == 2 or card:
                         reason = "card_number" if card else type(exc).__name__
+                        if retry_failures is not None and not card:
+                            from genesis.knowledge.credential_retry import PendingCredential
+
+                            pending = PendingCredential.from_failure(unit, reason, source=source)
+                            if pending is None:
+                                reason = "card_number"
+                            else:
+                                retry_failures.append(pending)
                         logger.warning("A distilled credential unit was not stored (%s)", reason)
                         if flags is not None:
                             flags.append(f"{CREDENTIAL_NOT_STORED}{reason}")
@@ -859,11 +951,13 @@ class KnowledgeOrchestrator:
     @staticmethod
     async def _store_credential_unit(
         memory_mod, unit, *, project_type: str, source: str,
-        purpose: list[str] | None, origin_class: str,
+        purpose: list[str] | None, origin_class: str, retry_ack=None,
     ) -> str:
         """Store one distilled credential unit through the hold-out chokepoint."""
+        from genesis.knowledge.credential_retry import credential_provenance
         from genesis.memory.knowledge_ingest import ingest_untrusted_credential
 
+        pending = retry_ack.pending if retry_ack is not None else None
         return await ingest_untrusted_credential(
             store=memory_mod._store,
             db=memory_mod._db,
@@ -875,18 +969,14 @@ class KnowledgeOrchestrator:
             project=project_type,
             domain=unit.domain,
             authority="curated",
-            provenance={
-                "source_doc": source,
-                "source_pipeline": "curated",
-                "section_title": unit.section_title,
-                "source_date": unit.source_date,
-            },
+            provenance=pending.provenance if pending else credential_provenance(source, unit),
             concept=unit.concept,
-            tags_json=json.dumps(unit.tags) if unit.tags else None,
+            tags_json=pending.tags_json if pending else json.dumps(unit.tags) if unit.tags else None,
             purpose=purpose,
             ingestion_source=source,
             confidence=unit.confidence,
             origin_class=origin_class,
             relationships=unit.relationships or None,
             caveats=unit.caveats or None,
+            **({"_retry_ack": retry_ack} if retry_ack is not None else {}),
         )

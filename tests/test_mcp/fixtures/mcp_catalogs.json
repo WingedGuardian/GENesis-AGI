@@ -3123,7 +3123,7 @@
     },
     {
       "name": "knowledge_ingest_batch",
-      "description": "Batch-ingest all supported files from a directory.\n\nArgs:\n    directory: Path to directory containing files to ingest.\n    project_type: Project classification for all ingested content.\n    domain: Knowledge domain (default \"auto\").\n    purpose: Optional purpose tags applied to all units.\n    extensions: Optional filter — only process files with these extensions.",
+      "description": "Batch-ingest all supported files from a directory.\n\nRepeating a reference batch with the same options can retry failed\ncredential writes for its unchanged files. Check each source's quality\nflags for unresolved credential writes and refusals.\n\nArgs:\n    directory: Path to directory containing files to ingest.\n    project_type: Project classification for all ingested content.\n    domain: Knowledge domain (default \"auto\").\n    purpose: Optional purpose tags applied to all units.\n    extensions: Optional filter — only process files with these extensions.",
       "inputSchema": {
         "properties": {
           "directory": {
@@ -3178,7 +3178,7 @@
     },
     {
       "name": "knowledge_ingest_source",
-      "description": "Ingest a file or URL into the knowledge base via the full pipeline.\n\nDetects source type, extracts content, distills into knowledge units,\nand stores with curated authority tier.\n\nArgs:\n    source: File path or URL to ingest.\n    project_type: Project classification (e.g., \"professional\", \"cloud-eng\").\n    domain: Knowledge domain (default \"auto\" — LLM determines).\n    purpose: Optional purpose tags (e.g., [\"resume-prep\"]).",
+      "description": "Ingest a file or URL into the knowledge base via the full pipeline.\n\nDetects source type, extracts content, distills into knowledge units,\nand stores with curated authority tier.\n\nFor a reference source with a failed credential write, repeat the same\nsource and options to retry the failed units. The result returns cumulative\nunit IDs and counts only newly created units. A URL may be fetched again\nto verify its revision. Check each result's quality flags for unresolved\ncredential writes and refusals.\n\nArgs:\n    source: File path or URL to ingest.\n    project_type: Project classification (e.g., \"professional\", \"cloud-eng\").\n    domain: Knowledge domain (default \"auto\" — LLM determines).\n    purpose: Optional purpose tags (e.g., [\"resume-prep\"]).",
       "inputSchema": {
         "properties": {
           "source": {

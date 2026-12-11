@@ -33,6 +33,7 @@ leaking an unparsed secret into a non-reveal payload.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -509,7 +510,16 @@ async def delete_reference_entry(
     can't be used as a generic knowledge-unit delete. Returns ``True`` if a
     row was deleted, ``False`` if no row existed with that id.
     """
+    from genesis.db.request_database import settle_resource_task
+    from genesis.knowledge.lifetime import writer
+
+    async with writer(db):
+        return await settle_resource_task(asyncio.create_task(_delete_reference_entry(db, store, unit_id)))
+
+
+async def _delete_reference_entry(db: aiosqlite.Connection, store: Any | None, unit_id: str) -> bool:
     from genesis.db.crud import knowledge as knowledge_crud
+    from genesis.knowledge.credential_retry import project_unit_deletion
 
     row = await knowledge_crud.get(db, unit_id)
     if row is None:
@@ -555,5 +565,10 @@ async def delete_reference_entry(
             )
 
     deleted = await knowledge_crud.delete(db, unit_id)
+    if deleted:
+        try:
+            await project_unit_deletion(unit_id)
+        except Exception as exc:
+            logger.warning("Could not reconcile deleted reference provenance (%s)", type(exc).__name__)
     logger.info("Reference entry %s deleted: %s", unit_id, deleted)
     return deleted

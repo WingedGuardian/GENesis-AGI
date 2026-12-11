@@ -34,6 +34,7 @@ produced this defect in the first place.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from flask import jsonify, request
@@ -183,7 +184,8 @@ async def knowledge_detail(unit_id: str):
 @_async_route
 async def knowledge_delete(unit_id: str):
     """Delete a knowledge unit from SQLite + Qdrant."""
-    from genesis.db.crud import knowledge
+    from genesis.db.request_database import settle_resource_task
+    from genesis.knowledge.lifetime import writer
     from genesis.runtime import GenesisRuntime
 
     rt = GenesisRuntime.instance()
@@ -191,58 +193,64 @@ async def knowledge_delete(unit_id: str):
         return jsonify({"error": "Not bootstrapped"}), 503
 
     try:
-        # Get Qdrant ID before deleting from SQLite
-        unit = await knowledge.get(rt.db, unit_id)
-        # Refused for the same reason the read is: this endpoint does not serve
-        # the reference partition, and that cuts both ways. Without it the
-        # knowledge browser can DESTROY a stored credential it is not allowed
-        # to show — and on a passwordless install, unauthenticated.
-        if unit is not None and unit.get("project_type") == _EXCLUDED_PROJECT:
-            return jsonify({"error": "Unit not found"}), 404
-        qdrant_id = unit.get("qdrant_id") if unit else None
-
-        deleted = await knowledge.delete(rt.db, unit_id)
-        if not deleted:
-            return jsonify({"error": "Unit not found"}), 404
-
-        # Also delete from Qdrant. The client lives on the memory store, not on
-        # the runtime directly — rt.qdrant_client never existed (bug since #83,
-        # sibling of the dream_cycle rt.qdrant→store.qdrant_client fix in #385).
-        qdrant_deleted = False
-        store = getattr(rt, "memory_store", None)
-        if qdrant_id and store is not None:
-            try:
-                from qdrant_client.models import PointIdsList
-
-                store.qdrant_client.delete(
-                    collection_name="knowledge_base",
-                    points_selector=PointIdsList(points=[qdrant_id]),
-                )
-                qdrant_deleted = True
-            except Exception:
-                logger.warning("Failed to delete Qdrant point %s", qdrant_id)
-
-        # Drop the unit from the ingestion manifest so a fully-deleted source is
-        # not permanently blocked from re-ingest by the source-identity gate.
-        # Best-effort: the unit is already physically gone; manifest bookkeeping
-        # must never fail the delete.
-        manifest_removed = False
-        try:
-            from genesis.knowledge.manifest import ManifestManager
-
-            manifest_removed = ManifestManager().remove_unit(unit_id)
-        except Exception:
-            logger.warning("Failed to update manifest after deleting unit %s", unit_id)
-
-        return jsonify({
-            "status": "ok",
-            "sqlite_deleted": True,
-            "qdrant_deleted": qdrant_deleted,
-            "manifest_removed": manifest_removed,
-        })
+        async with writer(rt.db):
+            return await settle_resource_task(asyncio.create_task(_delete_knowledge_unit(rt, unit_id)))
     except Exception:
         logger.exception("Knowledge delete failed")
         return jsonify({"error": "Delete failed"}), 500
+
+
+async def _delete_knowledge_unit(rt, unit_id: str):
+    from genesis.db.crud import knowledge
+    from genesis.knowledge.credential_retry import project_unit_deletion
+
+    # Get Qdrant ID before deleting from SQLite
+    unit = await knowledge.get(rt.db, unit_id)
+    # Refused for the same reason the read is: this endpoint does not serve
+    # the reference partition, and that cuts both ways. Without it the
+    # knowledge browser can DESTROY a stored credential it is not allowed
+    # to show — and on a passwordless install, unauthenticated.
+    if unit is not None and unit.get("project_type") == _EXCLUDED_PROJECT:
+        return jsonify({"error": "Unit not found"}), 404
+    qdrant_id = unit.get("qdrant_id") if unit else None
+
+    deleted = await knowledge.delete(rt.db, unit_id)
+    if not deleted:
+        return jsonify({"error": "Unit not found"}), 404
+
+    # Also delete from Qdrant. The client lives on the memory store, not on
+    # the runtime directly — rt.qdrant_client never existed (bug since #83,
+    # sibling of the dream_cycle rt.qdrant→store.qdrant_client fix in #385).
+    qdrant_deleted = False
+    store = getattr(rt, "memory_store", None)
+    if qdrant_id and store is not None:
+        try:
+            from qdrant_client.models import PointIdsList
+
+            store.qdrant_client.delete(
+                collection_name="knowledge_base",
+                points_selector=PointIdsList(points=[qdrant_id]),
+            )
+            qdrant_deleted = True
+        except Exception:
+            logger.warning("Failed to delete Qdrant point %s", qdrant_id)
+
+    # Drop the unit from the ingestion manifest so a fully-deleted source is
+    # not permanently blocked from re-ingest by the source-identity gate.
+    # Best-effort: the unit is already physically gone; manifest bookkeeping
+    # must never fail the delete.
+    manifest_removed = False
+    try:
+        manifest_removed = await project_unit_deletion(unit_id)
+    except Exception:
+        logger.warning("Failed to update manifest after deleting unit %s", unit_id)
+
+    return jsonify({
+        "status": "ok",
+        "sqlite_deleted": True,
+        "qdrant_deleted": qdrant_deleted,
+        "manifest_removed": manifest_removed,
+    })
 
 
 @blueprint.route("/api/genesis/knowledge/stats")
