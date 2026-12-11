@@ -313,7 +313,11 @@ async def test_task_listing_forwards_the_page_token(peer, monkeypatch):
     assert out["next_page_token"] == "p2"
 
 
-async def test_ask_defaults_to_the_read_only_profile(peer, monkeypatch):
+async def test_ask_omits_profile_so_the_server_default_applies(peer, monkeypatch):
+    """Same-owner peers get the server's interact default, cross-owner ones observe;
+    a client default of either would override that (an interact default would get a
+    cross-owner caller refused)."""
+
     def handler(request, n):
         if request.url.path.endswith("/message:send"):
             return httpx.Response(200, json={"task": _task("TASK_STATE_SUBMITTED")})
@@ -321,8 +325,11 @@ async def test_ask_defaults_to_the_read_only_profile(peer, monkeypatch):
 
     calls = _bind(peer, monkeypatch, handler)
     await _fn(peer.genesis_ask)("what did we decide about saves?", wait_s=0)
+    await _fn(peer.genesis_ask)("keep this read-only", profile="observe", wait_s=0)
 
-    assert _sends(calls)[0]["metadata"] == {"profile": "observe"}
+    sends = _sends(calls)
+    assert sends[0]["metadata"] == {}
+    assert sends[1]["metadata"] == {"profile": "observe"}
 
 
 async def test_explicit_interact_is_forwarded(peer, monkeypatch):
