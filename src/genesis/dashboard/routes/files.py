@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 
 from flask import Response, jsonify, request, send_file
@@ -69,17 +70,38 @@ def _sanitize_filename(name: str) -> str:
     return name or "unnamed"
 
 
-def _deduplicate_filename(directory: Path, name: str) -> str:
+def _deduplicate_filename(directory: str, name: str) -> str:
     """If *name* already exists in *directory*, append -1, -2, etc."""
-    dest = directory / name
-    if not dest.exists():
+    if not _directory_entry_exists(directory, name):
         return name
     stem = Path(name).stem
     suffix = Path(name).suffix
     counter = 1
-    while (directory / f"{stem}-{counter}{suffix}").exists():
+    while _directory_entry_exists(directory, f"{stem}-{counter}{suffix}"):
         counter += 1
     return f"{stem}-{counter}{suffix}"
+
+
+def _directory_entry_exists(directory: str, filename: str) -> bool:
+    """Test occupancy of *filename* in the upload *directory*, including dangling links.
+
+    The candidate is normalised and proven to lie inside the uploads root, and
+    directly inside *directory*, BEFORE it reaches the filesystem; anything else
+    raises ``PermissionError``, which the upload route reports as a 400
+    "Could not save file" with nothing written.
+    ``lstat`` needs only search permission on the directory, so a write-and-search
+    only uploads directory still deduplicates.
+    """
+    candidate = os.path.normpath(os.path.join(directory, filename))
+    if not candidate.startswith(os.path.realpath(_UPLOAD_DIR).rstrip(os.sep) + os.sep):
+        raise PermissionError("upload name leaves the uploads directory")
+    if os.path.dirname(candidate) != directory:
+        raise PermissionError("upload name is not a plain file name")
+    try:
+        os.lstat(candidate)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _sanitize_relpath(relpath: str | None) -> list[str]:
@@ -163,6 +185,7 @@ def _sanitize_relpath(relpath: str | None) -> list[str]:
 #: exists so a pathological tree cannot stall a request thread, not to save time
 #: on the common case.
 _RENAME_SCAN_MAX_ENTRIES = 20_000
+_RENAME_SCAN_MAX_GIT_CANDIDATES = 16
 
 #: Latch so an unreadable database config warns ONCE per process rather than on
 #: every request. Measured: 50 requests produced 50 warnings, each with a full
@@ -259,8 +282,8 @@ def _configured_db_identity() -> tuple[Path | None, Path | None]:
 
     parent = db_path.parent
     strictly_inside_a_root = any(
-        parent != root.resolve() and parent.is_relative_to(root.resolve())
-        for root in _ALLOWED_ROOTS
+        parent != root and parent.is_relative_to(root)
+        for root in _resolved_allowed_roots()
     )
     area: Path | None = parent if strictly_inside_a_root else None
     return (db_path, area)
@@ -311,8 +334,8 @@ def _in_configured_database_area(
     )
 
 
-def _contains_live_database(directory: Path) -> bool:
-    """Does *directory* hold a database, directly or in a subdirectory?
+def _directory_rename_refusal(directory: Path) -> str | None:
+    """Return the reason a directory with protected descendants cannot move.
 
     Used by the rename guard: moving a directory relocates its contents without
     ever opening them, so the leaf-name checks in :func:`_is_allowed` cannot see
@@ -331,8 +354,9 @@ def _contains_live_database(directory: Path) -> bool:
     ``tree`` was permitted and relocated a live database. An unreadable subtree
     now refuses, which is what "fails closed" has to mean.
 
-    Classifies children by NAME only, and deliberately does not open or read
-    them. An earlier revision consulted ``/proc/self/fd`` per child — O(entries x
+    Classifies database children by name. A HEAD entry can additionally identify
+    a candidate Git administrative directory with a nonstandard name. An earlier revision
+    consulted ``/proc/self/fd`` per child — O(entries x
     descriptors), measured at ~6s for 5,000 files against 300 descriptors on a
     request thread — and then read each one's header, which meant a rename
     request could itself drop the server's locks. Walking a directory is not a
@@ -346,6 +370,7 @@ def _contains_live_database(directory: Path) -> bool:
     """
     identity = _configured_db_identity()
     seen = 0
+    git_candidates = 0
     stack = [directory]
     while stack:
         current = stack.pop()
@@ -361,7 +386,15 @@ def _contains_live_database(directory: Path) -> bool:
                 for entry in it:
                     seen += 1
                     if seen > _RENAME_SCAN_MAX_ENTRIES:
-                        return True  # too big to clear — refuse rather than guess
+                        return "Directory is too large to inspect safely"
+                    if _is_git_metadata(Path(entry.name)):
+                        return "Directory contains Git metadata"
+                    if entry.name.upper() == "HEAD" and _has_git_admin_layout(current):
+                        git_candidates += 1
+                        if git_candidates > _RENAME_SCAN_MAX_GIT_CANDIDATES:
+                            return "Directory contains too many Git metadata candidates to inspect safely"
+                        if _probe_git_admin_directory(current):
+                            return "Directory contains Git metadata"
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             stack.append(Path(entry.path))
@@ -369,15 +402,15 @@ def _contains_live_database(directory: Path) -> bool:
                         if not entry.is_file(follow_symlinks=False):
                             continue
                     except OSError:
-                        return True  # same reasoning: unknown means refused
+                        return "Directory could not be inspected safely"
                     if _is_sqlite_artifact(entry.name) or _in_configured_database_area(
                         Path(entry.path), identity
                     ):
-                        return True
+                        return "Directory contains a live database"
         except OSError:
             # Cannot inspect it, so cannot clear it. Refuse.
-            return True
-    return False
+            return "Directory could not be inspected safely"
+    return None
 
 
 def _auth_or_403():
@@ -447,7 +480,7 @@ def _is_allowed(path: Path) -> bool:
     root = next(
         (
             r
-            for r in (allowed.resolve() for allowed in _ALLOWED_ROOTS)
+            for r in _resolved_allowed_roots()
             if resolved.is_relative_to(r)
         ),
         None,
@@ -494,7 +527,7 @@ def _is_allowed(path: Path) -> bool:
     # What a directory can still reach is bounded by the callers, not by trust:
     # `file_delete` refuses directories outright, `file_read` and `file_download`
     # require `is_file()`, and `file_rename` has the recursive
-    # `_contains_live_database` guard. So exempting one grants listing and
+    # rename guard. So exempting one grants listing and
     # renaming-when-empty-of-databases, and nothing that opens a file.
     #
     # Stated limit: a not-yet-existing path cannot be told apart from a file
@@ -550,7 +583,136 @@ def _resolve_or_none(path: Path) -> Path | None:
         return None
 
 
-def _sanitize_path(raw: str | None) -> tuple[Path | None, tuple | None]:
+def _resolved_allowed_roots() -> Iterator[Path]:
+    for root in _ALLOWED_ROOTS:
+        if (resolved := _resolve_or_none(root)) is not None:
+            yield resolved
+
+
+def _is_git_metadata(path: Path) -> bool:
+    return any(part.lower() in {".git", ".gitattributes"} for part in path.parts)
+
+
+def _entry_present(path: Path) -> bool:
+    """Does a directory entry exist at *path*, of any type, link or not?
+
+    Unlike ``os.path.lexists`` this does not read an inspection failure as
+    absence: only "no such entry" is False, and any other ``OSError`` propagates
+    so the caller refuses.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _has_git_admin_layout(directory: Path) -> bool:
+    """Does *directory* hold the entries Git requires of a Git directory?
+
+    HEAD, plus ``commondir`` or both ``objects`` and ``refs``, judged by PRESENCE
+    and never by type. Git checks ``objects`` and ``refs`` only with an access
+    test, so a link to a store elsewhere and an executable regular file both pass
+    it; a type check that follows links stopped seeing a real Git directory as
+    soon as its ``objects`` link dangled. The HEAD check in
+    :func:`_probe_git_admin_directory` decides the rest.
+    """
+    if not _entry_present(directory / "HEAD"):
+        return False
+    return _entry_present(directory / "commondir") or (
+        _entry_present(directory / "objects") and _entry_present(directory / "refs")
+    )
+
+
+#: A superset of what Git's own HEAD check (``validate_headref``) accepts:
+#: ``ref:``, any whitespace including newlines, then a name; or a 40-digit object
+#: id in either case, followed by anything (Git parses only the id, and a
+#: SHA-256 id begins with 40 hex digits too). MEASURED against
+#: ``git rev-parse --resolve-git-dir`` 2.43: an uppercase id, ``ref:\nrefs/...``,
+#: ``ref:refs/...`` and an id followed by other text are all accepted.
+#: Broader than Git is the safe direction, since a match means "refuse".
+_GIT_HEAD_SHAPE = re.compile(rb"\A(?:ref:\s*\S|[0-9a-fA-F]{40})")
+
+
+def _probe_git_admin_directory(directory: Path) -> bool:
+    """Is *directory*, which already has Git's administrative layout, live Git state?
+
+    FAILS CLOSED. Exactly one outcome clears a directory: its HEAD is a readable
+    regular file whose content is not a HEAD at all, i.e. an ordinary file that
+    happens to be called HEAD. An unreadable HEAD, a link, a non-regular file or
+    any HEAD-shaped content counts as Git state.
+
+    No Git process is consulted. An earlier revision asked
+    ``git rev-parse --resolve-git-dir`` and read its exit status as the answer,
+    but Git exits 128 both for "not a Git directory" and for "could not read
+    it", and so accepted writes to the ``config`` of a repository whose HEAD was
+    unreadable. With the HEAD reading as broad as Git's own check, a yes from
+    Git implies a HEAD-shaped HEAD, so Git could only ever add a shortcut, never
+    a different answer.
+    """
+    return not _is_readable_git_lookalike(directory)
+
+
+def _is_readable_git_lookalike(directory: Path) -> bool:
+    """Is *directory*'s HEAD a readable regular file that is plainly not a HEAD?
+
+    Opened without following a link and without blocking, so a link or a FIFO
+    swapped in after the layout check is refused rather than followed or waited on.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(directory / "HEAD", flags)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        content = os.read(fd, 256)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return _GIT_HEAD_SHAPE.match(content) is None
+
+
+def _inside_git_admin_directory(path: Path, resolved: Path) -> bool:
+    """Does *resolved* lie inside any Git administrative directory?
+
+    ONE QUESTION for the whole class: a path is Git metadata when some directory
+    containing it, judged by REAL path, is a Git directory. That covers a
+    ``.git`` directory, the separate directory a ``.git`` FILE or
+    ``--separate-git-dir`` points to, a linked worktree's and a submodule's
+    administrative directory, and a bare repository, whatever they are named and
+    whether or not anything still points at them. The layout pre-check asks
+    only that HEAD and ``commondir``, or HEAD, ``objects`` and ``refs``, EXIST
+    as entries of any type; Git requires at least that much, so a directory Git
+    would accept is never skipped, and a dangling ``objects`` link cannot hide
+    one either.
+
+    Every ancestor is judged, including those above the allowed root: a root
+    that lies inside a Git directory is all metadata. The candidates are the
+    ancestors of the REAL path, so a link anywhere along the way is judged by
+    where it lands, plus the real locations of the lexical path's ancestors, so
+    a link stored inside a Git directory is refused too.
+
+    Fails closed: an ancestor that cannot be inspected counts as metadata.
+    """
+    directories = {resolved, *resolved.parents}
+    if path != resolved:
+        for directory in path.absolute().parents:
+            canonical = _resolve_or_none(directory)
+            if canonical is not None:
+                directories.add(canonical)
+    try:
+        return any(
+            _has_git_admin_layout(directory) and _probe_git_admin_directory(directory)
+            for directory in directories
+        )
+    except OSError:
+        return True
+
+
+def _sanitize_path(raw: str | None, *, mutation: bool = False) -> tuple[Path | None, tuple | None]:
     """Resolve and validate a user-supplied path.
 
     Returns ``(resolved_path, None)`` on success, or
@@ -560,12 +722,31 @@ def _sanitize_path(raw: str | None) -> tuple[Path | None, tuple | None]:
     """
     if not raw:
         return None, ({"error": "path required"}, 400)
-    resolved = _resolve_or_none(Path(raw))
+    path = Path(raw)
+    resolved = _resolve_or_none(path)
     if resolved is None:
         return None, ({"error": "Path cannot be resolved"}, 400)
     if not _is_allowed(resolved):
         return None, ({"error": "Path not allowed"}, 403)
+    if mutation and (
+        _is_git_metadata(path) or _is_git_metadata(resolved) or _inside_git_admin_directory(path, resolved)
+    ):
+        return None, ({"error": "Git metadata cannot be changed through the file browser"}, 403)
     return resolved, None
+
+
+def _checked_rename_source(path: Path) -> str | None:
+    """Recheck the exact source pathname used by the filesystem calls."""
+    canonical = os.path.realpath(path)
+    if canonical != os.fspath(path):
+        return None
+    for allowed in _resolved_allowed_roots():
+        root = os.fspath(allowed)
+        if canonical == root:
+            return root
+        if canonical.startswith(root.rstrip(os.sep) + os.sep):
+            return canonical
+    return None
 
 
 def _file_info(p: Path) -> dict:
@@ -718,7 +899,7 @@ def file_write():
     data = request.get_json(silent=True) or {}
     content = data.get("content")
 
-    target, err = _sanitize_path(data.get("path"))
+    target, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not isinstance(content, str):
@@ -762,7 +943,7 @@ def file_create():
     data = request.get_json(silent=True) or {}
     is_dir = data.get("is_dir", False)
 
-    target, err = _sanitize_path(data.get("path"))
+    target, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if target.exists():
@@ -797,7 +978,7 @@ def file_rename():
     data = request.get_json(silent=True) or {}
     new_name = data.get("new_name")
 
-    source, err = _sanitize_path(data.get("path"))
+    source, err = _sanitize_path(data.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not new_name:
@@ -805,7 +986,10 @@ def file_rename():
 
     if "/" in new_name or "\\" in new_name:
         return jsonify({"error": "new_name must be a filename, not a path"}), 400
-    if not source.exists():
+    checked_source = _checked_rename_source(source)
+    if checked_source is None:
+        return jsonify({"error": "Path not allowed"}), 403
+    if not os.path.exists(checked_source):
         return jsonify({"error": "Source not found"}), 404
 
     # `_is_allowed` inspects a LEAF name, so it cannot see that a directory
@@ -814,21 +998,30 @@ def file_rename():
     # the same loss: the server keeps writing through descriptors whose
     # directory entry has moved, and the next connection creates a fresh empty
     # database at the original path. MEASURED reachable (200) before this guard.
-    if source.is_dir() and _contains_live_database(source):
-        return jsonify({"error": "Directory contains a live database"}), 403
+    if os.path.isdir(checked_source) and (reason := _directory_rename_refusal(source)):
+        return jsonify({"error": reason}), 403
 
     dest = source.parent / new_name
     if identity_layer.holds_identity_dir(source) or any(
         identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
     ):
         return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
-    if not _is_allowed(dest):
-        return jsonify({"error": "Destination path not allowed"}), 403
-    if dest.exists():
+    checked_dest, err = _sanitize_path(str(dest), mutation=True)
+    if err:
+        return jsonify(err[0]), 403
+    # Rename operates in the source directory. An existing symlink also
+    # occupies its name, regardless of whether its target exists.
+    if checked_dest != dest or checked_dest == source.parent:
+        return jsonify({"error": "Destination already exists"}), 409
+    checked_path = os.path.realpath(checked_dest)
+    source_prefix = os.fspath(source.parent).rstrip(os.sep) + os.sep
+    if not checked_path.startswith(source_prefix):
+        return jsonify({"error": "Path not allowed"}), 403
+    if checked_path != os.fspath(dest) or os.path.exists(checked_path):
         return jsonify({"error": "Destination already exists"}), 409
 
     try:
-        source.rename(dest)
+        os.rename(checked_source, checked_path)
     except Exception:
         logger.exception("Failed to rename %s", source)
         return jsonify({"error": "Rename failed"}), 500
@@ -844,7 +1037,7 @@ def file_delete():
     """
     if (resp := _auth_or_403()) is not None:
         return resp
-    target, err = _sanitize_path(request.args.get("path"))
+    target, err = _sanitize_path(request.args.get("path"), mutation=True)
     if err:
         return jsonify(err[0]), err[1]
     if not target.exists():
@@ -951,10 +1144,11 @@ def file_upload():
     # and avoids creating directories for a request we're about to reject.
     candidate = dest_dir / base_name
     resolved_dir = _resolve_or_none(dest_dir)
+    _, blocked = _sanitize_path(str(candidate), mutation=True)
     if (
         resolved_dir is None
         or not resolved_dir.is_relative_to(_UPLOAD_DIR.resolve())
-        or not _is_allowed(candidate)
+        or blocked is not None
     ):
         return jsonify({"error": "Path not allowed"}), 403
 
@@ -963,12 +1157,23 @@ def file_upload():
     # writes can fail (disk full, permissions) — return a clean error, not a
     # 500 stack trace.
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = _deduplicate_filename(dest_dir, base_name)
-        dest = dest_dir / safe_name
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = _deduplicate_filename(os.fspath(resolved_dir), base_name)
+        dest = resolved_dir / safe_name
+        checked_dest, blocked = _sanitize_path(str(dest), mutation=True)
+        if blocked is not None:
+            return jsonify(blocked[0]), blocked[1]
+        if checked_dest.parent != resolved_dir or checked_dest != dest:
+            return jsonify({"error": "Path not allowed"}), 403
+        checked_path = os.path.realpath(checked_dest)
+        upload_prefix = os.path.realpath(_UPLOAD_DIR).rstrip(os.sep) + os.sep
+        if not checked_path.startswith(upload_prefix) or checked_path != os.fspath(dest):
+            return jsonify({"error": "Path not allowed"}), 403
         # Save and verify size (content_length can be spoofed, so double-check)
-        file.save(str(dest))
-        file_size = dest.stat().st_size
+        with open(checked_path, "xb") as output:
+            file.save(output)
+            output.flush()
+            file_size = os.fstat(output.fileno()).st_size
     except OSError as exc:
         logger.warning(
             "Upload failed for %r: %s", request.form.get("relpath") or file.filename, exc
@@ -976,7 +1181,7 @@ def file_upload():
         return jsonify({"error": "Could not save file"}), 400
 
     if file_size > _MAX_UPLOAD_SIZE:
-        dest.unlink()
+        os.unlink(checked_path)
         return jsonify({"error": f"File too large (>{_MAX_UPLOAD_SIZE // (1024 * 1024)}MB)"}), 413
 
     rel_display = "/".join([*subdirs, safe_name])
@@ -984,7 +1189,7 @@ def file_upload():
 
     return jsonify(
         {
-            "path": str(dest),
+            "path": str(dest_dir / safe_name),
             "filename": rel_display,
             "size": file_size,
         }

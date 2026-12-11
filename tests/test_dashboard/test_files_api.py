@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from io import BytesIO
 from pathlib import Path
 
@@ -50,6 +51,445 @@ def app(tmp_path):
 @pytest.fixture()
 def client(app):
     return app.test_client()
+
+
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_git_metadata_mutations_are_refused(client, tmp_path, via_alias):
+    metadata = tmp_path / "nested" / ".git"
+    metadata.mkdir(parents=True)
+    existing = metadata / "config"
+    existing.write_text("fixture")
+    parent = metadata
+    if via_alias:
+        parent = tmp_path / "alias"
+        parent.symlink_to(metadata, target_is_directory=True)
+    path = str(parent / "config")
+    base = "/api/genesis/files"
+    for response in (
+        client.put(f"{base}/write", json={"path": path, "content": "changed"}),
+        client.post(f"{base}/create", json={"path": str(parent / "new"), "content": "new"}),
+        client.post(f"{base}/create", json={"path": str(parent / "folder"), "is_dir": True}),
+        client.post(f"{base}/rename", json={"path": path, "new_name": "different"}),
+        client.delete(f"{base}/delete", query_string={"path": path}),
+    ):
+        assert response.status_code == 403
+        assert "git metadata" in response.get_json()["error"].lower()
+    assert existing.read_text() == "fixture"
+    assert list(metadata.iterdir()) == [existing]
+
+
+def test_file_browser_refuses_worktree_marker_and_ancestor_rename(client, tmp_path):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    marker = worktree / ".git"
+    marker.write_text("fixture")
+    ordinary = tmp_path / "note"
+    ordinary.write_text("fixture")
+    path = "/api/genesis/files/rename"
+    for source, name in (
+        (worktree, "moved"), (marker, "moved"), (ordinary, ".git"), (ordinary, ".gitattributes"),
+    ):
+        assert client.post(path, json={"path": str(source), "new_name": name}).status_code == 403
+    assert marker.read_text() == "fixture"
+    assert client.post(path, json={"path": str(ordinary), "new_name": "other.git"}).status_code == 200
+
+
+def test_file_browser_protects_a_separate_git_directory(client, tmp_path, monkeypatch):
+    container = files_mod._UPLOAD_DIR / "package"
+    container.mkdir(parents=True)
+    metadata = container / "project-admin"
+    worktree = tmp_path / "checkout"
+    subprocess.run(
+        ["git", "init", "-q", f"--separate-git-dir={metadata}", str(worktree)],
+        check=True, capture_output=True,
+    )
+    monkeypatch.setenv("GIT_COMMON_DIR", str(tmp_path / "unrelated-git-directory"))
+    stored = metadata / "config"
+    original = stored.read_bytes()
+    alias = files_mod._UPLOAD_DIR / "alias"
+    alias.symlink_to(metadata, target_is_directory=True)
+    base = "/api/genesis/files"
+    for parent in (metadata, alias):
+        target = str(parent / "config")
+        for response in (
+            client.put(f"{base}/write", json={"path": target, "content": "changed"}),
+            client.post(f"{base}/create", json={"path": str(parent / "new"), "content": "new"}),
+            client.post(f"{base}/rename", json={"path": target, "new_name": "moved"}),
+            client.delete(f"{base}/delete", query_string={"path": target}),
+        ):
+            assert response.status_code == 403
+            assert "git metadata" in response.get_json()["error"].lower()
+    assert client.post(f"{base}/rename", json={"path": str(container), "new_name": "moved"}).status_code == 403
+    assert client.post(f"{base}/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"), "relpath": "alias/subdir/note.txt",
+    }).status_code == 403
+    assert stored.read_bytes() == original
+    assert not (metadata / "new").exists()
+    assert not (metadata / "subdir").exists()
+
+    ordinary = worktree / "HEAD"
+    ordinary.write_text("regular document")
+    outward = metadata / "outward"
+    outward.symlink_to(ordinary)
+    assert client.put(f"{base}/write", json={"path": str(outward), "content": "changed"}).status_code == 403
+    assert ordinary.read_text() == "regular document"
+    assert client.put(f"{base}/write", json={"path": str(ordinary), "content": "updated"}).status_code == 200
+    assert ordinary.read_text() == "updated"
+
+
+def test_ordinary_git_lookalike_does_not_block_parent_rename(client, tmp_path):
+    source = tmp_path / "plain"
+    resemble = source / "folder"
+    (resemble / "objects").mkdir(parents=True)
+    (resemble / "refs").mkdir()
+    (resemble / "HEAD").write_text("regular document")
+    response = client.post("/api/genesis/files/rename", json={"path": str(source), "new_name": "moved"})
+    assert response.status_code == 200
+    assert (tmp_path / "moved/folder/HEAD").read_text() == "regular document"
+
+
+def _git(*args, cwd=None):
+    """Run a fixture Git command with a fixed identity and no global hooks."""
+    subprocess.run(
+        ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+         "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", *args],
+        cwd=cwd, check=True, capture_output=True,
+    )
+
+
+def _assert_git_mutations_refused(
+    client, target: Path, *, rename_container: Path | None = None, inside_admin: bool = True,
+):
+    """Every mutating route refuses *target* (an existing file).
+
+    *inside_admin*: *target* lies in an administrative directory, so creating a
+    sibling of it is refused too. False for a worktree's `.git` marker FILE,
+    whose siblings are ordinary working-tree content.
+    """
+    original = target.read_bytes()
+    base = "/api/genesis/files"
+    requests = [
+        client.put(f"{base}/write", json={"path": str(target), "content": "changed"}),
+        client.post(f"{base}/rename", json={"path": str(target), "new_name": "moved"}),
+        client.delete(f"{base}/delete", query_string={"path": str(target)}),
+    ]
+    if inside_admin:
+        requests.append(
+            client.post(f"{base}/create", json={"path": str(target.parent / "new"), "content": "new"})
+        )
+    for response in requests:
+        assert response.status_code == 403, response.get_json()
+        assert "git metadata" in response.get_json()["error"].lower()
+    if rename_container is not None:
+        response = client.post(f"{base}/rename", json={"path": str(rename_container), "new_name": "moved"})
+        assert response.status_code == 403, response.get_json()
+    assert target.read_bytes() == original
+    if inside_admin:
+        assert not (target.parent / "new").exists()
+
+
+def test_linked_worktree_admin_directory_is_protected(client, tmp_path):
+    """A `.git` FILE redirects to an administrative directory with no `.git` in its path."""
+    container = tmp_path / "container"
+    container.mkdir()
+    admin = container / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "main"))
+    _git("commit", "-q", "--allow-empty", "-m", "fixture", cwd=tmp_path / "main")
+    _git("worktree", "add", "-q", str(tmp_path / "linked"), cwd=tmp_path / "main")
+    marker = tmp_path / "linked" / ".git"
+    assert marker.is_file()
+    linked_admin = Path(marker.read_text().split("gitdir:", 1)[1].strip())
+    assert ".git" not in linked_admin.parts and linked_admin.is_relative_to(admin)
+    _assert_git_mutations_refused(client, linked_admin / "HEAD", rename_container=container)
+    _assert_git_mutations_refused(client, marker, inside_admin=False)
+    ordinary = tmp_path / "linked" / "notes.txt"
+    ordinary.write_text("content")
+    assert client.put("/api/genesis/files/write", json={"path": str(ordinary), "content": "x"}).status_code == 200
+
+
+def test_submodule_git_directory_is_protected(client, tmp_path):
+    """A submodule's gitdir lives under the superproject's administrative directory."""
+    _git("init", "-q", str(tmp_path / "source"))
+    _git("commit", "-q", "--allow-empty", "-m", "fixture", cwd=tmp_path / "source")
+    admin = tmp_path / "super-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "super"))
+    _git("submodule", "add", "-q", str(tmp_path / "source"), "child", cwd=tmp_path / "super")
+    module_admin = admin / "modules" / "child"
+    assert (module_admin / "config").is_file()
+    _assert_git_mutations_refused(client, module_admin / "config", rename_container=admin / "modules")
+    _assert_git_mutations_refused(client, tmp_path / "super" / "child" / ".git", inside_admin=False)
+
+
+@pytest.mark.parametrize("kind", ["dotgit", "separate"])
+def test_file_symlink_into_git_metadata_is_refused(client, tmp_path, kind):
+    """A link to one metadata FILE, not a directory, is judged by its target."""
+    if kind == "dotgit":
+        _git("init", "-q", str(tmp_path / "repo"))
+        config = tmp_path / "repo" / ".git" / "config"
+    else:
+        _git("init", "-q", f"--separate-git-dir={tmp_path / 'admin'}", str(tmp_path / "repo"))
+        config = tmp_path / "admin" / "config"
+    link = tmp_path / "innocent.txt"
+    link.symlink_to(config)
+    original = config.read_bytes()
+    base = "/api/genesis/files"
+    for response in (
+        client.put(f"{base}/write", json={"path": str(link), "content": "changed"}),
+        client.delete(f"{base}/delete", query_string={"path": str(link)}),
+    ):
+        assert response.status_code == 403
+        assert "git metadata" in response.get_json()["error"].lower()
+    assert config.read_bytes() == original
+
+
+def _git_cannot_answer(monkeypatch, mode):
+    """Make any `git` the route might run unable to confirm anything.
+
+    The route no longer runs Git, so this guards against re-introducing a Git probe.
+    """
+    real_run = subprocess.run
+
+    def run(args, *a, **k):
+        if args and args[0] == "git":
+            if mode == "missing":
+                raise FileNotFoundError("git")
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(args, 2)
+            return subprocess.CompletedProcess(args, 128)
+        return real_run(args, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+@pytest.mark.parametrize("mode", ["missing", "timeout", "nonzero"])
+def test_git_directory_is_protected_when_git_cannot_answer(client, tmp_path, monkeypatch, mode):
+    """Protection never depends on a Git process confirming the directory.
+
+    Guards against re-introducing a Git probe: the route runs no Git today.
+    """
+    container = tmp_path / "container"
+    container.mkdir()
+    admin = container / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "checkout"))
+    _git_cannot_answer(monkeypatch, mode)
+    _assert_git_mutations_refused(client, admin / "config", rename_container=container)
+
+
+def test_ordinary_lookalike_stays_writable_when_git_declines_it(client, tmp_path):
+    """A READABLE HEAD that is plainly not a HEAD is an ordinary directory."""
+    resemble = tmp_path / "folder"
+    (resemble / "objects").mkdir(parents=True)
+    (resemble / "refs").mkdir()
+    (resemble / "HEAD").write_text("regular document")
+    (resemble / "notes.txt").write_text("content")
+    response = client.put(
+        "/api/genesis/files/write", json={"path": str(resemble / "notes.txt"), "content": "updated"},
+    )
+    assert response.status_code == 200
+    assert (resemble / "notes.txt").read_text() == "updated"
+
+
+@pytest.mark.parametrize("head", [
+    pytest.param(
+        "unreadable",
+        marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file"),
+    ),
+    "directory",
+    "fifo",
+    "link-to-text",
+])
+def test_git_directory_with_unreadable_head_is_protected(client, tmp_path, head):
+    """A HEAD that cannot be read as a plain non-HEAD file is not proof of a lookalike.
+
+    Real Git exits 128 when it cannot read HEAD. A directory or a FIFO called
+    HEAD is not a regular file (an empty read from a writerless FIFO would
+    otherwise look like ordinary text), and a link is refused rather than
+    followed, even when it lands on a readable file of ordinary text.
+    """
+    container = tmp_path / "container"
+    container.mkdir()
+    admin = container / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "checkout"))
+    head_path = admin / "HEAD"
+    if head == "unreadable":
+        head_path.chmod(0)
+    else:
+        head_path.unlink()
+        if head == "directory":
+            head_path.mkdir()
+        elif head == "fifo":
+            os.mkfifo(head_path)
+        else:
+            ordinary = tmp_path / "ordinary.txt"
+            ordinary.write_text("regular document")
+            head_path.symlink_to(ordinary)
+    try:
+        _assert_git_mutations_refused(client, admin / "config", rename_container=container)
+    finally:
+        if head == "unreadable":
+            head_path.chmod(0o644)
+
+
+@pytest.mark.parametrize("head", [
+    b"ABCDEF0123456789ABCDEF0123456789ABCDEF01\n",  # uppercase object id
+    b"ref:\nrefs/heads/main\n",  # whitespace after `ref:` includes a newline
+    b"ref:refs/heads/main\n",  # no space at all
+    b"0123456789abcdef0123456789abcdef01234567 trailing data\n",  # Git reads only the id
+    b"0123456789abcdef" * 4 + b"\n",  # SHA-256 length
+])
+def test_every_head_form_git_accepts_is_protected(client, tmp_path, monkeypatch, head):
+    """Every HEAD content Git's own check accepts marks the directory as Git state.
+
+    Git is made unable to confirm anything, so the HEAD reading alone decides;
+    the route runs no Git today, so that part guards against re-introducing a Git probe.
+    """
+    container = tmp_path / "container"
+    container.mkdir()
+    admin = container / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "checkout"))
+    (admin / "HEAD").write_bytes(head)
+    _git_cannot_answer(monkeypatch, "nonzero")
+    _assert_git_mutations_refused(client, admin / "config", rename_container=container)
+
+
+@pytest.mark.parametrize("entry", ["objects-link", "refs-link", "refs-file"])
+def test_admin_directory_with_unusual_layout_entries_is_protected(client, tmp_path, entry):
+    """`objects`/`refs` count by PRESENCE, whatever their type.
+
+    The measured sequence: `objects` is a link to a store beside the directory,
+    the store is renamed away, and the link dangles. A type check that follows
+    links then stopped seeing the directory at all. An executable regular file
+    called `refs` is another layout Git's own access check accepts.
+    """
+    container = tmp_path / "container"
+    container.mkdir()
+    admin = container / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "checkout"))
+    name = entry.split("-")[0]
+    if entry.endswith("-link"):
+        (admin / name).rename(container / f"shared-{name}")
+        (admin / name).symlink_to(Path("..") / f"shared-{name}", target_is_directory=True)
+        (container / f"shared-{name}").rename(container / "renamed-away")
+        assert not (admin / name).exists() and (admin / name).is_symlink()
+    else:
+        (admin / name).rename(container / "real-refs")
+        (admin / name).write_text("")
+        (admin / name).chmod(0o755)
+    _assert_git_mutations_refused(client, admin / "config")
+
+
+def test_allowed_root_inside_an_admin_directory_is_refused(client, tmp_path, monkeypatch):
+    """An ancestor ABOVE the allowed root that is a Git directory still counts."""
+    admin = tmp_path / "project-admin"
+    _git("init", "-q", f"--separate-git-dir={admin}", str(tmp_path / "checkout"))
+    root = admin / "info" / "x"
+    root.mkdir(parents=True)
+    target = root / "notes.txt"
+    target.write_text("content")
+    monkeypatch.setattr(files_mod, "_ALLOWED_ROOTS", [root])
+    _assert_git_mutations_refused(client, target)
+
+
+def test_git_marker_inspection_error_refuses_mutation(client, tmp_path, monkeypatch):
+    target = tmp_path / "regular.txt"
+    target.write_text("original")
+    lstat = Path.lstat
+
+    def unreadable(self):
+        if self == tmp_path / "HEAD":
+            raise PermissionError("unreadable layout")
+        return lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", unreadable)
+    response = client.put("/api/genesis/files/write", json={"path": str(target), "content": "changed"})
+    assert response.status_code == 403
+    assert target.read_text() == "original"
+
+
+@pytest.mark.parametrize("database_under_allowed_root", [False, True])
+def test_unavailable_unrelated_root_does_not_block_regular_write(client, tmp_path, monkeypatch, database_under_allowed_root):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    target = tmp_path / "ordinary.txt"
+    target.write_text("original")
+    with monkeypatch.context() as isolated:
+        isolated.setattr(files_mod, "_ALLOWED_ROOTS", [tmp_path, loop])
+        if database_under_allowed_root:
+            isolated.setattr("genesis.env.genesis_db_path", lambda: tmp_path / "data" / "genesis.db")
+        response = client.put("/api/genesis/files/write", json={"path": str(target), "content": "updated"})
+    assert response.status_code == 200
+    assert target.read_text() == "updated"
+
+
+def test_folder_upload_cannot_follow_alias_into_git_metadata(client, tmp_path):
+    root = files_mod._UPLOAD_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    metadata = root / ".git"
+    metadata.mkdir()
+    (root / "alias").symlink_to(metadata, target_is_directory=True)
+    response = client.post("/api/genesis/files/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"),
+        "relpath": "alias/new/note.txt",
+    })
+    assert response.status_code == 403
+    assert list(metadata.iterdir()) == []
+
+
+def test_folder_upload_keeps_lexical_path_for_allowed_alias(client):
+    root = files_mod._UPLOAD_DIR
+    actual = root / "content-directory"
+    actual.mkdir(parents=True)
+    (root / "alias").symlink_to(actual, target_is_directory=True)
+    response = client.post("/api/genesis/files/upload", data={
+        "file": (BytesIO(b"fixture"), "note.txt"),
+        "relpath": "alias/note.txt",
+    })
+    assert response.status_code == 200
+    assert response.get_json()["path"] == str(root / "alias" / "note.txt")
+    assert response.get_json()["filename"] == "alias/note.txt"
+    assert response.get_json()["size"] == len(b"fixture")
+    assert (actual / "note.txt").read_bytes() == b"fixture"
+
+
+def test_rename_preserves_an_existing_dangling_destination_link(client, tmp_path):
+    source = tmp_path / "original"
+    source.write_text("fixture")
+    target = tmp_path / "occupied"
+    target.symlink_to(tmp_path / "missing")
+    response = client.post("/api/genesis/files/rename", json={
+        "path": str(source), "new_name": target.name,
+    })
+    assert response.status_code == 409
+    assert source.read_text() == "fixture" and target.is_symlink()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory without read permission")
+def test_upload_can_deduplicate_in_a_write_search_only_directory(client):
+    directory = files_mod._UPLOAD_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "note.txt").write_text("existing")
+    directory.chmod(0o300)
+    try:
+        response = client.post("/api/genesis/files/upload", data={"file": (BytesIO(b"new"), "note.txt")})
+    finally:
+        directory.chmod(0o700)
+    assert response.status_code == 200
+    assert response.get_json()["filename"] == "note-1.txt"
+    assert (directory / "note.txt").read_text() == "existing"
+    assert (directory / "note-1.txt").read_bytes() == b"new"
+
+
+def test_upload_deduplicates_past_a_dangling_link(client, tmp_path):
+    """A dangling link occupies its name: deduplication must not follow it."""
+    directory = files_mod._UPLOAD_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    missing = tmp_path / "missing-target"
+    (directory / "note.txt").symlink_to(missing)
+    response = client.post("/api/genesis/files/upload", data={"file": (BytesIO(b"new"), "note.txt")})
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["filename"] == "note-1.txt"
+    assert (directory / "note.txt").is_symlink() and not missing.exists()
+    assert (directory / "note-1.txt").read_bytes() == b"new"
 
 
 def test_download_valid_file(client, tmp_path):
@@ -860,7 +1300,7 @@ def test_the_rename_scan_bound_stops_before_materialising_the_directory(
 
     monkeypatch.setattr(files_mod.os, "scandir", lambda p: _CountingScandir(p))
 
-    assert files_mod._contains_live_database(big) is True  # refused on the bound
+    assert files_mod._directory_rename_refusal(big)  # refused on the bound
     assert pulled <= 10, (
         f"the walk pulled {pulled} of 40 entries against a bound of 5 — it is "
         "materialising the directory before the bound can stop it"
