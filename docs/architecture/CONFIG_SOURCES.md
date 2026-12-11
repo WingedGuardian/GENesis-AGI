@@ -311,7 +311,9 @@ names, so an overlay of a read-only file is editable (#2446).
   `max_new_per_day`), read live by `genesis.learning.learned_rules_config`; an invalid
   mode or an unreadable file reads as off. The rules, the owner words they rest on and
   their history live in `genesis.db` (`learned_rules`, `learned_rule_evidence`,
-  `learned_rules_history`; `genesis.db.crud.learned_rules`).
+  `learned_rules_history`; `genesis.db.crud.learned_rules`). In `live`, Genesis
+  chat, Deep/Strategic reflection and perception add the rendered global rules
+  after STEERING (`identity.learned_read.learned_text`).
 - **Claude Code** — `.claude/settings.json` (tracked, hook wiring, ships to every clone);
   `.claude/settings.local.json` (gitignored); `~/.claude/settings.json` (user level;
   `scripts/setup_claude_config.py --global` applies `config/cc-global-settings.yaml`, and
