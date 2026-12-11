@@ -115,25 +115,54 @@ def test_events_dedup_keeps_scrub_failed_from_dropped_copy(env, monkeypatch):
 
 
 # Review #23: fingerprint the descriptor the extraction read, whole fingerprint.
-def test_source_growth_during_extraction_fails_closed(env, monkeypatch):
+# A live transcript grows while it is read; it is stored up to its size at the
+# start with that size's fingerprint (never the grown one, which would pin the
+# unread tail as current), and the next ingest picks up the tail.
+def test_source_growth_during_extraction_keeps_what_was_read(env, monkeypatch):
     projects, data, lock = env
     f = projects / "p" / f"{SID}.jsonl"
     _write(f, [_asst("m1", "2026-10-01T00:00:00Z", 1, stop="end_turn")])
+    start = f.stat()
     real = store.extract_source
 
     def grow(path, rel, stop_at=None, fh=None):
         res = real(path, rel, stop_at=stop_at, fh=fh)
         with open(path, "a") as out:
-            out.write("\n")
+            out.write(json.dumps(_asst("m2", "2026-10-01T00:01:00Z", 2, stop="end_turn")) + "\n")
         return res
 
     monkeypatch.setattr(store, "extract_source", grow)
-    store.ingest(projects, data, lock_path=lock)
-    # The churned source fails closed instead of pinning a stale fingerprint.
-    assert store.compatible_sources(data) == ([], [])
-    monkeypatch.setattr(store, "extract_source", real)
-    store.ingest(projects, data, lock_path=lock)
+    summary = store.ingest(projects, data, lock_path=lock)
+    assert summary["failed"] == 0
     assert len(store.compatible_sources(data)[0]) == 1
+    key = store.srckey(f.relative_to(projects).as_posix())
+    assert not store.is_current(data, key, store.source_fingerprint(f))
+    assert store.is_current(data, key, store.source_fingerprint(f, start))
+    monkeypatch.setattr(store, "extract_source", real)
+    assert store.ingest(projects, data, lock_path=lock)["rebuilt"] == 1
+
+
+@pytest.mark.parametrize("change", ["shrink", "rewrite"])
+def test_a_source_rewritten_during_extraction_still_fails_closed(env, monkeypatch, change):
+    projects, data, lock = env
+    f = projects / "p" / f"{SID}.jsonl"
+    _write(f, [_asst("m1", "2026-10-01T00:00:00Z", 1, stop="end_turn")])
+    real = store.extract_source
+
+    def churn(path, rel, stop_at=None, fh=None):
+        res = real(path, rel, stop_at=stop_at, fh=fh)
+        body = Path(path).read_bytes()
+        with open(path, "r+b") as out:
+            if change == "shrink":
+                out.truncate(len(body) - 1)
+            else:  # same inode, longer, but the bytes already read differ
+                out.write(body.replace(b"m1", b"mX") + b"\n")
+        return res
+
+    monkeypatch.setattr(store, "extract_source", churn)
+    summary = store.ingest(projects, data, lock_path=lock)
+    assert summary["failed"] == 1
+    assert store.compatible_sources(data) == ([], [])
 
 
 # Acceptance 2: a writer killed mid-ingest leaves the store readable.

@@ -6,6 +6,7 @@ import fcntl
 import math
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -192,6 +193,10 @@ def _admit(argv, cfg):
         return _launch(argv, ram, cpu, lease)
 
 
+def _exit_on_term(_signum, _frame):
+    raise SystemExit(128 + signal.SIGTERM)
+
+
 def _child_main():
     """Confirm scope startup before importing the actual CLI command."""
     import runpy
@@ -200,6 +205,9 @@ def _child_main():
     _acknowledge(enforced)
     if not enforced:
         raise SystemExit(69)
+    # The unit's start timeout reaches this scope as SIGTERM; exiting through
+    # SystemExit runs the spill folders' cleanup (a SIGKILL is left to the sweep).
+    signal.signal(signal.SIGTERM, _exit_on_term)
     sys.argv[0] = "genesis"
     runpy.run_module("genesis", run_name="__main__")
 
