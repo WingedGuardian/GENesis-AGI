@@ -149,6 +149,68 @@ The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
 
+**Skip floor (#5025).** A test that starts skipping does not turn the run red,
+so the required `skip-floor` job, which runs after `test`, compares the ids
+skipped or xfailed in the `test` job's junit report with those of a qualified
+main run (`scripts/ci/skip_floor.py`):
+
+- The base is a previous run's report, because pytest evaluates `skipif` at
+  setup and collecting the base tree shows no skips. It is the newest
+  first-parent commit at or before the one the change lands on whose CI push run
+  has a green `test` job, a `junit-test-report` artifact and, where it has a
+  retry ledger, `missing == 0`. The search reaches back through the 14-day report
+  retention, not a fixed number of commits.
+- A new skip in a test file touched since that base is explained. Any other new
+  skip fails, unless a visible line `Skip-added: <test file or id>: <reason>`
+  names its file or id, in the PR body or in the message of a commit since the
+  base. A line excuses only what it names, one line per file. A squash merge
+  carries its PR's body, so a skip another PR already explained is not charged
+  to the next one. In the PR body, a line that names no test file and no skipped
+  id is refused; in another commit's message it is ignored with a notice. A skip
+  only the weekly 3.14 run sees is named by its test file: the 3.12 PR run can
+  check the file, and the weekly floor reads the squash message, which carries
+  the body.
+- On main, a run becomes a base only when its own floor compared and passed,
+  or found no qualified base within the 14-day report retention (the bootstrap:
+  every report there expired, or every run there was disqualified). The bootstrap
+  seeds only on a positive signal: the base search writes `bootstrap=true` when
+  it ran to its end, and the floor passes it on as `--bootstrap`. A run with a
+  floor also needs its (unexpired) retry ledger. The
+  step `Skip floor seeds a base` records that. A red floor, one cancelled before
+  it judged, one whose base search failed or wrote nothing, or one that warned
+  because GitHub's API failed or answered malformed seeds nothing, so a
+  skip nobody explained keeps main red until a commit explains it, flagged at
+  every merge by the merge gate's main-CI note. A PR run may use any green-test
+  base, so a PR is judged only on its own change and not on another merge's skip.
+- A base report that does not parse, or records a collection error (a partial
+  skip set), is passed over for an older one; the run's own report with such an
+  error is refused, and seeds nothing. The job reads its own report by
+  the artifact id the `test` job's upload returned, so a rerun of the test job
+  never reads an earlier attempt's report. A test file is resolved from its
+  junit class path; when two files fit, neither explains the skip, and only a
+  `Skip-added:` line naming the id excuses it.
+- A line naming a file excuses every new skip in it, including one a later PR
+  adds while the base still predates that line.
+  A changed `conftest.py` above the file is named as the likely cause but
+  explains nothing, since `tests/conftest.py` covers the whole suite.
+- Tests no longer skipped are listed only. If no base run qualifies, or GitHub's
+  API cannot be read, the job warns and passes, and the summary says the skip
+  axis was not compared. A missing report when the tests ran is refused, and so
+  is a malformed `Skip-added:` line in the PR body (a blank one included), base
+  or no base.
+
+After adding a `Skip-added:` line, re-run the `skip-floor` job alone (about a
+minute), not the suite.
+
+The weekly Python 3.14 workflow runs the same comparison against its own
+previous run, because its skip set differs from 3.12's by design. That base is
+the newest earlier 3.14 run whose test step finished, passed or failed, and
+whose own `Skip floor seeds a base` step succeeded. Its retry ledger must show
+`missing == 0`, the positive record that every collected test reached a result:
+a run that stopped early (a pytest internal error) has a partial skip set. Both
+searches list runs the same way, so a listing cut off by its page cap warns and
+seeds nothing. Only commit messages can carry the escape there.
+
 **Retries (#5024).** CI retries a failed test once (`--force-reruns=1`,
 pytest-rerunfailures, pinned beside xdist). The forced count outranks any
 `@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
@@ -628,8 +690,8 @@ They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
 and a floor of 387 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
-checks its actual head/base result. Ordinary skip-budget changes require observed
-skip identities; this workflow does not raise that budget automatically.
+checks its actual head/base result. The main suite has no skip budget for this
+workflow to raise: its skip floor compares skip ids (above, #5025).
 
 For a local run, use an already qualified isolated interpreter and the same
 strict test flag, then run the workflow's report check. Changing installed

@@ -41,7 +41,7 @@ def _selection(value, outputs, outcome, runner_temp=None):
 def _consumers():
     by_id, steps = _steps()
     return (by_id["tests"], *(next(step for step in steps if step.get("name") == name)
-            for name in ("Name the failures where truncation cannot reach", "Preserve the test report", "Suite dormancy guard")))
+            for name in ("Name the failures where truncation cannot reach", "Preserve the test report")))
 
 
 def _outputs(path):
@@ -57,12 +57,12 @@ def _run_consumer(step, outputs, env, summary, outcome="success"):
 
 
 def test_all_storage_paths_require_raw_success_and_share_every_consumer():
-    tests, summary, artifact, dormancy = _consumers()
+    tests, summary, artifact = _consumers()
     junit = "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}"
     active = "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.active_file || 'active-test.txt' }}"
     cache = "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.hypothesis_directory || '' }}"
     assert tests["env"]["HYPOTHESIS_STORAGE_DIRECTORY"] == cache
-    for step in (tests, summary, dormancy):
+    for step in (tests, summary):
         assert step["env"]["GENESIS_JUNIT_REPORT"] == junit
         assert '"$GENESIS_JUNIT_REPORT"' in step["run"]
     assert tests["env"]["GENESIS_ACTIVE_TEST_FILE"] == summary["env"]["GENESIS_ACTIVE_TEST_FILE"] == active
@@ -89,10 +89,10 @@ def test_prepared_storage_paths_are_siblings_and_audit_upload_excludes_runtime(t
 @pytest.mark.parametrize("outcome", ["success", "failure", "skipped", "cancelled"])
 @pytest.mark.parametrize("value", ["", "/owned complete/path", "/truncated"])
 def test_failed_or_partial_storage_handoff_uses_consistent_fallbacks(tmp_path, outcome, value):
-    tests, summary, artifact, dormancy = _consumers()
+    tests, summary, artifact = _consumers()
     outputs = {key: value for key in ("hypothesis_directory", "junit_report", "active_file", "rerun_ledger")}
     expected = value if outcome == "success" and value else "junit.xml"
-    for step in (tests, summary, dormancy):
+    for step in (tests, summary):
         expression = step["env"].get("GENESIS_JUNIT_REPORT", "junit.xml")
         assert SELECT.fullmatch(expression), "the real workflow must guard failed, nonempty outputs"
         assert _selection(expression, outputs, outcome) == expected
@@ -227,15 +227,13 @@ def test_real_pytest_storage_and_diagnostic_consumers(tmp_path, workers, result)
     accounting = _run_consumer(retry_summary, outputs, env, summary_file)
     assert accounting.returncode == 0, accounting.stdout + accounting.stderr
     assert "test_owned.py::test_owned_retry" in summary_file.read_text()
-    _, summary_step, artifact, dormancy = _consumers()
+    _, summary_step, artifact = _consumers()
     summary_file = tmp_path / "summary"
     summary = _run_consumer(summary_step, outputs, env, summary_file)
     assert summary.returncode == 0, summary.stderr
     assert ("test_owned_result" in summary_file.read_text()) == (result == "failure"), summary_file.read_text()
     assert ("owned expected failure" in summary_file.read_text()) == (result == "failure"), summary_file.read_text()
     assert _selection(artifact["with"]["path"], outputs, "success") == outputs["junit_report"]
-    ceiling = _run_consumer(dormancy, outputs, env, tmp_path / "unused-summary")
-    assert ceiling.returncode == 0, ceiling.stdout + ceiling.stderr
 
 
 def test_real_crash_keeps_relocated_marker_for_missing_report_summary(tmp_path):
@@ -294,8 +292,8 @@ exec(compile(sys.argv[1], "<actual CI preparation>", "exec"))
     assert run.returncode != 0 and b"owned partial output fault" in run.stderr, run.stderr
     outputs = _outputs(output_file)
     assert outputs["junit_report"] == "/" and not output_file.read_bytes().endswith(b"\n")
-    tests, summary, artifact, dormancy = _consumers()
-    for step in (tests, summary, dormancy):
+    tests, summary, artifact = _consumers()
+    for step in (tests, summary):
         assert _selection(step["env"]["GENESIS_JUNIT_REPORT"], outputs, "failure") == "junit.xml"
     assert _selection(artifact["with"]["path"], outputs, "failure") == "junit.xml"
     for step in (tests, summary):

@@ -25,6 +25,10 @@ jobs:
     # so this job takes about two hours; 180 leaves room for its slowest
     # healthy run on 26.04.
     timeout-minutes: 180
+    # actions: read lets the skip floor download the previous run's report.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,6 +54,11 @@ jobs:
         env:
           GENESIS_TESTING: "1"
           GENESIS_ACTIVE_TEST_FILE: active-test.txt
+          # tests/_rerun_ledger.py (#5024) records whether every collected test
+          # reached a result. The skip floor takes a run as the next base only with
+          # this ledger at missing == 0: a run that stopped early (a pytest internal
+          # error) has a partial skip set.
+          GENESIS_RERUN_LEDGER: ${{ runner.temp }}/rerun-ledger.json
       - name: Name the failures where truncation cannot reach
         if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
         run: python scripts/ci/failure_summary.py junit.xml >> "$GITHUB_STEP_SUMMARY"
@@ -62,12 +71,58 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
-      # A package that fails to import on 3.14 skips rather than fails, so a green run
-      # with its tests gone would read as clean. The ceiling is read from ci.yml, which
-      # raises it in the commit that adds a skip.
-      - name: Suite dormancy guard
+      - name: Preserve the retry ledger
         if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rerun-ledger-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rerun-ledger.json
+          # No file means the tests never finished writing it; the next run's
+          # floor then passes this run over as a base, which is the point.
+          if-no-files-found: ignore
+      # A package that fails to import on 3.14 skips rather than fails, so a run with its
+      # tests gone would read as clean. This compares the ids skipped here with the
+      # previous run of THIS workflow (#5025): 3.14's skip set differs from 3.12's by
+      # design, so ci.yml's skip-floor base would flag every 3.14-only skip. The base is
+      # the newest earlier run whose test step finished, passed or failed: a failing test
+      # does not change what skipped. A new skip in a file no commit since then touched
+      # fails unless one of those commit messages names it: `Skip-added: <file or id>: <reason>`. It
+      # replaces a guard that read ci.yml's hand-kept skip ceiling, which is gone.
+      - name: Find the previous 3.14 run's report
+        id: skip_base
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 scripts/ci/skip_floor.py find-base --repo "$REPO" --workflow-file test-python-314.yml --exclude-run "$RUN_ID" --job test-python-314 --step "Run tests" --out "$RUNNER_TEMP/skip-floor-base.xml"
+      # Only after the search succeeded: a failed search wrote no outputs, and an
+      # empty base must not read as "no base anywhere", which seeds.
+      - name: Skip floor
+        id: floor
+        if: ${{ !cancelled() && steps.skip_base.outcome == 'success' && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          BASE_SHA: ${{ steps.skip_base.outputs.base }}
+          BASE_JUNIT: ${{ steps.skip_base.outputs.junit }}
+          NO_BASE: ${{ steps.skip_base.outputs.none }}
+          BOOTSTRAP: ${{ steps.skip_base.outputs.bootstrap }}
         run: |
-          ceiling="$(sed -n 's/.*check_skip_ceiling\.py junit\.xml --ceiling \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml)"
-          [ -n "$ceiling" ] || { echo "could not read the skip ceiling from ci.yml"; exit 1; }
-          python scripts/check_skip_ceiling.py junit.xml --ceiling "$ceiling"
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" ]]; then
+            # Seeds only on find-base's positive bootstrap=true: a search that
+            # warned on an API miss, or wrote nothing, seeds no base.
+            boot=()
+            if [[ "${BOOTSTRAP:-}" == "true" ]]; then boot=(--bootstrap); fi
+            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" "${boot[@]}"
+          fi
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
+          git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
+          python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --no-body
+      # The next weekly run takes this report as its base only when this step
+      # succeeded (skip_floor._unseeded): the floor compared and passed, or the
+      # search ran to its end and found no base at all (bootstrap=true). The tests
+      # step fails weekly for other reasons, so this cannot rely on the default
+      # success() condition.
+      - name: Skip floor seeds a base
+        if: ${{ !cancelled() && steps.skip_base.outcome == 'success' && steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
+        run: echo "this run's skip set may seed the next weekly comparison"
