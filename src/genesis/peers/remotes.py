@@ -16,7 +16,8 @@ from genesis.peers.registry import PeerRegistry, a2a_url, identifier
 
 
 class Refusal(ValueError):
-    """A refusal whose message is a fixed string, safe to print: no operator text, no value."""
+    """A refusal safe to print: a fixed string, or one built only from validated
+    identifiers and enum values; never a credential value."""
 
 
 TOKEN_NAME = re.compile(r"GENESIS_REMOTE_[A-Z0-9_]+_TOKEN")
@@ -49,31 +50,6 @@ def token_name(value: str) -> str:
     return value
 
 
-def expected_token_name(peer_id: str) -> str:
-    """One name per peer, so one remote's bearer can never be sent to another."""
-    return "GENESIS_REMOTE_" + peer_id.upper().replace("-", "_") + "_TOKEN"
-
-
-_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
-
-
-def remote_url(value: str) -> str:
-    """This install's URL rule, plus a plain DNS or IP host: the bearer goes there."""
-    import ipaddress
-    from urllib.parse import urlsplit
-
-    a2a_url(value)
-    host = urlsplit(value).hostname or ""
-    try:
-        ipaddress.ip_address(host)
-        return value
-    except ValueError:
-        pass
-    if len(host) > 253 or not all(_LABEL.fullmatch(label) for label in host.split(".")):
-        raise Refusal("remote URL host must be a plain host name or IP address")
-    return value
-
-
 def _matches_local_secret(value: str) -> bool:
     """The internal API token and dashboard signing key, read only, never created.
 
@@ -85,11 +61,12 @@ def _matches_local_secret(value: str) -> bool:
 
     from genesis.env import internal_api_token_path
 
+    # The signing key path is the one dashboard/auth.py get_or_create_secret_key writes.
     for path in (internal_api_token_path(), Path.home() / ".genesis" / "flask_secret_key"):
         try:
             secret = path.read_text().strip()
-        except OSError:
-            continue
+        except FileNotFoundError:
+            continue  # never created: nothing to collide with
         if secret and hmac.compare_digest(value.encode(), secret.encode()):
             return True
     return False
@@ -110,9 +87,8 @@ async def add(registry: PeerRegistry, peer_id: str, url: str, name: str) -> None
     from genesis.peers.auth import credential_conflicts
 
     identifier(peer_id)
-    remote_url(url)
-    if token_name(name) != expected_token_name(peer_id):
-        raise Refusal(f"remote credential name must be {expected_token_name(peer_id)}")
+    a2a_url(url)
+    token_name(name)
     _load_secrets()
     # Absent, or equal to any other credential here: refused without printing
     # it. An equal GENESIS_*_TOKEN would also switch off this install's peer API.
@@ -121,6 +97,13 @@ async def add(registry: PeerRegistry, peer_id: str, url: str, name: str) -> None
         raise Refusal("remote credential missing or not distinct")
     async with registry.transaction() as db:
         await _same_owner_peer(db, peer_id)
+        # One credential name per remote, so one bearer can never reach two installs.
+        if await (
+            await db.execute(
+                "SELECT 1 FROM peer_remotes WHERE token_name=? AND peer_id<>?", (name, peer_id)
+            )
+        ).fetchone():
+            raise Refusal("remote credential name already used by another remote")
         now = _now()
         await db.execute(
             "INSERT INTO peer_remotes(peer_id,url,token_name,enabled,created_at,updated_at) "

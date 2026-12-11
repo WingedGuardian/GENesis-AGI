@@ -97,13 +97,13 @@ python -m genesis peers remote remove genesis-b [--drop-held]
 ```
 
 - The peer must already be registered here, active and same-owner; `add` refuses
-  any other. Running `add` again updates the URL or credential name.
+  any other. Running `add` again updates the URL or credential name; a disabled
+  remote stays disabled.
 - The URL follows the same rule as this install's own service URL: `https`, no
-  credentials, query or fragment, path exactly `/v1/agent/a2a`; its host must be
-  a plain DNS name or an IP address.
-- The credential name must be `GENESIS_REMOTE_<PEER>_TOKEN`: the peer id
-  upper-cased, `-` replaced by `_`, so one remote's bearer can never be sent to
-  another. It is a separate family from the inbound
+  credentials, query or fragment, path exactly `/v1/agent/a2a`.
+- The credential name is `GENESIS_REMOTE_<PEER>_TOKEN` by convention: the peer id
+  upper-cased, `-` replaced by `_`. Each remote's name must be its own, so one
+  bearer can never be sent to two installs. It is a separate family from the inbound
   `GENESIS_PEER_*_TOKEN`. Its value is generated on the OTHER install (it is
   that install's inbound token for this one) and copied here.
 - `add` loads `secrets.env` as the server does and refuses a value that is
@@ -126,9 +126,10 @@ python -m genesis peers collected drop genesis-b (--message <id> | --all)
 ```
 
 These commands only mark rows; the collector carries the action out on its next
-tick inside the runtime, so they need neither the runtime nor a bearer. A refusal
-names the rule that failed (for example "remote credential missing or not
-distinct"), never a value.
+tick inside the runtime, so they need neither the runtime nor a bearer. A
+credential, enrolment or collected-message refusal names the rule that failed
+(for example "remote credential missing or not distinct"), never a value; a
+malformed URL or peer id gets the generic refusal.
 `release` applies to `limited` and `reply_held` messages, `drop` to `limited`,
 `reply_pending` and `reply_held`; a running (`admitted`) message is never dropped.
 

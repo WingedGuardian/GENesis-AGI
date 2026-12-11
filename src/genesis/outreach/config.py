@@ -278,7 +278,10 @@ def _brake(raw: dict, key: str, default: int) -> int:
     The file is owner-edited and has no other validator; a string, zero or null
     would otherwise reach the collector's comparison on every tick.
     """
-    value = (raw.get("peer_collect") or {}).get(key, default)
+    block = raw.get("peer_collect")
+    if block is not None and not isinstance(block, dict):
+        logger.warning("peer_collect must be a mapping; using the defaults")
+    value = (block if isinstance(block, dict) else {}).get(key, default)
     if type(value) is int and value >= 1:
         return value
     logger.warning("peer_collect.%s must be a whole number >= 1; using %d", key, default)

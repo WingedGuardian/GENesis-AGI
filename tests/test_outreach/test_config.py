@@ -150,6 +150,8 @@ def test_peer_collect_defaults_and_round_trip(tmp_path):
         "peer_collect:\n  max_auto_turns_per_context: null\n",
         "peer_collect:\n  max_auto_turns_per_context: true\n",
         "peer_collect:\n",
+        "peer_collect: [1]\n",
+        "peer_collect: x\n",
     ):
         path.write_text(block)
         assert load_outreach_config(path).peer_collect_max_per_context == 6, block

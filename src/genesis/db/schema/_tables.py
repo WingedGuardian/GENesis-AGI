@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS peer_outbox (
 CREATE TABLE IF NOT EXISTS peer_remotes (
     peer_id TEXT PRIMARY KEY REFERENCES peers(peer_id),
     url TEXT NOT NULL,
-    token_name TEXT NOT NULL,
+    token_name TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

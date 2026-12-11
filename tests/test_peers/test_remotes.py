@@ -120,8 +120,6 @@ async def test_add_refuses_a_bad_url(registry, url):
         "GENESIS_PEER_GENESIS_B_TOKEN",
         "GENESIS_REMOTE_b_TOKEN",
         "REMOTE_B_TOKEN",
-        # In the family, but another peer's name: one bearer would reach two installs.
-        "GENESIS_REMOTE_GENESIS_C_TOKEN",
     ],
 )
 async def test_add_refuses_a_name_outside_the_family(registry, name):
@@ -156,7 +154,7 @@ async def test_add_refuses_a_peer_that_is_not_enrolled_active_same_owner(
     else:
         await registry.register("genesis-c", same_owner=False, token_name="GENESIS_PEER_C_TOKEN")
         peer = "genesis-c"
-    name = remotes.expected_token_name(peer)
+    name = "GENESIS_REMOTE_" + peer.upper().replace("-", "_") + "_TOKEN"
     registry.secrets_file.write_text(f"{name}={secrets.token_urlsafe(32)}\n")
     monkeypatch.setenv(name, "")  # recorded, so the fixture removes what add() loads
     with pytest.raises(ValueError, match="enrolled, active, same-owner"):
@@ -329,21 +327,6 @@ def test_a_refusal_prints_its_rule_and_never_a_value(registry, monkeypatch, caps
     assert "remote credential missing or not distinct" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://good.example\\evil.example/v1/agent/a2a",
-        "https://good.example%2eevil/v1/agent/a2a",
-        "https://good.example;evil.example/v1/agent/a2a",
-        "https://-bad.example/v1/agent/a2a",
-    ],
-)
-async def test_add_refuses_a_host_that_is_not_plain(registry, url):
-    remote_token(registry)
-    with pytest.raises(remotes.Refusal, match="plain host"):
-        await remotes.add(registry, "genesis-b", url, NAME)
-
-
 async def test_add_accepts_an_ip_host(registry):
     remote_token(registry)
     await remotes.add(registry, "genesis-b", "https://192.0.2.10/v1/agent/a2a", NAME)
@@ -362,10 +345,13 @@ async def test_add_refuses_a_value_equal_to_a_local_secret_file(
         await remotes.add(registry, "genesis-b", URL, NAME)
 
 
-async def test_add_refuses_another_peers_credential_name_even_with_a_value(registry, monkeypatch):
-    other = "GENESIS_REMOTE_GENESIS_C_TOKEN"
-    monkeypatch.setenv(other, "")  # recorded, so the fixture removes what add() loads
-    registry.secrets_file.write_text(f"{other}={secrets.token_urlsafe(32)}\n")
-    with pytest.raises(remotes.Refusal, match="must be GENESIS_REMOTE_GENESIS_B_TOKEN"):
-        await remotes.add(registry, "genesis-b", URL, other)
-    assert await remotes.rows(registry) == []
+async def test_one_credential_name_belongs_to_one_remote(registry, monkeypatch):
+    """Two remotes sharing a name would send one bearer to two installs."""
+    remote_token(registry)
+    await remotes.add(registry, "genesis-b", URL, NAME)
+    await registry.register(
+        "genesis_b", same_owner=True, token_name="GENESIS_PEER_GENESIS_B2_TOKEN"
+    )
+    with pytest.raises(remotes.Refusal, match="already used by another remote"):
+        await remotes.add(registry, "genesis_b", "https://other.example/v1/agent/a2a", NAME)
+    assert [r["peer_id"] for r in await remotes.rows(registry)] == ["genesis-b"]
