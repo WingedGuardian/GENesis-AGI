@@ -81,6 +81,57 @@ snapshot-specific approval. Do not claim retained-state exactly-once behavior
 across deliberate purge or rollback; re-enrollment resets client epoch/context.
 
 
+## Remote Genesis installs (collection)
+
+Another Genesis owned by the same person can be recorded as a **remote**: where
+its A2A API lives and the name of the bearer this install presents there. The
+peer collector, which arrives separately, reads these rows; without one, nothing
+is polled.
+
+```bash
+python -m genesis peers remote add genesis-b --url https://OTHER-HOST/v1/agent/a2a \
+    --token-name GENESIS_REMOTE_GENESIS_B_TOKEN
+python -m genesis peers remote list
+python -m genesis peers remote disable genesis-b    # or enable
+python -m genesis peers remote remove genesis-b [--drop-held]
+```
+
+- The peer must already be registered here, active and same-owner; `add` refuses
+  any other. Running `add` again updates the URL or credential name.
+- The URL follows the same rule as this install's own service URL: `https`, no
+  credentials, query or fragment, path exactly `/v1/agent/a2a`; its host must be
+  a plain DNS name or an IP address.
+- The credential name must be `GENESIS_REMOTE_<PEER>_TOKEN`: the peer id
+  upper-cased, `-` replaced by `_`, so one remote's bearer can never be sent to
+  another. It is a separate family from the inbound
+  `GENESIS_PEER_*_TOKEN`. Its value is generated on the OTHER install (it is
+  that install's inbound token for this one) and copied here.
+- `add` loads `secrets.env` as the server does and refuses a value that is
+  missing, or equal to any other `GENESIS_*_TOKEN`, the dashboard password, the
+  internal API token or the dashboard signing key here (an equal
+  `GENESIS_*_TOKEN` would also switch off this install's peer API). It never prints, stores or logs the value. Restart
+  through the deploy path after copying it, so the server reads it.
+- `remove` refuses while the remote has collected messages not yet finished.
+  `--drop-held` disables the remote and marks those messages for the collector to
+  drop (a running turn is dropped when it ends); run `remove` again once
+  `collected list` shows none left.
+
+Collected messages are listed and steered with:
+
+```bash
+python -m genesis peers collected list genesis-b [--state limited]   # ids, states, sizes; never text
+python -m genesis peers collected show genesis-b --message <id>       # prints the texts locally
+python -m genesis peers collected release genesis-b (--message <id> | --all)
+python -m genesis peers collected drop genesis-b (--message <id> | --all)
+```
+
+These commands only mark rows; the collector carries the action out on its next
+tick inside the runtime, so they need neither the runtime nor a bearer. A refusal
+names the rule that failed (for example "remote credential missing or not
+distinct"), never a value.
+`release` applies to `limited` and `reply_held` messages, `drop` to `limited`,
+`reply_pending` and `reply_held`; a running (`admitted`) message is never dropped.
+
 For an intentionally shared foreign relationship after deployment:
 
 ```bash

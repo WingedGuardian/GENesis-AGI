@@ -101,6 +101,11 @@ class OutreachConfig:
     # salience and the owner's daily budgets (they spend no human attention); this
     # cap is what stops a loop from flooding a peer instead.
     agent_daily_per_peer: int = 50
+    # Loop brakes for turns the peer collector admits from a remote Genesis.
+    # Past either, a message is kept, ACKed and announced,
+    # not run; they are brakes, never cost controls.
+    peer_collect_max_per_context: int = 6
+    peer_collect_max_per_remote_daily: int = 40
 
     def __post_init__(self) -> None:
         if self.delivery_routing is None:
@@ -245,6 +250,10 @@ def save_outreach_config(config: OutreachConfig, path: Path | None = None) -> No
             "hours": list(config.voice_hours),
         },
         "delivery_routing": dict(config.delivery_routing),
+        "peer_collect": {
+            "max_auto_turns_per_context": config.peer_collect_max_per_context,
+            "max_auto_turns_per_remote_daily": config.peer_collect_max_per_remote_daily,
+        },
     }
 
     import tempfile
@@ -261,6 +270,19 @@ def save_outreach_config(config: OutreachConfig, path: Path | None = None) -> No
     except Exception:
         Path(tmp_path).unlink(missing_ok=True)
         raise
+
+
+def _brake(raw: dict, key: str, default: int) -> int:
+    """A peer-collection loop brake: a whole number >= 1, else the default with a warning.
+
+    The file is owner-edited and has no other validator; a string, zero or null
+    would otherwise reach the collector's comparison on every tick.
+    """
+    value = (raw.get("peer_collect") or {}).get(key, default)
+    if type(value) is int and value >= 1:
+        return value
+    logger.warning("peer_collect.%s must be a whole number >= 1; using %d", key, default)
+    return default
 
 
 def load_outreach_config(path: Path | None = None) -> OutreachConfig:
@@ -315,4 +337,10 @@ def load_outreach_config(path: Path | None = None) -> OutreachConfig:
             **_DEFAULTS.delivery_routing,
             **raw.get("delivery_routing", {}),
         },
+        peer_collect_max_per_context=_brake(
+            raw, "max_auto_turns_per_context", _DEFAULTS.peer_collect_max_per_context
+        ),
+        peer_collect_max_per_remote_daily=_brake(
+            raw, "max_auto_turns_per_remote_daily", _DEFAULTS.peer_collect_max_per_remote_daily
+        ),
     )

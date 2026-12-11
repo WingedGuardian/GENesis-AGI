@@ -192,6 +192,8 @@ async def test_no_unexpected_tables(db):
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
         "peer_outbox",  # retained collection and reply anchors
+        "peer_remotes",  # remote Genesis installs this one collects from
+        "peer_collected",  # messages collected from a remote, with their state
         "resume_marks",  # /resume done-marker verdicts, one row per judged session
         "learned_rules",  # rules learned from the owner's corrections
         "learned_rule_evidence",  # the owner words each learned rule rests on
