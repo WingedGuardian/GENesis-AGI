@@ -42,6 +42,13 @@ _FIELD = re.compile(
     r"(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(?P<value>.*?)\s*$",
     re.IGNORECASE,
 )
+#: A line that can be a field once rendered: a label before a colon, with only
+#: markup (``*``, ``_``, backticks, ``+``, ``-``, spaces) around it. Only these
+#: lines are rendered, so the work stays one inline parse per field line.
+_FIELD_HINT = re.compile(
+    r"^[\s*_`+-]*(?:Seen in operation|Reachable because|Exempt|Tabled|Cause)[\s*_`]*:",
+    re.IGNORECASE,
+)
 #: A "not seen" spelled any way but the one the rule reads.
 _NOT_SEEN_SPELLING = re.compile(r"(?:no|not|none|never|nowhere|n/?a|unknown)\b", re.IGNORECASE)
 _CAUSE = re.compile(
@@ -71,6 +78,8 @@ TABLING_CALL = (
     'follow_up_create(content="<the finding>", reason="below the filing bar: not seen in '
     'operation", strategy="user_input_needed", work_state="deferred_cold", '
     'dedup_key="<repo path or component>::<defect-in-up-to-eight-words>")'
+    ' (a validator passes request_key="<letters, digits, _ or -; up to 128>" in place of'
+    " dedup_key)"
 )
 
 
@@ -134,7 +143,7 @@ def read(body: str) -> Evidence | None:
         found.after_expected = expected_at is None or expected_at < line
         end = next((ln for ln, d, _ in headings[n + 1 :] if d <= depth), len(lines))
         for raw in lines[line + 1 : end]:
-            if not raw.strip():
+            if not _FIELD_HINT.match(raw):
                 continue
             # The line as it renders, one line at a time: `no`, **no** and no
             # all read as no, and no closing marker is left in the value.
@@ -153,6 +162,25 @@ def problems(body: str, *, defect: bool = False) -> list[str] | None:
     says so from the labels (``kind:defect`` or ``bug``), and a body with a
     Verification section is one whatever the labels say."""
     return check(body, defect=defect)[0]
+
+
+def is_defect(labels, body: str) -> bool:
+    """Whether a filing with ``labels`` and ``body`` is a defect, so owes a Cause
+    line: a ``kind:defect`` or ``bug`` label, or a bug-form body with no ``kind:``
+    label (``issue_labels.derived`` gives it ``kind:defect``). Both filing hooks
+    use this, so the pre- and after-filing checks agree. A Verification section
+    makes a body a defect too; ``problems`` reads that from the body itself."""
+    given = [x.strip().casefold() for x in labels or []]
+    if {"kind:defect", "bug"} & set(given):
+        return True
+    if any(x.startswith("kind:") for x in given):
+        return False
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.append(here)
+    import premise_gate  # noqa: PLC0415
+
+    return premise_gate.is_bug_form(body)
 
 
 def check(body: str, *, defect: bool = False) -> tuple[list[str] | None, str | None]:
@@ -256,14 +284,15 @@ _UPDATE_CALL = (
 )
 
 
-def _db_path() -> Path:
+def _db_path(timeout: float = 5.0) -> Path | None:
     """The Genesis DB the server uses, by ``genesis.env.genesis_db_path``'s
     precedence: ``GENESIS_DB_PATH`` (``~`` expanded), then ``GENESIS_REPO_ROOT``
     (``~`` expanded) plus ``data/genesis.db``. With neither set, the root is the
     MAIN checkout of the repository this script sits in, found through git's
     common directory: a session filing from a linked worktree must reach the
     serving install's database, not a worktree path (where a stray copy may
-    exist). Outside git, this script's own checkout."""
+    exist). Outside git, this script's own checkout. None when git does not
+    answer within ``timeout`` seconds: a guess could be that worktree path."""
     import os  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
 
@@ -277,8 +306,10 @@ def _db_path() -> Path:
     try:
         common = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, timeout=5, check=True,
+            capture_output=True, text=True, timeout=max(0.05, timeout), check=True,
         ).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError):
         common = ""
     if common:
@@ -299,11 +330,17 @@ def promote(prefix: str, issue_url: str, *, timeout: float) -> str:
     raises: a missing or fenced database, or one busy past ``timeout`` seconds,
     is reported with the call to finish it by hand."""
     import sqlite3  # noqa: PLC0415
+    import time  # noqa: PLC0415
     from datetime import UTC, datetime  # noqa: PLC0415
 
+    # One budget for the whole promotion: resolving the database (a git call)
+    # and waiting on it share ``timeout``.
+    end = time.monotonic() + timeout
     follow_up_id = prefix
     by_hand = _UPDATE_CALL.format(id=f"<the id starting {prefix}>", url=issue_url)
-    db = _db_path()
+    db = _db_path(timeout)
+    if db is None:
+        return f"Tabled {follow_up_id}: the database was not found in time; finish it with {by_hand}"
     if not db.is_file():
         return f"Tabled {follow_up_id}: no Genesis database here; finish it with {by_hand}"
     try:
@@ -320,7 +357,11 @@ def promote(prefix: str, issue_url: str, *, timeout: float) -> str:
     note = f"filed as {issue_url}"
     try:
         # mode=rw: never create a database that vanished since the check above.
-        conn = sqlite3.connect(f"file:{db}?mode=rw", uri=True, timeout=max(0.05, timeout))
+        # as_uri percent-encodes the path, so a `?` or `#` in it stays the path.
+        conn = sqlite3.connect(
+            db.resolve().as_uri() + "?mode=rw", uri=True,
+            timeout=max(0.05, end - time.monotonic()),
+        )
         try:
             rows = conn.execute(
                 "SELECT id, kind, pinned, status, escalated_to FROM follow_ups"

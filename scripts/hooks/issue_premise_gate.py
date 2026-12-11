@@ -260,6 +260,13 @@ def _on_alarm(_signum, _frame):
     raise _ParseTimeout
 
 
+#: After the first alarm, the timer fires again this often until it is cancelled.
+#: An alarm that lands in a weakref callback or a ``__del__`` is reported as
+#: "Exception ignored" and dropped (MEASURED on CI 2026-12-10: the hostile body
+#: then ran 2.1 s against a 0.2 s limit); the next alarm ends the parse.
+_ALARM_REPEAT_S = 0.05
+
+
 def _summary_message(chars: int) -> str:
     """The fix for a body whose summary is missing or too short, for the agent."""
     return (
@@ -302,7 +309,7 @@ def _bounded_owed_message(
     previous = signal.signal(signal.SIGALRM, _on_alarm)
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, left)
+            signal.setitimer(signal.ITIMER_REAL, left, _ALARM_REPEAT_S)
             with plan_doc.reuse_parses():
                 body = issue.get("body") or ""
                 return (
@@ -554,13 +561,10 @@ def _evidence_problems(issue: dict, body: str) -> list[str] | None:
     """``issue_evidence.problems`` for the body. A defect (``kind:defect`` or
     ``bug``, or a Verification section) also owes a Cause line, and so does a
     bug-form body with no ``kind:`` label, which ``_label_reason`` accepts as
-    ``kind:defect`` (``issue_labels.derived``)."""
-    given = issue.get("labels") or []
-    labels = {x.casefold() for x in given}
-    derived = not issue_labels._on_axis(given, "kind") and pg.is_bug_form(body)
-    return issue_evidence.problems(
-        body, defect=derived or bool(labels & {"kind:defect", pg.BUG_LABEL})
-    )
+    ``kind:defect`` (``issue_labels.derived``). ``issue_evidence.is_defect`` is
+    that rule, shared with the after-filing advisory."""
+    defect = issue_evidence.is_defect(issue.get("labels") or [], body)
+    return issue_evidence.problems(body, defect=defect)
 
 
 def _evidence_reason(found: list[str] | None, where: str, source: str) -> str | None:

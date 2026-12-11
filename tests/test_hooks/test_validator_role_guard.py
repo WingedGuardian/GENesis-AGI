@@ -108,6 +108,11 @@ _FILE = '--title-file t.md --body-file b.md --kind kind:gap --area area:other --
     f'scripts/file_tracker_issue.py {_FILE}',
     f'bash -c "python3 scripts/file_tracker_issue.py {_FILE}"',
     f'PYTHONPATH=scripts python3 -m file_tracker_issue {_FILE}',
+    f'python3 -m scripts.file_tracker_issue {_FILE}',
+    f'python3 -I -E -m scripts.file_tracker_issue {_FILE}',
+    f'python3 -mscripts.file_tracker_issue {_FILE}',
+    f'python3 -m runpy scripts.file_tracker_issue {_FILE}',
+    f'PYTHONPATH=scripts python3 -m runpy file_tracker_issue {_FILE}',
     f'python3 scripts/file_tracker_issue.py {_FILE} --validation-p 1 --validation-client codex',
 ])
 def test_a_filing_without_validator_attribution_is_denied(role, command):
@@ -119,6 +124,8 @@ def test_a_filing_without_validator_attribution_is_denied(role, command):
     f'python3 scripts/file_tracker_issue.py {_FILE} --validation-pr 7 --validation-client codex',
     f'python3 scripts/file_tracker_issue.py {_FILE} --validation-pr=7 --validation-client=codex',
     'python3 scripts/file_tracker_issue.py --comment-on 7 --body-file b.md',
+    f'python3 -m scripts.file_tracker_issue {_FILE} --validation-pr 7 --validation-client codex',
+    'python3 -m runpy scripts.file_tracker_issue --comment-on 7 --body-file b.md',
 ])
 def test_an_attributed_filing_or_a_comment_stays_allowed(role, command):
     check(role, command)

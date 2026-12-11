@@ -274,6 +274,10 @@ def _on_alarm(_signum, _frame):
     raise _ParseTimeout
 
 
+#: After the first alarm, the timer fires again this often until it is cancelled.
+_ALARM_REPEAT_S = 0.05
+
+
 def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
                     deadline: float) -> list[str]:
     """For a new issue on the configured public repo: complete the tabled finding
@@ -293,31 +297,40 @@ def _evidence_notes(url: str, repo: str, num: int, body: str, labels: list[str],
     except Exception:  # noqa: BLE001 - advisory; the dup check still runs
         return []
     notes = []
-    defect = bool({x.casefold() for x in labels} & {"kind:defect", "bug"})
     # One parse, bounded by what is left before the search's reserve: a hostile
     # body the pre-filing hook let through on its parse limit reaches here too.
     unread = (
-        f"{repo}#{num}: the Evidence check after filing did not run (reading the body "
-        "outlasted this hook's deadline); check its Evidence section and any `Tabled:` "
-        "line by hand."
+        f"{repo}#{num}: the Evidence check after filing did not run ({{why}}); check its "
+        "Evidence section and any `Tabled:` line by hand."
     )
     left = deadline - time.monotonic() - _SEARCH_RESERVE_S
     if left <= 0:
-        return [unread]
+        return [unread.format(why="this hook's deadline had passed")]
     previous = signal.signal(signal.SIGALRM, _on_alarm)
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, left)
+            # Repeating: an alarm that lands in a weakref callback or a __del__
+            # is reported as "Exception ignored" and dropped; the next one ends it.
+            signal.setitimer(signal.ITIMER_REAL, left, _ALARM_REPEAT_S)
+            # The pre-filing hook's defect rule, bug-form body included.
+            defect = issue_evidence.is_defect(labels, body)
             found, tabled = issue_evidence.check(body, defect=defect)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except _ParseTimeout:
-        return [unread]
+        return [unread.format(why="reading the body outlasted this hook's deadline")]
     finally:
         signal.signal(signal.SIGALRM, previous)
+    if found is None:  # no Markdown parser: nothing judged, so nothing promoted
+        return [unread.format(why="no Markdown parser could be loaded")]
     if tabled and not found:
         left = deadline - time.monotonic() - _SEARCH_RESERVE_S
-        notes.append(issue_evidence.promote(tabled, url, timeout=min(2.0, max(0.05, left))))
+        notes.append(
+            issue_evidence.promote(tabled, url, timeout=min(2.0, left))
+            if left > 0
+            else f"Tabled {tabled}: not completed, because this hook's deadline had passed; "
+            "complete it with follow_up_update."
+        )
     elif tabled:
         notes.append(
             f"Tabled {tabled}: not completed, because the Evidence section below is not "

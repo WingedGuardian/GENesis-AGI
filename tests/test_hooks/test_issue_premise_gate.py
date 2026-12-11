@@ -933,6 +933,39 @@ def test_19b_a_hostile_body_is_answered_within_the_limit(monkeypatch, capsys, tm
         assert code == 2 and "no `## Premise checks` section" in err and out == ""
 
 
+def test_19b_a_timeout_swallowed_once_still_ends_the_parse(monkeypatch, capsys):
+    """CI, 2026-12-10: the alarm landed in a GC weakref callback, where Python
+    reports the raise as "Exception ignored" and drops it, and the hostile body
+    then took 2.1 s. One swallowed alarm must not lose the limit: the timer
+    repeats until it is cancelled."""
+    import signal
+
+    monkeypatch.setattr(hook, "_PARSE_LIMIT_S", 0.2)
+    hook._load()
+    swallowed = []
+
+    def slow(issue):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                while time.monotonic() < deadline:
+                    pass
+            except hook._ParseTimeout:
+                if swallowed:
+                    raise
+                swallowed.append(1)  # as an unraisable in a weakref callback
+        return None
+
+    monkeypatch.setattr(hook.pg, "owed_message", slow)
+    started = time.monotonic()
+    code, out, err = _call(monkeypatch, capsys, _create(_b(MISSING)))
+    elapsed = time.monotonic() - started
+    assert swallowed == [1]
+    assert elapsed < 2, elapsed
+    assert (code, err) == (0, "") and "did not run" in out
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
 def test_19c_a_normal_body_is_judged_under_the_limit_and_the_timer_is_cancelled(
     monkeypatch, capsys
 ):

@@ -505,11 +505,13 @@ def _scripts(segment):
             return
         kind, operand, rest = entry
         if kind == '-m':
+            if operand == 'runpy' and rest:  # `-m runpy <module>` runs that module
+                operand, rest = rest[0], rest[1:]
             if operand == 'genesis':
                 _genesis_writer(rest)
             elif operand.startswith('genesis.'):
                 _genesis_module(operand, rest)
-            elif operand == 'file_tracker_issue':
+            elif operand.rsplit('.', 1)[-1] == 'file_tracker_issue':  # any package path
                 _filer(rest)
             return
     elif name == 'genesis':

@@ -707,6 +707,75 @@ def test_evidence_a_slow_parse_is_bounded_and_the_search_still_runs(monkeypatch,
     assert "Duplicate check for acme/widgets#77" in note  # the search still answered
 
 
+def test_evidence_a_timeout_swallowed_once_still_ends_the_parse(monkeypatch, capsys):
+    """The premise gate's test_19b, here: an alarm that lands in a GC weakref
+    callback is reported as "Exception ignored" and dropped. One swallowed alarm
+    must not lose the limit: the timer repeats until it is cancelled."""
+    import signal
+    import time
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import issue_evidence
+
+    swallowed = []
+
+    def slow(body):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                while time.monotonic() < deadline:
+                    pass
+            except hook._ParseTimeout:
+                if swallowed:
+                    raise
+                swallowed.append(1)  # as an unraisable in a weakref callback
+        return None
+
+    monkeypatch.setattr(issue_evidence, "read", slow)
+    monkeypatch.setattr(hook, "_DEADLINE_S", hook._SEARCH_RESERVE_S + 0.5)
+    started = time.monotonic()
+    note, seen, _ = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n")
+    elapsed = time.monotonic() - started
+    assert swallowed == [1]
+    assert elapsed < 2, elapsed
+    assert seen == []
+    assert "did not run (reading the body outlasted this hook's deadline)" in note
+    assert "Duplicate check for acme/widgets#77" in note
+    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+
+
+def test_evidence_a_parse_that_spends_the_deadline_completes_nothing(monkeypatch):
+    """The parse can end inside its timer and still leave no time before the
+    search's reserve. The promotion is then skipped and said, never started on a
+    budget it does not have."""
+    import time
+
+    monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "acme/widgets")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import issue_evidence
+
+    seen = []
+    monkeypatch.setattr(issue_evidence, "promote", lambda *a, **k: seen.append(a) or "promoted")
+    real = issue_evidence.check
+
+    def check_then_late(body, **kw):
+        result = real(body, **kw)
+        # The clock ran on meanwhile: nothing is left before the search's reserve.
+        monkeypatch.setattr(hook, "_SEARCH_RESERVE_S", hook._DEADLINE_S + 60)
+        return result
+
+    monkeypatch.setattr(issue_evidence, "check", check_then_late)
+    deadline = time.monotonic() + hook._SEARCH_RESERVE_S + 5
+    notes = hook._evidence_notes(
+        BASE + "77", "acme/widgets", 77, _EVIDENT + "Tabled: 0123abc\n", [], deadline
+    )
+    assert seen == []
+    assert notes == [
+        "Tabled 0123abc: not completed, because this hook's deadline had passed; "
+        "complete it with follow_up_update."
+    ]
+
+
 def test_evidence_a_valid_body_gets_no_backstop_note(monkeypatch, capsys):
     note, _, _ = _filed(monkeypatch, capsys, _EVIDENT)
     assert note is None or "Evidence section" not in note
@@ -723,6 +792,33 @@ def test_evidence_a_failing_promotion_never_breaks_the_hook(monkeypatch, capsys)
 
     note, _, _ = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n", promote=boom)
     assert "the Evidence check after filing hit an internal error (RuntimeError)" in note
+
+
+_BUG_FORM = (
+    "### Description\n\nsome text that a reporter wrote about what they saw\n\n"
+    "### Steps to reproduce\n\nsome text that a reporter wrote about what they did\n\n"
+    "### Evidence\nSeen in operation: a CI run on main\n"
+)
+
+
+def test_evidence_a_bug_form_body_owes_the_cause_after_filing_as_before(monkeypatch, capsys):
+    """The pre-filing hook's rule: a bug-form body with no `kind:` label is a
+    defect (the server gives it `kind:defect`), so it owes a Cause line."""
+    note, _, _ = _filed(monkeypatch, capsys, _BUG_FORM, labels=["area:other"])
+    assert "needs a `Cause:` line" in note
+    note, _, _ = _filed(monkeypatch, capsys, _BUG_FORM, labels=["kind:gap"])
+    assert note is None or "Cause" not in note
+
+
+def test_evidence_an_unavailable_parser_is_said_and_promotes_nothing(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import issue_evidence
+
+    monkeypatch.setattr(issue_evidence, "read", lambda body: None)
+    note, seen, _ = _filed(monkeypatch, capsys, _EVIDENT + "Tabled: 0123abc\n")
+    assert seen == []
+    assert "the Evidence check after filing did not run (no Markdown parser" in note
+    assert "Duplicate check for acme/widgets#77" in note
 
 
 def test_evidence_an_invalid_body_does_not_complete_its_tabled_row(monkeypatch, capsys):

@@ -76,6 +76,8 @@ def test_no_alone_is_below_the_bar_and_prints_the_tabling_call():
     assert len(found) == 1
     assert "below the filing bar" in found[0]
     assert 'work_state="deferred_cold"' in found[0] and "dedup_key=" in found[0]
+    # A validator's follow_up_create refuses dedup_key, so the call names its key.
+    assert "(a validator passes request_key=" in found[0] and "in place of dedup_key)" in found[0]
     assert "Tabled: <the first 7 characters of that id>" in found[0]
 
 
@@ -377,6 +379,82 @@ def test_from_a_linked_worktree_the_database_is_the_main_checkouts(tmp_path, mon
     assert ev._db_path() == main / "data" / "genesis.db"
     monkeypatch.setattr(ev, "__file__", str(tmp_path / "plain" / "scripts" / "issue_evidence.py"))
     assert ev._db_path() == tmp_path / "plain" / "data" / "genesis.db"  # outside git
+
+
+def test_promote_bounds_the_database_lookup_by_its_timeout(monkeypatch):
+    """The git lookup shares the promotion's budget; one that does not answer in
+    time completes nothing and gives the call, rather than guessing a path."""
+    import subprocess
+
+    seen = []
+
+    def stalled(argv, **kw):
+        seen.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.delenv("GENESIS_DB_PATH", raising=False)
+    monkeypatch.delenv("GENESIS_REPO_ROOT", raising=False)
+    monkeypatch.setattr(subprocess, "run", stalled)
+    note = ev.promote(_ID, _URL, timeout=0.3)
+    assert seen == [0.3]
+    assert "not found in time" in note and "follow_up_update(" in note
+
+
+async def test_promote_reaches_a_database_whose_path_holds_uri_characters(
+    tmp_path, monkeypatch
+):
+    """`?` and `#` in a directory name are part of the path, not a query. The
+    directory is real, not a symlink, so resolve() keeps both characters."""
+    from genesis.db.connection import get_db
+    from genesis.db.schema import create_all_tables, seed_data
+
+    odd = tmp_path / "a?b#c"
+    odd.mkdir()
+    conn = await get_db(odd / "genesis.db")
+    try:
+        await create_all_tables(conn)
+        await seed_data(conn)
+        await conn.commit()
+        fid = await _tabled(conn)
+        monkeypatch.setenv("GENESIS_DB_PATH", str(odd / "genesis.db"))
+        assert ev.promote(fid[:7], _URL, timeout=2.0) == f"Tabled {fid}: completed, filed as {_URL}."
+        assert (await _row(conn, fid))["escalated_to"] == _URL
+    finally:
+        await conn.close()
+
+
+def test_only_field_lines_are_rendered(monkeypatch):
+    """Rendering stays one inline parse per field line, never one per line of a
+    long Evidence section."""
+    plan_doc = ev._plan_doc()
+    real = plan_doc._parser
+    calls = []
+
+    def counting():
+        md = real()
+        inner = md.parseInline
+        md.parseInline = lambda src, env=None: calls.append(src) or inner(src, env)
+        return md
+
+    monkeypatch.setattr(plan_doc, "_parser", counting)
+    filler = ["*a " * 50] * 200
+    found = ev.problems(_body("Seen in operation: **no**", *filler, "- __Exempt__: owner"))
+    assert found == []
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("labels", "body", "defect"),
+    [
+        (["kind:defect"], "x", True),
+        (["bug", "kind:gap"], "x", True),
+        (["kind:gap"], "### Description\n\nx\n\n### Steps to reproduce\n\ny\n", False),
+        (["area:other"], "### Description\n\nx\n\n### Steps to reproduce\n\ny\n", True),
+        (["area:other"], "A summary.\n\n## What happens\n\nx\n", False),
+    ],
+)
+def test_is_defect_is_the_pre_filing_rule(labels, body, defect):
+    assert ev.is_defect(labels, body) is defect
 
 
 async def test_promote_reaches_a_relocated_install(file_db, tmp_path, monkeypatch):
