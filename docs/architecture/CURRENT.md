@@ -2253,8 +2253,17 @@ the shared banner is not an assertion about all concurrent sessions.
   `agent_send` is denied to observe/restricted mail profiles and available to
   permitted interact turns. Pending/deferred delivery preserves typed message
   identity. ACKs confer no owner engagement or approval. This is a pull channel,
-  not an HTTP sender or new listener; the separately operated peer client must
-  durably deduplicate before ACK/execution. See `docs/reference/agent-outbox.md`.
+  not a new listener; an external peer client must durably deduplicate before
+  ACK/execution. See `docs/reference/agent-outbox.md`.
+  `peers/collector.py` is Genesis's own client of that contract, for another
+  Genesis owned by the same person: the `peer_collect` job (learning scheduler,
+  every 2 min) polls each enabled `peer_remotes` entry over HTTPS (30 s, no
+  redirects), admits a turn in-process through `ConversationService.send` before
+  ACKing, and posts the disclosed full result back as the reply. `peer_collected`
+  holds each message's state and texts; `peer_collect` in outreach.yaml sets the
+  per-context and per-day loop brakes. A turn cut off by a restart after it started
+  is held for the owner (one that never started is retried). Owner levers: `peers remote` and
+  `peers collected` (`peers/remotes.py`).
 - **channels/**: adapter framework. Telegram (`bridge.py` =
   `genesis-bridge.service`, boots a full runtime — LEGACY FALLBACK ONLY:
   it yields at startup, exit 200, when the genesis-server process lock is

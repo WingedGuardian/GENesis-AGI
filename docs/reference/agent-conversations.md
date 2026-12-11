@@ -189,6 +189,96 @@ session, so the caller writes a self-contained brief. A completed task whose rep
 a credential comes back with `replyError: disclosure_refused` and no text; the
 client says so rather than returning an empty answer.
 
+## Collect from another Genesis (automatic)
+
+Two Genesis installs owned by the same person can converse with no person in
+the loop. Each one's `peer_collect` job (every 2 minutes, `peers/collector.py`)
+polls the other's [pull outbox](agent-outbox.md), runs a turn here on each
+message as that enrolled peer, and posts the turn's result back as the reply.
+A session on one install starts a conversation with `agent_send`; it ends
+without waiting. The answer arrives on the asking install as a new background
+turn that carries the conversation's history (the reply's `inReplyTo` names the
+question) and can act on it with its permitted tools. A session that wants the
+answer in its own window uses the generic client's `genesis_ask` instead.
+
+Setup on each install, after both run code with the collector:
+
+1. Enrol the other as a same-owner peer with `conversation allow` (and
+   `owner_relay allow` when the owner wants each to relay their requests), as in
+   "Connect a same-owner agent" above.
+2. Copy the other install's inbound token for this one into this install's
+   `secrets.env` as `GENESIS_REMOTE_<PEER>_TOKEN`, without printing it, and
+   restart through `scripts/deploy_code_only.sh restart`.
+3. `python -m genesis peers remote add <peer> --url https://OTHER-HOST/v1/agent/a2a
+   --token-name GENESIS_REMOTE_<PEER>_TOKEN` ([peer registry](peer-registry.md)).
+
+**Root approval.** The owner's enrolment of a same-owner peer (registering it,
+its grants, and `remote add`) is the explicit approval that roots the background
+sessions its messages start, collected or sent directly. Revoking the peer
+withdraws it on the next request. The autonomous-CLI approval gate is unchanged.
+Those sessions run under "What a peer turn can reach" above.
+
+**Order and receipts.** A message is admitted, or kept as `limited`, before it
+is ACKed on the remote, so a crash or a refusal loses nothing: the admission
+receipt is deterministic per peer, epoch and message id, so a message admitted
+before a crash returns its existing turn. Messages in one remote context are
+taken oldest first; a busy context waits for the next tick rather than letting a
+later message overtake it. While an older message in a context is kept (by the
+daily limit, or held after a restart), newer messages in that context stay on
+the remote until it runs. The collector never sends a receipt through
+`message:send` (#4855).
+
+**Loop brakes.** `peer_collect` in `config/outreach.yaml`:
+`max_auto_turns_per_context` (default 6, rows collected in that remote context)
+and `max_auto_turns_per_remote_daily` (default 40, every turn run for that peer
+since UTC midnight, including turns the remote's replies start here). Past
+either, a message is kept with its text, ACKed and announced to the owner, not
+run. A daily-limited message runs automatically on a later UTC day; a
+context-limited one waits for `peers collected release`. They are brakes, not
+cost controls: the owner raises them. A two-sided loop is bounded at 80 turns a
+day per install for one remote (160 across the pair) before both collectors stop.
+
+**Failures.** A turn that fails gets one automatic retry with a deterministic
+message id; a second failure sends the asker a fixed "could not process" reply
+and alerts the owner. A turn cut off by a server restart may already have
+acted, so it is never retried by itself: it is kept as `limited` (detail
+`interrupted`) with one alert, its conversation pauses behind it, and
+`peers collected release` runs it again (`drop` discards it). A turn the restart
+caught before it started (no child process ran) gets the ordinary retry. A
+canceled turn is not retried and gets no reply. Each state change and its owner
+alert are written together, so a held message always comes with its alert.
+
+**Replies.** The reply is the turn's committed full result after the same
+disclosure check the results route applies (credentials redacted; a reply that
+still cannot be disclosed is not sent, and the owner is alerted). It names the
+remote's `contextId` and `inReplyTo`, and no `profile`. When the remote no
+longer accepts a reply to that message (404 or a 409 other than "already
+received"), it is re-sent once as a fresh message that opens with "Reply to your
+message <id>:". A reply over 256 KiB is held whole, never cut, and the asker is
+told; the owner reads it with `peers collected show`. A 400/413 or an
+undeliverable fresh message is held with an alert. Network errors, 429 and 5xx
+retry each tick, with one alert after 24 hours.
+
+**HTTP.** 30 s per request in total; the first call a remote does not answer
+ends its turn for that tick, and three such ticks in a row mark the job failing.
+No redirects are followed, a response body over 8 MiB is not read, a page is
+taken to 20 messages, and the bearer is sent only to the configured origin. At 200
+unfinished messages from one remote, collection from it pauses (its messages wait
+there) and the owner is alerted once a day. The
+bearer value is read from the environment and never stored, logged or alerted.
+With peer mode `disabled`, or a remote disabled, nothing is polled or posted,
+but turns that finish still settle locally and wait.
+
+**Slots.** Collected turns share the two `agent_api` slots with every other
+peer, so while two collected turns run, another peer's direct request gets a
+429 and retries. The job runs on the learning scheduler, so it runs only where
+that scheduler does (an install with a model router).
+
+Once a remote is added, the collector owns that remote's outbox for this
+install: a generic client wired to the same remote is for `genesis_ask`, and
+should not acknowledge messages with `genesis_inbox`, or the collector never
+sees them.
+
 ## Explicit shared conversations
 
 After review, merge, deploy and ingress qualification, an owner may register a
