@@ -752,8 +752,10 @@ async def reference_lookup(
     confidence, source_doc, ingested_at, origin}`` where ``origin`` is
     ``"vector"``, ``"fts"``, or ``"both"``. ``name`` is the entry's searchable
     name; a credential's ``concept`` is its opaque key, which
-    ``reference_store(entry_key=...)`` takes. When a credentials-kind entry
-    surfaces, an audit row is written to ``credential_access_log``.
+    ``reference_store(entry_key=...)`` takes. For a credential result this
+    authorized tool restores the held value and description in ``body`` and
+    records access in ``credential_access_log``. The credential's indexed
+    representation uses placeholders for the held fields.
     """
     memory_mod = _memory_mod()
     memory_mod._require_init()

@@ -509,7 +509,18 @@ async def delete_reference_entry(
     can't be used as a generic knowledge-unit delete. Returns ``True`` if a
     row was deleted, ``False`` if no row existed with that id.
     """
+    import asyncio
+
+    from genesis.db.request_database import settle_resource_task
+    from genesis.knowledge.lifetime import writer
+
+    async with writer(db):
+        return await settle_resource_task(asyncio.create_task(_delete_reference_entry(db, store, unit_id)))
+
+
+async def _delete_reference_entry(db: aiosqlite.Connection, store: Any | None, unit_id: str) -> bool:
     from genesis.db.crud import knowledge as knowledge_crud
+    from genesis.memory.legacy_credentials import delete_inline_reference
 
     row = await knowledge_crud.get(db, unit_id)
     if row is None:
@@ -522,11 +533,8 @@ async def delete_reference_entry(
 
     qdrant_id = row.get("qdrant_id")
     # store.store dedups by exact content, so two non-credential units can share
-    # one point: never delete a point another unit still names. For a credential
-    # the check is reliable: its writes never reuse a point (dedup=False in
-    # ingest_knowledge_unit), so no other unit can name it. Two concurrent
-    # deletes of the last owners of a SHARED (non-credential, or pre-change)
-    # point can still both skip the delete.
+    # one point. Keep any point another unit still names. Modern credential
+    # writes use their own points.
     shared = bool(qdrant_id) and await knowledge_crud.qdrant_point_named_elsewhere(
         db, qdrant_id, exclude_id=unit_id,
     )
@@ -554,6 +562,11 @@ async def delete_reference_entry(
                 f"(qdrant_id={qdrant_id}): vector store unavailable"
             )
 
-    deleted = await knowledge_crud.delete(db, unit_id)
+    if qdrant_id and (store is None or shared) and row["secret_ref"] is None and holds_secret(
+        row["project_type"], row["domain"],
+    ):
+        deleted = await delete_inline_reference(db, row)
+    else:
+        deleted = await knowledge_crud.delete(db, unit_id)
     logger.info("Reference entry %s deleted: %s", unit_id, deleted)
     return deleted
