@@ -1,0 +1,1 @@
+- The dashboard's raw config editor can no longer turn off the autonomous-session approval gate silently. Saving `autonomous_cli_policy.yaml`, or the overlay the gate reads, so that `manual_approval_required` ends up off (including `0`, `null` or an empty value) now needs the same explicit confirmation as the settings page, and a confirmed change sends the same notice.
