@@ -35,14 +35,34 @@ def migration(tmp_path):
     def command(action, *, background=False, **overrides):
         argv = ["bash", str(SCRIPT), action]
         env = environment | overrides
+        process = subprocess.Popen(
+            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
         if background:
-            return subprocess.Popen(
-                argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, start_new_session=True,
-            )
-        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=45)
+            return process
+        try:
+            stdout, stderr = process.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            # The worker runs in its own process group; let the launcher's
+            # trap stop it, then end whatever is left of the session.
+            process.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=6)
+            _kill_session(process.pid)
+            process.communicate(timeout=15)
+            raise
+        return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
     return command, target, state, secrets
+
+
+def _kill_session(session_id):
+    for stat_path in Path("/proc").glob("[0-9]*/stat"):
+        with suppress(IndexError, OSError, ValueError):
+            fields = stat_path.read_text().rsplit(")", 1)[1].split()
+            if int(fields[3]) == session_id:
+                os.kill(int(stat_path.parent.name), signal.SIGKILL)
 
 
 def test_commission_is_idempotent_and_bound_to_its_backend(migration, tmp_path):
@@ -121,6 +141,17 @@ def test_bad_encryption_output_cannot_publish_authority(migration, tmp_path):
     executable.chmod(0o700)
     result = command("commission", PATH=f"{tmp_path}:{os.environ['PATH']}")
     assert result.returncode == 1
+    assert list(target.iterdir()) == []
+
+
+def test_fenced_scratch_root_from_the_dotenv_refuses(migration, tmp_path):
+    command, target, _, secrets = migration
+    live = tmp_path / "live"
+    live.mkdir()
+    secrets.write_text(secrets.read_text() + f"GENESIS_BACKUP_TMPDIR={live / 'scratch'}\n")
+    result = command("commission", GENESIS_TEST_FENCE_LIVE_ROOTS=str(live))
+    assert result.returncode == 97, result.stderr
+    assert list(live.iterdir()) == []
     assert list(target.iterdir()) == []
 
 
@@ -212,3 +243,74 @@ def test_unpublished_generation_is_preserved_on_a_new_commission(migration):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() != orphan.name
     assert orphan_bytes.read_bytes() == b"earlier unrecognized data"
+
+
+# The destination accepts ordinary writes but refuses hard links (vfat, exfat,
+# some FUSE or CIFS mounts). The stub `ln` and the site hook fail both link
+# paths with EPERM; the hook can also refuse RENAME_NOREPLACE.
+_NO_LINK_SITE = """\
+import ctypes
+import errno
+import os
+
+
+def _no_link(*args, **kwargs):
+    raise PermissionError(errno.EPERM, "fixture destination has no hard links")
+
+
+os.link = _no_link
+if os.environ.get("FIXTURE_NO_RENAME_NOREPLACE"):
+    class _Unsupported:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+    class _Library:
+        def __init__(self, *args, **kwargs):
+            self.renameat2 = _Unsupported()
+
+    ctypes.CDLL = _Library
+"""
+
+
+def _without_hard_links(directory, *, rename_noreplace):
+    directory.mkdir()
+    ln = directory / "ln"
+    ln.write_text('#!/usr/bin/env bash\necho "ln: Operation not permitted" >&2\nexit 1\n')
+    ln.chmod(0o700)
+    (directory / "sitecustomize.py").write_text(_NO_LINK_SITE)
+    env = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory)}
+    if not rename_noreplace:
+        env["FIXTURE_NO_RENAME_NOREPLACE"] = "1"
+    return env
+
+
+def test_commission_publishes_on_a_destination_without_hard_links(migration, tmp_path):
+    command, target, _, _ = migration
+    env = _without_hard_links(tmp_path / "no-links", rename_noreplace=True)
+    first = command("commission", **env)
+    assert first.returncode == 0, first.stderr
+    generation = first.stdout.strip()
+    family = target / "Genesis/unit-host/transcript-verified"
+    assert sorted(path.name for path in family.iterdir()) == sorted((generation, "active.json.gpg"))
+    assert sorted(path.name for path in (family / generation).iterdir()) == ["generation.json.gpg", "objects"]
+    locator_before = (family / "active.json.gpg").read_bytes()
+    assert command("status", **env).stdout.strip() == generation
+    assert command("commission", **env).stdout.strip() == generation
+    assert (family / "active.json.gpg").read_bytes() == locator_before
+
+
+def test_destination_without_create_only_publication_refuses_before_reserving(migration, tmp_path):
+    command, target, _, _ = migration
+    env = _without_hard_links(tmp_path / "no-links", rename_noreplace=False)
+    family = target / "Genesis/unit-host/transcript-verified"
+    for _ in range(2):
+        result = command("commission", **env)
+        assert result.returncode == 1
+        assert "neither hard links nor rename without replacement" in result.stderr
+        assert "local backup destination" in result.stderr
+        assert list(family.iterdir()) == []
+    assert command("status", **env).returncode == 3

@@ -73,6 +73,7 @@ trap cleanup EXIT
 backend_init || fail "could not initialize backup backend"
 
 GENESIS_BIG_TMP="${GENESIS_BACKUP_TMPDIR:-$HOME/tmp}"
+refuse_if_test_fenced_live "$GENESIS_BIG_TMP" || exit 97
 mkdir -p -- "$GENESIS_BIG_TMP"
 _work="$(mktemp -d -p "$GENESIS_BIG_TMP" transcript-commission.XXXXXXXX)"
 
@@ -155,6 +156,15 @@ migrate() {
         backend_mkdir_exclusive "$_host" || fail "configured backup host could not be created"
     fi
     ensure_directory "$_family" || fail "generation family could not be verified"
+    # Prove create-only publication before reserving a generation, so an
+    # unsupported destination leaves nothing that every retry would repeat.
+    local capability=0
+    backend_check_atomic_new "$_family" || capability=$?
+    case "$capability" in
+        0) ;;
+        4) fail "the $(backend_name) backup destination supports neither hard links nor rename without replacement, so records cannot be published without overwriting" ;;
+        *) fail "create-only publication could not be verified on the $(backend_name) backup destination" ;;
+    esac
     directory="$_family/$generation"
     backend_mkdir_exclusive "$directory" || fail "generation directory could not be reserved"
     backend_mkdir_exclusive "$directory/objects" || fail "object directory could not be reserved"

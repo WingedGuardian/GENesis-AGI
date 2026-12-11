@@ -115,6 +115,16 @@ backup namespace it requires the configured host to exist, preserving the
 normal restore's host discovery. For a local backup backend, use an absolute
 directory in `GENESIS_BACKUP_LOCAL_PATH`.
 
+Each authority record is published under its final name only if that name is
+still free, never by an overwriting rename. A local destination publishes with
+a hard link, or, where the filesystem refuses hard links (vfat, exfat and some
+mounted shares), with a rename that refuses to replace an existing name
+(`renameat2` with `RENAME_NOREPLACE`, Linux local filesystems). Before it
+reserves a generation, commissioning tries this on the destination and stops
+with an error naming the backend when neither works, leaving no generation
+behind. The SMB backend uses the server's rename, which fails rather than
+replace an existing file.
+
 ## Historical snapshot retention
 
 Backup retains existing dated off-site snapshots while historical transcript

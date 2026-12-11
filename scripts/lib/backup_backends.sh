@@ -32,6 +32,7 @@
 #   backend_verify_empty_directory <remote-dir>   succeeds only on a checked empty listing
 #   backend_mkdir_exclusive <remote-dir>    create the exact dir, fail on collision
 #   backend_get_probe <remote-file> <local-file>   0 transferred, 3 absent, 1 unknown
+#   backend_check_atomic_new <remote-dir>   0 create-only publish works, 4 unsupported, 1 unknown
 #   backend_put_atomic_new <local-file> <remote-file> <scratch>   verify stage, publish without replacement
 #   backend_exists <remote-path>             exit 0 if present, else 1
 #   backend_delete <remote-path-or-dir>      recursive delete
@@ -482,6 +483,67 @@ backend_get_probe() (
     [ -f "$download/payload" ] && mv -fT -- "$download/payload" "$destination" || return 1
 )
 
+# Publish a local stage under a name only if that name is free. A hard link is
+# create-only on every filesystem that has one, the server deciding on NFS and
+# CIFS. Filesystems without hard links (vfat, exfat, some FUSE or CIFS shares)
+# get renameat2(RENAME_NOREPLACE): Linux local filesystems check the free name
+# under the parent directory lock; on FUSE and network mounts the guarantee is
+# the server honouring the flag, and the DR lock rules out a race on this host.
+# Never an overwriting rename.
+# Exit 0 published, 4 neither primitive is supported, 1 any other failure
+# (including an existing name). The stage may remain after a hard link.
+_local_publish_new() {
+    _t_ctl python3 - "$1" "$2" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+stage, target = sys.argv[1:]
+UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}
+try:
+    os.link(stage, target, follow_symlinks=False)
+    sys.exit(0)
+except FileExistsError:
+    sys.exit(1)
+except OSError:
+    # Shares report a missing link operation under different errnos (EPERM,
+    # EACCES, EIO); the no-replace rename below is safe to try after any of them.
+    pass
+try:
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+except (AttributeError, OSError):
+    sys.exit(4)
+renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+renameat2.restype = ctypes.c_int
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+if renameat2(AT_FDCWD, os.fsencode(stage), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE) == 0:
+    sys.exit(0)
+sys.exit(4 if ctypes.get_errno() in UNSUPPORTED else 1)
+PY
+}
+
+# Prove create-only publication works in <remote-dir> before a caller reserves
+# anything there: 0 it works, 4 the destination supports neither primitive,
+# 1 it could not be established. The local probe leaves no entry behind.
+backend_check_atomic_new() {
+    local relative="$1" stage rc=0
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        local)
+            _local_generated_entry "$relative" directory || return 1
+            stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$relative" .partial.XXXXXXXXXX) || return 1
+            _local_publish_new "$stage" "$stage.probe" || rc=$?
+            _t_ctl rm -f -- "$stage" "$stage.probe" || { [ "$rc" -ne 0 ] || rc=1; }
+            return "$rc"
+            ;;
+        # smbclient's rename without -f asks the server not to replace.
+        smb) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Stage in the same directory. SMB PUT can replace files, so the caller must
 # hold the shared writer lock in the private namespace. Also require affirmative
 # absence at the randomly generated stage name before ever writing to it.
@@ -495,7 +557,7 @@ backend_put_atomic_new() {
                 stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$parent" .partial.XXXXXXXXXX); then
                 if _t_xfer cp -T -- "$source" "$stage" &&
                     _t_xfer cmp -s -- "$source" "$stage" &&
-                    _t_ctl ln -T -- "$stage" "$_BACKEND_LOCAL_ROOT/$target"; then
+                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target"; then
                     rc=0
                 fi
                 _t_ctl rm -f -- "$stage" || true

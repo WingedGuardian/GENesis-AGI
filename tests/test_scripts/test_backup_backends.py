@@ -11,6 +11,7 @@ All snippets source the lib under ``set -euo pipefail`` so the lib's own safety
 (case-dispatch, ``|| true`` on list pipes, no competing EXIT trap) is exercised.
 """
 
+import errno
 import os
 import signal
 import stat
@@ -186,6 +187,8 @@ def test_local_exclusive_publication_keeps_existing_entries_and_checks_types(tmp
         backend_mkdir_exclusive Genesis/host
         expect_rc 1 backend_mkdir_exclusive Genesis/host
         backend_probe_directory Genesis/host
+        backend_check_atomic_new Genesis/host
+        expect_rc 1 backend_check_atomic_new Genesis/missing
         backend_verify_empty_directory Genesis/host
         expect_rc 3 backend_get_probe Genesis/host/item "$DESTINATION"
         backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH"
@@ -202,6 +205,86 @@ def test_local_exclusive_publication_keeps_existing_entries_and_checks_types(tmp
     assert (root / "Genesis/host/item").read_bytes() == b"verified ciphertext"
     assert sorted(p.name for p in (root / "Genesis/host").iterdir()) == ["item"]
     assert not list(outside.iterdir())
+
+
+# A mounted destination (vfat, exfat, some FUSE or CIFS shares) can accept
+# ordinary writes and refuse hard links. The stub `ln` and the site hook make
+# both link paths fail with EPERM; the hook can also refuse RENAME_NOREPLACE.
+_NO_LINK_SITE = """\
+import ctypes
+import errno
+import os
+
+
+def _no_link(*args, **kwargs):
+    code = int(os.environ.get("FIXTURE_LINK_ERRNO", errno.EPERM))
+    raise OSError(code, "fixture destination has no hard links")
+
+
+os.link = _no_link
+if os.environ.get("FIXTURE_NO_RENAME_NOREPLACE"):
+    class _Unsupported:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+    class _Library:
+        def __init__(self, *args, **kwargs):
+            self.renameat2 = _Unsupported()
+
+    ctypes.CDLL = _Library
+"""
+
+
+def _without_hard_links(directory: Path, *, rename_noreplace: bool, link_errno: int = errno.EPERM) -> dict:
+    directory.mkdir()
+    _make_stub(directory / "ln", '#!/usr/bin/env bash\necho "ln: Operation not permitted" >&2\nexit 1\n')
+    (directory / "sitecustomize.py").write_text(_NO_LINK_SITE)
+    env = {
+        "PATH": f"{directory}:{os.environ['PATH']}",
+        "PYTHONPATH": str(directory),
+        "FIXTURE_LINK_ERRNO": str(link_errno),
+    }
+    if not rename_noreplace:
+        env["FIXTURE_NO_RENAME_NOREPLACE"] = "1"
+    return env
+
+
+# A share may report a refused hard link as EPERM, EACCES or EIO; each must
+# still reach the no-replace rename.
+@pytest.mark.parametrize("link_errno", [errno.EPERM, errno.EACCES, errno.EIO])
+@pytest.mark.parametrize("rename_noreplace", [True, False])
+def test_local_create_only_publication_without_hard_links(tmp_path, rename_noreplace, link_errno):
+    root = tmp_path / "offsite"
+    parent = root / "Genesis/host"
+    parent.mkdir(parents=True)
+    source = tmp_path / "source file"
+    source.write_bytes(b"verified ciphertext")
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "local",
+        "GENESIS_BACKUP_LOCAL_PATH": str(root),
+        "SOURCE": str(source),
+        "SCRATCH": str(tmp_path),
+        **_without_hard_links(tmp_path / "no-links", rename_noreplace=rename_noreplace, link_errno=link_errno),
+    }
+    proc = _run_bash(textwrap.dedent("""
+        backend_init
+        rc=0; backend_check_atomic_new Genesis/host || rc=$?; echo "CHECK=$rc"
+        rc=0; backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH" || rc=$?; echo "PUT=$rc"
+        printf 'new bytes' >"$SOURCE"
+        rc=0; backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH" || rc=$?; echo "AGAIN=$rc"
+    """), env)
+    assert proc.returncode == 0, proc.stderr
+    if rename_noreplace:
+        assert proc.stdout.split() == ["CHECK=0", "PUT=0", "AGAIN=1"]
+        assert sorted(p.name for p in parent.iterdir()) == ["item"]
+        assert (parent / "item").read_bytes() == b"verified ciphertext"
+    else:
+        assert proc.stdout.split() == ["CHECK=4", "PUT=1", "AGAIN=1"]
+        assert list(parent.iterdir()) == []
 
 
 # ── none backend (public default) ────────────────────────────────────
