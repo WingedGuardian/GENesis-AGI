@@ -76,6 +76,7 @@ async def upsert(
     source_type: str = "memory",
     tags: str = "",
     collection: str = "episodic_memory",
+    commit: bool = True,
 ) -> str:
     """Idempotent write: delete-then-insert for FTS5 (no ON CONFLICT support)."""
     await db.execute("DELETE FROM memory_fts WHERE memory_id = ?", (memory_id,))
@@ -84,7 +85,8 @@ async def upsert(
         "VALUES (?, ?, ?, ?, ?)",
         (memory_id, content, source_type, tags, collection),
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     return memory_id
 
 
@@ -109,6 +111,7 @@ async def find_exact_duplicate(
     sql = """SELECT f.memory_id FROM memory_fts f
         LEFT JOIN memory_metadata m ON m.memory_id = f.memory_id
         WHERE f.content = ?
+          AND m.relay_voice_receipt_id IS NULL
           AND (m.deprecated IS NULL OR m.deprecated = 0)
           AND (m.invalid_at IS NULL OR m.invalid_at > ?)
           AND NOT EXISTS (
@@ -329,6 +332,24 @@ async def origin_class_by_ids(db: aiosqlite.Connection, ids: list[str]) -> dict[
     return out
 
 
+async def relay_voice_by_ids(
+    db: aiosqlite.Connection, ids: list[str],
+) -> dict[str, tuple[str, str]]:
+    """Return trusted receipt/peer pairs from SQLite, independent of payload tags."""
+    out: dict[str, tuple[str, str]] = {}
+    for offset in range(0, len(ids), 900):
+        batch = ids[offset : offset + 900]
+        marks = ",".join("?" * len(batch))
+        rows = await db.execute_fetchall(
+            f"SELECT memory_id, relay_voice_receipt_id, relay_voice_peer FROM memory_metadata "  # noqa: S608
+            f"WHERE memory_id IN ({marks}) AND origin_class='external_untrusted' "
+            "AND relay_voice_receipt_id IS NOT NULL AND relay_voice_peer IS NOT NULL",
+            batch,
+        )
+        out.update({row[0]: (row[1], row[2]) for row in rows})
+    return out
+
+
 async def expansion_metadata_by_ids(db: aiosqlite.Connection, ids: list[str]) -> dict[str, dict]:
     """memory_id → {origin_class, invalid_at, deprecated, embedding_status}
     (missing ids omitted).
@@ -343,7 +364,8 @@ async def expansion_metadata_by_ids(db: aiosqlite.Connection, ids: list[str]) ->
         return {}
     marks = ",".join("?" * len(ids))
     rows = await db.execute_fetchall(
-        f"SELECT memory_id, origin_class, invalid_at, deprecated, embedding_status "  # noqa: S608 - placeholders bound
+        f"SELECT memory_id, origin_class, invalid_at, deprecated, embedding_status, "  # noqa: S608 - placeholders bound
+        "relay_voice_receipt_id, relay_voice_peer "
         f"FROM memory_metadata WHERE memory_id IN ({marks})",
         ids,
     )
@@ -353,6 +375,7 @@ async def expansion_metadata_by_ids(db: aiosqlite.Connection, ids: list[str]) ->
             "invalid_at": r[2],
             "deprecated": r[3],
             "embedding_status": r[4],
+            **({"relay_voice": (r[5], r[6])} if r[5] and r[6] else {}),
         }
         for r in rows
     }
@@ -411,6 +434,9 @@ async def create_metadata(
     durability: str | None = None,
     expires_at: str | None = None,
     preference_domain: str | None = None,
+    relay_voice_receipt_id: str | None = None,
+    relay_voice_peer: str | None = None,
+    commit: bool = True,
 ) -> str:
     """Insert a row into memory_metadata. Returns memory_id.
 
@@ -444,8 +470,8 @@ async def create_metadata(
         "(memory_id, created_at, collection, confidence, embedding_status, "
         "memory_class, wing, room, valid_at, invalid_at, source_subsystem, "
         "origin_class, speech_act, speech_act_confidence, assertion_provenance, "
-        "durability, expires_at, preference_domain) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "durability, expires_at, preference_domain, relay_voice_receipt_id, relay_voice_peer) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             memory_id,
             created_at,
@@ -465,9 +491,12 @@ async def create_metadata(
             durability,
             canonical_iso(expires_at),
             preference_domain,
+            relay_voice_receipt_id,
+            relay_voice_peer,
         ),
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     return memory_id
 
 
@@ -794,7 +823,7 @@ async def get_by_id(db: aiosqlite.Connection, memory_id: str) -> dict | None:
     rows = await db.execute_fetchall(
         "SELECT f.memory_id, f.content, f.source_type, f.tags, f.collection, "
         "       m.created_at, m.confidence, m.embedding_status, "
-        "       m.valid_at, m.invalid_at "
+        "       m.valid_at, m.invalid_at, m.origin_class, m.relay_voice_receipt_id, m.relay_voice_peer "
         "FROM memory_fts f "
         "LEFT JOIN memory_metadata m ON f.memory_id = m.memory_id "
         "WHERE f.memory_id = ?",
@@ -814,6 +843,8 @@ async def get_by_id(db: aiosqlite.Connection, memory_id: str) -> dict | None:
         "embedding_status": row[7],
         "valid_at": row[8],
         "invalid_at": row[9],
+        "origin_class": row[10],
+        **({"relay_voice": (row[11], row[12])} if row[11] and row[12] else {}),
     }
 
 

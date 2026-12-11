@@ -318,8 +318,9 @@ async def _check_claim_duplicate(
 
     try:
         cursor = await db.execute(
-            "SELECT memory_id, content FROM memory_fts "
-            "WHERE memory_fts MATCH ? LIMIT ?",
+            "SELECT f.memory_id, f.content FROM memory_fts f "
+            "LEFT JOIN memory_metadata m ON m.memory_id = f.memory_id "
+            "WHERE memory_fts MATCH ? AND m.relay_voice_receipt_id IS NULL LIMIT ?",
             (fts_query, fts5_limit),
         )
         rows = await cursor.fetchall()

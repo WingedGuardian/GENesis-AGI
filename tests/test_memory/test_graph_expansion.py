@@ -687,6 +687,14 @@ async def test_hydrate_neighbours_reads_never_embedded_memories_from_fts(db, rea
     assert got[PENDING]["origin_class"] == "external_untrusted"
     assert got[PENDING]["invalid_at"] == "2099-01-01T00:00:00+00:00"
 
+    await db.execute(
+        "UPDATE memory_metadata SET relay_voice_receipt_id=?, relay_voice_peer=? WHERE memory_id=?",
+        (ALIVE, "alpha", PENDING),
+    )
+    await db.commit()
+    marked = await graph_expansion.hydrate_neighbours(db, real_qdrant, [PENDING])
+    assert marked[PENDING]["relay_voice"] == (ALIVE, "alpha")
+
 
 async def test_hydrate_neighbours_skips_the_fts_scan_when_every_neighbour_has_a_point(
     db, real_qdrant, monkeypatch

@@ -64,6 +64,7 @@ async def memory_search():
                     source_pipeline=r.source_pipeline,
                     source_doc=r.source,
                     origin_class=r.origin_class,
+                    relay_voice_peer=r.relay_voice_peer,
                 ),
             })
 

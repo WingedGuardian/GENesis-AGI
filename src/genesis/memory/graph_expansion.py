@@ -52,6 +52,7 @@ from genesis.db.crud import memory as memory_crud
 from genesis.db.crud import memory_links as memory_links_crud
 from genesis.db.request_database import run_resource_thread
 from genesis.env import repo_root
+from genesis.memory.provenance import RELAY_VOICE_SOURCE
 from genesis.memory.types import RetrievalResult
 
 if TYPE_CHECKING:
@@ -335,6 +336,7 @@ async def hydrate_neighbours(
             "origin_class": row.get("origin_class"),
             "invalid_at": row.get("invalid_at"),
             "deprecated": row["deprecated"],
+            **({"relay_voice": row["relay_voice"]} if "relay_voice" in row else {}),
         }
     for mid, (collection, payload) in points.items():
         row = meta.get(mid)
@@ -349,6 +351,7 @@ async def hydrate_neighbours(
             "origin_class": row.get("origin_class"),
             "invalid_at": row.get("invalid_at"),
             "deprecated": row["deprecated"],
+            **({"relay_voice": row["relay_voice"]} if "relay_voice" in row else {}),
         }
     return out
 
@@ -449,6 +452,7 @@ async def expand_neighbors(
             continue
         strength = float(n.get("strength") or 0.0)
         collection = row.get("collection") or "episodic_memory"
+        relay_receipt, relay_peer = row.get("relay_voice") or (None, None)
         results.append(
             RetrievalResult(
                 memory_id=mid,
@@ -466,7 +470,9 @@ async def expand_neighbors(
                         "strength": strength,
                     },
                 },
-                source_pipeline=None,
+                source_pipeline=RELAY_VOICE_SOURCE if relay_receipt else None,
+                source_session_id=relay_receipt,
+                relay_voice_peer=relay_peer,
                 origin_class=row.get("origin_class"),
                 collection=collection,
             ),

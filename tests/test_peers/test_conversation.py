@@ -1675,3 +1675,69 @@ async def test_owner_relay_observe_below_interact_level_says_it_cannot_act(bridg
     assert "cannot be done at this autonomy level" in prompt
     assert "it must be resent with profile interact" not in prompt
     assert meta["owner_relay"] is True
+
+
+@pytest.mark.parametrize(
+    "text", ["é" * 2048, "A synthetic voice turn"], ids=["max-utf8-bytes", "ordinary"]
+)
+def test_voice_provenance_keeps_single_text_intact(text):
+    payload = _text(message(voiceProvenance="owner_live_voice"), text)
+    parsed = incoming(payload)
+    assert parsed.prompt == text
+    assert parsed.options["voiceProvenance"] == "owner_live_voice"
+    payload["metadata"].clear()
+    assert parsed.canonical != incoming(payload).canonical
+
+
+@pytest.mark.parametrize(
+    ("marker", "parts"),
+    [
+        ("other", [{"text": "Test"}]),
+        (None, [{"text": "Test"}]),
+        (True, [{"text": "Test"}]),
+        ("owner_live_voice", [{"text": "é" * 2049}]),
+        ("owner_live_voice", [{"text": "Test"}, {"text": "Extra"}]),
+        ("owner_live_voice", [{"data": {"text": "Test"}}]),
+    ],
+)
+def test_voice_provenance_rejects_invalid_markers_and_parts(marker, parts):
+    from a2a.utils.errors import InvalidParamsError
+
+    payload = message(voiceProvenance=marker)
+    payload["message"]["parts"] = parts
+    with pytest.raises(InvalidParamsError, match="Invalid conversation options"):
+        incoming(payload)
+
+
+async def test_voice_provenance_receipt_is_scoped_to_an_authorized_message(bridge):
+    from genesis.db.crud import cc_sessions
+
+    await bridge.registry.grant("alpha", "owner_relay", "allow")
+    identity = bridge.identities["alpha"]
+    payload = message(profile="observe", voiceProvenance="owner_live_voice")
+    row = await bridge.service.send(identity, incoming(payload))
+    done = await settle(bridge, row)
+    stored = await cc_sessions.get_by_id(bridge.db, done["id"])
+    meta = json.loads(stored["metadata"])
+    assert stored["relay_voice_projection_state"] == "pending"
+    assert stored["origin_class"] == "external_untrusted"
+    assert meta["peer_id"] == "alpha" and meta["voice_provenance"] == "owner_live_voice"
+    assert "owner_live_voice" not in bridge.invoker.run_streaming.call_args.args[0].system_prompt
+    assert (await bridge.service.send(identity, incoming(payload)))["id"] == done["id"]
+
+    payload["metadata"].pop("voiceProvenance")
+    with pytest.raises(ConversationRefusal) as conflict:
+        await bridge.service.send(identity, incoming(payload))
+    assert conflict.value.status == 409
+    ordinary = await settle(bridge, await bridge.service.send(
+        identity, incoming(message(context=meta["context_id"], profile="observe"))
+    ))
+    stored = await cc_sessions.get_by_id(bridge.db, ordinary["id"])
+    assert stored["relay_voice_projection_state"] is None
+    assert "voice_provenance" not in json.loads(stored["metadata"])
+
+    payload["metadata"]["voiceProvenance"] = "owner_live_voice"
+    await bridge.registry.grant("alpha", "owner_relay", "deny")
+    with pytest.raises(ConversationRefusal) as revoked:
+        await bridge.service.send(identity, incoming(payload))
+    assert revoked.value.status == 403

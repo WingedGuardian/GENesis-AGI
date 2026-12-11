@@ -41,6 +41,7 @@ from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableErr
 from genesis.memory.graph import traverse as graph_traverse
 from genesis.memory.graph_telemetry import traversal_tally
 from genesis.memory.intent import classify_intent
+from genesis.memory.provenance import RELAY_VOICE_SOURCE
 from genesis.memory.types import RetrievalResult
 from genesis.qdrant import collections as qdrant_ops
 
@@ -404,6 +405,7 @@ async def drift_recall(
             vector_rank = global_ids.index(mid) + 1
         if mid in local_ids:
             fts_rank = local_ids.index(mid) + 1
+        relay_receipt, relay_peer = row.get("relay_voice") or (None, None)
 
         results.append(
             RetrievalResult(
@@ -416,8 +418,10 @@ async def drift_recall(
                 fts_rank=fts_rank,
                 activation_score=activation.final_score,
                 payload=row,
-                source_session_id=row.get("source_session_id"),
-                source_pipeline="drift",
+                source_session_id=relay_receipt or row.get("source_session_id"),
+                source_pipeline=RELAY_VOICE_SOURCE if relay_receipt else "drift",
+                origin_class=row.get("origin_class"),
+                relay_voice_peer=relay_peer,
                 memory_class=row.get("memory_class", "fact"),
                 query_intent=intent.category,
                 intent_confidence=intent.confidence,
