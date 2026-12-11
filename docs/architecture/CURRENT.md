@@ -4705,7 +4705,7 @@ verified: 242ea4a32 2026-11-30
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
   task. The model gauntlet is weekly but OFF by default (paid inference) and
-  NEVER auto-mutates the roster. Ten snapshot dimensions: the original five
+  NEVER auto-mutates the roster. Eleven snapshot dimensions: the original five
   (memory/system/ego/cognitive/procedure) + cognitive_drift + three
   snapshot-only WS-1 A2 series (approvals gate-throughput, goals scaffold,
   noise/passivity) + `dev_quality` (findings-per-PR by severity, code-audit
@@ -4714,7 +4714,9 @@ verified: 242ea4a32 2026-11-30
   so a gh outage degrades to stale rows instead of silently nulling the
   dimension; the harvester reads INLINE PR comments via
   `gh api pulls/N/comments` — `gh pr view --json reviews,comments` misses
-  bot findings). `run_weekly_aggregation` swallows per-dimension failures
+  bot findings) + `misses` (snapshot-only: failed-call rate and the repeat
+  share over `tool_call_outcomes`, with `trend_ready`; #4750).
+  `run_weekly_aggregation` swallows per-dimension failures
   silently — the registration test in `tests/test_eval/test_j9_eval.py` is
   the guard; keep it in sync when adding a dimension. Resolver-origin
   classification for the approvals series is canonical in

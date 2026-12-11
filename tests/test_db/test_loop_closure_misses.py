@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -222,6 +222,34 @@ async def test_a_long_session_meeting_its_own_reason_again_later_is_a_repeat(db)
 
 
 @pytest.mark.asyncio
+async def test_an_interrupted_call_is_a_miss_but_never_a_repeat_or_a_seam(db):
+    day = T0 + timedelta(days=1)
+    for i, sid in enumerate("abc"):
+        await _row(
+            db,
+            sid=sid,
+            cls="denied_interrupted",
+            snippet="[Tool call interrupted: the session ended first.",
+            when=day + timedelta(hours=i),
+        )
+    m = await _funnel(db)
+    assert (m["misses"], m["repeatable_pairs"], m["repeats"]) == (3, 0, 0)
+    assert m["seams"] == []
+
+
+@pytest.mark.asyncio
+async def test_repeats_follow_call_time_not_insert_order(db):
+    """The extractor writes one session's batch at a time, so an earlier call
+    can hold a higher row id. b's hit before the window, written after a's
+    hit inside it, still makes a's pair a repeat."""
+    start = NOW - timedelta(days=7)
+    await _row(db, sid="a", when=start + timedelta(days=2), snippet="disk full on write.")
+    await _row(db, sid="b", when=start - timedelta(hours=3), snippet="disk full on write.")
+    m = await _funnel(db, days=7)
+    assert (m["repeatable_pairs"], m["repeats"]) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_a_retry_across_the_window_start_is_not_a_repeat(db):
     """A session's own failure just before the window is the same retry loop,
     not a failure met again later."""
@@ -304,6 +332,98 @@ async def test_a_row_python_cannot_read_is_skipped_and_an_empty_session_is_no_se
     m = await _funnel(db, days=7)
     assert (m["repeatable_pairs"], m["repeats"]) == (1, 0)
     assert (m["sessions"], m["share_sessions"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_with_no_session_is_never_a_pair_or_a_seam_session(db):
+    day = T0 + timedelta(days=1)
+    await _row(db, sid=None, when=day, snippet="disk full on write.")
+    for i, sid in enumerate("ab"):
+        await _row(db, sid=sid, when=day + timedelta(hours=1 + i), snippet="disk full on write.")
+    m = await _funnel(db)
+    assert (m["misses"], m["repeatable_pairs"], m["repeats"]) == (3, 2, 1)
+    assert m["top_reasons"][0]["sessions"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_non_repeatable_class_never_joins_a_seam_of_the_same_text(db):
+    day = T0 + timedelta(days=1)
+    # The repeatable class comes first, so a merged key would carry its class.
+    for i, sid in enumerate("de"):
+        await _row(
+            db, sid=sid, cls="other", snippet="same text here.", when=day + timedelta(hours=i)
+        )
+    for i, sid in enumerate("abc"):
+        await _row(
+            db,
+            sid=sid,
+            cls="exit_nonzero",
+            snippet="same text here.",
+            when=day + timedelta(hours=5 + i),
+        )
+    m = await _funnel(db)
+    assert m["seams"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_repeatable_class_seen_first_never_hides_a_seam(db):
+    day = T0 + timedelta(days=1)
+    for i, sid in enumerate("xyz"):
+        await _row(
+            db,
+            sid=sid,
+            cls="exit_nonzero",
+            snippet="same text here.",
+            when=day + timedelta(hours=i),
+        )
+    for i, sid in enumerate("abc"):
+        await _row(
+            db, sid=sid, cls="other", snippet="same text here.", when=day + timedelta(hours=5 + i)
+        )
+    m = await _funnel(db)
+    assert len(m["seams"]) == 1 and m["seams"][0]["sessions"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_coverage_start_at_another_offset_bounds_the_lookback_as_a_time(db):
+    """Coverage stored at -07:00, a day before the window: the history starts
+    there, reported in UTC, and the lookback is incomplete."""
+    start = NOW - timedelta(days=7)
+    cover = (start - timedelta(days=1)).astimezone(timezone(timedelta(hours=-7)))
+    await _row(db, sid="a", when=NOW - timedelta(days=2), snippet="boom.", recorded=cover)
+    m = await _funnel(db, days=7)
+    assert m["window"]["history_from"] == _iso(start - timedelta(days=1))
+    assert m["window"]["lookback_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_since_with_another_offset_is_compared_as_a_time(db):
+    """A since at +05:00 is read as a time and reported in UTC."""
+    await _row(db, sid="a", when=NOW - timedelta(days=2), snippet="boom.")
+    m = await lc.miss_funnel(
+        db,
+        since=(NOW - timedelta(days=7)).astimezone(timezone(timedelta(hours=5))).isoformat(),
+        until=_iso(NOW),
+        lookback_days=30,
+    )
+    assert m["misses"] == 1 and m["window"]["since"] == _iso(NOW - timedelta(days=7))
+
+
+@pytest.mark.asyncio
+async def test_coverage_starting_after_an_offset_since_sets_the_floor(db):
+    """Coverage starts two hours after since. Written at +05:00, since reads
+    later than coverage as text; as a time it is earlier, so coverage is the floor."""
+    start = NOW - timedelta(days=7)
+    cover = start + timedelta(hours=2)
+    await _row(db, sid="a", when=start + timedelta(hours=1), snippet="boom.", recorded=cover)
+    await _row(db, sid="b", when=start + timedelta(hours=3), snippet="boom.", recorded=cover)
+    m = await lc.miss_funnel(
+        db,
+        since=start.astimezone(timezone(timedelta(hours=5))).isoformat(),
+        until=_iso(NOW),
+        lookback_days=30,
+    )
+    assert m["misses"] == 1 and m["window"]["since"] == _iso(cover)
 
 
 @pytest.mark.asyncio
