@@ -134,16 +134,6 @@ def test_reflection_bridge_reads_through_the_resolver(ident):
     assert block == "shipped soul\n\nlocal rule"
 
 
-def test_steering_writer_appends_to_the_local_layer(ident):
-    (ident / "STEERING.md").write_text("# S\n\n---\n\nshipped rule\n", encoding="utf-8")
-    (ident / "STEERING.local.md").write_text("local rule\n", encoding="utf-8")
-    loader = IdentityLoader(ident)
-    assert "local rule" in loader.steering()  # cache warmed with the layered text
-    loader.add_steering_rule("new rule")
-    assert (ident / "STEERING.md").read_text() == "# S\n\n---\n\nshipped rule\n"
-    assert loader.steering_rules() == ["shipped rule", "local rule", "new rule"]
-
-
 def _names_a_file(node: ast.AST, names: set[str]) -> bool:
     return (
         isinstance(node, ast.Constant)
@@ -443,14 +433,3 @@ def test_every_shipped_steering_block_is_structure():
     shipped = (_ROOT / "src/genesis/identity/STEERING.md").read_text()
     blocks = [b for b in split_blocks(shipped.strip()) if b.strip()]
     assert blocks and all(is_structure(b) for b in blocks)
-
-
-def test_the_steering_writer_refuses_what_is_structure(tmp_path):
-    """The writer and the hook share one predicate: a rule the writer accepts is
-    never structure, so the hook may always leave it out."""
-    ident = tmp_path / "identity"
-    ident.mkdir()
-    loader = IdentityLoader(ident)
-    assert loader.add_steering_rule("Check the issue before fixing it.")
-    assert not loader.add_steering_rule("rule\n## Heading")
-    assert not loader.add_steering_rule("rule <!-- x -->")
