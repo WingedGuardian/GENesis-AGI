@@ -25,3 +25,11 @@
 #       city: "Exampleton"
 card_fill:
   enabled: false
+
+# relay_purchase_approval.enabled: in a relayed session (a peer relaying the
+# owner's request), a click, key press or line break on a control that reads as
+# a purchase asks the owner's one-tap Telegram approval (Approve or Deny; one
+# tap moves one action, once). Off (exactly `false`) refuses those controls
+# instead. On unless exactly false. Read on every call.
+relay_purchase_approval:
+  enabled: true

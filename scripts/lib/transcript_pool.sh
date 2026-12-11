@@ -64,8 +64,18 @@ transcript_pool_backup() (
 )
 
 transcript_pool_pull() (
-    local host="$1" snapshot="$2" destination="$3" cache="${4:-}" work name object size stage payload manifest_cache="" cached=false rc=0
+    local host="$1" snapshot="$2" destination="$3" cache="${4:-}" generation="${5:-}"
+    local work name object size stage payload manifest_cache="" cached=false rc=0
+    local manifest_name="manifest-v1.json.gpg" object_dir="$host/transcript-objects"
+    local -a format_args=()
     _pool_host_safe "$host" || return 1
+    if [ -n "$generation" ]; then
+        [[ "$generation" =~ ^[a-f0-9]{32}$ ]] || return 1
+        manifest_name="manifest-v2.json.gpg"
+        object_dir="$host/transcript-verified/$generation/objects"
+        format_args+=(--generation "$generation")
+        if [ -n "$cache" ]; then cache="$cache-v2-$generation"; fi
+    fi
     work=$(mktemp -d -p "$GENESIS_BIG_TMP" transcript-pool.XXXXXX) || return 1
     trap 'rm -rf -- "$work"' EXIT
     if [ -n "$cache" ]; then
@@ -77,11 +87,11 @@ transcript_pool_pull() (
     fi
     # A prior authenticated snapshot manifest can survive a transport outage;
     # every use still authenticates its current key and exact snapshot binding.
-    if backend_get "$snapshot/transcripts/manifest-v1.json.gpg" "$work/manifest.gpg"; then
-        _pool_python pool-read "$work/manifest.gpg" --snapshot "$snapshot" --scratch "$GENESIS_BIG_TMP" >"$work/rows" || return 1
+    if backend_get "$snapshot/transcripts/$manifest_name" "$work/manifest.gpg"; then
+        _pool_python pool-read "$work/manifest.gpg" --snapshot "$snapshot" --scratch "$GENESIS_BIG_TMP" "${format_args[@]}" >"$work/rows" || return 1
         if [ -n "$manifest_cache" ]; then
             stage=$(mktemp -p "$cache" .manifest-cache.XXXXXX) || return 1
-            if cp -- "$work/manifest.gpg" "$stage" && cmp -s -- "$work/manifest.gpg" "$stage" && mv -f -- "$stage" "$manifest_cache"; then
+            if cp -- "$work/manifest.gpg" "$stage" && cmp -s -- "$work/manifest.gpg" "$stage" && mv -fT -- "$stage" "$manifest_cache"; then
                 :
             else
                 rm -f -- "$stage"
@@ -89,7 +99,7 @@ transcript_pool_pull() (
             fi
         fi
     elif [ -n "$manifest_cache" ] && [ ! -L "$manifest_cache" ] && [ -f "$manifest_cache" ]; then
-        _pool_python pool-read "$manifest_cache" --snapshot "$snapshot" --scratch "$GENESIS_BIG_TMP" >"$work/rows" || return 1
+        _pool_python pool-read "$manifest_cache" --snapshot "$snapshot" --scratch "$GENESIS_BIG_TMP" "${format_args[@]}" >"$work/rows" || return 1
         cached=true
     else
         return 1
@@ -102,7 +112,7 @@ transcript_pool_pull() (
         if [ -n "$cache" ]; then payload="$cache/$object"; fi
         if [ -z "$cache" ] || ! python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-verify "$payload" --object-id "$object" --size "$size" >/dev/null 2>&1; then
             stage=$(mktemp -p "${cache:-$work}" .pool-download.XXXXXX) || return 1
-            if backend_get "$host/transcript-objects/$object" "$stage" && python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-verify "$stage" --object-id "$object" --size "$size" && mv -f -- "$stage" "$payload"; then
+            if backend_get "$object_dir/$object" "$stage" && python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-verify "$stage" --object-id "$object" --size "$size" && mv -fT -- "$stage" "$payload"; then
                 :
             else
                 printf 'Transcript pool: missing or corrupt object for %s\n' "$name" >&2
@@ -112,7 +122,7 @@ transcript_pool_pull() (
             fi
         fi
         stage=$(mktemp -p "$destination" .pool-download.XXXXXX) || return 1
-        if cp -- "$payload" "$stage" && python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-verify "$stage" --object-id "$object" --size "$size" && mv -f -- "$stage" "$destination/$name"; then
+        if cp -- "$payload" "$stage" && python3 "$_SCRIPT_DIR/lib/transcript_archive.py" pool-verify "$stage" --object-id "$object" --size "$size" && mv -fT -- "$stage" "$destination/$name"; then
             printf '%s\n' "$name"
         else
             rc=1

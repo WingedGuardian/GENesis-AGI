@@ -23,10 +23,10 @@ checkout alike, and it adds or removes no registration.
   which execs either that stdio command or the configured adapter. The final process
   is the same `python genesis_mcp_server.py …` on the stdio path, so process census
   and spawn identity see what they always saw.
-- **Never routed:** any argv other than the registered `--server <name>` form, so
-  Codex (`--external-client`, which `scripts/codex_external_mcp.py` passes; the Codex
-  switch is separate) always runs stdio; and any spawn while
-  `GENESIS_MCP_SHARED_DISABLED` is set to anything but `0`.
+- **Never routed:** any argv other than the registered `--server <name>` form
+  (the unattended Codex floor passes `--external-client`); any spawn carrying
+  `GENESIS_CALLER_PROFILE` (owner-mode Codex, whose label a shared service would not
+  see); and any spawn while `GENESIS_MCP_SHARED_DISABLED` is set to anything but `0`.
 - **On any error** (an unreadable overlay, an unknown stage name) the helper launches
   the stdio server and says why on stderr, which Claude Code keeps in its MCP log.
 
@@ -145,6 +145,13 @@ validated request identity; ordinary legacy environment reads remain raw.
 
 Each step runs on one session first (`GENESIS_MCP_SHARED_STAGE=<stage>` in that
 session's environment), then for the install (the overlay).
+
+Before activating shared knowledge writers, verify that the shared service,
+dashboard and running stdio writers using the same knowledge directory all
+enforce file-source ownership. Older stdio processes can outlive a change in
+the default launch command. Drain those writers before activation. Switching
+to stdio on an upgraded runtime keeps the ownership check. An older binary
+ignores the stored claims, so a binary rollback suspends the guarantee.
 
 1. `status` names the expected units as ready and the expected servers as `adapter`.
 2. A foreground session at `memory-floor`: a recall returns results; the memory MCP

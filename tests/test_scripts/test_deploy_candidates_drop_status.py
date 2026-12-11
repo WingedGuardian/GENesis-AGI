@@ -19,7 +19,6 @@ from tests.test_scripts._deploy_candidates_world import (
     ENTRY,
     HELPER_NAMES,
     HOOK_NAMES,
-    REPO,
     SCRIPTS,
     World,
 )
@@ -295,6 +294,13 @@ def test_adopt_is_not_a_command(dc, dc_ready, capsys):
         ({"scripts/systemd/genesis-cc-align.timer.template": "x\n"}, "reaches the host"),
         ({"scripts/cc_tmp_align_host.sh": "x\n"}, "reaches the host"),
         ({"scripts/systemd/genesis-cc-tmp-align.service.template": "x\n"}, "reaches the host"),
+        ({"scripts/tz_align.sh": "x\n"}, "reaches the host"),
+        ({"scripts/systemd/genesis-tz-align.timer.template": "x\n"}, "reaches the host"),
+        # tz_align.sh imports this reader, and it reads this base config, from
+        # the checkout, so either one changes what the timer applies to the host.
+        ({"scripts/lib/timezone.sh": "x\n"}, "reaches the host"),  # tz_align.sh sources it
+        ({"src/genesis/tz_align_config.py": "x\n"}, "reaches the host"),
+        ({"config/tz_align.yaml": "x\n"}, "reaches the host"),
         ({"scripts/hooks/pre-push": "#!/bin/sh\n"}, "hook"),
         ({".claude/hooks/genesis-hook": "#!/bin/sh\n"}, "hook"),
         ({"scripts/update.sh": "x\n"}, "keeps the wipers"),
@@ -390,6 +396,7 @@ _CONTAINER_LOCAL_UNITS = {
     "scripts/graph_project_runner.sh": "container-side graph projection only",
     "scripts/inbox_sync.sh": "container-side: mirrors the vault into this user's inbox only",
     "scripts/install_browser_stack.sh": "container-side: installs into this user's caches; never escalates in the unit (NoNewPrivileges)",
+    "scripts/pr_queue_sweep.py": "container-side: read-only GitHub reads and gate reports; writes only its own pr_queue state directory",
     "scripts/star_milestone_check.py": "container-side: one GitHub star-count read + an observation; no deploy/host/guard surface",
     "scripts/tmp_watchgod.sh": "container-side disk guard only",
 }
@@ -542,16 +549,6 @@ def test_every_python_the_deploy_path_runs_is_isolated():
                 assert m.group(1) in want, f"{name}:{n}: {line.strip()}"
     # Both spellings are present today: a matcher that found none would pass.
     assert seen >= 10, seen
-
-
-def test_the_engine_is_inert_in_this_repository_until_pr_c_lands(dc):
-    """PR C creates the readiness marker file; until then no install is ready.
-    When PR C lands it deletes this test along with adding the file."""
-    res = subprocess.run(
-        ["git", "-C", str(REPO), "cat-file", "-e", f"HEAD:{dc.gate.PR_C_MARKER}"],
-        capture_output=True,
-    )
-    assert res.returncode != 0
 
 
 def test_the_real_required_commit_is_not_taken_on_trust(dc, dc_world, capsys):

@@ -956,6 +956,9 @@ _LANE_CRITICAL_CONFIG_PATHS = frozenset(
         # planned advisory defect corpus run against the merge gate's test rungs.
         "config/mutation_gate.json",
         "config/gate_defects.json",
+        # Axes and values of the required issue labels: the filing hook blocks on
+        # them and the premise-gate Action labels by them.
+        "config/issue_labels.yaml",
         # ── approval gates ───────────────────────────────────────────────────
         # `manual_approval_required`; the gate's `.py` side is critical through
         # `_LANE_CRITICAL_TRUST_BASENAMES`.
@@ -1053,6 +1056,13 @@ def _is_lane_light(path: str) -> bool:
         return True
     if _category(path) in ("test", "fixture"):
         return True
+    return _is_lane_prose(path)
+
+
+def _is_lane_prose(path: str) -> bool:
+    """Prose alone, by extension or a CAPS stem: the part of the light lane that is
+    neither a test nor a fixture. The ``--check-pr`` delivery row asks this to decide
+    whether a builder's own read may stand on a PR."""
     base = os.path.basename(path)
     stem, dot, ext = base.rpartition(".")
     ext = f".{ext.lower()}" if dot else ""

@@ -330,6 +330,16 @@ def card_fill_enabled() -> bool:
     return isinstance(section, dict) and section.get("enabled") is True
 
 
+def relay_purchase_approval_enabled() -> bool:
+    """``relay_purchase_approval.enabled`` in the payments config: a relayed
+    session's purchase-like control asks the owner's one-tap approval. On unless
+    it is exactly ``false``; off refuses those controls instead (the refusal is
+    the safe side, and the ask is the owner's tap either way, so a missing or
+    unreadable file leaves it on). Read on every call."""
+    section = _payments_config().get("relay_purchase_approval")
+    return not (isinstance(section, dict) and section.get("enabled") is False)
+
+
 # Firefox's log configuration variables, the older names included: it reads
 # MOZ_LOG, then MOZ_LOG_MODULES, then NSPR_LOG_MODULES, and MOZ_LOG_FILE, then
 # NSPR_LOG_FILE (xpcom/base/Logging.cpp).

@@ -1,0 +1,14 @@
+# Learned-rules lever (read live by genesis.learning.learned_rules_config).
+#
+# Overlay per install at ~/.genesis/config/learned_rules.local.yaml (deep-merged
+# over this base).
+
+# off | shadow | live. An invalid value, or an unreadable base or overlay, reads as off.
+#   shadow (default): rules learned from the owner's corrections are stored, but
+#     no session sees them.
+#   live: the stored rules reach sessions.
+#   off: nothing is learned and nothing reaches sessions.
+mode: shadow
+
+# Most new rules stored per day (0-50); corrections over the cap stay in memory only.
+max_new_per_day: 10

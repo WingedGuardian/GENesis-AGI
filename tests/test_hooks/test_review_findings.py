@@ -229,11 +229,15 @@ def test_freshness_reads_the_primary_constant(guard, monkeypatch):
         {"login": CODEX, "commit_id": "b" * 40, "state": "COMMENTED"},
         {"login": ACME_CODEX, "commit_id": H, "state": "COMMENTED"},
     )
-    assert guard._codex_reviews("1") == [{"commit_id": "b" * 40, "state": "COMMENTED"}]
+    assert guard._codex_reviews("1") == [
+        {"commit_id": "b" * 40, "state": "COMMENTED", "reply_wrapper": False}
+    ]
     # Bound to the constant, not a copy: moving it moves freshness and the
     # substitute exclusion with it.
     monkeypatch.setattr(rf, "CODEX_LOGIN", ACME_CODEX)
-    assert guard._codex_reviews("1") == [{"commit_id": H, "state": "COMMENTED"}]
+    assert guard._codex_reviews("1") == [
+        {"commit_id": H, "state": "COMMENTED", "reply_wrapper": False}
+    ]
     assert rf.is_substitute_candidate(CODEX, "Bot") is True
     assert rf.is_substitute_candidate(ACME_CODEX, "Bot") is False
 
@@ -511,3 +515,25 @@ def test_the_round_counters_default_is_the_primary():
     import review_budget as rb
 
     assert rf.primary_reviewer_login() == rb.CODEX_REVIEW_BOT
+
+
+@pytest.mark.parametrize(
+    ("state", "body", "top_level", "wrapper"),
+    [
+        # #5069: the one definition both the round counter and the merge gate use.
+        ("COMMENTED", "", [], True),
+        ("COMMENTED", None, None, True),
+        ("COMMENTED", " \n\t", None, True),
+        (None, "", [], True),
+        ("", "", None, True),
+        ("COMMENTED", "x", [], False),
+        ("COMMENTED", "", ["a finding"], False),
+        ("COMMENTED", "", "not a list", False),
+        ("COMMENTED", 5, None, False),
+        ("APPROVED", "", [], False),
+        ("CHANGES_REQUESTED", "", [], False),
+        ("DISMISSED", "", [], False),
+    ],
+)
+def test_is_reply_wrapper(state, body, top_level, wrapper):
+    assert rf.is_reply_wrapper(state, body, top_level) is wrapper

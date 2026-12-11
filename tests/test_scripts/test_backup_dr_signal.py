@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_scripts.test_backup_dated_snapshots import _isolated_src
+
 _BACKUP = Path(__file__).resolve().parents[2] / "scripts" / "backup.sh"
 
 
@@ -40,7 +42,7 @@ def backup_env(tmp_path):
     (home / ".gnupg").mkdir(mode=0o700)
     (gd / ".venv" / "bin").mkdir(parents=True)
     (gd / ".venv" / "bin" / "python").symlink_to(Path(sys.executable))
-    (gd / "src").symlink_to(_BACKUP.parents[1] / "src", target_is_directory=True)
+    _isolated_src(gd)  # never the real identity files
     subprocess.run(
         ["sqlite3", str(gd / "data" / "genesis.db"), "CREATE TABLE t(x); INSERT INTO t VALUES(1);"],
         check=True,
@@ -89,6 +91,7 @@ def _run(
     nas: bool = True,
     remove_db: bool = False,
     fail_complete: bool = False,
+    stall_inventory: bool = False,
 ):
     if remove_db:  # force _SUCCESS=false (no SQLite data) for the failure-alert path
         (backup_env["gd"] / "data" / "genesis.db").unlink(missing_ok=True)
@@ -96,6 +99,16 @@ def _run(
         _make_stub(
             backup_env["bind"] / "smbclient",
             '#!/usr/bin/env bash\ncase "$*" in *COMPLETE*) exit 1 ;; esac\nexit 0\n',
+        )
+    elif stall_inventory:
+        _make_stub(
+            backup_env["bind"] / "smbclient",
+            """#!/usr/bin/env bash
+case "$*" in
+    *"-D Genesis/"*"/20260615T180000Z -c ls") sleep 20 ;;
+    *"-D Genesis/"*" -c ls") printf '20260615T180000Z D\n' ;;
+esac
+""",
         )
     else:
         _make_stub(backup_env["bind"] / "smbclient", f"#!/usr/bin/env bash\nexit {smb_rc}\n")
@@ -189,11 +202,19 @@ def test_status_enrichment_fields_nas_ok(backup_env):
     assert status["tier2_backend"] == "smb", status
     # snapshot_id is this run's UTC stamp (YYYYMMDDTHHMMSSZ).
     assert len(status["snapshot_id"]) == 16 and status["snapshot_id"].endswith("Z"), status
-    # GFS block ran (tier2 ok) → counts are integers (0 here: the smbclient stub
+    # Inventory ran (tier2 ok) → counts are integers (0 here: the smbclient stub
     # lists nothing), NEVER null and NEVER the wc -l off-by-one 1.
     assert status["snapshot_count"] == 0 and isinstance(status["snapshot_count"], int), status
     assert status["pruned_count"] == 0 and isinstance(status["pruned_count"], int), status
     assert status["tier1_pushed"] is True, status
+
+
+def test_stalled_offsite_inventory_keeps_published_backups_confirmed(backup_env):
+    proc, status, _ = _run(backup_env, stall_inventory=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Off-site snapshot count unavailable" in proc.stdout
+    assert status["offsite_confirmed"] is True and status["tier1_pushed"] is True, status
+    assert status["snapshot_count"] is None and status["pruned_count"] == 0, status
 
 
 def test_status_enrichment_fields_local_only(backup_env):

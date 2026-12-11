@@ -9,6 +9,7 @@ from html import escape
 
 from genesis.cc import fallback_recovery, fallback_state, peer_availability, roster
 from genesis.cc.exceptions import (
+    CCMemoryPressureError,
     CCProcessError,
     CCQuotaExhaustedError,
     CCRateLimitError,
@@ -31,6 +32,10 @@ async def database_path(db) -> str:
 
 async def _observe_home(runner, home, provider, error=None):
     """Forward current-home evidence; callers already classify refusals."""
+    from genesis.cc.provider_readiness import contained_provider
+
+    if contained_provider():
+        return
     if provider != home or roster.active_model() != home:
         return
     observer = getattr(runner._rt, "_cc_invoker", None)
@@ -102,6 +107,11 @@ async def select_provider(runner, request, sid, invocation):
             if not peer_availability.is_provider_refusal(exc):
                 raise
             attempt["outcome"] = "refused"
+            if name == home:
+                # The exception is gone by the time record_managed_outcome reports
+                # the fallback, so keep why home refused on its receipt (#5286).
+                detail = fallback_recovery.refusal_detail(exc)
+                attempt.update({key: value for key, value in detail.items() if value})
             await _observe_home(runner, home, name, exc)
             if name != home:
                 await asyncio.to_thread(peer_availability.note_failure, name, exc)
@@ -125,7 +135,10 @@ def _refusal(error):
         seen.add(id(error))
         chain.append(error)
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
-    if any(peer_availability._mentions_mcp(exc) for exc in chain):
+    if any(
+        isinstance(exc, CCMemoryPressureError) or peer_availability._mentions_mcp(exc)
+        for exc in chain
+    ):
         return None
     return next((exc for exc in chain if peer_availability.is_provider_refusal(exc)), None)
 
@@ -145,6 +158,9 @@ async def execute_selected(runner, request, sid, invocation, on_event):
     async def spawned(pid):
         nonlocal launched
         launched = True
+        # First, in memory: the persisted marker below can fail, and the invoker
+        # logs that and still delivers the prompt.
+        runner._spawned_sessions.add(sid)
         try:
             async with get_raw_db(await database_path(db)) as owned:
                 await cc_sessions.merge_metadata(owned, sid, {"execution_started": True})
@@ -199,6 +215,10 @@ async def execute_selected(runner, request, sid, invocation, on_event):
 
 async def record_fallback(db, provider, model, *, success):
     """Non-routing last observation; no task/response/provider-error content."""
+    from genesis.cc.provider_readiness import contained_provider
+
+    if contained_provider():
+        return
     try:
         async with get_raw_db(await database_path(db)) as owned:
             await record_last_run(
@@ -216,6 +236,10 @@ async def record_fallback(db, provider, model, *, success):
 async def record_managed_outcome(runner, sid, result):
     """Called only after native classification and terminal receipt commit."""
     from genesis.cc.managed_session import metadata
+    from genesis.cc.provider_readiness import contained_provider
+
+    if contained_provider():
+        return
 
     try:
         db = runner._session_manager.db
@@ -228,19 +252,27 @@ async def record_managed_outcome(runner, sid, result):
         last = meta["provider_attempts"][-1]
         await record_fallback(db, selected, result.model_used or last["model"], success=success)
         # Keep this transition on the runtime loop, as recovery does.
-        if (
-            success
-            and selected != meta["home_provider"]
-            and fallback_state.enter(meta["home_provider"], selected, "rate_limit")
-        ):
-            await fallback_recovery.fire_fallback_alert(
-                topic="cc_fallback_switch",
-                context=(
-                    "<b>Fallback</b>\n\nA managed task completed using "
-                    f"<b>{escape(selected)}</b> while "
-                    f"<b>{escape(meta['home_provider'])}</b> was unavailable. "
-                    "Genesis checks the home provider again for each new task."
-                ),
-            )
+        home = meta["home_provider"]
+        if success and selected != home:
+            # The home attempt's stored cause; a receipt written before #5286
+            # carries none and reads as "unknown".
+            refused = next((a for a in meta["provider_attempts"] if a.get("provider") == home), {})
+            detail = {
+                "cause": refused.get("cause") or "unknown",
+                "limit_kind": refused.get("limit_kind") or "unknown",
+                "reset_at": refused.get("reset_at"),
+            }
+            if fallback_state.enter(home, selected, detail["cause"]):
+                await fallback_recovery.note_fallback_entered(home, selected, detail)
+                await fallback_recovery.fire_fallback_alert(
+                    topic="cc_fallback_switch",
+                    context=(
+                        "<b>Fallback</b>\n\nA managed task completed using "
+                        f"<b>{escape(selected)}</b> because "
+                        f"<b>{escape(home)}</b> {fallback_recovery.cause_phrase(detail['cause'])}"
+                        f"{escape(fallback_recovery.reset_suffix(detail['reset_at']))}. "
+                        "Genesis checks the home provider again for each new task."
+                    ),
+                )
     except Exception:
         pass  # Classified, committed receipts do not depend on diagnostics.

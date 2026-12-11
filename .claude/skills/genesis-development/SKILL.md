@@ -25,18 +25,70 @@ Genesis itself, or using Genesis for something else?"
 This is the shared core. Each session type has its own skill: load it with the
 Skill tool, or Read its file if this text reached you by injection.
 
-- **Spec**, shaping a change before anyone plans it: `spec-session`
+- **spec**, shaping a change before anyone plans it: `spec-session`
   (`.claude/skills/spec-session/SKILL.md`).
-- **Build**, one item from Ready to its open PR, including rework from a
+- **build**, one item from Ready to its open PR, including rework from a
   send-back spec: `build-session` (`.claude/skills/build-session/SKILL.md`).
-- **Close**, driving open PRs to merge and fixing their review findings:
+- **closing**, driving open PRs to merge and fixing their review findings:
   `closing-session` (`.claude/skills/closing-session/SKILL.md`).
-- **Validate**, post-merge verification, deploy and E2E: `validating-merges`
+- **validating**, post-merge verification, deploy and E2E: `validating-merges`
   (`.claude/skills/validating-merges/SKILL.md`).
 
-Decide from the owner's words, the task's shape, or the dispatcher's prompt;
-none fits (debugging the runtime, a one-off fix)? Load `build-session`. Two
-types (spec, then build) load both, in order. Build and close sessions Read
+**A channel conversation** (Telegram, the dashboard, or another channel Genesis
+marks `GENESIS_SESSION_SUPERVISED=1`) has no session type: it stays universal,
+and the spec default below does not apply to it.
+
+**A foreground session with the owner present** takes its type from,
+in this order: the owner's words naming a type (a type word counts only when it
+names the session: "this is a build session", "build session for X"); a handoff file's `For: <type> session`
+line; a handed-over spec whose frontmatter status counts as approved (its first
+word is `approved`), which makes it a build session. Anything else, including a
+handed-over spec with any other status, leaves it a **spec session**, the
+default.
+- A request for a change ("fix X", "add Y", "build X") names a task, not a type: the
+  session is a spec session and runs the spec process, unless the change is on
+  the skip list (spec-session, "Skipping the spec stage").
+- A request whose work is the open-PR queue ("close out the open PRs") names a
+  closing session, and one whose work is verifying a merged PR ("validate the
+  merged PRs") names a validating session.
+- A change on the skip list makes the session a build session once it has said
+  which entry applies. So do the owner's words in conversation skipping the
+  spec stage, at any time, an outage included; the session records them.
+- Diagnosing a failure needs no spec under any type.
+- A closing or validating session, foreground or dispatched, that edits the
+  repo to fix a finding on an existing PR is covered by that PR's own contract:
+  its fix is checked against that PR's spec and plan, and it is not a new build.
+- A session writes its type as the first word of its mission line (`Spec:`,
+  `Build:`, `Closing:`, `Validating:`). After a compaction its type is that
+  word, and it loads that type's skill; it runs this router again only when its
+  mission line names no type. A session that has already edited the repo under
+  an earlier type keeps it, and writes it as the first word of its mission line. A session has
+  one type at a time, and changes type only on the owner's word or by stating a
+  skip-list entry. An owner who keeps one
+  session for both spec and build changes its type, and its mission line, when
+  the build starts.
+
+**A subagent** follows its prompt and loads a type skill only when the prompt
+says so. **A dispatched session** (no owner attending: Genesis launched it with
+`GENESIS_CC_SESSION=1` and without `GENESIS_SESSION_SUPERVISED=1`, or it is a
+board builder slot, which sets `GENESIS_BUILDER_KEY`) takes its type from its
+dispatcher's prompt, never the foreground default;
+one whose task is to change the repo is a build session for the task its
+prompt names. Its contract is an approved spec or an issue answering all nine
+premise items, named in its prompt, or, for the task executor, the build spec
+on the build-lane greenlight card or a completed `/task` intake. Its plan is
+one the owner approved; for the task executor, its plan review together with
+the owner's approval of the task (the greenlight card, or the `/task`
+submission's approval) is that approval. A board builder plans first and asks
+the owner to approve its plan before its first edit: the Build move approves
+building the issue, not a plan. Given a change on the skip list, it
+may name the entry in its output in place of a contract. A build whose contract
+is a nine-item issue saves the issue's body at the start as
+`~/.genesis/output/specs/issue-<N>.md` and uses it as its spec; it has no
+approval report, so the reviewer skips the hash check for it and cites its
+items by line.
+
+Build and closing sessions Read
 `.claude/skills/genesis-development/references/commit-path.md` before their
 first commit.
 
@@ -150,6 +202,22 @@ documentation in the same minute, and cite what you consulted so the next reader
 re-checks rather than re-derives. "I am fairly sure that flag means X" is the
 sentence to catch yourself in.
 
+**What an external system DOES with a value is the whole path the value travels,
+not the file you opened.** "It ignores X", "it treats Y as Z" and "X caps
+nothing" are claims about every stage between where the value is written and
+where it takes effect: parsing, normalising, validating, consuming. Reading only
+the consuming stage is CLAUDE.md's "one file supports 'this file says X', never
+'the system does X'" broken where it is easiest to miss, because the file you
+read really does say what you quote. Before such a claim goes into a premise, an
+amendment, a code comment or a review reply, trace the value through every stage
+from where it enters the system to where it takes effect, in both directions
+from the stage you read, and cite each stage. READ instance (PR
+#5183, 2026-11-29): an amendment said Proxmox's deprecated `bps*` disk limits
+cap nothing, from the throttle builder (`Blockdev.pm`) alone. One stage earlier
+the drive parser (`Drive.pm`, `parse_drive`) converts them to `mbps*`, so they
+do cap. A review caught it before merge, but only after the owner had ruled on
+the amendment as written.
+
 ### Due diligence before building (standing owner rule, 2026-10-04)
 
 **Get it right the first time. On everything that could change the plan, the
@@ -191,6 +259,45 @@ deep to go on each one, never whether it is asked. On the material ones, this
 bar is higher than CLAUDE.md's investigate-below-90% floor. Detail, the
 evidence behind the rule, and how it fits the rules it ties together:
 `references/due-diligence.md`.
+
+### A premise behind an owner's decision turns out wrong: re-ask at once (standing owner rule, 2026-11-30)
+
+**When something you told the owner turns out false after they decided on it,
+stop, state the corrected fact, and ask that decision again before going on.**
+This applies to every session type: spec, build (including a session reviving a
+sent-back PR), closing and validating. The trigger is any premise you stated
+that the decision rested on: a measurement, a cost, a claim about how code or an
+outside tool behaves, or the absence of an alternative. It does not matter
+whether the correction came from your own probe, a reviewer or a peer session.
+
+- **Ask in the same turn you learn it**, through `AskUserQuestion`, before any
+  further work that depends on the decision. Do not finish the step first and
+  report the correction afterwards: the owner decided on the old fact, so work
+  built since then has no decision behind it. (In a build, when a failed step
+  showed the wrong premise, the investigator runs first: build-session,
+  "Classing a departure".) A session with no owner present (a dispatched
+  session, or a client without that tool) stops the dependent work and puts the
+  question, with the corrected fact, in its returned output or on the PR,
+  scrubbed like any public text.
+- **The question carries the corrected fact, its evidence, and what changes.**
+  Name the original premise, the corrected value (MEASURED or READ, with its
+  source), and how each option's cost now looks. Recommend an answer. Keeping
+  the decision is a valid answer, but it is the owner's to give.
+- **Record both answers.** Where the decision lives in a spec, a plan or a
+  ledger row, write the correction and the new answer there (in a spec, under
+  `## Clarifications` before approval, or as an `## Amendments` item after it:
+  spec-session, step 7; build-session, "Amending a spec"), and update any
+  memory or issue that carried the wrong premise. A correction that reaches
+  only the conversation is lost at the next compaction.
+- **A premise you are not sure of yet is a question, not a correction.** If you
+  only suspect it was wrong, pause the work that depends on it and measure
+  first, then ask. A measurement you cannot run this turn goes to the owner as
+  an open question. Do not re-open a decision on a hunch.
+
+Origin: in one spec session the owner chose to defer a fix on the stated
+premise that slow lookups would make a guard block. Measured afterwards, slow
+lookups made the guard allow (a fail-open). The decision had to be asked again
+with the measured fact.
 
 ### Architecture Review
 
@@ -322,7 +429,7 @@ thinking any of these, STOP — you are rationalizing a shortcut.
 | "This change is low-risk, no impact analysis needed" | Your confidence is based on what you know; checking callers reveals what you don't. Serena `find_referencing_symbols` is live — run it. For multi-hop blast radius from the main checkout, run `scripts/lib/code_intel_index.sh "$PWD" gitnexus fast`, then `impact`; in a linked worktree, use Serena for live branch truth. |
 | "I can skip the worktree, I'll be quick" | Concurrent session safety exists because "quick" commits have destroyed work before. Always worktree. |
 | "The error is transient, retry will fix it" | Diagnose first. Retrying a misdiagnosed error wastes tokens and masks root causes. |
-| "I'll add the follow-up later" | Records not created in-session are lost. File it now while context is fresh — Genesis-repo work as a GitHub issue, user-owned work as a follow-up. |
+| "I'll add the follow-up later" | Records not created in-session are lost. File/reuse the public issue now while context is fresh; use a private task only for CLAUDE.md's concrete unavoidable disclosure harm. Verify the receipt. |
 | "It's a separate PR, so it's for another session" | A separate PR never means a separate session. In-scope work waits only on one of the three grounds in CLAUDE.md "Where deferred work goes" (blocked on an unmet precondition, gated on time or data, big enough to derail the session) or the user's direction (#1721). |
 | "I don't need a skill for this" | If a skill exists, use it. The using-superpowers Red Flags table exists for this exact rationalization. |
 | "This review round is the same class, it doesn't really count" | The budget decides, not you: a head that drew findings is a round whatever its class. Read the count from `review_budget.py`, and commit the round's reflection before its fixes. (Internal same-model reviews are never rounds.) |

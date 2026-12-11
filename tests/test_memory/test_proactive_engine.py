@@ -638,10 +638,11 @@ async def _run_impl(candidates, *, capture=None, **kwargs):
     fake_mod = SimpleNamespace(
         _retriever=_Retriever(),
         _db=MagicMock(),
+        _qdrant=MagicMock(),
         _require_init=lambda: None,
     )
 
-    async def _maybe_expand(db, kept, surface, recall_event_id=None, neighbor_sink=None):
+    async def _maybe_expand(db, qdrant, kept, surface, recall_event_id=None, neighbor_sink=None, **_kw):
         return list(kept)  # no graph neighbors
 
     async def _record(*a, **k):
@@ -820,3 +821,133 @@ async def test_proactive_context_logs_a_compact_timing_line_for_fast_calls(caplo
 def test_compact_timings_orders_and_omits_absent_stages():
     out = P._compact_timings({"procedure": 3.0, "total": 9.5, "fts": 1.2, "junk": 7})
     assert out == "total=9.5 fts=1.2 procedure=3.0"
+# --- pressure deltas and stage counters on every ended request (recall-reliability P1) ---
+
+
+def _fake_pressure(monkeypatch, readings):
+    it = iter(readings)
+    monkeypatch.setattr(P, "_pressure_totals", lambda: next(it))
+
+
+async def test_cancelled_recall_reports_pressure_and_where_the_stages_were(caplog, monkeypatch):
+    _fake_pressure(
+        monkeypatch,
+        [
+            {"cpu_some": 1_000, "io_some": 5_000, "io_full": 4_000, "memory_some": 0},
+            {"cpu_some": 3_500, "io_some": 2_005_000, "io_full": 1_504_000, "memory_some": 0},
+        ],
+    )
+
+    async def _mid_vector_cancel(prompt, **kwargs):
+        stats = kwargs["stats"]
+        stats.update(
+            reembed_ms=2.0,
+            vector_planned=2,
+            vector_submitted=1,
+            vector_started=1,
+            vector_queue_ms=0.4,
+        )
+        raise asyncio.CancelledError
+
+    with (
+        patch("genesis.mcp.memory.core._memory_mod", return_value=_FakeMod()),
+        patch("genesis.mcp.memory.core._proactive_impl", new=_mid_vector_cancel),
+        caplog.at_level(logging.WARNING),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await P.proactive_context(prompt="what did we decide", session_id="s")
+
+    warn = next(r.getMessage() for r in caplog.records if "CANCELLED at phase" in r.getMessage())
+    assert "'psi_io_ms': 2000.0" in warn
+    assert "'psi_io_full_ms': 1500.0" in warn
+    assert "'psi_cpu_ms': 2.5" in warn
+    assert "'proc_cpu_ms'" in warn
+    # started but not done, second collection never submitted: inside the vector call
+    assert "'vector_started': 1" in warn and "'vector_done'" not in warn
+    assert "'vector_planned': 2" in warn and "'vector_submitted': 1" in warn
+    assert "'reembed': 2.0" in warn and "'vector_queue': 0.4" in warn
+
+
+async def test_unreadable_pressure_is_reported_as_none_not_zero(caplog, monkeypatch):
+    monkeypatch.setattr(P, "_pressure_totals", lambda: None)
+    with (
+        patch("genesis.mcp.memory.core._memory_mod", return_value=_FakeMod()),
+        patch(
+            "genesis.mcp.memory.core._proactive_impl",
+            new=AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        caplog.at_level(logging.WARNING),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await P.proactive_context(prompt="what did we decide", session_id="s")
+
+    warn = next(r.getMessage() for r in caplog.records if "CANCELLED at phase" in r.getMessage())
+    assert "'psi_io_ms': None" in warn and "'psi_cpu_ms': None" in warn
+
+
+def test_pressure_deltas_are_none_for_a_counter_missing_at_either_end(monkeypatch):
+    monkeypatch.setattr(P, "_pressure_totals", lambda: {"cpu_some": 2_000})
+    out = P._pressure_deltas({"cpu_some": 1_000, "io_some": 10}, 0.0)
+    assert out["psi_cpu_ms"] == 1.0
+    assert out["psi_io_ms"] is None
+    assert out["proc_cpu_ms"] >= 0
+
+
+async def test_completed_recall_carries_pressure_and_graph_keys(monkeypatch):
+    _fake_pressure(
+        monkeypatch,
+        [
+            {"cpu_some": 0, "io_some": 0, "io_full": 0, "memory_some": 0},
+            {"cpu_some": 0, "io_some": 40_000, "io_full": 0, "memory_some": 0},
+        ],
+    )
+
+    async def _ok(prompt, **kwargs):
+        kwargs["stats"].update(graph_ms=12.0, graph_emit_deferred=1, vector_done=2)
+        return []
+
+    with (
+        patch("genesis.mcp.memory.core._memory_mod", return_value=_FakeMod()),
+        patch("genesis.mcp.memory.core._proactive_impl", new=_ok),
+    ):
+        result = await P.proactive_context(prompt="what did we decide", session_id="s")
+
+    timings = result["timings_ms"]
+    assert timings["psi_io_ms"] == 40.0
+    assert timings["graph"] == 12.0
+    assert timings["graph_emit_deferred"] == 1
+    assert timings["vector_done"] == 2
+
+
+def test_pressure_totals_read_this_containers_cgroup_only(monkeypatch):
+    """Host-wide /proc/pressure must never be mixed into a container's deltas."""
+    from genesis.hostmetrics import readings
+
+    seen: list = []
+
+    def _read(*args, **kwargs):
+        seen.append(kwargs)
+        return {"cpu_some": 1}
+
+    monkeypatch.setattr(readings, "read_psi_totals", _read)
+
+    assert P._pressure_totals() == {"cpu_some": 1}
+    assert seen == [{"cgroup_only": True}]
+
+
+def test_fold_reads_counts_before_durations():
+    """The vector worker writes a duration before its count; the fold must read
+    in the opposite order so a copied count always has its duration."""
+    reads: list[str] = []
+
+    class _Recording(dict):
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    stats = _Recording(vector_call_ms=3.0, vector_done=1, vector_started=1, graph_ms=2.0)
+    P._fold_engine_substages({}, stats)
+
+    counts = [i for i, k in enumerate(reads) if not k.endswith("_ms")]
+    durations = [i for i, k in enumerate(reads) if k.endswith("_ms")]
+    assert counts and durations and max(counts) < min(durations), reads

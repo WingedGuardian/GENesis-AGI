@@ -135,3 +135,33 @@ async def test_legacy_report_dedup_boundaries(
     if delivered:
         await outreach.record_delivery(db, "synthetic-history", delivered_at=when)
     assert await gate.is_duplicate(report_request(signal=incoming)) is duplicate
+
+
+async def test_a_retried_skill_proposal_keeps_its_signal_and_activity_topic(db, delivery):
+    """#5287: the retry rebuild keeps ``skill_proposal``, so it reaches Activity again."""
+    from unittest.mock import MagicMock
+
+    from genesis.channels.telegram.topics import TopicManager
+
+    pipeline, worker, adapter, _gate = delivery
+    tm = MagicMock()
+    tm.resolve_outreach_category.side_effect = TopicManager.__new__(TopicManager).resolve_outreach_category
+    tm.get_or_create_persistent = AsyncMock(return_value=7)
+    pipeline.set_forum_chat_id(-100123)
+    pipeline.set_topic_manager(tm)
+    proposal = OutreachRequest(
+        category=OutreachCategory.ALERT, topic="Skill improvement: demo",
+        context="", salience_score=0.6, signal_type="skill_proposal", channel="telegram",
+    )
+    adapter.send_message.side_effect = OSError("synthetic outage")
+    failed = await pipeline.submit_raw("Skill 'demo' has a minor improvement proposal.", proposal)
+    assert failed.status == OutreachStatus.FAILED
+    (item,) = await deferred_work.query_pending(db, work_type="outreach_delivery")
+    adapter.send_message.side_effect = None
+    tm.get_or_create_persistent.reset_mock()
+
+    await worker._retry(item)
+
+    tm.get_or_create_persistent.assert_awaited_once_with("activity")
+    rows = await (await db.execute("SELECT signal_type FROM outreach_history")).fetchall()
+    assert [row[0] for row in rows] == ["skill_proposal"]

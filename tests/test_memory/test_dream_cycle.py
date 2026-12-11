@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
+import sqlite3
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,6 +34,11 @@ from genesis.memory.dream_cycle import (
 from genesis.resilience.deferred_work import DeferredWorkQueue
 
 
+@pytest.fixture
+def db(file_db):
+    return file_db
+
+
 def _fake_cluster(n: int = 2, wing: str = "memory", room: str = "store"):
     """A minimal cluster of n memory points for synthesis-loop tests."""
     return [
@@ -37,6 +46,16 @@ def _fake_cluster(n: int = 2, wing: str = "memory", room: str = "store"):
          "payload": {"content": f"fact {i}", "confidence": 0.8}}
         for i in range(n)
     ]
+
+
+def _created_synthesis(db, mid: str):
+    async def create(*args, **kwargs):
+        from genesis.db.crud import memory
+
+        await memory.create_metadata(db, memory_id=mid, created_at="2026-03-11T12:00:00+00:00")
+        return mid, True
+
+    return AsyncMock(side_effect=create)
 
 
 def _fresh_report():
@@ -335,6 +354,209 @@ def _clusters_of_sizes(*sizes: int):
 
 class TestWorklist:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["ABORT", "IGNORE"])
+    async def test_failed_second_insert_preserves_the_previous_batch(self, db, action):
+        async def pending():
+            return await db.execute_fetchall(
+                "SELECT id, payload_json FROM deferred_work_queue ORDER BY id",
+            )
+
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        prior = await pending()
+        fail = "RAISE(ABORT, 'fixture rejection')" if action == "ABORT" else "RAISE(IGNORE)"
+        await db.execute(
+            f"""CREATE TRIGGER reject_second_worklist_slice BEFORE INSERT ON deferred_work_queue
+                WHEN json_extract(NEW.payload_json, '$.room') = 'r1'
+                BEGIN SELECT {fail}; END""",
+        )
+        await db.commit()
+        with pytest.raises((sqlite3.IntegrityError, RuntimeError)):
+            await _persist_worklist(db, _clusters_of_sizes(3, 2), weekly_run_id="replacement")
+
+        assert await pending() == prior
+
+    @pytest.mark.asyncio
+    async def test_publication_after_a_failed_link_insert_does_not_wait_on_the_shared_connection(
+        self, db, monkeypatch,
+    ):
+        """A failed insert's implicit transaction is settled before the owned writer opens."""
+        from genesis.db.crud import memory_links
+        from genesis.memory import dream_cycle
+
+        async def racing_cross_wing_scan(*, db, **_kwargs):
+            link = dict(source_id="a", target_id="b", link_type="related_to", created_at="t")
+            await memory_links.create(db, **link)
+            # The real scan ignores a duplicate link the same way.
+            with contextlib.suppress(sqlite3.IntegrityError):
+                await memory_links.create(db, **link)
+            assert db.in_transaction
+            return [], {}
+
+        clusters = _clusters_of_sizes(3, 2)
+        monkeypatch.setenv("GENESIS_DREAM_SHIELD_DISABLED", "1")
+        monkeypatch.setattr(dream_cycle, "_read_mem_available_mb", lambda: None)
+        monkeypatch.setattr(
+            dream_cycle, "_scroll_and_group",
+            AsyncMock(return_value={("memory", "store"): [{"id": "a"}, {"id": "b"}]}),
+        )
+        monkeypatch.setattr(dream_cycle, "_cluster_bucket", AsyncMock(return_value=clusters))
+        monkeypatch.setattr(dream_cycle, "_cross_wing_scan", racing_cross_wing_scan)
+        for phase_path in (
+            "dream_link_repair.run_link_repair",
+            "dream_entity_scan.run_entity_resolution",
+            "dream_orphan_detection.run_orphan_detection",
+            "dream_centrality.run_centrality_recompute",
+        ):
+            monkeypatch.setattr(f"genesis.memory.{phase_path}", AsyncMock(return_value={}))
+
+        report = await asyncio.wait_for(
+            run(qdrant=MagicMock(), db=db, router=AsyncMock(), store=AsyncMock(), dry_run=True),
+            timeout=4,
+        )
+
+        assert report["worklist_enqueued"] == 2
+        assert not any(entry["phase"] == "worklist_persist" for entry in report["errors"])
+        assert not db.in_transaction
+        queue = DeferredWorkQueue(db)
+        assert await queue.count_pending(work_type=WORKLIST_WORK_TYPE) == 2
+
+    @pytest.mark.asyncio
+    async def test_failed_write_then_failed_close_raises_the_write_with_a_note(self, db, monkeypatch):
+        from genesis.db.connection import SerializedConnection
+
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        prior = await db.execute_fetchall("SELECT id FROM deferred_work_queue")
+        await db.execute(
+            """CREATE TRIGGER reject_worklist_slice BEFORE INSERT ON deferred_work_queue
+               BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END""",
+        )
+        await db.commit()
+        close = SerializedConnection.close
+
+        async def close_then_raise(connection):
+            await close(connection)
+            if connection is not db:
+                raise RuntimeError("fixture close failure")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(SerializedConnection, "close", close_then_raise)
+            with pytest.raises(sqlite3.IntegrityError) as raised:
+                await _persist_worklist(db, _clusters_of_sizes(3), weekly_run_id="replacement")
+
+        assert any("fixture close failure" in note for note in raised.value.__notes__)
+        assert await db.execute_fetchall("SELECT id FROM deferred_work_queue") == prior
+
+    @pytest.mark.asyncio
+    async def test_cancellation_before_commit_keeps_the_visible_batch(self, db, monkeypatch):
+        from genesis.db.connection import SerializedConnection
+
+        queue = DeferredWorkQueue(db)
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        previous = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+        ready = asyncio.Event()
+        resume = asyncio.Event()
+        commit = SerializedConnection.commit
+
+        async def pause_commit(connection):
+            if connection is not db:
+                ready.set()
+                await resume.wait()
+            await commit(connection)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(SerializedConnection, "commit", pause_commit)
+            replacement = asyncio.create_task(
+                _persist_worklist(db, _clusters_of_sizes(4, 3), weekly_run_id="new"),
+            )
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=5)
+                visible = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+                assert visible["id"] == previous["id"]
+                assert await queue.count_pending(work_type=WORKLIST_WORK_TYPE) == 1
+            finally:
+                replacement.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await replacement
+
+        after_cancel = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+        assert after_cancel["id"] == previous["id"]
+        result = await _persist_worklist(db, _clusters_of_sizes(4, 3), weekly_run_id="retry")
+        assert result["superseded"] == 1
+        assert await queue.count_pending(work_type=WORKLIST_WORK_TYPE) == 2
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_sqlite_commit_publishes_the_complete_batch(self, db, monkeypatch):
+        from genesis.db import connection
+
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        loop = asyncio.get_running_loop()
+        committing = asyncio.Event()
+        resume = threading.Event()
+        open_db = connection.get_db
+
+        def trace(sql):
+            if sql == "COMMIT":
+                loop.call_soon_threadsafe(committing.set)
+                resume.wait(timeout=10)
+
+        async def traced_writer(*args, **kwargs):
+            writer = await open_db(*args, **kwargs)
+            await writer.set_trace_callback(trace)
+            return writer
+
+        monkeypatch.setattr(connection, "get_db", traced_writer)
+        replacement = asyncio.create_task(
+            _persist_worklist(db, _clusters_of_sizes(4, 3), weekly_run_id="replacement"),
+        )
+        try:
+            await asyncio.wait_for(committing.wait(), timeout=5)
+        finally:
+            # Unconditional, so a timeout cannot leave the task to outlive the fixture.
+            replacement.cancel()
+            resume.set()
+            (outcome,) = await asyncio.gather(replacement, return_exceptions=True)
+
+        assert isinstance(outcome, asyncio.CancelledError)
+        rows = await db.execute_fetchall(
+            "SELECT json_extract(payload_json, '$.weekly_run_id') FROM deferred_work_queue",
+        )
+        assert [row[0] for row in rows] == ["replacement", "replacement"]
+
+    @pytest.mark.asyncio
+    async def test_empty_complete_batch_preserves_claimed_and_unrelated_rows(self, db):
+        queue = DeferredWorkQueue(db)
+        await _persist_worklist(db, _clusters_of_sizes(4, 2), weekly_run_id="previous")
+        claimed = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+        assert await queue.claim_pending(claimed["id"])
+        stale = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+        other = await queue.enqueue("other", None, 50, "{}", "fixture")
+
+        result = await _persist_worklist(db, [], weekly_run_id="empty")
+
+        assert result["superseded"] == 1
+        assert result["enqueued"] == 0
+        assert not await queue.claim_pending(stale["id"])
+        rows = await db.execute_fetchall("SELECT id, status FROM deferred_work_queue")
+        assert {tuple(row) for row in rows} == {(claimed["id"], "processing"), (other, "pending")}
+
+    @pytest.mark.asyncio
+    async def test_daily_drain_does_not_rehydrate_an_already_claimed_slice(self, db, monkeypatch):
+        queue = DeferredWorkQueue(db)
+        await _persist_worklist(db, _clusters_of_sizes(2), weekly_run_id="previous")
+        stale = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
+        assert await queue.claim_pending(stale["id"])
+        monkeypatch.setattr(DeferredWorkQueue, "next_pending", AsyncMock(return_value=stale))
+        rehydrate = MagicMock(return_value=[])
+        monkeypatch.setattr("genesis.memory.dream_cycle._rehydrate_cluster", rehydrate)
+
+        await run_synthesis_drain(
+            qdrant=MagicMock(), db=db, router=AsyncMock(), store=AsyncMock(),
+            budget=1, dry_run=True,
+        )
+
+        rehydrate.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_enqueues_value_ordered_and_supersedes(self, db):
         """Slices drain biggest-first; a fresh weekly run replaces the old list."""
         queue = DeferredWorkQueue(db)
@@ -521,13 +743,13 @@ class TestSynthesisDrain:
 
     @pytest.mark.asyncio
     async def test_superseded_item_skipped(self, db):
-        """mark_processing returning False (row deleted by a racing weekly
+        """claim_pending returning False (row deleted by a racing weekly
         supersede) skips the item instead of processing a ghost (FM-10)."""
         cluster = _fake_cluster(2)
         await _persist_worklist(db, [cluster], weekly_run_id="w")
 
         with patch.object(
-            DeferredWorkQueue, "mark_processing",
+            DeferredWorkQueue, "claim_pending",
             new_callable=AsyncMock, return_value=False,
         ):
             report = await run_synthesis_drain(
@@ -547,7 +769,7 @@ class TestSynthesisDrain:
         await _persist_worklist(db, [cluster], weekly_run_id="w")
 
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("new-synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "new-synth-id")
         store.linker = None
         synthesis_json = json.dumps({
             "content": "Merged fact 0 and fact 1 into one canonical record",
@@ -602,7 +824,7 @@ class TestSynthesisDrain:
         await db.commit()
 
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("new-synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "new-synth-id")
         store.linker = None
         synthesis_json = json.dumps({
             "content": "Merged fact 0 and fact 1 into one canonical record",
@@ -651,7 +873,7 @@ class TestSynthesisDrain:
         await db.commit()
 
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("new-synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "new-synth-id")
         store.linker = None
         synthesis_json = json.dumps({
             "content": "Merged fact 0 and fact 1 into one canonical record",
@@ -786,7 +1008,7 @@ class TestSynthesisDrainCapacityRecovery:
         assert report["clusters_merged"] == 0
         rows = await self._rows(db)
         assert [r["status"] for r in rows] == ["pending"]
-        # Claimed once this drain (mark_processing), then reset — attempts stays 1.
+        # Claimed once this drain (claim_pending), then reset — attempts stays 1.
         assert [r["attempts"] for r in rows] == [1]
 
     @pytest.mark.asyncio
@@ -833,7 +1055,7 @@ class TestSynthesisDrainCapacityRecovery:
         })
         adversarial_json = json.dumps({"verdict": "PASS"})
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "synth-id")
         store.linker = None
         router = AsyncMock()
         router.route_call = AsyncMock(side_effect=[
@@ -931,7 +1153,7 @@ class TestSynthesisDrainCapacityRecovery:
         })
         challenge_fail = json.dumps({"verdict": "FAIL", "missing": ["a detail"]})
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "synth-id")
         store.linker = None
         router = AsyncMock()
         router.route_call = AsyncMock(side_effect=[
@@ -979,41 +1201,147 @@ class TestSynthesisDrainCapacityRecovery:
 
 
 class TestRollback:
-    @pytest.mark.asyncio
-    async def test_rollback_restores_and_deletes(self):
-        """Rollback restores deprecated originals and deletes syntheses."""
+    async def test_rollback_restores_and_deletes(self, db):
         from genesis.memory.dream_cycle import rollback
 
-        mock_qdrant = MagicMock()
-        mock_db = AsyncMock()
-
-        deprecated_cursor = AsyncMock()
-        deprecated_cursor.fetchall = AsyncMock(return_value=[("orig-1",), ("orig-2",)])
-
-        synthesis_cursor = AsyncMock()
-        synthesis_cursor.fetchall = AsyncMock(return_value=[("synth-1",)])
-
-        mock_db.execute = AsyncMock(side_effect=[
-            deprecated_cursor,   # SELECT deprecated
-            AsyncMock(),         # UPDATE orig-1
-            AsyncMock(),         # UPDATE orig-2
-            synthesis_cursor,    # SELECT synthesis
-            AsyncMock(),         # DELETE metadata
-            AsyncMock(),         # DELETE fts
-            AsyncMock(),         # DELETE links
-        ])
-        mock_db.commit = AsyncMock()
-
-        with patch(_UPDATE), patch(_DELETE):
-            report = await rollback(
-                "test-run-id",
-                qdrant=mock_qdrant,
-                db=mock_db,
-            )
-
+        await db.executemany(
+            "INSERT INTO memory_metadata (memory_id, created_at, deprecated, dream_cycle_run_id) VALUES "
+            "(?, '2026-01-01', ?, ?)",
+            [("orig-1", 1, "fixture"), ("orig-2", 1, "fixture"), ("synth-1", 0, "synthesis:fixture")],
+        )
+        await db.commit()
+        qdrant = MagicMock()
+        report = await rollback("fixture", qdrant=qdrant, db=db)
         assert report["restored"] == 2
         assert report["syntheses_deleted"] == 1
-        assert len(report["errors"]) == 0
+        assert report["errors"] == []
+        assert qdrant.set_payload.call_count == 2
+        qdrant.delete.assert_called_once()
+
+    async def test_qdrant_delete_failure_keeps_the_synthesis_retryable(self, db):
+        from genesis.db.crud import memory, pending_embeddings
+        from genesis.memory.dream_cycle import rollback
+
+        await memory.create_metadata(db, memory_id="fixture-synth", created_at="2026-03-11")
+        await db.execute(
+            "UPDATE memory_metadata SET dream_cycle_run_id = 'synthesis:fixture' WHERE memory_id = 'fixture-synth'"
+        )
+        await pending_embeddings.create(
+            db, id="pending-synth", memory_id="fixture-synth", content="fixture",
+            collection="episodic_memory", memory_type="episodic", created_at="2026-03-11",
+        )
+        qdrant = MagicMock()
+        qdrant.delete.side_effect = [RuntimeError("synthetic vector outage"), None]
+        first = await rollback("fixture", qdrant=qdrant, db=db)
+        assert first["syntheses_deleted"] == 0 and len(first["errors"]) == 1
+        assert await memory.get_metadata(db, "fixture-synth") is not None
+        assert await pending_embeddings.exists_for_memory(db, memory_id="fixture-synth")
+        assert not db.in_transaction
+
+        second = await rollback("fixture", qdrant=qdrant, db=db)
+        assert second["syntheses_deleted"] == 1 and second["errors"] == []
+        assert await memory.get_metadata(db, "fixture-synth") is None
+        assert not await pending_embeddings.exists_for_memory(db, memory_id="fixture-synth")
+        rows = await db.execute_fetchall(
+            "SELECT status, completed_at FROM deferred_work_queue WHERE work_type = 'memory_deferred_delete'"
+        )
+        assert len(rows) == 1 and rows[0][0] == "completed" and rows[0][1]
+
+    @pytest.mark.parametrize("delete_fails", [False, True])
+    async def test_rollback_reports_writer_close_failure_without_deleting_more(self, db, monkeypatch, delete_fails):
+        from genesis.db import connection
+        from genesis.memory.dream_cycle import rollback
+
+        await db.executemany(
+            "INSERT INTO memory_metadata (memory_id, created_at, dream_cycle_run_id) "
+            "VALUES (?, '2026-01-01', 'synthesis:fixture')",
+            [("synth-1",), ("synth-2",)],
+        )
+        await db.commit()
+        get_db = connection.get_db
+
+        class OwnedWriter:
+            def __init__(self, writer):
+                self.writer = writer
+
+            def __getattr__(self, name):
+                return getattr(self.writer, name)
+
+            async def close(self):
+                await self.writer.close()
+                raise OSError("synthetic writer close error")
+
+        async def open_owned(*args, **kwargs):
+            return OwnedWriter(await get_db(*args, **kwargs))
+
+        monkeypatch.setattr(connection, "get_db", open_owned)
+        qdrant = MagicMock()
+        if delete_fails:
+            qdrant.delete.side_effect = RuntimeError("synthetic vector outage")
+        report = await rollback("fixture", qdrant=qdrant, db=db)
+        qdrant.delete.assert_called_once()
+        assert report["syntheses_deleted"] == (0 if delete_fails else 1)
+        assert report["errors"][-1]["phase"] == "writer_close"
+        assert "synthetic writer close error" in report["errors"][-1]["error"]
+        if delete_fails:
+            assert report["errors"][0]["error"] == "synthetic vector outage"
+        rows = await db.execute_fetchall(
+            "SELECT memory_id FROM memory_metadata WHERE dream_cycle_run_id = 'synthesis:fixture'",
+        )
+        assert len(rows) == (2 if delete_fails else 1)
+
+    async def test_unrelated_commit_cannot_release_the_rollback_delete_guard(self, db, monkeypatch):
+        from genesis.db import connection
+        from genesis.memory.dream_cycle import rollback
+
+        paths = await db.execute_fetchall("PRAGMA database_list")
+        path = next(row[2] for row in paths if row[1] == "main")
+        await db.execute(
+            "INSERT INTO memory_metadata (memory_id, created_at, dream_cycle_run_id) "
+            "VALUES ('synth-1', '2026-01-01', 'synthesis:fixture')"
+        )
+        await db.commit()
+        committed_shared = False
+        get_db = connection.get_db
+
+        class OwnedWriter:
+            def __init__(self, writer):
+                self.writer = writer
+
+            def __getattr__(self, name):
+                return getattr(self.writer, name)
+
+            def execute(self, sql, *args, **kwargs):
+                command = self.writer.execute(sql, *args, **kwargs)
+                if not sql.startswith("DELETE FROM memory_metadata"):
+                    return command
+
+                async def interleave():
+                    nonlocal committed_shared
+                    cursor = await command
+                    await db.commit()
+                    committed_shared = True
+                    return cursor
+
+                return interleave()
+
+        async def open_owned(*args, **kwargs):
+            return OwnedWriter(await get_db(*args, **kwargs))
+
+        def physical_delete(**kwargs):
+            assert committed_shared
+            with (
+                contextlib.closing(sqlite3.connect(path, timeout=0)) as peer,
+                pytest.raises(sqlite3.OperationalError, match="locked"),
+            ):
+                peer.execute("UPDATE memory_metadata SET dream_cycle_run_id = NULL WHERE memory_id = 'synth-1'")
+
+        monkeypatch.setattr(connection, "get_db", open_owned)
+        qdrant = MagicMock()
+        qdrant.delete.side_effect = physical_delete
+        report = await rollback("fixture", qdrant=qdrant, db=db)
+        assert report["syntheses_deleted"] == 1 and report["errors"] == []
+        qdrant.delete.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_rollback_clears_the_forward_pointer(self, db):
@@ -1051,6 +1379,219 @@ class TestRollback:
                 "deprecated": 0, "superseded_by": None, "superseded_at": None,
                 "deprecated_at": None, "dream_cycle_run_id": None,
             }
+
+
+@pytest.mark.parametrize("operation", ["entity", "synthesis", "restore", "delete"])
+async def test_dream_writer_waits_for_recovery_publication(db, monkeypatch, operation):
+    from genesis.db.crud import memory, pending_embeddings
+    from genesis.memory import _locks, dream_cycle, dream_entity_scan
+    from genesis.resilience.embedding_recovery import EmbeddingRecoveryWorker
+
+    cluster = _fake_cluster()
+    target, other = [item["id"] for item in cluster]
+    stamp, run_id = "2026-03-11T12:00:00+00:00", "fixture"
+    for mid in (target, other, "synthesis"):
+        await memory.create_metadata(
+            db, memory_id=mid, created_at=stamp, embedding_status="pending" if mid == target else "embedded",
+        )
+    if operation == "restore":
+        await memory.mark_dream_retired(db, target, run_id=run_id, successor_id=other, timestamp=stamp)
+    elif operation == "delete":
+        await db.execute(
+            "UPDATE memory_metadata SET dream_cycle_run_id = ? WHERE memory_id = ?",
+            (f"synthesis:{run_id}", target),
+        )
+    await pending_embeddings.create(
+        db, id="pending-target", memory_id=target, content="synthetic",
+        collection="episodic_memory", memory_type="episodic", created_at=stamp,
+    )
+
+    vectors = {mid: {"deprecated": mid == target and operation == "restore"}
+               for mid in (target, other, "synthesis")}
+    qdrant = MagicMock()
+    loop = asyncio.get_running_loop()
+    upserting, writer_waiting = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+
+    def upsert(*, points, **kwargs):
+        point, = points
+        loop.call_soon_threadsafe(upserting.set)
+        assert release.wait(5), "recovery must upsert off the event loop"
+        vectors[point.id] = point.payload
+
+    qdrant.upsert.side_effect = upsert
+    qdrant.set_payload.side_effect = lambda **kwargs: vectors[kwargs["points"][0]].update(kwargs["payload"])
+    qdrant.delete.side_effect = lambda **kwargs: vectors.pop(kwargs["points_selector"].points[0])
+    recovery = EmbeddingRecoveryWorker(
+        db=db, qdrant_client=qdrant,
+        embedding_provider=SimpleNamespace(embed=AsyncMock(return_value=[0.1] * 1024)),
+        pace_per_min=0,
+    )
+
+    async def mutate():
+        if operation == "entity":
+            return await dream_entity_scan._deprecate_memory(qdrant, db, target, survivor_id=other, run_id=run_id)
+        if operation == "synthesis":
+            router = AsyncMock()
+            router.route_call.side_effect = [
+                SimpleNamespace(success=True, content=json.dumps({
+                    "content": "Merged fact 0 and fact 1 into one canonical record",
+                    "tags": ["test"], "confidence": 0.9, "memory_class": "fact",
+                    "wing": "memory", "room": "store", "synthesis_notes": "combined",
+                })),
+                SimpleNamespace(success=True, content='{"verdict": "PASS"}'),
+            ]
+            store = SimpleNamespace(
+                store_reporting_creation=AsyncMock(return_value=("synthesis", True)), linker=None,
+            )
+            return await dream_cycle._synthesize_and_deprecate(
+                cluster=cluster, run_id=run_id, qdrant=qdrant, db=db, router=router, store=store,
+            )
+        return await dream_cycle.rollback(run_id, qdrant=qdrant, db=db)
+
+    get_lock = _locks.memory_id_lock
+
+    def observe_lock(mid):
+        if mid == target:
+            writer_waiting.set()
+        return get_lock(mid)
+
+    monkeypatch.setattr(_locks, "memory_id_lock", observe_lock)
+    monkeypatch.setattr(dream_cycle, "memory_id_lock", observe_lock)
+    drain = asyncio.create_task(recovery.drain_pending())
+    writer = None
+    try:
+        await asyncio.wait_for(upserting.wait(), 3)
+        writer = asyncio.create_task(mutate())
+        await asyncio.wait_for(writer_waiting.wait(), 3)
+        assert not writer.done()
+        assert vectors[target]["deprecated"] is (operation == "restore")
+        if operation == "synthesis":
+            assert (await memory.get_metadata(db, "synthesis"))["dream_cycle_run_id"] is None
+            assert (await dream_cycle.rollback(run_id, qdrant=qdrant, db=db))["syntheses_deleted"] == 0
+    finally:
+        release.set()
+        assert await drain == 1
+        if writer is not None:
+            await writer
+    metadata = await memory.get_metadata(db, target)
+    if operation == "delete":
+        assert metadata is None
+        assert target not in vectors
+        assert not await pending_embeddings.exists_for_memory(db, memory_id=target)
+    else:
+        deprecated = operation in ("entity", "synthesis")
+        assert bool(metadata["deprecated"]) is deprecated
+        assert bool(vectors[target].get("deprecated")) is deprecated
+        if deprecated:
+            field, successor = ("merged_into", other) if operation == "entity" else ("synthesized_into", "synthesis")
+            assert vectors[target][field] == metadata["superseded_by"] == successor
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+async def test_zero_row_rollback_releases_sqlite_writer_before_waiting_for_next_id(db, monkeypatch, deleting):
+    from genesis.db.connection import get_db
+    from genesis.memory import _locks, dream_cycle
+
+    paths = await db.execute_fetchall("PRAGMA database_list")
+    path = next(row[2] for row in paths if row[1] == "main")
+    other = await get_db(path)
+    run_stamp = "synthesis:fixture" if deleting else "fixture"
+    await db.executemany(
+        "INSERT INTO memory_metadata (memory_id, created_at, deprecated, dream_cycle_run_id) VALUES "
+        "(?, '2026-01-01', ?, ?)",
+        [(mid, int(not deleting), run_stamp) for mid in ("a", "b")],
+    )
+    await db.commit()
+    get_lock = _locks.memory_id_lock
+    a, b = get_lock("a"), get_lock("b")
+    await a.acquire()
+    await b.acquire()
+    waiting = asyncio.Queue()
+
+    def observe(mid):
+        waiting.put_nowait(mid)
+        return get_lock(mid)
+
+    monkeypatch.setattr(_locks, "memory_id_lock", observe)
+    task = asyncio.create_task(dream_cycle.rollback("fixture", qdrant=MagicMock(), db=db))
+    try:
+        first = await asyncio.wait_for(waiting.get(), 3)
+        await other.execute("UPDATE memory_metadata SET dream_cycle_run_id = NULL WHERE memory_id = ?", (first,))
+        await other.commit()
+        get_lock(first).release()
+        assert await asyncio.wait_for(waiting.get(), 3) != first
+        assert not db.in_transaction
+        await other.execute("UPDATE memory_metadata SET created_at = '2026-03-01' WHERE memory_id = ?", (first,))
+        await other.commit()
+    finally:
+        if a.locked():
+            a.release()
+        if b.locked():
+            b.release()
+        try:
+            await task
+        finally:
+            await other.close()
+
+
+async def test_scratch_recall_agrees_with_dream_retirement_and_rollback():
+    from genesis.db.crud import memory, pending_embeddings
+    from genesis.eval.longmemeval.store import ephemeral_store
+    from genesis.memory.dream_cycle import rollback
+    from genesis.memory.dream_entity_scan import _deprecate_memory
+    from genesis.qdrant.collections import VECTOR_DIM
+    from genesis.resilience.embedding_recovery import EmbeddingRecoveryWorker
+
+    embedder = SimpleNamespace(embed=AsyncMock(return_value=[0.1] * VECTOR_DIM), tracker=None)
+    async with ephemeral_store(embedding_provider=embedder) as env:
+        old = await env.store.store("router original fixture", "fixture")
+        survivor = await env.store.store("router survivor fixture", "fixture")
+        assert await pending_embeddings.count_pending(env.db) == 0
+        await memory.set_embedding_status(env.db, old, "pending")
+        await pending_embeddings.create(
+            env.db, id="pending-original", memory_id=old, content="router original fixture",
+            collection="episodic_memory", memory_type="episodic", created_at="2026-03-11T12:00:00+00:00",
+        )
+        recovery = EmbeddingRecoveryWorker(
+            db=env.db, qdrant_client=env.qdrant, embedding_provider=embedder, pace_per_min=0,
+        )
+        upsert = env.qdrant.upsert
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def pause_upsert(**kwargs):
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return upsert(**kwargs)
+
+        retire = None
+        with patch.object(env.qdrant, "upsert", side_effect=pause_upsert):
+            drain = asyncio.create_task(recovery.drain_pending())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                retire = asyncio.create_task(_deprecate_memory(
+                    env.qdrant, env.db, old, survivor_id=survivor, run_id="fixture",
+                ))
+                await asyncio.sleep(0)
+                assert not retire.done()
+            finally:
+                release.set()
+                assert await drain == 1
+                if retire is not None:
+                    await retire
+
+        async def recall(*, include_deprecated=False):
+            hits = await env.retriever.recall(
+                "router", source="episodic", rerank=False, include_deprecated=include_deprecated,
+            )
+            return {hit.memory_id for hit in hits}
+
+        assert old not in await recall()
+        assert {old, survivor} <= await recall(include_deprecated=True)
+        result = await rollback("fixture", qdrant=env.qdrant, db=env.db)
+        assert result["restored"] == 1
+        assert {old, survivor} <= await recall()
 
 
 # ── Bucket Chunking ────────────────────────────────────────────────────
@@ -1597,8 +2138,9 @@ class TestDreamWritesYieldToExplicitSupersede:
             "deprecated": 1, "superseded_by": "explicit-new", "dream_cycle_run_id": None,
         }
 
-    @pytest.mark.asyncio
-    async def test_rollback_keeps_a_synthesis_superseded_after_its_select(self, db):
+    async def test_rollback_keeps_a_synthesis_superseded_after_its_select(self, db, monkeypatch):
+        from genesis.db.crud import memory
+        from genesis.memory import _locks
         from genesis.memory.dream_cycle import rollback
 
         await db.execute(
@@ -1606,14 +2148,23 @@ class TestDreamWritesYieldToExplicitSupersede:
             "dream_cycle_run_id) VALUES ('synth-1', '2026-01-02', 0, 'synthesis:run-x')",
         )
         await db.commit()
-        proxy = _SupersedeFirst(db, "DELETE FROM memory_metadata", "synth-1")
+        get_lock = _locks.memory_id_lock
+        synthesis_lock = get_lock("synth-1")
+        selected = asyncio.Event()
+        qdrant = MagicMock()
 
-        with patch(_UPDATE), patch(_DELETE) as mock_delete:
-            report = await rollback("run-x", qdrant=MagicMock(), db=proxy)
+        def observe(mid):
+            if mid == "synth-1":
+                selected.set()
+            return get_lock(mid)
 
-        assert proxy.fired
-        assert report["syntheses_deleted"] == 0
-        mock_delete.assert_not_called()
+        monkeypatch.setattr(_locks, "memory_id_lock", observe)
+        async with synthesis_lock:
+            task = asyncio.create_task(rollback("run-x", qdrant=qdrant, db=db))
+            await asyncio.wait_for(selected.wait(), 3)
+            await memory.mark_superseded(db, "synth-1", "explicit-new", "2026-01-03")
+        assert (await task)["syntheses_deleted"] == 0
+        qdrant.delete.assert_not_called()
         assert await _meta_row(db, "synth-1") == {
             "deprecated": 1, "superseded_by": "explicit-new", "dream_cycle_run_id": None,
         }
@@ -1734,7 +2285,7 @@ class TestDreamWritesYieldToExplicitSupersede:
         await db.commit()
 
         store = AsyncMock()
-        store.store_reporting_creation = AsyncMock(return_value=("new-synth-id", True))
+        store.store_reporting_creation = _created_synthesis(db, "new-synth-id")
         store.linker = None
         synthesis_json = json.dumps({
             "content": "Merged facts 0, 1 and 2 into one canonical record",
@@ -1806,3 +2357,22 @@ class TestDreamWritesYieldToExplicitSupersede:
         assert await _meta_row(db, cluster[0]["id"]) == {
             "deprecated": 0, "superseded_by": None, "dream_cycle_run_id": None,
         }
+
+
+class TestCrossWingScan:
+    @pytest.mark.asyncio
+    async def test_fetches_vectors_only_for_query_wings(self, db):
+        """The last wing is only searched, so its points never need a vector."""
+        from genesis.memory.dream_cycle import _cross_wing_scan
+
+        buckets = {
+            (wing, "store"): [{"id": f"{wing}-{i}", "payload": {"confidence": 0.9}} for i in range(2)]
+            for wing in ("alpha", "beta", "gamma")
+        }
+        with patch(_BATCH_VEC, return_value={}) as mock_vec, patch(_SEARCH, return_value=[]):
+            findings, errors = await _cross_wing_scan(
+                qdrant=MagicMock(), db=db, buckets=buckets, run_id="run",
+            )
+
+        assert mock_vec.call_args.args[1] == ["alpha-0", "alpha-1", "beta-0", "beta-1"]
+        assert (findings, errors) == ([], {})

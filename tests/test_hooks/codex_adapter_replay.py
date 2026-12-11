@@ -82,16 +82,25 @@ PUBLISHING_TEST_SHA256 = (
 #: which). A function the arm starts calling later is not covered until this list
 #: is re-traced; a listed name that disappears fails closed (the digest names it).
 #: Sibling modules the guard imports (shell_parse, push_allowlist, ...) were never
-#: pinned, before or after this. Issue #3628.
+#: pinned, before or after this. Issue #3628. #5212 added `_cwd_walk_table`,
+#: `_WalkRaised` and `_cd_target`: the directory walk is now built whole for the
+#: command, so it also runs `_cd_target` on the target and every later segment,
+#: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunBlock",
     "_DryRunRef",
     "_DryRunVerdict",
+    "_FixEvidence",
+    "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WalkRaised",
+    "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
+    "_cd_target",
     "_check_codex_round_escalation",
     "_current_branch",
+    "_cwd_walk_table",
     "_effective_cwd",
     "_effective_push_remote",
     "_flush_overrides",
@@ -104,13 +113,20 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_legacy_remote_file_exists",
     "_looks_like_url",
     "_main_with_note",
+    "_modelled_launcher",
     "_neighbours_are_inert",
     "_open_pr_count_for_branch",
+    "_open_prs_for_branch",
+    "_other_route_rewrite",
     "_parse_push_porcelain",
+    "_past_terminal_push_deny",
+    "_past_terminal_route_deny",
     "_push_boolean_options",
     "_push_carries_command_config",
     "_push_compound_is_inert",
     "_push_config_is_simple",
+    "_push_dest_branches",
+    "_push_dest_meets_origin",
     "_push_dest_urls",
     "_push_dry_run",
     "_push_dry_run_verdict",
@@ -136,7 +152,13 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_seg_dash_C",
     "main",
 )
-PUBLISHING_GUARD_DIGEST = "82e6dc6f80254152a248261dbd2440adeeffd95ec7527643c697c3fbbce1d15d"
+# Re-pinned for #2997: the six allowances now pass `_modelled_launcher` (each is a
+# plain push, so it returns False) and the carried and found-program refusals, which
+# fire only on launcher segments; the allowances themselves are unchanged. Recomputed
+# over the merge with #5040, whose own re-pin covered its merge-receipt change.
+# Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
+# command and its failure is `_WalkRaised`; the allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "913966fb31c63800197edd4aeb6eeda037644a791c1e489587328dddf5743cb8"
 
 
 def direct_publishing_allowance(request, guard):

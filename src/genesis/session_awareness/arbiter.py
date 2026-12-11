@@ -9,7 +9,7 @@ worker. Locked design decisions (WS-C):
   passed the same smoke test, parseable at ~4s per call.)
 - NO fallback chain: a failed call or unparseable output is a recorded
   ``failed`` verdict, never a guess.
-- ONE timeout (90s subprocess). On expiry the whole PROCESS GROUP is
+- ONE timeout (300s subprocess). On expiry the whole PROCESS GROUP is
   SIGKILLed (``claude`` spawns MCP children; killing only the parent
   orphans them) — with the pgid>1 guard from ``cc/invoker.py``.
   (Subprocess core extracted to ``headless.run_headless_json`` for the
@@ -31,7 +31,11 @@ from .headless import HEADLESS_JUDGE_MODEL, run_headless_json
 from .headless import build_argv as _headless_argv
 
 ARBITER_MODEL = HEADLESS_JUDGE_MODEL
-ARBITER_TIMEOUT_S = 90.0  # 4.5 smoke-tested p50 ~11-12.5s; 90s = hung-process guard
+# A hung-process guard only. Smoke-tested at ~11-12.5 s (Haiku 4.5); a live
+# install measured 14-66 s successes and 4 timeouts at the old 90 s in ~80 runs
+# (2026-11-15..12-08 UTC), so 90 s was cutting slow runs, not hung ones. The verdict
+# is shadow-logged, never read live, so a slower answer costs no user latency.
+ARBITER_TIMEOUT_S = 300.0
 PROMPT_VERSION = "v1"
 MAX_PICKS = 2
 PREVIEW_CHARS = 300

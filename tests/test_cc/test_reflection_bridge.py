@@ -1221,3 +1221,121 @@ async def test_routed_deep_output_ends_its_row_once_as_reported(db, bridge, tick
     mock_session_mgr.complete.assert_awaited_once()
     kwargs = mock_session_mgr.complete.await_args.kwargs
     assert (kwargs["outcome"], kwargs["outcome_reason"]) == (None, None)
+
+
+# ── A raise still ends the run's session row ────────────────────────────────
+
+
+def _quota_error():
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    return CCQuotaExhaustedError(
+        '{"stop_reason":"stop_sequence"}',
+        raw_text="You've hit your weekly limit · resets 4pm (UTC)",
+    )
+
+
+_QUOTA_REASON = "CCQuotaExhaustedError: You've hit your weekly limit · resets 4pm (UTC)"
+
+
+async def _open_row(db, session_id: str, status: str = "active") -> str:
+    from genesis.db.crud import cc_sessions
+
+    now = "2026-12-07T15:00:00+00:00"
+    await cc_sessions.create(
+        db, id=session_id, session_type="background_reflection", model="sonnet",
+        started_at=now, last_activity_at=now, status=status, source_tag="test",
+    )
+    return session_id
+
+
+def _bridge_with(db, mock_session_mgr, session_id, invoker):
+    mock_session_mgr.create_background = AsyncMock(return_value={"id": session_id})
+    return CCReflectionBridge(session_manager=mock_session_mgr, invoker=invoker, db=db)
+
+
+async def test_reflect_marks_session_failed_when_the_call_raises(db, mock_session_mgr, tick):
+    """A spent quota raises instead of returning an error output. The row is
+    failed with that reason at once, not left active for the idle sweep."""
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    sid = await _open_row(db, "bg-quota")
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(side_effect=_quota_error())
+    b = _bridge_with(db, mock_session_mgr, sid, invoker)
+
+    with pytest.raises(CCQuotaExhaustedError):
+        await b.reflect(Depth.DEEP, tick, db=db)
+
+    mock_session_mgr.fail.assert_awaited_once_with(sid, reason=_QUOTA_REASON)
+
+
+@pytest.mark.parametrize("method", ["run_weekly_assessment", "run_quality_calibration"])
+async def test_scheduled_reviews_mark_session_failed_when_the_call_raises(
+    db, mock_session_mgr, method
+):
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    sid = await _open_row(db, f"bg-{method}")
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(side_effect=_quota_error())
+    b = _bridge_with(db, mock_session_mgr, sid, invoker)
+    gatherer = AsyncMock()
+    gatherer.gather_for_assessment = AsyncMock(return_value={})
+    gatherer.gather_for_calibration = AsyncMock(return_value={})
+    b.set_context_gatherer(gatherer)
+
+    with pytest.raises(CCQuotaExhaustedError):
+        await getattr(b, method)(db)
+
+    mock_session_mgr.fail.assert_awaited_once_with(sid, reason=_QUOTA_REASON)
+
+
+async def test_a_raise_after_the_call_also_ends_the_row(
+    db, mock_session_mgr, mock_invoker, tick, monkeypatch
+):
+    """A deep reflection ends its row only after its output is salvaged and
+    routed; a raise there (here, the salvage step) fails the row with that
+    error rather than leaving it active."""
+    from genesis.cc.reflection_bridge import _bridge
+
+    sid = await _open_row(db, "bg-salvage")
+    b = _bridge_with(db, mock_session_mgr, sid, mock_invoker)
+    monkeypatch.setattr(
+        _bridge, "salvage_deep_reflection_json", AsyncMock(side_effect=RuntimeError("salvage broke"))
+    )
+
+    with pytest.raises(RuntimeError, match="salvage broke"):
+        await b.reflect(Depth.DEEP, tick, db=db)
+
+    mock_session_mgr.complete.assert_not_awaited()
+    mock_session_mgr.fail.assert_awaited_once_with(sid, reason="RuntimeError: salvage broke")
+
+
+async def test_a_row_already_ended_is_not_ended_again(db, mock_session_mgr, tick):
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    sid = await _open_row(db, "bg-done", status="completed")
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(side_effect=_quota_error())
+    b = _bridge_with(db, mock_session_mgr, sid, invoker)
+
+    with pytest.raises(CCQuotaExhaustedError):
+        await b.reflect(Depth.DEEP, tick, db=db)
+
+    mock_session_mgr.fail.assert_not_awaited()
+
+
+async def test_a_failing_fail_never_masks_the_original_error(db, mock_session_mgr, tick):
+    """If recording the failure itself fails, the caller still sees the real error."""
+    from genesis.cc.exceptions import CCQuotaExhaustedError
+
+    sid = await _open_row(db, "bg-x")
+    invoker = AsyncMock()
+    invoker.run = AsyncMock(side_effect=_quota_error())
+    b = _bridge_with(db, mock_session_mgr, sid, invoker)
+    mock_session_mgr.fail = AsyncMock(side_effect=RuntimeError("db locked"))
+
+    with pytest.raises(CCQuotaExhaustedError):
+        await b.reflect(Depth.DEEP, tick, db=db)
+    mock_session_mgr.fail.assert_awaited_once()

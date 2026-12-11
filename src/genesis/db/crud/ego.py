@@ -83,6 +83,9 @@ async def create_cycle_chained(
     output_hash: str = "",
     output_size: int | None = None,
     ego_source: str = "",
+    mode: str | None = None,
+    window_id: str | None = None,
+    turn_index: int | None = None,
 ) -> str:
     """Insert ego cycle with hash chain.
 
@@ -113,8 +116,8 @@ async def create_cycle_chained(
            (id, output_text, proposals_json, focus_summary,
             model_used, cost_usd, input_tokens, output_tokens,
             duration_ms, created_at, output_hash, output_size,
-            ego_source, previous_hash, chain_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ego_source, previous_hash, chain_hash, mode, window_id, turn_index)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             id,
             output_text,
@@ -131,6 +134,9 @@ async def create_cycle_chained(
             ego_source,
             prev_chain,
             chain,
+            mode,
+            window_id,
+            turn_index,
         ),
     )
     await db.commit()

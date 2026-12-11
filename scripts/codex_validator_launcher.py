@@ -35,7 +35,7 @@ from genesis.mcp.external_profiles import profile_tools  # noqa: E402
 from genesis.util.proc_kill import confirm_process_exit  # noqa: E402
 from genesis.util.tasks import tracked_task  # noqa: E402
 
-VERSION = "codex-cli 0.166.0"
+VERSION = "codex-cli 0.173.0"
 HOOK_TREES = ("scripts/hooks", ".claude/hooks")
 ENTRY_SOURCES = frozenset({"scripts/codex-validator", "scripts/codex_validator_launcher.py"})
 EXTRA_SOURCES = (
@@ -45,6 +45,7 @@ EXTRA_SOURCES = (
     "scripts/genesis_mcp_server.py",
     ".claude/mcp/run-mcp-server",
     "src/genesis/__init__.py",
+    "src/genesis/caller_context.py",
     "src/genesis/mcp/__init__.py",
     "src/genesis/mcp/external_profiles.py",
     "src/genesis/eval/__init__.py",
@@ -99,6 +100,7 @@ enabled = false
 [features]
 plugins = false
 remote_plugin = false
+mcp_connection_sharing = false
 [features.multi_agent_v2]
 enabled = false
 [agents]

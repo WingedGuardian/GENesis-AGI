@@ -43,10 +43,12 @@ def test_enter_refreshes_peer_without_new_transition():
 
 
 def test_clear_transitions_and_is_idempotent():
-    FS.enter("claude", "glm-5.2", "rate_limit")
-    assert FS.clear() is True  # active → inactive
+    FS.enter("claude", "glm-5.2", "quota")
+    cleared = FS.clear()  # active → inactive, returning what ended
+    assert cleared is not None
+    assert (cleared.original, cleared.fallback, cleared.reason) == ("claude", "glm-5.2", "quota")
     assert FS.read().is_fallback is False
-    assert FS.clear() is False  # already inactive → no recovery ALERT
+    assert FS.clear() is None  # already inactive → no recovery ALERT
 
 
 def test_corrupt_file_reads_inactive(tmp_path):

@@ -15,8 +15,14 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
+import time
+from collections import Counter
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from genesis.db.request_database import run_resource_thread
+from genesis.memory._locks import write_memory_ids
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -85,6 +91,13 @@ async def run_entity_resolution(
         "errors": [],
     }
 
+    failures: Counter[str] = Counter()
+    report["failure_counts"] = failures
+
+    async def record_audit(**fields: Any) -> None:
+        if not await log_resolution(db, run_id=run_id, **fields):
+            failures["audit/write"] += 1
+
     # 1. Use pre-scrolled buckets if available, otherwise scroll independently
     if buckets is None:
         from genesis.memory.dream_cycle import _scroll_and_group
@@ -139,13 +152,21 @@ async def run_entity_resolution(
             # 2. Fetch vectors for this chunk
             point_ids = [p["id"] for p in active_chunk]
             vectors = qdrant_ops.batch_retrieve_vectors(
-                qdrant, point_ids, collection=COLLECTION,
+                qdrant, point_ids, collection=COLLECTION, failures=failures,
             )
 
             # 3. Find dedup candidates (cosine ≥ 0.92)
-            candidates = await find_dedup_candidates(
-                qdrant, active_chunk, vectors, collection=COLLECTION,
-            )
+            started = time.monotonic()
+            try:
+                candidates = await find_dedup_candidates(
+                    qdrant, active_chunk, vectors, collection=COLLECTION,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Dream entity candidate search failed after %.1fs (%s, %d points, %d vectors)",
+                    time.monotonic() - started, type(exc).__name__, len(active_chunk), len(vectors),
+                )
+                raise
 
             new_candidates = 0
             for point_a, point_b, score in candidates:
@@ -200,9 +221,7 @@ async def run_entity_resolution(
                         payload_a, payload_b, score,
                     )
                     if strength < EVIDENCE_THRESHOLD:
-                        await log_resolution(
-                            db,
-                            run_id=run_id,
+                        await record_audit(
                             action="flagged",
                             memory_id_a=point_a["id"],
                             memory_id_b=point_b["id"],
@@ -237,9 +256,7 @@ async def run_entity_resolution(
                             report["already_retired"] += 1
                             deprecated_this_run.add(retired)
                             continue
-                        await log_resolution(
-                            db,
-                            run_id=run_id,
+                        await record_audit(
                             action="auto_merge",
                             memory_id_a=point_a["id"],
                             memory_id_b=point_b["id"],
@@ -268,6 +285,8 @@ async def run_entity_resolution(
                     verdict = await check_semantic_overlap(
                         router, content_a, content_b,
                     )
+                    if error := verdict.get("error"):
+                        report["errors"].append({"error": f"semantic_check/{error}"})
                     rel = verdict.get("relationship", "distinct")
                     reasoning = verdict.get("reasoning", "")
 
@@ -284,31 +303,35 @@ async def run_entity_resolution(
                                 content_a=content_a,
                                 content_b=content_b,
                             )
-                            if second_opinion["relationship"] == "distinct":
-                                logger.info(
-                                    "Entity challenge override: %s vs %s — "
-                                    "primary=duplicate, challenge=distinct (%s). "
-                                    "Keeping both.",
-                                    point_a["id"][:8], point_b["id"][:8],
-                                    second_opinion["reasoning"],
-                                )
-                                report.setdefault("challenge_overrides", 0)
-                                report["challenge_overrides"] += 1
-                                await log_resolution(
-                                    db,
-                                    run_id=run_id,
+                            challenge_error = second_opinion.get("error")
+                            if challenge_error or second_opinion["relationship"] == "distinct":
+                                if challenge_error:
+                                    challenge_verdict = "challenge_unavailable"
+                                    challenge_reason = f"challenge/{challenge_error}"
+                                    report["errors"].append({"error": challenge_reason})
+                                else:
+                                    challenge_verdict = "challenge_override_to_distinct"
+                                    challenge_reason = second_opinion["reasoning"]
+                                    logger.info(
+                                        "Entity challenge override: %s vs %s — "
+                                        "primary=duplicate, challenge=distinct (%s). Keeping both.",
+                                        point_a["id"][:8], point_b["id"][:8], challenge_reason,
+                                    )
+                                    report["challenge_overrides"] = report.get("challenge_overrides", 0) + 1
+                                await record_audit(
                                     action="flagged",
                                     memory_id_a=point_a["id"],
                                     memory_id_b=point_b["id"],
                                     content_a=content_a,
                                     content_b=content_b,
                                     cosine_score=score,
-                                    llm_verdict="challenge_override_to_distinct",
-                                    llm_reasoning=second_opinion["reasoning"],
+                                    llm_verdict=challenge_verdict,
+                                    llm_reasoning=challenge_reason,
                                 )
                                 continue  # Skip deprecation
-                        except Exception:
+                        except Exception as exc:
                             # Challenge call failed — fail-safe: skip deprecation
+                            report["errors"].append({"error": f"challenge/{type(exc).__name__}"})
                             logger.debug(
                                 "Entity challenge call failed, preserving both",
                                 exc_info=True,
@@ -331,9 +354,7 @@ async def run_entity_resolution(
                                 report["already_retired"] += 1
                                 deprecated_this_run.add(retired)
                                 continue
-                            await log_resolution(
-                                db,
-                                run_id=run_id,
+                            await record_audit(
                                 action="llm_merge",
                                 memory_id_a=point_a["id"],
                                 memory_id_b=point_b["id"],
@@ -381,15 +402,14 @@ async def run_entity_resolution(
                             )
                         except Exception as link_exc:
                             # Only PK collision is expected; log unexpected errors
-                            if "UNIQUE constraint" not in str(link_exc):
+                            if getattr(link_exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                                report["errors"].append({"error": f"link/{type(link_exc).__name__}"})
                                 logger.warning(
                                     "Contradiction link %s→%s failed: %s",
                                     src[:8], tgt[:8], link_exc,
                                 )
 
-                        await log_resolution(
-                            db,
-                            run_id=run_id,
+                        await record_audit(
                             action="contradiction" if link_type == "contradicts" else "succeeded_by",
                             memory_id_a=point_a["id"],
                             memory_id_b=point_b["id"],
@@ -403,9 +423,7 @@ async def run_entity_resolution(
 
                     else:
                         # distinct — log and skip
-                        await log_resolution(
-                            db,
-                            run_id=run_id,
+                        await record_audit(
                             action="skipped",
                             memory_id_a=point_a["id"],
                             memory_id_b=point_b["id"],
@@ -452,8 +470,8 @@ async def _deprecate_memory(
 ) -> str | None:
     """Two-layer deprecation: Qdrant payload + SQLite metadata.
 
-    Returns None when the merge was applied. Otherwise returns the id of the
-    side SQLite had ALREADY retired, which the caller excludes for the rest of
+    Returns None when the merge was applied. Otherwise returns the ID of the
+    retired or unavailable side, which the caller excludes for the rest of
     the run and records no merge for: *memory_id* when it was retired before
     (its successor and run are kept), or *survivor_id* when the survivor is
     retired (the live *memory_id* is left untouched and stays eligible). Either
@@ -466,6 +484,7 @@ async def _deprecate_memory(
     (issue #2993 tracks the edge rewire).
     """
     from genesis.db.crud import memory as memory_crud
+    from genesis.memory.delete_tombstones import has_open_tombstone
     from genesis.qdrant.collections import update_payload
 
     # SQLite first, and only a LIVE row (``mark_dream_retired``): one SQLite
@@ -480,33 +499,49 @@ async def _deprecate_memory(
     # the edges of any memory whose ``deprecated_at`` has aged past the window,
     # and this merge copies no edges onto the survivor, so stamping it would
     # delete the retired memory's graph connections outright.
-    outcome = await memory_crud.mark_dream_retired(
-        db,
-        memory_id,
-        run_id=run_id,
-        successor_id=survivor_id,
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-    await db.commit()
-    retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
-    if retired is not None:
-        # Keep that retirement's successor and run; only re-assert Qdrant's
-        # flag, which a failed earlier mirror leaves false.
+    async def retire() -> str | None:
+        if await has_open_tombstone(db, memory_id=survivor_id):
+            return survivor_id
+        if await memory_crud.get_metadata(db, survivor_id) is None:
+            # Legacy survivors may exist only in Qdrant. Verify their point
+            # under the lock, since it could have vanished during admission.
+            points = await run_resource_thread(
+                db, qdrant.retrieve,
+                collection_name=COLLECTION, ids=[survivor_id], with_payload=True, with_vectors=False,
+            )
+            if not points or (points[0].payload or {}).get("deprecated") is True:
+                return survivor_id
+        outcome = await memory_crud.mark_dream_retired(
+            db,
+            memory_id,
+            run_id=run_id,
+            successor_id=survivor_id,
+            timestamp=datetime.now(UTC).isoformat(),
+        )
+        await db.commit()
+        retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
+        if retired is not None:
+            # Keep that retirement's successor and run; only re-assert Qdrant's
+            # flag, which a failed earlier mirror leaves false.
+            update_payload(
+                qdrant,
+                collection=COLLECTION,
+                point_id=retired,
+                payload={"deprecated": True},
+            )
+            return retired
+
         update_payload(
             qdrant,
             collection=COLLECTION,
-            point_id=retired,
-            payload={"deprecated": True},
+            point_id=memory_id,
+            payload={
+                "deprecated": True,
+                "merged_into": survivor_id,
+            },
         )
-        return retired
+        return None
 
-    update_payload(
-        qdrant,
-        collection=COLLECTION,
-        point_id=memory_id,
-        payload={
-            "deprecated": True,
-            "merged_into": survivor_id,
-        },
-    )
-    return None
+    # The callback commits its own update before mirroring it. Early exits
+    # must leave a pending transaction on the shared connection alone.
+    return await write_memory_ids(db, retire, memory_id, survivor_id, commit=False)

@@ -171,12 +171,24 @@ _MCP_PROFILES: dict[str, list[str]] = {
     # read-only recon_github_read/search pair.
     "research": ["genesis-health", "genesis-memory", "genesis-recon"],
     "user_reflection": ["genesis-memory"],  # User ego: memory only, no health tools
+    "ego_cycle_user": ["genesis-memory", "genesis-ego"],
+    "ego_cycle_genesis": ["genesis-health", "genesis-memory", "genesis-ego"],
     "sentinel": ["genesis-health", "genesis-memory", "genesis-outreach"],
     "campaign": ["genesis-health", "genesis-memory", "genesis-outreach"],
     "community-responder": ["genesis-health", "genesis-outreach", "discord-bot"],
     "interop": ["genesis-health", "genesis-memory"],
     "mail": ["genesis-outreach"],  # Perimeter: outreach only, no memory/health
 }
+
+_MCP_PROFILE_ENV = {
+    "ego_cycle_user": {"genesis-ego": {"GENESIS_EGO_SOURCE": "user_ego_cycle"}},
+    "ego_cycle_genesis": {"genesis-ego": {"GENESIS_EGO_SOURCE": "genesis_ego_cycle"}},
+}
+
+
+def _generated_mcp_dir(config_dir: Path) -> Path:
+    """Resolve generated output separately from the source template and root."""
+    return config_dir / ".generated"
 
 
 class SessionConfigBuilder:
@@ -289,14 +301,14 @@ class SessionConfigBuilder:
         """Load SOUL.md + VOICE.md identity content."""
         from pathlib import Path
 
+        from genesis.identity.paths import read_identity
+
         identity_dir = Path(__file__).resolve().parent.parent / "identity"
-        soul_path = identity_dir / "SOUL.md"
-        voice_path = identity_dir / "VOICE.md"
-        parts: list[str] = []
-        if soul_path.exists():
-            parts.append(soul_path.read_text(encoding="utf-8"))
-        if voice_path.exists():
-            parts.append(voice_path.read_text(encoding="utf-8"))
+        parts = [
+            text
+            for text in (read_identity(n, identity_dir) for n in ("SOUL.md", "VOICE.md"))
+            if text is not None
+        ]
         if parts:
             return "\n\n---\n\n".join(parts)
         logger.warning("SOUL.md not found, using minimal identity")
@@ -337,9 +349,10 @@ class SessionConfigBuilder:
             logger.warning("Unknown MCP profile %r, using full", profile)
             return None
 
-        generated_dir = config_dir / ".generated"
+        generated_dir = _generated_mcp_dir(config_dir)
         generated_path = generated_dir / f"{profile}_mcp.json"
         template_path = config_dir / "mcp.json.template"
+        profile_env = _MCP_PROFILE_ENV.get(profile, {})
 
         # Cache: skip regeneration if generated file is fresh.
         if (
@@ -347,7 +360,16 @@ class SessionConfigBuilder:
             and template_path.exists()
             and generated_path.stat().st_mtime >= template_path.stat().st_mtime
         ):
-            return str(generated_path)
+            if not profile_env:
+                return str(generated_path)
+            try:
+                cached = json.loads(generated_path.read_text(encoding="utf-8"))["mcpServers"]
+                if set(cached) == set(servers) and all(
+                    cached[server].get("env") == env for server, env in profile_env.items()
+                ):
+                    return str(generated_path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # Regenerate a missing or stale process profile.
 
         # Generate from template (shared substitution contract lives in
         # render_mcp_servers; this method only adds the mtime cache).
@@ -355,7 +377,16 @@ class SessionConfigBuilder:
             filtered = render_mcp_servers(
                 template_path, str(config_dir.parent), set(servers),
             )
+            for name, env in profile_env.items():
+                filtered["mcpServers"][name]["env"] = env
 
+            if profile_env:
+                from genesis.util.atomic import atomic_write_text
+
+                atomic_write_text(
+                    generated_path, json.dumps(filtered, indent=2) + "\n", encoding="utf-8",
+                )
+                return str(generated_path)
             os.makedirs(generated_dir, exist_ok=True)
             generated_path.write_text(
                 json.dumps(filtered, indent=2) + "\n", encoding="utf-8",

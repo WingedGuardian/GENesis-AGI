@@ -22,7 +22,7 @@ def pending_record(row: dict, machine_hash, legs) -> tuple[str, ...]:
     return "1", "pending", h, repo, provider, str(age)
 
 
-def main(argv: list[str] | None, api: dict) -> int:
+def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
     parser = argparse.ArgumentParser(description="Code-intel provider-leg queue")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("write")
@@ -35,6 +35,7 @@ def main(argv: list[str] | None, api: dict) -> int:
     p = sub.add_parser("list-legs")
     p.add_argument("--nul", action="store_true")
     sub.add_parser("automatic-ready")
+    sub.add_parser("strict-cutover")
     p = sub.add_parser("import-status")
     p.add_argument("--limit", type=int, default=20)
     for name in ("claim", "claim-native"):
@@ -55,34 +56,55 @@ def main(argv: list[str] | None, api: dict) -> int:
         if name == "should-escalate":
             p.add_argument("--nul", action="store_true")
     sub.add_parser("reconcile-inflight")
-    sub.add_parser("reconcile-native")
+    sub.add_parser("reconcile-orphans")
+    p = sub.add_parser("reconcile-native")
+    p.add_argument('--context')
     api['_native'].add_commands(sub)
+    api['_retry'].add_commands(sub, api['_legs'])
     args = parser.parse_args(argv)
+    if args.cmd == "strict-cutover":
+        try:
+            result = api['strict_cutover']()
+        except api['_recovery'].CutoverRetirementError as error:
+            print(
+                f"index_marker: strict cutover committed; artifact retirement failed: {error}; "
+                "rerun strict-cutover under the freeze to retry remaining cleanup",
+                file=sys.stderr,
+            )
+            return 2
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+            print(f"index_marker: strict cutover refused: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
+    if args.cmd in api['_retry'].COMMANDS:
+        return api['_retry'].dispatch(args, api, supervisor)
     if args.cmd in api['_native'].COMMANDS:
         return api['_native'].dispatch(args, api, api['_proof'])
     machine = getattr(args, "nul", False)
     if machine and args.cmd in ("claim", "claim-native", "should-escalate"):
         api['_machine_hash'](args.hash)
     if args.cmd in ("automatic-ready", "import-status"):
+        automatic = args.cmd == "automatic-ready"
         try:
             result = api['_legacy'].import_status(
                 api['database_path'](),
                 limit=getattr(args, "limit", 0),
-                protocol_only=args.cmd == "automatic-ready",
+                protocol_only=automatic,
                 schema_check=lambda db: api['_recovery'].validate_schema(db, api['_native']),
+                protocol_check=(
+                    lambda db: api['_recovery'].cutover_status(db, api['_native'])
+                ) if automatic else None,
             )
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             print(
                 json.dumps({"state": "error", "error": str(exc)}, ensure_ascii=True),
-                file=sys.stderr if args.cmd == "automatic-ready" else sys.stdout,
+                file=sys.stderr if automatic else sys.stdout,
             )
             # Only the runner's observer reports busy apart; import-status keeps 2.
-            busy = isinstance(exc, TimeoutError) or (
-                isinstance(exc, sqlite3.OperationalError) and api['_is_busy'](exc)
-            )
-            return api['BUSY_STATUS'] if busy and args.cmd == "automatic-ready" else 2
+            return api['BUSY_STATUS'] if automatic and api['_queue_busy'](exc) else 2
         print(json.dumps(result, ensure_ascii=True))
-        return api['AUTOMATIC_PROTOCOL_INCOMPLETE'] if args.cmd == "automatic-ready" else 0
+        return api['AUTOMATIC_PROTOCOL_INCOMPLETE'] if automatic and result.get("automatic_protocol_ready") != 1 else 0
     if args.cmd == "write":
         print(api['write_marker'](args.repo, args.tools, args.mode))
         return 0
@@ -92,7 +114,16 @@ def main(argv: list[str] | None, api: dict) -> int:
     if args.cmd in ("list", "list-legs"):
         rows = api['list_markers']()
         if machine:
-            api['_write_machine']([api['_pending_record'](row) for row in rows])
+            records = []
+            for row in rows:
+                if row["legacy_unqualified"] and not api['_legs'].stored_repo_matches(
+                    row["hash"], row["repo_path"]
+                ):
+                    print("index_marker: skipped retained legacy pending row with unmatched repository identity",
+                          file=sys.stderr)
+                    continue
+                records.append(api['_pending_record'](row))
+            api['_write_machine'](records)
         elif args.cmd == "list":
             # Legacy human view only; list-legs is lossless JSON per line.
             for row in rows:
@@ -150,7 +181,26 @@ def main(argv: list[str] | None, api: dict) -> int:
         if rows:
             print(f"re-pended {len(rows)} protocol2 claims without native intent")
         return 0
+    if args.cmd == "reconcile-orphans":
+        if supervisor is None:
+            raise RuntimeError("captured supervised reconciliation is required")
+        try:
+            busy = supervisor.reconcile_orphans()
+        except api['_legacy'].QueueBusy:
+            busy = True
+        except sqlite3.OperationalError as error:
+            if not api['_is_busy'](error):
+                raise
+            busy = True
+        return api['BUSY_STATUS'] if busy else 0
     if args.cmd == "reconcile-native":
-        print(json.dumps(api['reconcile_native']()))
+        if args.context is not None:
+            if supervisor is None:
+                raise RuntimeError('captured supervised reconciliation is required')
+            value = json.loads(args.context, object_pairs_hook=api['_proof']._unique)
+            print(json.dumps(supervisor.reconcile_context(
+                api['_native'].context(value, api['_legs'], api['marker_hash']))))
+        else:
+            print(json.dumps(api['reconcile_native']()))
         return 0
     return 2

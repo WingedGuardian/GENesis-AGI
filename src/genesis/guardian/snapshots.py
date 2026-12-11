@@ -36,6 +36,8 @@ _HEALTHY_SUFFIX = f"-{_HEALTHY_LABEL}"
 # Public alias: pool_relief classifies the lifeline by the SAME suffix.
 HEALTHY_SUFFIX = _HEALTHY_SUFFIX
 PRE_RECOVERY_LABEL = "pre-recovery"
+#: `incus snapshot restore`'s timeout; recovery bounds its update.lock hold by it.
+RESTORE_TIMEOUT_S = 300.0
 # Every label take() may stamp. Ownership (which snapshots the guardian may
 # delete) is the exact generated name, so take() refuses any other label: a
 # new label must be added here, where the ownership pattern can see it.
@@ -563,7 +565,7 @@ class SnapshotManager:
         """Restore a snapshot. Returns True on success."""
         rc, stdout, stderr = await _run_subprocess(
             "incus", "snapshot", "restore", self._container, name,
-            timeout=300.0,
+            timeout=RESTORE_TIMEOUT_S,
         )
         if rc != 0:
             logger.error("Failed to restore snapshot %s: %s", name, stderr)

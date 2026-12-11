@@ -28,11 +28,20 @@ it holds the review-chain, evidence and private-data rules every session uses.
 review_state sequence, the sigils, the Pre-Commit Gate, the depth gate and
 verify-RED. Read it; it is not on-demand reference.
 
+**Mandatory read before your first code edit of an item:**
+`.claude/skills/build-session/references/ponytail-house-delta.md` (where
+Genesis differs from the ruleset below; it wins), then
+`.claude/skills/build-session/references/ponytail.md` (a vendored ruleset for
+the smallest complete change: reuse what exists before writing anything new).
+Read both, in that order; they are not on-demand reference.
+
 ### Where your session ENDS — build sessions and closing sessions
 
 **A session that writes code and a session that drives a PR to merge are
 different SESSION TYPES, not two phases of one session's life** (user decision,
-2026-09-02). Loading this skill makes you a **build session**.
+2026-09-02). Loading this skill does not make a session a build session:
+the core's router (`genesis-development`, "Which session are you?") decides a
+session's type, and this skill is for a session the router made one.
 
 - **A build session owns an item from Ready through opening its PR.** It runs
   the review the change EARNS — `/deep-review` for a substantial one, because
@@ -47,8 +56,8 @@ different SESSION TYPES, not two phases of one session's life** (user decision,
   pass to the closing session along with the PR; they do not lapse.
 - **A closing session owns the open-PR queue**, whichever session built each
   PR. Its unit of work is the queue, not the card. That is the
-  **`closing-session`** skill; load it instead when the job is "get the open PRs
-  merged".
+  **`closing-session`** skill, for a session the router (`genesis-development`,
+  "Which session are you?") makes a closing session.
 - **A cloud coding agent (Devin) is a third kind of builder.** It works from the
   public repo in its own VM, with no access to an install: no running Genesis, no
   `~/.genesis/`, none of an install's hooks or local reviewers. Hand it only
@@ -242,6 +251,143 @@ ENUMERABLE, which makes the check mechanical rather than a mood.
 `.claude/skills/genesis-development/references/high-stakes-verification.md` §11 carries the canonical surface list
 and the walk; do not keep a second copy of that list here.
 
+### Building from a spec: the departure rules
+
+The spec is the contract a build is checked against, and it is not the
+builder's to edit. These rules say what a builder does before the first edit,
+and what it does when a spec line or an approved plan step cannot be built as
+written. (Adapted from spec-kit's `intent` extension, cc-sdd, BMAD-METHOD and
+OpenSpec; the notices are in `.claude/skills/spec-session/references/`.)
+
+**Before the first edit.**
+- In a foreground session, no file in the repo is edited before the session
+  holds an approved spec and a plan the owner approved in this session, or a
+  skip-list entry it has named, or the owner's words in conversation skipping
+  the spec stage, which the session records (either needs neither).
+- A dispatched session builds only from an owner-approved contract (an approved
+  spec, a nine-item issue, a greenlit build-lane spec, or a completed `/task`
+  intake; the core's router has the detail), with a plan the owner approved. A dispatched builder
+  session, other than a task executor step, whose prompt names neither an
+  approved spec nor a nine-item issue, and whose change is not on the skip list,
+  stops before its first edit and names what is missing in its returned output.
+  One whose change is on the skip list names the entry and re-checks its diff
+  against it before committing.
+- For the task executor the contract already exists: a build-lane task's is the
+  build spec its greenlight card showed the owner (`autonomy/build_lane.py`
+  fails closed on an empty one), and a `/task` submission's is its intake. Its
+  third path, `source="observation"`, has neither and is inert today; whoever
+  wires it owes it a contract.
+- A builder working from a handoff reads the spec and its
+  `<spec stem>.approved.analysis.md`, checks every premise in the spec's
+  `Premise checks` and `Decided` sections that a read or a probe changing
+  nothing can settle, and writes its own plan in plan mode.
+- Each plan part names the spec ids it delivers (ids only, never their text)
+  and one line saying what will be observably true when it is done. Each part
+  ends in a commit whose required review names the spec and the plan in its
+  dispatch.
+
+**Classing a departure.** Every departure goes in exactly one class:
+- `implementation-defect`: the code does not do what the spec and plan say;
+- `design-decision`: a choice the spec and the approved plan left open;
+- `plan-change`: replacing a decision the approved plan made;
+- `contract-discovery`: a spec requirement or acceptance item is wrong or
+  missing while the spec's purpose still holds, including replacing a mechanism
+  the spec holds in `Decided`;
+- `intent-change`: the spec's purpose, a `Ruled out` item, or a success measure
+  must change.
+
+An `implementation-defect` or a `design-decision` is the builder's to make:
+fixed or decided, built, and listed in the PR body under `Departures:`, one
+line each with its class. A `plan-change` or a `contract-discovery` is approved
+only by the owner's answer to a question prompt, asked before it is built; a
+departure the builder did not raise, which the reviewer found in code already
+built, is asked before the PR opens. An `intent-change` ends the build of the
+affected part and goes back to a spec session. When the builder cannot tell
+which class applies, or a spec line has two readings that lead to different
+results, it asks the owner; it never defaults to the class that needs no
+approval. **A builder never infers the owner's approval from silence, a passing
+test, the code as built, or an approval given for something else.** A premise
+you stated behind an owner's decision that turns out wrong is classed as a
+departure (usually a `plan-change` or `contract-discovery`) and asked at once (genesis-development, "A premise behind an
+owner's decision turns out wrong"); when a failed step is what showed it, the
+investigator in step 2 below runs first.
+
+**When a step cannot be built as written.**
+1. Stop editing and class it.
+2. For a candidate `plan-change` or `contract-discovery` caused by a failed
+   step, first dispatch a fresh `genesis-investigator` with the failure output
+   and the step. Do not ask the owner until its root cause is in the revision
+   entry; if it finds none, the entry says so with what it tried, and you ask
+   anyway.
+3. Return to plan mode and write, under "Changed in this revision": an id
+   `PC-<n>` (from 1 in that plan, never reused); the class; the plan part and
+   spec ids it affects; what failed, with evidence; the root cause; the
+   replacement; each premise of the replacement with how it was checked; the
+   consequences; `Kept:` naming the work that survives; `Failed approach:`
+   naming what must not be tried again; and `Owner answer: pending`. Ask the
+   owner through a question prompt (at least two questions), and on the answer
+   replace `pending` with the owner's words. An entry still reading
+   `Owner answer: pending` approves nothing.
+4. For an `intent-change`, stop building the part, write the same entry, and
+   tell the owner the part needs a spec session.
+5. After an approved `plan-change` or `contract-discovery`, undo the failed part
+   and rebuild it from the revised plan, never patch it forward: save its diff
+   as a patch under `~/.genesis/output/` (`git diff --binary <source> > <patch>`),
+   restore the tracked files with
+   `git restore --source=<source> --staged --worktree :/`, and send new
+   untracked files through `genesis.trash`. The source is the commit that
+   ended the previous part; for the first part it is where the branch started:
+   `git merge-base HEAD origin/<parent branch>` when it is stacked on another
+   PR, otherwise `git merge-base HEAD origin/main`. Never pass the parent
+   branch's name itself, since its head moves. After the parent merges, merge
+   main in first (a pushed branch is never rebased), then use
+   `git merge-base HEAD origin/main`; before that merge it is the old fork
+   point, which would also undo the parent's work.
+
+**Amending a spec.** A spec line changes only by amendment: one list item under
+`## Amendments`, at the spec's end before any report section, holding an id `AM-<n>` (from 1, never
+reused); the date; the class; the spec item's id; its old text quoted in full
+(matching the text above the heading word for word once runs of whitespace are
+read as one space), or `Old: none (new item)`; the new text, or
+`New: none (removed)`; a `Drops:` line quoting each clause the new text no
+longer carries, separated by `; `, or `Drops: none`; and the owner's words,
+verbatim. The builder never edits a spec above that heading, and never writes a
+`Confirmed:` line: only the closing session does, on the owner's words to it. A second amendment
+to an item quotes the first one's `New:` as its `Old:` and names that `AM-n`;
+the newest is the one judged. When one item has needed two amendments in one
+build, any further departure on it is an `intent-change`.
+
+When an amendment's reason is a claim about how an external system behaves, the
+question that asks for it, and the revision entry's premise line, name every
+stage of that system's code path you read
+(genesis-development, "What an external system DOES with a value"). The owner
+rules on the amendment as written, so an unchecked stage becomes their ruling.
+
+**The PR body** of a build from a spec carries `Spec: <spec file name>`,
+`Amended: <AM and PC ids, with the plan's slug when a PC is named> | none`,
+`Departures:` (the builder's detail changes, the last reviewer's `Differs:`
+lines, scrubbed like any public text since they quote a private spec, and how
+many `Contradicts:` lines the owner called not worth asking),
+and the last reviewer's `Spec check:` line copied verbatim.
+
+**When the reviewer reports a material contradiction** (genesis-architect, Step
+0.5), ask the owner one question per `Contradicts:` line, at most four to a
+question prompt (at least two questions; add a filler when only one is real),
+each naming the line and its consequence in one sentence, with three options: keep it, and it was worth asking; keep it, and it was not worth
+asking; build it back to the plan. Record a kept answer as an `AM-n` when it
+changes a spec line, or a `PC-n` when it changes the plan; record a build-back
+answer only as a `PC-n` whose `Owner answer:` says to build it back, never as an
+`AM-n`, since the spec does not change. Build back what the owner rejects, and run the reviewer again: an
+entry whose answer keeps the change covers its line, and a line the owner
+rejected stays reported until the code matches the plan. A reviewer dispatch that names a spec sets no
+other final-line format, since the verdict line must come last.
+
+**A dispatched session**, which has no owner to ask, stops the affected part at
+any departure that needs the owner, saves its uncommitted attempt as a patch
+under `~/.genesis/output/`, undoes the part as in step 5, names the patch and
+the entry in its returned output, and goes on only with parts that do not
+depend on it.
+
 ### Verify BEFORE the PR, when this install can show it (standing user rule, 2026-09-24)
 
 You build on a long-lived install, so **when the change's effect can
@@ -250,7 +396,50 @@ PR.** Review then looks at a change that works, not at its first attempt to run.
 Put what you ran and what you saw under the PR's `## Testing` section. The `E2E:`
 line keeps its meaning: the check to run AFTER the merge. For a hook that is still
 needed, because a pre-PR run tests the worktree copy, not the merged copy the
-harness fires.
+harness fires. When the build has a spec, the `E2E:` line cites the spec's `V-n`
+items (its `Definition of Verified`) that the PR delivers.
+
+**Work built from a spec converges against it before the PR.** Run the pass in
+`.claude/skills/spec-session/references/spec-converge.md`:
+- the spec, its plan and its tickets are the only statement of intent;
+- a checked box, a closed row or a "done" bullet is not evidence that the work
+  was done;
+- each gap is missing, partial, contradicts or unrequested;
+- its only write is appending items to your plan file, each traced to the spec
+  line it comes from;
+- when nothing remains it changes nothing.
+
+Do the items and run it again until it converges. Something the spec asked
+for may be left unbuilt only on the owner's recorded decision (a change to the
+spec, never your own call), and a standing-rule contradiction only under the
+owner's recorded exception; the contract's "carried" rules say how. Put the report's `Outcome:` line in the PR
+body under `## Testing`. This applies to any build from a spec, whether or not
+its effect can be shown on this install. The review-time check is different: the
+architect's Step 0.5 compares the diff with the spec and the plan; its scope
+lines stay informational, its `Spec check:` line is for the PR-open gate,
+and it does not replace this pass.
+
+**Record that outcome as the PR's first delivery read.** Once the PR is open,
+`python3 scripts/delivery_marker.py compose --pr <N> --checker author-review
+--outcome <converged|converged-with-carried|open> ...` writes the marker, and you
+run the one `gh` command it prints: `converged` records DELIVERS,
+`converged-with-carried` DELIVERS (each carried item is listed as a point the
+owner's recorded decision accepted, which closing-session's verdict rule also
+counts as accepted), `open` PARTIAL. A PR not built from a spec records the verdict your pre-PR
+review's scope check (the architect's Step 0.5) supports. This is the weakest
+form of the read, the builder's own, and it is labelled so: a closing session
+does its own read (closing-session, step 1a) and overwrites it, and on a PR
+that changes code, tests or config only that independent read makes it ready.
+
+**Copy the plan's Change block into the PR body.** The PR template's premise
+section takes the Problem block as a pointer (`1. Problem: as #<issue>`) when
+the linked issue answers items 1 to 5; otherwise write 1 to 5 out too. Items 6
+to 9 (Mechanism, Alternatives, Evidence, Shape) go in full, copied from the
+plan's premise answers and scrubbed like any public text: a plan's Evidence
+often cites local paths and private measurements. Item 9 is not the PR-shape
+`Shape:` reason line; when one is owed it goes on its own line. Nothing blocks
+on the Change block, but the delivery read records whether it is there
+(`change=stated|absent`).
 
 **Which copy actually ran is the whole question. Check it; never assume it.**
 - A hook guard run as `python3 <worktree>/scripts/hooks/<guard>.py`, with a real
@@ -818,7 +1007,8 @@ these are the GATES that make it enforceable:
   incrementally guess-and-patch toward it. Incremental spec discovery is how a
   review loop runs 7 rounds. (Origin: PR #1281 — the onboarding floor's key
   list was wrong three times until it was derived from the router's own
-  `load_config` + call-site chains.)
+  `load_config` + call-site chains.) For a claim about how an EXTERNAL system
+  behaves, see genesis-development, "What an external system DOES with a value".
 - **Spec required-sets: enforce the WHOLE set at once, and lock it with ONE
   test.** The spec-facing corollary of the rule above. When a change must make
   code satisfy a canonical spec's *required-set* — a prompt's required JSON
@@ -1877,6 +2067,34 @@ three protocol steps also apply: `.claude/skills/closing-session/SKILL.md`,
   self-check.
   A PR whose diff touches the enforcement-hook surface runs the gate-fix lane: round 1 is DUAL, Codex plus `merge_gate.secondary_reviewer` run together at PR open (Codex-only when none is configured, and the PR says so). Read `.claude/skills/genesis-development/references/gate-fix-lane.md` before opening it.
 
+### Security PRs: the premise check comes before round 1
+
+**A PR whose job is to keep a secret or a credential from leaking, or a gate from
+being bypassed, gets an
+independent premise check and a security audit with fixed questions BEFORE its
+first review request**, rather than waiting for round 2 to owe one. Seen
+2026-11-12, #4189/#4418 (locate credential screen): repeated fresh-context
+Claude security audits approved the tree, then Codex round 1 found two P1s and
+CodeRabbit round 2 a Major. The round-2 premise check traced three of the
+findings to one root cause the fixes had each patched around: verdicts cached
+under a stand-in (a path, a stat identity) for the bytes judged (premise-check
+report in the PR's round-2 reflection).
+
+Hand these questions to the security reviewer (`/deep-review`'s, or
+`genesis-security-reviewer`), every time, whatever the PR. The first overlaps
+axis 1 above; keep the two in step:
+- **Check versus use:** is any verdict, exemption or cache entry decided on
+  something other than the exact bytes or state that is then acted on (a path,
+  a stat identity, an earlier read)? Name each place, and the race it allows.
+- **Sibling parity:** does every sibling surface that guards the same thing
+  (another route's deny-list, the dashboard, another gate) refuse at least what
+  this one refuses? List the siblings and diff their rules.
+- **Pattern-independence:** can any count, timing or error a caller observes
+  depend on the caller's input in a way that leaks one bit at a time?
+- **Both backends:** if there is a fast path and a fallback, which one does CI
+  exercise, and which one does a real install use?
+- **Fail closed:** what does each error, timeout and budget exhaustion do?
+
 ### Publishing: a PR opens only after an independent review
 
 **`gh pr create` on the configured public repo is refused until a reviewer has read
@@ -1890,7 +2108,12 @@ closed list), or the built-in `/code-review`, tied to the branch. Tied means the
 in the branch's linked worktree, the session itself was on the branch when it started (Claude
 Code records the session's branch, not the reviewer's), or its prompt names the branch or
 worktree as a whole word or a path into it, so **a reviewer dispatched from another directory
-must name them**. A reviewer that ran in a reused worktree while the session was on another
+must name them**. The prompt is read first (#5240): when it names a worktree path, the first
+one decides, and a review whose first worktree path is another worktree does not count;
+when it names none, a prompt naming only another branch does not count. So **put this
+worktree's path first in every reviewer prompt**; each refusal prints the path to use. Such
+a review still holds what it found (a CONTRADICTS, an unverified spec) and clears nothing. A
+reviewer that ran in a reused worktree while the session was on another
 feature branch does not carry over to the next branch; one run while the session was on the
 default branch does, since its record cannot say which branch the worktree held. A reviewer still running, one
 stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a review
@@ -1907,11 +2130,46 @@ every remote names another repo, or git said the directory is no repository or h
 "could not verify". The override is the way through. A heredoc body reads as commands here, so
 text that mentions a create goes through the Write tool.
 
+**A spec-named review is read too.** When a finished, tied `genesis-architect` run's last
+line is `Spec check: CONTRADICTS <spec>.md`, the create is refused with that run's
+`Contradicts:` lines until the owner answers ("Building from a spec") and either a new
+review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` on the
+create (logged; refused in a dispatched session). A run whose prompt names a spec in the
+install's spec folder and whose last line is no verdict is "could not verify" until a newer
+run's verdict names that spec, or a newer run whose prompt names it prints any verdict. A body whose `Spec:` line names a spec (a `.md` name, or one in the spec folder; a
+`Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or
+`CONTRADICTS` verdict for it, and with any spec-named review in the session the body must
+be readable (`--body-file` no earlier step writes, a quoted heredoc on `-F -`, or a
+`--body` with no `$` or backtick). A plain
+`git push [-u|--set-upstream|-q|--quiet|-v|--verbose|--no-verify] [origin [<refspec>]]`
+as the first step, with nothing after the create, counts as writing nothing, so
+`git push -u origin HEAD && gh pr create ... --body-file <file>` is read. `# pr-review-waived` clears none of these. A re-review
+that clears a CONTRADICTS must name the branch or worktree in its prompt, with no other
+worktree's path before it. A body naming
+spec X owes every reviewed name in X's family (X and `<X stem>.*.md`, a name with a
+verdict or one left unverified): its could-not-verify and its CONTRADICTS, not other
+specs' (#5229). Every create, whatever its body names (no spec, or a body that cannot be
+read), also owes everything left by reviews whose prompt names this branch or worktree,
+and only a newer such review clears it. A contradiction from a review whose prompt does not name this
+branch (or names a branch with no `/` or `-`) is set aside when the body names another
+spec with a verdict, so in a session that builds several specs, name the branch or
+worktree in every reviewer prompt (the worktree path when the branch or the worktree's
+bare name has neither, and a branch with `/` or `-` from the main checkout). A malformed
+verdict from a review whose prompt names specs holds only creates owing those specs. A body whose `Spec:` lines name several specs owes
+each: a further `.md` word is owed when it is a reviewed name, or a spec-folder file that
+is not a report of a spec already named (so a plan path on the line is not owed). A body
+naming no spec still owes every tied review. A review whose message
+mentions `Spec check:` but does not end on a valid verdict is "could not verify" until a newer
+run prints one. When the gate cannot judge a create at all, only its body's `Spec:` line
+ties a review to it (that spec needs a verdict, and a CONTRADICTS the departure yes); when the
+records cannot be read in time, it needs `# departure-approved` together with
+`# pr-review-waived`, since no review was verified either.
+
 **Not covered:** Codex CLI sessions (they do not run these hooks), a normal dispatched
 session (it runs outside any repo, so repo hooks never load), the server-side openers
 (`autonomy/executor/pr_open.py`, `contribution/pr_opener.py`), spellings the parser cannot
 resolve to `gh` (a program in a variable, an alias, a shell function, a script, a command piped
-to `bash`, process substitution, `find -exec`, `gh api`, `hub`) and a script earlier in the
+to `bash`, process substitution, `gh api`, `hub`) and a script earlier in the
 command that changes the branch. A review counts for the branch, not a commit, so later commits do not void
 it. What the reviewer concluded is not read, and neither is what it was asked, so one asked a
 design question counts. A clone that declares no public repo is out of scope, and an unreadable
@@ -1937,7 +2195,8 @@ A blocked call, `secrets.env` and ask keys:
   those names before creating the PR and fails the whole create on one it
   cannot resolve, after the push; add them with `gh pr edit` once the PR
   exists). Its values must be LITERAL: no `$`, backtick, backslash, `*`, `?`,
-  `[`, `{` or `~` anywhere in the create, quoted or not. The create must be one
+  `[`, `{`, `~`, newline or carriage return anywhere in the create, quoted or
+  not (a body that needs one goes in `--body-file`). The create must be one
   gh accepts with no terminal (MEASURED, gh 2.101): a non-empty title AND a
   body (`--body`, or `--body-file` naming a regular file in the push's
   directory that the hook can actually open and read as UTF-8, never `-`; not
@@ -1990,7 +2249,9 @@ A blocked call, `secrets.env` and ask keys:
 `cc-pin-receipts` are **Advisory BY DESIGN** (they always exit 0); a red result
 from another job blocks the local gate. `dependency-audit` has a narrower
 exception: the audit command reports vulnerability findings without making the
-job red, while setup or installation failures can still fail the job. (An
+job red, while setup or installation failures, and its last step (the real
+Scrapling fetch cases, which run only where `[browser]` is installed), still
+fail the job. (An
 earlier version said "ten of eleven … only `review-depth-check`", wrong on both
 halves; count the `jobs:` keys and inspect the steps rather than trusting any
 prose figure, including this one.) Only THREE checks — `test`, `leak-detector`,
@@ -2041,11 +2302,10 @@ python interpreter with an adjacent `-m pytest`.
   through is a convention with better documentation.
 
 Before any "X is absent" or "nothing adoptable exists" claim, follow
-"Auditing Existing Capabilities" in `.claude/skills/spec-session/SKILL.md`.
+`.claude/skills/spec-session/references/existing-capabilities.md`.
 
 Before writing repo-local code that decides something about a pull request, read
-"Never reinvent what GitHub already does natively" in
-`.claude/skills/spec-session/SKILL.md`.
+`.claude/skills/spec-session/references/github-native.md`.
 
 ## Generalizability Gate — build for ANY install, not this one
 
@@ -2110,7 +2370,7 @@ Merged-but-undeployable-elsewhere is a bug. The standard paths:
 
 | Change type | Deploy path |
 |---|---|
-| Runtime code | `scripts/deploy_code_only.sh`, or `update.sh` for dependency, unit or host changes. Modes: `deploy` (the default: a locked pull + restart that queues behind update.sh and validation holds, refuses a dirty tree or a venv that does not match the pyproject, and stands the Guardian and watchdog down); `deploy` and `restart` also refuse while the server is running work a restart would cancel, naming each item: what the server itself reports at `GET /api/genesis/inflight` (internal bearer; every Claude invocation, plus a dispatched session's or CLI reflection's whole life, from before its Claude process starts until its result is delivered; NOT the short tail other subsystems run after their call returns, such as a chat turn delivering its reply: #2917), and any live Claude process below the server. They proceed only with `--allow-killing <item,…|all>` using the items the refusal prints (`<pid>@<start>` or a reported id); a server too old to answer (404) gets the process check alone, and any other failure to ask refuses unless `all` — a session the server launched must hand the restart off rather than override (launched detached, the script cannot tell it is one of them); `update.sh` does NOT refuse, and its restarts end those sessions too; `pull` (the same pull, no restart: it reports every change the running server has not loaded, and the next step); `restart`; `status`. Launch `deploy` and `restart` DETACHED as a transient unit (`systemd-run --user`, the command is in the script's header): a session's background job dies with the session (#2101). **Validators sample, they don't chase:** deploys need not be 1:1 with merges. Validate `main` at a cadence, and on a failure bisect the merged range; per-PR CI already covers per-merge granularity. Validating against the live server? Hold `flock -s -w 7200 "${GENESIS_HOME:-$HOME/.genesis}/locks/update.lock" <cmd>`, and deploy BEFORE taking the hold. The hold stops locked deploys, NOT every restarter (the watchdog, the dashboard's service routes, Guardian recovery) and not a bare `git pull`, so bracket the run and let the script judge it: keep the `bracket:` token `scripts/deploy_code_only.sh status` prints at the start (from a worktree it reports the main checkout), and run `scripts/deploy_code_only.sh status --verify <token>` at the end; exit 0 is a valid run. A token exists only when the server's boot commit is known, HEAD's runtime files (`src/`, `config/`, `pyproject.toml`, and the scripts it keeps imported, `_RUNTIME_RELOAD_SCRIPTS` in `scripts/lib/deploy_status.sh`) are the ones it booted from and were at every commit HEAD held since the boot (after a `pull` of code, even one a later commit undid: restart first — the server imports lazily, so the detour's modules stay loaded), and nothing there is edited outside git; otherwise it reads `unknown (<why>)`, which no token matches. It covers a restart (boot commit, MainPID, systemd invocation id) and an edit to an ignored override such as a `config/*.local.yaml` or to a user overlay in `~/.genesis/config`, and a change at HEAD to a script the server runs afresh (`_RUNTIME_FRESH_SCRIPTS`: voids the token, needs no restart); HEAD may move over docs, or hooks and scripts the server never runs. It is a tripwire, not a certificate: it cannot see, and reads valid through, a change to the venv's installed packages, the other files the server reads from `~/.genesis/config` (only the `*.local.yaml` overlays are fingerprinted), an edit undone without moving HEAD (a stash and its pop included), and a rewritten or backdated reflog. A daemon your command leaves behind keeps holding the lock, and overlapping holds can starve a waiting deploy (flock grants a late shared request ahead of a queued exclusive one) |
+| Runtime code | `scripts/deploy_code_only.sh`, or `update.sh` for dependency, unit or host changes. Modes: `deploy` (the default: a locked pull + restart that queues behind update.sh and validation holds, refuses a dirty tree or a venv that does not match the pyproject, and stands the Guardian and watchdog down); `deploy` and `restart` also refuse while the server is running work a restart would cancel, naming each item: what the server itself reports at `GET /api/genesis/inflight` (internal bearer; every Claude invocation, plus a dispatched session's or CLI reflection's whole life, from before its Claude process starts until its result is delivered; NOT the short tail other subsystems run after their call returns, such as a chat turn delivering its reply: #2917), and any live Claude process below the server. They proceed only with `--allow-killing <item,…|all>` using the items the refusal prints (`<pid>@<start>` or a reported id); a server too old to answer (404) gets the process check alone, and any other failure to ask refuses unless `all` — a session the server launched must hand the restart off rather than override (launched detached, the script cannot tell it is one of them); `update.sh` does NOT refuse, and its restarts end those sessions too; `pull` (the same pull, no restart: it reports every change the running server has not loaded, and the next step); `restart`; `status`. Launch `deploy` and `restart` DETACHED as a transient unit (`scripts/deploy_detached.sh code-only [deploy|restart]`, or the `systemd-run --user` command in the script's header): a session's background job dies with the session (#2101). **Validators sample, they don't chase:** deploys need not be 1:1 with merges. Validate `main` at a cadence, and on a failure bisect the merged range; per-PR CI already covers per-merge granularity. Validating against the live server? Hold `flock -s -w 7200 "${GENESIS_HOME:-$HOME/.genesis}/locks/update.lock" <cmd>`, and deploy BEFORE taking the hold. The hold stops locked deploys, NOT every restarter (the watchdog, the dashboard's service routes, Guardian recovery) and not a bare `git pull`, so bracket the run and let the script judge it: keep the `bracket:` token `scripts/deploy_code_only.sh status` prints at the start (from a worktree it reports the main checkout), and run `scripts/deploy_code_only.sh status --verify <token>` at the end; exit 0 is a valid run. A token exists only when the server's boot commit is known, HEAD's runtime files (`src/`, `config/`, `pyproject.toml`, and the scripts it keeps imported, `_RUNTIME_RELOAD_SCRIPTS` in `scripts/lib/deploy_status.sh`) are the ones it booted from and were at every commit HEAD held since the boot (after a `pull` of code, even one a later commit undid: restart first — the server imports lazily, so the detour's modules stay loaded), and nothing there is edited outside git; otherwise it reads `unknown (<why>)`, which no token matches. It covers a restart (boot commit, MainPID, systemd invocation id) and an edit to an ignored override such as a `config/*.local.yaml` or to a user overlay in `~/.genesis/config`, and a change at HEAD to a script the server runs afresh (`_RUNTIME_FRESH_SCRIPTS`: voids the token, needs no restart); HEAD may move over docs, or hooks and scripts the server never runs. It is a tripwire, not a certificate: it cannot see, and reads valid through, a change to the venv's installed packages, the other files the server reads from `~/.genesis/config` (only the `*.local.yaml` overlays are fingerprinted), an edit undone without moving HEAD (a stash and its pop included), and a rewritten or backdated reflog. A daemon your command leaves behind keeps holding the lock, and overlapping holds can starve a waiting deploy (flock grants a late shared request ahead of a queued exclusive one) |
 | DB schema | additive idempotent migration — applies at restart |
 | One-off data fix / backfill | data-migration framework (post-boot, idempotent) — NEVER a hand-run script only this install executed |
 | **Naming either migration** | **UTC timestamp id: `` `date -u +%Y%m%d%H%M%S` ``_description.py** (data migrations prefix a `d`). NEVER hand-pick the next number — the legacy 4-digit namespace is FROZEN and CI refuses a new one. An id you have to CHOOSE is an id two branches choose identically: measured 2026-09-03, one PR was renumbered twice in a day and four open PRs held live collisions, while a duplicate prefix aborts bootstrap on every install. Nobody allocates a timestamp. |
@@ -2210,6 +2470,10 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
    refused in a dispatched session. A question answered before building is cheap; the
    same question answered silently inside the build is how a rebuild drifts. No
    acknowledgement means nobody can tell whether the spec was read at all.
+   A premise you stated in that acknowledgement, or earlier in the rework, that
+   turns out wrong after the owner answered is asked again at once, scrubbed
+   like any public text (genesis-development, "A premise behind an owner's
+   decision turns out wrong").
 1. **New PRs, by default.** The rework arrives as one or more NEW PRs, with fresh
    round counts. When the LAST one opens, whoever opened it closes the old PR
    with a comment that maps every part of it, file by file, to the `file:line`
@@ -2254,6 +2518,10 @@ that takes up the rework is the reviving session (closing-session, "Never RETIRE
    Questions answered: <each delegated or missing question: the answer and why>
    ```
 
+   For a rework, split or fix round of a build from a spec, the Kept / deleted
+   line names the spec ids each part keeps or drops, and a drop needs the
+   owner's yes recorded on the PR: a cut is a spec amendment.
+
 The closing session reads this section before it spends a review round. A
 deviation with a stated reason goes to the owner as a design question. A missing
 section, an unexplained deviation, or an unsplit PR the spec split goes back to
@@ -2276,7 +2544,15 @@ Standard open-source workflow: PRs go directly to the public repo.
   banned, so a rebased pushed branch diverges from its remote with no way to
   publish the rewrite. A merge commit on a *branch* is fine — the squash erases
   it at PR merge; "squash only" above governs merging into main, not
-  reconciling a branch.
+  reconciling a branch. The same holds for a **stacked PR's base**: bring a
+  fixed base branch in with a merge (`--no-ff`), never `rebase --onto`. A
+  rebase also strands an open round's reflection: the commit gate credits it
+  only behind the reviewed head, which the rebase rewrites away, so every fix
+  commit is then refused.
+- **A gate that says "ask the owner" means ask.** Do it even when you caused
+  the block yourself and judge the block correct. Never rewrite history (reset,
+  re-merge, sigils) to get past the gate: that judgment is the one the message
+  reserves for the owner.
 - **In a reconciliation merge, the base wins on policy.** The merge commit may
   DELETE from your branch (a rule main superseded, a test that pinned your
   now-dead behavior); it may never re-litigate main. Scope, precisely: base
@@ -2314,7 +2590,9 @@ Standard open-source workflow: PRs go directly to the public repo.
   drop whose PR body could not be read. Read the
   step summary first; it names every vanished id. If a drop is deliberate, put
   a line `Collected-drop: <reason>` in the PR body and re-run the job (or push,
-  if a re-run no longer clears it: #2624). A branch cut before #2743 that still edits the old
+  if a re-run no longer clears it: #2624). The line is for a drop your own
+  change makes: a failure you inherited from another PR or from main gets the
+  owner's yes before you add it (#4471). A branch cut before #2743 that still edits the old
   `--min-collected` line resolves that conflict by taking main's side and
   deleting its own floor paragraph. The `--ceiling` (skip count) still lives on
   the dormancy-guard line: raise it only in the commit that adds the skip,

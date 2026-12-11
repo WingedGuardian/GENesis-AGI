@@ -7,6 +7,8 @@ foreground sessions to create, inspect, and update follow-up items.
 from __future__ import annotations
 
 import logging
+import re
+import sqlite3
 
 from fastmcp.exceptions import ToolError
 
@@ -14,6 +16,43 @@ from genesis.mcp.external_profiles import ExternalProfile, current_external_prof
 from genesis.mcp.health import mcp, validator_writes
 
 logger = logging.getLogger(__name__)
+
+#: A finding's dedup key: ``<repo path or component>::<defect>``, the defect in
+#: one to eight lowercase words joined by hyphens.
+_FINDING_KEY_RE = re.compile(r"[A-Za-z0-9_./-]{1,120}::[a-z0-9]+(?:-[a-z0-9]+){0,7}")
+#: An issue URL, as a promoted finding's ``escalated_to`` holds it.
+_ISSUE_URL_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/\d+")
+
+
+async def _exists_result(db, held: dict, dedup_key: str) -> dict:
+    """What a create returns when ``dedup_key`` is already held: nothing new.
+
+    The row's issue lives in one of two places: ``escalated_to`` (a tabled
+    finding promoted by a ``Tabled:`` filing) or the posted-issue hold the
+    contributor tool records, read through the same authoritative link
+    ``follow_up_list`` shows (``pending_issue_posts.issue_by_follow_up``)."""
+    issue = held.get("escalated_to") or ""
+    if not _ISSUE_URL_RE.fullmatch(issue):
+        issue = ""
+        try:
+            from genesis.db.crud import pending_issue_posts
+
+            linked = (await pending_issue_posts.issue_by_follow_up(db)).get(held["id"])
+            issue = (linked or {}).get("url") or ""
+        except Exception:  # noqa: BLE001 - the link is informative; the answer stands
+            logger.warning("follow_up_create: posted-issue link unavailable", exc_info=True)
+    return {
+        "id": held["id"],
+        "status": "exists",
+        "row_status": held["status"],
+        "kind": held["kind"],
+        "issue": issue,
+        "message": (
+            f"Nothing created: follow-up {held['id']} already holds dedup_key "
+            f"{dedup_key!r} ({held['kind']}, {held['status']})"
+            + (f"; it was filed as {issue}." if issue else ".")
+        ),
+    }
 
 
 def _get_db():
@@ -43,11 +82,21 @@ async def _impl_follow_up_create(
     domain: str | None = None,
     revisit_condition: str = "",
     source_session: str | None = None,
+    dedup_key: str = "",
 ) -> dict:
     """Create a follow-up item in the accountability ledger."""
     db = _get_db()
     if db is None:
         return {"error": "Database not available"}
+
+    if dedup_key and not _FINDING_KEY_RE.fullmatch(dedup_key):
+        return {
+            "error": (
+                f"Invalid dedup_key {dedup_key!r}: the form is "
+                "'<repo path or component>::<defect in 1 to 8 lowercase words joined by "
+                "hyphens>', e.g. 'scripts/hooks/issue_premise_gate.py::heredoc-body-skips-label-check'"
+            )
+        }
 
     valid_strategies = {"scheduled_task", "surplus_task", "ego_judgment", "user_input_needed"}
     if strategy not in valid_strategies:
@@ -127,6 +176,13 @@ async def _impl_follow_up_create(
         # fabricated-follow-up incident: an autonomous session minted a board item.
         # (Templated pipelines that call crud.follow_ups.create() directly bypass
         # this tool and are governed at their own call sites.)
+        # One finding, one row: a key already held, in ANY status, creates
+        # nothing and names the row that holds it (and its issue, once the
+        # finding was filed). Checked before the dispatched re-route below, so a
+        # dispatched session is told the same.
+        if dedup_key and (held := await follow_ups.find_by_dedup_key(db, dedup_key)):
+            return await _exists_result(db, held, dedup_key)
+
         autonomous_routed = False
         if source == "ego_dispatch" and kind != "tabled":
             kind = "tabled"
@@ -166,20 +222,29 @@ async def _impl_follow_up_create(
                 )
                 source_session = None
 
-        fid = await follow_ups.create(
-            db,
-            content=content,
-            source=source,
-            source_session=source_session,
-            reason=reason,
-            strategy=strategy,
-            scheduled_at=scheduled_at,
-            priority=priority,
-            pinned=pinned,
-            domain=domain,
-            kind=kind,
-            revisit_condition=revisit_condition or None,
-        )
+        try:
+            fid = await follow_ups.create(
+                db,
+                content=content,
+                source=source,
+                source_session=source_session,
+                reason=reason,
+                strategy=strategy,
+                scheduled_at=scheduled_at,
+                priority=priority,
+                pinned=pinned,
+                domain=domain,
+                kind=kind,
+                revisit_condition=revisit_condition or None,
+                dedup_key=dedup_key or None,
+            )
+        except sqlite3.IntegrityError:
+            # Another create took the key between the lookup and the insert
+            # (the partial unique index on dedup_key): report that row.
+            held = await follow_ups.find_by_dedup_key(db, dedup_key) if dedup_key else None
+            if held is None:
+                raise
+            return await _exists_result(db, held, dedup_key)
         cond = revisit_condition.strip() or None
         if autonomous_routed:
             lane_msg = (
@@ -362,11 +427,28 @@ async def _impl_follow_up_update(
     pinned: bool | None = None,
     work_state: str | None = None,
     revisit_condition: str | None = None,
+    replace_notes: bool = False,
 ) -> dict:
-    """Update an existing follow-up item."""
+    """Update an existing follow-up item.
+
+    ``resolution_notes`` is appended to the row's existing notes unless
+    ``replace_notes`` is set, which overwrites them (the correction path).
+    """
     db = _get_db()
     if db is None:
         return {"error": "Database not available", "error_code": "db_unavailable"}
+
+    if replace_notes and resolution_notes is None:
+        # Empty notes mean "no change", so a replace with nothing to write would
+        # silently do nothing. Refuse before any write.
+        return {
+            "error": (
+                "replace_notes=True needs resolution_notes: the replacement text. "
+                "NOTHING was updated."
+            ),
+            "error_code": "replace_needs_notes",
+        }
+    append_notes = not replace_notes
 
     valid_statuses = {"pending", "scheduled", "in_progress", "completed", "failed", "blocked"}
     if status and status not in valid_statuses:
@@ -537,6 +619,7 @@ async def _impl_follow_up_update(
                 follow_up_id,
                 status,
                 resolution_notes=resolution_notes,
+                append_notes=append_notes,
                 blocked_reason=blocked_reason,
             )
             if not updated:
@@ -550,6 +633,7 @@ async def _impl_follow_up_update(
                 follow_up_id,
                 "blocked",
                 resolution_notes=resolution_notes,
+                append_notes=append_notes,
                 blocked_reason=blocked_reason,
             )
         elif resolution_notes is not None:
@@ -561,6 +645,7 @@ async def _impl_follow_up_update(
                 db,
                 follow_up_id,
                 resolution_notes=resolution_notes,
+                append_notes=append_notes,
             )
 
         refreshed = await follow_ups.get_by_id(db, follow_up_id)
@@ -606,26 +691,26 @@ async def follow_up_create(
     revisit_condition: str = "",
     source_session: str = "",
     request_key: str = "",
+    dedup_key: str = "",
 ) -> dict:
     """Create a follow-up in the accountability ledger.
 
-    RIGHT HOME? Genesis-repo work → a GitHub ISSUE, not here — but NOT from a
-    dispatched session, and never an unfixed security defect: those stay here.
-    Consciously not pursuing → deferred_cold (tabled), never an issue. This
-    ledger is for USER-OWNED work and state LOCAL to this box. Full routing:
-    CLAUDE.md "Where deferred work goes". Dispatched rows are FORCED to the COLD
-    `tabled` lane (hidden by default; list with include_tabled=True) — say in
-    `reason` that it awaits a foreground session.
+    RIGHT HOME? Genesis-repo work → a GitHub ISSUE (never from a dispatched
+    session; an unfixed security defect stays here). Not pursuing, or below the
+    filing bar → deferred_cold (tabled). For USER-OWNED and box-LOCAL work.
+    Routing: CLAUDE.md "Where deferred work goes". Dispatched rows are FORCED to
+    `tabled` (list with include_tabled=True); say in `reason` it awaits a
+    foreground session.
 
     Args:
         content: What needs to happen.
         reason: Why it exists.
-        work_state: DERIVES the lane; an intent axis, NOT priority:
+        work_state: DERIVES the lane (an intent, NOT priority):
             - "ready": actionable now → HOT (follow_up).
-            - "blocked_on_trigger": waiting on a time/event/precondition → HOT.
-              REQUIRES revisit_condition. Invalid with strategy="surplus_task"
-              (dispatches at once, ignoring the trigger).
-            - "deferred_cold": consciously not pursuing near-term → COLD (tabled).
+            - "blocked_on_trigger": waiting on a time/event/precondition → HOT;
+              REQUIRES revisit_condition; invalid with strategy="surplus_task"
+              (that dispatches at once).
+            - "deferred_cold": not pursuing near-term → COLD (tabled).
         strategy: How to execute (orthogonal to work_state):
             - user_input_needed: park for an interactive CC session.
             - surplus_task: free-model surplus queue; analysis only, never edits.
@@ -633,17 +718,21 @@ async def follow_up_create(
             - ego_judgment: ego evaluates it next cycle.
         revisit_condition: REQUIRED when work_state="blocked_on_trigger"; for
             deferred_cold, what would revive it.
-        scheduled_at: ISO datetime; required for strategy="scheduled_task".
-        priority: low | medium | high | critical. Does NOT affect the lane.
+        scheduled_at: ISO datetime (for scheduled_task).
+        priority: low | medium | high | critical; not the lane.
         pinned: If true, automation never auto-resolves it.
-        domain: "internal" (LOCAL operational work) or "user_world" (the user's
-            life/career/content). Empty = auto (internal or NULL, never
-            user_world).
-        source_session: your session id — the per-turn Session tag prefix
-            (foreground) or the "## This Session" block (dispatched). An
-            unresolvable prefix is stored NULL. Empty only if not from CC.
+        domain: "internal" (local operations) or "user_world" (the user's
+            life/career/content); empty = auto, never user_world.
+        source_session: your session id: the per-turn Session tag prefix, or
+            the "## This Session" block when dispatched; an unresolvable
+            prefix is stored NULL. Empty only if not from CC.
+        dedup_key: ``<repo path or component>::<1-8 lowercase words joined by
+            hyphens>``. Already held (any status): creates nothing; returns
+            status="exists" with id, row_status and issue (URL once filed).
     """
     if current_external_profile.get() == ExternalProfile.VALIDATOR:
+        if dedup_key:
+            raise ToolError("Validators key private records with request_key, not dedup_key")
         if strategy != "user_input_needed" or scheduled_at or pinned or source_session:
             raise ToolError("Validators create private user_input_needed records without schedule, pin or session")
         return await validator_writes.private_create(
@@ -662,6 +751,7 @@ async def follow_up_create(
         domain=domain or None,
         revisit_condition=revisit_condition,
         source_session=source_session or None,
+        dedup_key=dedup_key,
     )
 
 
@@ -675,6 +765,7 @@ async def follow_up_update(
     pinned: str = "",
     work_state: str = "",
     revisit_condition: str = "",
+    replace_notes: bool = False,
 ) -> dict:
     """Update an existing follow-up item.
 
@@ -692,7 +783,8 @@ async def follow_up_update(
             (error_code='scheduled_needs_link') because it would be invisible to
             every surface. To park for later use work_state='blocked_on_trigger'
             (event) or recreate with strategy='scheduled_task' (time).
-        resolution_notes: Notes on resolution or progress. Appended context for future sessions.
+        resolution_notes: Notes on resolution or progress. Appended to any existing notes
+            (after a blank line); earlier notes are kept unless replace_notes is set.
         blocked_reason: Why this follow-up is blocked (sets status to blocked if status not provided).
         priority: New priority (low, medium, high, critical). Empty to keep current.
         pinned: "true" to pin (ego cannot auto-resolve) or "false" to unpin. Empty to keep current.
@@ -702,10 +794,15 @@ async def follow_up_update(
             set). Empty to keep the current lane.
         revisit_condition: Set/replace the revisit trigger (the event that would
             resurface the item). Empty to leave unchanged.
+        replace_notes: True to REPLACE the existing notes with resolution_notes
+            instead of appending (to correct a wrong or sensitive note). Requires
+            resolution_notes; the earlier notes are lost. Default False.
     """
     if current_external_profile.get() == ExternalProfile.VALIDATOR:
         if pinned or work_state or revisit_condition:
             raise ToolError("Validators cannot change pins, lanes or triggers")
+        if replace_notes:
+            raise ToolError("Validators cannot replace notes; they only append")
         return await validator_writes.private_update(
             _get_db(), follow_up_id, status=status or None,
             resolution_notes=resolution_notes or None, blocked_reason=blocked_reason or None,
@@ -726,6 +823,7 @@ async def follow_up_update(
         pinned=pinned_bool,
         work_state=work_state or None,
         revisit_condition=revisit_condition or None,
+        replace_notes=replace_notes,
     )
 
 

@@ -936,6 +936,28 @@ def test_a_bare_first_push_to_the_public_repo_is_denied_in_every_mode(
     _assert_first_push_denied(*_run(monkeypatch, tmp_path, capsys, command, cfg))
 
 
+def test_the_first_push_refusal_names_newline_and_carriage_return(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """The create's forbidden characters include a newline and a carriage return
+    (``_CREATE_TEXT_FORBIDDEN``); the refusal lists them so a multi-line body goes
+    in --body-file rather than being retried inline (#5215)."""
+    cfg = (("remote.origin.url", PUBLIC), ("branch.feat/x.remote", "origin"))
+    rc, out, err = _run(monkeypatch, tmp_path, capsys, "git push -u origin HEAD", cfg)
+    _assert_first_push_denied(rc, out, err)
+    assert "a newline or a carriage return" in err, err
+    assert "\n" in gpg._CREATE_TEXT_FORBIDDEN and "\r" in gpg._CREATE_TEXT_FORBIDDEN
+
+
+def test_the_build_session_skill_names_newline_and_carriage_return() -> None:
+    """The skill's copy of the forbidden list says the same as the refusal (#5215)."""
+    skill = Path(__file__).resolve().parents[2] / ".claude/skills/build-session/SKILL.md"
+    text = " ".join(skill.read_text().split())
+    start = text.index("Its values must be LITERAL")
+    sentence = text[start : text.index("The create must be one", start)]
+    assert "newline" in sentence and "carriage return" in sentence, sentence
+
+
 def test_unknown_dry_run_verdict_still_denies_public_first_push(
     monkeypatch, tmp_path, capsys
 ) -> None:
@@ -2098,7 +2120,14 @@ def test_a_subagent_command_off_the_read_list_is_denied(
     rc, out, err = _run_at(monkeypatch, capsys, command, repo, _SUBAGENT)
     assert rc == 2, (command, rc, out, err)
     assert not out.strip(), out
-    assert "only the main session publishes" in err, (command, err)
+    # A gated operation a launcher carries (`submodule foreach`, `rebase -x`, a git
+    # alias) is refused first by the carried-launcher rule (#2997), in every
+    # session; anything else reaches the subagent rule.
+    segs, _ = gpg.analyze_checked(command)
+    if any(s.carried_by and s.exe in ("git", "gh") for s in segs):
+        assert "where the push and merge gates cannot check it" in err, (command, err)
+    else:
+        assert "only the main session publishes" in err, (command, err)
 
 
 @pytest.mark.parametrize("command", _PROGRAM_IS_AN_EXPANSION)

@@ -11,12 +11,14 @@ from __future__ import annotations
 import copy
 import logging
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from genesis._config_overlay import ConfigWriteLockError, config_write_lock
 from genesis.cc.types import VALID_EFFORT_NAMES, VALID_MODEL_NAMES
 from genesis.mcp.health import mcp
 
@@ -125,6 +127,39 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         config_filename="ws2_ledger.yaml",
         readonly=False,
         needs_restart=False,  # read live per grading pass by ws2_ledger_config
+    ),
+    "learned_rules": SettingsDomain(
+        name="learned_rules",
+        description=(
+            "Rules learned from the owner's corrections — `mode` off/shadow/live "
+            "and `max_new_per_day` (0-50, default 10). Shadow (default) stores "
+            "rules but no session sees them; live lets them reach sessions; off "
+            "learns nothing. An invalid mode "
+            "degrades to off. Read live by genesis.learning.learned_rules_config."
+        ),
+        config_filename="learned_rules.yaml",
+        readonly=False,
+        needs_restart=False,  # read live per use
+    ),
+    "lesson_builder": SettingsDomain(
+        name="lesson_builder",
+        description=(
+            "Whole-session lesson builder — `mode` off/shadow/live. Live "
+            "(default) builds and stores new lessons, at most 7 per source "
+            "session in any rolling 24 hours; shadow runs the builder and "
+            "appends each would-be lesson to "
+            "~/.genesis/output/lesson_builder_shadow.jsonl, storing nothing; "
+            "off skips the builder. "
+            "`segment` whole/shadow/incremental: shadow (default) judges the "
+            "whole session and logs what judging only its unjudged part would "
+            "do; whole skips that; incremental judges only the unjudged part "
+            "(needs mode live; runs as shadow otherwise). "
+            "Invalid values degrade to shadow. Read live each extraction "
+            "cycle by genesis.learning.procedural.lesson_builder_config."
+        ),
+        config_filename="lesson_builder.yaml",
+        readonly=False,
+        needs_restart=False,  # read live per extraction cycle
     ),
     "repo_pulse": SettingsDomain(
         name="repo_pulse",
@@ -269,10 +304,11 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
         name="graphstore",
         description=(
             "Which backend answers memory-graph traversals — `enabled` plus "
-            "`mode` networkx/falkordb. networkx (default) is the in-process "
-            "projection and depends on nothing else; falkordb is a long-lived "
-            "server over a unix socket that needs the engine armed, the client "
-            "installed, and a projection built. Anything unreadable or "
+            "`mode` networkx/falkordb. falkordb (shipped default) is a "
+            "long-lived server over a unix socket that needs the engine armed "
+            "and a projection built; on an install with no engine unit the "
+            "shipped default reads quietly from networkx, the in-process "
+            "projection that depends on nothing else. Anything unreadable or "
             "unrecognised degrades to networkx, and the facade falls back to it "
             "at runtime rather than answering empty. Betweenness centrality "
             "always stays on networkx — FalkorDB cannot compute it. Read live "
@@ -367,33 +403,35 @@ _DOMAIN_REGISTRY: dict[str, SettingsDomain] = {
     "worktree_ownership": SettingsDomain(
         name="worktree_ownership",
         description=(
-            "Worktree ownership — INERT LIBRARY PREREQUISITE, not a live "
-            "protection. Nothing in the running system calls it: no hook, no "
-            "scheduled job, and no reaper path takes or releases a claim today, "
-            "so turning this on protects NOTHING and turning it off loses "
-            "nothing. It is surfaced here only so the lever exists before its "
-            "consumers do — read the paragraph below as the DESIGN it will "
-            "implement, never as behaviour you currently have. The status line "
-            "moves when the Edit/Write hook that claims a worktree on first "
-            "write (and warns when a session writes into one another live "
-            "session holds) lands, together with the reaper-side release. "
-            "DESIGN: master `enabled` + `mode` advisory/off; records which LIVE "
-            "SESSION is using which worktree, as a `git worktree lock` reason "
-            "the reaper already treats as protected. It replaces two signals "
-            "measured dead: /proc/*/cwd ownership (0 of 200 worktrees had a "
-            "process CWD inside them while 7 sessions ran) and mtime staleness "
-            "(the activity walk misses any edit deeper than two directory "
-            "levels, which is most of src/). Dirtiness is deliberately "
-            "NOT recorded here: it is DERIVABLE, so the design computes it at the "
-            "reaper's decision point rather than storing a snapshot that goes stale "
-            "between the write and the read. That predicate is NOT LANDED — it ships "
-            "with the reaper-side work — so nothing consults dirtiness either. "
-            "Nothing is ever blocked. Read live per call — takes effect immediately, no "
-            "restart. Env kill switch GENESIS_WORKTREE_OWNERSHIP=1 forces off."
+            "Worktree ownership — live, nonblocking advice before Edit/Write/"
+            "MultiEdit/NotebookEdit and a claim after the first successful edit "
+            "in a linked worktree of the hook's repository. Claims record the "
+            "actual session PID/start identity in a git worktree lock; existing "
+            "foreign locks are preserved. The daily disk-hygiene stale-claim "
+            "pass releases claims whose session is gone, independently of this "
+            "setting. Disabling enabled or selecting mode off stops new claims "
+            "and advice; it does not disable that cleanup. Nothing is ever "
+            "blocked. Read live per call — takes effect immediately, no restart. "
+            "Env kill switch GENESIS_WORKTREE_OWNERSHIP=1 forces off."
         ),
         config_filename="worktree_ownership.yaml",
         readonly=False,
         needs_restart=False,  # read live per call
+    ),
+    "tz_align": SettingsDomain(
+        name="tz_align",
+        description=(
+            "Clock alignment — master `enabled` + `mode` off/live (default live). "
+            "live: scripts/tz_align.sh sets the host clock (guardian gateway "
+            "set-timezone) and the container clock to genesis.yaml's zone, at "
+            "12:20 local daily and after a dashboard zone change; host jobs then "
+            "follow local time. off: leaves both clocks alone. An invalid mode "
+            "reads as off. Read fresh per run, no restart. Env kill switch "
+            "GENESIS_TZ_ALIGN_DISABLED=1 forces off."
+        ),
+        config_filename="tz_align.yaml",
+        readonly=False,
+        needs_restart=False,  # read fresh by every run of the script
     ),
     "main_checkout_guard": SettingsDomain(
         name="main_checkout_guard",
@@ -728,6 +766,10 @@ def _load_yaml(filename: str) -> dict:
     This reads ONLY the base (git-tracked) config file. For the merged
     view (base + local overrides), use ``_load_yaml_merged()``.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_base
+
+        return load_ego_settings_base()
     path = _CONFIG_DIR / filename
     if not path.is_file():
         return {}
@@ -747,6 +789,10 @@ def _load_yaml_local(filename: str) -> dict:
     Checks user config dir first (~/.genesis/config/), falls back to
     repo config/ for backwards compatibility with existing installs.
     """
+    if filename == "ego.yaml":
+        from genesis.ego.config import load_ego_settings_overlay
+
+        return load_ego_settings_overlay()
     local_name = _local_filename(filename)
     user_path = _USER_CONFIG_DIR / local_name
     path = user_path if user_path.is_file() else _CONFIG_DIR / local_name
@@ -774,6 +820,10 @@ def _load_yaml_merged(filename: str) -> dict:
 
 
 _USER_CONFIG_DIR = Path.home() / ".genesis" / "config"
+
+
+def _settings_write_lock():
+    return config_write_lock(_USER_CONFIG_DIR)
 
 
 # Provenance header lines preserved across rewrites (newest last, capped so
@@ -1262,6 +1312,25 @@ def _validate_ego(changes: dict) -> list[str]:
     return validate_ego_config(changes)
 
 
+def _prepare_ego_settings_write(changes: dict) -> tuple[dict, dict, list[str]]:
+    """Read strict inputs once and validate the same overlay the caller writes."""
+    from genesis._config_overlay import ConfigOverlayError
+    from genesis.ego.config import (
+        load_ego_settings_base,
+        load_ego_settings_overlay,
+        validate_ego_config,
+    )
+
+    try:
+        base = load_ego_settings_base()
+        overlay = load_ego_settings_overlay(strict=True)
+    except (OSError, ValueError, yaml.YAMLError, ConfigOverlayError):
+        return {}, {}, ["Cannot update Ego settings until the base and active overlay are readable mappings"]
+    proposed = _deep_merge(overlay, changes)
+    effective = _deep_merge(base, proposed)
+    return base, proposed, validate_ego_config(changes, effective_after_write=effective)
+
+
 def _validate_channels(changes: dict) -> list[str]:
     """Validate channel defaults config changes."""
     errors: list[str] = []
@@ -1537,6 +1606,22 @@ def _validate_worktree_ownership(changes: dict) -> list[str]:
     return errors
 
 
+def _validate_tz_align(changes: dict) -> list[str]:
+    """Validate clock-alignment lever changes (see genesis.tz_align_config)."""
+    from genesis.tz_align_config import MODES
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key not in ("enabled", "mode"):
+            errors.append(f"Unknown key '{key}'. Valid: enabled, mode")
+        elif key == "enabled":
+            if not isinstance(value, bool):
+                errors.append("'enabled' must be a boolean")
+        elif value not in MODES:
+            errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
 def _validate_main_checkout_guard(changes: dict) -> list[str]:
     """Validate main-checkout guard lever changes (read by
     scripts/hooks/main_checkout_guard.py, which keeps the guard ON for any value
@@ -1569,6 +1654,38 @@ def _validate_ws2_ledger(changes: dict) -> list[str]:
                 )
         elif value not in MODES:
             errors.append(f"'autonomy_feed' must be one of {', '.join(MODES)}; got {value!r}")
+    return errors
+
+
+def _validate_lesson_builder(changes: dict) -> list[str]:
+    """Validate lesson_builder lever changes (see
+    genesis.learning.procedural.lesson_builder_config)."""
+    from genesis.learning.procedural.lesson_builder_config import MODES, SEGMENTS
+
+    allowed = {"mode": MODES, "segment": SEGMENTS}
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key not in allowed:
+            errors.append(f"Unknown key '{key}'. Valid: {', '.join(allowed)}")
+        elif value not in allowed[key]:
+            errors.append(f"'{key}' must be one of {', '.join(allowed[key])}; got {value!r}")
+    return errors
+
+
+def _validate_learned_rules(changes: dict) -> list[str]:
+    """Validate learned_rules lever changes (see genesis.learning.learned_rules_config)."""
+    from genesis.learning.learned_rules_config import MODES, valid_max_new_per_day
+
+    errors: list[str] = []
+    for key, value in changes.items():
+        if key == "mode":
+            if value not in MODES:
+                errors.append(f"'mode' must be one of {', '.join(MODES)}; got {value!r}")
+        elif key == "max_new_per_day":
+            if not valid_max_new_per_day(value):
+                errors.append(f"'max_new_per_day' must be an integer from 0 to 50; got {value!r}")
+        else:
+            errors.append(f"Unknown key '{key}'. Valid: mode, max_new_per_day")
     return errors
 
 
@@ -1945,10 +2062,27 @@ def _validate_graphstore(changes: dict) -> list[str]:
     # entirely. The precondition belongs to the state the update RESULTS IN:
     # required only when the effective config both enables the lever and selects
     # falkordb, which also mirrors `effective_mode()`'s own `is True` test.
-    from genesis.memory.graphstore_config import load_config
+    #
+    # And judge whether the result would actually DEPEND on the engine. The
+    # shipped default is falkordb, but with no install overlay setting `mode` and
+    # no engine unit rendered, reads stay quietly on networkx (the where-present
+    # guard, graphstore_config.selection). Requiring the socket there would
+    # refuse every save on an install that never provisioned the engine. The
+    # result depends on it when this update or the stored overlay sets `mode`
+    # (written to the overlay, it is loud), or the unit is enabled.
+    from genesis.memory.graphstore_config import (
+        engine_unit_present,
+        load_config,
+        mode_set_by_overlay,
+    )
 
     effective = {**load_config(), **changes}
-    if effective.get("enabled", True) is True and effective.get("mode") == "falkordb":
+    depends = "mode" in changes or mode_set_by_overlay() or engine_unit_present()
+    if (
+        depends
+        and effective.get("enabled", True) is True
+        and effective.get("mode") == "falkordb"
+    ):
         from genesis.env import falkordb_socket_path
 
         socket_path = falkordb_socket_path()
@@ -2306,6 +2440,7 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "youtube_fetch": _validate_youtube_fetch,
     "mcp_staleness_guard": _validate_mcp_staleness_guard,
     "worktree_ownership": _validate_worktree_ownership,
+    "tz_align": _validate_tz_align,
     "main_checkout_guard": _validate_main_checkout_guard,
     "voice_act": _validate_voice_act,
     "voice_recency_resume": _validate_voice_recency_resume,
@@ -2314,6 +2449,8 @@ _DOMAIN_VALIDATORS: dict[str, Any] = {
     "memory_recall": _validate_memory_recall,
     "session_ledger_shadow": _validate_session_ledger_shadow,
     "ws2_ledger": _validate_ws2_ledger,
+    "learned_rules": _validate_learned_rules,
+    "lesson_builder": _validate_lesson_builder,
     "repo_pulse": _validate_repo_pulse,
     "zero_drop": _validate_zero_drop,
     "contributor_worklog": _validate_contributor_worklog,
@@ -2465,72 +2602,88 @@ async def _impl_settings_update(
             "error": f"Use the '{entry.dedicated_tool}' tool to modify {domain} settings.",
         }
 
+    if domain == "ego" and not dry_run:
+        from genesis.caller_context import caller_context
+        from genesis.ego.config import CONTINUOUS_SETTING_KEYS
+
+        if CONTINUOUS_SETTING_KEYS.intersection(changes) and caller_context().unsupervised_dispatched:
+            return {"domain": domain, "error": "Continuous Ego settings require an owner-attended session"}
+
     # Normalize: inbox_monitor YAML has a top-level wrapper key
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    # Validate
-    validator = _DOMAIN_VALIDATORS.get(domain)
-    if validator:
-        errors = validator(changes)
-        if errors:
-            return {
-                "domain": domain,
-                "error": "validation failed",
-                "validation_errors": errors,
-            }
-
-    # Protected key: disabling the mandatory approval gate needs explicit
-    # confirmation (see gate_disable_error).
-    gate_err = gate_disable_error(
-        domain,
-        changes,
-        confirmed=confirm_disable_approval_gate,
-    )
-    if gate_err:
-        return {"domain": domain, "error": gate_err}
-
-    # Merge changes into the local overlay (NOT the base file).
-    # The base file stays git-tracked and clean for upstream updates.
-    local = _load_yaml_local(entry.config_filename)
-    new_local = _deep_merge(local, changes)
-
-    if dry_run:
-        # Show what the full merged config would look like
-        base = _load_yaml(entry.config_filename)
-        return {
-            "domain": domain,
-            "status": "dry_run_ok",
-            "changes_applied": changes,
-            "merged_preview": _deep_merge(base, new_local),
-            "needs_restart": entry.needs_restart,
-        }
-
-    # Capture the gate's EFFECTIVE value BEFORE the write, so the disable alert
-    # fires only on a genuine true→false transition (a settings save that still
-    # carries manual_approval_required=false while the gate was already off must
-    # not re-page — especially now that critical_observation has a 0-window).
-    gate_was_off = (
-        domain == "autonomous_cli_policy"
-        and _load_yaml_merged(entry.config_filename).get(
-            "manual_approval_required",
-            True,
-        )
-        is False
-    )
-
-    # Atomic write to .local.yaml (provenance-stamped: user-set config must
-    # never read as an anomaly to a future session).
-    local_file = _local_filename(entry.config_filename)
     try:
-        _atomic_yaml_write(local_file, new_local, provenance=actor)
-    except Exception:
-        logger.error(
-            "Failed to write local settings for %s",
-            domain,
-            exc_info=True,
-        )
-        return {"domain": domain, "error": "Failed to write local config file"}
+        async with (nullcontext() if dry_run else _settings_write_lock()):
+            ego_base = ego_overlay = None
+            if domain == "ego":
+                ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
+            else:
+                validator = _DOMAIN_VALIDATORS.get(domain)
+                errors = validator(changes) if validator else []
+            if errors:
+                return {
+                    "domain": domain,
+                    "error": "validation failed",
+                    "validation_errors": errors,
+                }
+
+            # Protected key: disabling the mandatory approval gate needs explicit
+            # confirmation (see gate_disable_error).
+            gate_err = gate_disable_error(
+                domain,
+                changes,
+                confirmed=confirm_disable_approval_gate,
+            )
+            if gate_err:
+                return {"domain": domain, "error": gate_err}
+
+            # Merge changes into the local overlay (NOT the base file).
+            # The base file stays git-tracked and clean for upstream updates.
+            new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+                _load_yaml_local(entry.config_filename), changes,
+            )
+
+            if dry_run:
+                # Show what the full merged config would look like
+                base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
+                return {
+                    "domain": domain,
+                    "status": "dry_run_ok",
+                    "changes_applied": changes,
+                    "merged_preview": _deep_merge(base, new_local),
+                    "needs_restart": entry.needs_restart,
+                }
+
+            # Capture the gate's EFFECTIVE value BEFORE the write, so the disable alert
+            # fires only on a genuine true→false transition (a settings save that still
+            # carries manual_approval_required=false while the gate was already off must
+            # not re-page — especially now that critical_observation has a 0-window).
+            gate_was_off = (
+                domain == "autonomous_cli_policy"
+                and _load_yaml_merged(entry.config_filename).get(
+                    "manual_approval_required",
+                    True,
+                )
+                is False
+            )
+
+            # Atomic write to .local.yaml (provenance-stamped: user-set config must
+            # never read as an anomaly to a future session).
+            local_file = _local_filename(entry.config_filename)
+            try:
+                _atomic_yaml_write(local_file, new_local, provenance=actor)
+            except Exception:
+                logger.error(
+                    "Failed to write local settings for %s",
+                    domain,
+                    exc_info=True,
+                )
+                return {"domain": domain, "error": "Failed to write local config file"}
+
+    except ConfigWriteLockError:
+        logger.warning("Could not lock local configuration for %s", domain, exc_info=True)
+        return {"domain": domain, "error": "Could not lock the local configuration directory"}
 
     result: dict = {
         "domain": domain,

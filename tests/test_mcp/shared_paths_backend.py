@@ -33,8 +33,10 @@ from genesis.caller_credentials import CallerResolver  # noqa: E402
 from genesis.db.request_database import RequestDatabase  # noqa: E402
 from genesis.knowledge.manifest import ManifestManager  # noqa: E402
 from genesis.knowledge.orchestrator import KnowledgeOrchestrator  # noqa: E402
+from genesis.knowledge.processors.base import ProcessedContent  # noqa: E402
 from genesis.knowledge.processors.registry import ContentProcessorRegistry  # noqa: E402
 from genesis.knowledge.processors.text import TextProcessor  # noqa: E402
+from genesis.knowledge.tree_index import TreeIndexClient  # noqa: E402
 from genesis.mcp.shared_http import SharedHTTPConfig, build_http_app  # noqa: E402
 from genesis.mcp.shared_server import SharedServer  # noqa: E402
 from genesis.observability.mcp_middleware import install_instrumentation  # noqa: E402
@@ -57,12 +59,39 @@ class Distill:
         return []  # Explicit model/storage boundary; no provider or vector write.
 
 
+class FixturePDF:
+    def can_handle(self, source):
+        return True
+
+    async def process(self, source):
+        return ProcessedContent(Path(source).read_text(), source_type="pdf", source_path=source,
+                                metadata={"page_count": 30})
+
+
+class FixturePageIndex:
+    def submit_document(self, path):
+        staged = Path(path)
+        record("pageindex-submit", path=path, text=staged.read_text())
+        return {"doc_id": "pi-fixture"}
+
+    def get_document(self, doc_id):
+        return {"status": "completed"}
+
+    def get_tree(self, doc_id, *, node_summary):
+        return {"result": []}
+
+
 async def main():
     registry = ContentProcessorRegistry()
     registry.register_extensions(TextProcessor(), [".txt"])
+    registry.register_extensions(FixturePDF(), [".pdf"])
     manifest = ManifestManager(root=root / "manifest")
+    from genesis.knowledge import tree_index
+
+    tree = TreeIndexClient.__new__(TreeIndexClient)
+    tree._client = FixturePageIndex()
     orchestrator = KnowledgeOrchestrator(
-        registry=registry, manifest=manifest, distillation=Distill(),
+        registry=registry, manifest=manifest, distillation=Distill(), tree_index_client=tree,
     )
 
     def configured_orchestrator():
@@ -94,9 +123,6 @@ async def main():
         (root / "ordinary-results.json").write_text(json.dumps(oracle))
         (root / "tool-cases.json").write_text(json.dumps(cases))
         os.chdir(root / "server")
-        from genesis.knowledge import tree_index
-
-        tree_index._INDICES_DIR = root / "shared-indices"
         for tool in tools.values():
             server.add_tool(tool)
     else:
@@ -104,6 +130,7 @@ async def main():
             tool = await knowledge.mcp.get_tool(name)
             assert tool.fn.__module__ == "genesis.mcp.memory.knowledge"
             server.add_tool(tool)
+    tree_index._INDICES_DIR = root / "shared-indices"
     tracker = ProviderActivityTracker()
     tracker.set_db(database)
     install_instrumentation(server, tracker, service, database)

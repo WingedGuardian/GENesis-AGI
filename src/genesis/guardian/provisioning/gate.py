@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from genesis.guardian.config import ProvisioningConfig
+from genesis.guardian.provisioning import disk_limits
 from genesis.guardian.provisioning.base import HostCapacity
 
 _GIB = 1024**3
@@ -230,4 +231,54 @@ def evaluate_vzdump(
     return DueDiligenceReport(
         passed=all(c.passed for c in checks),
         action="vzdump", requested=requested, checks=checks,
+    )
+
+
+def evaluate_disk_limits(
+    cap: HostCapacity,
+    config: ProvisioningConfig,
+    disk: str,
+    request_text: str,
+    sets_in_window: int,
+) -> DueDiligenceReport:
+    """Due diligence for setting one disk's IO limits (#5161, spec A A2).
+
+    No backup check: a limit change is reversible. The request is checked on
+    its merge with the disk's in-force limits, against Proxmox's own parse
+    rules (AM-9, AM-11).
+    """
+    requested = f"{disk} {request_text}"
+    checks: list[Check] = []
+
+    checks.append(Check("capacity detected", cap.detected, cap.detail or ""))
+
+    limits = cap.disk_limits
+    checks.append(Check(
+        "in-force limits readable", limits is not None,
+        "read" if limits is not None else (cap.disk_limits_detail or "unavailable"),
+    ))
+
+    current = (limits or {}).get(disk)
+    checks.append(Check(
+        "disk exists", current is not None,
+        f"{disk} on VM" if current is not None else f"{disk} not on VM (or a cdrom)",
+    ))
+
+    try:
+        request = disk_limits.parse_request(request_text)
+        errors = disk_limits.constraint_errors(disk_limits.merge(current or {}, request))
+        if current is not None and disk_limits.values_match(current, request):
+            # Nothing would change, and the re-read could not tell a refused
+            # PUT from one that landed.
+            errors.append("already in force: nothing to change")
+        valid, detail = not errors, "; ".join(errors) or "accepted by Proxmox's drive rules"
+    except disk_limits.RequestError as exc:
+        valid, detail = False, str(exc)
+    checks.append(Check("request valid", valid, detail))
+
+    checks.append(_rate_check(sets_in_window, config.max_disk_limit_sets_per_week, "limit sets"))
+
+    return DueDiligenceReport(
+        passed=all(c.passed for c in checks),
+        action="set_disk_limits", requested=requested, checks=checks,
     )

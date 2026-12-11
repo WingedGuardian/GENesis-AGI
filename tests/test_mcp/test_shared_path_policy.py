@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+from contextvars import Context
 from functools import partial
 from pathlib import Path
 from queue import Queue
@@ -14,16 +15,19 @@ from genesis import caller_context
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
 from genesis.mcp.shared_paths import (
     IDENTITY_META,
+    INPUT_META,
+    RESUME_FILE,
+    RESUME_TEXT,
     SharedPathError,
     original_identity,
     prepare_params,
-    probe_resume_file,
     request_paths,
+    resume_read_mode,
 )
 
 
 def parameters(name, argument, value):
-    return {"name": name, "arguments": {argument: value, "project_type": "fixture"},
+    return {"name": name, "arguments": {argument: value, "project_type": "fixture", "description": "fixture"},
             "_meta": {"fixture.nested": {"values": [1, "keep"]}}}
 
 
@@ -79,7 +83,7 @@ def test_field_specific_file_meaning(tmp_path, monkeypatch, service, name, argum
     assert actual == expected
     with request_paths(service, name, prepared["arguments"], prepared["_meta"], versioned=True):
         if name == "resume_review":
-            assert probe_resume_file(actual) == Path(actual).is_absolute()
+            assert resume_read_mode(actual) == (RESUME_FILE if Path(actual).is_absolute() else RESUME_TEXT)
         elif name in {"knowledge_ingest_source", "knowledge_ingest_batch"}:
             assert original_identity(name, argument, actual) == value
 
@@ -118,6 +122,14 @@ def test_old_endpoint_rejects_ambiguous_files_but_keeps_explicit_inputs():
     ]:
         with request_paths("memory", name, {argument: value}, None, versioned=False):
             pass  # These inputs need no identity hint or caller-cwd guess.
+    with request_paths("health", "task_submit", {"plan_path": " /fixture/plan.md ", "description": "fixture"},
+                       None, versioned=False):
+        pass
+    with pytest.raises(SharedPathError, match="Invalid caller file intent"), request_paths(
+        "memory", "resume_review", {"resume_source": "/fixture/resume.txt"}, {INPUT_META: RESUME_FILE},
+        versioned=False,
+    ):
+        pytest.fail("the old route accepted caller-file intent")
 
 
 @pytest.mark.parametrize("hint", [
@@ -142,12 +154,28 @@ def metadata(original="note.txt", actual="/fixture.txt"):
 def test_unhinted_absolute_input_is_valid_and_native_hints_are_reserved():
     with request_paths("memory", "knowledge_ingest_source", {"source": "/fixture.txt"}, None, versioned=True):
         assert original_identity("knowledge_ingest_source", "source", "/fixture.txt") is None
+    for name in (None, [], {}):
+        malformed = parameters(name, "source", "note.txt")
+        assert prepare_params("memory", "tools/call", malformed) is malformed
+    for invalid_meta in ([], [True], False, "", 1):
+        malformed = {**parameters("resume_review", "resume_source", "synthetic"), "_meta": invalid_meta}
+        with pytest.raises(SharedPathError, match="Invalid shared tool metadata"):
+            prepare_params("memory", "tools/call", malformed)
     supplied = parameters("knowledge_ingest_source", "source", "note.txt")
     supplied["_meta"].update(metadata())
     before = copy.deepcopy(supplied)
     with pytest.raises(SharedPathError, match="reserved"):
         prepare_params("memory", "tools/call", supplied)
     assert supplied == before
+    supplied = parameters("resume_review", "resume_source", "fixture.txt")
+    supplied["_meta"][INPUT_META] = RESUME_TEXT
+    with pytest.raises(SharedPathError, match="reserved"):
+        prepare_params("memory", "tools/call", supplied)
+    with pytest.raises(SharedPathError, match="Invalid caller file intent"), request_paths(
+        "memory", "resume_review", {"resume_source": "fixture.txt"}, {INPUT_META: RESUME_FILE},
+        versioned=True,
+    ):
+        pytest.fail("a relative path reached selected resume file mode")
 
 
 def test_missing_request_metadata_is_distinct_from_an_absent_optional_hint():
@@ -178,7 +206,7 @@ async def test_context_ownership_and_lost_scope(monkeypatch):
                        metadata(), versioned=True):
         assert await asyncio.to_thread(lookup) == "note.txt"
         with pytest.raises(SharedPathError, match="context is unavailable"):
-            await asyncio.get_running_loop().run_in_executor(None, lookup)
+            await asyncio.get_running_loop().run_in_executor(None, Context().run, lookup)
         result = Queue()
 
         def bare():
@@ -187,7 +215,7 @@ async def test_context_ownership_and_lost_scope(monkeypatch):
             except SharedPathError:
                 result.put("refused")
 
-        thread = Thread(target=bare)
+        thread = Thread(target=Context().run, args=(bare,))
         thread.start()
         thread.join()
         assert result.get_nowait() == "refused"

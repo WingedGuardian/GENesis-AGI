@@ -31,8 +31,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from genesis.caller_context import OWNER_RELAY_ENV, RELAY_PEER_ENV
 from genesis.cc import final_status, rate_limit_park, roster
-from genesis.cc.exceptions import CCQuotaExhaustedError, CCRateLimitError
+from genesis.cc.exceptions import CCMemoryPressureError, CCQuotaExhaustedError, CCRateLimitError
 from genesis.cc.session_config import _USER_SCOPED_MCP_WILDCARDS
 from genesis.cc.types import (
     CCInvocation,
@@ -47,6 +48,7 @@ from genesis.cc.types import (
     origin_delivery_supported,
 )
 from genesis.observability.session_context import set_session_id as _set_obs_session
+from genesis.util.atomic import atomic_write_text
 from genesis.util.inflight import close_unit, open_unit, within
 from genesis.util.proc_kill import ProcessCleanupUncertain
 from genesis.util.tasks import tracked_task
@@ -82,6 +84,20 @@ _NO_RESULT_NOTICE = (
 _TG_MSG_CAP = 3500
 
 
+# metadata.output_text keeps this many characters of a session's result.
+_STORED_OUTPUT_CAP = 20000
+# Appended to a resent result that hit that cap with no full-result file left:
+# the rest of the text is gone, and the file must not pass for the whole.
+_EXCERPT_NOTICE = (
+    "\n\n(Stored copy ends here: a restart cut off this result's first send, "
+    f"and only its first {_STORED_OUTPUT_CAP:,} characters were kept.)"
+)
+
+
+def _result_artifact_path(session_id: str) -> Path:
+    return Path.home() / ".genesis" / "output" / f"bg-session-{session_id}.md"
+
+
 def _write_result_artifact(session_id: str, raw: str) -> str | None:
     """Write a background session's full result to ``~/.genesis/output`` so an
     oversized outcome can be delivered as a head + file pointer instead of a
@@ -89,10 +105,17 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
     (delivery still proceeds with just the truncated head).
     """
     try:
-        out_dir = Path.home() / ".genesis" / "output"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"bg-session-{session_id}.md"
-        path.write_text(raw, encoding="utf-8")
+        path = _result_artifact_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A resend after a restart rebuilds from the stored (20,000-character)
+        # output; the file an earlier send wrote holds the full text, so keep it.
+        # Text under the cap is the whole result, so it replaces any file (one
+        # an older, non-atomic writer may have cut off). Written atomically: a
+        # file at this path is always a complete result.
+        with contextlib.suppress(FileExistsError):
+            atomic_write_text(
+                path, raw, encoding="utf-8", overwrite=len(raw) < _STORED_OUTPUT_CAP
+            )
         return str(path)
     except Exception:
         logger.error(
@@ -161,6 +184,15 @@ _NO_OPEN_QUESTION_AUTHORITY = [
     "mcp__genesis-health__open_question_block",
 ]
 
+# Edge transcript text (#4856) is private to the owner, so it is reachable only
+# where the owner is the conversation party. Every background profile can
+# read outside content or send outward (read-only `observe` keeps the web
+# tools), so a session holding the text could be steered into relaying it.
+# Same three layers as open-question authority: in _UNIVERSAL_DISALLOW, never
+# re-enabled by a tool_exception, and refused server-side for any dispatched,
+# unsupervised caller by guard_human_gate in the tool itself.
+_NO_EDGE_TRANSCRIPTS = ["mcp__genesis-health__edge_transcripts"]
+
 _UNIVERSAL_DISALLOW = [
     "Bash",
     "Edit",
@@ -204,6 +236,8 @@ _UNIVERSAL_DISALLOW = [
     # owner's call. Universal for the same reason as the gate above: an
     # install-local overlay profile built from universal_disallow inherits it.
     *_NO_OPEN_QUESTION_AUTHORITY,
+    # ── Owner-private edge transcripts ────────────────────────────
+    *_NO_EDGE_TRANSCRIPTS,
     # ── User-scoped MCP servers (defense-in-depth) ────────────────
     # strict_mcp_config (CCInvocation default True) already drops these by making
     # --mcp-config authoritative; deny them by name too so a site that opts out of
@@ -325,6 +359,7 @@ _NO_OUTREACH_QUEUE_CONTROL = [
 _NO_PROVISIONING = [
     "mcp__genesis-outreach__provision_grow",
     "mcp__genesis-outreach__provision_vzdump",
+    "mcp__genesis-outreach__provision_disk_io_limits",
 ]
 
 # Cold-marketing tools. marketing_send resolves its recipient in-code from the
@@ -887,8 +922,31 @@ class DirectSessionRequest:
     origin_session_id: str | None = None
     # Server-owned prepared receipt mode, never reconstructed from queue payloads.
     managed: bool = False
+    contained_peer: bool = False
+    # Answers a same-owner peer holding owner_relay: the browser tools refuse
+    # purchase-like controls. Managed and same-owner only.
+    owner_relay: bool = False
+    # The relaying peer's id (peers.registry.identifier), shown on the purchase
+    # tap. Only with owner_relay.
+    relay_peer: str | None = None
 
     def __post_init__(self) -> None:
+        if type(self.owner_relay) is not bool or self.owner_relay and (
+            not self.managed or self.contained_peer
+        ):
+            raise ValueError("Invalid owner relay request")
+        if self.relay_peer is not None:
+            from genesis.peers.registry import identifier
+
+            if not self.owner_relay:
+                raise ValueError("Invalid owner relay request")
+            identifier(self.relay_peer)
+        if type(self.contained_peer) is not bool or self.contained_peer and (
+            not self.managed or self.profile != "observe" or self.skills
+            or self.planning_instruction or not isinstance(self.system_prompt, str)
+            or not self.system_prompt.strip()
+        ):
+            raise ValueError("Invalid contained peer request")
         if self.managed and (
             self.profile not in {"observe", "interact"}
             or self.tool_exceptions
@@ -1015,10 +1073,14 @@ class DirectSessionRunner:
         # and drains them before cancelling sessions, while the DB is open.
         self._admissions: set[asyncio.Task] = set()
         # Peer identity work shares this runner-wide budget across HTTP services.
-        self._peer_admissions: dict[str, tuple[str, str, asyncio.Task]] = {}
+        # receipt id -> (peer_id, trust mode:digest, admission task, inReplyTo or None)
+        self._peer_admissions: dict[str, tuple[str, str, asyncio.Task, str | None]] = {}
         self._closing = False
         # Managed sessions whose runner slot is held through finalization.
         self._managed_slots: set[str] = set()
+        # Managed runs whose child process spawned, kept in memory so a failed
+        # execution_started write cannot hide a launch from _finalize.
+        self._spawned_sessions: set[str] = set()
         self._protected_paths: object | None = None
         self._auditor: object | None = None
 
@@ -1099,8 +1161,12 @@ class DirectSessionRunner:
                         exc_info=True,
                     )
 
-    async def spawn(self, request: DirectSessionRequest) -> str:
-        """Fire-and-forget. Managed requests must adopt an atomic receipt."""
+    async def spawn(self, request: DirectSessionRequest, *, queue_id: str | None = None) -> str:
+        """Fire-and-forget. Managed requests must adopt an atomic receipt.
+
+        *queue_id* (a direct-session queue claim) is written on the session row
+        before the run starts, so a restart cannot lose which claim it serves.
+        """
         if request.managed:
             raise ValueError("Managed requests require a prepared receipt")
         await self._check_background(request)
@@ -1118,6 +1184,7 @@ class DirectSessionRunner:
             # skill-evolution effectiveness analyzer has usage signal.
             # (Same resolution used for prompt injection in _build_invocation.)
             skill_tags=_resolve_skills(request),
+            **({"queue_id": queue_id} if queue_id else {}),
         )
         session_id = session["id"]
 
@@ -1144,6 +1211,11 @@ class DirectSessionRunner:
 
     def is_active(self, session_id: str) -> bool:
         return session_id in self._active
+
+    def active_session_ids(self) -> frozenset[str]:
+        """Sessions this process has spawned and not yet finished: waiting for
+        a slot, running, or delivering. Empty after a restart."""
+        return frozenset(self._active)
 
     def register_admission(self, task: asyncio.Task) -> None:
         """Track a task that may adopt a receipt; refused once shutdown began."""
@@ -1308,12 +1380,18 @@ class DirectSessionRunner:
 
     def release_managed_slot(self, session_id: str) -> None:
         """Free the slot a managed run took, once its receipt is persisted."""
+        self._spawned_sessions.discard(session_id)
         if session_id in self._managed_slots:
             self._managed_slots.discard(session_id)
             self._semaphore.release()
 
     async def _invoke_in_slot(self, request, session_id, on_event) -> CCOutput:
-        invocation = self._build_invocation(request, session_id)
+        if request.contained_peer:
+            from genesis.cc.peer_segment import native_invocation
+
+            invocation = await native_invocation(self._session_manager.db, request, session_id)
+        else:
+            invocation = self._build_invocation(request, session_id)
         if request.managed:
             invocation = replace(
                 invocation,
@@ -1384,6 +1462,9 @@ class DirectSessionRunner:
         # telemetry's preview is an unscrubbed 200-char cut, not this record.
         inventory: list[dict] = []
         start = time.monotonic()
+        # Set once complete() has recorded the run's result: a cancel after it
+        # (a restart during delivery) must not rewrite that record.
+        completed = False
 
         async def on_event(event: StreamEvent) -> None:
             nonlocal inventory
@@ -1509,6 +1590,7 @@ class DirectSessionRunner:
                 outcome=result.outcome,
                 outcome_reason=result.outcome_reason,
             )
+            completed = True
 
             # RESULT-mode: deliver the finished outcome back to the origin
             # conversation. Best-effort (own try/except) — never fails the run.
@@ -1549,6 +1631,23 @@ class DirectSessionRunner:
             # normally complete; a closed DB is caught and logged, while a
             # genuinely re-delivered second cancel propagates immediately
             # (skipping the log — same terminal task state either way).
+            if completed or await self._stored_completed(session_id):
+                # The run finished and its result is stored: keep it 'completed'.
+                # complete() writes the status before its own later awaits (cost
+                # writes, end hooks), so a cancel there is read from the row.
+                # Rewriting it 'failed' would hide that, so a rate-limit park it
+                # was closing would be reclaimed and its work sent again;
+                # close_delivered_resuming closes that park on the next tick.
+                logger.warning(
+                    "Direct session %s cancelled after it completed; its result stands",
+                    session_id[:8],
+                )
+                if not completed:
+                    # Read from the row, which may have been unreadable: a resumed
+                    # run still records the calls it made, so a later retry checks
+                    # before repeating them (own statement; it never raises).
+                    await self._record_resumed_calls(request, inventory)
+                raise
             elapsed = time.monotonic() - start
             cancel_result = DirectSessionResult(
                 session_id=session_id,
@@ -1646,6 +1745,15 @@ class DirectSessionRunner:
             # Not in _finalize_failure: the rate-limit path above reuses it
             # after park_direct_session already recorded these calls.
             await self._record_resumed_calls(request, inventory)
+            if isinstance(exc, CCMemoryPressureError):
+                # An existing resume claim must not become replayable when
+                # stale-claim recovery runs. Preserve its inventory first.
+                from genesis.db.crud import cc_rate_limit_parks as parks
+
+                db = getattr(self._rt, "_db", None)
+                park_id = rate_limit_park.parse_park_id(request.caller_context)
+                if db is not None and park_id is not None:
+                    await parks.mark_terminal(db, park_id, "cancelled")
             await self._finalize_failure(session_id, request, exc, telemetry, start)
 
         finally:
@@ -2037,7 +2145,14 @@ class DirectSessionRunner:
             # And for answering the owner's open questions: resolve/unblock is
             # owner authority on every profile, so no exception re-grants it.
             exceptions -= set(_NO_OPEN_QUESTION_AUTHORITY)
+            # And for owner-private edge transcripts (#4856): no profile reaches
+            # them, so no exception may re-grant them either.
+            exceptions -= set(_NO_EDGE_TRANSCRIPTS)
             disallowed = [t for t in disallowed if t not in exceptions]
+        # An install-local overlay profile may be registered without
+        # _UNIVERSAL_DISALLOW, so the edge transcript deny is added here whatever
+        # the profile lists; the tool's own server-side refusal still backs it.
+        disallowed += [t for t in _NO_EDGE_TRANSCRIPTS if t not in disallowed]
 
         # Give background sessions access to Genesis MCP servers. Profile
         # determines which servers (see module-level _PROFILE_TO_MCP, which
@@ -2131,6 +2246,14 @@ class DirectSessionRunner:
             bash_allowlist=_PROFILE_BASH_ALLOWLIST.get(request.profile, ()),
             roster_eligible=roster_eligible,
             caller_tag=f"direct_session.{request.profile}",
+            # Read by the browser tools through caller_context; stdio MCP
+            # servers inherit the session's environment.
+            env_overrides=(
+                {OWNER_RELAY_ENV: "1"}
+                | ({RELAY_PEER_ENV: request.relay_peer} if request.relay_peer else {})
+                if request.owner_relay
+                else None
+            ),
             **routing,
         )
 
@@ -2173,7 +2296,7 @@ class DirectSessionRunner:
         # dot of ~/.genesis) as '-', so use cc_project_key — a bare
         # .replace("/", "-") leaves the dot and yields a wrong path.
         transcript_path = ""
-        if result.cc_session_id:
+        if result.cc_session_id and not request.contained_peer:
             project_key = cc_project_key(background_session_dir())
             transcript_path = str(
                 Path.home() / ".claude" / "projects" / project_key / f"{result.cc_session_id}.jsonl"
@@ -2184,7 +2307,7 @@ class DirectSessionRunner:
                 "profile": request.profile,
                 "caller_context": request.caller_context,
                 "origin_caller_context": request.origin_caller_context,
-                "output_text": result.output_text[:20000],
+                "output_text": result.output_text[:_STORED_OUTPUT_CAP],
                 "tools_summary": tool_counts,
                 "cc_session_id": result.cc_session_id,
                 "transcript_path": transcript_path,
@@ -2350,6 +2473,55 @@ class DirectSessionRunner:
                 return num, None
         return None, None
 
+    async def _stored_completed(self, session_id: str) -> bool:
+        """Is this session already recorded 'completed'? An unreadable status
+        counts as completed: the cancel cleanup that a False answer allows
+        overwrites the stored result, and one that is in fact still running is
+        swept by the stale-session reaper instead."""
+        db = getattr(self._rt, "_db", None)
+        if db is None:
+            return False
+        from genesis.db.crud import cc_sessions
+
+        try:
+            row = await cc_sessions.get_by_id(db, session_id)
+        except Exception:
+            logger.warning(
+                "Could not read status of %s; leaving its row as stored",
+                session_id[:8],
+                exc_info=True,
+            )
+            return True
+        return bool(row and row.get("status") == "completed")
+
+    async def redeliver_result(
+        self, request: DirectSessionRequest, session_id: str, row: dict,
+    ) -> None:
+        """Send a completed session's stored result to its origin again.
+
+        For a send a restart cut off: *row* is the session's cc_sessions row
+        (metadata, outcome, outcome_reason), as recorded when it completed.
+        """
+        meta: dict = {}
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            loaded = json.loads(row.get("metadata") or "{}")
+            if isinstance(loaded, dict):
+                meta = loaded
+        outcome = row.get("outcome")
+        text = str(meta.get("output_text") or "")
+        if len(text) >= _STORED_OUTPUT_CAP and not _result_artifact_path(session_id).exists():
+            text += _EXCERPT_NOTICE
+        result = DirectSessionResult(
+            session_id=session_id,
+            success=not meta.get("error"),
+            output_text=text,
+            error=meta.get("error"),
+            partial=outcome == "partial",
+            outcome=outcome,
+            outcome_reason=row.get("outcome_reason"),
+        )
+        await self._deliver_result_to_origin(request, result)
+
     async def _deliver_result_to_origin(
         self,
         request: DirectSessionRequest,
@@ -2430,7 +2602,8 @@ class DirectSessionRunner:
                 if "&" in head[-6:]:
                     head = head.rsplit("&", 1)[0]
                 pointer = html_mod.escape(str(path)) if path else "(disk write failed)"
-                text = header + head + f"\n\n… (truncated) — full result saved to {pointer}"
+                saved = "stored excerpt" if _EXCERPT_NOTICE in raw else "full result"
+                text = header + head + f"\n\n… (truncated) — {saved} saved to {pointer}"
 
             if not chat_id:
                 # Origin unaddressable (non-telegram, or a chat we don't persist):

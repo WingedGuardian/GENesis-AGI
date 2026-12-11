@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from genesis.infra_profile.collectors.host import HOST_SECTIONS, collect_host
+from genesis.infra_profile.collectors.host import ALL_HOST_SECTIONS, collect_host
 from genesis.infra_profile.collectors.qdrant_facts import collect_qdrant
 from genesis.infra_profile.types import PLANE_HOST, STATUS_ERROR
 
@@ -28,7 +28,7 @@ async def test_host_plane_without_guardian():
     available, reason, sections = await collect_host(None)
     assert available is False
     assert "no guardian" in reason
-    assert [s.name for s in sections] == list(HOST_SECTIONS)
+    assert [s.name for s in sections] == list(ALL_HOST_SECTIONS)
     assert all(s.status == "unavailable" and s.plane == PLANE_HOST for s in sections)
 
 
@@ -38,4 +38,4 @@ async def test_host_plane_with_incompatible_remote_degrades():
     available, reason, sections = await collect_host(object())
     assert available is False
     assert "host-profile call failed" in reason
-    assert len(sections) == len(HOST_SECTIONS)
+    assert len(sections) == len(ALL_HOST_SECTIONS)

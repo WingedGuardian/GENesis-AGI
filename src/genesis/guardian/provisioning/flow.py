@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape as html_escape
@@ -41,21 +42,32 @@ from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
 from genesis.guardian.alert.telegram import CONFLICT_SENTINEL, TelegramAlertChannel
 from genesis.guardian.config import GuardianConfig
+from genesis.guardian.provisioning import disk_limits
 from genesis.guardian.provisioning.base import ProvisioningAdapter
 from genesis.guardian.provisioning.expand import expand_storage
 from genesis.guardian.provisioning.gate import (
     DueDiligenceReport,
     evaluate_disk_grow,
+    evaluate_disk_limits,
     evaluate_memory_grow,
     evaluate_vzdump,
 )
-from genesis.guardian.provisioning.ledger import ProvisioningLedger
+from genesis.guardian.provisioning.ledger import LedgerUnavailable, ProvisioningLedger
 
 logger = logging.getLogger(__name__)
 
 _CONFLICT_BACKOFF_S = 5
 _CONFLICT_ALERT_THRESHOLD = 3
 _APPROVE_DENY = frozenset({"APPROVE", "DENY"})
+
+
+async def _ledger_refusal(dispatcher: AlertDispatcher, reason: str) -> dict:
+    await dispatcher.send(Alert(
+        severity=AlertSeverity.CRITICAL,
+        title="Provisioning ledger unavailable",
+        body=reason,
+    ))
+    return {"ok": False, "stage": "ledger_unavailable", "error": reason}
 
 
 @dataclass
@@ -103,7 +115,8 @@ def _proposal_html(request: ProvisionRequest, report: DueDiligenceReport) -> str
     origin = f"Origin: {html_escape(request.origin)}"
     checks = "\n".join(html_escape(line) for line in report.as_lines())
     footer = (
-        "\nReply <b>APPROVE</b> to execute or <b>DENY</b> to cancel.\n"
+        "\n<b>Tap Approve</b> to execute or <b>Deny</b> to cancel "
+        "(or reply APPROVE or DENY).\n"
         "⚠️ This grow is irreversible. One attempt, no auto-retry."
     )
     return f"{header}\n{action}\n{origin}\n\nDue diligence:\n{checks}\n{footer}"
@@ -115,7 +128,8 @@ async def _wait_for_provision_reply(
     gate_msg_id: int,
     timeout_s: int,
 ) -> str | None:
-    """Bounded wait for APPROVE/DENY. Returns the keyword, or None on timeout.
+    """Bounded wait for an Approve/Deny tap (or typed reply). Returns the
+    keyword, or None on timeout.
 
     Guardian-only (Genesis-DOWN) path. A getUpdates 409 here means the main
     Genesis bot started polling again mid-approval — i.e. Genesis RECOVERED and
@@ -139,7 +153,7 @@ async def _wait_for_provision_reply(
                     body=(
                         "The main Genesis bot is polling again, so Genesis has "
                         "recovered and now owns approval. Re-initiate the grow "
-                        "from Genesis (it can read your reply); Guardian stands "
+                        "from Genesis (it can read your answer); Guardian stands "
                         "down on this one."
                     ),
                 ))
@@ -178,10 +192,13 @@ async def execute_provisioning_action(
     """
     # 1. Fresh re-check (capacity + backup + rate cap) — no mutation on failure.
     cap = await adapter.get_capacity()
-    report = _evaluate(
-        request, cap, config, ledger.actions_in_window(action_prefix="grow_"),
-        await adapter.newest_backup_age_days(),
-    )
+    backup_age = await adapter.newest_backup_age_days()
+    try:
+        grow_count = ledger.actions_in_window(action_prefix="grow_")
+        pending = ledger.latest_unverified_disk(request.disk) if request.kind == "disk" else None
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = _evaluate(request, cap, config, grow_count, backup_age)
     if not report.passed:
         await dispatcher.send(Alert(
             severity=AlertSeverity.WARNING,
@@ -200,10 +217,10 @@ async def execute_provisioning_action(
     # (Memory grows are absolute + grow-only, so they need no such guard.)
     if request.kind == "disk":
         current = cap.disks.get(request.disk)
-        pending = ledger.latest_unverified_disk(request.disk)
         target = pending.get("target_bytes") if pending else None
-        if target and current is not None and current >= target:
-            ledger.mark_latest_disk_verified(request.disk)
+        if pending and target and current is not None and current >= target:
+            if not ledger.mark_latest_disk_verified(request.disk, expected=pending):
+                return await _ledger_refusal(dispatcher, "Could not record the prior disk grow result.")
             await dispatcher.send(Alert(
                 severity=AlertSeverity.INFO,
                 title=f"Prior disk grow already landed: {request.disk}",
@@ -216,10 +233,13 @@ async def execute_provisioning_action(
 
     # 2. Execute once + ledger (even if unverified — it may have landed).
     result = await _execute(request, adapter)
-    ledger.record_action(
+    if not ledger.record_action(
         result.action, result.requested, result.ok, result.verified,
         target_bytes=result.target_bytes,
-    )
+    ):
+        return await _ledger_refusal(
+            dispatcher, "Could not record the grow result. Check the provider before retrying.",
+        )
 
     expand_result = None
     if request.kind == "disk" and request.absorb_after and result.ok and result.verified:
@@ -265,6 +285,128 @@ async def execute_provisioning_action(
     }
 
 
+def _limits_text(limits: dict[str, str] | None) -> str:
+    if limits is None:
+        return "unknown"
+    return ", ".join(f"{k}={v}" for k, v in sorted(limits.items())) or "none"
+
+
+async def execute_disk_limits_action(
+    config: GuardianConfig,
+    disk: str,
+    request_text: str,
+    adapter: ProvisioningAdapter,
+    dispatcher: AlertDispatcher,
+    ledger: ProvisioningLedger,
+) -> dict:
+    """Set one disk's IO limits, ALREADY APPROVED (#5161, spec A A2). No gate here.
+
+    The execute-only core for the host verb: a fresh capacity read and gate
+    (state may have moved since approval; it also enforces the weekly cap),
+    then one adapter call. Its ``before_put`` callback writes the ledger row
+    just before the PUT, with a fresh id and ``outcome="unverified"``, and
+    raises when that write fails, so nothing is sent unledgered (AM-13). The
+    outcome is then marked on that row by id. Never retries.
+
+    Callers MUST have obtained a fresh APPROVE before invoking this.
+    """
+    requested = f"{disk} {request_text}"
+    cap = await adapter.get_capacity()
+    try:
+        limits_count = ledger.actions_in_window(action_prefix="set_disk_limits")
+    except LedgerUnavailable as exc:
+        return {
+            **await _ledger_refusal(dispatcher, str(exc)),
+            "action": "set_disk_limits", "outcome": "refused", "disk": disk,
+            "requested": request_text,
+        }
+    report = evaluate_disk_limits(
+        cap, config.provisioning, disk, request_text,
+        limits_count,
+    )
+    if not report.passed:
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING,
+            title=f"Disk limits not set: {requested}",
+            body="Due-diligence re-check failed at execute time:\n"
+                 + "\n".join(report.as_lines()),
+        ))
+        return {"ok": False, "action": "set_disk_limits", "outcome": "refused",
+                "stage": "recheck_failed", "disk": disk, "requested": request_text,
+                "checks": report.as_lines(), "failed_checks": report.failed_names()}
+
+    row_id = uuid.uuid4().hex
+
+    def ledger_intent(_req: dict[str, str]) -> None:
+        if not ledger.record_action(
+            "set_disk_limits", requested, ok=False, verified=False,
+            outcome="unverified", row_id=row_id,
+        ):
+            raise RuntimeError("the provisioning ledger row could not be written")
+
+    result = await adapter.set_vm_disk_limits(
+        disk, disk_limits.parse_request(request_text), ledger_intent,
+    )
+    marked = True
+    if result.attempted:
+        marked = ledger.mark_limits_result(row_id, result.outcome)
+        if not marked:
+            return {
+                **await _ledger_refusal(
+                    dispatcher, f"Could not record the outcome of disk limits operation {row_id}.",
+                ),
+                "action": "set_disk_limits", "outcome": result.outcome, "disk": disk,
+                "requested": request_text, "ledger_marked": False,
+                "before": result.before, "after": result.after,
+            }
+
+    before, after = _limits_text(result.before), _limits_text(result.after)
+    if result.outcome == "applied":
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.INFO,
+            title=f"Disk limits applied: {disk}",
+            body=f"{before} → {after}. In force now.",
+        ))
+    elif result.outcome == "pending":
+        # A pending change after an error means Proxmox tried to apply it and
+        # failed; the next VM start applies it again (spec A AM-10).
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING if result.error else AlertSeverity.INFO,
+            title=f"Disk limits pending: {disk}",
+            body=f"{request_text} takes effect at the next VM restart "
+                 f"(in force now: {before})."
+                 + (f"\nProxmox could not apply it live: {result.error}" if result.error else ""),
+        ))
+    elif result.outcome == "refused":
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.WARNING,
+            title=f"Disk limits not set: {requested}",
+            body=f"Refused before anything was sent: {result.error or 'unknown'}",
+        ))
+    else:
+        await dispatcher.send(Alert(
+            severity=AlertSeverity.CRITICAL,
+            title=f"Disk limits {result.outcome.upper()}: {requested}",
+            body=f"{result.error or 'unknown'}\n"
+                 + ("Proxmox applied nothing." if result.outcome == "failed"
+                    else "The change may have landed; check the disk's Bandwidth tab.")
+                 + "\nNo auto-retry.",
+        ))
+
+    return {
+        "ok": result.outcome in ("applied", "pending"),
+        "action": "set_disk_limits",
+        "outcome": result.outcome,
+        "stage": "executed" if result.attempted else "refused",
+        "disk": disk,
+        "requested": request_text,
+        "before": result.before,
+        "after": result.after,
+        "error": result.error,
+        "ledger_marked": marked,
+    }
+
+
 async def run_provisioning_flow(
     config: GuardianConfig,
     request: ProvisionRequest,
@@ -284,10 +426,11 @@ async def run_provisioning_flow(
     # 1-2. Capacity + due-diligence gate — fail ⇒ refuse + alert, NEVER propose.
     cap = await adapter.get_capacity()
     backup_age = await adapter.newest_backup_age_days()
-    report = _evaluate(
-        request, cap, config,
-        ledger.actions_in_window(action_prefix="grow_"), backup_age,
-    )
+    try:
+        grow_count = ledger.actions_in_window(action_prefix="grow_")
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = _evaluate(request, cap, config, grow_count, backup_age)
 
     if not report.passed:
         body = "Due-diligence gate failed:\n" + "\n".join(report.as_lines())
@@ -321,11 +464,14 @@ async def run_provisioning_flow(
         return {"ok": False, "stage": "no_channel", "requested": report.requested}
 
     # 4. Propose + block for approval (getUpdates).
-    msg_id = await channel.send_text(_proposal_html(request, report))
+    msg_id = await channel.send_gate(_proposal_html(request, report))
     if not msg_id:
         return {"ok": False, "stage": "no_channel", "requested": report.requested,
                 "error": "failed to send proposal"}
-    kw = await _wait_for_provision_reply(channel, dispatcher, msg_id, pc.approval_timeout_s)
+    try:
+        kw = await _wait_for_provision_reply(channel, dispatcher, msg_id, pc.approval_timeout_s)
+    finally:
+        await channel.close_gate(msg_id)  # no buttons left once nothing reads them
     if kw != "APPROVE":
         stage = "denied" if kw == "DENY" else "timeout"
         await dispatcher.send(Alert(
@@ -406,11 +552,12 @@ async def execute_vzdump_start(
     :func:`verify_vzdump_step`, driven on the caller's cadence.
     """
     cap = await adapter.get_capacity()
-    report = evaluate_vzdump(
-        cap, config.provisioning,
-        ledger.actions_in_window(action_prefix="vzdump"),
-        in_flight_upid=_vzdump_in_flight_upid(config, ledger),
-    )
+    try:
+        backup_count = ledger.actions_in_window(action_prefix="vzdump")
+        in_flight_upid = _vzdump_in_flight_upid(config, ledger)
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = evaluate_vzdump(cap, config.provisioning, backup_count, in_flight_upid=in_flight_upid)
     if not report.passed:
         await dispatcher.send(Alert(
             severity=AlertSeverity.WARNING,
@@ -423,12 +570,16 @@ async def execute_vzdump_start(
                 "failed_checks": report.failed_names()}
 
     res = await adapter.vzdump_start()
-    if res.attempted:
-        # B1: ledger at start, even on a failed launch (conservative — the
-        # hypervisor may have begun work). A upid-less failure never latches.
-        ledger.record_action(
-            "vzdump", res.requested, ok=res.ok, verified=False, upid=res.upid,
-        )
+    # A failed launch can still have begun work. Record any attempted POST.
+    if res.attempted and not ledger.record_action(
+        "vzdump", res.requested, ok=res.ok, verified=False, upid=res.upid,
+    ):
+        return {
+            **await _ledger_refusal(
+                dispatcher, "Could not record the backup start. Check the provider before retrying.",
+            ),
+            "upid": res.upid,
+        }
     if not res.ok:
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
@@ -462,7 +613,10 @@ async def verify_vzdump_step(
     the backup itself.
     """
     if not upid:
-        entry = ledger.latest_backup()
+        try:
+            entry = ledger.latest_backup()
+        except LedgerUnavailable as exc:
+            return await _ledger_refusal(dispatcher, str(exc))
         if not entry or entry.get("verified") or not entry.get("upid"):
             return {"ok": False, "stage": "no_backup_in_flight",
                     "error": "no unverified backup with a task handle in the ledger"}
@@ -470,8 +624,15 @@ async def verify_vzdump_step(
 
     status = await adapter.vzdump_status(upid)
 
+    if status.state in ("verified", "failed") and not ledger.mark_latest_backup_verified(
+        upid, ok=status.state == "verified",
+    ):
+        return {
+            **await _ledger_refusal(dispatcher, "Could not record the backup task result."),
+            "upid": upid,
+        }
+
     if status.state == "verified":
-        ledger.mark_latest_backup_verified(upid, ok=True)
         prune_ok, prune_detail = await adapter.prune_backups()
         await dispatcher.send(Alert(
             severity=AlertSeverity.INFO,
@@ -488,7 +649,6 @@ async def verify_vzdump_step(
                 "prune_ok": prune_ok, "prune": prune_detail}
 
     if status.state == "failed":
-        ledger.mark_latest_backup_verified(upid, ok=False)
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
             title="Backup task FAILED",

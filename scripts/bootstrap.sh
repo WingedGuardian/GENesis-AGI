@@ -547,6 +547,15 @@ if [ -z "${GENESIS_BOOTSTRAP_ALLOW_LIVE:-}" ]; then
     fi
 fi
 
+# BEGIN live-repair-kit (#3492 D2; extracted by tests/test_scripts/test_live_repair_kit.py)
+# The live-move repair kit, installed outside the checkout it may have to repair,
+# from HEAD's blobs (never the working tree). After crash recovery, which refuses
+# on a half-written tree (the old kit then stays, the version that wrote the
+# state), and after the units check, which promises no change when it refuses.
+python3 -I -S "$SCRIPT_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME" \
+    || echo "  WARNING: the live-move repair kit was not installed; the installed one, if any, is kept."
+# END live-repair-kit
+
 # --- Prerequisites ---
 echo "--- Checking and installing prerequisites ---"
 
@@ -722,14 +731,13 @@ for tool in unzip htop tmux tree; do
     fi
 done
 
-# Git identity (required for commits on fresh installs)
-if ! git -C "$GENESIS_ROOT" config user.name &>/dev/null; then
-    git -C "$GENESIS_ROOT" config user.name "Genesis"
-    git -C "$GENESIS_ROOT" config user.email "genesis@$(hostname)"
-    echo "  Git identity set to Genesis <genesis@$(hostname)>"
-else
-    echo "  Git identity: $(git -C "$GENESIS_ROOT" config user.name) <$(git -C "$GENESIS_ROOT" config user.email)>"
-fi
+# Git identity (required for commits on fresh installs). The signed-in GitHub
+# account's noreply address when gh has one, so a squash merge gets no
+# Co-authored-by trailer and no machine name reaches a public commit. A name or
+# email already set is kept; only the missing one is filled in.
+# shellcheck source=scripts/lib/git_identity.sh
+. "$SCRIPT_DIR/lib/git_identity.sh"
+genesis_ensure_git_identity "$GENESIS_ROOT"
 
 # Node.js >= 22 (required by the pinned Claude Code release), raised to the
 # pinned GitNexus engine range (^22.18.0 || >=24.11.0) so an install does not
@@ -1102,6 +1110,8 @@ install_browser_extra "$GENESIS_ROOT" "$VENV_DIR" \
 echo "  Syncing test and payments packages..."
 install_runtime_extras "$GENESIS_ROOT" "$VENV_DIR" \
     || echo "  WARNING: test/payments packages incomplete (non-fatal; see above)"
+install_transcript_analytics_extra "$GENESIS_ROOT" "$VENV_DIR" \
+    || echo "  WARNING: optional transcript analytics packages could not be installed"
 echo
 
 # --- Skill-security trusted baseline ---
@@ -1136,11 +1146,14 @@ echo
 
 # --- Secrets ---
 echo "--- Checking secrets ---"
-SECRETS_FILE="$GENESIS_ROOT/secrets.env"
+# shellcheck source=lib/secrets_path.sh
+. "$SCRIPT_DIR/lib/secrets_path.sh"
+SECRETS_FILE="$(genesis_secrets_path "$GENESIS_ROOT")"
 if [[ -f "$SECRETS_FILE" ]]; then
     echo "  secrets.env exists"
 else
     if [[ -f "$GENESIS_ROOT/secrets.env.example" ]]; then
+        mkdir -p -m 0700 "$(dirname "$SECRETS_FILE")"
         cp "$GENESIS_ROOT/secrets.env.example" "$SECRETS_FILE"
         chmod 600 "$SECRETS_FILE"
         echo "  Copied secrets.env.example -> secrets.env"
@@ -1395,12 +1408,39 @@ _bootstrap_etc_failed() {
 # --- Journal size cap ---
 echo "--- Capping systemd journal size ---"
 JOURNALD_DROP_IN="/etc/systemd/journald.conf.d/genesis-size-cap.conf"
-genesis_etc_put "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' "" dropin
+# The cap is 2% of the filesystem that holds the journal, rounded down to a
+# multiple of 64 MiB, then held between 200 and 1024 MiB. MEASURED (#5284): a busy
+# install writes about 130 MB of journal a day, so 200 MB held only ~35 hours.
+# 2% reaches ~72 hours from a ~22 GiB filesystem up; smaller disks keep the 200
+# floor (owner ruling), and 1024 bounds the largest. The 64 step keeps small size
+# drift from rewriting the drop-in on every run.
+_journal_size=""
+for _journal_path in /var/log/journal /var/log; do
+    _journal_size=$(df --output=size -B1 "$_journal_path" 2>/dev/null | tail -n 1) || _journal_size=""
+    _journal_size=${_journal_size//[[:space:]]/}
+    [[ "$_journal_size" =~ ^[0-9]+$ ]] && break
+    _journal_size=""
+done
+if [ -n "$_journal_size" ]; then
+    # shellcheck disable=SC2017  # deliberate order: whole MiB, then 2%, then floor to the 64 step
+    JOURNAL_CAP_MB=$(( 10#$_journal_size / 1048576 * 2 / 100 / 64 * 64 ))  # 10#: never octal
+    if [ "$JOURNAL_CAP_MB" -lt 200 ]; then JOURNAL_CAP_MB=200; fi
+    if [ "$JOURNAL_CAP_MB" -gt 1024 ]; then JOURNAL_CAP_MB=1024; fi
+else
+    JOURNAL_CAP_MB=200
+    echo "  Note: could not read the journal filesystem size; using the 200MB floor"
+fi
+JOURNALD_CONTENT=$'[Journal]\nSystemMaxUse='"${JOURNAL_CAP_MB}M"
+# A drop-in still holding the earlier, unstamped 200M content is Genesis's own,
+# not a hand edit (genesis_etc_migrate, lib/managed_etc.sh).
+genesis_etc_migrate "$JOURNALD_DROP_IN" $'[Journal]\nSystemMaxUse=200M' \
+    || _bootstrap_etc_failed "$JOURNALD_DROP_IN"
+genesis_etc_put "$JOURNALD_DROP_IN" "$JOURNALD_CONTENT" "" dropin
 case "$GENESIS_ETC_RESULT" in
     written|taken)
         sudo systemctl restart systemd-journald 2>/dev/null || true
-        echo "  Journal capped at 200MB (~7 days rolling)" ;;
-    unchanged|migrated) echo "  Journal cap already set (200MB)" ;;
+        echo "  Journal capped at ${JOURNAL_CAP_MB}MB" ;;
+    unchanged|migrated) echo "  Journal cap already set (${JOURNAL_CAP_MB}MB)" ;;
     failed|uninspected) _bootstrap_etc_failed "$JOURNALD_DROP_IN" ;;
     *) ;;  # kept: genesis_etc_put said why
 esac
@@ -1720,10 +1760,12 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
                 echo "           the engine will not start until bootstrap verifies the graph engine."
             elif [[ "${FALKORDB_KEEP_REASON:-}" == "active" ]]; then
                 echo "  Kept: $svc_name (the running graph engine stays on its current module;"
-                echo "        switch with GENESIS_FALKORDB_SWITCH=1 scripts/bootstrap.sh, then restart the unit)"
+                echo "        switch with GENESIS_FALKORDB_SWITCH=1 scripts/update.sh --take-template $svc_name,"
+                echo "        then systemctl --user restart genesis-falkordb)"
             elif [[ "${FALKORDB_KEEP_REASON:-}" == "state_unknown" ]]; then
                 echo "  Kept: $svc_name (could not ask the user manager whether the graph engine is running,"
-                echo "        so it is not moved onto new binaries; switch with GENESIS_FALKORDB_SWITCH=1 scripts/bootstrap.sh)"
+                echo "        so it is not moved onto new binaries; switch with"
+                echo "        GENESIS_FALKORDB_SWITCH=1 scripts/update.sh --take-template $svc_name)"
             else
                 echo "  Kept: $svc_name (graph engine not verified this run; unit not re-rendered)"
             fi
@@ -1739,6 +1781,7 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         _home_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$HOME")")
         _repo_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$GENESIS_ROOT")")
         _venv_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$GENESIS_ROOT/.venv")")
+        _ccbin_exec_esc=$(_sed_repl_esc "$(_systemd_exec_esc "$CC_BIN_DIR")")
         _home_esc=$(_sed_repl_esc "$HOME")
         _venv_esc=$(_sed_repl_esc "$GENESIS_ROOT/.venv")
         _repo_esc=$(_sed_repl_esc "$GENESIS_ROOT")
@@ -1760,10 +1803,30 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         _redis_cli_esc=$(_sed_repl_esc "$(_falkordb_redis_cli_bin 2>/dev/null || true)")
         _falkordb_mod_esc=$(_sed_repl_esc "$(_falkordb_module_path 2>/dev/null || true)")
         _falkordb_digests_esc=$(_sed_repl_esc "$(_falkordb_digests_path 2>/dev/null || true)")
+        # Resolved again here, not reused from $SECRETS_FILE above, so a step that
+        # moved the file earlier in this run renders the unit to where it now is.
+        # `%` doubled: systemd expands specifiers in EnvironmentFile=, so a bare `%`
+        # would make the unit load a different file than the resolver picked.
+        # Its own assignment, so set -e stops the render if it fails (inside the
+        # escape below the failure would be masked and render `EnvironmentFile=-`).
+        # SECRETS_PATH is not followed here: the unit gets the resolver's own file. A
+        # shell value never reaches the server, and a user-manager value cannot be
+        # rendered faithfully (systemd shell-quotes it, and a relative path is not a
+        # valid EnvironmentFile), so either one is named in a warning instead.
+        _secrets_file=$(SECRETS_PATH= genesis_secrets_path "$GENESIS_ROOT")
+        if [[ -n "$(printenv SECRETS_PATH || true)" ]] || { systemctl --user show-environment 2>/dev/null || true; } | grep '^SECRETS_PATH=' >/dev/null; then
+            echo "  WARNING: SECRETS_PATH is set, but the units load $_secrets_file; the server may load another file" >&2
+        fi
+        if [[ -z "$_secrets_file" ]]; then
+            echo "ERROR: could not resolve the secrets file for the unit render" >&2
+            exit 1
+        fi
+        _secrets_file_esc=$(_sed_repl_esc "$(printf '%s' "$_secrets_file" | sed -e 's/%/%%/g')")
         sed -e "s|__HOME__|$_home_esc|g" \
             -e "s|__HOME_EXEC__|$_home_exec_esc|g" \
             -e "s|__REPO_EXEC__|$_repo_exec_esc|g" \
             -e "s|__VENV_EXEC__|$_venv_exec_esc|g" \
+            -e "s|__CC_BIN_EXEC__|$_ccbin_exec_esc|g" \
             -e "s|__VENV__|$_venv_esc|g" \
             -e "s|__REPO_DIR__|$_repo_esc|g" \
             -e "s|__CC_BIN_DIR__|$_ccbin_esc|g" \
@@ -1772,6 +1835,7 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
             -e "s|__REDIS_CLI__|$_redis_cli_esc|g" \
             -e "s|__FALKORDB_MODULE__|$_falkordb_mod_esc|g" \
             -e "s|__FALKORDB_DIGESTS__|$_falkordb_digests_esc|g" \
+            -e "s|__SECRETS_FILE__|$_secrets_file_esc|g" \
             "$template" > "$_mu_render"
         # Written only when the installed unit is Genesis's own render; a unit
         # edited by hand is kept and named (lib/managed_units.sh).
@@ -1792,6 +1856,14 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     # After daemon-reload, so systemd already reads the unit this decided from.
     if declare -F falkordb_prune_engines >/dev/null; then
         falkordb_prune_engines "$SYSTEMD_USER_DIR/genesis-falkordb.service"
+    fi
+    # Arm the graph engine verified this run: enable it, and start it when it
+    # is not running; a running engine is never restarted, an operator opt-out
+    # or a masked unit is left alone, and a failed start is a WARNING
+    # (lib/falkordb_install.sh, falkordb_enable_unit). After daemon-reload, like
+    # the timer enables below.
+    if declare -F falkordb_enable_unit >/dev/null; then
+        falkordb_enable_unit "$SYSTEMD_USER_DIR/genesis-falkordb.service"
     fi
 
     # A user manager stops at logout without lingering, taking every enabled
@@ -1820,6 +1892,10 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         case "$timer_name" in
             genesis-backup.timer) continue ;;  # deliberate setup step — see note below
         esac
+        if [ "$timer_name" = genesis-transcript-analytics.timer ] && [ -f "$SYSTEMD_USER_DIR/$timer_name" ]; then
+            transcript_analytics_apply_timer "$VENV_DIR" "$GENESIS_ROOT"
+            continue
+        fi
         # A timer the operator switched off stays off: `systemctl disable` alone
         # is undone here on the next update, and `mask` cannot work on a unit that
         # lives in ~/.config/systemd/user (systemctl(1), "mask").
@@ -1863,8 +1939,8 @@ fi
 # tmp-watchgod is now a template in scripts/systemd/ — handled by the loop above.
 
 # Check smbclient for Tier 2 backup (optional — only if NAS configured in secrets.env)
-if [ -f "$GENESIS_ROOT/secrets.env" ]; then
-    if grep -q 'GENESIS_BACKUP_NAS=' "$GENESIS_ROOT/secrets.env" 2>/dev/null; then
+if [ -f "$SECRETS_FILE" ]; then
+    if grep -q 'GENESIS_BACKUP_NAS=' "$SECRETS_FILE" 2>/dev/null; then
         if ! command -v smbclient >/dev/null 2>&1; then
             echo "  WARNING: smbclient not installed — Tier 2 backup to NAS won't work"
             echo "  Install with: sudo apt-get install -y smbclient"
@@ -1987,6 +2063,18 @@ if [[ -n "$MISSING_HELPFUL" ]]; then
 fi
 if [[ -z "$MISSING_CRITICAL" && -z "$MISSING_HELPFUL" ]]; then
     echo "  All recommended plugins installed."
+fi
+echo
+
+# --- Genesis's own Claude Code plugins (plugins/, e.g. genesis-secret-redact) ---
+# Registered at user scope so every session on the install loads them; they load in place from this checkout,
+# so later deploys need nothing here. Lever: cc_plugins.<name> in genesis.yaml. Never aborts bootstrap.
+echo "--- Genesis Claude Code plugins ---"
+if [[ -f "$SCRIPT_DIR/cc_plugins.py" && -x "$VENV_DIR/bin/python" ]]; then
+    "$VENV_DIR/bin/python" "$SCRIPT_DIR/cc_plugins.py" apply --repo-root "$GENESIS_ROOT" \
+        || echo "  WARNING: Genesis Claude Code plugins not installed (see above); re-attempted on the next update"
+else
+    echo "  WARNING: scripts/cc_plugins.py or the venv is missing; Genesis Claude Code plugins not installed"
 fi
 echo
 

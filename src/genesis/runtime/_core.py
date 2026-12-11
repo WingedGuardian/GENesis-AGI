@@ -18,7 +18,7 @@ import contextlib
 import logging
 import os
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -75,6 +75,8 @@ from genesis.runtime._properties import _RuntimeProperties
 __all__ = ["GenesisRuntime", "record_init_degradation"]
 
 logger = logging.getLogger("genesis.runtime")
+
+_EMBEDDING_CACHE_CLOSE_TIMEOUT_S = 2.0
 
 
 class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
@@ -239,6 +241,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._autonomous_dispatcher: object | None = None
         self._autonomous_cli_policy_exporter: object | None = None
         self._approval_timeout_task: asyncio.Task | None = None
+        self._failure_count_sweeper_task: asyncio.Task | None = None
         self._status_writer_task: asyncio.Task | None = None
         self._findings_bridge: object | None = None
         self._idle_detector: IdleDetector | None = None
@@ -255,6 +258,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._reflex_ingestor: object | None = None
         self._direct_session_runner: object | None = None
         self._direct_session_poll: asyncio.Task | None = None
+        self._direct_session_resend: asyncio.Task | None = None
         self._ego_session: object | None = None  # User ego (primary)
         self._ego_cadence_manager: object | None = None  # User ego cadence
         self._ego_proposal_workflow: object | None = None
@@ -274,9 +278,13 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
 
         # Timestamp when bootstrap completed — used for grace periods.
         self._bootstrap_completed_at: datetime | None = None
+        # Timestamp when bootstrap() was entered: the health-data alert waits for
+        # bootstrap's own health_data step while it is recent (#3854).
+        self._bootstrap_started_at: datetime | None = None
 
         self._bootstrap_manifest: dict[str, str] = {}
         self._job_health: dict[str, dict] = {}
+        self._last_job_reflex: dict[str, str] = {}
         self._job_retry_registry = None
 
     # ── Core properties ───────────────────────────────────────
@@ -322,6 +330,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         exc: BaseException | None = None,
         error_type: str | None = None,
         emit_event: bool = True,
+        retry: bool = True,
     ) -> None:
         record_job_failure(
             self,
@@ -330,6 +339,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             exc=exc,
             error_type=error_type,
             emit_event=emit_event,
+            retry=retry,
         )
 
     async def _load_persisted_job_health(self) -> None:
@@ -364,10 +374,13 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         except Exception:
             logger.error("Failed to wire JobRetryRegistry", exc_info=True)
 
-    def _persist_job_health(self, job_name: str, entry: dict, now: str) -> None:
+    def _persist_job_health(
+        self, job_name: str, entry: dict, now: str,
+        *, run_status: Literal["success", "failed"] | None = None,
+    ) -> None:
         # Thin wrapper: preserves the class-level patch surface for tests
         # that mock this method via patch("genesis.runtime.GenesisRuntime._persist_job_health").
-        persist_job_health(self, job_name, entry, now)
+        persist_job_health(self, job_name, entry, now, run_status=run_status)
 
     def register_channel(self, name: str, adapter: object, *, recipient: str | None = None) -> None:
         register_channel(self, name, adapter, recipient=recipient)
@@ -377,6 +390,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             logger.info("GenesisRuntime already bootstrapped — skipping")
             return
 
+        self._bootstrap_started_at = datetime.now(UTC)
         self._bootstrap_mode = mode
         _full = mode == "full"
         logger.info("GenesisRuntime bootstrap starting (mode=%s)", mode)
@@ -545,6 +559,20 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             except Exception:
                 logger.warning("Failed to expire cognitive state entries", exc_info=True)
 
+        # Reference secrets an interrupted credential upsert left unnamed by any
+        # unit (#2426). Also swept after every knowledge delete; the age bound
+        # keeps a secret whose unit write is still on its way.
+        if self._db is not None:
+            try:
+                from genesis.db.crud import knowledge as knowledge_crud
+
+                swept = await knowledge_crud.sweep_orphan_secrets(self._db)
+                await self._db.commit()
+                if swept:
+                    logger.info("Swept %d orphaned reference secret(s)", swept)
+            except Exception:
+                logger.warning("Failed to sweep orphaned reference secrets", exc_info=True)
+
         # Boot-time stale-session sweep — 'active' rows orphaned by a crashed
         # process shouldn't wait up to ~6h for the session_reaper cron.
         # Deliberately HERE, after ALL init steps: session end-hooks (e.g. the
@@ -634,6 +662,12 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
                 logger.exception("Failed to stop outreach recovery worker")
 
     async def shutdown(self) -> None:
+        # Started with the event bus, so stop it even after an incomplete bootstrap.
+        sweeper = self._failure_count_sweeper_task
+        if sweeper is not None and not sweeper.done():
+            sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweeper
         # Also retire a writer installed by an incomplete bootstrap. Cancel the
         # loop first, then wait for any worker it left behind before DB teardown.
         if self._status_writer_task is not None and not self._status_writer_task.done():
@@ -705,6 +739,20 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
                 logger.info("Module registry unloaded")
             except Exception:
                 logger.exception("Failed to unload modules")
+
+        for attr in ("_storage_embedder", "_recall_embedder"):
+            embedder = getattr(self, attr, None)
+            if embedder is not None:
+                deadline = asyncio.timeout(_EMBEDDING_CACHE_CLOSE_TIMEOUT_S)
+                try:
+                    # The cache worker owns close independently of this waiter.
+                    async with deadline:
+                        await embedder.close_cache()
+                except Exception:
+                    if deadline.expired():
+                        logger.warning("Embedding cache close timed out for %s", attr)
+                    else:
+                        logger.exception("Embedding cache close failed for %s", attr)
 
         if self._hybrid_retriever is not None:
             reranker = getattr(self._hybrid_retriever, "_reranker", None)

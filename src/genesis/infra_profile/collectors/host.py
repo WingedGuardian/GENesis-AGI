@@ -14,22 +14,46 @@ consumers (renderer, sentinel digest) never special-case the rollout.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
+from genesis.infra_profile import hypervisor_disks
 from genesis.infra_profile.types import PLANE_HOST, SectionResult
 
 logger = logging.getLogger(__name__)
 
-HOST_SECTIONS = ("host_system", "host_storage_pool", "host_virt", "host_time")
+HOST_SECTIONS = (
+    "host_system",
+    "host_storage_pool",
+    "host_virt",
+    "host_time",
+    "container_disk_limits",
+)
+# Every host-plane section, including those built from another gateway answer
+# than the host-profile blob (``hypervisor_disks``, from provision-status).
+ALL_HOST_SECTIONS = (*HOST_SECTIONS, hypervisor_disks.SECTION)
 
 
 def _unavailable(reason: str) -> tuple[bool, str, list[SectionResult]]:
     return (
         False,
         reason,
-        [SectionResult.unavailable(name, reason, plane=PLANE_HOST) for name in HOST_SECTIONS],
+        [SectionResult.unavailable(name, reason, plane=PLANE_HOST) for name in ALL_HOST_SECTIONS],
     )
+
+
+async def _call(remote, method: str):
+    """Await ``remote.<method>()``, returning (not raising) any exception.
+
+    The attribute lookup happens inside, so a remote built before ``method``
+    existed degrades like any other failed call instead of raising out of
+    the gather before it starts.
+    """
+    try:
+        return await getattr(remote, method)()
+    except Exception as exc:  # noqa: BLE001 — plane degradation, never a raise
+        return exc
 
 
 def _split(name: str, raw: dict[str, Any], fact_keys: frozenset[str]) -> SectionResult:
@@ -47,6 +71,10 @@ def _split(name: str, raw: dict[str, Any], fact_keys: frozenset[str]) -> Section
     # reading — review 2026-07-13).
     if "error" in raw:
         return SectionResult.failed(name, str(raw["error"]), plane=PLANE_HOST)
+    # A section that cannot apply on this host (no incus, say) says so with a
+    # reason: unavailable, not failed, so it never reads as a fault.
+    if set(raw) == {"unavailable"}:
+        return SectionResult.unavailable(name, str(raw["unavailable"]), plane=PLANE_HOST)
     facts = {k: v for k, v in raw.items() if k in fact_keys}
     metrics = {k: v for k, v in raw.items() if k not in fact_keys}
     return SectionResult(name=name, plane=PLANE_HOST, facts=facts, metrics=metrics)
@@ -103,11 +131,17 @@ _TIME_FACTS = frozenset(
     }
 )
 
+# Container disk IO limits: what Incus has configured is a fact; the host-side
+# io.max reading is a metric, so a read hiccup (a container restart, a sudo
+# failure) flipping it between empty and unreadable mints no drift.
+_CONTAINER_DISK_FACTS = frozenset({"configured", "root_limits", "cc_tmp_limits"})
+
 _FACT_KEYS = {
     "host_system": _SYSTEM_FACTS,
     "host_storage_pool": _STORAGE_FACTS,
     "host_virt": _VIRT_FACTS,
     "host_time": _TIME_FACTS,
+    "container_disk_limits": _CONTAINER_DISK_FACTS,
 }
 
 
@@ -119,11 +153,19 @@ async def collect_host(guardian_remote=None) -> tuple[bool, str | None, list[Sec
     if guardian_remote is None:
         return _unavailable("no guardian configured on this install")
 
-    try:
-        blob = await guardian_remote.host_profile()
-    except Exception as exc:  # noqa: BLE001 — plane degradation, never a raise
-        logger.warning("infra_profile: host_profile call raised", exc_info=True)
-        return _unavailable(f"host-profile call failed: {exc!r}")
+    # Two independent gateway reads, concurrent so the plane's worst case is
+    # the slower one, not their sum. provision-status carries the hypervisor
+    # disk limits (its own 60 s budget; kept out of host-profile's 45 s).
+    blob, status = await asyncio.gather(
+        _call(guardian_remote, "host_profile"),
+        _call(guardian_remote, "provision_status"),
+    )
+    if isinstance(blob, Exception):
+        logger.warning("infra_profile: host_profile call raised", exc_info=blob)
+        return _unavailable(f"host-profile call failed: {blob!r}")
+    if isinstance(status, Exception):
+        logger.warning("infra_profile: provision_status call raised", exc_info=status)
+        status = {"ok": False, "error": f"provision-status call failed: {status!r}"}
 
     if not isinstance(blob, dict) or not blob.get("ok"):
         error = "no response"
@@ -157,4 +199,5 @@ async def collect_host(guardian_remote=None) -> tuple[bool, str | None, list[Sec
             )
             continue
         sections.append(_split(name, raw, _FACT_KEYS[name]))
+    sections.append(hypervisor_disks.section_from_status(status))
     return (True, None, sections)

@@ -30,9 +30,11 @@ enrolled artifacts by their consumer set — it is not a general prose↔code ch
 
 A `claude setup-token` credential (`~/.genesis/cc_oauth_token.env`, synced to the
 host shared mount) injected as `CLAUDE_CODE_OAUTH_TOKEN` when a primary
-`claude login` is confirmed dead — with ONE documented exception: the
+`claude login` is confirmed dead — with TWO documented exceptions: the
 interactive-slot `GENESIS_CC_SLOT_OAUTH=always` lever (see `cc-slot.sh` below)
-deliberately injects over a live login too. Written by `scripts/store_cc_token.sh`;
+deliberately injects over a live login too, and the host Guardian's recovery
+brain (`guardian/diagnosis.py`) injects it whenever its login is not CONFIRMED
+working (logged out, unknown, or a pre-flight that timed out). Written by `scripts/store_cc_token.sh`;
 accessed directly by filename *and* transitively via
 `credential_bridge.load_cc_oauth_token()` / `login_health.read_fallback_token()`.
 
@@ -44,6 +46,7 @@ readers:
   - src/genesis/cc/login_health.py
   - src/genesis/cc/login_gate.py
   - src/genesis/guardian/diagnosis.py
+  - src/genesis/guardian/cc_canary.py
   - src/genesis/onboarding/floor.py
   - scripts/guardian-gateway.sh
   - scripts/cc-slot.sh
@@ -58,8 +61,12 @@ allowlist:
   invoker's fallback exclusions (fail-closed lever, competing-auth, stale-token).
 - `guardian/diagnosis.py` — injects it into the host Guardian recovery brain when
   the host's own login is dead (transitive, via the loader).
+- `guardian/cc_canary.py` — records whether the synced host copy exists when the
+  auth canary runs (an existence check only, never a read), so `canary-status`
+  can treat a token removed after a passing run as a change.
 - `onboarding/floor.py` — reads it as an auth-present signal at bootstrap.
-- `scripts/guardian-gateway.sh` — references the synced host copy.
+- `scripts/guardian-gateway.sh` — references the synced host copy (the
+  `canary-status` verb stats it for its change time and presence, never reads it).
 - `scripts/cc-slot.sh` — on interactive slot CREATE, decides via
   `genesis.cc.login_gate` (a faithful mirror of the invoker's fallback contract:
   fail-closed lever, competing-auth/peer-route exclusion, stale-token exclusion),

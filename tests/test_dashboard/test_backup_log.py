@@ -55,6 +55,8 @@ def test_log_uses_latest_invocation_and_preserves_early_long_diagnostics(client)
         "--unit",
         backup._SERVICE_UNIT,
         f"_SYSTEMD_INVOCATION_ID={_INVOCATION}",
+        "+",
+        f"USER_INVOCATION_ID={_INVOCATION}",
         "--no-pager",
         "--output=cat",
         "--all",
@@ -62,6 +64,21 @@ def test_log_uses_latest_invocation_and_preserves_early_long_diagnostics(client)
     ]
     assert run.call_args.kwargs["env"] == {"TEST_JOURNAL_ENV": "1"}
     assert run.call_args.kwargs["timeout"] > 0
+
+
+def test_log_matches_both_systemd_and_user_invocation_ids(client):
+    """The manager's own run lines carry USER_INVOCATION_ID, so both are matched (#3814)."""
+    with patch.object(
+        backup.subprocess,
+        "run",
+        return_value=SimpleNamespace(returncode=0, stdout="Starting\nFinished"),
+    ) as run:
+        response = client.get("/api/genesis/backup/log")
+    assert response.status_code == 200
+    args = run.call_args.args[0]
+    assert f"_SYSTEMD_INVOCATION_ID={_INVOCATION}" in args
+    assert "+" in args
+    assert f"USER_INVOCATION_ID={_INVOCATION}" in args
 
 
 def test_log_requires_verified_credentials_even_when_auth_is_disabled(client, monkeypatch):

@@ -121,12 +121,14 @@ def enter(original: str, fallback: str, reason: str) -> bool:
     return True
 
 
-def clear() -> bool:
-    """Transition active→inactive. Returns True ONLY if it was active.
+def clear() -> FallbackState | None:
+    """Transition active→inactive. Returns the state it ended, or None if inactive.
 
-    Idempotent, so the caller fires exactly one "recovered" ALERT per outage.
+    Idempotent, so the caller fires exactly one "recovered" ALERT per outage. The
+    returned state lets recovery report what ended: home, peer, cause and start.
     """
-    if not read().is_fallback:
-        return False
+    current = read()
+    if not current.is_fallback:
+        return None
     _write(_INACTIVE)
-    return True
+    return current

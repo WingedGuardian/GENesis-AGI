@@ -61,6 +61,7 @@ def _positive_window(value):
 
 
 def cmd_ingest(args) -> int:
+    from genesis.env import claude_home
     from genesis.transcript_analytics import scrub, store
 
     args.since = _positive_window(args.since)
@@ -72,10 +73,15 @@ def cmd_ingest(args) -> int:
         options = {"since_days": args.since}
         if getattr(args, "adopt_projects_root", False):
             options["adopt_projects_root"] = True
+        if args.timer and Path(args.projects) == claude_home() / "projects":
+            options["skip_missing_projects"] = True
         s = store.ingest(args.projects, args.data, **options)
     except store.Busy:
         print("transcript-analytics: another ingest/prune is running; skipped")
         return 75  # the unit's SuccessExitStatus: a skipped tick, not a failure
+    except store.FirstRunProjectsMissing:
+        print("transcript-analytics: skipped while waiting for Claude Code's projects directory")
+        return 75
     except store.ScrubberUnavailable as e:
         # Fail closed AND retry later: writing would store fingerprints that never
         # rebuild, losing the failure text for good (review SF-2).

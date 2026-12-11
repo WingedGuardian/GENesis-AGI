@@ -786,3 +786,38 @@ def test_uninstall_removes_the_user_manager_drop_ins():
     # The same root the writer uses (MEMRES_USER_UNIT_DIR follows XDG_CONFIG_HOME).
     assert 'f="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$d/genesis-oomd.conf"' in loop.split("done", 1)[0]
     assert "safe_remove" in loop.split("done", 1)[0]
+
+
+def test_a_fifo_drop_in_is_kept_without_blocking(tmp_path):
+    """The migration probe must not open a FIFO: `cat` on one waits for a writer forever."""
+    import os
+
+    env = _stage(tmp_path)
+    path = Path(_dropins(env)["user_slice"])
+    path.parent.mkdir(parents=True)
+    os.mkfifo(path)
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not a regular file" in result.stdout
+
+
+def test_a_failed_migration_write_is_not_kept_as_a_hand_edit(tmp_path):
+    """A V1 drop-in whose stamp write fails partway is put back and reported, not
+    kept as edited by the put that follows."""
+    env = _stage(tmp_path)
+    path = Path(_dropins(env)["user_slice"])
+    path.parent.mkdir(parents=True)
+    v1 = "[Slice]\nManagedOOMMemoryPressure=kill\nManagedOOMMemoryPressureLimit=60%\n"
+    path.write_text(v1)
+    mark = tmp_path / "failed-once"
+    sudo = tmp_path / "bin/sudo"
+    sudo.write_text(_SUDO_STUB.replace(
+        'exec "$@"',
+        f'if [ "$1" = tee ] && [[ "$2" == */user.slice.d/genesis-oomd.conf ]] && [ ! -e "{mark}" ]; then\n'
+        f'    : > "{mark}"; head -c 7 > "$2"; exit 1\nfi\nexec "$@"',
+    ))
+    result = _run(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert path.read_text() == v1
+    assert "NOT fully applied" in result.stdout
+    assert "edited by hand" not in result.stdout

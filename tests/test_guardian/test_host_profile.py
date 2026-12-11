@@ -256,6 +256,8 @@ class TestGatherHostProfile:
             "error" in result[name]
             for name in ("host_system", "host_storage_pool", "host_virt", "host_time")
         )
+        # The fifth section is unavailable here (no incus), which counts as failed.
+        assert set(result["container_disk_limits"]) <= {"error", "unavailable"}
 
     def test_pool_status_fields_match_dataclass(self) -> None:
         """The gather emits StoragePoolStatus verbatim — if the dataclass gains
@@ -287,3 +289,133 @@ class TestGatherHostProfile:
             # the LVM identity fields above.
             "pool_source",
         }
+# ── container_disk_limits (#4691) ───────────────────────────────────────────
+# `incus config show --expanded` shape, synthetic names. --expanded folds a
+# profile's devices in, so an inherited root device looks the same here.
+_EXPANDED_YAML = """\
+config:
+  limits.cpu: "8"
+devices:
+  {root}:
+    limits.read: 190MB
+    limits.write: 90MB
+    path: /
+    pool: default
+    type: disk
+  cc-tmp:
+    limits.read: 190MB
+    limits.write: 90MB
+    path: /srv/ctr/cc-tmp
+    pool: default
+    source: ctr-cctmp
+    type: disk
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_real_io_max(monkeypatch):
+    """No test in this module may reach the real ``sudo -n cat`` of io.max."""
+    from genesis.guardian import cgroup_ops
+
+    async def fake(container):
+        return ("empty", [])
+
+    monkeypatch.setattr(cgroup_ops, "read_io_max", fake)
+
+
+class TestParseDiskLimits:
+    def test_root_limits_present(self) -> None:
+        parsed = hp._parse_disk_limits(_EXPANDED_YAML.format(root="root"))
+        assert parsed["root_limits"] == {"limits.read": "190MB", "limits.write": "90MB"}
+        assert parsed["cc_tmp_limits"] == {"limits.read": "190MB", "limits.write": "90MB"}
+        assert parsed["configured"] is True
+
+    def test_root_found_by_path_not_by_name(self) -> None:
+        parsed = hp._parse_disk_limits(_EXPANDED_YAML.format(root="rootdisk"))
+        assert parsed["root_limits"]["limits.read"] == "190MB"
+
+    def test_root_limits_absent_and_cc_tmp_only_is_not_configured(self) -> None:
+        yaml_text = (
+            "devices:\n"
+            "  root: {path: /, pool: default, type: disk}\n"
+            "  cc-tmp: {path: /x, pool: default, type: disk, limits.read: 190MB}\n"
+        )
+        parsed = hp._parse_disk_limits(yaml_text)
+        assert parsed["root_limits"] == {}
+        assert parsed["cc_tmp_limits"] == {"limits.read": "190MB"}
+        assert parsed["configured"] is False
+
+    def test_only_limits_max_counts_as_configured(self) -> None:
+        yaml_text = "devices:\n  root: {path: /, type: disk, limits.max: 300MB}\n"
+        parsed = hp._parse_disk_limits(yaml_text)
+        assert parsed == {
+            "root_limits": {"limits.max": "300MB"},
+            "cc_tmp_limits": {},
+            "configured": True,
+        }
+
+    def test_empty_values_do_not_count(self) -> None:
+        yaml_text = 'devices:\n  root: {path: /, type: disk, limits.read: ""}\n'
+        assert hp._parse_disk_limits(yaml_text)["configured"] is False
+
+    def test_unparseable_yaml_is_none(self) -> None:
+        assert hp._parse_disk_limits(":\n  - [unbalanced") is None
+
+
+class TestContainerDiskLimitsSection:
+    async def test_section_combines_config_and_enforced_read(self, monkeypatch) -> None:
+        from genesis.guardian import cgroup_ops
+
+        async def fake_run(*argv):
+            assert argv == ("incus", "config", "show", "--expanded", "genesis")
+            return _EXPANDED_YAML.format(root="root")
+
+        async def fake_io_max(container):
+            assert container == "genesis"
+            return ("entries", ["8:16 rbps=1 wbps=max riops=max wiops=max"])
+
+        monkeypatch.setattr(hp, "_run", fake_run)
+        monkeypatch.setattr(cgroup_ops, "read_io_max", fake_io_max)
+        monkeypatch.setattr(hp.shutil, "which", lambda name: "/usr/bin/incus")
+        section = await hp._container_disk_limits(GuardianConfig())
+        assert section == {
+            "root_limits": {"limits.read": "190MB", "limits.write": "90MB"},
+            "cc_tmp_limits": {"limits.read": "190MB", "limits.write": "90MB"},
+            "configured": True,
+            "io_max": "entries",
+            "io_max_entries": ["8:16 rbps=1 wbps=max riops=max wiops=max"],
+        }
+
+    async def test_no_incus_is_unavailable(self, monkeypatch) -> None:
+        monkeypatch.setattr(hp.shutil, "which", lambda name: None)
+        section = await hp._container_disk_limits(GuardianConfig())
+        assert set(section) == {"unavailable"}
+
+    async def test_no_container_name_is_unavailable(self, monkeypatch) -> None:
+        monkeypatch.setattr(hp.shutil, "which", lambda name: "/usr/bin/incus")
+        cfg = GuardianConfig()
+        cfg.container_name = ""
+        section = await hp._container_disk_limits(cfg)
+        assert set(section) == {"unavailable"}
+
+    async def test_failed_config_read_is_an_error(self, monkeypatch) -> None:
+        async def fake_run(*argv):
+            return None
+
+        monkeypatch.setattr(hp, "_run", fake_run)
+        monkeypatch.setattr(hp.shutil, "which", lambda name: "/usr/bin/incus")
+        section = await hp._container_disk_limits(GuardianConfig())
+        assert set(section) == {"error"}
+
+    async def test_unavailable_section_counts_as_failed_for_all_failed(self, monkeypatch) -> None:
+        async def boom(*_a):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("genesis.guardian.pool.measure_storage_pool", boom)
+        monkeypatch.setattr(hp, "_host_system", lambda: (_ for _ in ()).throw(OSError("x")))
+        monkeypatch.setattr(hp, "_host_virt", boom)
+        monkeypatch.setattr(hp, "_host_time", boom)
+        monkeypatch.setattr(hp.shutil, "which", lambda name: None)
+        result = await hp.gather_host_profile(GuardianConfig())
+        assert result["ok"] is False
+        assert set(result["container_disk_limits"]) == {"unavailable"}

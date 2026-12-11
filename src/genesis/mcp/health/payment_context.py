@@ -568,9 +568,11 @@ class _UrlGuard:
                 if len(d) == 6:
                     d = d[:2] + d[4:]
                 self._whole |= self._digests([d, d[:2] + "20" + d[2:]])
-            elif kind in ("cvc", "name", "first_name", "last_name", "postal_code"):
-                if len(_norm(value)) >= _MIN_VALUE:
-                    self._whole |= self._digests([value])
+            elif (
+                kind in ("cvc", "name", "first_name", "last_name", "postal_code")
+                and len(_norm(value)) >= _MIN_VALUE
+            ):
+                self._whole |= self._digests([value])
         if "first_name" in values and "last_name" in values:  # the name typed split, whole
             whole = f"{values['first_name']} {values['last_name']}"
             if len(_norm(whole)) >= _MIN_VALUE:
@@ -1590,7 +1592,7 @@ async def _select(handle, value: str, kind: str = "") -> None:
     raise RuntimeError("no matching option")
 
 
-async def _keep_alive(pages) -> None:
+async def keep_alive(pages) -> None:
     """A small mouse move in each page: a checkout's own idle tracker (a measured
     idle logout empties the cart) sees activity, so the tap wait never outlasts
     it. No click, no key."""
@@ -1614,7 +1616,7 @@ async def _await_grant(flow: _Flow, ppage, hooks: Hooks, report, main_page=None)
             raise _Stop(why)
         hooks.touch()
         if loop.time() >= next_alive:
-            await _keep_alive([ppage, *([main_page] if main_page is not None else [])])
+            await keep_alive([ppage, *([main_page] if main_page is not None else [])])
             next_alive = loop.time() + KEEPALIVE_S
         final = loop.time() >= backstop
         try:

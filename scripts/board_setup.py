@@ -25,7 +25,7 @@ What it ensures, in order (every step is a no-op when already true):
    ``github.public_repo`` — the repo promotions post to, never this checkout's
    own remote, which on a fork clone is the operator's fork), read from
    ``ProjectV2.repositories``; linked with ``linkProjectV2ToRepository`` if not.
-3. Status options = Proposed / Ready / In Progress / In Review / Done, with every
+3. Status options = Proposed / Ready / Build / In Progress / In Review / Done, with every
    existing option re-sent with its id. An option outside that list is ALWAYS
    kept: deleting one clears it from every card that holds it, and no read
    made before the write can prove no card holds it AT the write.
@@ -120,6 +120,7 @@ async def _identify_project(pv, title, owner, owner_id, slug, apply, write_confi
     """The recorded project (``(number, None)``), or an exit code
     (``(None, code)``) when there is nothing to set up in this run: a refusal, a
     dry run of the create, or a create that a re-run must finish."""
+    from genesis._config_overlay import ConfigWriteLockError, config_write_lock
     from genesis.board import config as board_config
 
     ref = board_config.project_ref()
@@ -168,7 +169,19 @@ async def _identify_project(pv, title, owner, owner_id, slug, apply, write_confi
     created = await pv.create_project(
         owner_id, title, await pv.repository_id(repo_owner, repo_name)
     )
-    _record_project(plan, owner, created["number"], say)
+    try:
+        async with config_write_lock():
+            read_from, write_to, data = _overlay_plan()
+            cfg = board_config.load_config()
+            if data is None or cfg.get("project_owner") is not None or cfg.get("project_number") is not None:
+                say(f"Created project #{created['number']} but the board configuration changed. "
+                    f"Review the project and record it in {write_to} if intended.")
+                return None, 2
+            _record_project((read_from, write_to, data), owner, created["number"], say)
+    except (OSError, UnicodeError) as exc:
+        detail = str(exc) if isinstance(exc, ConfigWriteLockError) else "Could not update the overlay"
+        say(f"Created project #{created['number']} but could not record it. {detail}.")
+        return None, 2
     say(
         f"created project #{created['number']} (public={created['public']}). GitHub reads "
         "lag writes: wait a minute, then re-run this command to finish setup (an immediate "
@@ -227,7 +240,13 @@ async def run(title: str, apply: bool, write_config: bool, allow_public: bool = 
         say("PROBLEM: no single-select Status field")
         problems += 1
     else:
-        wanted = pv.merge_options(status.raw_options, pv.STATUS_OPTIONS, keep_unlisted=True)
+        wanted = pv.merge_options(
+            status.raw_options,
+            pv.STATUS_OPTIONS,
+            keep_unlisted=True,
+            colors=pv.STATUS_COLORS,
+            descriptions=pv.STATUS_DESCRIPTIONS,
+        )
         current = [o["name"] for o in status.raw_options]
         target = [o["name"] for o in wanted]
         if current != target:

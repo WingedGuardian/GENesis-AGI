@@ -1,5 +1,7 @@
 """Tests for genesis.content.formatter."""
 
+import pytest
+
 from genesis.content.formatter import ContentFormatter, strip_markdown
 from genesis.content.types import FormatTarget
 
@@ -90,6 +92,32 @@ class TestStripMarkdown:
 
     def test_strikethrough(self):
         assert strip_markdown("~~struck~~") == "struck"
+
+    def test_link_url_with_one_level_of_parentheses(self):
+        text = "see [Foo](https://example.org/wiki/Foo_(bar)) now"
+        assert strip_markdown(text) == "see Foo now"
+
+    def test_link_text_never_spans_an_opening_bracket(self):
+        # The text class excludes "[", so a stray bracket before a link stays
+        # put and only the link itself is stripped.
+        assert strip_markdown("[a [b](http://u)") == "[a b"
+
+    def test_unclosed_links_are_left_alone(self):
+        # The shapes a polynomial-time pattern rescans from every start: each
+        # opening is unmatched, so nothing is stripped.
+        assert strip_markdown("[a](" * 50) == "[a](" * 50
+        assert strip_markdown("![(](" * 50) == "![(](" * 50
+
+    @pytest.mark.parametrize("pump", ["[a](", "![(](", "[a](x(", "![a]((("])
+    def test_unclosed_links_take_linear_time(self, pump):
+        # The quadratic patterns took over 10s at this size; the linear ones
+        # take tens of milliseconds, so the bound has a wide margin.
+        import time
+
+        text = pump * 50_000
+        start = time.perf_counter()
+        assert strip_markdown(text) == text
+        assert time.perf_counter() - start < 2.0
 class TestTruncationNeverSplitsADashPair:
     """Two hyphens are ONE piece of punctuation, so a cut must not land between
     them. On a chunked platform a split pair leaves a trailing hyphen on one

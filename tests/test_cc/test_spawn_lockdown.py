@@ -28,6 +28,8 @@ Deliberately NOT covered here at all:
 
 from __future__ import annotations
 
+import pytest
+
 from genesis.cc.types import SPAWN_TOOL_NAMES
 
 _SPAWN = set(SPAWN_TOOL_NAMES)
@@ -147,3 +149,35 @@ def test_inbox_judge_denies_bash_and_keeps_web_fetch():
     assert "Bash" in d
     assert "mcp__genesis-health__web_fetch" not in d
     assert not any(t.startswith("mcp__genesis-health__") and t.endswith("*") for t in d)
+
+
+def test_inbox_judge_denies_builtin_webfetch_while_web_fetch_is_available():
+    # Measured 2026-12-03: built-in WebFetch took a median 126 s per call in
+    # background sessions (web_fetch: 2.9 s) and pushed evaluations to timeout.
+    from genesis.inbox.monitor import _eval_disallowed_tools
+
+    d = set(_eval_disallowed_tools())
+    assert "WebFetch" in d
+    assert "mcp__genesis-health__web_fetch" not in d
+
+
+@pytest.mark.parametrize("denied", [
+    # The fail-closed list: MCP enumeration failed, whole servers denied.
+    ["Bash", "mcp__genesis-health__*", "mcp__genesis-memory__*"],
+    # web_fetch itself derived-denied by a future registry change.
+    ["Bash", "mcp__genesis-health__web_fetch"],
+])
+def test_inbox_judge_keeps_builtin_webfetch_when_web_fetch_is_denied(denied):
+    # Without genesis web_fetch, the built-in WebFetch is the judge's only
+    # fetcher: it must stay allowed.
+    from unittest.mock import patch
+
+    from genesis.inbox.monitor import _eval_disallowed_tools
+
+    with patch(
+        "genesis.inbox.monitor.SessionConfigBuilder.build_reflection_disallowed",
+        return_value=list(denied),
+    ):
+        d = _eval_disallowed_tools()
+    assert "WebFetch" not in d
+    assert d == denied

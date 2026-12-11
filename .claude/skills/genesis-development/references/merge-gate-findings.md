@@ -6,19 +6,39 @@
    warning), and 🔍 is informational, surfaced and never scored. The marker agrees
    with the metadata `kind` on every comment measured. A
    marker outside that closed set is FORMAT DRIFT: surfaced, never scored. A
-   finding Devin posted twice counts once (dedup on its metadata `id`). It is
+   finding Devin posted twice counts once (dedup on its metadata `id`), unless
+   someone else edited a copy: the edited copies and the untouched ones then
+   count apart (#5001). It is
    parsed only for the `devin-ai-integration[bot]` Bot account, and its branch
    runs before the Codex badge match, so a Devin body QUOTING `![P1 Badge]` is
    scored once, as Devin. CodeRabbit Minor and below stay SURFACE-ONLY by owner
    ruling — only Devin gained scoring.
 
-   **Clearing a finding:** a MAINTAINER's in-thread reply, as always — or, for
-   a DEVIN finding only, Devin itself replying in that finding's thread with a
-   first line starting `✅ **Resolved**` (Devin may withdraw its own finding; no
-   bot can clear another's, free prose such as "Fixed in …" clears nothing, and
-   Codex and CodeRabbit findings still need a maintainer reply). Devin's reviewer
-   and its builder post under ONE login, so a self-withdrawal is reply text, not
-   an identity: it still clears, but the gate always LISTS it as
+   **Clearing a finding below the floor:** a MAINTAINER's in-thread reply — or,
+   for a DEVIN finding only, Devin itself replying in that finding's thread with a
+   first line starting `✅ **Resolved**` (no bot can clear another's, and Codex and
+   CodeRabbit findings still need a maintainer reply).
+
+   **Clearing a FLOOR finding (#4933):** a reply with a line that starts with
+   `Fixed in <sha>` (or `at`/`by`), outside quotes and code and unhedged, whose commit
+   is one of the PR's own, single-parent, descending from the head the finding was
+   posted on, and touching its file or its renamed name; the fix must still be in the
+   head being merged (that head or its ancestor, with the file changed there since the
+   finding was posted, so a fully reverted fix does not clear, #5000; a revert hidden by
+   another change to the same file still clears); or the owner's
+   `# floor-accept=<id>[,<id>]`. Any other reply clears nothing, and neither does
+   `# review-override`. A reviewer's finding comment edited by anyone but that reviewer is a
+   floor finding whatever it now says (off-diff and doc exclusions still apply),
+   cleared only by that sigil (#5001). No agent deletes or minimizes a comment on an
+   open PR (the push guard refuses it, #5065), and a review stating more inline comments than
+   are present is a `[possibly deleted]` NOTE, never a block. MEASURED over the 739 floor findings on the 862 PRs merged
+   2026-10-01 to 2026-11-20, two readers agreed that 73 replies did not fix a
+   leak, destructive or fail-open finding they had cleared. This rule blocks 72; the
+   73rd (#2878) turned out to be a real fix, cited in Devin's own reply.
+   Devin's reviewer and its builder post under ONE login, so its `Resolved` is
+   reply text, not an identity, and it never names a commit (MEASURED 0 of 23). On a
+   thread carrying that marker, a `Fixed in <sha>` from Devin's own login counts and
+   must pass the same test; the gate still LISTS the finding as
    `[Devin self-withdrawn]` so you can check the fix landed. A thread
    resolved in the GitHub UI does NOT clear a finding; reply instead. A finding
    Devin posted more than once counts once: each copy's diff and documentation
@@ -143,10 +163,10 @@
    prompt sit downstream of this guard and can still stop the command.
    Never any command text — the row is metadata only, because a trailing comment
    rides a Bash command that can carry a credential.
-   **Scope, stated so the log is not read as more complete than it is:** the six
+   **Scope, stated so the log is not read as more complete than it is:** the seven
    PR-merge sigils are covered (`# review-override`, `# ci-override`,
    `# stale-review-override`, `# scheduled-review-override`,
-   `# substitute-review`, `# rework-override`), from the point the
+   `# substitute-review`, `# rework-override`, `# floor-accept`), from the point the
    PR is resolved onward. A merge rejected BEFORE that point writes nothing —
    no `--admin`, an unresolvable repo/PR, a compound carrying two publish/merge
    operations, or a merge compounded with a local `git merge` into main are the
@@ -163,6 +183,97 @@
    parser-compatible for stale worktrees but authorizes no current gate. Native round
    approvals are decisions rather than sigils and are deliberately not written as
    reusable receipts.
+
+## Merge receipt
+
+   The override log is local to one install. The **receipt** (#5027) is the
+   public record: the merge arm appends `Gate-*` lines to the squash body file at
+   allow time, in the same final paragraph as `Squashed-From`, so they land as
+   trailers in the squash commit on main and `git log --format=%(trailers)` reads
+   them on any clone.
+
+   | Trailer | Grammar | Meaning |
+   |---|---|---|
+   | `Gate-verdict` | `PASSED` \| `PASSED-UNVERIFIED` \| `OVERRIDDEN` | derived from the rows: `OVERRIDDEN` when any row is `waived` or a sigil made a gate skip its read; else `PASSED-UNVERIFIED` when any row is `unverified`; else `PASSED` |
+   | `Gate-rows` | `<row>=ok\|n/a\|unverified\|waived …` | each blocking gate's outcome, in the arm's order (`_RECEIPT_ROWS`), recorded by that gate as it decides |
+   | `Gate-sigils` | `none` \| `<sigil>=<waived>,…` | each noted sigil with the override log's `waived` value, used or not |
+   | `Gate-stand-in` | `<login>[,…]@<head12>` | the substitute reviewer(s), when one stood in |
+   | `Gate-session` | 8 hex | the merging session: the hook payload's `session_id`, then `GENESIS_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID` |
+   | `Gate-install` | 8 hex | the install id, the same prefix the `Install:` commit trailer carries |
+   | `Gate-incomplete` | field names | a field that was unknown or failed its grammar, left out rather than written raw |
+
+   Row values (owner rulings, #5027 round 1):
+
+   - `ok`: the gate read and passed it.
+   - `n/a`: out of the gate's scope here. CI `absent` or `incomplete` off the
+     canonical repo, the scheduled-review gate off it, a pin file this PR leaves
+     alone, a PR that is not a rework.
+   - `unverified`: passed without being judged. A fail-open read (CI `unknown`, a
+     pin check that could not verify, an unreadable rework contract), or a sigil
+     that makes the gate skip its read: `stale-review-override` on
+     `codex-at-head` and `base-branch`, `review-override` on `review-body`,
+     `scheduled-review-override`, `rework-override`. Nobody knows whether those
+     gates would have blocked, so the row never claims a waiver; the verdict
+     still reads `OVERRIDDEN`, since the sigil, not a read, let them pass.
+   - `waived`: a sigil let through what the gate would have blocked. `ci` under
+     `# ci-override` on red or pending, or on absent or incomplete on the
+     canonical repo. `codex-at-head` when a substitute stood in.
+     `inline-findings` when `# floor-accept` was used, or when `#
+     review-override` let an unreadable scan or a score at the lane threshold
+     through (that scan still runs under the sigil, so the gate knows).
+
+   A sigil present but unused (CI already green, a substitute Codex made
+   unnecessary) changes no row. Every grammar is closed
+   (`gh_merge.RECEIPT_GRAMMAR`), so no path, hostname or message can reach a
+   public commit. A row no gate recorded leaves `Gate-rows` and `Gate-verdict`
+   out, named in `Gate-incomplete`, and never reads `ok`.
+
+   **Read it with `git log --format=%(trailers)`**, which reads the commit's final
+   trailer block, the one the gate writes. `git interpret-trailers --parse` splits
+   on a `---` line and can land on an earlier block. A PR body line starting with
+   an exact key the gate writes (`Squashed-From:`, `Genesis-Session:`, or a
+   receipt key such as `Gate-rows:`, in any case and after leading blanks, since
+   git's trailer readers match keys case-insensitively) is refused when the merge
+   carries the body file, so the PR text cannot pose as a receipt. `gate-surface:`
+   and other look-alikes are not reserved.
+
+   **The receipt is a record, not a signature, and not universal.** The arm writes
+   it only when the merge carries `--body-file`. An override merge (any noted
+   sigil) without the file is refused whenever the gate can produce one for that
+   head, by the same producer as `--check-pr`'s `body-file` row, and the refusal
+   prints the command with the file written (owner ruling, #5027). The check runs
+   last, after every gate has passed, so it spends only the budget they left. An
+   override merge whose PR body has a line starting with a gate-only key is
+   refused with that key named, to be reworded. A plain merge
+   may leave the file off. So **no receipt means "no gate record"**, never proof
+   of a bypass: a plain merge left the file off, the PR could not be composed (250
+   or more commits, an unreadable body), or a hook was killed before the write. Nothing
+   authenticates a receipt either: a merge outside the gate (the web UI, another
+   harness) can carry receipt-shaped lines. An audit counts receipts it finds; it
+   cannot infer anything from their absence.
+
+   A file holding the body plus exactly one valid receipt is accepted (an earlier
+   attempt that another PreToolUse hook stopped). The arm strips that receipt at
+   the argv stage, before any network gate, so a hook killed during the slow gates
+   leaves `gh` the bare body and never an earlier decision. The gate's own receipt
+   is written last, after every check and a strict re-read. Any other extra text
+   is refused.
+
+   **Tabulate them with `scripts/merge_receipts.py --since <date>`** (add
+   `--repo <owner/name> --rounds` for each PR's review-round count, `--json` for
+   the rows). It reads the raw message, not git's lenient trailer reader, and
+   puts each first-parent merge in one class: a receipt exactly as the gate
+   writes it, in the `Squashed-From` paragraph (a verdict named in
+   `Gate-incomplete` reads `unknown`); a malformed one (a value off its grammar,
+   a repeated or miscased key, a folded line, a missing key, a verdict its rows
+   contradict, or `Gate-*` lines with no `Squashed-From`, which is receipt-shaped
+   text from a PR body); a merge that used the gate's body file but has no
+   receipt; and a merge with no gate record. The third class means the merge ran without this
+   gate: an owner's `!` command (hooks never see it), a merge outside any session,
+   or an install whose hook copy predates the receipt. Over the first 27 merges
+   after the receipt shipped, 9 of the 12 in that class came from an install that
+   had not yet pulled it, 1 was an owner `!` merge, and 2 had no session on either
+   install (measured 2026-12-06).
 
 ## Scheduled-review inventory
 

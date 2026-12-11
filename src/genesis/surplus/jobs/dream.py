@@ -14,8 +14,67 @@ from __future__ import annotations
 import contextlib
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+_SUMMARY_CAP = 500
+
+
+def _weekly_outcome(report: dict[str, Any]) -> tuple[str, str]:
+    """Summarize phase errors without repeating item IDs or report payloads.
+
+    A phase that raised carries the error string it put in the report (#5285),
+    so the job record says why after the log has rotated. Every failed phase
+    stays named within the cap: the error texts share equally what is left of
+    the cap once each is rendered empty, and a phase with no room or no text
+    renders ``(failed)``.
+    """
+    if "aborted" in report:
+        return "aborted", str(report["aborted"])[:_SUMMARY_CAP]
+    failures: dict[str, str | None] = {}
+    texts: dict[str, str] = {}
+    for entry in report.get("errors", ()):
+        failures[entry["phase"]] = None
+        texts.setdefault(entry["phase"], str(entry.get("error") or ""))
+    skipped = {}
+    for phase in (
+        "clustering", "cross_wing", "link_repair",
+        "entity_resolution", "orphan_detection", "centrality",
+    ):
+        detail = report.get(phase, {})
+        if "not_applicable" in detail:
+            # Nothing to score on this install: not a failure, but still named.
+            # Its own key: entity resolution's "skipped" is a count, not a skip.
+            skipped[phase] = f"skipped: {detail['not_applicable']}"
+        elif "error" in detail:
+            failures[phase] = None
+            texts.setdefault(phase, str(detail.get("error") or ""))
+        else:
+            item_failures = len(detail.get("errors", ())) + sum(detail.get("failure_counts", {}).values())
+            if item_failures:
+                failures[phase] = f"{item_failures} item error(s)"
+
+    def render(shown: dict[str, str]) -> str:
+        named = {
+            phase: count if count is not None
+            else ("failed" if phase not in shown else f"failed: {shown[phase]}")
+            for phase, count in failures.items()
+        }
+        named.update(skipped)
+        return ", ".join(f"{phase} ({reason})" for phase, reason in named.items())
+
+    # A phase rendered as skipped shows no error text, so it takes no share.
+    texted = [
+        phase for phase, count in failures.items()
+        if count is None and texts.get(phase) and phase not in skipped
+    ]
+    share = 0
+    if texted:
+        share = max(0, _SUMMARY_CAP - len(render(dict.fromkeys(texted, "")))) // len(texted)
+    shown = {phase: texts[phase][:share] for phase in texted} if share > 0 else {}
+    return ("partial" if failures else "complete"), render(shown)[:_SUMMARY_CAP]
 
 
 async def run_dream_cycle() -> None:
@@ -55,13 +114,15 @@ async def run_dream_cycle() -> None:
         rt = GenesisRuntime.instance()
         store = rt.memory_store
         if rt.db is None or store is None or rt.router is None:
-            logger.warning("Dream cycle skipped — missing runtime dependencies")
+            logger.warning("Dream cycle aborted — missing runtime dependencies")
+            rt.record_job_failure("dream_cycle", error="aborted: missing runtime dependencies")
             return
 
         # MemoryStore always holds the QdrantClient it was constructed with.
         qdrant = store.qdrant_client
         if qdrant is None:
-            logger.warning("Dream cycle skipped — MemoryStore has no Qdrant client")
+            logger.warning("Dream cycle aborted — MemoryStore has no Qdrant client")
+            rt.record_job_failure("dream_cycle", error="aborted: missing Qdrant client")
             return
 
         # Signal heavy workload so Sentinel and watchdog defer restarts.
@@ -81,6 +142,15 @@ async def run_dream_cycle() -> None:
             store=store,
             dry_run=dry_run,
         )
+        outcome, detail = _weekly_outcome(report)
+        report["outcome"] = outcome
+        enqueued = report.get("worklist_enqueued", 0)
+        worklist = (
+            "worklist publication error, " if enqueued is None
+            else f"{enqueued} enqueued for daily drain, "
+        )
+        if enqueued is not None and report.get("worklist_partial"):
+            worklist += "partial worklist published, "
 
         # Write observation with the report
         try:
@@ -95,14 +165,14 @@ async def run_dream_cycle() -> None:
                 type="dream_cycle_report",
                 content=(
                     f"Dream cycle {'DRY RUN' if dry_run else 'LIVE'} "
-                    f"(weekly clustering): "
+                    f"(weekly clustering, {outcome}): "
                     f"{report.get('clusters_found', 0)} clusters found, "
-                    f"{report.get('worklist_enqueued', 0)} enqueued for "
-                    f"daily drain, "
+                    f"{worklist}"
+                    f"{'prior worklist kept, ' if report.get('worklist_preserved') else ''}"
                     f"{report.get('oversize_flagged', 0)} oversize flagged, "
                     f"{report.get('shield', {}).get('members_shielded', 0)} "
                     f"members shielded, "
-                    f"{len(report.get('errors', []))} errors"
+                    f"{detail or 'no phase failures'}"
                 ),
                 priority="low",
                 created_at=datetime.now(UTC).isoformat(),
@@ -110,9 +180,17 @@ async def run_dream_cycle() -> None:
         except Exception:
             pass
 
-        logger.info("Dream cycle complete: %s", report)
+        logger.info("Dream cycle %s: %s", outcome, report)
         with contextlib.suppress(Exception):
-            GenesisRuntime.instance().record_job_success("dream_cycle")
+            if outcome == "complete":
+                rt.record_job_success("dream_cycle")
+            else:
+                # A partial week (phase or item errors) is not fixed by re-running
+                # the whole cycle: it still counts as a failure, but never
+                # triggers the consecutive-failure retry.
+                rt.record_job_failure(
+                    "dream_cycle", error=f"{outcome}: {detail}", retry=outcome != "partial"
+                )
     except Exception as exc:
         logger.exception("Dream cycle failed: %s", exc)
         try:

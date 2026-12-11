@@ -97,6 +97,74 @@ async def test_model_override(loop, mock_invoker):
 
 
 @pytest.mark.asyncio
+async def test_model_switch_takes_the_channels_per_model_effort(loop, mock_invoker, monkeypatch):
+    """`/model opus` with no effort takes the channel's opus default (#4854); an
+    explicit effort still wins, and the stored row keeps what was chosen."""
+    from genesis.channels import config as channel_config
+    from genesis.db.crud import cc_sessions
+
+    monkeypatch.setattr(
+        channel_config,
+        "_load_yaml_merged",
+        lambda name: {"telegram": {"default_effort_by_model": {"opus": "low"}}},
+    )
+    await loop.handle_message("/model opus hello", user_id="tg-9", channel=ChannelType.TELEGRAM)
+    assert mock_invoker.run.call_args[0][0].effort == EffortLevel.LOW
+    row = await cc_sessions.get_active_foreground(
+        loop._db, user_id="tg-9", channel=str(ChannelType.TELEGRAM), thread_id=None
+    )
+    assert (row["model"], row["effort"]) == ("opus", "low")
+
+    await loop.handle_message(
+        "/model opus /effort max hi", user_id="tg-9", channel=ChannelType.TELEGRAM
+    )
+    assert mock_invoker.run.call_args[0][0].effort == EffortLevel.MAX
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_effort_equal_to_the_stored_one_survives_a_switch(
+    loop, mock_invoker, monkeypatch
+):
+    """Stored sonnet/high, then `/model opus /effort high`: the explicit high is kept,
+    not replaced by the opus default (the chokepoint must be handed the effort)."""
+    from genesis.channels import config as channel_config
+    from genesis.db.crud import cc_sessions
+
+    monkeypatch.setattr(
+        channel_config,
+        "_load_yaml_merged",
+        lambda name: {"telegram": {"default_effort_by_model": {"opus": "low"}}},
+    )
+    await loop.handle_message(
+        "/model sonnet /effort high hi", user_id="tg-8", channel=ChannelType.TELEGRAM
+    )
+    await loop.handle_message(
+        "/model opus /effort high hi", user_id="tg-8", channel=ChannelType.TELEGRAM
+    )
+    assert mock_invoker.run.call_args[0][0].effort == EffortLevel.HIGH
+    row = await cc_sessions.get_active_foreground(
+        loop._db, user_id="tg-8", channel=str(ChannelType.TELEGRAM), thread_id=None
+    )
+    assert (row["model"], row["effort"]) == ("opus", "high")
+
+
+@pytest.mark.asyncio
+async def test_restating_the_current_model_keeps_a_chosen_effort(loop, mock_invoker, monkeypatch):
+    from genesis.channels import config as channel_config
+
+    monkeypatch.setattr(
+        channel_config,
+        "_load_yaml_merged",
+        lambda name: {"telegram": {"default_effort_by_model": {"opus": "low"}}},
+    )
+    await loop.handle_message(
+        "/model opus /effort max hi", user_id="tg-7", channel=ChannelType.TELEGRAM
+    )
+    await loop.handle_message("/model opus hi", user_id="tg-7", channel=ChannelType.TELEGRAM)
+    assert mock_invoker.run.call_args[0][0].effort == EffortLevel.MAX
+
+
+@pytest.mark.asyncio
 async def test_effort_override(loop, mock_invoker):
     await loop.handle_message("/effort high hello", user_id="u1", channel=ChannelType.TERMINAL)
     call_args = mock_invoker.run.call_args[0][0]
@@ -197,6 +265,239 @@ async def test_triage_pipeline_fires_on_response(db, mock_invoker, assembler):
     args = triage_mock.call_args[0]
     assert args[1] == "hello"  # user_text
     assert args[2] == "terminal"  # channel
+
+
+@pytest.fixture
+def chat_capture(monkeypatch):
+    """The runtime services capture uses, and a spy where the background task starts."""
+    from unittest.mock import MagicMock
+
+    from genesis.learning import corrections
+    from genesis.runtime import GenesisRuntime
+
+    rt = SimpleNamespace(router=object(), memory_store=object(), idle_detector=None)
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: rt))
+    spy = MagicMock()
+    monkeypatch.setattr(corrections, "spawn_chat_capture", spy)
+    return rt, spy
+
+
+@pytest.mark.asyncio
+async def test_an_owner_chat_message_is_captured_with_the_owners_words(
+    db, mock_invoker, assembler, chat_capture
+):
+    """A quote-reply hands capture the OWNER's words (never the composite), keyed
+    by chat, thread and message; the triage call is unchanged."""
+    rt, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    composite = "[User replied to this message:]\nquoted\n\n[User's reply:]\nstop that"
+    await loop.handle_message_streaming(
+        composite, user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        thread_id="7", intent_text="stop that", message_id=99,
+    )
+    conn, router, memory, turn = spy.call_args.args
+    assert (conn, router, memory) == (db, rt.router, rt.memory_store)
+    assert (turn.chat_id, turn.thread_id, turn.message_id, turn.text) == (42, 7, 99, "stop that")
+    session = await cc_sessions.get_active_foreground(
+        db, user_id="tg-1", channel="telegram", thread_id="7"
+    )
+    assert turn.session_id == session["id"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_turn_starts_before_its_reply_exists(db, mock_invoker, assembler, chat_capture):
+    """The quote check reads Genesis messages stored before the turn began, so the
+    turn must be handed to capture before the model runs (and its reply is sent)."""
+    from datetime import UTC, datetime
+
+    _, spy = chat_capture
+    called_at = []
+
+    async def _stream(inv, on_event=None):
+        called_at.append(datetime.now(UTC).isoformat(timespec="microseconds"))
+        return _make_output()
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "never do that", user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        message_id=5,
+    )
+    assert spy.call_args.args[3].started <= called_at[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [CCTimeoutError("slow"), CCProcessError("boom")])
+async def test_a_turn_whose_call_fails_is_still_captured(
+    db, mock_invoker, assembler, chat_capture, error
+):
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(side_effect=error)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "never do that", user_id="tg-1", channel=ChannelType.TELEGRAM, chat_id="42",
+        message_id=5,
+    )
+    assert spy.call_args.args[3].message_id == 5
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_turn_is_keyed_by_session_and_clock(
+    db, mock_invoker, assembler, chat_capture
+):
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for reply in ("First reply", "Second reply", "Third reply"):
+        mock_invoker.run_streaming.return_value = _make_output(text=reply)
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    # The first turn has no kept reply to check quotes against, so it is skipped.
+    second, third = (c.args[3] for c in spy.call_args_list)
+    assert second.chat_id is None and second.text == "stop that"
+    assert second.earlier == ("First reply",)
+    assert second.session_id == third.session_id and second.message_id < third.message_id
+    assert third.earlier == ("First reply", "Second reply")  # the replies before it
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_turn_with_no_kept_reply_is_not_captured(
+    db, mock_invoker, assembler, chat_capture, caplog
+):
+    """After a restart or reset the loop holds no reply for the session: no quote
+    check (spec S2) is possible, so the turn is skipped rather than risked."""
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    with caplog.at_level("INFO", logger="genesis.cc.conversation"):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    spy.assert_not_called()
+    assert "no earlier reply kept" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_terminal_turn_keeps_the_text_it_showed(
+    db, mock_invoker, assembler, chat_capture
+):
+    """A replay-unsafe failure after text was streamed returns only a notice; the
+    shown text is still kept, so the next turn's quote check covers it."""
+    from genesis.cc.exceptions import CCStreamTruncatedError
+    from genesis.cc.types import StreamEvent
+
+    _, spy = chat_capture
+    calls = 0
+
+    async def _stream(inv, on_event=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await on_event(StreamEvent(event_type="text", text="Shown before "))
+            await on_event(StreamEvent(event_type="text", text="the failure."))
+            raise CCStreamTruncatedError("line over the limit")
+        return _make_output(text=f"Reply {calls}")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    notice = list(loop._replies.values())[0][-1]
+    assert "Shown before the failure." not in notice  # the turn returned a notice
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    earlier = spy.call_args.args[3].earlier
+    assert earlier[:2] == ("Reply 1", "Shown before the failure.")
+    assert earlier[-1] == notice
+
+
+@pytest.mark.asyncio
+async def test_a_turn_with_text_before_a_tool_is_kept_once(
+    db, mock_invoker, assembler, chat_capture
+):
+    """The reply is only the last message; the turn showed more, kept as one entry."""
+    from genesis.cc.types import StreamEvent
+
+    _, spy = chat_capture
+
+    async def _stream(inv, on_event=None):
+        await on_event(StreamEvent(event_type="text", text="Let me check. "))
+        await on_event(StreamEvent(event_type="text", text="Done."))
+        return _make_output(text="Done.")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    assert spy.call_args.args[3].earlier == ("Let me check. Done.",)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_resume_moves_the_kept_replies_to_the_new_session(
+    db, mock_invoker, assembler, chat_capture
+):
+    _, spy = chat_capture
+    await _setup_session_with_cc_sid(db)
+    calls = 0
+
+    async def _stream(inv, on_event=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CCSessionError("session expired")
+        return _make_output(text=f"Reply {calls}", session_id=f"cc-new-{calls}")
+
+    mock_invoker.run_streaming = AsyncMock(side_effect=_stream)
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    loop._remember_reply("resume-sess", "Earlier reply")
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    after = spy.call_args.args[3]
+    assert after.session_id != "resume-sess"
+    assert after.earlier == ("Earlier reply", "Reply 2")  # from before and during the recovery
+    assert "resume-sess" not in loop._replies
+
+
+@pytest.mark.asyncio
+async def test_no_capture_without_a_running_runtime(
+    db, mock_invoker, assembler, chat_capture, monkeypatch
+):
+    """peek(), never instance(): capture does not build a blank runtime."""
+    from genesis.runtime import GenesisRuntime
+
+    _, spy = chat_capture
+    monkeypatch.setattr(GenesisRuntime, "peek", classmethod(lambda cls: None))
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    for _ in range(2):  # the second turn has a kept reply; only the runtime is missing
+        await loop.handle_message_streaming("stop that", user_id="u1", channel=ChannelType.TERMINAL)
+    spy.assert_not_called()
+
+
+def test_reply_memory_is_bounded(loop, monkeypatch):
+    from genesis.cc import conversation
+
+    monkeypatch.setattr(conversation, "_REPLY_SESSIONS", 2)
+    monkeypatch.setattr(conversation, "_REPLY_MEMORY", 2)
+    for session, reply in [("a", "1"), ("a", "2"), ("a", "3"), ("b", "x"), ("c", "y")]:
+        loop._remember_reply(session, reply)
+    assert list(loop._replies) == ["b", "c"]  # the least recently active went first
+    loop._remember_reply("b", "z")
+    assert list(loop._replies) == ["c", "b"]
+    assert list(loop._replies["b"]) == ["x", "z"]
+
+
+@pytest.mark.asyncio
+async def test_no_capture_without_an_owner_message(db, mock_invoker, assembler, chat_capture):
+    """Telegram with no owner message id (another user, a forward) and a gateway
+    channel hand nothing to capture."""
+    _, spy = chat_capture
+    mock_invoker.run_streaming = AsyncMock(return_value=_make_output())
+    loop = ConversationLoop(db=db, invoker=mock_invoker, assembler=assembler, day_boundary_hour=0)
+    await loop.handle_message_streaming(
+        "stop that", user_id="tg-2", channel=ChannelType.TELEGRAM, chat_id="42"
+    )
+    await loop.handle_message_streaming(
+        "stop that", user_id="w1", channel=ChannelType.WEB, chat_id="42", message_id=5
+    )
+    spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -679,6 +980,18 @@ async def test_research_routing_nudge_uses_delivery_model():
     assert "deliver_to_origin=true" in _BG_RESEARCH_ROUTING
     assert "notify=true" not in _BG_RESEARCH_ROUTING
     assert 'profile="research"' in _BG_RESEARCH_ROUTING
+
+
+def test_research_routing_puts_the_answer_to_a_specific_ask_first():
+    """A specific ask gets its answer from the obvious source as the turn's first
+    text, before any further tool call; more digging comes after, announced (#4852)."""
+    from genesis.cc.conversation import _BG_RESEARCH_ROUTING
+
+    block = _BG_RESEARCH_ROUTING
+    assert "## Answer first" in block
+    assert "before any further tool call" in block
+    assert "obvious source" in block
+    assert "say what you are still checking" in block
 
 
 @pytest.mark.asyncio
@@ -1197,3 +1510,97 @@ async def test_a_resumed_turn_reaching_contingency_via_truncation_keeps_identity
         "tool-less router a prompt with no Genesis identity: "
         f"{(system_prompt or '')[:300]!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_queued_model_switch_keeps_an_effort_set_while_it_waited(loop, db):
+    """A model-only switch must not write back the effort from its pre-lock snapshot:
+    an /effort that committed while it waited for the session lock is kept (review
+    finding: inferred effort passed as an explicit override)."""
+    from genesis.cc.types import CCModel, EffortLevel
+
+    await cc_sessions.create(
+        db, id="tg-q-1", session_type="foreground", model="sonnet", effort="high",
+        started_at="2026-11-18T00:00:00+00:00", last_activity_at="2026-11-18T00:00:00+00:00",
+        user_id="tg-q-1", channel=str(ChannelType.TELEGRAM),
+    )
+    snapshot = await cc_sessions.get_by_id(db, "tg-q-1")
+    await cc_sessions.update_model_effort(db, snapshot["id"], effort="max")
+    applied = await loop._persist_overrides(
+        snapshot, CCModel.OPUS, EffortLevel(snapshot["effort"]), effort_explicit=False,
+    )
+    row = await cc_sessions.get_by_id(db, snapshot["id"])
+    assert (row["model"], row["effort"], applied) == ("opus", "max", EffortLevel.MAX)
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_effort_with_a_model_switch_is_written_even_if_unchanged(loop, db):
+    from genesis.cc.types import CCModel, EffortLevel
+
+    await cc_sessions.create(
+        db, id="tg-q-2", session_type="foreground", model="sonnet", effort="high",
+        started_at="2026-11-18T00:00:00+00:00", last_activity_at="2026-11-18T00:00:00+00:00",
+        user_id="tg-q-2", channel=str(ChannelType.TELEGRAM),
+    )
+    snapshot = await cc_sessions.get_by_id(db, "tg-q-2")
+    explicit = EffortLevel(snapshot["effort"])
+    applied = await loop._persist_overrides(
+        snapshot, CCModel.OPUS, explicit, effort_explicit=True,
+    )
+    row = await cc_sessions.get_by_id(db, snapshot["id"])
+    assert (row["model"], row["effort"], applied) == ("opus", str(explicit), explicit)
+
+
+@pytest.mark.asyncio
+async def test_a_switch_takes_the_configured_default_over_an_effort_set_meanwhile(loop, db, monkeypatch):
+    """With a per-model default configured, a real switch applies it even over an
+    /effort that landed while the switch waited (that effort was for the old model)."""
+    from genesis.cc.types import CCModel, EffortLevel
+    from genesis.channels import config as channel_config
+
+    monkeypatch.setattr(
+        channel_config, "_load_yaml_merged",
+        lambda name: {"telegram": {"default_effort_by_model": {"opus": "medium"}}},
+    )
+    await cc_sessions.create(
+        db, id="tg-q-3", session_type="foreground", model="sonnet", effort="high",
+        started_at="2026-11-18T00:00:00+00:00", last_activity_at="2026-11-18T00:00:00+00:00",
+        user_id="tg-q-3", channel=str(ChannelType.TELEGRAM),
+    )
+    snapshot = await cc_sessions.get_by_id(db, "tg-q-3")
+    await cc_sessions.update_model_effort(db, "tg-q-3", effort="max")
+    applied = await loop._persist_overrides(
+        snapshot, CCModel.OPUS, EffortLevel.HIGH, effort_explicit=False,
+    )
+    row = await cc_sessions.get_by_id(db, "tg-q-3")
+    assert (row["model"], row["effort"], applied) == ("opus", "medium", EffortLevel.MEDIUM)
+
+
+@pytest.mark.asyncio
+async def test_the_turn_resolves_model_and_effort_from_the_row_under_the_lock(loop, db):
+    """The snapshot is read before the lock and /model, /effort write without it, so
+    the turn resolves both from one re-read: an /effort set while it waited is used,
+    and a /model that landed meanwhile never runs with the old model (review findings)."""
+    from genesis.cc.types import CCModel, EffortLevel
+
+    await cc_sessions.create(
+        db, id="tg-q-4", session_type="foreground", model="sonnet", effort="high",
+        started_at="2026-11-18T00:00:00+00:00", last_activity_at="2026-11-18T00:00:00+00:00",
+        user_id="tg-q-4", channel=str(ChannelType.TELEGRAM),
+    )
+    snapshot = await cc_sessions.get_by_id(db, "tg-q-4")
+    plain = SimpleNamespace(model_override=None, effort_override=None)
+    tg = ChannelType.TELEGRAM
+
+    await cc_sessions.update_model_effort(db, "tg-q-4", effort="max")
+    fresh, model, effort = await loop._resolve_under_lock(snapshot, plain, tg)
+    assert (model, effort, fresh["effort"]) == (CCModel.SONNET, EffortLevel.MAX, "max")
+    assert await loop._persist_overrides(fresh, model, effort, effort_explicit=False) == "max"
+
+    await cc_sessions.update_model_effort(db, "tg-q-4", model="opus", effort="low")
+    _, model, effort = await loop._resolve_under_lock(snapshot, plain, tg)
+    assert (model, effort) == (CCModel.OPUS, EffortLevel.LOW)
+
+    explicit = SimpleNamespace(model_override=None, effort_override=EffortLevel.MEDIUM)
+    _, model, effort = await loop._resolve_under_lock(snapshot, explicit, tg)
+    assert (model, effort) == (CCModel.OPUS, EffortLevel.MEDIUM)

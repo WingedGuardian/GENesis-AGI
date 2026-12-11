@@ -10,6 +10,7 @@ import asyncio
 import html
 import json
 import logging
+import threading
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
@@ -84,6 +85,18 @@ def _is_numeric_id(value: str) -> bool:
 # as "no reply yet".
 CONFLICT_SENTINEL = "__CONFLICT__"
 
+# Inline buttons on an approval gate. A tap arrives as a callback_query whose
+# data is this prefix plus the keyword the callers already branch on. A tap the
+# main bot reads instead (it is up, so the Guardian is not reading) is answered
+# there as not recorded (channels/telegram/_handler_messages.py).
+_GATE_CALLBACK_PREFIX = "guardian:"
+_GATE_KEYBOARD: dict[str, Any] = {
+    "inline_keyboard": [[
+        {"text": "Approve", "callback_data": f"{_GATE_CALLBACK_PREFIX}APPROVE"},
+        {"text": "Deny", "callback_data": f"{_GATE_CALLBACK_PREFIX}DENY"},
+    ]],
+}
+
 
 class TelegramAlertChannel(AlertChannel):
     """Send alerts via Telegram Bot API using stdlib urllib."""
@@ -105,6 +118,15 @@ class TelegramAlertChannel(AlertChannel):
         # (alert/sent_log.py). None = not recorded (e.g. a container-side use).
         self._sent_log_path = sent_log_path
         self._sent_log_skip_warned = False
+        # A tap counts only from the configured chat (message ids are per
+        # chat). Decided once here so the poll never parses the config: a
+        # numeric id compares as int, an @name with the chat's username.
+        if _is_numeric_id(chat_id):
+            self._chat_numeric: int | None = int(chat_id)
+            self._chat_username = ""
+        else:
+            self._chat_numeric = None
+            self._chat_username = str(chat_id).lstrip("@").lower()
 
     async def send(self, alert: Alert) -> bool:
         """Format and send alert as HTML message to Telegram.
@@ -169,6 +191,66 @@ class TelegramAlertChannel(AlertChannel):
         return await loop.run_in_executor(
             None, self._send_message, text, "HTML",
         )
+
+    async def send_gate(self, text: str) -> int | None:
+        """Send an approval prompt with Approve/Deny buttons; return its message_id.
+
+        A tap is read by `poll_for_keyword`, as is a typed APPROVE/DENY reply
+        to the message (kept as a backup route).
+        """
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None, self._send_message, text, "HTML", _GATE_KEYBOARD,
+        )
+
+    async def close_gate(self, gate_message_id: int) -> None:
+        """Remove a gate's buttons once its wait is over, whatever ended it, so
+        no tap is offered that nothing will read. Best effort, never raises."""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None, self._api_call, "editMessageReplyMarkup",
+            {"chat_id": self._chat_id, "message_id": gate_message_id},
+        )
+
+    def _api_call(self, method: str, payload: dict[str, Any]) -> bool:
+        """A side call (answer a tap, drop buttons). Never raises: its failure,
+        common for a stale tap, must not decide or lose a gate's answer."""
+        req = urllib.request.Request(  # noqa: S310 - stdlib-only guardian; https endpoint from config
+            f"{self._api_base}/{method}", data=json.dumps(payload).encode("utf-8"),
+            method="POST", headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:  # noqa: S310 - stdlib-only guardian; https endpoint from config
+                return bool(json.loads(resp.read()).get("ok"))
+        except Exception as exc:
+            logger.info("Telegram %s failed (ignored): %s", method, exc)
+            return False
+
+    def _chat_matches(self, chat: object) -> bool:
+        if not isinstance(chat, dict):
+            return False
+        if self._chat_numeric is not None:
+            return chat.get("id") == self._chat_numeric
+        username = chat.get("username")
+        return isinstance(username, str) and username.lower() == self._chat_username
+
+    def _gate_tap(self, update: dict, gate_message_id: int, keywords: frozenset[str]):
+        """(keyword, callback id) for a tap on the gate's own button, else None."""
+        query = update.get("callback_query")
+        if not isinstance(query, dict):
+            return None
+        message = query.get("message")
+        if not isinstance(message, dict) or message.get("message_id") != gate_message_id:
+            return None
+        if not self._chat_matches(message.get("chat")):
+            return None
+        data = query.get("data")
+        if not isinstance(data, str) or not data.startswith(_GATE_CALLBACK_PREFIX):
+            return None
+        keyword = data[len(_GATE_CALLBACK_PREFIX):]
+        if keyword not in keywords:
+            return None
+        return keyword, query.get("id")
 
     async def poll_for_keyword(
         self,
@@ -235,11 +317,14 @@ class TelegramAlertChannel(AlertChannel):
 
         return "\n".join(parts)
 
-    def _send_message(self, text: str, parse_mode: str = "HTML") -> int | None:
+    def _send_message(
+        self, text: str, parse_mode: str = "HTML",
+        reply_markup: dict[str, Any] | None = None,
+    ) -> int | None:
         """Send a message via Telegram sendMessage API.
 
         Returns the sent message_id on success, or None on failure. The
-        message_id is the reply target the keyword-approval gate polls for.
+        message_id is what the approval gate polls taps and replies for.
         """
         url = f"{self._api_base}/sendMessage"
         payload: dict[str, Any] = {
@@ -250,6 +335,8 @@ class TelegramAlertChannel(AlertChannel):
         }
         if self._thread_id:
             payload["message_thread_id"] = int(self._thread_id)
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
 
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(  # noqa: S310 - stdlib-only guardian; https endpoint from config
@@ -277,6 +364,7 @@ class TelegramAlertChannel(AlertChannel):
                 return self._send_message(
                     _display_text(text),
                     parse_mode="",
+                    reply_markup=reply_markup,
                 )
             return None
         except Exception as exc:
@@ -289,7 +377,7 @@ class TelegramAlertChannel(AlertChannel):
         keywords: frozenset[str],
         timeout_s: int = 25,
     ) -> str | None:
-        """Long-poll getUpdates for a keyword REPLY to the gate message.
+        """Long-poll getUpdates for a button tap on, or a keyword REPLY to, the gate message.
 
         Reads updates via getUpdates with a server-side long-poll
         (``timeout``=timeout_s). Critically, NO ``offset`` is sent: the main
@@ -305,11 +393,21 @@ class TelegramAlertChannel(AlertChannel):
         ["message"] once silently disabled the main bot's ``callback_query``
         (inline-button) delivery for ~5 days (#666 regression). We send an empty
         list, which Telegram treats as the default set (message + callback_query
-        + …) — never narrowing it; our reply filter still ignores non-message
-        updates.
+        + …; the main bot sends the same) — never narrowing it to fewer types
+        than that. Sending it on every poll also re-sets the
+        filter to that default, so taps are subscribed for as long as a gate
+        waits; the Bot API does not report the filter to a polling bot, so a
+        test pins this value.
+
+        A tap counts only on the gate message's own button, in the configured
+        chat. It is answered ("Received") on a separate thread, in a call that
+        cannot raise, so the acknowledgement neither delays the keyword (a tap
+        just before a deadline stays on time) nor can lose it (a stale tap's
+        answer often fails, and with no offset the same update returns every
+        poll, so a lost keyword would leave the gate unanswerable).
 
         Returns:
-            - the matched keyword (uppercased) if a reply matches,
+            - the matched keyword (uppercased) if a tap or reply matches,
             - CONFLICT_SENTINEL on HTTP 409 (main bot is long-polling the same
               token — proof it's alive),
             - None if no matching reply arrived in this window (caller loops).
@@ -341,8 +439,27 @@ class TelegramAlertChannel(AlertChannel):
                 logger.warning("Telegram getUpdates returned not ok: %s", result)
                 return None
             for update in result.get("result", []):
+                if not isinstance(update, dict):
+                    continue
+                tap = self._gate_tap(update, gate_message_id, keywords)
+                if tap is not None:
+                    keyword, query_id = tap
+                    if query_id:
+                        # Off the answer path: the acknowledgement is cosmetic
+                        # and can take up to the socket timeout, which must
+                        # never turn a tap made before a deadline into a late one.
+                        threading.Thread(
+                            target=self._api_call,
+                            args=("answerCallbackQuery",
+                                  {"callback_query_id": query_id, "text": "Received"}),
+                            daemon=True,
+                        ).start()
+                    return keyword
                 message = update.get("message")
                 if not isinstance(message, dict):
+                    continue
+                # Message ids are per chat: a reply counts only in the gate's chat.
+                if not self._chat_matches(message.get("chat")):
                     continue
                 reply_to = message.get("reply_to_message")
                 if not isinstance(reply_to, dict):

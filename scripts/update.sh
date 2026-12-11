@@ -537,6 +537,9 @@ fi
 # candidate editing it could switch the refusal off.
 # shellcheck source=scripts/lib/gnu_timeout.sh
 . "$SCRIPT_DIR/lib/gnu_timeout.sh"
+# The pre-update backup's lock-wait bound, shared with backup.sh (#5288).
+# shellcheck source=scripts/lib/dr_lock.sh
+. "$SCRIPT_DIR/lib/dr_lock.sh"
 
 # ── Suppression-outcome channel, CONSUMED (cleared) BEFORE anything in this
 # deploy can repair the keys.
@@ -843,6 +846,9 @@ echo ""
 PRE_UPDATE_DEGRADED=""
 if [ -x "$GENESIS_ROOT/scripts/backup.sh" ]; then
     echo "--- Pre-update backup ---"
+    # backup.sh's own output is shown only after it returns, so say up front
+    # that this step can wait for a running scheduled backup (#5288).
+    echo "  (waits up to $(dr_lock_update_wait_s)s if a scheduled backup is running)"
     _backup_run_id="update-$(date -u +%Y%m%dT%H%M%SZ)-$$"
     _backup_log=$(mktemp "${TMPDIR:-/tmp}/genesis-update-backup.XXXXXX")
     _backup_rc=0
@@ -2428,6 +2434,13 @@ while IFS= read -r _line; do
     echo "  (backed up and cleared local edits to $_eph before the rebuild: $EPHEMERAL_BACKUP_ROOT/live/$_eph)"
 done <<< "$_live_status"
 genesis_checkout_unlock
+# BEGIN live-kit-install (#3492 D2c; extracted by tests/test_scripts/test_deploy_candidates_boot_repair.py)
+# The boot repair kit from HEAD, before the rebuild's readiness reads it: that
+# refusal rolls back before bootstrap could reinstall it. HEAD's kit sources are
+# reviewed main's (admission refuses them). Never fatal: readiness names a bad kit.
+python3 -I -S "$SCRIPT_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME" {_UPDATE_LOCK_FD}>&- \
+    || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
+# END live-kit-install
 echo "--- Rebuilding live ---"
 # The engine records how far its move got as "live_move" in this run's own
 # "merging" row (live-helpers reads it on a rollback; update_state_guard.py and
@@ -2582,7 +2595,8 @@ PYEOF
 _tier2_pending_since_baseline() {
     local _baseline="" _rc=0 _activated=""
     local -a _tier2=(scripts/systemd scripts/bootstrap.sh scripts/update.sh
-        scripts/lib/cc_version.sh scripts/hooks pyproject.toml)
+        scripts/lib/cc_version.sh scripts/cc_settings_align.sh scripts/setup_claude_config.py
+        config/cc-global-settings.yaml .claude/settings.json scripts/hooks pyproject.toml)
     if [ "${ON_LIVE:-0}" = 1 ] \
         && _activated="$(git -C "$GENESIS_ROOT" rev-parse -q --verify 'refs/genesis/live-activated^{commit}' 2>/dev/null)" \
         && [ -n "$_activated" ] \
@@ -2843,6 +2857,15 @@ if [ -f "$SCRIPT_DIR/lib/memory_resilience.sh" ]; then
     memory_resilience_apply
     # Retrofit the raised PID/task ceiling on existing installs (idempotent).
     pid_budget_apply
+    echo ""
+fi
+
+# ── Genesis Claude Code plugins — re-run VISIBLY (bootstrap applied them, but `tail -10` ate its output). This is
+# where an existing install first registers plugins/ (e.g. genesis-secret-redact) and where a warning such as a
+# missing `claude` must be seen. Idempotent: an up-to-date install prints one line per plugin.
+if [ -f "$SCRIPT_DIR/cc_plugins.py" ] && [ -x "$VENV_DIR/bin/python" ]; then
+    "$VENV_DIR/bin/python" "$SCRIPT_DIR/cc_plugins.py" apply --repo-root "$GENESIS_ROOT" \
+        || echo "  WARNING: Genesis Claude Code plugins not installed (see above); re-attempted on the next update"
     echo ""
 fi
 

@@ -427,11 +427,10 @@ def test_chat_scope_stays_required_at_the_chokepoint():
 def test_telegram_does_not_stack_the_home_model_prefix_on_a_contingency_reply():
     """The outer `[Sonnet / High]` came from the Telegram streamer's prefix,
     which names the HOME model and was prepended to every final reply."""
-    from types import SimpleNamespace
-
     from genesis.channels.telegram._handler_messages import _with_model_prefix
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
 
-    streamer = SimpleNamespace(_prefix="[Sonnet / High]")
+    streamer = DraftStreamer(bot=None, chat_id=1, draft_id=1, prefix="[Sonnet / High]")
     backup = f"{CONTINGENCY_HEADER_PREFIX} via router-x — CC limits reached]\n\nanswer"
     assert _with_model_prefix(streamer, backup) == backup
     # The home model's own reply keeps its prefix.

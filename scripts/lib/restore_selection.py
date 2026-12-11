@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 
@@ -107,6 +108,11 @@ def active_workspace(root: Path) -> Path | None:
     return work
 
 
+def marker_format(path: Path) -> str:
+    with path.open() as stream:
+        return stream.readline(128).rstrip('\r\n') or 'legacy'
+
+
 def selection(root: Path, identity: str, snapshot: str | None, refresh: bool, marker: str) -> Path:
     private(root)
     active = root / 'active.json'
@@ -124,10 +130,8 @@ def selection(root: Path, identity: str, snapshot: str | None, refresh: bool, ma
         sid = hashlib.sha256(os.fsencode(identity + '\0' + snapshot)).hexdigest()
         work = root / sid
         marker_path = Path(marker)
-        with marker_path.open() as stream:
-            marker_format = stream.readline(128).rstrip('\r\n') or 'legacy'
         state = {'version': 1, 'backend': identity, 'snapshot': snapshot,
-                 'format': marker_format, 'marker_sha256': digest(marker_path), 'components': {}}
+                 'format': marker_format(marker_path), 'marker_sha256': digest(marker_path), 'components': {}}
         if not work.exists():
             # Own only the unpublished pathname. After rename the context sees
             # it absent and leaves committed work available for pointer retry.
@@ -181,18 +185,35 @@ def selection(root: Path, identity: str, snapshot: str | None, refresh: bool, ma
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=['open', 'pinned', 'inventory', 'cached', 'publish', 'state', 'marker', 'format', 'mode'])
-    parser.add_argument('root', type=Path)
+    parser.add_argument('command', choices=[
+        'open', 'pinned', 'inventory', 'cached', 'publish', 'state', 'marker', 'format', 'mode',
+        'validate-stamp', 'validate-marker',
+    ])
+    parser.add_argument('root')
     parser.add_argument('args', nargs='*')
     args = parser.parse_args()
-    root, values = args.root, args.args
+    if args.command == 'validate-stamp':
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', args.root):
+            raise ValueError('invalid snapshot stamp')
+        datetime.strptime(args.root, '%Y%m%dT%H%M%SZ')
+        return
+    root, values = Path(args.root), args.args
+    if args.command == 'validate-marker':
+        marker_format(root)
+        return
     if args.command == 'pinned':
         for item in [root, *root.parents]:
             if item.is_symlink():
                 raise ValueError('symlink in restore selection path')
         work = active_workspace(root)
         if work is not None:
-            print(workspace_state(work)['snapshot'])
+            state = workspace_state(work)
+            if values:
+                if state['backend'] != values[0]:
+                    raise ValueError('backend changed; use --refresh-snapshot to select it explicitly')
+                if digest(work / 'COMPLETE') != state['marker_sha256']:
+                    raise ValueError('selected COMPLETE marker changed')
+            print(state['snapshot'])
         return
     if args.command == 'open':
         print(selection(root, values[0], values[1] or None, values[2] == 'true', values[3]))

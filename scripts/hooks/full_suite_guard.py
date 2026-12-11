@@ -145,10 +145,10 @@ _VALUE_FLAGS = {
 def _pytest_args(seg: Segment) -> list[str]:
     """Positional+flag args AFTER the pytest command word (entrypoint stripped)."""
     argv = seg.argv
-    if seg.exe == "pytest":
+    if _basename(seg.exe) in ("pytest", "py.test"):
         return argv[1:]  # drop argv[0] entrypoint (may be a /path/to/pytest)
     for i, tok in enumerate(argv):
-        if tok == "-m" and i + 1 < len(argv) and argv[i + 1] == "pytest":
+        if tok == "-m" and i + 1 < len(argv) and argv[i + 1] in ("pytest", "py.test"):
             return argv[i + 2 :]
     return argv  # unreachable when is_pytest_invocation(seg) is True
 
@@ -329,7 +329,7 @@ def _carried_pytest_args(seg: Segment) -> list[str] | None:
             confident = confident and "=" in tok
             i += 1
             continue
-        if _basename(tok).split("@", 1)[0] != "pytest":  # uv permits `pytest@8.3.5`
+        if _basename(tok).split("@", 1)[0] not in ("pytest", "py.test"):  # uv permits `pytest@8`
             if confident:
                 return None  # the command is known, and it is not pytest
             i += 1  # unsure which token is the command — keep looking for one

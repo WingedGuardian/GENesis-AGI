@@ -37,10 +37,12 @@ import asyncio
 import json
 import logging
 import random
+import sqlite3
 import statistics
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -50,9 +52,12 @@ if TYPE_CHECKING:
     from genesis.memory.store import MemoryStore
     from genesis.routing.router import Router
 
+from genesis.memory._locks import memory_id_lock, write_memory_ids
 from genesis.memory.adversarial_review import SynthesisBlockedError
+from genesis.observability.failure_details import error_summary
 
 logger = logging.getLogger(__name__)
+
 
 # ── Configuration ────────────────────────────────────────────────────────
 
@@ -84,7 +89,7 @@ DAILY_SYNTHESIS_BUDGET: int = 100
 WORKLIST_CAP: int = 500
 # Max times a capacity-failed drain slice is reset to pending before it is
 # completed with a WARNING instead (no infinite retry). Bounds queue CLAIMS
-# (deferred_work_queue.attempts, ++ on each mark_processing), so ~3 daily drains
+# (deferred_work_queue.attempts, ++ on each claim_pending), so ~3 daily drains
 # will re-attempt an outage-blocked slice before it is let go; the weekly
 # re-cluster re-surfaces its members regardless (staleness_policy=DRAIN).
 _SLICE_ATTEMPT_CAP: int = 3
@@ -225,6 +230,7 @@ async def run(
 
     # Phase 2 — Cluster within each bucket (chunked for safety)
     all_clusters: list[list[dict]] = []
+    clustering_failures: Counter[str] = Counter()
     bucket_sizes: dict[str, int] = {}
     for (wing, room), points in buckets.items():
         bucket_sizes[f"{wing}/{room}"] = len(points)
@@ -249,11 +255,13 @@ async def run(
                 continue
             clusters = await _cluster_bucket(
                 qdrant, chunk, wing, room,
-                threshold=similarity_threshold,
+                threshold=similarity_threshold, failures=clustering_failures,
             )
             all_clusters.extend(clusters)
 
     report["bucket_sizes"] = bucket_sizes
+    report["clustering"] = {"failure_counts": dict(clustering_failures)}
+    incomplete_worklist = bool(clustering_failures)
 
     report["clusters_found"] = len(all_clusters)
     logger.info("Dream cycle %s: found %d clusters", run_id[:8], len(all_clusters))
@@ -267,29 +275,45 @@ async def run(
     # Finds memories that are similar across different wings. Creates links
     # but never merges or deprecates cross-wing. Runs in both dry_run and live.
     try:
-        cross_wing = await _cross_wing_scan(
+        cross_wing, errors = await _cross_wing_scan(
             qdrant=qdrant, db=db, buckets=buckets, run_id=run_id,
         )
         report["cross_wing_findings"] = cross_wing
+        report["cross_wing"] = {"failure_counts": errors}
+        # Cross-wing links contribute to the activation scores used by the shield.
+        incomplete_worklist |= bool(errors)
         if cross_wing:
             logger.info(
                 "Dream cycle %s: %d cross-wing finding(s)",
                 run_id[:8], len(cross_wing),
             )
-    except Exception:
+    except Exception as exc:
+        incomplete_worklist = True
         logger.warning("Cross-wing scan failed", exc_info=True)
         report["cross_wing_findings"] = []
+        report["errors"].append({"phase": "cross_wing", "error": error_summary(exc)})
+    finally:
+        # A link insert that failed after its implicit BEGIN leaves the shared
+        # connection holding the write lock, so the owned writers for the
+        # worklist and centrality would wait on it until busy_timeout. Commit,
+        # not rollback: a rollback would discard other tasks' pending statements.
+        if db.in_transaction:
+            try:
+                await db.commit()
+            except Exception:
+                logger.warning(
+                    "Dream cycle %s: settling the shared connection failed",
+                    run_id[:8], exc_info=True,
+                )
 
     # Phase 2c — Importance shield. Remove high-salience members (percentile
     # activation / centrality, or a confidence floor) from clusters BEFORE they
     # are enqueued, so the merge path never consolidates them away. Thresholds
     # are computed over the true (non-deprecated) population in `buckets` here
-    # and frozen into each slice for the drain's live re-check. A shield failure
-    # must degrade toward LESS write authority — but pre-live (drain is SHADOW)
-    # the safe degradation is to enqueue UNSHIELDED and flag loudly: the drain's
-    # `shield_missing_thresholds` counter then stays non-zero, which is the
-    # explicit precondition gate on the future live-merge flip.
+    # and frozen into each slice for the drain's live re-check. If the shield
+    # fails, the prior worklist remains available with its original thresholds.
     shield_thresholds: dict[str, Any] | None = None
+    shield_failed = False
     try:
         from genesis.memory import dream_shield
 
@@ -315,12 +339,11 @@ async def run(
             **shield_stats,
         }
     except Exception as exc:
-        report["errors"].append({"phase": "shield", "error": str(exc)})
+        incomplete_worklist = shield_failed = True
+        report["errors"].append({"phase": "shield", "error": error_summary(exc)})
         report["shield"] = {"enabled": False, "error": str(exc)}
         logger.warning(
-            "Dream cycle %s: importance shield failed — enqueuing UNSHIELDED "
-            "(shadow-safe; the drain's shield_missing_thresholds gate blocks the "
-            "live flip): %s",
+            "Dream cycle %s: importance shield failed: %s",
             run_id[:8], exc, exc_info=True,
         )
 
@@ -328,21 +351,56 @@ async def run(
     # Destructive synthesis/deprecate moved OUT of this weekly pass into
     # run_synthesis_drain (bounded daily slices). This enqueue runs in ALL modes:
     # clustering + worklist maintenance IS the weekly job; the merge decision is
-    # gated on the drain side. Supersedes last week's worklist (a fresh full
-    # re-cluster is authoritative).
-    try:
-        worklist = await _persist_worklist(
-            db, all_clusters, weekly_run_id=run_id, cap=WORKLIST_CAP,
-            shield_thresholds=shield_thresholds,
-        )
-        report["worklist_enqueued"] = worklist["enqueued"]
-        report["oversize_flagged"] = worklist["oversize_flagged"]
-    except Exception as exc:
-        report["errors"].append({"phase": "worklist_persist", "error": str(exc)})
+    # gated on the drain side. A complete candidate list is authoritative,
+    # even if it is empty. After an incomplete scan, the prior list is kept
+    # only while it still has pending slices, or when the shield failed (an
+    # unshielded list is unsafe). Otherwise the fresh ranked list is published
+    # and flagged partial, so the drain is not left idle until the next week.
+    # A failed count keeps the prior list. The count runs before the replace
+    # transaction; the daily drain is scheduled hours after the weekly scan.
+    keep_prior = shield_failed
+    if incomplete_worklist and not keep_prior:
+        from genesis.resilience.deferred_work import DeferredWorkQueue
+
+        try:
+            keep_prior = await DeferredWorkQueue(db).count_pending(WORKLIST_WORK_TYPE) > 0
+        except Exception as exc:
+            keep_prior = True
+            report["errors"].append({"phase": "worklist_pending_count", "error": error_summary(exc)})
+            logger.warning(
+                "Dream cycle %s: pending worklist count failed", run_id[:8], exc_info=True,
+            )
+    if incomplete_worklist and keep_prior:
+        report["worklist_preserved"] = True
         logger.warning(
-            "Dream cycle %s: worklist persist failed: %s",
-            run_id[:8], exc, exc_info=True,
+            "Dream cycle %s: incomplete candidate scan — keeping prior worklist", run_id[:8],
         )
+    else:
+        if incomplete_worklist:
+            report["worklist_partial"] = True
+            logger.warning(
+                "Dream cycle %s: incomplete candidate scan — no pending prior slices, "
+                "publishing the partial worklist", run_id[:8],
+            )
+        try:
+            worklist = await _persist_worklist(
+                db, all_clusters, weekly_run_id=run_id, cap=WORKLIST_CAP,
+                shield_thresholds=shield_thresholds,
+            )
+            report["worklist_enqueued"] = worklist["enqueued"]
+            report["oversize_flagged"] = worklist["oversize_flagged"]
+            if "writer_close_error" in worklist:
+                # The batch committed and is visible; only the writer's close failed.
+                report["errors"].append(
+                    {"phase": "worklist_writer_close", "error": worklist["writer_close_error"]},
+                )
+        except Exception as exc:
+            report["worklist_enqueued"] = None
+            report["errors"].append({"phase": "worklist_persist", "error": error_summary(exc)})
+            logger.warning(
+                "Dream cycle %s: worklist persist failed: %s",
+                run_id[:8], exc, exc_info=True,
+            )
 
     # ── Sprint 2 phases (each handles dry_run internally) ──────────────
 
@@ -357,7 +415,7 @@ async def run(
 
         report["link_repair"] = await run_link_repair(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "link_repair", "error": str(exc)})
+        report["errors"].append({"phase": "link_repair", "error": error_summary(exc)})
         logger.warning("Dream phase link_repair failed: %s", exc, exc_info=True)
 
     # Phase 6 — Entity resolution (dedup + contradiction detection).
@@ -373,7 +431,7 @@ async def run(
             **phase_kwargs, buckets=buckets,
         )
     except Exception as exc:
-        report["errors"].append({"phase": "entity_resolution", "error": str(exc)})
+        report["errors"].append({"phase": "entity_resolution", "error": error_summary(exc)})
         logger.warning("Dream phase entity_resolution failed: %s", exc, exc_info=True)
 
     # Phase 7 — Orphan detection
@@ -382,7 +440,7 @@ async def run(
 
         report["orphan_detection"] = await run_orphan_detection(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "orphan_detection", "error": str(exc)})
+        report["errors"].append({"phase": "orphan_detection", "error": error_summary(exc)})
         logger.warning("Dream phase orphan_detection failed: %s", exc, exc_info=True)
 
     # Phase 8 — Centrality recomputation (runs even in dry_run)
@@ -391,7 +449,7 @@ async def run(
 
         report["centrality"] = await run_centrality_recompute(**phase_kwargs)
     except Exception as exc:
-        report["errors"].append({"phase": "centrality", "error": str(exc)})
+        report["errors"].append({"phase": "centrality", "error": error_summary(exc)})
         logger.warning("Dream phase centrality failed: %s", exc, exc_info=True)
 
     return report
@@ -428,10 +486,11 @@ async def _persist_worklist(
     weekly_run_id: str,
     cap: int = WORKLIST_CAP,
     shield_thresholds: dict[str, Any] | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Persist the top-value clusters as the daily-drain worklist.
 
-    Returns ``{"enqueued": n, "oversize_flagged": n, "superseded": n}``.
+    Returns enqueued, oversize-flagged, and superseded counts on success, plus
+    ``writer_close_error`` when the writer failed to close after its commit.
 
     ``shield_thresholds`` (when set) is frozen into each slice payload as a
     ``shield`` block, so the daily drain re-checks live members against the same
@@ -439,19 +498,16 @@ async def _persist_worklist(
     during the drain week). Absent it, slices carry no block — backward
     compatible with pre-shield rows.
 
-    Supersedes any prior ``dream_synthesis_slice`` rows (a fresh full re-cluster
-    is authoritative) via an explicit synchronous supersede — NOT a staleness
-    policy, so it never races the recovery expiry cadence. Enqueues in value order
-    under a single priority so the FIFO-within-priority drain order == value order.
+    Replaces the prior non-processing ``dream_synthesis_slice`` rows in one
+    transaction. Enqueues in value order under one priority so the drain
+    processes higher-value slices first.
     Stores only member ids + (wing, room) + weekly_run_id; the drain re-fetches
     live payloads (rehydrate), so a stale snapshot can't merge deprecated members.
     Oversize clusters (> MAX_CLUSTER_SIZE) are never enqueued — flagged for
     manual review here instead (FM-1).
     """
-    from genesis.resilience.deferred_work import DRAIN, MEMORY_OPS, DeferredWorkQueue
+    from genesis.resilience.deferred_work import MEMORY_OPS, DeferredWorkQueue
 
-    queue = DeferredWorkQueue(db)
-    superseded = await queue.supersede(WORKLIST_WORK_TYPE)
     oversize = [c for c in clusters if len(c) > MAX_CLUSTER_SIZE]
     for cluster in oversize:
         logger.info(
@@ -462,7 +518,7 @@ async def _persist_worklist(
         )
     ranked = _rank_and_cap_clusters(clusters, cap=cap)
 
-    enqueued = 0
+    payloads: list[str] = []
     for cluster in ranked:
         payload_dict: dict[str, Any] = {
             "member_ids": [item["id"] for item in cluster],
@@ -473,25 +529,31 @@ async def _persist_worklist(
         }
         if shield_thresholds is not None:
             payload_dict["shield"] = shield_thresholds
-        payload = json.dumps(payload_dict)
-        item_id = await queue.enqueue(
-            WORKLIST_WORK_TYPE, None, MEMORY_OPS, payload,
-            "dream_cycle weekly synthesis worklist",
-            staleness_policy=DRAIN,
-        )
-        if item_id is not None:
-            enqueued += 1
+        payloads.append(json.dumps(payload_dict))
+
+    superseded, close_error = await DeferredWorkQueue(db).replace_worklist(
+        WORKLIST_WORK_TYPE, priority=MEMORY_OPS, payloads=payloads,
+        reason="dream_cycle weekly synthesis worklist",
+    )
+    enqueued = len(payloads)
 
     logger.info(
-        "Dream cycle %s: worklist superseded %d prior, enqueued %d/%d clusters, "
+        "Dream cycle %s: worklist superseded %d prior, enqueued %d clusters, "
         "%d oversize flagged",
-        weekly_run_id[:8], superseded, enqueued, len(ranked), len(oversize),
+        weekly_run_id[:8], superseded, enqueued, len(oversize),
     )
-    return {
+    result: dict[str, Any] = {
         "enqueued": enqueued,
         "oversize_flagged": len(oversize),
         "superseded": superseded,
     }
+    if close_error is not None:
+        logger.warning(
+            "Dream cycle %s: worklist committed, but its writer failed to close",
+            weekly_run_id[:8], exc_info=close_error,
+        )
+        result["writer_close_error"] = error_summary(close_error)
+    return result
 
 
 def _rehydrate_cluster(
@@ -581,8 +643,8 @@ async def run_synthesis_drain(
         #  - shield_skipped: clusters completed as no-op because shielding left
         #    <2 mergeable members (distinct from stale_skipped)
         #  - shield_missing_thresholds: slices with no frozen shield block while
-        #    the shield is enabled (pre-upgrade rows / enqueue-time shield
-        #    failure) — must reach 0 before the PR2 live-merge flip
+        #    the shield is enabled (older slices or slices enqueued while
+        #    the shield was disabled) — must reach 0 before the live-merge flip
         "shield_members_skipped": 0, "shield_skipped": 0,
         "shield_missing_thresholds": 0,
         # Capacity-recovery lifecycle (see the per-slice completion loop below):
@@ -613,9 +675,8 @@ async def run_synthesis_drain(
         item = await queue.next_pending(work_type=WORKLIST_WORK_TYPE)
         if item is None:
             break
-        if not await queue.mark_processing(item["id"]):
-            # Row deleted between fetch and claim (weekly supersede racing this
-            # drain — near-impossible by schedule, cheap to guard: FM-10).
+        if not await queue.claim_pending(item["id"]):
+            # A replacement or another drain won after this row was selected.
             continue
         try:
             payload = json.loads(item["payload_json"])
@@ -648,9 +709,9 @@ async def run_synthesis_drain(
         # A member whose salience rose during the drain week (e.g. retrieved
         # more) is removed here even though it passed at enqueue. Enable state
         # is read LIVE inside shield_filter_live, so an operator can disable the
-        # shield mid-week. A slice with no shield block predates the shield (or
-        # its enqueue-time computation failed) — do NOT filter (no bar to filter
-        # against), but count it: this counter must be 0 before the live flip.
+        # shield mid-week. Older slices and slices made with the shield
+        # disabled can lack thresholds. Count these when the shield is enabled:
+        # this counter must be 0 before the live flip.
         from genesis.memory import dream_shield, dream_shield_config
 
         shield_block = payload.get("shield")
@@ -726,7 +787,7 @@ async def run_synthesis_drain(
             if outcome not in ("exhausted", "unattempted"):
                 await queue.mark_completed(item["id"])
                 continue
-            # attempts was bumped by the mark_processing claim above, so
+            # attempts was bumped by the claim_pending call above, so
             # item["attempts"] (pre-claim) + 1 is this drain's claim number.
             attempt_no = item["attempts"] + 1
             charge_cap = outcome == "exhausted" and not capacity_abort
@@ -813,14 +874,14 @@ async def _cross_wing_scan(
     run_id: str,
     top_n_per_wing: int = 20,
     similarity_threshold: float = 0.90,
-) -> list[dict]:
+) -> tuple[list[dict], dict[str, int]]:
     """Scan for similar memories across different wings.
 
     Takes the top-N highest-confidence memories from each wing and searches
     for cross-wing matches via Qdrant similarity search. Creates links for
     findings but never merges or deprecates.
 
-    Returns a list of finding dicts for the report.
+    Returns the findings and item failure counts for the report.
     """
     from genesis.qdrant.collections import search as qdrant_search
 
@@ -831,7 +892,7 @@ async def _cross_wing_scan(
 
     wings = list(wing_points.keys())
     if len(wings) < 2:
-        return []
+        return [], {}
 
     # Take top-N per wing by confidence
     wing_top: dict[str, list[dict]] = {}
@@ -843,10 +904,11 @@ async def _cross_wing_scan(
         )
         wing_top[wing] = sorted_pts[:top_n_per_wing]
 
-    # Get vectors for top points
-    all_top_ids = [p["id"] for pts in wing_top.values() for p in pts]
+    # Get vectors for the points used as queries; the last wing is only searched.
+    all_top_ids = [p["id"] for wing in wings[:-1] for p in wing_top[wing]]
+    errors: Counter[str] = Counter()
     vectors = await asyncio.to_thread(
-        _batch_get_vectors, qdrant, all_top_ids,
+        _batch_get_vectors, qdrant, all_top_ids, failures=errors,
     )
 
     findings: list[dict] = []
@@ -869,7 +931,8 @@ async def _cross_wing_scan(
                         limit=5,
                         wing=wing_b,
                     )
-                except Exception:
+                except Exception as exc:
+                    errors[f"search/{type(exc).__name__}"] += 1
                     continue
 
                 for hit in hits:
@@ -906,11 +969,9 @@ async def _cross_wing_scan(
                                 created_at=datetime.now(UTC).isoformat(),
                             )
                             link_count += 1
-                    except Exception:
-                        logger.debug(
-                            "Cross-wing link creation failed",
-                            exc_info=True,
-                        )
+                    except Exception as exc:
+                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
+                            errors[f"link/{type(exc).__name__}"] += 1
 
                     findings.append({
                         "wing_a": wing_a,
@@ -930,7 +991,7 @@ async def _cross_wing_scan(
         except Exception:
             pass
 
-    return findings
+    return findings, dict(errors)
 
 
 
@@ -944,6 +1005,7 @@ def _cluster_bucket_sync(
     room: str,
     *,
     threshold: float,
+    failures: Counter[str] | None = None,
 ) -> list[list[dict]]:
     """Find connected components of similar memories within a (wing, room) bucket.
 
@@ -960,14 +1022,14 @@ def _cluster_bucket_sync(
 
     # Batch-retrieve all vectors for this bucket in one call
     # (avoids N sync blocking calls to Qdrant)
-    vector_map = _batch_get_vectors(qdrant, [p["id"] for p in points])
+    vector_map = _batch_get_vectors(qdrant, [p["id"] for p in points], failures=failures)
 
     # Build similarity graph
     n_points = len(points)
     for idx, point in enumerate(points):
         pid = point["id"]
         vec = vector_map.get(pid)
-        if vec is None:
+        if not vec:
             continue
         try:
             neighbors = search(
@@ -978,7 +1040,9 @@ def _cluster_bucket_sync(
                 wing=wing,
                 room=room,
             )
-        except Exception:
+        except Exception as exc:
+            if failures is not None:
+                failures[f"search/{type(exc).__name__}"] += 1
             logger.debug("Could not search neighbors for %s", pid)
             continue
 
@@ -1020,20 +1084,23 @@ async def _cluster_bucket(
     room: str,
     *,
     threshold: float,
+    failures: Counter[str] | None = None,
 ) -> list[list[dict]]:
     """Async wrapper — offloads blocking Qdrant search I/O to thread pool."""
     return await asyncio.to_thread(
-        _cluster_bucket_sync, qdrant, points, wing, room, threshold=threshold,
+        _cluster_bucket_sync, qdrant, points, wing, room, threshold=threshold, failures=failures,
     )
 
 
 def _batch_get_vectors(
-    qdrant: QdrantClient, point_ids: list[str],
+    qdrant: QdrantClient, point_ids: list[str], *, failures: Counter[str] | None = None,
 ) -> dict[str, list[float]]:
     """Batch-retrieve vectors — delegates to shared Qdrant utility."""
     from genesis.qdrant.collections import batch_retrieve_vectors
 
-    return batch_retrieve_vectors(qdrant, point_ids, collection=COLLECTION)
+    return batch_retrieve_vectors(
+        qdrant, point_ids, collection=COLLECTION, failures=failures, count_missing=True,
+    )
 
 
 def _get_vector(qdrant: QdrantClient, point_id: str) -> list[float]:
@@ -1211,6 +1278,8 @@ async def _synthesize_and_deprecate(
     store: MemoryStore,
 ) -> dict[str, Any]:
     """Synthesize a cluster into one canonical memory, deprecate originals."""
+    from genesis.db.crud import memory as memory_crud
+
     wing = cluster[0]["wing"]
     room = cluster[0]["room"]
 
@@ -1234,9 +1303,12 @@ async def _synthesize_and_deprecate(
         # They reached us live in Qdrant: a failed earlier mirror. Re-assert
         # only the flag; their successor and run stay as SQLite records them.
         for mid in retired:
-            update_payload(
-                qdrant, collection=COLLECTION, point_id=mid, payload={"deprecated": True},
-            )
+            async with memory_id_lock(mid):
+                meta = await memory_crud.get_metadata(db, mid)
+                if meta and meta["deprecated"]:
+                    update_payload(
+                        qdrant, collection=COLLECTION, point_id=mid, payload={"deprecated": True},
+                    )
         cluster = [item for item in cluster if item["id"] not in retired]
         if len(cluster) < 2:
             raise SynthesisBlockedError(
@@ -1341,117 +1413,126 @@ async def _synthesize_and_deprecate(
             error=f"synthesis deduplicated onto existing memory {new_memory_id[:8]}",
         )
 
-    # Set synthesized_from on the new memory's Qdrant payload
-    from genesis.qdrant.collections import update_payload
-    update_payload(
-        qdrant,
-        collection=COLLECTION,
-        point_id=new_memory_id,
-        payload={"synthesized_from": original_ids},
-    )
+    async def publish() -> tuple[int, int]:
+        from genesis.memory.delete_tombstones import has_open_tombstone
 
-    # Stamp synthesis memory with run_id for rollback (prefixed to
-    # distinguish from deprecated originals in the same column)
-    await db.execute(
-        "UPDATE memory_metadata SET dream_cycle_run_id = ? WHERE memory_id = ?",
-        (f"synthesis:{run_id}", new_memory_id),
-    )
+        meta = await memory_crud.get_metadata(db, new_memory_id)
+        deprecated_at = datetime.now(UTC).isoformat()
+        if (
+            meta is None or meta["deprecated"]
+            or (meta["invalid_at"] is not None and meta["invalid_at"] <= deprecated_at)
+            or await has_open_tombstone(db, memory_id=new_memory_id)
+        ):
+            raise SynthesisBlockedError(error="new synthesis is no longer eligible for publication")
+        # Set synthesized_from on the new memory's Qdrant payload
+        from genesis.qdrant.collections import update_payload
+        update_payload(
+            qdrant,
+            collection=COLLECTION,
+            point_id=new_memory_id,
+            payload={"synthesized_from": original_ids},
+        )
 
-    # Deprecate originals
-    from genesis.db.crud import memory as memory_crud
+        # Stamp synthesis memory with run_id for rollback (prefixed to
+        # distinguish from deprecated originals in the same column)
+        await db.execute(
+            "UPDATE memory_metadata SET dream_cycle_run_id = ? WHERE memory_id = ?",
+            (f"synthesis:{run_id}", new_memory_id),
+        )
 
-    deprecated_count = 0
-    deprecated_at = datetime.now(UTC).isoformat()
-    for original_id in original_ids:
-        try:
-            # SQLite first, and only a LIVE row: one SQLite already retired
-            # keeps its successor and run, and its Qdrant point is left for
-            # that retirement's own repair. deprecated_at is the authoritative
-            # deprecation time for link aging — the synthesis's created_at is
-            # unreliable (store()'s exact-dedup can return an old memory).
-            # superseded_by/superseded_at record the synthesis as successor in
-            # SQLite (same columns as memory_crud.mark_superseded), not only in
-            # Qdrant's synthesized_into. No recall path reads it yet; the edge
-            # re-attach (#2993) and forward-pointing recall will.
-            outcome = await memory_crud.mark_dream_retired(
-                db,
-                original_id,
-                run_id=run_id,
-                successor_id=new_memory_id,
-                timestamp=deprecated_at,
-                deprecated_at=deprecated_at,
-            )
-            if outcome == "already_retired":
-                # Keep that retirement's successor and run; only re-assert
-                # Qdrant's flag, which a failed earlier mirror leaves false.
-                logger.info(
-                    "Dream cycle: %s was already retired in SQLite; kept",
+        # Deprecate originals.
+        deprecated_count = 0
+        for original_id in original_ids:
+            try:
+                # SQLite first, and only a LIVE row: one SQLite already retired
+                # keeps its successor and run, and its Qdrant point is left for
+                # that retirement's own repair. deprecated_at is the authoritative
+                # deprecation time for link aging — the synthesis's created_at is
+                # unreliable (store()'s exact-dedup can return an old memory).
+                # superseded_by/superseded_at record the synthesis as successor in
+                # SQLite (same columns as memory_crud.mark_superseded), not only in
+                # Qdrant's synthesized_into. No recall path reads it yet; the edge
+                # re-attach (#2993) and forward-pointing recall will.
+                outcome = await memory_crud.mark_dream_retired(
+                    db,
                     original_id,
+                    run_id=run_id,
+                    successor_id=new_memory_id,
+                    timestamp=deprecated_at,
+                    deprecated_at=deprecated_at,
                 )
+                if outcome == "already_retired":
+                    # Keep that retirement's successor and run; only re-assert
+                    # Qdrant's flag, which a failed earlier mirror leaves false.
+                    logger.info(
+                        "Dream cycle: %s was already retired in SQLite; kept",
+                        original_id,
+                    )
+                    update_payload(
+                        qdrant,
+                        collection=COLLECTION,
+                        point_id=original_id,
+                        payload={"deprecated": True},
+                    )
+                    continue
+                if outcome == "successor_retired":
+                    continue
                 update_payload(
                     qdrant,
                     collection=COLLECTION,
                     point_id=original_id,
-                    payload={"deprecated": True},
+                    payload={
+                        "deprecated": True,
+                        "synthesized_into": new_memory_id,
+                    },
                 )
-                continue
-            if outcome == "successor_retired":
-                continue
-            update_payload(
-                qdrant,
-                collection=COLLECTION,
-                point_id=original_id,
-                payload={
-                    "deprecated": True,
-                    "synthesized_into": new_memory_id,
-                },
+                deprecated_count += 1
+            except Exception:
+                logger.warning(
+                    "Failed to deprecate memory %s", original_id, exc_info=True,
+                )
+
+        # Rewire the originals' external edges onto the synthesis (COPY): without
+        # this, deprecating the originals leaves every external neighbour's edge
+        # dangling on a soft-deleted node. COPY (not MOVE) keeps the originals'
+        # edges in place so the dream rollback stays reversible — it hard-deletes
+        # the synthesis's links (including these copies); the originals' now-stale
+        # edges are pruned later, aged, by dream_link_repair. Best-effort: a rewire
+        # failure must not undo a completed merge.
+        links_copied = 0
+        try:
+            from genesis.db.crud import memory_links as links_crud
+            links_copied = await links_crud.copy_external_links(
+                db, from_ids=original_ids, to_id=new_memory_id,
             )
-            deprecated_count += 1
         except Exception:
             logger.warning(
-                "Failed to deprecate memory %s", original_id, exc_info=True,
+                "Dream cycle: external link rewire failed for %s",
+                new_memory_id, exc_info=True,
             )
-    await db.commit()
 
-    # Rewire the originals' external edges onto the synthesis (COPY): without
-    # this, deprecating the originals leaves every external neighbour's edge
-    # dangling on a soft-deleted node. COPY (not MOVE) keeps the originals'
-    # edges in place so the dream rollback stays reversible — it hard-deletes
-    # the synthesis's links (including these copies); the originals' now-stale
-    # edges are pruned later, aged, by dream_link_repair. Best-effort: a rewire
-    # failure must not undo a completed merge.
-    links_copied = 0
-    try:
-        from genesis.db.crud import memory_links as links_crud
-        links_copied = await links_crud.copy_external_links(
-            db, from_ids=original_ids, to_id=new_memory_id,
-        )
-    except Exception:
-        logger.warning(
-            "Dream cycle: external link rewire failed for %s",
-            new_memory_id, exc_info=True,
-        )
+        # Create links from synthesis to originals
+        if store.linker:
+            for original_id in original_ids:
+                try:
+                    from genesis.db.crud import memory_links as links_crud
+                    now_iso = datetime.now(UTC).isoformat()
+                    await links_crud.create(
+                        db,
+                        source_id=new_memory_id,
+                        target_id=original_id,
+                        link_type="extends",
+                        strength=1.0,
+                        created_at=now_iso,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Dream cycle: link %s → %s failed",
+                        new_memory_id, original_id, exc_info=True,
+                    )
+        return deprecated_count, links_copied
 
-    # Create links from synthesis to originals
-    if store.linker:
-        for original_id in original_ids:
-            try:
-                from genesis.db.crud import memory_links as links_crud
-                now_iso = datetime.now(UTC).isoformat()
-                await links_crud.create(
-                    db,
-                    source_id=new_memory_id,
-                    target_id=original_id,
-                    link_type="extends",
-                    strength=1.0,
-                    created_at=now_iso,
-                )
-            except Exception:
-                logger.debug(
-                    "Dream cycle: link %s → %s failed",
-                    new_memory_id, original_id, exc_info=True,
-                )
-
+    deprecated_count, links_copied = await write_memory_ids(db, publish, new_memory_id, *original_ids)
     logger.info(
         "Dream cycle: synthesized %d memories into %s (%s/%s)",
         len(cluster), new_memory_id[:8], wing, room,
@@ -1499,7 +1580,10 @@ async def rollback(
     The run's restored originals then sit beside a kept synthesis in recall: a
     duplicate, not a dangling pointer.
     """
-    from genesis.qdrant.collections import update_payload
+    from genesis.db.connection import ConnectionCleanupError, get_db
+    from genesis.db.crud import pending_embeddings
+    from genesis.memory.delete_tombstones import record_completed_delete
+    from genesis.qdrant.collections import delete_point, update_payload
 
     report: dict[str, Any] = {
         "run_id": run_id,
@@ -1516,7 +1600,7 @@ async def rollback(
     )
     deprecated_ids = [row[0] for row in await cursor.fetchall()]
 
-    for mid in deprecated_ids:
+    async def restore(mid: str) -> None:
         try:
             # Conditional on the row still being this run's retirement: an
             # explicit supersede that committed after the SELECT above clears
@@ -1529,7 +1613,7 @@ async def rollback(
                 (mid, run_id),
             )
             if cursor.rowcount == 0:
-                continue
+                return
             update_payload(
                 qdrant,
                 collection=COLLECTION,
@@ -1539,8 +1623,8 @@ async def rollback(
             report["restored"] += 1
         except Exception as exc:
             report["errors"].append({"memory_id": mid, "error": str(exc)})
-
-    await db.commit()
+    for mid in deprecated_ids:
+        await write_memory_ids(db, partial(restore, mid), mid)
 
     # 2. Delete synthesized memories created by this run
     # Syntheses are stamped with "synthesis:{run_id}" in dream_cycle_run_id
@@ -1549,43 +1633,86 @@ async def rollback(
         (f"synthesis:{run_id}",),
     )
     synthesis_ids = [row[0] for row in await cursor.fetchall()]
+    databases = await db.execute_fetchall("PRAGMA database_list") if synthesis_ids else ()
+    path = next((row[2] for row in databases if row[1] == "main"), "")
+    cleanup_failed = False
 
-    for sid in synthesis_ids:
+    async def delete_synthesis(sid: str) -> None:
+        nonlocal cleanup_failed
+        writer = None
+        committed = False
         try:
-            from genesis.qdrant.collections import delete_point
-            # Conditional, and before Qdrant: an explicit supersede of the
-            # synthesis that committed after the SELECT clears its stamp, and
-            # the memory it now names as superseded must survive the rollback.
-            # Nor while any row still names it as its successor (docstring).
-            cursor = await db.execute(
-                "DELETE FROM memory_metadata WHERE memory_id = ? "
+            # A runtime connection is shared. Its next unrelated commit can
+            # release the guard while Qdrant still has the synthesis.
+            writer = await get_db(path, existing_only=True, reconnect=False) if path else db
+            if path:
+                async with writer.execute("BEGIN IMMEDIATE"):
+                    pass
+            # A pathless database has only the process-local ordering. Keep
+            # its stamp until Qdrant succeeds without rolling back shared work.
+            guard = (
+                "DELETE FROM memory_metadata" if path
+                else "UPDATE memory_metadata SET dream_cycle_run_id = dream_cycle_run_id"
+            )
+            cursor = await writer.execute(
+                f"{guard} WHERE memory_id = ? "  # noqa: S608 - fixed statements
                 "AND dream_cycle_run_id = ? AND NOT EXISTS ("
                 "SELECT 1 FROM memory_metadata WHERE superseded_by = ?)",
                 (sid, f"synthesis:{run_id}", sid),
             )
             if cursor.rowcount == 0:
-                continue
+                await writer.commit()
+                return
             delete_point(qdrant, collection=COLLECTION, point_id=sid)
-            await db.execute(
+            await record_completed_delete(writer, memory_id=sid, reason="dream rollback")
+            await pending_embeddings.delete_by_memory(writer, memory_id=sid, _commit=False)
+            await writer.execute(
                 "DELETE FROM memory_fts WHERE memory_id = ?", (sid,),
             )
-            await db.execute(
+            await writer.execute(
                 "DELETE FROM memory_links WHERE source_id = ? OR target_id = ?",
                 (sid, sid),
             )
+            if not path:
+                await writer.execute("DELETE FROM memory_metadata WHERE memory_id = ?", (sid,))
+            await writer.commit()
+            committed = True
             report["syntheses_deleted"] += 1
         except Exception as exc:
             report["errors"].append({"synthesis_id": sid, "error": str(exc)})
+            if isinstance(exc, ConnectionCleanupError):
+                cleanup_failed = True
+            if writer is not None:
+                try:
+                    if path:
+                        await writer.rollback()
+                    else:
+                        await writer.commit()
+                except Exception as cleanup_error:
+                    cleanup_failed = True
+                    report["errors"].append({
+                        "synthesis_id": sid,
+                        "phase": "writer_rollback" if path else "writer_commit",
+                        "error": str(cleanup_error),
+                    })
+        finally:
+            try:
+                if path and writer is not None:
+                    await writer.close()
+            except Exception as close_error:
+                cleanup_failed = True
+                report["errors"].append({
+                    "synthesis_id": sid, "phase": "writer_close", "error": str(close_error),
+                })
+            finally:
+                if committed:
+                    from genesis.memory.graph import invalidate_graph_cache
 
-    await db.commit()
-
-    # Invalidate graph cache since we deleted links
-    if report["syntheses_deleted"] > 0:
-        try:
-            from genesis.memory.graph import invalidate_graph_cache
-            invalidate_graph_cache()
-        except ImportError:
-            pass
+                    invalidate_graph_cache()
+    for sid in synthesis_ids:
+        await write_memory_ids(db, partial(delete_synthesis, sid), sid, commit=False)
+        if cleanup_failed:
+            break
 
     logger.info(
         "Dream cycle rollback %s: restored %d, deleted %d syntheses, %d errors",

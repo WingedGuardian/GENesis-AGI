@@ -12,13 +12,24 @@ import re
 import stat
 from pathlib import Path
 
-from flask import jsonify, request, send_file
+from flask import Response, jsonify, request, send_file
 
+from genesis.dashboard import _identity_layer as identity_layer
+from genesis.dashboard import _tracked_edit as tracked_edit
 from genesis.dashboard._blueprint import blueprint
 from genesis.dashboard.auth import (
     api_mutation_auth_disabled,
     has_internal_bearer,
     is_authenticated,
+)
+from genesis.security.credential_names import (
+    CREDENTIAL_FILE_NAMES as _BLOCKED_NAMES,
+)
+from genesis.security.credential_names import (
+    is_credential_component as _is_credential_component,
+)
+from genesis.security.credential_names import (
+    names_a_secret as _names_a_secret,
 )
 from genesis.util.resolve import resolve_refusing_loops
 
@@ -33,107 +44,9 @@ _ALLOWED_ROOTS: list[Path] = [
     _HOME / ".claude",
 ]
 
-# Files that must never be read or written via the browser
-_BLOCKED_NAMES = frozenset(
-    {
-        "secrets.env",
-        ".env",
-        "credentials.json",
-        "service-account.json",
-    }
-)
+# Files that must never be read or written via the browser: _BLOCKED_NAMES,
+# imported above from genesis.security.credential_names (shared with locate).
 
-# Vocabulary that marks a path component as credential-bearing. Matched
-# STRUCTURALLY rather than by exact filename, because an exact-name list is a
-# list of the spellings someone thought of: ``_BLOCKED_NAMES`` carried
-# ``credentials.json`` while the real Claude Code file is ``.credentials.json``,
-# and a single leading dot was enough to serve an OAuth token to an anonymous
-# caller.
-#
-# Each rule below is anchored rather than substring-matched, and the anchoring
-# is MEASURED, not chosen. Sweeping 87,219 non-vendor files under the three
-# allowed roots: this vocabulary refuses 68 (0.078%), against 12 (0.014%) for
-# the exact-name predicate it replaces. Of the 56 newly refused, 48 are genuine
-# credentials on this install and 8 are prose or source files that merely end a
-# word in "token" (``tokens.css``, ``session-tokens.ts``). An earlier draft
-# matched a stem ANYWHERE in the component and scored 4.226% — 3,591 of those
-# were one installed plugin whose NAME contains "token", i.e. a guard that
-# makes a whole tree unbrowsable is one an operator routes around.
-_CREDENTIAL_STEMS = frozenset(
-    {
-        "token",
-        "tokens",
-        "credential",
-        "credentials",
-        "cred",
-        "creds",
-        "passwd",
-        "password",
-        "passphrase",
-    }
-)
-
-# Extensions whose whole purpose is to carry a key or an environment full of
-# them. ``_BLOCKED_NAMES`` already listed bare ``.env`` and ``secrets.env``;
-# this is the generalisation it was reaching for, and it is what closes
-# ``*_creds.env`` and the private-key families.
-_CREDENTIAL_SUFFIXES = (
-    ".env",
-    ".pem",
-    ".key",
-    ".p12",
-    ".pfx",
-    ".jwt",
-    ".kdbx",
-    ".asc",
-    ".ovpn",
-)
-
-# Names that carry credentials while matching no stem and no suffix.
-_CREDENTIAL_NAMES = frozenset(
-    {
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".htpasswd",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-    }
-)
-
-
-def _is_credential_component(part: str) -> bool:
-    """Does one path component name a credential?
-
-    Three anchored rules, in cost order. The stem rule matches the LAST word of
-    each dot-separated segment, splitting on ``_`` and ``-``: that is what tells
-    ``api-token`` and ``service_creds.env`` (credentials) apart from
-    ``token-optimizer`` and ``analyze-token-usage.py`` (topics), because a
-    credential file's name ENDS in the thing it holds while a topical one leads
-    with it.
-
-    Stated gap, so nobody reads this as a class guarantee: a credential whose
-    name matches none of the three — ``token-store``, an ``.ini`` holding an
-    API key, anything named for its service alone — is still served. This
-    narrows a measured exposure; it does not close the category.
-    """
-    name = part.lower()
-    if name in _CREDENTIAL_NAMES:
-        return True
-    if name.endswith(_CREDENTIAL_SUFFIXES):
-        return True
-    # A credential extension is not always the LAST one. The dotenv convention
-    # puts the environment after it — `.env.local`, `.env.production` — so an
-    # endswith test sees `.local` and passes the file through. Checking every
-    # dot-segment boundary catches those without widening the vocabulary.
-    if any(f".{segment}" in _CREDENTIAL_SUFFIXES for segment in name.split(".") if segment):
-        return True
-    for segment in name.lstrip(".").split("."):
-        if segment and re.split(r"[_\-]+", segment)[-1] in _CREDENTIAL_STEMS:
-            return True
-    return False
 
 
 _MAX_FILE_SIZE = 2 * 1024 * 1024  # 2 MB read/write limit
@@ -560,9 +473,8 @@ def _is_allowed(path: Path) -> bool:
     if _in_a_trash(resolved):
         return False
     # Block paths containing "secret" in any component (except dir names "secrets"/".secrets")
-    for part in below:
-        if "secret" in part.lower() and part.lower() not in ("secrets", ".secrets"):
-            return False
+    if any(_names_a_secret(part) for part in below):
+        return False
     # Same idea for credential-bearing names, anchored — see
     # ``_is_credential_component``. This half is what narrows DISCLOSURE on a
     # PASSWORDLESS install: the route gate reduces to a no-op there by design,
@@ -744,6 +656,15 @@ def file_read():
     target, err = _sanitize_path(request.args.get("path"))
     if err:
         return jsonify(err[0]), err[1]
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # CONVERSATION/STEERING: the text sessions read, saved into the local layer.
+        body, status = identity_layer.read_layer(identity_layer.identity_dir(), layer)
+        if status == 200 and len(body["content"].encode("utf-8")) > _MAX_FILE_SIZE:
+            return jsonify({"error": f"File too large (>{_MAX_FILE_SIZE // 1024}KB)"}), 413
+        if status == 200:
+            body.update(path=str(target), size=len(body["content"]), mode="markdown",
+                        writable=True, layered=True)
+        return jsonify(body), status
     if not target.is_file():
         return jsonify({"error": "Not a file"}), 404
     if target.stat().st_size > _MAX_FILE_SIZE:
@@ -780,7 +701,8 @@ def file_read():
             "content": content,
             "size": len(content),
             "mode": mode_map.get(suffix, "text"),
-            "writable": os.access(target, os.W_OK),
+            # A local layer is written only through its shipped file's name.
+            "writable": os.access(target, os.W_OK) and not identity_layer.is_local_layer(target),
         }
     )
 
@@ -799,19 +721,34 @@ def file_write():
     target, err = _sanitize_path(data.get("path"))
     if err:
         return jsonify(err[0]), err[1]
-    if content is None:
+    if not isinstance(content, str):
         return jsonify({"error": "content required"}), 400
-    if not target.exists():
-        return jsonify({"error": "File not found — use create endpoint"}), 404
+    if identity_layer.is_local_layer(target):
+        return jsonify({"error": "edit the shipped file; its local layer is written for you"}), 403
     if len(content.encode("utf-8")) > _MAX_FILE_SIZE:
         return jsonify({"error": "Content too large"}), 413
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # Before the existence check: the local layer can exist without the shipped file.
+        body, status = identity_layer.save_layer(
+            identity_layer.identity_dir(), layer, content, data.get("version")
+        )
+        if status == 200:
+            body["size"] = len(content)
+        return jsonify(body), status
+    if not target.exists():
+        return jsonify({"error": "File not found — use create endpoint"}), 404
 
     try:
         target.write_text(content, encoding="utf-8")
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
 
-    return jsonify({"status": "ok", "path": str(target), "size": len(content)})
+    result = {"status": "ok", "path": str(target), "size": len(content)}
+    from genesis.dashboard.routes import config as config_routes
+
+    if tracked_edit.dirties_server_checkout(target, config_routes._REPO_ROOT):
+        result["warning"] = tracked_edit.TRACKED_WARNING
+    return jsonify(result)
 
 
 @blueprint.route("/api/genesis/files/create", methods=["POST"])
@@ -830,6 +767,8 @@ def file_create():
         return jsonify(err[0]), err[1]
     if target.exists():
         return jsonify({"error": "Already exists"}), 409
+    if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
+        return jsonify({"error": "this identity file is edited in place only through its layer"}), 403
 
     # Parent must exist and be allowed
     if not target.parent.is_dir():
@@ -879,6 +818,10 @@ def file_rename():
         return jsonify({"error": "Directory contains a live database"}), 403
 
     dest = source.parent / new_name
+    if identity_layer.holds_identity_dir(source) or any(
+        identity_layer.is_local_layer(p) or identity_layer.layer_of(p) is not None for p in (source, dest)
+    ):
+        return jsonify({"error": "a local identity layer is not renamed via the browser"}), 403
     if not _is_allowed(dest):
         return jsonify({"error": "Destination path not allowed"}), 403
     if dest.exists():
@@ -908,6 +851,10 @@ def file_delete():
         return jsonify({"error": "Not found"}), 404
     if target.is_dir():
         return jsonify({"error": "Cannot delete directories via browser — use terminal"}), 400
+    if identity_layer.is_local_layer(target) or identity_layer.layer_of(target) is not None:
+        # The shipped file is tracked; its local layer is written under the
+        # identity lock. Edit the shipped file's text instead.
+        return jsonify({"error": "this identity file is edited, not deleted, via the browser"}), 403
 
     from genesis.trash import TrashRefused, trash
 
@@ -936,6 +883,16 @@ def file_download():
     target, err = _sanitize_path(request.args.get("path"))
     if err:
         return jsonify(err[0]), err[1]
+    if (layer := identity_layer.layer_of(target)) is not None:
+        # The text sessions read, as the editor shows it, not the shipped file alone.
+        body, status = identity_layer.read_layer(identity_layer.identity_dir(), layer)
+        if status != 200:
+            return jsonify(body), status
+        return Response(
+            body["content"],
+            mimetype="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{layer}"'},
+        )
     if not target.is_file():
         return jsonify({"error": "Not a file"}), 404
     if target.stat().st_size > _MAX_UPLOAD_SIZE:

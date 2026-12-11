@@ -17,6 +17,7 @@ from pathlib import Path
 
 def atomic_write_text(
     path: Path | str, content: str, *, encoding: str | None = None, overwrite: bool = True,
+    mode: int | None = None,
 ) -> None:
     """Publish complete text; ``overwrite=False`` raises FileExistsError if occupied."""
     path = Path(path)
@@ -26,6 +27,8 @@ def atomic_write_text(
         with os.fdopen(fd, "w", encoding=encoding) as f:
             f.write(content)
             f.flush()
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
             os.fsync(f.fileno())
         if overwrite:
             os.replace(tmp, str(path))

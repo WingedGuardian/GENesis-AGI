@@ -379,7 +379,7 @@ class TestCommitGuardFailsClosedOnCrash:
         hooks = scripts / "hooks"
         hooks.mkdir(parents=True)
         (scripts / _COMMIT_GUARD.name).write_text(_COMMIT_GUARD.read_text())
-        for dep in ("hook_input.py", "shell_parse.py", "native_approval.py"):
+        for dep in ("hook_input.py", "shell_parse.py", "shell_words.py", "native_approval.py"):
             (hooks / dep).write_text((_HOOKS_DIR / dep).read_text())
         (scripts / "review_deadline.py").write_text(
             (_WORKTREE / "scripts" / "review_deadline.py").read_text()

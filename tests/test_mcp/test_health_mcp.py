@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 import genesis.mcp.health_mcp as health_mcp_mod
 from genesis.mcp.health_mcp import (
     _impl_health_alerts,
@@ -257,6 +259,38 @@ async def test_alert_fires_on_disk_low():
         health_mcp_mod._alert_history = old_history
 
 
+async def test_host_pressure_report_does_not_escalate_genesis_disk_warning(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from functools import partial
+
+    from genesis.guardian import capacity_pressure
+
+    real_merge = capacity_pressure.merge_health_alerts
+    monkeypatch.setattr(capacity_pressure, "merge_health_alerts", partial(real_merge, shared=tmp_path))
+    mock_svc = AsyncMock()
+    mock_svc.snapshot.return_value = {
+        "call_sites": {}, "cc_sessions": {"background": {}},
+        "infrastructure": {"disk": {"free_pct": 12.0, "free_gb": 20}},
+        "queues": {}, "awareness": {},
+    }
+    monkeypatch.setattr(health_mcp_mod, "_service", mock_svc)
+    monkeypatch.setattr(health_mcp_mod, "_alert_history", {})
+    capacity_pressure.publish(tmp_path, "disk", "crit", {"data": 95})
+
+    alerts = await _impl_health_alerts()
+    local = [a for a in alerts if a["id"] == "infra:disk_low"]
+    assert len(local) == 1 and local[0]["severity"] == "WARNING"
+    assert local[0]["guardian_pressure"]["used_pct"] == {"data": 95}
+
+    capacity_pressure.publish(
+        tmp_path, "disk", "crit", {"data": 95},
+        now=datetime.now(UTC) - timedelta(minutes=10),
+    )
+    alerts = await _impl_health_alerts()
+    local = next(a for a in alerts if a["id"] == "infra:disk_low")
+    assert local["severity"] == "WARNING" and "guardian_pressure" not in local
+
+
 async def test_alert_fires_on_guardian_heartbeat_stale():
     """Guardian probe status=down must emit guardian:heartbeat_stale CRITICAL.
 
@@ -463,6 +497,15 @@ async def test_cc_quota_exhausted_is_warning_not_critical():
 # ── session_set_model / session_set_effort tests ─────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _private_session_config(tmp_path, monkeypatch):
+    """A successful set persists the model/effort sidecar the SessionStart hook
+    reads; it must land in this test's tmp_path, never the live one."""
+    monkeypatch.setattr(
+        "genesis.cc.session_cache._SESSION_CONFIG", tmp_path / "session_config.json"
+    )
+
+
 async def test_session_set_model_invalid():
     result = await _impl_session_set_model("sess-1", "gpt4")
     assert "error" in result
@@ -492,10 +535,11 @@ async def test_session_set_model_success():
     old = health_mcp_mod._service
     try:
         health_mcp_mod._service = mock_svc
-        with patch("genesis.db.crud.cc_sessions.update_model_effort", new_callable=AsyncMock, return_value=True) as mock_update:
+        with patch("genesis.db.crud.cc_sessions.apply_model_effort", new_callable=AsyncMock, return_value="medium") as mock_update:
             result = await _impl_session_set_model("sess-1", "opus")
             assert result["success"] is True
             assert result["model"] == "opus"
+            assert result["effort"] == "medium"  # the effort the write itself returned
             mock_update.assert_awaited_once_with(
                 mock_svc._db, "sess-1", model="opus",
             )
@@ -509,7 +553,7 @@ async def test_session_set_model_not_found():
     old = health_mcp_mod._service
     try:
         health_mcp_mod._service = mock_svc
-        with patch("genesis.db.crud.cc_sessions.update_model_effort", new_callable=AsyncMock, return_value=False):
+        with patch("genesis.db.crud.cc_sessions.apply_model_effort", new_callable=AsyncMock, return_value=None):
             result = await _impl_session_set_model("bad-id", "opus")
             assert "error" in result
             assert "not found" in result["error"]
@@ -540,7 +584,7 @@ async def test_session_set_model_case_insensitive():
     old = health_mcp_mod._service
     try:
         health_mcp_mod._service = mock_svc
-        with patch("genesis.db.crud.cc_sessions.update_model_effort", new_callable=AsyncMock, return_value=True):
+        with patch("genesis.db.crud.cc_sessions.apply_model_effort", new_callable=AsyncMock, return_value="high"):
             result = await _impl_session_set_model("sess-1", "OPUS")
             assert result["success"] is True
             assert result["model"] == "opus"
@@ -660,6 +704,20 @@ class TestBackupAlertGate:
     async def test_enabled_install_missing_status_still_nags(self, monkeypatch, tmp_path):
         alerts = await self._alerts(monkeypatch, tmp_path, status=None, enabled=True)
         assert [a for a in alerts if a["id"] == "backup:not_configured"]
+
+    @pytest.mark.parametrize(("age_h", "overdue"), [(8.5, False), (9.5, True)])
+    async def test_overdue_allows_the_verify_memory_wait(
+        self, monkeypatch, tmp_path, age_h, overdue
+    ):
+        """A run may wait up to 1 h for verify memory before it starts, so the
+        6 h schedule's grace is 1 h + 2 h: 8.5 h is a run still in progress."""
+        from datetime import UTC, datetime, timedelta
+
+        ts = (datetime.now(UTC) - timedelta(hours=age_h)).isoformat()
+        alerts = await self._alerts(
+            monkeypatch, tmp_path, status={"timestamp": ts, "success": True}, enabled=True,
+        )
+        assert bool([a for a in alerts if a["id"] == "backup:overdue"]) is overdue
 
 
 class TestBackupsEnabledHelper:

@@ -26,7 +26,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from genesis.cc.child_env import pin_dispatched_env
-from genesis.cc.gmodel_routes import strip_route_env
+from genesis.cc.gmodel_routes import PROVIDER_SELECTORS, strip_route_env
 from genesis.util.proc_kill import kill_process_group, reap_bounded
 
 # The model every headless judge (arbiter, ledger extractor, repo-pulse) runs
@@ -71,9 +71,10 @@ logger = logging.getLogger(__name__)
 #
 # The control is now `--safe-mode` in build_argv, which disables CLAUDE.md,
 # skills, plugins, hooks, MCP servers and custom commands outright while
-# keeping OAuth — the only OAuth-compatible way to suppress the user-level
-# memory file (cc/types.py:347-353). That closes the ancestor class the fresh
-# directory could not, and it closes it for the cwd too.
+# keeping OAuth. Contained peers separately pin instruction suppression while
+# retaining an exact facade contract; judges deliberately disable MCP too.
+# Safe mode closes the ancestor class the fresh directory could not, and it
+# closes it for the cwd too.
 #
 # With suppression doing the work, per-call freshness buys nothing and COSTS:
 # CC derives a Claude project identity from the cwd, so every distinct cwd
@@ -246,6 +247,11 @@ async def _run_in_cwd(
         # at the peer's model, plus empty credential pins that would leave it no
         # login at all. strip_route_env undoes every pin the route set.
         strip_route_env(env)
+        # strip_route_env keeps a selector that holds a real value (one a route
+        # did not set). Judges drop them all: session text goes only to
+        # Anthropic's own endpoint, never through a cloud provider's.
+        for selector in PROVIDER_SELECTORS:
+            env.pop(selector, None)
         # WS-3: never leak a session origin into the nested claude
         # subprocess (mirrors CCInvoker._build_env's pop invariant).
         env.pop("GENESIS_SESSION_ORIGIN", None)

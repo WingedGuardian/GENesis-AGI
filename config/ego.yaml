@@ -4,6 +4,17 @@
 
 enabled: true
 
+# Continuous-window settings. The classic default is per ego.
+cycle_mode: classic
+genesis_cycle_mode: classic
+continuous_window_minutes: 60
+genesis_continuous_window_minutes: 60
+continuous_wake_base_seconds: 120
+continuous_wake_factor: 2.0
+continuous_wake_cap_seconds: 1800
+continuous_wake_hold: 2
+continuous_turn_timeout_minutes: 120
+
 # Scheduling — User Ego (CEO)
 cadence_minutes: 90          # base interval between cycles
 activity_threshold_minutes: 30  # min time since last user message

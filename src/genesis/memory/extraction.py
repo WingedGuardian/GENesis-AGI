@@ -27,6 +27,10 @@ _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 EXTRACTION_PROMPT = """\
 You are analyzing a conversation between a user and an AI assistant (Genesis).
 Extract the key entities, decisions, evaluations, and action items discussed.
+Turns are labelled USER (the user's own words), GENESIS (the assistant), or
+CONTEXT (text the system inserted: notifications, summaries of earlier
+conversation, messages from other sessions). CONTEXT is never the user speaking:
+never give its content provenance "user".
 
 For each extraction, provide:
 - content: A concise but complete description (1-3 sentences)

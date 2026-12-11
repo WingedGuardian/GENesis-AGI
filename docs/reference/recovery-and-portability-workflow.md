@@ -54,9 +54,10 @@ and `python -m genesis restore --database-only`; the staged replacement is
 validated before atomic installation. A healthy replacement inode makes the old
 quarantine stale and permits service restart, while the failed original remains
 preserved as the pre-restore forensic copy.
-When the live database is currently quarantined, database-only recovery may
-replace it even if the damaged file has a newer mtime; the newer-destination
-guard remains in force for non-quarantined databases.
+Database-only recovery may replace a currently quarantined database. A normal
+restore keeps an existing healthy database and existing memory, eval, and local
+config overlay files when it checks those destinations. Use `--force` to replace
+them. Checkout and download timestamps do not establish the age of their data.
 If restore cannot determine that quarantine state (for example, the integrity
 checker cannot start), it aborts instead of treating the database as healthy.
 
@@ -404,7 +405,7 @@ brain"), authenticated at install by a one-time `claude login`. That login has
 no refresh, so if it dies the brain silently goes dark — discovered only
 mid-incident.
 
-Two mechanisms make this observable and survivable without host access:
+Three mechanisms make this observable and survivable without host access:
 
 1. **Auth-health signal.** The gateway `version` verb reports `cc_logged_in`
    (a 1h-cached `claude auth status` probe), `cc_token_present`, and
@@ -414,7 +415,13 @@ Two mechanisms make this observable and survivable without host access:
    token expires. No token material or account identity ever crosses the wire —
    only booleans and an age.
 
-2. **Fallback setup-token (optional, lazy).** Mint a 1-year token from ANY
+2. **Daily auth canary.** Once a day, on a healthy tick, the host Guardian makes
+   one minimal real `claude -p` call through the same credential path its
+   diagnosis uses (`guardian/cc_canary.py`), and pages once with Claude Code's own
+   reason if it fails. The `version` fields above say only that a token exists and
+   how old it is; this says whether the brain can actually authenticate.
+
+3. **Fallback setup-token (optional, lazy).** Mint a 1-year token from ANY
    machine with `claude setup-token` and give it to `scripts/store_cc_token.sh`
    in the container — pipe it on stdin, or (the interactive `setup-token` makes
    piping awkward) write it to a file and pass `--file /path/to/token`, never a
@@ -424,10 +431,12 @@ Two mechanisms make this observable and survivable without host access:
    syncs it to the host shared mount
    (`~/.local/state/genesis-guardian/shared/guardian/cc_oauth_token.env`). It is
    a **shared fallback** read by several consumers, each of which injects it via
-   `CLAUDE_CODE_OAUTH_TOKEN` **only** when its own login is confirmed dead: the
-   **host** Guardian recovery brain (`diagnosis.py`, gated on a pre-flight
-   `claude auth status`), the **container's own** CC sessions
-   (`cc/login_health.py`, wired at `cc/invoker.py`), and **interactive slots**
+   `CLAUDE_CODE_OAUTH_TOKEN` **only** when its own login is confirmed dead, with
+   one exception: the **host** Guardian recovery brain (`diagnosis.py`) injects it
+   unless a pre-flight `claude auth status` CONFIRMS its login works, so a probe
+   that times out or answers unclearly (as after a host reboot) still gets a
+   usable credential. The other consumers are the **container's own** CC sessions
+   (`cc/login_health.py`, wired at `cc/invoker.py`) and **interactive slots**
    (`cc/login_gate.py`, wired at `scripts/cc-slot.sh`). A healthy login is never
    overridden — except the interactive-slot `GENESIS_CC_SLOT_OAUTH=always` lever,
    which deliberately injects over a live login (losing Remote Control / claude.ai
@@ -622,7 +631,9 @@ rather than reporting a false isolation.
 `~/.genesis/cc-tmp`, made writable by the container user via a `chown` from
 container-root (no `security.shifted` — a fresh volume mounts owned by
 container-root, and chown maps to the correct unprivileged host uid). Root's
-`limits.read`/`limits.write` IO caps are mirrored onto the device. Size defaults
+`limits.read`/`limits.write` IO caps are mirrored onto the device (they take
+effect only where the storage pool sits on a physical block device; the
+infrastructure posture check reports which). Size defaults
 to 2 GiB (`CCTMPVOL_SIZE_GIB`).
 
 **How installs get it.** Fresh installs: `scripts/host-setup.sh` applies it at

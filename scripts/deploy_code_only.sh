@@ -95,7 +95,11 @@
 # It is long-running (up to the lock wait plus the health window) and restarts
 # the server the calling session may depend on, so launch deploy and restart
 # DETACHED, as a transient systemd unit, never under a tool timeout or a session's
-# background job (both die with the session). Substitute your checkout for
+# background job (both die with the session).
+#   scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items>]
+# does that in one command: it checks linger, forwards only the variables that
+# are set (`--setenv=NAME` with NAME unset hands the unit NAME="", MEASURED on
+# systemd 255), and verifies the launch. By hand: substitute your checkout for
 # $HOME/genesis, and the mode you want for `deploy`. The unit name carries the
 # time to the nanosecond, so a second launch queues on the lock instead of
 # failing on a name in use. It needs linger
@@ -913,6 +917,12 @@ esac
 # holds is not what was checked. The same check runs again just before a restart.
 SHA="$_CHECKED"
 _checkout_unmoved || _restart_or_refuse
+# The boot repair kit follows HEAD (#3492 D2): installed from HEAD's blobs, under
+# update.lock, never fatal. Past the update-state refusal above, so it never
+# installs over a state: the installed kit is the version of the code that wrote
+# the state (the update's rollback reinstalls the restored code's for that reason).
+python3 -I -S "$_SELF_DIR/lib/live_repair_kit.py" install "$GENESIS_ROOT" "$HOME" {_UPDATE_LOCK_FD}>&- \
+    || echo "  NOTE: the live-move repair kit was not installed from HEAD; the installed one is kept."
 
 if [ "$MODE" = pull ]; then
     _report_pending "$_PULL_FROM"

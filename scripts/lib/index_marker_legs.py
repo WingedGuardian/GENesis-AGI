@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
 
 import _genesis_index_marker_recovery as recovery
@@ -290,7 +291,7 @@ def _failed(db, h, provider, data, *, diagnostic=False, legacy=False, shared=())
     )
 
 
-def legacy_failed(db, h, data, *, raw=None, artifact_identity=None):
+def legacy_failed(db, h, data, *, raw=None, artifact_identity=None, verified_repo=None):
     if data.get("repo_path") is None or data.get("tools") is None:
         _failed(db, h, None, data, diagnostic=True, legacy=True)
         return
@@ -322,6 +323,8 @@ def legacy_failed(db, h, data, *, raw=None, artifact_identity=None):
         ).encode()
     ).hexdigest()
     retained = raw if raw is not None else data.get("raw_payload")
+    if verified_repo is not None:
+        data = dict(data, repo_path=verified_repo)
     retained_data = {
         **data,
         "legacy_failure_snapshot": json.dumps(
@@ -336,6 +339,26 @@ def legacy_failed(db, h, data, *, raw=None, artifact_identity=None):
         _failed(db, h, provider, data, legacy=True, shared=shared)
 
 
+def _legacy_rows(db, table):
+    queries = {
+        "pending": "SELECT * FROM pending_v2 ORDER BY hash",
+        "failed": "SELECT * FROM failed_v2 ORDER BY hash",
+        "inflight": "SELECT * FROM inflight_v2 ORDER BY hash",
+    }
+    for row in db.execute(queries[table]):
+        data = dict(row)
+        repo, h = data["repo_path"], data["hash"]
+        if table == "failed" and (repo is None or data["tools"] is None):
+            yield data, None  # An unassigned diagnostic has no provider identity.
+            continue
+        verified = verified_legacy_repo(h, repo)
+        if verified is not None:
+            yield data, verified
+        else:
+            print(f"index_marker: skipped {table} legacy row with unmatched repository identity",
+                  file=sys.stderr)
+
+
 def upgrade(db: sqlite3.Connection):
     """Caller owns BEGIN IMMEDIATE, receipt dispatch, version and commit."""
     for table in ("pending", "inflight", "failed"):
@@ -344,21 +367,18 @@ def upgrade(db: sqlite3.Connection):
     for statement in _SCHEMA.split(";"):
         if statement.strip():
             db.execute(statement)
-    for row in db.execute("SELECT * FROM pending_v2 ORDER BY hash"):
-        data = dict(row)
+    for data, repo in _legacy_rows(db, "pending"):
         coalesce(
             db,
             data["hash"],
-            data,
+            dict(data, repo_path=repo),
             legacy=True,
             shared=[data["attempts"]] if data["tools"] == "both" else [],
         )
-    for row in db.execute("SELECT * FROM failed_v2 ORDER BY hash"):
-        data = dict(row)
-        legacy_failed(db, data["hash"], data)
-    for row in db.execute("SELECT * FROM inflight_v2 ORDER BY hash"):
-        data = dict(row)
-        legacy_claim(db, data["hash"], data)
+    for data, repo in _legacy_rows(db, "failed"):
+        legacy_failed(db, data["hash"], data, verified_repo=repo)
+    for data, repo in _legacy_rows(db, "inflight"):
+        legacy_claim(db, data["hash"], dict(data, repo_path=repo))
     for table in ("pending", "inflight", "failed"):
         db.execute(f"DROP TABLE {table}_v2")
     db.execute(
@@ -386,6 +406,17 @@ def stored_repo(repo: object) -> bool:
 def stored_hash(repo: str) -> str:
     # Compatibility, not security: the hash of the stored canonical spelling.
     return hashlib.sha1(repo.encode()).hexdigest()[:16]  # noqa: S324
+
+
+def stored_repo_matches(h, repo):
+    return stored_repo(repo) and stored_hash(repo) == h
+
+
+def verified_legacy_repo(h, repo, *, resolve_first=False):
+    if not isinstance(repo, str) or not repo or "\0" in repo:
+        return None
+    resolved = os.path.realpath(repo) if resolve_first else _settled_repo(h, repo)
+    return resolved if stored_repo_matches(h, resolved) else None
 
 
 def validate_context(context: dict, _hash_repo=None, *, protocol: int = 2) -> dict:
@@ -447,12 +478,35 @@ def claim(db, h, provider, *, protocol=2):
     row = db.execute("SELECT * FROM pending WHERE hash=? AND provider=?", (h, provider)).fetchone()
     if row is None:
         return None
+    result = _insert_claim(db, h, provider, row, protocol=protocol,
+                           nonce=secrets.token_hex(16), origin='generated')
+    db.execute("DELETE FROM pending WHERE hash=? AND provider=?", (h, provider))
+    return result
+
+
+def _insert_claim(db, h, provider, row, *, protocol, nonce, origin):
+    """Stage one actual execution and pointer; caller owns selection and commit.
+
+    Selected callers still owe an actual-owner reservation in this SAME
+    transaction. This helper neither consumes a grant nor deletes/coalesces work.
+    """
+    if not db.in_transaction:
+        raise RuntimeError('claim insertion requires an admitted transaction')
+    if (type(protocol) is not int or protocol not in (2, 3) or provider not in PROVIDERS
+            or not isinstance(nonce, str) or re.fullmatch(r'[a-f0-9]{32}', nonce) is None
+            or origin not in ('generated', 'selected-recovery')
+            or origin == 'selected-recovery' and protocol != 3
+            or row['hash'] != h or row['provider'] != provider
+            or row['mode'] not in MODES or type(row['attempts']) is not int
+            or not 0 <= row['attempts'] <= INTEGER_MAX):
+        raise ValueError('invalid staged claim identity or debt')
+    if db.execute("SELECT 1 FROM inflight WHERE hash=?", (h,)).fetchone():
+        raise RuntimeError('staged claim cannot replace current ownership')
     _identity(db, h, row["repo_path"])
-    nonce = secrets.token_hex(16)
     cursor = db.execute(
         "INSERT INTO executions(hash,repo_path,provider,protocol,entry_kind,claim_id,original_tools,"
         "mode,requested_at,attempts,legacy_unqualified,legacy_shared_attempts,nonce_origin) "
-        "VALUES(?,?,?,?,'claim',?,?,?,?,?,?,?,'generated')",
+        "VALUES(?,?,?,?,'claim',?,?,?,?,?,?,?,?)",
         (
             h,
             row["repo_path"],
@@ -465,6 +519,7 @@ def claim(db, h, provider, *, protocol=2):
             row["attempts"],
             row["legacy_unqualified"],
             row["legacy_shared_attempts"],
+            origin,
         ),
     )
     sequence = cursor.lastrowid
@@ -486,7 +541,6 @@ def claim(db, h, provider, *, protocol=2):
             row["legacy_shared_attempts"],
         ),
     )
-    db.execute("DELETE FROM pending WHERE hash=? AND provider=?", (h, provider))
     context = dict(
         hash=h,
         repo_path=row["repo_path"],

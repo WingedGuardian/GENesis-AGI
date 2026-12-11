@@ -1,0 +1,24 @@
+# /resume done-marker: the morning sweep that puts a leading "✓ " on finished
+# interactive sessions in Claude Code's /resume picker.
+# Contract: src/genesis/cc/resume_marker/config.py. How it decides, how to undo
+# a mark and how to run the backtest: docs/reference/resume-marker.md.
+#
+# Set the mode in ~/.genesis/config/resume_marker.local.yaml, not here.
+# Env kill switch: GENESIS_RESUME_MARKER_DISABLED=1 forces off.
+
+# off  - nothing runs (the default on every install)
+# dry  - judge sessions and store verdicts, but never write a transcript
+# live - also append the ✓ title; refused unless .claude/settings.json wires
+#        hooks/resume_mark_strip.py at SessionEnd (the way a mark comes off)
+mode: off
+
+# A session is a candidate only after this many hours with no new entry.
+idle_hours: 24
+
+# Sessions judged at once.
+concurrency: 2
+
+# Sessions judged per run; the rest wait for the next morning (logged). Each
+# judged session is read in full, so this bounds a morning's disk load: the
+# first run on an install with a long history spreads its backlog over days.
+max_judged_per_run: 25

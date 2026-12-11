@@ -39,11 +39,19 @@ EVENTS = frozenset(
         "release_claimed",
         "release_refused",
         "release_cancelled",
+        # Owner approval of one relayed purchase action (payments/action.py).
+        "action_requested",
+        "action_granted",
+        "action_denied",
+        "action_refused",
+        "action_expired",
+        "action_cancelled",
+        "action_consumed",
     }
 )
-# The events that say whether the key is held; approval and release rows
-# interleave with them.
-KEY_EVENTS = EVENTS - {e for e in EVENTS if e.startswith(("approval_", "release_"))}
+# The events that say whether the key is held; approval, release and action
+# rows interleave with them.
+KEY_EVENTS = EVENTS - {e for e in EVENTS if e.startswith(("approval_", "release_", "action_"))}
 
 
 async def record_event(db: aiosqlite.Connection, event: str, detail: dict | None = None) -> None:

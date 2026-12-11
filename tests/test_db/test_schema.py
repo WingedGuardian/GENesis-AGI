@@ -51,6 +51,7 @@ EXPECTED_TABLES = [
     "task_steps",
     "memory_metadata",
     "credential_access_log",
+    "reference_secrets",
     "session_heartbeats",
     "ego_intentions",
     "entity_resolution_audit",
@@ -81,6 +82,8 @@ EXPECTED_TABLES = [
     "reflex_diagnoses",  # reflex arc P0: Tier-0 diagnose session artifacts (PR2 writes)
     "reflex_verdicts",  # reflex arc P0: taste corpus — every human verdict, never pruned
     "ego_proposal_revisions",  # ego lifecycle PR-4: prior-value audit trail for versioned revision (dark)
+    "ego_continuous_windows",
+    "ego_continuous_turns",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
 ]
 
@@ -104,6 +107,12 @@ async def test_all_tables_exist(db):
 async def test_no_unexpected_tables(db):
     tables = await _get_tables(db)
     known = set(EXPECTED_TABLES) | {
+        "ego_cycle_search_keys",
+        "ego_cycle_fts",
+        "ego_cycle_fts_data",
+        "ego_cycle_fts_idx",
+        "ego_cycle_fts_docsize",
+        "ego_cycle_fts_config",
         "memory_fts",
         "memory_fts_data",
         "memory_fts_idx",
@@ -147,6 +156,8 @@ async def test_no_unexpected_tables(db):
         "user_goals",
         "user_contacts",
         "ego_directives",
+        "ruling_candidates",
+        "ruling_verdicts",
         "tool_call_outcomes",
         "user_jobs",
         "user_job_runs",
@@ -171,6 +182,7 @@ async def test_no_unexpected_tables(db):
         "memory_reconcile_runs",  # memory integrity Phase 1 (repair lane audit)
         "pr_verifications",  # post-merge E2E obligation ledger (issue #1718)
         "zero_drop_findings",  # stranded-work detector (one row per standing condition)
+        "client_tool_calls",  # labelled-client (owner-mode Codex) tool-call log
         "board_links",  # work board: card <-> private source + promotion audit
         "open_questions",  # work board: local-only unresolved forks
         "open_question_blocks",  # work board: question -> blocked work edges
@@ -180,6 +192,10 @@ async def test_no_unexpected_tables(db):
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
         "peer_outbox",  # retained collection and reply anchors
+        "resume_marks",  # /resume done-marker verdicts, one row per judged session
+        "learned_rules",  # rules learned from the owner's corrections
+        "learned_rule_evidence",  # the owner words each learned rule rests on
+        "learned_rules_history",  # one row per change to a learned rule
     }
     for table in tables:
         assert table in known, f"Unexpected table: {table}"

@@ -128,7 +128,12 @@ def patch(*paths):
 
 
 @pytest.mark.parametrize("relative", [False, True])
-@pytest.mark.parametrize("root", ["tmp/validator", ".genesis/output/prv-fixture", ".genesis/output/validator-runs"])
+@pytest.mark.parametrize("root", [
+    ".genesis/output/prv-fixture",
+    ".genesis/output/validator-runs",
+    # The held-verdict folder both validator clients save closing documents in.
+    ".genesis/output/pr-verifications/awaiting-review",
+])
 def test_patch_checks_actual_absolute_target_and_never_bash_snapshots(adapter, tmp_path, root, relative):
     workspace = tmp_path / root
     workspace.mkdir(parents=True)
@@ -142,9 +147,22 @@ def test_patch_checks_actual_absolute_target_and_never_bash_snapshots(adapter, t
     assert any("main_checkout_guard.py" in " ".join(c[0]) for c in calls)
 
 
+@pytest.mark.parametrize("retired", [
+    # Pruned by disk_hygiene after 7 quiet days, so it is no scratch root.
+    "tmp/validator",
+    # Only the held folder itself, not the rest of the verification output.
+    ".genesis/output/pr-verifications",
+])
+def test_patch_refuses_paths_outside_the_scratch_and_held_roots(adapter, tmp_path, retired):
+    workspace = tmp_path / retired
+    workspace.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        adapter.prepare(payload(patch(str(workspace / "receipt.txt")), "apply_patch", cwd=str(workspace)))
+
+
 @pytest.mark.parametrize("kind", ["outside", "mixed", "relative-decoy", "symlink", "root-symlink", "hardlink", "parent", "move", "config"])
 def test_patch_rejects_every_unsafe_target(adapter, tmp_path, kind):
-    root = tmp_path / "tmp/validator"
+    root = tmp_path / ".genesis/output/validator-runs"
     root.mkdir(parents=True)
     target = root / "receipt.txt"
     outside = tmp_path / "outside.txt"
@@ -316,7 +334,7 @@ def test_pipe_full_timeout_drains_and_reaps(adapter, tmp_path):
 
 
 def test_patch_fanout_is_bounded_and_overall_cancellation_joins_children(adapter, tmp_path, monkeypatch):
-    root = tmp_path / "tmp/validator"
+    root = tmp_path / ".genesis/output/validator-runs"
     root.mkdir(parents=True)
     active = peak = 0
     async def child(*args):

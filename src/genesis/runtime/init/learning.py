@@ -312,12 +312,15 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
             from datetime import timedelta
 
             from genesis.db.crud import events as _ev
+            from genesis.sentinel.codex_mcp_inventory import EVENT_TYPE, EVIDENCE_HOURS
 
             cutoff = (datetime.now(UTC) - timedelta(days=90)).isoformat()
             removed = await _ev.prune(rt._db, older_than=cutoff)
+            inventory_cutoff = (datetime.now(UTC) - timedelta(hours=EVIDENCE_HOURS)).isoformat()
+            removed += await _ev.prune(rt._db, older_than=inventory_cutoff, event_type=EVENT_TYPE)
             rt.record_job_success("events_prune")
             if removed:
-                logger.info("events prune: removed %d rows (>90d)", removed)
+                logger.info("events prune: removed %d expired rows", removed)
         except Exception as exc:
             rt.record_job_failure("events_prune", exc=exc)
             logger.exception("events prune failed")
@@ -373,6 +376,33 @@ def _wire_drip_retention_jobs(scheduler, rt) -> None:
         _voice_hygiene,
         CronTrigger(hour=5, minute=50, timezone=user_timezone()),
         id="voice_hygiene",
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
+
+    async def _prune_tool_call_outcomes() -> None:
+        # Every main-session tool call gets a row (#4712), so the table grows
+        # with all work; retention values live beside the CRUD.
+        if rt._db is None:
+            return
+        try:
+            from genesis.db.crud import tool_call_outcomes as _tco
+
+            removed, cleared = await _tco.prune(rt._db)
+            rt.record_job_success("tool_call_outcomes_prune")
+            if removed or cleared:
+                logger.info(
+                    "tool_call_outcomes prune: removed %d rows (>%dd), cleared %d snippets (>%dd)",
+                    removed, _tco.ROW_RETENTION_DAYS, cleared, _tco.SNIPPET_RETENTION_DAYS,
+                )
+        except Exception as exc:
+            rt.record_job_failure("tool_call_outcomes_prune", exc=exc)
+            logger.exception("tool_call_outcomes prune failed")
+
+    scheduler.add_job(
+        _prune_tool_call_outcomes,
+        CronTrigger(hour=5, minute=55, timezone=user_timezone()),
+        id="tool_call_outcomes_prune",
         max_instances=1,
         misfire_grace_time=3600,
     )
@@ -458,6 +488,18 @@ def build_learning_collectors(rt: GenesisRuntime) -> list:
     ]
     if ollama_enabled():
         probes.append(probe_ollama)
+    # The graph engine is part of the memory architecture when reads use it
+    # (graphstore_config.selection says falkordb, an overlay choice included) or
+    # its unit is enabled. With neither, reads stay quietly on networkx, so
+    # probing it would pin such an install at critical_failure=1.0 for a
+    # service it does not run. Decided at build time: a selection or unit that
+    # changes later takes effect at the next server start.
+    from genesis.memory.graphstore_config import engine_unit_present, selection
+
+    if engine_unit_present() or selection()[0] == "falkordb":
+        from genesis.observability.health import probe_falkordb
+
+        probes.append(probe_falkordb)
 
     from genesis.learning.signals.cc_version import CCVersionCollector
     from genesis.learning.signals.genesis_version import GenesisVersionCollector
@@ -514,6 +556,22 @@ async def _seed_shipped_lessons(rt: GenesisRuntime) -> None:
         rt.record_job_success("shipped_lesson_seed")
 
 
+async def _render_learned_rules(rt: GenesisRuntime) -> None:
+    """Render the learned-rules files once at start; never raises.
+
+    A store change that rendered nothing (a failed render, a change made while
+    the server was down) reaches the files on the next start.
+    """
+    try:
+        from genesis.identity.learned import render_all
+        from genesis.learning.learned_rules_config import mode
+
+        if mode() != "off":
+            await render_all(rt._db)
+    except Exception:
+        logger.error("learned rules not rendered at start", exc_info=True)
+
+
 async def init(rt: GenesisRuntime) -> None:
     """Initialize learning pipeline, triage, calibration, harvest, and all scheduled jobs."""
     if rt._db is not None:
@@ -522,6 +580,7 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.util.tasks import tracked_task
 
         tracked_task(_seed_shipped_lessons(rt), name="shipped_lesson_seed")
+        tracked_task(_render_learned_rules(rt), name="learned_rules_render")
     if rt._db is None or rt._router is None:
         logger.warning(
             "Learning skipped — missing prerequisites (db=%s, router=%s)",
@@ -558,7 +617,6 @@ async def init(rt: GenesisRuntime) -> None:
             event_bus=rt._event_bus,
             router=rt._router,
             runtime=rt,
-            identity_loader=getattr(rt, "_identity_loader", None),
         )
         logger.info("Genesis triage pipeline created")
 
@@ -574,6 +632,15 @@ async def init(rt: GenesisRuntime) -> None:
         )
 
         rt._learning_scheduler = AsyncIOScheduler()
+
+        if rt._event_bus is not None:
+            from genesis.sentinel import codex_mcp_inventory
+
+            rt._learning_scheduler.add_job(
+                codex_mcp_inventory.sample,
+                IntervalTrigger(seconds=codex_mcp_inventory.SAMPLE_INTERVAL_S),
+                args=[rt._event_bus], id="codex_mcp_inventory", max_instances=1, coalesce=True,
+            )
 
         _original_calibration = calibrator.run_daily_calibration
 
@@ -1661,6 +1728,11 @@ async def init(rt: GenesisRuntime) -> None:
         from genesis.runtime.init.memory_integrity import _wire_memory_integrity_jobs
 
         _wire_memory_integrity_jobs(rt._learning_scheduler, rt)
+
+        # /resume done-marker morning sweep (mode-gated; off by default).
+        from genesis.runtime.init.resume_marker import _wire_resume_marker_job
+
+        _wire_resume_marker_job(rt._learning_scheduler, rt)
 
         # NOTE: the daily deep `git fsck --full` (F.1) is NOT wired here. It runs
         # from the awareness loop (`_check_git_health_deep`) on a ~daily guard so

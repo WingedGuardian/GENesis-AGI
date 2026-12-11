@@ -31,11 +31,20 @@ class FakeChannel(TelegramAlertChannel):
     def __init__(self, replies):
         super().__init__(bot_token="x", chat_id="y")
         self.sent: list[str] = []
+        self.gates: list[str] = []
+        self.closed: list[int] = []
         self._replies = list(replies)
 
     async def send_text(self, text):
         self.sent.append(text)
         return 111
+
+    async def send_gate(self, text):
+        self.gates.append(text)
+        return await self.send_text(text)
+
+    async def close_gate(self, gate_message_id):
+        self.closed.append(gate_message_id)
 
     async def poll_for_keyword(self, gate_msg_id, keywords, timeout_s=25):
         return self._replies.pop(0) if self._replies else None
@@ -94,6 +103,24 @@ class FakeAdapter:
     async def prune_backups(self):
         self.prune_calls = getattr(self, "prune_calls", 0) + 1
         return self.prune_result
+
+
+async def test_unreadable_ledger_refuses_to_dispatch_grow_and_backup(tmp_path):
+    ledger = ProvisioningLedger(tmp_path)
+    path = tmp_path / "provisioning" / "ledger.json"
+    path.parent.mkdir()
+    path.write_text("{broken")
+    adapter = FakeAdapter(_backup_cap())
+    disp = FakeDispatcher()
+
+    grow = await execute_provisioning_action(
+        _cfg(), ProvisionRequest(kind="disk", disk="scsi1", add_gib=1), adapter, disp, ledger,
+    )
+    backup = await execute_vzdump_start(_cfg(), adapter, disp, ledger)
+
+    assert grow["stage"] == backup["stage"] == "ledger_unavailable"
+    assert adapter.grow_disk_calls == getattr(adapter, "vzdump_start_calls", 0) == 0
+    assert path.read_text() == "{broken"
 
 
 def _cfg(**prov):
@@ -156,6 +183,8 @@ async def test_deny_no_mutation(tmp_path):
     assert res["stage"] == "denied"
     assert adapter.grow_disk_calls == 0
     assert ch.sent, "proposal was sent"
+    assert len(ch.gates) == 1 and "Tap Approve" in ch.gates[0]  # with buttons
+    assert ch.closed == [111]  # buttons dropped once answered
 
 
 async def test_timeout_no_mutation(tmp_path):
@@ -165,6 +194,7 @@ async def test_timeout_no_mutation(tmp_path):
     res = await run_provisioning_flow(_cfg(approval_timeout_s=0), _disk_req(), adapter, disp, ProvisioningLedger(tmp_path))
     assert res["stage"] == "timeout"
     assert adapter.grow_disk_calls == 0
+    assert ch.closed == [111]  # buttons dropped when the wait times out
 
 
 # ── approve happy path ─────────────────────────────────────────────────────
@@ -453,6 +483,21 @@ async def test_verify_no_arg_resumes_latest_inflight_and_flips_prunes(tmp_path):
     assert ledger.latest_backup()["verified"] is True
     assert getattr(adapter, "prune_calls", 0) == 1, "rotation runs on verify"
     assert _sev(disp.alerts) == ["info"]
+
+
+async def test_verify_never_prunes_if_the_ledger_result_cannot_be_written(tmp_path, monkeypatch):
+    adapter = FakeAdapter(_backup_cap())
+    adapter.status_results = [BackupStatus(state="verified", detail="task OK")]
+    ledger = ProvisioningLedger(tmp_path)
+    assert ledger.record_action("vzdump", "vmid 100", True, False, upid=_UPID)
+    monkeypatch.setattr(ledger, "_atomic_write", lambda *_: False)
+
+    result = await verify_vzdump_step(_cfg(), adapter, FakeDispatcher(), ledger, upid=_UPID)
+
+    assert not result["ok"]
+    assert result["stage"] == "ledger_unavailable"
+    assert not ledger.latest_backup()["verified"]
+    assert getattr(adapter, "prune_calls", 0) == 0
 
 
 async def test_verify_terminal_failure_flips_and_alerts_critical(tmp_path):

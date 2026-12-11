@@ -115,7 +115,7 @@ def test_it_names_the_ledger_argument_correctly(tmp_path):
 def test_the_block_is_emitted_by_exactly_ONE_part(tmp_path):
     """ "Once per session" is a claim about the WIRING, not about one process.
 
-    settings.json wires FOUR SessionStart invocations of this script, one per
+    settings.json wires one SessionStart invocation of this script per
     `--part`. A block gated only on `is_genesis_session` runs in every part that
     reaches it, so the first version of this feature emitted TWO copies — in
     `charter` and in `knowledge` — while its own comment said "emitted once"
@@ -129,7 +129,7 @@ def test_the_block_is_emitted_by_exactly_ONE_part(tmp_path):
     """
     emitting = [
         part
-        for part in ("charter", "identity-core", "identity-user", "knowledge")
+        for part in ("charter", "soul", "steering", "identity-core", "identity-user", "knowledge")
         if "## This Session" in _run(tmp_path, _SID, dispatched=True, part=part)
     ]
     assert emitting == ["charter"], f"expected exactly the charter part, got {emitting}"

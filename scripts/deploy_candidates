@@ -4,8 +4,11 @@
 #
 # Usage: scripts/deploy_candidates add <branch> --owner <who> [--pr N] [--wait N]
 #        scripts/deploy_candidates drop <branch> [--no-rebuild] [--wait N]
+#        scripts/deploy_candidates drop <branch> --expect-branch live --expect-head T \
+#            --expect-candidate H [--expect-leaving JSON] [--restart-server] --wait 0
+#            (the Guardian's drop, #4911)
 #        scripts/deploy_candidates rebuild [--wait N]
-#        scripts/deploy_candidates list | status
+#        scripts/deploy_candidates list [--json [--move-refusals]] | status
 #        scripts/deploy_candidates repair-move [--wait N] [--dismiss TS | --restore TS [--check]] [--explain]
 #
 # This shell is thin on purpose. For every command that writes the manifest or
@@ -27,8 +30,20 @@
 # either. That is the repair path for a candidate whose hook blocks
 # every session.
 #
-# Exit codes: the engine's (0 done, 1 refused or failed, 2 usage), plus 200 when
-# update.lock is still held after the wait; 130 and 143 when interrupted.
+# Exit codes: the engine's (0 done, 1 refused or failed, 2 usage, 4 the
+# Guardian's drop done but its restart not queued, 5 done but the restart
+# enqueue got no answer, so it may have been queued), plus 200 when update.lock is
+# still held after the wait; 1 when a live deploy holds the deploy marker (the
+# message carries the phrase "holds the deploy marker": a wait, nothing changed;
+# "cannot write the deploy marker" is a fault, never a wait); 97 when the test
+# fence refuses; 130 and 143 when interrupted. bash runs those traps only once
+# python returns, so a SIGTERM during the Guardian's restart enqueue can exit
+# 143 after the engine finished with 0, 4 or 5: the engine view (list --json
+# --move-refusals) says whether the drop happened, and nothing records whether
+# the restart was queued: scripts/deploy_code_only.sh status says whether the
+# server runs the tree `live` now holds. The engine queues the Guardian's restart
+# from python, never here: the lock fd below is inheritable, and a child of this
+# shell would hold it.
 
 set -euo pipefail
 
@@ -45,13 +60,14 @@ _SELF_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # move it repairs may have truncated or removed. The test fence is a no-op unless
 # armed; armed, a guard that cannot load refuses (97) rather than skip it.
 # repair-move [--wait N] [--dismiss TS | --restore TS [--check]] [--explain]: puts back a `live` checkout a
-# killed switch left half-written (#3492). It runs the repair KIT bootstrap
-# installed (~/.genesis/lib/live-repair/current), never this checkout's copy: the
-# checkout is what may be half-written. The kit takes update.lock itself.
-# --explain only prints the by-hand steps, so it works with no kit (installed by
-# a later change, #3492 PR D2): the kit's copy when there is one, else the module
-# as HEAD committed it (the rollback tag, in the at-tag case), never the working
-# tree's copy, which can itself be half-written. It runs from memory, so the
+# killed switch left half-written (#3492). It runs the repair KIT that
+# scripts/lib/live_repair_kit.py installs (~/.genesis/lib/live-repair/current),
+# never this checkout's copy: the checkout is what may be half-written. The kit
+# takes update.lock itself.
+# --explain only prints the by-hand steps, so it works with no kit: the kit's
+# copy when there is one, else the module as HEAD committed it (the rollback
+# tag, in the at-tag case), never the working tree's copy, which can itself be
+# half-written. It runs from memory, so the
 # module is given the __file__ it reads at import.
 if [ "${1:-}" = repair-move ]; then
     if [ -n "${GENESIS_TEST_FENCE_LIVE_ROOTS:-}" ]; then
@@ -60,11 +76,15 @@ if [ "${1:-}" = repair-move ]; then
         refuse_if_test_fenced_live "$(cd "$_SELF_DIR/.." && pwd)" || exit 97
     fi
     shift
-    kit="$HOME/.genesis/lib/live-repair/current/live_move_repair.py"
+    # Resolved physically: the run names the versioned kit dir, so an install
+    # swapping `current` meanwhile cannot mix two kits' files (#3492 D2).
+    current="$HOME/.genesis/lib/live-repair/current"
+    kd="$(cd -P "$current" 2>/dev/null && pwd)" || kd=
+    kit="$kd/live_move_repair.py"
     for a in "$@"; do
         if [ "$a" = --explain ]; then
-            if [ -f "$kit" ]; then
-                exec python3 -I -S "$kit" --explain
+            if [ -n "$kd" ] && [ -f "$kit" ]; then
+                exec python3 -I -S -B "$kit" --explain
             fi
             command -v git >/dev/null || die "git is not on PATH, so the steps cannot be read from HEAD"
             # A caller's GIT_DIR or GIT_WORK_TREE would make git read another
@@ -81,7 +101,7 @@ exec(compile(src, sys.argv[0], "exec"), {"__name__": "__main__", "__file__": sys
 ' "$_SELF_DIR/lib/live_move_repair.py" <<<"$src"
         fi
     done
-    [ -f "$kit" ] || die "the live-move repair kit is not installed ($kit). The manual steps: scripts/deploy_candidates repair-move --explain"
+    [ -n "$kd" ] && [ -f "$kit" ] || die "the live-move repair kit is not installed ($current). The manual steps: scripts/deploy_candidates repair-move --explain"
     # The mode may follow --wait N (#3974 item 4); every other argument is passed
     # on. A second mode is refused, never silently preferred (the kit's argparse
     # refused both together before the mode moved here).
@@ -94,7 +114,7 @@ exec(compile(src, sys.argv[0], "exec"), {"__name__": "__main__", "__file__": sys
             *) rest+=("$1"); shift ;;
         esac
     done
-    exec python3 -I -S "$kit" "${mode[@]}" "$HOME/.genesis/update_state.json" "$(dirname "$_SELF_DIR")" "${rest[@]}"
+    exec python3 -I -S -B "$kit" "${mode[@]}" "$HOME/.genesis/update_state.json" "$(dirname "$_SELF_DIR")" "${rest[@]}"
 fi
 
 # Test fence first (sourced): the engine only ever acts on the checkout this

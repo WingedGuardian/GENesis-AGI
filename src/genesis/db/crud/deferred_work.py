@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
+
 import aiosqlite
+
+_INSERT = """INSERT INTO deferred_work_queue
+    (id, work_type, call_site_id, priority, payload_json, deferred_at,
+     deferred_reason, staleness_policy, staleness_ttl_s, status, created_at, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+_DELETE_EXCEPT_STATUS = "DELETE FROM deferred_work_queue WHERE work_type = ? AND status != ?"
 
 
 async def create(
@@ -19,12 +28,11 @@ async def create(
     staleness_policy: str = "drain",
     staleness_ttl_s: int | None = None,
     status: str = "pending",
+    completed_at: str | None = None,
+    _commit: bool = True,
 ) -> str:
     await db.execute(
-        """INSERT INTO deferred_work_queue
-           (id, work_type, call_site_id, priority, payload_json, deferred_at,
-            deferred_reason, staleness_policy, staleness_ttl_s, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        _INSERT,
         (
             id,
             work_type,
@@ -37,10 +45,71 @@ async def create(
             staleness_ttl_s,
             status,
             created_at,
+            completed_at,
         ),
     )
-    await db.commit()
+    if _commit:
+        await db.commit()
     return id
+
+
+async def replace_worklist(
+    db: aiosqlite.Connection,
+    *,
+    work_type: str,
+    priority: int,
+    entries: Sequence[tuple[str, str, str]],
+    reason: str,
+    staleness_policy: str,
+) -> tuple[int, Exception | None]:
+    """Replace non-processing rows in one transaction on an owned writer.
+
+    Each entry is an ID, a prepared JSON payload, and its queue timestamp.
+    An empty replacement still supersedes the old unclaimed batch. Returns the
+    superseded count and, separately, a close error raised after the commit:
+    the batch is then visible, so it is not reported as a failed write.
+    """
+    from genesis.db.connection import get_db
+    from genesis.db.request_database import settle_resource_task
+
+    rows = [
+        (item_id, work_type, None, priority, payload, timestamp, reason,
+         staleness_policy, None, "pending", timestamp, None)
+        for item_id, payload, timestamp in entries
+    ]
+    databases = await db.execute_fetchall("PRAGMA database_list")
+    path = next((row[2] for row in databases if row[1] == "main"), "")
+    if not path:
+        raise ValueError("Worklist replacement requires a file-backed database")
+
+    # The shared runtime connection locks individual statements only.
+    # Close queues behind all submitted statements, including a COMMIT whose
+    # waiter was cancelled. It rolls back any transaction still open.
+    writer = await get_db(path, existing_only=True, reconnect=False)
+    write_error: BaseException | None = None
+    close_error: Exception | None = None
+    try:
+        async with writer.execute("BEGIN IMMEDIATE"):
+            pass
+        async with writer.execute(_DELETE_EXCEPT_STATUS, (work_type, "processing")) as deleted:
+            superseded = deleted.rowcount
+        if rows:
+            async with writer.executemany(_INSERT, rows) as inserted:
+                if inserted.rowcount != len(rows):
+                    raise RuntimeError("SQLite did not insert every worklist row")
+        await writer.commit()
+    except BaseException as exc:
+        write_error = exc
+        raise
+    finally:
+        try:
+            await settle_resource_task(asyncio.create_task(writer.close()))
+        except Exception as exc:
+            if write_error is None:
+                close_error = exc
+            else:
+                write_error.add_note(f"Worklist writer close failed: {exc!r}")
+    return superseded, close_error
 
 
 async def delete_by_work_type(
@@ -60,7 +129,7 @@ async def delete_by_work_type(
     """
     if exclude_status is not None:
         cursor = await db.execute(
-            "DELETE FROM deferred_work_queue WHERE work_type = ? AND status != ?",
+            _DELETE_EXCEPT_STATUS,
             (work_type, exclude_status),
         )
     else:
@@ -118,6 +187,34 @@ async def update_status(
     )
     await db.commit()
     return cursor.rowcount > 0
+
+
+async def claim_pending(db: aiosqlite.Connection, id: str, *, last_attempt_at: str) -> bool:
+    """Move a PENDING item to processing and count the attempt, atomically.
+
+    False when the item was not pending any more: another process (a backfill run
+    beside the server) claimed it first, so the caller must skip it.
+    ``update_status`` has no such check, which is why two processes could both
+    take one item.
+    """
+    cursor = await db.execute(
+        "UPDATE deferred_work_queue SET status = 'processing', last_attempt_at = ?,"
+        " attempts = attempts + 1 WHERE id = ? AND status = 'pending'",
+        (last_attempt_at, id),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def get_payload(db: aiosqlite.Connection, id: str) -> str | None:
+    """The item's current ``payload_json``, or None when there is no such item.
+
+    For a caller that just claimed an item from an earlier listing: the payload
+    may have changed between the listing and the claim.
+    """
+    cursor = await db.execute("SELECT payload_json FROM deferred_work_queue WHERE id = ?", (id,))
+    row = await cursor.fetchone()
+    return row[0] if row else None
 
 
 async def count_pending(

@@ -9,6 +9,8 @@ memory.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -88,6 +90,22 @@ async def test_low_evidence_pair_flagged_not_merged(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_failed_audit_write_is_visible_in_phase_health(db, monkeypatch):
+    await db.execute(
+        """CREATE TRIGGER fail_fixture_audit BEFORE INSERT ON entity_resolution_audit
+           BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END""",
+    )
+    a = _point("a", confidence=0.5, retrieved_count=0, created_at=NOW)
+    b = _point("b", confidence=0.5, retrieved_count=0, created_at=NOW - timedelta(days=40))
+
+    report = await _run(db, a, b, 0.95, monkeypatch)
+
+    assert report["failure_counts"] == {"audit/write": 1}
+    assert report["auto_merged"] == 0
+    assert await _audit_rows(db) == []
+
+
+@pytest.mark.asyncio
 async def test_strong_pair_still_auto_merges(db, monkeypatch):
     """Near-identical, close-in-time, confident pair still auto-merges."""
     a = _point("a", confidence=0.8, retrieved_count=0, created_at=NOW)
@@ -99,6 +117,29 @@ async def test_strong_pair_still_auto_merges(db, monkeypatch):
     assert report["low_evidence_skipped"] == 0
     rows = await _audit_rows(db)
     assert rows[0]["action"] == "auto_merge"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_challenge_keeps_both_memories_and_records_audit(db, monkeypatch):
+    from genesis.qdrant import collections as qdrant_collections
+
+    a = _point("a", confidence=0.9, retrieved_count=0, created_at=NOW)
+    b = _point("b", confidence=0.9, retrieved_count=0, created_at=NOW)
+    monkeypatch.setattr("genesis.memory.entity_resolution.check_semantic_overlap", AsyncMock(
+        return_value={"relationship": "duplicate", "reasoning": "primary duplicate"},
+    ))
+    monkeypatch.setattr("genesis.memory.adversarial_review.check_entity_duplicate", AsyncMock(
+        return_value={"relationship": "distinct", "reasoning": "upstream unavailable", "error": "provider"},
+    ))
+
+    report = await _run(db, a, b, 0.94, monkeypatch)
+
+    assert report["errors"] == [{"error": "challenge/provider"}]
+    assert report.get("challenge_overrides", 0) == 0
+    qdrant_collections.update_payload.assert_not_called()
+    assert await _audit_rows(db) == [{
+        "action": "flagged", "llm_verdict": "challenge_unavailable", "survivor_id": None,
+    }]
 
 
 @pytest.mark.asyncio
@@ -279,6 +320,29 @@ async def test_a_live_loser_refused_by_a_retired_survivor_can_still_merge(db, mo
     assert merged["deprecated"] == 1
     assert merged["superseded_by"] == "b"
     assert (await _meta(db, "b"))["deprecated"] == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_survivor_leaves_unrelated_shared_write_pending(file_db):
+    db = file_db
+    await db.execute("CREATE TABLE fixture_pending (id INTEGER)")
+    await db.execute(
+        "INSERT INTO memory_metadata (memory_id, created_at) VALUES ('original', ?)", (NOW.isoformat(),),
+    )
+    await db.commit()
+    path = next(row[2] for row in await db.execute_fetchall("PRAGMA database_list") if row[1] == "main")
+    qdrant = MagicMock()
+    qdrant.retrieve.return_value = []
+    await db.execute("INSERT INTO fixture_pending VALUES (1)")
+    try:
+        result = await dream_entity_scan._deprecate_memory(
+            qdrant, db, "original", survivor_id="missing", run_id="fixture",
+        )
+        assert result == "missing"
+        with closing(sqlite3.connect(path)) as peer:
+            assert peer.execute("SELECT id FROM fixture_pending").fetchall() == []
+    finally:
+        await db.rollback()
 
 
 @pytest.mark.asyncio

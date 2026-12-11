@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             principle_embedding BLOB,                      -- qwen3-embedding(1024 float32) of `principle`, little-endian; read by proactive procedure hook
             surfaced_count    INTEGER NOT NULL DEFAULT 0,  -- contextual-hook surfacings (proactive hook / tool advisor); honest funnel signal, NOT read by promoter
             trigger_spec      TEXT,                        -- JSON: {patterns, repeat} for a lesson (learning/procedural/lesson_shape.py)
-            lesson            TEXT                         -- JSON: {authored_via, authored_in, origin, reviewed, authored_at}; NULL = an earned procedure
+            lesson            TEXT,                        -- JSON: {authored_via, authored_in, origin, reviewed, authored_at}; NULL = an earned procedure
+            created_session_id TEXT                        -- source session at insert, never rewritten (the lesson cap counts it; #4717)
         )
     """,
     "attention_events": """
@@ -566,7 +567,10 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             -- rows older than the column = not judged, never paged.
             outcome          TEXT,
             outcome_reason   TEXT,
-            outcome_paged_at TEXT
+            outcome_paged_at TEXT,
+            -- tool_use_id of the last tool entry the lesson builder has judged
+            -- (#4807); NULL = not judged yet, judge from the start.
+            lesson_built_through TEXT
         )
     """,
     "inbox_items": """
@@ -969,6 +973,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             purpose          TEXT,
             ingestion_source TEXT,
             origin_class     TEXT,
+            name_hash        TEXT,
+            name_origin      TEXT,
+            secret_ref       TEXT,
             UNIQUE(project_type, domain, concept)
         )
     """,
@@ -978,13 +985,56 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             unit_id           TEXT NOT NULL,
             accessor_context  TEXT,
             accessed_at       TEXT NOT NULL,
-            query_match_score REAL
+            query_match_score REAL,
+            client            TEXT
         )
     """,
     # NOTE: intentionally NO foreign key to knowledge_units. Audit rows
     # outlive the entries they describe — deleting a reference entry (e.g.
     # password rotation: delete + re-store) must not cascade away the
     # access history.  The unit_id is a soft reference only.
+    #
+    # reference_secrets: the value of a credential reference (#2426), and its
+    # free-text description (``detail``, held out with it), held OUT of every indexed
+    # store: knowledge_units.body carries a placeholder instead, so neither
+    # knowledge_fts, memory_fts, the Qdrant payload nor the embedding sees it.
+    # Its own table rather than a knowledge_units column because recall reads
+    # knowledge_units with SELECT *, so a value column would ride into every
+    # recall row; the unit carries only ``secret_ref``, a random id naming its
+    # row here. Rows are insert-only, never updated: crud/knowledge.upsert
+    # inserts a new row under a fresh random id (never derived from the value),
+    # then ONE statement writes the unit naming it, so a body and the secret it
+    # names are always one writer's pair. The knowledge_units triggers
+    # (crud/knowledge.secret_ref_trigger_ddl, created in _migrations.py) refuse a
+    # credential unit naming no row, and delete the row a unit stops naming;
+    # sweep_orphan_secrets removes rows an interrupted upsert left unnamed.
+    # Read only through memory/reference_ops.resolve_value. Retention: one row
+    # per credential unit, retired with it. Backed up with the rest of
+    # genesis.db. Migration 20261105043443_reference_secrets creates the same
+    # table, column and triggers on an existing database.
+    "reference_secrets": """
+        CREATE TABLE IF NOT EXISTS reference_secrets (
+            id         TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            detail     TEXT,
+            created_at TEXT NOT NULL,
+            meta       TEXT
+        )
+    """,
+    # Append-only log of the MCP tool calls a labelled client makes (owner-mode
+    # Codex): never the arguments. New-Store justification + retention in
+    # migration 20261108071709_client_tool_calls; DDL byte-identical to it.
+    "client_tool_calls": """
+    CREATE TABLE IF NOT EXISTS client_tool_calls (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        client      TEXT NOT NULL,
+        server      TEXT NOT NULL,
+        tool        TEXT NOT NULL,
+        called_at   TEXT NOT NULL,
+        outcome     TEXT NOT NULL CHECK (outcome IN ('returned', 'raised', 'cancelled')),
+        result_ref  TEXT
+    )
+    """,
     "knowledge_uploads": """
         CREATE TABLE IF NOT EXISTS knowledge_uploads (
             id            TEXT PRIMARY KEY,
@@ -1097,7 +1147,63 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             output_size     INTEGER,                 -- byte count of output_text
             ego_source      TEXT,                    -- 'user_ego_cycle' or 'genesis_ego_cycle'
             previous_hash   TEXT,                    -- chain link: previous record's chain_hash
-            chain_hash      TEXT                     -- SHA-256(previous_hash:output_hash)
+            chain_hash      TEXT,                    -- SHA-256(previous_hash:output_hash)
+            mode            TEXT,
+            window_id       TEXT,
+            turn_index      INTEGER
+        )
+    """,
+    "ego_continuous_windows": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_windows (
+            id TEXT PRIMARY KEY,
+            ego_source TEXT NOT NULL,
+            action_label TEXT NOT NULL,
+            approval_request_id TEXT UNIQUE,
+            cc_session_id TEXT,
+            pid INTEGER,
+            process_started_at INTEGER,
+            model TEXT NOT NULL,
+            window_minutes INTEGER NOT NULL CHECK (window_minutes BETWEEN 5 AND 1440),
+            requested_at TEXT NOT NULL,
+            started_at TEXT,
+            ends_at TEXT,
+            ended_at TEXT,
+            end_reason TEXT CHECK (end_reason IN (
+                'expired', 'owner_stopped', 'mode_switched', 'paused', 'crashed',
+                'turn_timeout', 'usage_limited', 'start_failed', 'server_shutdown',
+                'approval_rejected', 'request_cancelled'
+            )),
+            turns INTEGER NOT NULL DEFAULT 0,
+            idle_turns INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0
+        )
+    """,
+    "ego_continuous_turns": """
+        CREATE TABLE IF NOT EXISTS ego_continuous_turns (
+            window_id TEXT NOT NULL REFERENCES ego_continuous_windows(id),
+            turn_index INTEGER NOT NULL CHECK (turn_index >= 1),
+            wake_kind TEXT NOT NULL CHECK (wake_kind IN ('initial', 'reactive', 'timer', 'injected')),
+            turn_class TEXT NOT NULL CHECK (
+                turn_class IN ('work', 'idle', 'thought_only', 'unparseable', 'error')
+            ),
+            model TEXT NOT NULL,
+            effort TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            gap_since_previous_s REAL,
+            input_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_creation_tokens INTEGER,
+            output_tokens INTEGER,
+            cache_ttl_bucket TEXT CHECK (cache_ttl_bucket IN ('5m', '1h')),
+            cost_usd REAL,
+            compacted INTEGER NOT NULL DEFAULT 0 CHECK (compacted IN (0, 1)),
+            PRIMARY KEY (window_id, turn_index)
         )
     """,
     "ego_proposals": """
@@ -1449,6 +1555,75 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             rolled_back_at  TEXT
         )
     """,
+    # Owner answers to structured questions (AskUserQuestion), captured from
+    # the transcript by scripts/structured_answers.py. RAW captures, never
+    # rulings: no reader of rulings selects from here. A later judge decides
+    # which become rulings in ego_directives. One row per answered question;
+    # tool_use_id is the id a resumed or forked transcript copy keeps.
+    "ruling_candidates": """
+        CREATE TABLE IF NOT EXISTS ruling_candidates (
+            id             TEXT PRIMARY KEY,
+            tool_use_id    TEXT NOT NULL,
+            question_index INTEGER NOT NULL,
+            session_id     TEXT,
+            entry_uuid     TEXT,
+            asked_at       TEXT,
+            header         TEXT,
+            question       TEXT NOT NULL,
+            options_json   TEXT NOT NULL DEFAULT '[]',
+            multi_select   INTEGER NOT NULL DEFAULT 0,
+            answer         TEXT NOT NULL,
+            chosen_json    TEXT NOT NULL DEFAULT '[]',
+            free_text      TEXT,
+            notes_json     TEXT,
+            anchors_json   TEXT NOT NULL DEFAULT '[]',
+            cwd            TEXT,
+            git_branch     TEXT,
+            cc_version     TEXT,
+            entrypoint     TEXT,
+            redaction      TEXT NOT NULL
+                CHECK (redaction IN ('full', 'patterns_only')),
+            source         TEXT NOT NULL CHECK (source IN ('hook', 'backfill')),
+            captured_at    TEXT NOT NULL,
+            UNIQUE (tool_use_id, question_index)
+        )
+    """,
+    # The shadow ruling judge's verdict on each candidate (memory spec 3a):
+    # kind with its probabilities, scope, and a one-sentence restatement.
+    # SHADOW: nothing that reads rulings selects from here yet. One row per
+    # source item; a stage left not_run is retried by the next run, and a
+    # changed judge_version (wording, prompt) re-judges the row.
+    "ruling_verdicts": """
+        CREATE TABLE IF NOT EXISTS ruling_verdicts (
+            source_kind     TEXT NOT NULL
+                CHECK (source_kind IN ('structured', 'extraction', 'agreement')),
+            source_id       TEXT NOT NULL,
+            judge_version   TEXT NOT NULL,
+            source_hash     TEXT NOT NULL,
+            scrub_stamp     TEXT,
+            status          TEXT NOT NULL
+                CHECK (status IN ('done', 'incomplete', 'failed', 'skipped_secret')),
+            stage_jev       TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_jev IN ('done', 'failed', 'not_run')),
+            stage_haiku     TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_haiku IN ('done', 'failed', 'not_run')),
+            stage_anchor    TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_anchor IN ('done', 'failed', 'not_run')),
+            jev_kind        TEXT,
+            kind_probs_json TEXT,
+            kind_confidence REAL,
+            session_only    REAL,
+            scope_json      TEXT,
+            restatement     TEXT,
+            quote           TEXT,
+            quote_verified  INTEGER,
+            jev_model       TEXT,
+            haiku_model     TEXT,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            judged_at       TEXT NOT NULL,
+            PRIMARY KEY (source_kind, source_id)
+        )
+    """,
     "tool_call_outcomes": """
         CREATE TABLE IF NOT EXISTS tool_call_outcomes (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1463,7 +1638,17 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             -- Dedup key for the Stop-hook outcome scanner (#1597). Every row the
             -- scanner writes carries a value; the pre-#1597 rows carry NULL
             -- (SQLite allows multiple NULLs in a UNIQUE index).
-            tool_use_id      TEXT
+            tool_use_id      TEXT,
+            -- Class of a failed call as the transcript writer classified it
+            -- (transcript_analytics.classify, #4722); NULL on success rows, the
+            -- Stop-hook sensor's rows and rows written before the column.
+            error_class      TEXT,
+            -- When the transcript writer inserted the row (#4722). ``timestamp``
+            -- is the call's time; a resumed session backfills old calls, so the
+            -- earliest surviving recorded_at is a conservative lower bound on
+            -- full coverage. No DEFAULT on purpose: writer only; NULL on sensor
+            -- rows (a default would pull the bound back to the sensor's history).
+            recorded_at      TEXT
         )
     """,
     "direct_session_queue": """
@@ -2127,7 +2312,10 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             attempt_count     INTEGER NOT NULL DEFAULT 0,
             last_attempt_at   TEXT,
             last_attempt_note TEXT,
-            rechecks          TEXT
+            rechecks          TEXT,
+            closed_by         TEXT,
+            last_attempt_by   TEXT,
+            recorded_session  TEXT
         )
     """,
     # ── WS-2 sensor fabric (M9/M10) ──────────────────────────────────────
@@ -2507,6 +2695,77 @@ CREATE TABLE IF NOT EXISTS peer_grants (
         created_at  TEXT NOT NULL
     )
     """,
+    # /resume done-marker verdicts, one row per judged session. New-Store
+    # justification + retention in migration 20261202192656_resume_marks;
+    # DDL byte-identical to it.
+    "resume_marks": """
+    CREATE TABLE IF NOT EXISTS resume_marks (
+        session_id              TEXT PRIMARY KEY,
+        verdict                 TEXT NOT NULL
+                                  CHECK (verdict IN (
+                                    'MARK','VETO','NOT_DONE','ABSTAIN','REFUTED')),
+        reason                  TEXT,
+        veto                    TEXT,
+        judge_a                 TEXT,
+        judge_a_confidence      TEXT,
+        judge_a_reason          TEXT,
+        judge_a_model           TEXT,
+        judge_b                 TEXT,
+        judge_b_confidence      TEXT,
+        judge_b_reason          TEXT,
+        judge_b_model           TEXT,
+        audit                   TEXT,
+        audit_reason            TEXT,
+        audit_model             TEXT,
+        size_at_judge           INTEGER NOT NULL,
+        last_entry_ts_at_judge  TEXT,
+        judged_at               TEXT NOT NULL,
+        marked_at               TEXT,
+        stripped_seen_at        TEXT
+    )
+    """,
+    # Rules learned from the owner's corrections, their evidence and history.
+    # New-Store justification + retention in migration 20261205035335_learned_rules;
+    # DDL byte-identical to it.
+    "learned_rules": """
+    CREATE TABLE IF NOT EXISTS learned_rules (
+        id              TEXT PRIMARY KEY,
+        scope           TEXT NOT NULL CHECK (scope IN ('global','dev')),
+        rule            TEXT NOT NULL,
+        status          TEXT NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active','retired')),
+        retired_reason  TEXT,
+        retired_by      TEXT,
+        version         INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+    )
+    """,
+    "learned_rule_evidence": """
+    CREATE TABLE IF NOT EXISTS learned_rule_evidence (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL REFERENCES learned_rules(id),
+        source      TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        locator     TEXT NOT NULL,
+        words       TEXT NOT NULL,
+        kind        TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        UNIQUE (source, session_id, locator)
+    )
+    """,
+    "learned_rules_history": """
+    CREATE TABLE IF NOT EXISTS learned_rules_history (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        rule_id     TEXT NOT NULL,
+        op          TEXT NOT NULL,
+        before      TEXT,
+        after       TEXT,
+        cause       TEXT NOT NULL,
+        run_id      TEXT,
+        created_at  TEXT NOT NULL
+    )
+    """,
 }
 
 # FTS5 virtual tables (in-memory SQLite does NOT support FTS5 unless compiled with it)
@@ -2619,6 +2878,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id)",
     # credential access log (audit trail for reference store credential lookups)
     "CREATE INDEX IF NOT EXISTS idx_credential_access_unit ON credential_access_log(unit_id, accessed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_client_tool_calls_client_time ON client_tool_calls(client, called_at)",
     # inbox items
     "CREATE INDEX IF NOT EXISTS idx_inbox_items_status ON inbox_items(status)",
     "CREATE INDEX IF NOT EXISTS idx_inbox_items_file_path ON inbox_items(file_path)",
@@ -2748,6 +3008,17 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_memory_meta_superseded_by ON memory_metadata(superseded_by)",
     # knowledge_units
     "CREATE INDEX IF NOT EXISTS idx_knowledge_units_qdrant_id ON knowledge_units(qdrant_id)",
+    # The secret_ref triggers and the orphan sweep look units up by secret_ref.
+    "CREATE INDEX IF NOT EXISTS idx_knowledge_units_secret_ref ON knowledge_units(secret_ref) "
+    "WHERE secret_ref IS NOT NULL",
+    # A credential's identity is the hash of its full name (#2426): one trusted
+    # entry per name, so two concurrent first saves of a name end as one entry.
+    # A hash that is not 64 hex (a later legacy name differing only in case,
+    # which the backfill keeps) is outside it. Also created by migration
+    # 20261115060803_credential_name_hash.
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_units_name_hash "
+    "ON knowledge_units(project_type, domain, name_hash) "
+    "WHERE name_origin = 'trusted' AND length(name_hash) = 64",
     # codebase index
     "CREATE INDEX IF NOT EXISTS idx_code_symbols_module ON code_symbols(module_path)",
     "CREATE INDEX IF NOT EXISTS idx_code_symbols_name ON code_symbols(name)",
@@ -2889,6 +3160,12 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_board_events_created ON board_events(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_payment_vault_events_created "
     "ON payment_vault_events(created_at)",
+    # Learned rules: identical to migration 20261205035335.
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_scope ON learned_rules(scope, status)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rule_evidence_rule "
+    "ON learned_rule_evidence(rule_id, kind, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_learned_rules_history_rule "
+    "ON learned_rules_history(rule_id, id)",
 ]
 
 # ─── Seed Data ────────────────────────────────────────────────────────────────

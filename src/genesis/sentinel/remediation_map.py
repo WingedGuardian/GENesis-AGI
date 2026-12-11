@@ -152,6 +152,11 @@ REMEDIATION_MAP: dict[str, frozenset[str]] = {
     "guardian:heartbeat_stale": frozenset({"guardian.ssh_restart"}),
     "infra:disk_low": frozenset({"container.disk_reclaim", "host.resource_alloc"}),
     "infra:container_memory_high": frozenset({"container.process_control", "host.resource_alloc"}),
+    # MCP servers held by a shared Codex app-server past codex_mcp_stop.propose_at_mb
+    # (#4302): remedied by the codex_mcp_stop tool, which runs under process control.
+    "infra:codex_mcp_held": frozenset({"container.process_control"}),
+    # One process over process_stop.propose_at_mb of RAM+swap: process_stop.
+    "infra:process_memory_high": frozenset({"container.process_control"}),
     "infra:qdrant_collections_missing": frozenset({"qdrant.local"}),
     "provider:qdrant_unreachable": frozenset({"qdrant.local"}),
     "genesis:update_failed": frozenset({"container.services"}),
@@ -174,6 +179,8 @@ REMEDIATION_PREFIX_MAP: dict[str, frozenset[str]] = {
 # failures still ping the user; others (e.g. job_never_succeeded:, ledger:*) are
 # dashboard/health-only by decision — either way they never wake the firefighter.
 UNMAPPED_BY_DESIGN: dict[str, str] = {
+    "infra:guardian_disk_pressure": "Host-only observation. Guardian and Genesis lack a shared outage approval identity.",
+    "infra:guardian_memory_pressure": "Host-only observation. Container process control cannot resolve this signal.",
     "backup:": (
         "Backup targets are external (remote git repo / S3 / NAS) — both "
         "the target and the credentials live outside the container. "

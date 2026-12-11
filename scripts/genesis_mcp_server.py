@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot"}
+_VALID_SERVERS = {"health", "memory", "outreach", "recon", "discord-bot", "ego"}
 
 _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     "health": frozenset(
@@ -60,6 +60,9 @@ _SERVER_DECLARED_VARS: dict[str, frozenset[str]] = {
     ),
     "recon": frozenset(),  # No additional secret reads beyond _MCP_VARS.
     "discord-bot": frozenset(),  # DISCORD_BOT_TOKEN is already in _MCP_VARS.
+    # mcp/ego_recall.py reads the database via _MCP_VARS. Its scope, GENESIS_EGO_SOURCE,
+    # comes from the session config and is deliberately not loadable from secrets.env.
+    "ego": frozenset(),
 }
 
 _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
@@ -68,12 +71,13 @@ _SERVER_DECLARED_PREFIXES: dict[str, tuple[str, ...]] = {
     "outreach": ("DISCORD_WEBHOOK_",),  # mcp/outreach_mcp.py via _discord_webhook_env
     "recon": (),  # No additional dynamic key families.
     "discord-bot": (),  # No additional dynamic key families.
+    "ego": (),  # No dynamic key families.
 }
 
 _STANDALONE_ROUTER_SERVERS = frozenset({"health", "memory", "outreach", "recon"})
 
 
-def _standalone_routing_env_names(server: str) -> frozenset[str]:
+def _standalone_routing_env_names(server: str, *, required: bool = False) -> frozenset[str]:
     if server not in _STANDALONE_ROUTER_SERVERS:
         return frozenset()
 
@@ -86,13 +90,44 @@ def _standalone_routing_env_names(server: str) -> frozenset[str]:
             repo_root() / "config" / "model_routing.yaml",
             check_api_keys=False,
         )
+        types = {provider.provider_type for provider in config.providers.values()}
+        if required:
+            # A selected secrets file can enable one of these configured
+            # providers after discovery. Freeze its keys before that load too.
+            types.update(config.disabled_providers.values())
         return frozenset(
             name
-            for provider in config.providers.values()
-            for name in api_key_env_names(provider.provider_type)
+            for provider_type in types
+            for name in api_key_env_names(provider_type)
         )
     except Exception:
+        if required:
+            raise ValueError("external dependency keys unavailable") from None
         return frozenset()
+
+
+def _external_file_keys(server: str) -> frozenset[str]:
+    """File-import population for the retained external health/memory readers."""
+    common = frozenset({
+        "GENESIS_DB_PATH", "GENESIS_DB_BUSY_TIMEOUT_MS", "GENESIS_MCP_HTTP_TOKEN",
+        "GENESIS_MCP_ENV_RECORDER",
+    })
+    if server == "health":
+        return common
+    if server != "memory":
+        raise ValueError("unsupported external server")
+    return common | _standalone_routing_env_names(server, required=True) | {
+        "QDRANT_URL", "OLLAMA_URL", "API_KEY_DEEPINFRA", "API_KEY_QWEN", "API_KEY_VOYAGE",
+        "GENESIS_ENABLE_OLLAMA", "OLLAMA_EMBEDDING_MODEL", "GENESIS_EMBED_LOCAL_FIRST",
+        "GENESIS_EMBED_PRIORITY_TIER", "GENESIS_RECALL_READ_POOL_OFF",
+        "GENESIS_SESSION_READ_POOL_SIZE", "GENESIS_RECALL_READ_POOL_SIZE",
+        "GENESIS_GRAPH_TELEMETRY_DISABLED", "GENESIS_MEMORY_WRITEBACKS_OFF",
+        "GENESIS_MEMORY_RERANK_OFF", "GENESIS_FALKORDB_STORE_DISABLED",
+        "GENESIS_ENABLE_LM_STUDIO", "LM_STUDIO_URL", "LM_STUDIO_HEALTH_URL",
+        "GENESIS_DAILY_BUDGET_DISABLED",
+        # Admitted knowledge_recall uses corrective web augmentation internally.
+        "API_KEY_TINYFISH", "API_KEY_BRAVE", "SEARXNG_URL", "BRAVE_API_URL",
+    }
 
 
 _DEFAULT_FLAG = Path.home() / ".genesis" / "cc_context_enabled"
@@ -170,6 +205,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.host = "127.0.0.1"
     if args.external_client and args.server not in {"health", "memory"}:
         parser.error("External client profiles support only health and memory servers")
+    if args.server == "ego" and args.transport != "stdio":
+        parser.error("The Ego recall server supports stdio only")
     return args
 
 
@@ -381,6 +418,7 @@ def _prepare_memory(
                 )
                 read_pool = None
 
+        storage_embedding = recall_embedding = None
         try:
 
             # Bootstrap standalone router for LLM-dependent tools
@@ -426,15 +464,22 @@ def _prepare_memory(
             clear_mcp_crash("memory")
             yield
         finally:
-            # Pool FIRST, then db: an in-flight read that loses the close race
-            # gets ReadPoolClosed from acquire() and falls back to the shared
-            # connection, which must therefore still be open. Nested so a pool
-            # close failure can never leak the db handle.
             try:
-                if read_pool is not None:
-                    await read_pool.close()
+                for embedder in (storage_embedding, recall_embedding):
+                    if embedder is not None:
+                        try:
+                            await embedder.close_cache()
+                        except Exception:
+                            logger.exception("Embedding cache close failed")
             finally:
-                await db.close()
+                # An in-flight read may fall back to the shared connection
+                # when the pool closes. Keep the shared connection open until
+                # pool shutdown finishes, even if cache cleanup was interrupted.
+                try:
+                    if read_pool is not None:
+                        await read_pool.close()
+                finally:
+                    await db.close()
 
     if not _DEFAULT_DB.exists():
         logger.error("DB not found at %s — memory MCP cannot start", _DEFAULT_DB)
@@ -766,7 +811,13 @@ def main(argv: list[str] | None = None) -> None:
     from genesis.env import secrets_path
 
     secrets = secrets_path()
-    if secrets.exists():
+    external_file_names = frozenset()
+    if args.external_client:
+        from genesis.routing.standalone import configure_external_secrets, load_external_secrets
+
+        configure_external_secrets(_external_file_keys(args.server))
+        external_file_names = load_external_secrets(secrets)
+    elif secrets.exists():
         from dotenv import dotenv_values
 
         for key, value in dotenv_values(secrets).items():
@@ -792,7 +843,9 @@ def main(argv: list[str] | None = None) -> None:
         from genesis.env import genesis_home
         from genesis.observability.mcp_env_reads import install
 
-        secret_keys = frozenset(dotenv_values(secrets)) if secrets.is_file() else frozenset()
+        secret_keys = external_file_names if args.external_client else (
+            frozenset(dotenv_values(secrets)) if secrets.is_file() else frozenset()
+        )
         declared = (
             frozenset(_MCP_VARS)
             | _SERVER_DECLARED_VARS[args.server]
@@ -807,6 +860,17 @@ def main(argv: list[str] | None = None) -> None:
         )
     except Exception:
         logger.warning("Could not install MCP environment read recorder", exc_info=True)
+
+    # The Ego recall server runs its own stdio app, after the secrets load (it
+    # reads GENESIS_DB_PATH) and the environment-read recorder, like every server.
+    if args.server == "ego":
+        if not is_genesis_enabled():
+            _run_disabled_stub({"transport": "stdio"})
+            return
+        from genesis.mcp.ego_recall import mcp
+
+        mcp.run(transport="stdio")
+        return
 
     if args.shared_service is not None:
         from genesis.env import genesis_home

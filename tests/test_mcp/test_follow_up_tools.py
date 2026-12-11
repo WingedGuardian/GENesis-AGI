@@ -586,7 +586,134 @@ async def test_notes_only_does_not_write_stale_status(db):
 
     row = await follow_ups.get_by_id(db, fid)
     assert row["status"] == "completed"  # stale in_progress NOT written back
-    assert row["resolution_notes"] == "fg note"
+    assert row["resolution_notes"] == "ego done\n\nfg note"  # appended (#4397)
+
+
+async def test_update_appends_resolution_notes(db):
+    """#4397: resolution_notes is documented as appended; a later update must not
+    erase earlier notes, on every write path (notes-only, status, blocked)."""
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        created = await follow_up_tools._impl_follow_up_create(
+            content="keeps its history",
+            reason="r",
+            strategy="ego_judgment",
+            work_state="ready",
+        )
+        fid = created["id"]
+        await follow_up_tools._impl_follow_up_update(fid, resolution_notes="first: scope note")
+        await follow_up_tools._impl_follow_up_update(fid, resolution_notes="second: cross-link")
+        await follow_up_tools._impl_follow_up_update(
+            fid, blocked_reason="waiting", resolution_notes="third: blocked"
+        )
+        await follow_up_tools._impl_follow_up_update(
+            fid, status="completed", resolution_notes="fourth: ruling"
+        )
+    row = await follow_ups.get_by_id(db, fid)
+    assert row["status"] == "completed"
+    assert row["resolution_notes"] == (
+        "first: scope note\n\nsecond: cross-link\n\nthird: blocked\n\nfourth: ruling"
+    )
+
+
+async def test_replace_notes_overwrites_on_every_write_path(db):
+    """replace_notes=True is the explicit opt-out of the append default: the new
+    text replaces the row's notes on the notes-only, blocked and status paths."""
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        created = await follow_up_tools._impl_follow_up_create(
+            content="needs a correction",
+            reason="r",
+            strategy="ego_judgment",
+            work_state="ready",
+        )
+        fid = created["id"]
+        await follow_up_tools._impl_follow_up_update(fid, resolution_notes="wrong note")
+        await follow_up_tools._impl_follow_up_update(
+            fid, resolution_notes="corrected", replace_notes=True
+        )
+        assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "corrected"
+        await follow_up_tools._impl_follow_up_update(
+            fid, blocked_reason="waiting", resolution_notes="blocked note", replace_notes=True
+        )
+        assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "blocked note"
+        await follow_up_tools._impl_follow_up_update(
+            fid, status="completed", resolution_notes="final", replace_notes=True
+        )
+    row = await follow_ups.get_by_id(db, fid)
+    assert row["status"] == "completed"
+    assert row["resolution_notes"] == "final"
+
+
+async def test_replace_notes_without_notes_is_refused(db):
+    """replace_notes with no resolution_notes would silently do nothing (empty notes
+    are treated as 'no change'), so it is refused loudly and nothing is written."""
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        created = await follow_up_tools._impl_follow_up_create(
+            content="keep me",
+            reason="r",
+            strategy="ego_judgment",
+            work_state="ready",
+        )
+        fid = created["id"]
+        await follow_up_tools._impl_follow_up_update(fid, resolution_notes="original")
+        result = await follow_up_tools._impl_follow_up_update(
+            fid, status="completed", priority="critical", replace_notes=True
+        )
+    assert result["error_code"] == "replace_needs_notes"
+    row = await follow_ups.get_by_id(db, fid)
+    assert row["resolution_notes"] == "original"
+    assert row["status"] != "completed"
+    assert row["priority"] != "critical"  # refused before the early priority write
+
+
+async def test_mcp_tool_exposes_replace_notes(db):
+    """The real MCP tool accepts replace_notes and threads it through (an unknown
+    argument would be rejected by FastMCP, so this also pins the signature)."""
+    from fastmcp import Client, FastMCP
+
+    from genesis.mcp.health import mcp
+
+    source = {tool.name: tool for tool in await mcp.list_tools()}
+    server = FastMCP("follow-up-tools")
+    server.add_tool(source["follow_up_update"])
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        created = await follow_up_tools._impl_follow_up_create(
+            content="via the tool",
+            reason="r",
+            strategy="ego_judgment",
+            work_state="ready",
+        )
+        fid = created["id"]
+        async with Client(server) as client:
+            await client.call_tool(
+                "follow_up_update", {"follow_up_id": fid, "resolution_notes": "one"}
+            )
+            await client.call_tool(
+                "follow_up_update", {"follow_up_id": fid, "resolution_notes": "two"}
+            )
+            assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "one\n\ntwo"
+            await client.call_tool(
+                "follow_up_update",
+                {"follow_up_id": fid, "resolution_notes": "only", "replace_notes": True},
+            )
+    assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "only"
+
+
+async def test_crud_update_status_still_replaces_by_default(db):
+    """Internal callers of update_status / update_notes keep replace semantics
+    unless they opt in with append_notes=True."""
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        created = await follow_up_tools._impl_follow_up_create(
+            content="internal writer",
+            reason="r",
+            strategy="ego_judgment",
+            work_state="ready",
+        )
+    fid = created["id"]
+    await follow_ups.update_notes(db, fid, resolution_notes="old")
+    await follow_ups.update_status(db, fid, "in_progress", resolution_notes="new")
+    assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "new"
+    await follow_ups.update_notes(db, fid, resolution_notes="newer", append_notes=True)
+    assert (await follow_ups.get_by_id(db, fid))["resolution_notes"] == "new\n\nnewer"
 
 
 # ─── H4a/H4c: short-prefix id resolution + loud failed lookups ────────────────
@@ -1045,3 +1172,135 @@ async def test_a_busy_row_cannot_hide_another_rows_proposal(db):
     )
     assert "pulse_proposal" in rows[busy]
     assert res["external_state"]["proposals"] == "ok"
+
+
+# ─── dedup_key: one finding, one row (spec R-44) ─────────────────────────────
+
+_KEY = "scripts/hooks/issue_premise_gate.py::heredoc-body-skips-label-check"
+
+
+async def _table(db, key=_KEY, **extra):
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        return await follow_up_tools._impl_follow_up_create(
+            content="a finding below the filing bar",
+            reason="below the filing bar: not seen in operation",
+            strategy="user_input_needed",
+            work_state="deferred_cold",
+            dedup_key=key,
+            **extra,
+        )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "no-separator-here",
+        "scripts/x.py::Upper-Case",
+        "scripts/x.py::one-two-three-four-five-six-seven-eight-nine",
+        "::missing-component",
+        "scripts/x.py::",
+        "scripts/x.py::trailing-",
+        "has space::defect",
+    ],
+)
+async def test_dedup_key_in_the_wrong_form_is_refused(db, key):
+    res = await _table(db, key)
+    assert "Invalid dedup_key" in res["error"]
+    assert await follow_ups.find_by_dedup_key(db, key) is None
+
+
+async def test_dedup_key_eight_words_is_the_limit(db):
+    res = await _table(db, "scripts/x.py::one-two-three-four-five-six-seven-eight")
+    assert res["status"] == "pending", res
+
+
+async def test_a_held_key_creates_nothing_and_returns_the_holder(db):
+    first = await _table(db)
+    assert first["status"] == "pending" and first["kind"] == "tabled"
+    second = await _table(db)
+    assert second["status"] == "exists"
+    assert second["id"] == first["id"]
+    assert second["row_status"] == "pending" and second["kind"] == "tabled"
+    assert second["issue"] == ""
+    cursor = await db.execute("SELECT COUNT(*) FROM follow_ups WHERE dedup_key = ?", (_KEY,))
+    assert (await cursor.fetchone())[0] == 1
+
+
+async def test_a_held_key_in_any_status_returns_its_issue_once_filed(db):
+    first = await _table(db)
+    await follow_ups.update_status(db, first["id"], status="completed", resolution_notes="filed")
+    await follow_ups.escalate(db, first["id"], "https://github.com/o/r/issues/42")
+    again = await _table(db)
+    assert again["status"] == "exists" and again["row_status"] == "completed"
+    assert again["issue"] == "https://github.com/o/r/issues/42"
+    assert "issues/42" in again["message"]
+
+
+async def test_a_non_issue_escalation_is_not_reported_as_an_issue(db):
+    first = await _table(db)
+    await follow_ups.escalate(db, first["id"], "ego")
+    assert (await _table(db))["issue"] == ""
+
+
+async def test_a_dispatched_session_is_told_the_holder_too(db, monkeypatch):
+    first = await _table(db)
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    again = await _table(db)
+    assert again["status"] == "exists" and again["id"] == first["id"]
+
+
+async def test_the_insert_race_reports_the_row_that_won(db):
+    """A create that loses the race to the partial unique index reports the
+    winner instead of failing."""
+    first = await _table(db)
+    with patch.object(follow_ups, "find_by_dedup_key", side_effect=[None, {
+        "id": first["id"], "status": "pending", "kind": "tabled", "escalated_to": None,
+    }]):
+        res = await _table(db)
+    assert res["status"] == "exists" and res["id"] == first["id"]
+
+
+async def test_no_dedup_key_creates_as_before(db):
+    a = await _table(db, "")
+    b = await _table(db, "")
+    assert a["status"] == b["status"] == "pending" and a["id"] != b["id"]
+    assert (await follow_ups.get_by_id(db, a["id"]))["dedup_key"] is None
+
+
+async def test_validators_cannot_pass_a_dedup_key(db):
+    from fastmcp.exceptions import ToolError
+
+    from genesis.mcp.external_profiles import ExternalProfile, current_external_profile
+
+    token = current_external_profile.set(ExternalProfile.VALIDATOR)
+    try:
+        with pytest.raises(ToolError, match="request_key"):
+            await follow_up_tools.follow_up_create(
+                content="c", reason="r", strategy="user_input_needed",
+                work_state="deferred_cold", dedup_key=_KEY,
+            )
+    finally:
+        current_external_profile.reset(token)
+
+
+async def test_a_held_key_returns_the_issue_the_contributor_tool_posted(db):
+    """The posted-issue hold (``pending_issue_posts``) is the other place a
+    follow-up's issue lives; ``follow_up_list`` reads it, so the exists result
+    does too, with nothing in ``escalated_to``."""
+    from genesis.db.crud import pending_issue_posts as pip
+
+    first = await _table(db)
+    await pip.create(
+        db, id="p1", request_id="req-1", repo="o/r", title="t", body="b",
+        source="follow_up", source_ref=first["id"], labels="[]",
+        cell_domain="github", cell_verb="issue_create", cell_risk_class="bulk",
+        held_at="2026-08-07T00:00:00", mode="propose_only",
+    )
+    await pip.mark_posted(
+        db, "p1", issue_number=42, issue_url="https://github.com/o/r/issues/42",
+        posted_at="2026-08-07T01:00:00",
+    )
+    again = await _table(db)
+    assert again["status"] == "exists" and again["id"] == first["id"]
+    assert again["issue"] == "https://github.com/o/r/issues/42"
+    assert (await follow_ups.get_by_id(db, first["id"]))["escalated_to"] is None

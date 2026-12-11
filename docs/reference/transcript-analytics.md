@@ -15,11 +15,34 @@ enabled: true
 
 The canonical configuration must remain installed even with a private opt-in.
 Explicit `projects_dir` and `data_dir` settings, including explicit tilde paths,
-override these defaults. The existing private overlay location above is unchanged.
+override these defaults.
 Defaults cap each admitted command at 25% of effective memory and CPU capacity;
 `ram_bytes`, `ram_pct` and `cpu_pct` provide explicit overrides. Admission can defer
 work with exit 75. Unavailable resource enforcement refuses a launch with exit 69.
 Very small CPU caps can exceed the existing 30-second startup deadline.
+
+After saving the opt-in on an existing install, run `scripts/update.sh --post-merge`.
+A fresh install with the opt-in already saved also provisions the
+`transcript-analytics` extra. Both paths install an hourly systemd user timer
+with up to five minutes of randomized delay. They arm it after a fresh config
+check and successful imports of DuckDB and PyArrow. Setting `enabled: false`
+and rerunning the installer disables and stops the timer.
+The existing disabled-timers list also keeps this timer off.
+
+Provisioning compares the source and store paths in the current shell and in a
+systemd user service. Two paths to the same existing source directory agree.
+When the source directory is absent or invalid, provisioning compares its
+configured absolute paths. The configured absolute store paths must always
+agree. If shell-only `CLAUDE_HOME` or `GENESIS_HOME` settings cause a mismatch,
+save the intended `projects_dir` and `data_dir` in the private overlay and rerun
+provisioning.
+
+If provisioning cannot read or validate the configuration, it leaves the timer
+state as it found it. An already-armed timer can retry on the next tick, and
+each tick checks the config before reading transcripts. After repairing config
+on a fresh install, rerun provisioning to arm the timer. Missing or unimportable
+dependencies leave the timer stopped and disabled. Repair them by rerunning
+`scripts/update.sh --post-merge` after fixing the installation error.
 
 With the optional extra available, manual use follows the existing CLI:
 
@@ -63,9 +86,27 @@ and continues inspecting the remaining sources.
 data directory blocks analytics commands while retaining saved opt-in. Status
 reports disabled; timer invocations skip without failing. First cancellation asks
 for cooperative shutdown; a second cancellation forcibly stops the owned scope.
-Wait for supervised commands and their scopes to finish before destructive
-uninstallation. The separate installer/retirement rollout is required before
-unattended hourly collection; this CLI does not activate scheduling.
+Finish manual analytics commands before uninstalling. Uninstall stops the
+scheduled timer and service, and stops before removing files if it cannot
+confirm that analytics worker scopes have exited.
+
+To pause scheduled collection temporarily, set the variable on the systemd
+user manager so later ticks inherit it:
+
+```bash
+systemctl --user set-environment GENESIS_TRANSCRIPT_ANALYTICS_DISABLED=1
+```
+
+This affects future launches. To interrupt an ingest already running, stop the
+service and any remaining scope it owns:
+
+```bash
+systemctl --user stop genesis-transcript-analytics.service
+systemctl --user stop 'genesis-job-transcript-analytics-*.scope'
+```
+
+Resume with `systemctl --user unset-environment GENESIS_TRANSCRIPT_ANALYTICS_DISABLED`.
+Remove the `DISABLED` file too if you created it.
 
 Accepted revisions remain until explicit maintenance. Stop readers before pruning.
 Historical adapters retain original provenance and mark unavailable facts unknown.
@@ -75,3 +116,10 @@ context was not retained. Independent companion and scoped unpaired-result proof
 remain eligible; unsupported relationships stay unknown.
 See the [store and reader contract](../../src/genesis/transcript_analytics/README.md)
 for source selection, retention, reconciliation and snapshot details.
+
+`ingest --timer` exits 75 while waiting for the default Claude Code projects
+directory to appear on a first run. The analytics store must be absent or
+empty and its path must be inspectable. When a root binding or stored data is
+present, a missing projects directory remains an error. An inaccessible
+directory, dangling link, or missing nondefault projects directory also
+reports an error. Manual ingest always reports a missing projects directory.

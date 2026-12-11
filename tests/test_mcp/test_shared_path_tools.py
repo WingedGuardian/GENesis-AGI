@@ -5,7 +5,6 @@ from tests.shared_mcp_qualification import QUALIFIED_TEST_STACK as QUALIFIED_TES
 # isort: split
 import asyncio
 import json
-import signal
 import sys
 from pathlib import Path
 
@@ -14,7 +13,7 @@ import httpx
 import pytest
 
 from tests.test_mcp.test_shared_cli_startup_contract import shared_install as shared_install
-from tests.test_mcp.test_shared_forwarder import frame, receive, send
+from tests.test_mcp.test_shared_forwarder import frame, receive, send, stop_child
 
 
 def cases_for(tmp_path, service, install):
@@ -35,7 +34,7 @@ def cases_for(tmp_path, service, install):
             "id": "synthetic", "category": "drafting", "prompt": marker, "expected": "synthetic",
         }) + "\n")
         (directory / "resume.txt").write_text(marker + " resume")
-        for name in ("index.pdf", "query.pdf"):
+        for name in ("index.pdf", "query.pdf", "claimed.pdf", "claimed-cached.pdf"):
             (directory / name).write_text(marker + " synthetic PageIndex upload")
     # A raw string with a server-cwd lookalike must remain literal resume text.
     (server / "literal-resume").write_text("SERVER should never reach reviewer")
@@ -56,6 +55,8 @@ def cases_for(tmp_path, service, install):
             case("missing-document", "document_index", path="missing.pdf"),
             case("file-resume", "resume_review", resume_source="resume.txt"),
             case("raw-resume", "resume_review", resume_source="literal-resume"),
+            case("claimed-index", "document_index", path="claimed.pdf"),
+            case("claimed-query", "document_query", path_or_doc_id="claimed-cached.pdf", question="synthetic"),
         ]
     return [
         case("evo", "evo_run", base_prompt="synthetic", n_variants=1, eval_limit=1,
@@ -69,6 +70,8 @@ def cases_for(tmp_path, service, install):
         case("outside-plan", "task_submit", plan_path=str(server / "plan.md"), description="synthetic"),
         case("blank-plan", "task_submit", plan_path="   ", description="synthetic"),
         case("empty-golden", "evo_run", golden_set_path="", propose=False),
+        case("missing-description", "task_submit", plan_path="~genesis-fixture-no-such-user/plan.md", description=" "),
+        case("unexpandable-plan", "task_submit", plan_path="~genesis-fixture-no-such-user/plan.md", description="synthetic"),
     ]
 
 
@@ -141,7 +144,7 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 await send(frontend, request)
                 reply = await receive(frontend)
                 assert type(reply["id"]) is int and reply["id"] == index + 1
-                assert not reply["result"].get("isError"), reply
+                assert "result" in reply and not reply["result"].get("isError"), (case["label"], reply)
                 actual = reply["result"]["structuredContent"]
                 observed = [json.loads(line) for line in events.read_text().splitlines()[start:]]
                 expected = oracle[index]
@@ -152,6 +155,7 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 # error itself and the zero-provider predicate are the contract.
                 if case["label"] == "missing-document":
                     assert "File not found" in actual["error"] and "File not found" in expected["error"]
+                    assert observed == expected_events["missing-document"] == []
                 else:
                     assert actual == expected, (case["label"], actual, expected)
                 assert observed == expected_events[case["label"]], (case["label"], observed, expected_events)
@@ -166,6 +170,8 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 assert "missing required sections" in oracle[4]["error"]
                 assert "outside allowed directories" in oracle[5]["error"]
                 assert oracle[6]["error"] == "plan_path is required"
+                assert oracle[8]["error"] == "description is required"
+                assert oracle[9]["error"].startswith("Invalid plan path: ")
                 async with aiosqlite.connect(install.env["GENESIS_DB_PATH"]) as db:
                     rows = await (await db.execute("SELECT outputs FROM task_states")).fetchall()
                 assert rows == [(str((tmp_path / "caller/plan.md").resolve()),)] * 2
@@ -173,11 +179,13 @@ async def test_other_file_tools_match_ordinary_caller_semantics(tmp_path, servic
                 assert expected_events["index"] == [{"event": "upload", "text": "CALLER synthetic PageIndex upload"}]
                 assert expected_events["file-resume"][-1]["text"] == "CALLER resume"
                 assert expected_events["raw-resume"][-1]["text"] == "literal-resume"
+                for index, case in enumerate(cases):
+                    if case["label"].startswith("claimed-"):
+                        assert "file origin" in oracle[index]["error"]
+                        assert "reconcile_source --source" in oracle[index]["error"]
+                        assert expected_events[case["label"]] == []
             (tmp_path / "tool-path-receipts.json").write_text(json.dumps(receipts, indent=2))
             frontend.stdin.close()
             assert await asyncio.wait_for(frontend.wait(), 30) == 0
         finally:
-            for child in (frontend, backend):
-                if child is not None and child.returncode is None:
-                    child.send_signal(signal.SIGTERM)
-                    await asyncio.wait_for(child.wait(), 60)
+            await asyncio.gather(stop_child(frontend), stop_child(backend))

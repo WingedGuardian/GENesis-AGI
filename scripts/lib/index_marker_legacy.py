@@ -44,7 +44,7 @@ class LegacyArtifactInvalid(ValueError):
 @dataclass(frozen=True)
 class QueueOperations:
     normalize: Callable
-    hash_repo: Callable
+    verified_legacy_repo: Callable
     coalesce: Callable
     record_outcome: Callable
     valid_number: Callable
@@ -145,7 +145,7 @@ def _lock(directory: Path, wait_s: float, *, shared: bool = False):
                     raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(
+                    raise QueueBusy(
                         "legacy index-request queue busy; request not changed"
                     ) from exc
                 time.sleep(min(0.01, remaining))
@@ -250,12 +250,14 @@ def import_one(
     spool = _SPOOL.fullmatch(name)
     if spool:
         data, legacy = _queue_data(raw, ops, allow_current=True)
+        h = spool["hash"]
         try:
-            h = ops.hash_repo(data["repo_path"])
+            repo = ops.verified_legacy_repo(h, data["repo_path"], resolve_first=True)
         except (UnicodeError, ValueError, OverflowError) as exc:
             raise LegacyArtifactInvalid("invalid-repo-path") from exc
-        if h != spool["hash"]:
+        if repo is None:
             raise LegacyArtifactInvalid("enqueue-hash-mismatch")
+        data["repo_path"] = repo
         ops.coalesce(db, h, data, legacy=legacy)
         return
     for prefix, column in ((".last-full-", "last_full"), (".full-backoff-", "full_backoff")):
@@ -289,6 +291,10 @@ def import_one(
         raise LegacyArtifactInvalid("invalid-source-name")
     h = name[: -len(suffix)]
     data, _ = _queue_data(raw, ops)
+    repo = ops.verified_legacy_repo(h, data["repo_path"])
+    if repo is None:
+        raise LegacyArtifactInvalid("legacy-repo-hash-mismatch")
+    data["repo_path"] = repo
     if suffix == ".failed.json":
         failed = {
             **data,
@@ -370,29 +376,55 @@ def migrate(
         retire(directory, imported, sync)
 
 
-def import_status(database: Path, *, limit: int, protocol_only=False, observe=None, schema_check=None) -> dict:
-    """Observe this rollback-journal queue without initialization or migration."""
-    if limit < 0:
-        raise ValueError("limit must be nonnegative")
+class QueueBusy(TimeoutError):
+    """A queue acquisition refused due to confirmed contention."""
+
+
+def rollback_queue_present(database: Path) -> bool:
     try:
         with database.open("rb") as stream:
             header = stream.read(100)
     except FileNotFoundError:
-        return {"state": "absent", "receipts_available": False}
+        return False
     if not header:
-        # An empty file is a queue no writer has initialized yet (for example a
-        # creation deferred during an update); it holds no state.
-        return {"state": "absent", "receipts_available": False}
+        return False
     # WAL readers can create sidecars even with mode=ro. This queue is pinned
     # to DELETE; reject other headers before SQLite opens them. This is an
     # operational snapshot, not protection against manual concurrent mode flips.
     if len(header) != 100 or header[:16] != b"SQLite format 3\0" or header[18:20] != b"\1\1":
         raise RuntimeError("unsupported queue header or journal mode")
+    return True
+
+
+def _incomplete_protocol_status(db, version):
+    if version == 2:
+        return {"state": "legacy-schema", "schema_version": version, "automatic_protocol_ready": 0}
+    row = db.execute(
+        "SELECT value FROM queue_meta WHERE key='automatic_protocol_ready'"
+    ).fetchone()
+    if row is None or row[0] != "0":
+        raise RuntimeError("unsupported automatic queue protocol")
+    return {"state": "protocol-incomplete", "schema_version": version, "automatic_protocol_ready": 0}
+
+
+def import_status(
+    database: Path, *, limit: int, protocol_only=False, observe=None, schema_check=None,
+    protocol_check=None,
+) -> dict:
+    """Observe this rollback-journal queue without initialization or migration."""
+    if limit < 0:
+        raise ValueError("limit must be nonnegative")
+    if not rollback_queue_present(database):
+        return {"state": "absent", "receipts_available": False}
     db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.5)
     try:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         version = db.execute("PRAGMA user_version").fetchone()[0]
+        if protocol_check is not None and version != 0:
+            if not protocol_only or observe is not None:
+                raise ValueError("final protocol checker requires a protocol-only reader")
+            return protocol_check(db)
         if version == 1:
             return {
                 "state": "legacy-schema",
@@ -410,22 +442,7 @@ def import_status(database: Path, *, limit: int, protocol_only=False, observe=No
             db.row_factory = sqlite3.Row
             return observe(db)
         if protocol_only:
-            if version == 2:
-                return {
-                    "state": "legacy-schema",
-                    "schema_version": version,
-                    "automatic_protocol_ready": 0,
-                }
-            row = db.execute(
-                "SELECT value FROM queue_meta WHERE key='automatic_protocol_ready'"
-            ).fetchone()
-            if row is None or row[0] != "0":
-                raise RuntimeError("unsupported automatic queue protocol")
-            return {
-                "state": "protocol-incomplete",
-                "schema_version": version,
-                "automatic_protocol_ready": 0,
-            }
+            return _incomplete_protocol_status(db, version)
         counts = dict(
             db.execute("SELECT disposition,count(*) FROM legacy_imports GROUP BY disposition")
         )

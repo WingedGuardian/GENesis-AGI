@@ -14,9 +14,8 @@ without a metadata-existence join) until the reconcile lane sweeps them. These
 process-local per-id locks make each memory's delete atomic against its
 re-embed/requeue, closing that window within one process.
 
-Scope is exactly one ``memory_id`` — different memories never contend, so this
-adds no cross-memory serialization. PROCESS-LOCAL ONLY: the recovery worker and
-reconcile lane run in genesis-server, but ``MemoryStore.delete()`` ALSO runs in
+Each lock covers one ``memory_id``. The registry is process-local: the recovery
+worker and reconcile lane run in genesis-server, but ``MemoryStore.delete()`` also runs in
 the separate genesis-memory MCP process (``reference_delete``; ingest stale-point
 cleanup), which this lock cannot serialize against — that cross-process window
 is closed by the delete-intent tombstones (PR-2), not this lock. A crash
@@ -24,22 +23,20 @@ is closed by the delete-intent tombstones (PR-2), not this lock. A crash
 window covered by the reconcile lane.
 
 Covers the delete-vs-{re-embed, reconcile-requeue} triad — the paths that can
-RESURRECT a deleted vector — plus the standalone ``MemoryStore.supersede()``,
+resurrect a deleted vector — plus the standalone ``MemoryStore.supersede()``,
 which holds BOTH its ids from validation through the mirror writes so a
 concurrent delete or supersession of the successor cannot commit between its
-check and its write. The ``store(supersedes=...)`` path's ``_mark_superseded``
-remains deliberately NOT wrapped: it cannot resurrect a vector (a
-``set_payload`` on a missing point is a no-op), and its one residual race — a
-dangling ``succeeded_by`` link for a concurrently-deleted memory — needs an
-existence-guard on the link insert, not just this lock (tracked separately,
-pre-existing).
+check and its write. Deduplicated stores use that same path. Fresh
+``store(supersedes=...)`` takes both locks, so it sees a recovery's
+committed embedding status and mirrors deprecation if the vector exists.
+The recovery releases the lock after its upsert and status publication settle.
 
-Deadlock-free by construction: every holder takes at most ONE id-lock at a
-time and never nests — with a single sanctioned exception: ``supersede()``
-takes exactly TWO, always acquired in sorted-id order, and a fixed total
-acquisition order cannot form a cycle (it also rejects an equal pair before
-locking, so it never nests the SAME lock). ``store()`` takes no lock, and the
-slow embed happens OUTSIDE the worker's locked section.
+Dream synthesis takes its new ID and all original IDs for publication. Entity
+retirement holds both original and successor through the metadata commit and
+vector mirror. Rollback takes one lock
+at a time when restoring an original or removing a synthesis and its queue
+row. Multi-ID writers use a shared sorted order. No caller acquires another
+memory lock while it holds a set. Recovery embeds before taking its lock.
 
 What a lock IS held across is the Qdrant mirror call — ``delete()`` has always
 done this (retrieve + delete inside its lock) and ``supersede()`` now does it
@@ -52,7 +49,13 @@ unbounded wait, which read as a guarantee that neither function kept.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from weakref import WeakValueDictionary
+
+from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
+
+from genesis.db.request_database import settle_resource_task
 
 # Weak values: a lock is GC'd once no coroutine holds it, so the registry never
 # grows unbounded across a long-lived process. While a critical section runs,
@@ -73,3 +76,36 @@ def memory_id_lock(memory_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _locks[memory_id] = lock
     return lock
+
+
+@asynccontextmanager
+async def lock_memory_ids(*memory_ids: str):
+    """Acquire a set of memory locks once each, in the shared sorted order."""
+    async with AsyncExitStack() as stack:
+        for memory_id in sorted(set(memory_ids)):
+            await stack.enter_async_context(memory_id_lock(memory_id))
+        yield
+
+
+async def write_memory_ids[T](db, write: Callable[[], Awaitable[T]], *memory_ids: str, commit: bool = True) -> T:
+    """Keep the ID locks through an admitted mutation and its SQLite commit."""
+    async def publish() -> T:
+        try:
+            return await write()
+        finally:
+            if commit:
+                await db.commit()
+
+    async with lock_memory_ids(*memory_ids):
+        await checkpoint()
+        task = asyncio.current_task()
+        cancellations = task.cancelling()
+        try:
+            result = await settle_resource_task(asyncio.create_task(publish()))
+        except Exception as exc:
+            if task.cancelling() > cancellations:
+                raise asyncio.CancelledError from exc
+            await checkpoint_if_cancelled()
+            raise
+        await checkpoint_if_cancelled()
+        return result

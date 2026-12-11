@@ -16,6 +16,7 @@ override / sole-host auto-detect) is not smb-specific.
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -88,7 +89,7 @@ def _snapshot(sandbox, host: str, stamp: str, *, complete: bool = True,
         (snap / "COMPLETE").write_text("")
 
 
-def _run(sandbox, *, backend="local", host_override=None, extra_args=(), force=True):
+def _run(sandbox, *, backend="local", host_override=None, extra_args=(), force=True, use_cli=False):
     env = dict(os.environ)
     env.pop("SECRETS_PATH", None)  # GENESIS_DIR names the secrets file, as on CI
     env.update(
@@ -103,11 +104,15 @@ def _run(sandbox, *, backend="local", host_override=None, extra_args=(), force=T
         env["GENESIS_BACKUP_LOCAL_PATH"] = str(sandbox["offsite"])
     else:
         env["GENESIS_BACKUP_TIER2_BACKEND"] = backend
+    env.pop("GENESIS_BACKUP_NAS_HOST", None)
     if host_override is not None:
         env["GENESIS_BACKUP_NAS_HOST"] = host_override
+    command = ["bash", str(_RESTORE)]
+    if use_cli:
+        env["PYTHONPATH"] = str(_RESTORE.parents[1] / "src")
+        command = [sys.executable, "-m", "genesis", "restore"]
     return subprocess.run(
-        ["bash", str(_RESTORE),
-         *(["--force"] if force else []), *extra_args],
+        [*command, *(["--force"] if force else []), *extra_args],
         env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     )
 
@@ -187,6 +192,125 @@ def test_pulls_latest_complete_and_restores_db(sandbox):
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     assert _db_value(sandbox) == "99", "DB not restored from the latest off-site snapshot"
     assert _NEW in proc.stdout and "pulling latest snapshot" in proc.stdout, proc.stdout
+
+
+def test_explicit_historical_snapshot_restores_unique_transcript_via_python_cli(sandbox):
+    _snapshot(sandbox, "sourcebox", _OLD)
+    _snapshot(sandbox, "sourcebox", _NEW)
+    transcripts = sandbox["offsite"] / "Genesis" / "sourcebox" / _OLD / "transcripts"
+    transcripts.mkdir()
+    original = b'{"type":"user","message":"older date only"}\n'
+    subprocess.run(
+        ["gpg", "--batch", "--yes", "--homedir", str(sandbox["home"] / ".gnupg"),
+         "--passphrase", "testpass", "--symmetric", "--cipher-algo", "AES256",
+         "-o", str(transcripts / "historical.jsonl.gpg")],
+        input=original, check=True, capture_output=True,
+    )
+    proc = _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD), use_cli=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"pulling requested snapshot {_OLD}" in proc.stdout
+    assert _db_value(sandbox) == "99"
+    (restored,) = (sandbox["home"] / ".claude/projects").rglob("historical.jsonl")
+    assert restored.read_bytes() == original
+
+
+@pytest.mark.parametrize("request_kind", ["missing", "incomplete", "aliased", "wrong host", "no backend"])
+def test_explicit_snapshot_never_falls_back(sandbox, request_kind):
+    _snapshot(sandbox, "sourcebox", _NEW)
+    (sandbox["backup"] / "data").mkdir()
+    (sandbox["backup"] / "data/genesis.sql").write_text("CREATE TABLE t(x); INSERT INTO t VALUES(17);\n")
+    stamp, host, backend = _OLD, "sourcebox", "local"
+    if request_kind == "incomplete":
+        _snapshot(sandbox, host, stamp, complete=False)
+    elif request_kind == "aliased":
+        host_dir = sandbox["offsite"] / "Genesis" / host
+        (host_dir / stamp).symlink_to(host_dir / _NEW, target_is_directory=True)
+    elif request_kind == "wrong host":
+        stamp, host = _NEW, "wrongbox"
+    elif request_kind == "no backend":
+        backend = "none"
+    proc = _run(sandbox, backend=backend, host_override=host, extra_args=("--snapshot", stamp))
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert "Unknown arg" not in proc.stderr
+    assert not (sandbox["gd"] / "data/genesis.db").exists()
+    assert not (sandbox["home"] / "backups/.genesis-restore/active.json").exists()
+
+
+def test_explicit_snapshot_requires_refresh_to_change_pinned_date_or_host(sandbox):
+    _snapshot(sandbox, "sourcebox", _OLD)
+    _snapshot(sandbox, "otherbox", _OLD)
+    assert _run(sandbox, host_override="sourcebox").returncode == 0
+    _snapshot(sandbox, "sourcebox", _NEW)
+    root = sandbox["home"] / "backups/.genesis-restore"
+    pinned = (root / "active.json").read_bytes()
+    for host, date in [("sourcebox", _NEW), ("otherbox", _OLD)]:
+        rejected = _run(sandbox, host_override=host, extra_args=("--snapshot", date))
+        assert rejected.returncode != 0 and "use --refresh-snapshot" in rejected.stdout
+        assert (root / "active.json").read_bytes() == pinned
+    retry = _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD))
+    assert retry.returncode == 0 and f"resuming pinned snapshot {_OLD}" in retry.stdout
+    refreshed = _run(sandbox, host_override="sourcebox",
+                     extra_args=("--snapshot", _NEW, "--refresh-snapshot"))
+    assert refreshed.returncode == 0, refreshed.stdout + refreshed.stderr
+    assert f"pulling requested snapshot {_NEW}" in refreshed.stdout
+    assert (root / "active.json").read_bytes() != pinned
+
+
+def test_explicit_local_directory_keeps_precedence_over_requested_date(sandbox):
+    (sandbox["backup"] / "data").mkdir()
+    (sandbox["backup"] / "data/genesis.sql").write_text("CREATE TABLE t(x); INSERT INTO t VALUES(17);\n")
+    proc = _run(sandbox, extra_args=("--from", str(sandbox["backup"]), "--snapshot", _OLD))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _db_value(sandbox) == "17"
+    assert not (sandbox["home"] / "backups/.genesis-restore/active.json").exists()
+
+
+def test_missing_explicit_local_directory_does_not_switch_to_requested_date(sandbox):
+    _snapshot(sandbox, "sourcebox", _OLD)
+    missing = sandbox["home"] / "missing-backup"
+    proc = _run(sandbox, extra_args=("--from", str(missing), "--snapshot", _OLD))
+    assert proc.returncode != 0 and "--from must name an existing local directory" in proc.stdout
+    assert not (sandbox["gd"] / "data/genesis.db").exists()
+
+
+def test_explicit_snapshot_database_only_does_not_require_tier1_clone(sandbox):
+    sandbox["backup"].rmdir()
+    _snapshot(sandbox, "sourcebox", _OLD)
+    proc = _run(sandbox, host_override="sourcebox",
+                extra_args=("--snapshot", _OLD, "--database-only"))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _db_value(sandbox) == "99"
+    assert not sandbox["backup"].exists()
+
+
+def test_explicit_snapshot_dry_run_checks_target_without_pinning(sandbox):
+    _snapshot(sandbox, "sourcebox", _OLD)
+    proc = _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD, "--dry-run"))
+    assert proc.returncode == 0 and f"would restore requested snapshot {_OLD}" in proc.stdout
+    assert not (sandbox["home"] / "backups/.genesis-restore/active.json").exists()
+    assert not (sandbox["gd"] / "data/genesis.db").exists()
+    (sandbox["offsite"] / "Genesis" / "sourcebox" / _OLD / "COMPLETE").write_bytes(b"\xff")
+    invalid = _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD, "--dry-run"))
+    assert invalid.returncode != 0 and "invalid COMPLETE marker" in invalid.stdout
+    assert "would restore requested snapshot" not in invalid.stdout
+
+
+def test_explicit_snapshot_dry_run_rejects_invalid_cached_marker(sandbox):
+    _snapshot(sandbox, "sourcebox", _OLD)
+    assert _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD)).returncode == 0
+    root = sandbox["home"] / "backups/.genesis-restore"
+    (marker,) = root.glob("*/COMPLETE")
+    marker.write_text("tampered")
+    proc = _run(sandbox, host_override="sourcebox", extra_args=("--snapshot", _OLD, "--dry-run"))
+    assert proc.returncode != 0 and "selected COMPLETE marker changed" in proc.stderr
+    assert "would restore requested snapshot" not in proc.stdout
+
+
+@pytest.mark.parametrize("stamp", ["20260229T180000Z", "../20260615T180000Z", ""])
+def test_invalid_explicit_snapshot_rejected_before_recovery_writes(sandbox, stamp):
+    proc = _run(sandbox, extra_args=("--snapshot", stamp))
+    assert proc.returncode == 2 and "Invalid snapshot stamp" in proc.stderr
+    assert not (sandbox["home"] / ".genesis/restore_status.json").exists()
 
 
 def test_skips_incomplete_latest_snapshot(sandbox):

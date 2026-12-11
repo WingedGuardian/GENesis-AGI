@@ -45,6 +45,7 @@ def _make_update(user_id=123, text="hello", chat_id=456, message_id=789):
     msg.reply_markdown_v2 = AsyncMock()
     msg.reply_html = AsyncMock()
     msg.message_thread_id = None
+    msg.forward_origin = None
 
     update.message = msg
     update.effective_message = msg
@@ -89,6 +90,7 @@ def handlers(mock_loop, mock_adapter, dedupe):
         adapter=mock_adapter,
         db=mock_loop._db,
         dedupe=dedupe,
+        owner_id=123,
     )
 
 
@@ -125,6 +127,9 @@ async def test_text_handler_calls_streaming(handlers, mock_loop):
     assert args[0] == "test message"
     assert kwargs["user_id"] == "tg-123"
     assert kwargs["channel"] == ChannelType.TELEGRAM
+    assert kwargs["message_id"] == 789  # the stored inbound message: learned-rules capture
+    assert kwargs["replied_text"] is None  # replies to no message of this bot
+    assert kwargs["owner_text"] == "test message"  # no quote entities to mark
 
 
 # ── /stop interrupt keying ───────────────────────────────────────────────
@@ -431,6 +436,7 @@ async def test_voice_transcription_success_calls_cc(handlers, mock_loop):
     mock_loop.handle_message_streaming.assert_called_once()
     call_args = mock_loop.handle_message_streaming.call_args
     assert call_args.args[0] == "hello from voice"
+    assert call_args.kwargs["message_id"] == 789
 
 
 @pytest.mark.asyncio
@@ -486,6 +492,9 @@ def handlers_with_waiter(mock_loop, mock_adapter, dedupe):
     # Scoped standalone resolution defaults to "nothing pending here" so
     # unrelated messages continue to normal CC flow.
     waiter.resolve_scoped_pending = MagicMock(return_value=[])
+    # No button-only (host-change) prompt is waiting.
+    waiter.is_button_only_message = MagicMock(return_value=False)
+    waiter.button_only_pending = MagicMock(return_value=False)
     return make_handlers_v2(
         mock_loop,
         allowed_users={123},
@@ -761,6 +770,8 @@ async def test_photo_downloads_and_processes(handlers, mock_loop):
     mock_loop.handle_message_streaming.assert_called_once()
     call_args = mock_loop.handle_message_streaming.call_args
     assert "What's this?" in call_args.args[0]
+    assert call_args.kwargs["message_id"] == 789
+    assert call_args.kwargs["owner_text"] == "What's this?"  # the caption, not the prompt
 
 
 @pytest.mark.asyncio
@@ -972,6 +983,85 @@ async def test_text_voice_mode_sends_both(handlers_voice, mock_loop, voice_helpe
 
     assert update.message.reply_text.called, "Text response not sent in voice mode"
     voice_helper.synthesize_and_deliver.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_text_voice_mode_speaks_the_reply_without_the_header(
+    handlers_voice, mock_loop, voice_helper
+):
+    """#5151: the [Model / Effort] header is text-only — TTS reads the reply,
+    not the label, so the model name is not spoken and does not count toward
+    the speech length cap."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    update = _make_update(text="Hello Genesis")
+    ctx = _make_context()
+
+    mock_loop.handle_message_streaming = AsyncMock(return_value="Genesis response")
+
+    sent_msg = MagicMock()
+    sent_msg.message_id = 555
+    update.message.reply_text = AsyncMock(return_value=sent_msg)
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    prefixed = DraftStreamer(
+        bot=bot, chat_id=456, draft_id=3, prefix="[Opus 5.5 / High]", prefix_effort="High"
+    )
+
+    from genesis.channels.telegram._handler_context import HandlerContext
+
+    with (
+        patch.object(HandlerContext, "want_voice", return_value=True),
+        patch(
+            "genesis.channels.telegram._handler_messages._make_streamer",
+            new_callable=AsyncMock,
+            return_value=prefixed,
+        ),
+    ):
+        await handlers_voice["text"](update, ctx)
+
+    # The text reply carries the header; the spoken one does not.
+    joined = " ".join(str(c) for c in update.message.reply_text.call_args_list)
+    assert "[Opus 5.5 / High]" in joined, f"Text reply lost its header. Calls: {joined}"
+    voice_helper.synthesize_and_deliver.assert_called_once()
+    assert voice_helper.synthesize_and_deliver.call_args.args[2] == "Genesis response"
+
+
+@pytest.mark.asyncio
+async def test_voice_response_speaks_the_reply_without_the_header(
+    handlers_voice, mock_loop, voice_helper
+):
+    """#5151: same as the text flow — the spoken reply carries no header."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    update = _make_voice_update()
+    ctx = _make_voice_context()
+
+    mock_loop.handle_message_streaming = AsyncMock(return_value="Genesis response")
+
+    sent_msg = MagicMock()
+    sent_msg.message_id = 555
+    update.message.reply_text = AsyncMock(return_value=sent_msg)
+
+    bot = MagicMock()
+    bot.send_message_draft = AsyncMock()
+    prefixed = DraftStreamer(
+        bot=bot, chat_id=456, draft_id=3, prefix="[Opus 5.5 / High]", prefix_effort="High"
+    )
+
+    with (
+        patch("genesis.channels.stt.transcribe", new_callable=AsyncMock, return_value="hello"),
+        patch(
+            "genesis.channels.telegram._handler_messages._make_streamer",
+            new_callable=AsyncMock,
+            return_value=prefixed,
+        ),
+    ):
+        await handlers_voice["voice"](update, ctx)
+
+    voice_helper.synthesize_and_deliver.assert_called_once()
+    assert voice_helper.synthesize_and_deliver.call_args.args[2] == "Genesis response"
 
 
 @pytest.mark.asyncio
@@ -1285,6 +1375,7 @@ async def test_truncation_notice_does_not_discard_the_streamed_answer(
     fake_streamer = MagicMock()
     fake_streamer.accumulated_text = streamed_answer
     fake_streamer._prefix = ""
+    fake_streamer.owed_header = ""
     fake_streamer.disable = MagicMock()
     fake_streamer.flush = AsyncMock()
 
@@ -1321,6 +1412,7 @@ async def test_an_ordinary_response_is_not_concatenated_with_the_draft(
     fake_streamer = MagicMock()
     fake_streamer.accumulated_text = "Partial ans"
     fake_streamer._prefix = ""
+    fake_streamer.owed_header = ""
     fake_streamer.disable = MagicMock()
     fake_streamer.flush = AsyncMock()
 
@@ -1340,3 +1432,146 @@ async def test_an_ordinary_response_is_not_concatenated_with_the_draft(
     assert sent.count("Partial ans") == 1, (
         f"the draft was concatenated onto the final answer, duplicating it: {sent!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_rescued_answer_carries_the_header_it_still_owes(
+    handlers, mock_loop, monkeypatch
+):
+    """#5144: the session is told not to write a header, so a fresh-session
+    answer rescued after a connection error gets the relay's header, once."""
+    from genesis.channels.telegram.transport.streaming import DraftStreamer
+
+    streamer = DraftStreamer(bot=None, chat_id=456, draft_id=1, prefix="[Opus 5.5 / High]")
+    streamer.disable()
+    streamer._text = "Half of the answer the user was reading."
+    monkeypatch.setattr(
+        "genesis.channels.telegram._handler_messages._make_streamer",
+        AsyncMock(return_value=streamer),
+    )
+    mock_loop.handle_message_streaming = AsyncMock(side_effect=ConnectionError("lost"))
+
+    update = _make_update(text="a question whose connection dropped")
+    await handlers["text"](update, _make_context())
+
+    sent = [str(c[0][0]) for c in update.message.reply_text.call_args_list if c[0]]
+    assert sent and sent[-1].startswith(
+        "[Opus 5.5 / High]\nHalf of the answer"
+    ), sent
+    assert streamer.owed_header == ""
+
+
+# ── Learned-rules capture: only the owner's own messages carry an id ──────
+
+
+@pytest.mark.asyncio
+async def test_another_allowed_user_or_a_forward_carries_no_message_id(
+    mock_loop, mock_adapter, dedupe
+):
+    handlers = make_handlers_v2(
+        mock_loop,
+        allowed_users={123, 321},
+        whisper_model="base",
+        adapter=mock_adapter,
+        db=mock_loop._db,
+        dedupe=dedupe,
+        owner_id=123,
+    )
+    forwarded = _make_update(message_id=790)
+    forwarded.message.forward_origin = MagicMock()  # forwarded text is not the owner's
+    for update in (_make_update(user_id=321), forwarded):
+        mock_loop.handle_message_streaming.reset_mock()
+        await handlers["text"](update, _make_context())
+        mock_loop.handle_message_streaming.assert_called_once()
+        assert mock_loop.handle_message_streaming.call_args.kwargs["message_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_photo_caption_carries_no_message_id(handlers, mock_loop):
+    update = _make_photo_update(caption="Never do this")
+    update.message.forward_origin = MagicMock()
+    with patch("genesis.channels.telegram._handler_messages._MEDIA_DIR") as mock_dir:
+        mock_dir.__truediv__ = MagicMock(return_value=MagicMock())
+        await handlers["photo"](update, _make_media_context())
+    assert mock_loop.handle_message_streaming.call_args.kwargs["message_id"] is None
+
+
+def test_the_reply_target_is_read_from_the_update_for_this_bot_only():
+    from types import SimpleNamespace
+
+    from genesis.channels.telegram._handler_context import TRANSCRIPT_ECHO, HandlerContext
+
+    bot = SimpleNamespace(id=1, is_bot=True)
+
+    def msg(sender, text=None, caption=None):
+        target = SimpleNamespace(from_user=sender, text=text, caption=caption)
+        return SimpleNamespace(reply_to_message=target, get_bot=lambda: bot)
+
+    read = HandlerContext.reply_target_text
+    assert read(msg(bot, text="Chunk two of the answer")) == "Chunk two of the answer"
+    assert read(msg(bot, caption="A photo Genesis sent")) == "A photo Genesis sent"
+    assert read(msg(SimpleNamespace(id=2, is_bot=True), text="another bot")) is None
+    assert read(msg(SimpleNamespace(id=123, is_bot=False), text="the owner")) is None
+    assert read(SimpleNamespace(reply_to_message=None, get_bot=lambda: bot)) is None
+    # the voice transcript echo is the owner's words, not Genesis text
+    assert read(msg(bot, text=f"{TRANSCRIPT_ECHO}always ask first")) is None
+    assert read(msg(bot)) is None  # a bot-made topic root: no text, no caption
+
+    def broken():
+        raise RuntimeError("no bot attached")
+
+    no_bot = msg(bot, text="x")
+    no_bot.get_bot = broken
+    assert read(no_bot) is None  # the stored row is used instead
+
+
+def test_telegram_quote_and_code_blocks_become_pasted_markdown():
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import quoted_as_markdown
+    from genesis.learning.corrections import _own_lines
+
+    emoji = chr(0x1F600)  # two UTF-16 units, as Telegram counts offsets
+    quote = "Always run tests before committing"
+    text = f"{emoji} see this\n{quote}\nNo, never squash."
+    start = 2 + len(" see this\n")
+    marked = quoted_as_markdown(text, (MessageEntity(MessageEntity.BLOCKQUOTE, start, len(quote)),))
+    assert f"> {quote}" in marked
+    own = _own_lines(marked)
+    assert quote not in own and "No, never squash." in own and "see this" in own
+
+    code = "x ```y``` z"
+    pre = MessageEntity(MessageEntity.PRE, 0, len(code))
+    inline = MessageEntity(MessageEntity.CODE, len(code) + 1, 2)
+    marked = quoted_as_markdown(f"{code} ls", (pre, inline))
+    assert "````" in marked and code not in _own_lines(marked)
+    assert _own_lines(marked).strip() == "ls"  # inline code stays owner text
+    assert quoted_as_markdown("plain", ()) == "plain"
+
+
+def test_capture_text_reads_the_caption_and_its_entities():
+    from types import SimpleNamespace
+
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import HandlerContext
+
+    quoted = MessageEntity(MessageEntity.EXPANDABLE_BLOCKQUOTE, 0, 6)
+    msg = SimpleNamespace(text=None, entities=(), caption="quoted bit", caption_entities=(quoted,))
+    assert HandlerContext.capture_text(msg, caption=True).strip().startswith("> quoted")
+    assert HandlerContext.capture_text(SimpleNamespace(text=None, entities=None)) == ""
+
+
+def test_a_span_nested_at_the_start_of_a_quote_keeps_the_whole_quote():
+    from telegram import MessageEntity
+
+    from genesis.channels.telegram._handler_context import quoted_as_markdown
+    from genesis.learning.corrections import _own_lines
+
+    text = "AAAA\nBBBB CCCC\nmine"
+    entities = (
+        MessageEntity(MessageEntity.PRE, 0, 4),  # nested at the quote start
+        MessageEntity(MessageEntity.BLOCKQUOTE, 0, 14),
+    )
+    own = _own_lines(quoted_as_markdown(text, entities))
+    assert "BBBB" not in own and "AAAA" not in own and "mine" in own
