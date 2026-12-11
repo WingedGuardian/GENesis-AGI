@@ -149,15 +149,14 @@ async def run_worker(
         from qdrant_client import QdrantClient
 
         from genesis import env as genesis_env
+        from genesis.db.integrity import ro_uri
         from genesis.memory.embeddings import EmbeddingProvider
         from genesis.memory.graph_telemetry import traversal_tally
 
         resolved_db = db_path or genesis_env.genesis_db_path()
         url = qdrant_url or genesis_env.qdrant_url()
 
-        db = await aiosqlite.connect(
-            f"file:{resolved_db}?mode=ro", uri=True,
-        )
+        db = await aiosqlite.connect(ro_uri(resolved_db), uri=True)
         try:
             qdrant = QdrantClient(url=url, timeout=10)
             provider = EmbeddingProvider()

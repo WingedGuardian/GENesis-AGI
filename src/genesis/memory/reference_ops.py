@@ -148,7 +148,7 @@ def parse_reference_body(body: str | None) -> dict[str, str]:
 # DETAIL_PLACEHOLDER, the SECRET_PLACEHOLDER value line and one Tags line built
 # from the masked tags_json: the chokepoint builds that body, and no caller
 # text after the header is ever indexed (owner ruling 9f9d0b53). The value and the description go to ONE ``reference_secrets`` row
-# (``value``, ``detail``), a table no recall path reads. In the other indexed
+# (``value``, ``detail``). The recall embedding gate reads values for comparison only. In the other indexed
 # fields (identifier, tags, authority, provenance) every span of the value is
 # MASKED with ``HELD_MASK`` (``mask_value_spans``) and the write goes on: no
 # capture is refused or degraded to keep a secret out of the index (owner

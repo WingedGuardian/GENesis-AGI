@@ -251,10 +251,9 @@ async def memory_recall(
                 )
                 if len(drift_results) > len(results):
                     logger.info(
-                        "drift_recall fallback: standard=%d → drift=%d results (query=%r)",
+                        "drift_recall fallback: standard=%d → drift=%d results",
                         len(results),
                         len(drift_results),
-                        query[:80],
                     )
                     results = drift_results
                     _increment_retrieved(memory_mod._qdrant, drift_results)

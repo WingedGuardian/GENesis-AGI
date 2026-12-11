@@ -83,7 +83,7 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 6a96fe673 2026-11-28
+verified: 65cb19e23 2026-12-10
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
@@ -269,14 +269,21 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
-  Only `reference_ops` reads the secret row: `compose_body` puts the value and
-  the description back for `reference_lookup` (behind its audit log),
+  `reference_ops` reads the secret row for disclosure. `compose_body` puts the
+  value and the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and
   `resolve_value` the value alone. When a unit was repointed after its row was
   read, they re-read the unit's current body, value and description with one
   statement (`knowledge_crud.get_reference_pair`), so a body never comes back
-  beside another write's secret. A credential is therefore found by its
-  name and tags only; the dashboard list shows the description placeholder. Identifier kinds (url, network,
+  beside another write's secret. Hybrid and DRIFT recall check the full query
+  against a committed credential snapshot and scrub it before the embedding
+  cache or backend receives it. A withheld query uses local keyword retrieval.
+  Proactive recall's initial embedding uses the same check. The lookup index
+  contains normalized classification keys and unit IDs. Each embedding invocation
+  reads the named database through its own read-only connection. The ambient
+  worker also opens its DRIFT database with a quoted read-only URI. An
+  unavailable check uses keyword retrieval. A credential is found by its name and tags only. The dashboard
+  list shows the description placeholder. Identifier kinds (url, network,
   account, fact) keep their value in the body, because it is what their lookups
   search for. NOT covered yet: the episodic memory the extraction job stores
   for the same conversation text, which still carries an auto-captured value.
