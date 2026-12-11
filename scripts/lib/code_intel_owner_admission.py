@@ -181,11 +181,13 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
             current_inputs = dict(inputs, **{key: current_policy[key]
                                   for key in ('route', 'slice', 'wall_seconds')})
             control = modules['owner'].control_environment(current_inputs, current_policy, modules['unit'])
+            runner = modules['unit'].runner_environment()  # one read per observation (#5497)
+            base = modules['owner'].native_base_environment(control, runner, provider)
             if provider == 'gitnexus':
                 options, recipe, source = modules['gitnexus'].freeze(snapshot, modules,
-                    dict(repo_path=repo_path, provider=provider), current_inputs, current_policy, control, recovery=recovery)
+                    dict(repo_path=repo_path, provider=provider), current_inputs, current_policy, base, cwd='/', recovery=recovery)  # the timer's directory, never the caller's
             else:
-                persistence = os.environ.get('CODE_INTEL_INDEX_PERSISTENCE') or 'true'
+                persistence = runner.get('CODE_INTEL_INDEX_PERSISTENCE') or 'true'
                 if persistence not in ('true', 'false'):
                     raise ValueError('invalid persistence policy')
                 documents = []
@@ -198,7 +200,7 @@ def prepared_inputs(snapshot, modules, repo_path, provider, run_mode, settings_p
                     raise ValueError('initial runtime requires its one immutable primary configuration')
                 with managed.verified_binary(Path(config['binary']), config['build']):
                     pass  # Read/hash/access only; no provider process before reservation.
-                environment = managed.native_env(config, environment=control)
+                environment = managed.native_env(config, environment=base)
                 environment.pop('INVOCATION_ID', None)
                 recipe = dict(frozen=environment, registration_slots={'INVOCATION_ID': 'scope.invocation_id'})
                 accepted = modules['queued'].NativeEnvironment(recipe, native)
@@ -287,7 +289,7 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     try:
         context = queue._native.context(json.loads(raw_context, object_pairs_hook=modules['proof']._unique),
                                         queue._legs, queue.marker_hash)
-        environment = dict(os.environ)
+        environment = modules['unit'].runner_environment()  # never the caller's (#5497)
         with repository_lock(modules, context):
             manager = modules['scope'].ScopeManager(modules['unit'].bus_call, modules['unit'].typed_property,
                 deadline=time.monotonic() + wall_seconds(modules, run_mode, environment))

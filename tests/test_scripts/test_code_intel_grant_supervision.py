@@ -56,6 +56,9 @@ def configured(selection, tmp_path, monkeypatch, version):
     monkeypatch.setattr(modules["scope"], "ScopeManager", Manager)
     monkeypatch.setattr(modules["unit"], "resolve_control_group", lambda control: (group, root, 2))
     monkeypatch.setattr(modules["unit"], "systemctl_env", lambda: dict(environment))
+    runner = dict(environment, CODE_INTEL_WATCHDOG_LOAD_MAX="14")
+    runner.pop("INVOCATION_ID", None)
+    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(runner))
     monkeypatch.setattr(modules["admission"], "_host_available", lambda path: 64 * 1024**3)
     monkeypatch.setenv("CODE_INTEL_INDEX_DISABLE", "0")
     monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "0")
@@ -97,6 +100,19 @@ def test_explicit_issue_uses_source_metadata_and_capacity_without_claiming_or_ex
             assert db.execute("SELECT count(*) FROM inflight").fetchone()[0] == 0
     assert not activity.exists()
     assert {row["attempts"] for row in queue.list_markers()} == {0}
+
+
+def test_grant_policy_comes_from_the_runner_unit_not_the_caller(selection, tmp_path, monkeypatch):
+    """#5497: accept compares this digest from another process's environment."""
+    supervisor, request, _, activity, modules = configured(selection, tmp_path, monkeypatch, 5)
+    monkeypatch.setenv("CODE_INTEL_WATCHDOG_LOAD_MAX", "99")
+    monkeypatch.setenv("TERM", "caller-terminal")
+    grant = supervisor.request_retry(request)
+    admission = modules["owner_admission"]
+    expected = admission.policy(modules, "gitnexus", "full", None, modules["unit"].runner_environment())
+    assert expected["watchdog"]["load_max"] == "14"
+    assert grant["policy_sha256"] == modules["queue"]._native.digest(expected)
+    assert not activity.exists()
 
 
 def cbm_configuration(supervisor, request, modules, monkeypatch, *, enabled=True, sentinel=False):

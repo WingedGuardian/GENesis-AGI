@@ -196,3 +196,16 @@ def test_cbm_selected_claim_rechecks_enablement_and_lease_before_consuming(selec
             supervisor.claim_selected(data)
         assert not calls and not consumed and tables(queue) == before
     assert not held and all(stream.closed for stream in streams) and not activity.exists()
+
+
+@pytest.mark.parametrize('provider', ['cbm', 'gitnexus'])
+def test_claim_from_another_session_matches_its_grant(selection, tmp_path, monkeypatch, provider):
+    """#5497: the claim recomputes policy and source in a different caller environment."""
+    supervisor, modules, grant, data, activity, _ = supervised_case(selection, tmp_path, monkeypatch, provider)
+    calls = inert_owner(modules, monkeypatch)
+    monkeypatch.setenv('TERM', 'another-terminal')
+    monkeypatch.setenv('CODE_INTEL_WATCHDOG_LOAD_MAX', '99')
+    monkeypatch.chdir(tmp_path)
+    reply = supervisor.claim_selected(data)
+    assert reply['state'] == 'open' and reply['launch_authority'] is False and len(calls) == 1
+    assert not activity.exists()

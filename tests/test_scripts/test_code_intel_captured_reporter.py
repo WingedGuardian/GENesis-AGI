@@ -47,7 +47,8 @@ class ScopeManager:
     worker.write_text(worker.read_text() + '''
 def main(*args, **kwargs):
     assert callable(kwargs['queued_factory'])
-    assert kwargs['queued_native_environment'].frozen['SYNTHETIC_RUNTIME_VALUE'] == 'capsule-fixture-private-value'
+    frozen = kwargs['queued_native_environment'].frozen  # hand-built runtime, or the runner unit via XDG_RUNTIME_DIR
+    assert 'capsule-fixture-private-value' in frozen.get('GITNEXUS_SYNTHETIC_RUNTIME_VALUE', '') + frozen.get('XDG_RUNTIME_DIR', '')
     Path(''' + repr(str(marker)) + ''').write_text('entered')
     print('synthetic provider output')
     return 0

@@ -59,8 +59,10 @@ def test_global_absence_is_required_under_locks_before_any_runtime_reservation(
     monkeypatch.setitem(namespace, "repository_lock", lock)
     monkeypatch.setitem(namespace, "reserve_runtime", reserve)
     modules["scope"] = SimpleNamespace(ScopeManager=Manager)
-    monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "1")
-    monkeypatch.setenv("CODE_INTEL_INDEX_DISABLE", "0")
+    # Policy comes from the runner unit, never the caller (#5497).
+    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(
+        PATH="/usr/bin:/bin", CODE_INTEL_WORKLOAD_SLICE="1", CODE_INTEL_INDEX_DISABLE="0"))
+    monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "0")  # ignored caller value
     assert (
         namespace["main"](snapshot, modules, json.dumps(context), "fast", "/unused/settings") == 76
     )

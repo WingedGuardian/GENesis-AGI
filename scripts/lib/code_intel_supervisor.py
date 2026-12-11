@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import sys
 import time
@@ -81,14 +80,15 @@ class Supervisor:
             prior = self._current_grant(
                 h, data["provider"]
             )  # Never implicitly converts an older queue.
+            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call,
                 modules["unit"].typed_property,
                 deadline=time.monotonic()
-                + admission.wall_seconds(modules, data["run_mode"], os.environ),
+                + admission.wall_seconds(modules, data["run_mode"], environment),
             )
             policy = admission.policy(
-                modules, data["provider"], data["run_mode"], manager, os.environ
+                modules, data["provider"], data["run_mode"], manager, environment
             )
             manager.require_no_batch(modules["unit"].cgroup_empty)
             nonce = queue.secrets.token_hex(16)
@@ -127,7 +127,7 @@ class Supervisor:
                 if prior and prior["status"] == "spent":
                     try:
                         old_policy = admission.policy(
-                            modules, prior["provider"], prior["run_mode"], manager, os.environ
+                            modules, prior["provider"], prior["run_mode"], manager, environment
                         )
                         old_unit = queue._native.expected_unit(prior["trial"])
                         with admission.prepared_inputs(
@@ -198,10 +198,11 @@ class Supervisor:
                 raise ValueError("selected claim does not name the current grant")
             if grant["status"] == "spent":
                 return dict(state="already_claimed", trial=grant["trial"], launch_authority=False)
+            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call, modules["unit"].typed_property,
-                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], os.environ))
-            policy = admission.policy(modules, data["provider"], grant["run_mode"], manager, os.environ)
+                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], environment))
+            policy = admission.policy(modules, data["provider"], grant["run_mode"], manager, environment)
             if actual_owner != queue._recovery.owner_identity():
                 raise ValueError("actual selected owner changed during policy lookup")
             manager.require_no_batch(modules["unit"].cgroup_empty)
@@ -267,10 +268,10 @@ class Supervisor:
             reserved = native.reservation(json.loads(row["launch_reservation"]), grant["trial"])
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call, modules["unit"].typed_property,
-                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], os.environ))
+                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], modules["unit"].runner_environment()))
 
-            def current_policy():
-                return admission.policy(modules, data["provider"], grant["run_mode"], manager, dict(os.environ))
+            def current_policy():  # the runner unit's, never the caller's (#5497)
+                return admission.policy(modules, data["provider"], grant["run_mode"], manager, modules["unit"].runner_environment())
 
             with admission.prepared_inputs(snapshot, modules, repo, data["provider"], grant["run_mode"],
                     data["managed_config"], current_policy(), unit=reserved["unit"], recovery=True,

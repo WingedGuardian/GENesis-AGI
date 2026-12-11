@@ -128,7 +128,9 @@ def runtime_case(queue, tmp_path, monkeypatch):
     monkeypatch.setattr(modules['managed'], 'verified_binary', verified)
     monkeypatch.setattr(modules['managed'], 'lifecycle_lock', lambda **kwargs: nullcontext())
     monkeypatch.setattr(modules['unit'], 'systemctl_env', lambda: dict(PATH='/usr/bin:/bin',
-        INVOCATION_ID='a' * 32, SYNTHETIC_RUNTIME_VALUE='fixture-hidden'))
+        INVOCATION_ID='a' * 32, SYNTHETIC_RUNTIME_VALUE='caller-only'))
+    monkeypatch.setattr(modules['unit'], 'runner_environment',
+                        lambda: dict(PATH='/fixture-hidden/bin:/usr/bin:/bin', HOME=str(tmp_path)))
     manager = SimpleNamespace(owner_slice=lambda pid: 'app.slice')
     selected = namespace['policy'](modules, 'cbm', 'fast', manager, {})
     return namespace, snapshot, modules, claimed, settings, selected, streams
@@ -150,7 +152,8 @@ def test_actual_self_and_closed_pin_handle_precede_first_reservation(queue, tmp_
                                          actual_owner=actual_owner)
     value = bound.runtime_value
     assert value['reservation'] == queue.execution_status(claimed['context'])['launch_reservation']
-    assert value['environment_recipe']['frozen']['SYNTHETIC_RUNTIME_VALUE'] == 'fixture-hidden'
+    assert value['environment_recipe']['frozen']['PATH'] == '/fixture-hidden/bin:/usr/bin:/bin'
+    assert 'SYNTHETIC_RUNTIME_VALUE' not in value['environment_recipe']['frozen']
     assert 'INVOCATION_ID' not in value['environment_recipe']['frozen']
     assert 'fixture-hidden' not in repr(bound.resume_command('reporter', '3'))
     with pytest.raises(ValueError):
