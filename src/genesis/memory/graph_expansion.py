@@ -356,6 +356,11 @@ async def hydrate_neighbours(
     return out
 
 
+def _stage_ms(stats: dict | None, key: str, started: float) -> None:
+    if stats is not None:
+        stats[key] = round((time.monotonic() - started) * 1000, 1)
+
+
 async def expand_neighbors(
     db: aiosqlite.Connection,
     qdrant: QdrantClient,
@@ -364,8 +369,14 @@ async def expand_neighbors(
     cap: int,
     exclude_ids: Iterable[str] = (),
     exclude_link_types: Sequence[str] = (),
+    stats: dict | None = None,
 ) -> list[RetrievalResult]:
     """1-hop linked neighbors of *seed_ids* as ``RetrievalResult`` objects.
+
+    *stats* (optional, caller-owned) receives the stage times in ms as each
+    stage finishes: ``graph_links_ms`` (the neighbour query),
+    ``graph_hydrate_ms`` (point reads + metadata) and ``graph_pairs_ms`` (the
+    seed-to-neighbour pair list). Observation only.
 
     Mode-independent primitive — reads NO config (the LongMemEval graph arm
     calls it directly; :func:`maybe_expand` passes prod config values).
@@ -393,6 +404,7 @@ async def expand_neighbors(
     """
     if not seed_ids or cap <= 0:
         return []
+    _ts = time.monotonic()
     neighbors = await memory_links_crud.neighbors_of(
         db,
         list(seed_ids),
@@ -400,6 +412,7 @@ async def expand_neighbors(
         limit=cap,
         exclude_link_types=tuple(exclude_link_types),
     )
+    _stage_ms(stats, "graph_links_ms", _ts)
     if not neighbors:
         return []
 
@@ -407,16 +420,18 @@ async def expand_neighbors(
     # One batched, id-keyed read hydrates content + provenance + the
     # visibility fields: point payloads for the text, memory_metadata for the
     # rest. Neighbor lists are cap-bounded (≤25), so no chunking needed.
+    _ts = time.monotonic()
     hydrated = await hydrate_neighbours(db, qdrant, neighbor_ids)
+    _stage_ms(stats, "graph_hydrate_ms", _ts)
 
     # Which seed(s) reach each neighbor — one bounded query over the
     # seed∪neighbor id set (direction-agnostic pair list).
     seed_set = set(seed_ids)
     linked_from: dict[str, set[str]] = {}
-    for src, tgt in await memory_links_crud.inter_candidate_links(
-        db,
-        [*seed_ids, *neighbor_ids],
-    ):
+    _ts = time.monotonic()
+    pairs = await memory_links_crud.inter_candidate_links(db, [*seed_ids, *neighbor_ids])
+    _stage_ms(stats, "graph_pairs_ms", _ts)
+    for src, tgt in pairs:
         if src in seed_set and tgt not in seed_set:
             linked_from.setdefault(tgt, set()).add(src)
         elif tgt in seed_set and src not in seed_set:
@@ -473,6 +488,8 @@ async def maybe_expand(
     surface: str,
     recall_event_id: str | None = None,
     neighbor_sink: list[RetrievalResult] | None = None,
+    defer_metric: bool = False,
+    stats: dict | None = None,
 ) -> list[RetrievalResult]:
     """Apply configured graph expansion to a recall surface's results.
 
@@ -490,6 +507,18 @@ async def maybe_expand(
     every mode that computes them — including ``shadow``, where they are not
     returned — so a caller's trace can record graph candidates it did not
     inject. Observation only; never changes what is returned.
+
+    *defer_metric* (the latency-budgeted proactive path) writes the metric row
+    in the background, under the same in-flight backstop recall's own deferred
+    side effects use (``retrieval._schedule_deferred_side_effects``): at the cap
+    or under queue pressure it is written inline instead, and during shutdown
+    not at all. Every other caller keeps the inline write.
+
+    *stats* (optional, caller-owned) receives ``graph_ms`` (the expansion), the
+    stage times :func:`expand_neighbors` reports, and how the metric was written:
+    ``graph_emit_deferred`` or ``graph_emit_inline`` (set BEFORE the inline
+    await, so a request cancelled inside the write still says so) plus
+    ``graph_emit_ms`` once an inline write finishes.
     """
     if not results:
         return results
@@ -517,6 +546,7 @@ async def maybe_expand(
             cap=cap,
             exclude_ids=seed_ids,
             exclude_link_types=exclude_types,
+            stats=stats,
         )
     except Exception:
         logger.warning(
@@ -526,25 +556,47 @@ async def maybe_expand(
         )
         return results
     latency_ms = int((time.monotonic() - t0) * 1000)
+    _stage_ms(stats, "graph_ms", t0)
     if neighbor_sink is not None:
         neighbor_sink.extend(neighbors)
 
-    try:
-        await j9_eval.insert_event(
-            db,
-            dimension="memory",
-            event_type=f"graph_expansion_{mode}",
-            subject_id=recall_event_id,
-            metrics={
-                "surface": surface,
-                "seed_count": len(seed_ids),
-                "neighbors_returned": len(neighbors),
-                "neighbor_ids": [n.memory_id for n in neighbors[:10]],
-                "latency_ms": latency_ms,
-            },
-        )
-    except Exception:
-        logger.warning("graph expansion metric emit failed", exc_info=True)
+    async def _emit() -> None:
+        try:
+            await j9_eval.insert_event(
+                db,
+                dimension="memory",
+                event_type=f"graph_expansion_{mode}",
+                subject_id=recall_event_id,
+                metrics={
+                    "surface": surface,
+                    "seed_count": len(seed_ids),
+                    "neighbors_returned": len(neighbors),
+                    "neighbor_ids": [n.memory_id for n in neighbors[:10]],
+                    "latency_ms": latency_ms,
+                },
+            )
+        except Exception:
+            logger.warning("graph expansion metric emit failed", exc_info=True)
+
+    # True = scheduled; False = queue pressure (write inline); None = shutdown
+    # (nothing written, so neither flag is set).
+    scheduled: bool | None = False
+    if defer_metric:
+        # Imported here: retrieval is the heavier module and does not import this one.
+        from genesis.memory import retrieval
+
+        if retrieval._deferred_side_effects_inflight() < retrieval._DEFERRED_SIDE_EFFECT_CAP:
+            scheduled = retrieval._schedule_deferred_side_effects(
+                _emit(), name="graph_expansion_metric", db=db
+            )
+    if scheduled is False:
+        if stats is not None:
+            stats["graph_emit_inline"] = 1
+        _ts = time.monotonic()
+        await _emit()
+        _stage_ms(stats, "graph_emit_ms", _ts)
+    elif scheduled is True and stats is not None:
+        stats["graph_emit_deferred"] = 1
     logger.info(
         "graph_expansion mode=%s surface=%s seeds=%d neighbors=%d latency_ms=%d",
         mode,

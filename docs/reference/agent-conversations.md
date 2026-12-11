@@ -77,6 +77,9 @@ whose line breaks would submit such a form more than once is refused outright, a
 repeated key press stops after the approved press. The call waits
 up to 10 minutes and then returns `approval_pending`, and calling the same action
 again keeps waiting on the same message (the session is told to keep re-calling).
+A successful browser action that used the owner's approval includes
+`approved: true` and the browser request `nonce` in its result. The nonce
+matches the vault's consume record. Check the page to confirm the purchase outcome.
 Deny returns `relay_purchase_denied`, which is never retried. A page whose host,
 action or label changed after the tap returns `relay_purchase_changed` and asks
 again. An approval that ends without the action (unused for 2 minutes, the session

@@ -180,6 +180,31 @@ def test_a_decode_error_names_the_file_that_failed(monkeypatch, capsys, tmp_path
     out = _direct_part(monkeypatch, capsys, ident, part)
     assert f"`{bad}` could not be read" in out, out[-600:]
     assert f"Read {ident / bad} directly" in out
+    if bad == "STEERING.local.md":
+        assert "# Steering" in out
+        assert "remains in effect" in out
+
+
+def test_local_permission_denial_keeps_shipped_steering(monkeypatch, capsys, tmp_path):
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text("# Shipped constraints\n")
+    local = ident / "STEERING.local.md"
+    local.write_text("Owner rule\n")
+    paths = _ctx._identity_paths()
+    original = paths._read_text
+
+    def deny_local(path):
+        if path == local:
+            raise PermissionError(13, "Permission denied", str(local))
+        return original(path)
+
+    monkeypatch.setattr(paths, "_read_text", deny_local)
+    monkeypatch.setattr(_ctx, "_identity_paths", lambda: paths)
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    assert "# Shipped constraints" in out
+    assert "`STEERING.local.md` could not be read" in out
+    assert "Owner rule" not in out
 
 
 @pytest.mark.parametrize(

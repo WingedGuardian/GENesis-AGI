@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -547,6 +548,7 @@ async def _compute_alerts(
     without the multi-caller / cross-process double-write the read path causes.
     """
     import genesis.mcp.health_mcp as health_mcp_mod
+    from genesis.guardian import capacity_pressure
 
     _service = health_mcp_mod._service
     _activity_tracker = health_mcp_mod._activity_tracker
@@ -691,6 +693,7 @@ async def _compute_alerts(
         if queue_unknown_ids is not None:
             # Never computed on this path: unknown, not cleared.
             queue_unknown_ids.update({"infra:codex_mcp_held", "infra:process_memory_high"})
+            queue_unknown_ids.update(capacity_pressure.ALERT_IDS)
         return alerts, current_ids
 
     snap = await _service.snapshot()
@@ -924,6 +927,10 @@ async def _compute_alerts(
         current_ids.add(alert_id)
     else:
         _memory_culprits = None
+
+    current_ids.update(await asyncio.to_thread(
+        capacity_pressure.merge_health_alerts, alerts, unknown_ids=queue_unknown_ids,
+    ))
 
     codex_held = await _codex_mcp_held()
     if codex_held == CODEX_MCP_UNKNOWN:

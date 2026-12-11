@@ -52,6 +52,32 @@ def test_layer_without_a_local_file_is_the_default_verbatim(ident):
     assert read_identity("STEERING.md", ident) == "# Steering\n\n---\n\nrule one\n"
 
 
+def test_local_symlink_with_an_unsearchable_target_keeps_shipped_text(ident, tmp_path):
+    (ident / "STEERING.md").write_text("shipped steering\n")
+    restricted = tmp_path / "restricted"
+    restricted.mkdir()
+    target = restricted / "local.md"
+    target.write_text("local rule\n")
+    local = ident / "STEERING.local.md"
+    local.symlink_to(target)
+    restricted.chmod(0o600)
+    try:
+        try:
+            local.stat()
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this user can search the restricted target directory")
+        content = read_identity("STEERING.md", ident)
+        assert "shipped steering\n" in content
+        assert "`STEERING.local.md` could not be read" in content
+        assert effective_sources("STEERING.md", ident)
+        with pytest.raises(PermissionError):
+            read_identity("STEERING.md", ident, strict=True)
+    finally:
+        restricted.chmod(0o700)
+
+
 def test_layer_appends_the_local_file_as_a_new_block(ident):
     (ident / "STEERING.md").write_text("# Steering\n\n---\n\nrule one\n", encoding="utf-8")
     (ident / "STEERING.local.md").write_text("\nrule two\n", encoding="utf-8")
@@ -267,7 +293,7 @@ def test_compose_keeps_a_hand_written_layers_indentation():
     assert out.endswith("\n    code line\n"), out
 
 
-def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
+def test_a_fifo_local_layer_raises_on_strict_reads_instead_of_blocking(ident):
     import os
     import threading
 
@@ -277,7 +303,7 @@ def test_a_fifo_local_layer_raises_instead_of_blocking(ident):
 
     def read():
         try:
-            read_identity("STEERING.md", ident)
+            read_identity("STEERING.md", ident, strict=True)
             outcome.append("returned")
         except OSError:
             outcome.append("raised")
@@ -333,8 +359,9 @@ def test_a_directory_at_a_layer_leaks_no_descriptor(ident):
     (ident / "STEERING.local.md").mkdir()
     before = len(os.listdir("/proc/self/fd"))
     for _ in range(20):
+        assert _SHIPPED in read_identity("STEERING.md", ident)
         with pytest.raises(OSError):
-            read_identity("STEERING.md", ident)
+            read_identity("STEERING.md", ident, strict=True)
         with pytest.raises(OSError):
             read_regular(ident / "STEERING.local.md")
     assert len(os.listdir("/proc/self/fd")) == before

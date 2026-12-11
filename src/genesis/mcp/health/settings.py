@@ -11,12 +11,14 @@ from __future__ import annotations
 import copy
 import logging
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from genesis._config_overlay import ConfigWriteLockError, config_write_lock
 from genesis.cc.types import VALID_EFFORT_NAMES, VALID_MODEL_NAMES
 from genesis.mcp.health import mcp
 
@@ -818,6 +820,10 @@ def _load_yaml_merged(filename: str) -> dict:
 
 
 _USER_CONFIG_DIR = Path.home() / ".genesis" / "config"
+
+
+def _settings_write_lock():
+    return config_write_lock(_USER_CONFIG_DIR)
 
 
 # Provenance header lines preserved across rewrites (newest last, capped so
@@ -2607,71 +2613,77 @@ async def _impl_settings_update(
     if domain == "inbox_monitor" and "inbox_monitor" not in changes:
         changes = {"inbox_monitor": changes}
 
-    ego_base = ego_overlay = None
-    if domain == "ego":
-        ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
-    else:
-        validator = _DOMAIN_VALIDATORS.get(domain)
-        errors = validator(changes) if validator else []
-    if errors:
-        return {
-            "domain": domain,
-            "error": "validation failed",
-            "validation_errors": errors,
-        }
-
-    # Protected key: disabling the mandatory approval gate needs explicit
-    # confirmation (see gate_disable_error).
-    gate_err = gate_disable_error(
-        domain,
-        changes,
-        confirmed=confirm_disable_approval_gate,
-    )
-    if gate_err:
-        return {"domain": domain, "error": gate_err}
-
-    # Merge changes into the local overlay (NOT the base file).
-    # The base file stays git-tracked and clean for upstream updates.
-    new_local = ego_overlay if ego_overlay is not None else _deep_merge(
-        _load_yaml_local(entry.config_filename), changes,
-    )
-
-    if dry_run:
-        # Show what the full merged config would look like
-        base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
-        return {
-            "domain": domain,
-            "status": "dry_run_ok",
-            "changes_applied": changes,
-            "merged_preview": _deep_merge(base, new_local),
-            "needs_restart": entry.needs_restart,
-        }
-
-    # Capture the gate's EFFECTIVE value BEFORE the write, so the disable alert
-    # fires only on a genuine true→false transition (a settings save that still
-    # carries manual_approval_required=false while the gate was already off must
-    # not re-page — especially now that critical_observation has a 0-window).
-    gate_was_off = (
-        domain == "autonomous_cli_policy"
-        and _load_yaml_merged(entry.config_filename).get(
-            "manual_approval_required",
-            True,
-        )
-        is False
-    )
-
-    # Atomic write to .local.yaml (provenance-stamped: user-set config must
-    # never read as an anomaly to a future session).
-    local_file = _local_filename(entry.config_filename)
     try:
-        _atomic_yaml_write(local_file, new_local, provenance=actor)
-    except Exception:
-        logger.error(
-            "Failed to write local settings for %s",
-            domain,
-            exc_info=True,
-        )
-        return {"domain": domain, "error": "Failed to write local config file"}
+        async with (nullcontext() if dry_run else _settings_write_lock()):
+            ego_base = ego_overlay = None
+            if domain == "ego":
+                ego_base, ego_overlay, errors = _prepare_ego_settings_write(changes)
+            else:
+                validator = _DOMAIN_VALIDATORS.get(domain)
+                errors = validator(changes) if validator else []
+            if errors:
+                return {
+                    "domain": domain,
+                    "error": "validation failed",
+                    "validation_errors": errors,
+                }
+
+            # Protected key: disabling the mandatory approval gate needs explicit
+            # confirmation (see gate_disable_error).
+            gate_err = gate_disable_error(
+                domain,
+                changes,
+                confirmed=confirm_disable_approval_gate,
+            )
+            if gate_err:
+                return {"domain": domain, "error": gate_err}
+
+            # Merge changes into the local overlay (NOT the base file).
+            # The base file stays git-tracked and clean for upstream updates.
+            new_local = ego_overlay if ego_overlay is not None else _deep_merge(
+                _load_yaml_local(entry.config_filename), changes,
+            )
+
+            if dry_run:
+                # Show what the full merged config would look like
+                base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
+                return {
+                    "domain": domain,
+                    "status": "dry_run_ok",
+                    "changes_applied": changes,
+                    "merged_preview": _deep_merge(base, new_local),
+                    "needs_restart": entry.needs_restart,
+                }
+
+            # Capture the gate's EFFECTIVE value BEFORE the write, so the disable alert
+            # fires only on a genuine true→false transition (a settings save that still
+            # carries manual_approval_required=false while the gate was already off must
+            # not re-page — especially now that critical_observation has a 0-window).
+            gate_was_off = (
+                domain == "autonomous_cli_policy"
+                and _load_yaml_merged(entry.config_filename).get(
+                    "manual_approval_required",
+                    True,
+                )
+                is False
+            )
+
+            # Atomic write to .local.yaml (provenance-stamped: user-set config must
+            # never read as an anomaly to a future session).
+            local_file = _local_filename(entry.config_filename)
+            try:
+                _atomic_yaml_write(local_file, new_local, provenance=actor)
+            except Exception:
+                logger.error(
+                    "Failed to write local settings for %s",
+                    domain,
+                    exc_info=True,
+                )
+                return {"domain": domain, "error": "Failed to write local config file"}
+
+    except ConfigWriteLockError:
+        logger.warning("Could not lock local configuration for %s", domain, exc_info=True)
+        return {"domain": domain, "error": "Could not lock the local configuration directory"}
 
     result: dict = {
         "domain": domain,
