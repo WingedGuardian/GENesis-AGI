@@ -951,3 +951,27 @@ def test_fold_reads_counts_before_durations():
     counts = [i for i, k in enumerate(reads) if not k.endswith("_ms")]
     durations = [i for i, k in enumerate(reads) if k.endswith("_ms")]
     assert counts and durations and max(counts) < min(durations), reads
+
+
+
+def test_observer_notes_render_as_observed():
+    enriched = [
+        {"memory_id": "cccccccc-1", "content": "[feature] did a thing", "collection": "episodic_memory",
+         "_created_at": "2000-01-01T00:00:00+00:00", "tags": ["session_note", "feature"]},
+        {"memory_id": "dddddddd-1", "content": "x", "collection": "episodic_memory",
+         "origin_class": "external_untrusted", "_created_at": "2000-01-01T00:00:00+00:00",
+         "tags": ["session_note"]},
+    ]
+    lines = P.render_cc_hook(enriched)
+    assert lines[0].startswith("[Memory·observed")
+    assert lines[1].startswith("[Memory·external")  # external still wins
+
+
+def test_result_tags_read_every_stored_form():
+    from genesis.memory.retrieval import _result_tags
+
+    assert _result_tags({"tags": ["session_note", "x"]}) == ("session_note", "x")
+    assert _result_tags({"tags": '["session_note"]'}) == ("session_note",)
+    assert _result_tags({"tags": "session_note bugfix class:fact"}) == (
+        "session_note", "bugfix", "class:fact")
+    assert _result_tags({}) == () and _result_tags(None) == ()

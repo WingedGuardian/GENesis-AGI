@@ -435,6 +435,9 @@ async def expand_neighbors(
             linked_from.setdefault(src, set()).add(tgt)
 
     now_iso = datetime.now(UTC).isoformat()
+    # Imported here: retrieval is the heavier module and does not import this one.
+    from genesis.memory.retrieval import _result_tags
+
     results: list[RetrievalResult] = []
     for n in neighbors:
         mid = n["memory_id"]
@@ -467,6 +470,9 @@ async def expand_neighbors(
                     },
                 },
                 source_pipeline=None,
+                # Same tags as a recall hit, so an observer note reached by a
+                # link is labelled like one found directly.
+                tags=_result_tags({"tags": row.get("tags")}),
                 origin_class=row.get("origin_class"),
                 collection=collection,
             ),
