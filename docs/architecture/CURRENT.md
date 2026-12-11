@@ -2913,7 +2913,12 @@ verified: 6b33f10fa 2026-12-05
   resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
   (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  SOUL+VOICE, then the owner's STEERING and (in `live`) the learned global
+  rules, through it, not via the loader; that block reaches direct sessions
+  that pass no prompt of their own and the eval bench (which leaves out the
+  learned rules). Deep/Strategic reflection and perception read STEERING
+  separately; the other background builders (task-executor steps, inbox,
+  mail, sentinel, campaigns, research) carry none (#5524). `STEERING.local.md` is the
   owner's own layer (dashboard editor); the triage pipeline no longer appends
   captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
@@ -4723,7 +4728,9 @@ verified: 242ea4a32 2026-11-30
   oldest that do not fit left out of the file with a count notice. The store
   refuses rule text that looks like file structure or a `[x; y; z]` entry.
   `learned_text(scope)` (`identity/learned_read.py`, no database imports)
-  returns the file only in `live`; nothing calls it yet.
+  returns the file only in `live`; `cc/session_config._load_identity_block`
+  reads it for direct sessions without a prompt of their own. Do not switch
+  the lever to `live` before consolidation and the undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
