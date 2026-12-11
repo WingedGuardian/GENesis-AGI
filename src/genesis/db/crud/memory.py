@@ -106,22 +106,28 @@ async def find_exact_duplicate(
 
     from datetime import UTC, datetime
 
-    sql = """SELECT f.memory_id FROM memory_fts f
+    from genesis.db.crud.knowledge import INLINE_CREDENTIAL, LEGACY_RETIREMENT_WORK_TYPE
+
+    sql = f"""SELECT f.memory_id FROM memory_fts f
         LEFT JOIN memory_metadata m ON m.memory_id = f.memory_id
         WHERE f.content = ?
           AND (m.deprecated IS NULL OR m.deprecated = 0)
           AND (m.invalid_at IS NULL OR m.invalid_at > ?)
           AND NOT EXISTS (
+              SELECT 1 FROM knowledge_units WHERE qdrant_id = f.memory_id AND {INLINE_CREDENTIAL}
+          )
+          AND NOT EXISTS (
               SELECT 1 FROM deferred_work_queue d
-              WHERE d.work_type = 'memory_deferred_delete'
+              WHERE d.work_type IN ('memory_deferred_delete', '{LEGACY_RETIREMENT_WORK_TYPE}')
                 AND d.status IN ('pending', 'processing')
                 AND (CASE WHEN json_valid(d.payload_json)
                           THEN json_extract(d.payload_json, '$.topic') END) = f.memory_id
                 AND COALESCE(CASE WHEN json_valid(d.payload_json)
-                          THEN json_extract(d.payload_json, '$.category') END, '') = 'memory_delete'
+                          THEN json_extract(d.payload_json, '$.category') END, '') =
+                    CASE d.work_type WHEN 'memory_deferred_delete' THEN 'memory_delete' ELSE d.work_type END
                 AND COALESCE(CASE WHEN json_valid(d.payload_json)
                           THEN json_extract(d.payload_json, '$.signal_type') END, '') = ''
-          )"""
+          )"""  # noqa: S608 - static legacy filter
     # Same identity as delete_tombstones.has_open_tombstone/count_open_by_identity.
     params: list = [content, datetime.now(UTC).isoformat()]
     if source_subsystem is None:

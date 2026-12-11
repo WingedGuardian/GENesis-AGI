@@ -6,6 +6,20 @@ from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
+from genesis.db.crud.knowledge import INLINE_CREDENTIAL, LEGACY_RETIREMENT_WORK_TYPE
+
+_LEGACY_PROVIDER_GUARD = f"""
+    NOT EXISTS (
+        SELECT 1 FROM knowledge_units
+        WHERE qdrant_id = pending_embeddings.memory_id AND {INLINE_CREDENTIAL}
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM deferred_work_queue WHERE work_type = '{LEGACY_RETIREMENT_WORK_TYPE}'
+          AND status IN ('pending', 'processing')
+          AND (CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.memory_id') END) = pending_embeddings.memory_id
+    )
+"""
 
 async def create(
     db: aiosqlite.Connection,
@@ -63,10 +77,10 @@ async def query_pending(
     limit: int = 50,
 ) -> list[dict]:
     cursor = await db.execute(
-        """SELECT * FROM pending_embeddings
-           WHERE status = 'pending'
+        f"""SELECT * FROM pending_embeddings
+           WHERE status = 'pending' AND {_LEGACY_PROVIDER_GUARD}
            ORDER BY created_at ASC
-           LIMIT ?""",
+           LIMIT ?""",  # noqa: S608 - static legacy filter
         (limit,),
     )
     return [dict(r) for r in await cursor.fetchall()]
@@ -287,6 +301,17 @@ async def exists_for_memory(db: aiosqlite.Connection, *, memory_id: str) -> bool
     rows = await db.execute_fetchall(
         "SELECT 1 FROM pending_embeddings WHERE memory_id = ? LIMIT 1",
         (memory_id,),
+    )
+    return bool(rows)
+
+
+async def ready_for_provider(db: aiosqlite.Connection, *, id: str, memory_id: str) -> bool:
+    """Recheck a prefetched item before sending content to the embedder."""
+    rows = await db.execute_fetchall(
+        f"""SELECT 1 FROM pending_embeddings
+           WHERE id = ? AND memory_id = ? AND status = 'pending'
+             AND {_LEGACY_PROVIDER_GUARD}""",  # noqa: S608 - static legacy filter
+        (id, memory_id),
     )
     return bool(rows)
 

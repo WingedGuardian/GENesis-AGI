@@ -7,11 +7,11 @@ from ``date -u +%Y%m%d%H%M%S`` (the legacy ``d0001``-``d0011`` ids are frozen;
 see ``db/migrations/runner.py`` for why new ids are timestamps). Each exposes:
 
     requires_operator: bool = False   # optional; True => auto-runner skips it
-    def migrate() -> dict:  ...        # sync, idempotent; returns a summary
-    def verify() -> bool:   ...        # sync; True iff the goal is now satisfied
+    def migrate() -> dict:  ...        # sync or async, idempotent; returns a summary
+    def verify() -> bool:   ...        # sync or async; True iff the goal is now satisfied
 
 The runner (``runner.py``) claims each migration's ledger row atomically,
-runs ``migrate()`` then ``verify()`` off the event loop, and records
+runs ``migrate()`` then ``verify()``, offloading synchronous functions, and records
 completed/failed. Idempotency is each migration's own contract — a re-run on
 an already-migrated install must be a clean no-op (this is how a lagging peer
 install self-heals on its next pull+restart, with no control plane).

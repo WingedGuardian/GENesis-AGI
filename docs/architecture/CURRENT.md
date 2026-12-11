@@ -83,7 +83,7 @@ side.
 ```yaml subsystem-map
 entry: memory
 modules: [memory, qdrant]
-verified: 6a96fe673 2026-11-28
+verified: 2c7b5acbf 2026-12-10
 ```
 
 The 2026-11-28 verification covers ruling candidates. The 2026-11-25 verification covers labelled graph neighbours. The 2026-11-22
@@ -269,6 +269,15 @@ Easy-to-forget mechanisms:
   those entries or the key changed, the plan is built again under the lock
   (`_credential_plan`), so the value of a same-name write that committed in
   between is masked in this write's name and tags.
+  The post-boot legacy backfill (#5482) runs the existing ingest for pre-holdout
+  inline rows. The first write over an inline predecessor, from the backfill
+  or a live caller, keeps the unit ID and replaces its historical key with an
+  opaque one. The held identity metadata keeps a digest of the previous exact
+  key for authorized updates. The held row, its FTS entry and the predecessor
+  retirement record publish together. The migration uses the standard memory
+  delete cascade to clear the old search copies once the point has no remaining
+  knowledge references. Verification stays pending while an inline row or
+  retirement record remains. These counts describe active search storage.
   Only `reference_ops` reads the secret row: `compose_body` puts the value and
   the description back for `reference_lookup` (behind its audit log),
   `reveal_reference` returns both for the dashboard's reveal, and

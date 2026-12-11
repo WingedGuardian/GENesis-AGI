@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -28,6 +29,13 @@ DETAIL_PLACEHOLDER = "[description held in the reference secret store]"
 
 _VALUE_MARKER = "\n\nValue: "
 _TRAILER_PREFIXES = ("Tags: ", "Captured: ")
+
+INLINE_CREDENTIAL = """
+    LOWER(TRIM(project_type, CHAR(9, 10, 13, 32))) = 'reference'
+    AND LOWER(TRIM(domain, CHAR(9, 10, 13, 32))) = 'reference.credentials'
+    AND secret_ref IS NULL
+"""
+LEGACY_RETIREMENT_WORK_TYPE = "legacy_credential_retirement"
 
 
 def holds_secret(project_type: str | None, domain: str | None) -> bool:
@@ -136,6 +144,34 @@ async def observe_credential_key(
     if row is None:
         return KeyObservation(None, None, None, None)
     return KeyObservation(row[0], row[1], row[3], row[2], row[4], row[5])
+
+
+def legacy_key_digest(key: str) -> str:
+    """Exact historical key equality, recorded only in held metadata."""
+    return hashlib.sha256(b"genesis:legacy-credential-key\0" + key.encode()).hexdigest()
+
+
+async def resolve_credential_update_key(
+    db: aiosqlite.Connection, *, project_type: str, domain: str, concept: str,
+) -> tuple[str, KeyObservation]:
+    """Resolve an authorized exact key, including the alias of a migrated unit."""
+    observed = await observe_credential_key(db, project_type=project_type, domain=domain, concept=concept)
+    if not observed.absent:
+        return concept, observed
+    rows = await db.execute_fetchall(
+        "SELECT k.concept, k.id, k.secret_ref, k.qdrant_id, s.value, s.detail, s.meta "
+        "FROM knowledge_units k JOIN reference_secrets s ON s.id = k.secret_ref "
+        "WHERE k.project_type = ? AND k.domain = ? "
+        "AND json_extract(CASE WHEN json_valid(s.meta) THEN s.meta END, "
+        "'$._identity.legacy_key_digest') = ? LIMIT 2",
+        (project_type, domain, legacy_key_digest(concept)),
+    )
+    if len(rows) > 1:
+        raise CredentialKeyChanged("multiple live aliases for a credential update key")
+    if not rows:
+        return concept, observed
+    canonical, *snapshot = rows[0]
+    return canonical, KeyObservation(*snapshot)
 
 
 class CredentialEntry(NamedTuple):
@@ -290,6 +326,17 @@ def _meta_fields(meta: str | None) -> tuple[str | None, str | None, tuple[str, .
     spans = identity.get("masked_spans")
     spans = tuple(x for x in spans if isinstance(x, str)) if isinstance(spans, list) else None
     return given, origin, spans, identity.get("value_is_prose") is True
+
+
+def credential_legacy_digest(meta: str | None) -> str | None:
+    """Recover the optional private alias while rotating its held record."""
+    try:
+        data = json.loads(meta) if meta else None
+    except ValueError:
+        return None
+    identity = data.get(IDENTITY_META) if isinstance(data, dict) else None
+    digest = identity.get("legacy_key_digest") if isinstance(identity, dict) else None
+    return digest if isinstance(digest, str) else None
 
 
 async def get_reference_pair(
@@ -1154,7 +1201,7 @@ async def increment_retrieved_batch(
     return cursor.rowcount
 
 
-async def delete(db: aiosqlite.Connection, unit_id: str) -> bool:
+async def delete(db: aiosqlite.Connection, unit_id: str, *, _commit: bool = True) -> bool:
     """Delete a knowledge unit from knowledge_units and knowledge_fts.
 
     A credential's secret row goes with it through the delete trigger
@@ -1167,5 +1214,6 @@ async def delete(db: aiosqlite.Connection, unit_id: str) -> bool:
         "DELETE FROM knowledge_fts WHERE unit_id = ?", (unit_id,)
     )
     await sweep_orphan_secrets(db)
-    await db.commit()
+    if _commit:
+        await db.commit()
     return cursor.rowcount > 0
