@@ -28,6 +28,12 @@
 #   backend_list_dirs <remote-dir>           emit child DIRECTORY names only, one/line
 #   backend_list_strict <remote-dir>         checked names; 3 absent, 1 failure
 #   backend_list_dirs_strict <remote-dir>    checked directories; nonzero on failure
+#   backend_probe_directory <remote-dir>    0 accessible, 3 absent, 1 unknown
+#   backend_verify_empty_directory <remote-dir>   succeeds only on a checked empty listing
+#   backend_mkdir_exclusive <remote-dir>    create the exact dir, fail on collision
+#   backend_get_probe <remote-file> <local-file>   0 transferred, 3 absent, 1 unknown
+#   backend_check_atomic_new <remote-dir> <scratch>   0 create-only publish works, 4 unsupported, 1 unknown
+#   backend_put_atomic_new <local-file> <remote-file> <scratch>   verify stage, publish without replacement
 #   backend_exists <remote-path>             exit 0 if present, else 1
 #   backend_delete <remote-path-or-dir>      recursive delete
 #   backend_available                        exit 0 if the backend tool/config is usable
@@ -76,9 +82,12 @@ _BACKEND_DEL_TIMEOUT="${GENESIS_BACKUP_DEL_TIMEOUT:-600}"
 # later. (A truly uninterruptible D-state mount wait survives even SIGKILL
 # until the kernel IO returns — no userland timeout can escape that; the -k
 # just bounds the SIGTERM-ignoring case.)
-_t_ctl()  { timeout -k 10 "$_BACKEND_CTL_TIMEOUT"  "$@"; }
-_t_xfer() { timeout -k 10 "$_BACKEND_XFER_TIMEOUT" "$@"; }
-_t_del()  { timeout -k 10 "$_BACKEND_DEL_TIMEOUT"  "$@"; }
+_BACKEND_TIMEOUT_OPTIONS=()
+# Keep `-k 10` first: tests/test_scripts/test_gnu_timeout.py finds kill-after
+# callers by `timeout -k`, and an expansion before it hides this file from that guard.
+_t_ctl()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_CTL_TIMEOUT"  "$@"; }
+_t_xfer() { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_XFER_TIMEOUT" "$@"; }
+_t_del()  { timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "$_BACKEND_DEL_TIMEOUT"  "$@"; }
 
 _backend_resolve() {
     local b="${GENESIS_BACKUP_TIER2_BACKEND:-}"
@@ -129,7 +138,10 @@ backend_available() {
 # ── smb backend ──────────────────────────────────────────────────────
 # _SMB_OP_TIMEOUT is dynamically scoped: put/get/delete override it per-call
 # (bash `local` in the caller is visible here); everything else gets ctl.
-_smb_run() { timeout -k 10 "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" smbclient "$_BACKEND_NAS" -A "$_BACKEND_CREDS" "$@"; }
+_smb_run() {
+    timeout -k 10 "${_BACKEND_TIMEOUT_OPTIONS[@]}" "${_SMB_OP_TIMEOUT:-$_BACKEND_CTL_TIMEOUT}" \
+        smbclient "$_BACKEND_NAS" -A "$_BACKEND_CREDS" "$@"
+}
 
 # Every smb operation is one `smbclient -c` string with the paths quoted inside
 # it, and names reach it from the backups clone (anything pushed there). A path
@@ -294,6 +306,341 @@ backend_list_strict() {
             awk '$1!="." && $1!=".." && $2 ~ /^[DAHSRN]+$/ {print $1}' <<<"$output" ;;
         *) return 1 ;;
     esac
+}
+
+# The verified writer sends generated names only. Reject SMB syntax as well as
+# absolute paths, empty components, and dot components on both backends.
+_backend_generated_path_ok() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || return 1
+    case "/$1/" in
+        */./* | */../*) return 1 ;;
+    esac
+}
+
+# smbclient -D checks the starting directory before it runs the single command.
+# At debug level zero successful mutations and downloads are silent, while the
+# client still prints its command diagnostics. Reject any such diagnostic.
+_smb_checked_command() {
+    LC_ALL=C _smb_run -d 0 -D "$1" -c "$2" 2>&1
+}
+
+_smb_silent_success() {
+    local output
+    output=$(_smb_checked_command "$1" "$2") && [ -z "$output" ]
+}
+
+_smb_missing_directory() {
+    local output="$1" name="\\${2//\//\\}"
+    local missing='NT_STATUS_(OBJECT_(NAME|PATH)_NOT_FOUND|NO_SUCH_FILE)'
+    [[ "$output" =~ ^cd\ ("$name"|"$name\\"):\ $missing$ ]]
+}
+
+_smb_missing_file() {
+    local output="$1" name="\\${2//\//\\}"
+    local missing='NT_STATUS_(OBJECT_(NAME|PATH)_NOT_FOUND|NO_SUCH_FILE)'
+    [[ "$output" =~ ^$missing\ opening\ remote\ file\ "$name"$ ||
+       "$output" =~ ^Failed\ to\ open\ "$name":\ $missing$ ]]
+}
+
+# Preserve ENOENT separately from permission and I/O failures. lstat each
+# generated component so existing links cannot redirect a local fixture.
+_local_generated_entry() {
+    [ -n "$_BACKEND_LOCAL_ROOT" ] || return 1
+    _t_ctl python3 - "$_BACKEND_LOCAL_ROOT" "$1" "$2" <<'PY'
+import os
+import stat
+import sys
+
+path, relative, kind = sys.argv[1:]
+try:
+    mode = os.stat(path).st_mode
+    if not stat.S_ISDIR(mode):
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+
+parts = relative.split("/") if relative != "." else []
+try:
+    for part in parts:
+        if not stat.S_ISDIR(mode):
+            sys.exit(1)
+        path = os.path.join(path, part)
+        mode = os.lstat(path).st_mode
+except FileNotFoundError:
+    sys.exit(3)
+except OSError:
+    sys.exit(1)
+
+if kind == "file":
+    sys.exit(0 if stat.S_ISREG(mode) else 1)
+if not stat.S_ISDIR(mode):
+    sys.exit(1)
+try:
+    with os.scandir(path) as entries:
+        sys.exit(0 if kind != "empty" or next(entries, None) is None else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+backend_probe_directory() {
+    local relative="$1" output rc=0
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        local)
+            _local_generated_entry "$relative" directory || rc=$?
+            [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ] || return 1
+            return "$rc"
+            ;;
+        smb)
+            local share="${_BACKEND_NAS//\//\\}" name="\\${relative//\//\\}"
+            while [[ "$share" == *\\ ]]; do share="${share%\\}"; done
+            output=$(_smb_checked_command "$relative" pwd) || rc=$?
+            if [ "$rc" -eq 0 ] && [[ "$output" == "Current directory is $share$name" ||
+                                     "$output" == "Current directory is $share$name\\" ]]; then
+                return 0
+            fi
+            if [ "$rc" -le 1 ] && _smb_missing_directory "$output" "$relative"; then return 3; fi
+            return 1
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+backend_mkdir_exclusive() {
+    local relative="$1" parent
+    _backend_generated_path_ok "$relative" || return 1
+    parent=$(dirname -- "$relative") || return 1
+    case "$_BACKEND" in
+        local)
+            _local_generated_entry "$parent" directory || return 1
+            _t_ctl mkdir -- "$_BACKEND_LOCAL_ROOT/$relative" 2>/dev/null || return 1
+            ;;
+        smb) _smb_silent_success "$parent" "mkdir \"${relative##*/}\"" ;;
+        *) return 1 ;;
+    esac
+}
+
+backend_verify_empty_directory() {
+    local relative="$1" output line summary=0 dots=()
+    local dot_row='^[[:blank:]]*(\.{1,2})[[:blank:]]+[AHSRN]*D[AHSRN]*[[:blank:]]+0[[:blank:]]+[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$'
+    local volume='^[[:blank:]]*[0-9]+ blocks of size [0-9]+\. [0-9]+ blocks available$'
+    local LC_ALL=C
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        local) _local_generated_entry "$relative" empty || return 1 ;;
+        smb)
+            output=$(_smb_checked_command "$relative" ls) || return 1
+            while IFS= read -r line; do
+                [[ "$line" =~ ^[[:blank:]]*$ ]] && continue
+                [ "$summary" -eq 0 ] || return 1
+                if [[ "$line" =~ $volume ]]; then
+                    summary=1
+                elif [[ "$line" =~ $dot_row ]]; then
+                    case "${BASH_REMATCH[1]}" in
+                        .) [ -z "${dots[0]:-}" ] || return 1; dots[0]=yes ;;
+                        ..) [ -z "${dots[1]:-}" ] || return 1; dots[1]=yes ;;
+                    esac
+                else
+                    return 1
+                fi
+            done <<<"$output"
+            # The volume footer is emitted only after a complete listing.
+            # Some servers omit both dot rows.
+            [ "$summary" -eq 1 ] && [ "${dots[0]:-}" = "${dots[1]:-}" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+backend_get_probe() (
+    local relative="$1" destination="$2" parent download output rc=0
+    _backend_generated_path_ok "$relative" || return 1
+    parent=$(dirname -- "$relative") || return 1
+    # A fresh destination distinguishes a real successful GET from stale bytes
+    # or a silent no-op. Leave the caller's destination alone on failure.
+    download=$(mktemp -d -p "$(dirname -- "$destination")" .backend-download.XXXXXXXXXX) || return 1
+    trap 'rm -f -- "$download/payload"; rmdir -- "$download"' EXIT
+    case "$_BACKEND" in
+        local)
+            _local_generated_entry "$relative" file || rc=$?
+            if [ "$rc" -eq 3 ]; then return 3; fi
+            [ "$rc" -eq 0 ] && _t_xfer cp -T -- "$_BACKEND_LOCAL_ROOT/$relative" "$download/payload" || return 1
+            ;;
+        smb)
+            _smb_paths_ok "$download/payload" || return 1
+            local _SMB_OP_TIMEOUT="$_BACKEND_XFER_TIMEOUT"
+            output=$(_smb_checked_command "$parent" "get \"${relative##*/}\" \"$download/payload\"") || rc=$?
+            if [ "$rc" -ne 0 ] || [ -n "$output" ]; then
+                if [ "$rc" -le 1 ] && { _smb_missing_file "$output" "$relative" ||
+                    _smb_missing_directory "$output" "$parent"; }; then return 3; fi
+                return 1
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    [ -f "$download/payload" ] && mv -fT -- "$download/payload" "$destination" || return 1
+)
+
+# Publish a local stage under a name only if that name is free. A hard link is
+# create-only on every filesystem that has one, the server deciding on NFS and
+# CIFS. Filesystems without hard links (vfat, exfat, some FUSE or CIFS shares)
+# get renameat2(RENAME_NOREPLACE): Linux local filesystems check the free name
+# under the parent directory lock; on FUSE and network mounts the guarantee is
+# the server honouring the flag, and the DR lock rules out a race on this host.
+# Never an overwriting rename.
+# Exit 0 published, 4 neither primitive is supported, 1 any other failure
+# (including an existing name). The stage may remain after a hard link.
+_local_publish_new() {
+    _t_ctl python3 - "$1" "$2" <<'PY'
+import ctypes
+import errno
+import os
+import sys
+
+stage, target = sys.argv[1:]
+UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP}
+try:
+    os.link(stage, target, follow_symlinks=False)
+    sys.exit(0)
+except FileExistsError:
+    sys.exit(1)
+except OSError:
+    # Shares report a missing link operation under different errnos (EPERM,
+    # EACCES, EIO); the no-replace rename below is safe to try after any of them.
+    pass
+try:
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+except (AttributeError, OSError):
+    sys.exit(4)
+renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+renameat2.restype = ctypes.c_int
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+if renameat2(AT_FDCWD, os.fsencode(stage), AT_FDCWD, os.fsencode(target), RENAME_NOREPLACE) == 0:
+    sys.exit(0)
+sys.exit(4 if ctypes.get_errno() in UNSUPPORTED else 1)
+PY
+}
+
+# SMB has no capability query, so ask the server: put two fresh files, rename
+# one onto the other without -f, and read both back. Only smbclient's collision
+# diagnostic with both files intact proves refusal; 4 when the server replaced
+# the target, 1 for any other outcome. The names are random and proved absent
+# first, so the cleanup deletes only what the probe wrote. A result of 1 after
+# the probe files were written says why on stderr. smbclient runs with -d 0 and
+# reads its credentials from a file, so what it prints is a status and paths.
+_smb_check_atomic_new() (
+    local relative="$1" scratch="$2" nonce work a b name output="" rename_rc=0 renamed="" probe_rc result=1
+    [ -n "$scratch" ] && _smb_paths_ok "$scratch" || return 1
+    nonce=$(LC_ALL=C od -An -N16 -tx1 /dev/urandom) || return 1
+    nonce=${nonce// /}
+    [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
+    a=".partial-$nonce-probe-a" b=".partial-$nonce-probe-b"
+    work=$(mktemp -d -p "$scratch" .backend-atomic-probe.XXXXXXXXXX) || return 1
+    trap 'rm -f -- "$work/a" "$work/b" "$work/readback"; rmdir -- "$work"' EXIT
+    printf 'create-only probe A %s\n' "$nonce" >"$work/a" &&
+        printf 'create-only probe B %s\n' "$nonce" >"$work/b" || return 1
+    for name in "$a" "$b"; do
+        probe_rc=0
+        backend_get_probe "$relative/$name" "$work/readback" || probe_rc=$?
+        [ "$probe_rc" -eq 3 ] || return 1
+    done
+    if _smb_silent_success "$relative" "put \"$work/a\" \"$a\"" &&
+        _smb_silent_success "$relative" "put \"$work/b\" \"$b\""; then
+        output=$(_smb_checked_command "$relative" "rename \"$a\" \"$b\"") || rename_rc=$?
+        renamed=yes
+        if backend_get_probe "$relative/$b" "$work/readback"; then
+            if cmp -s -- "$work/a" "$work/readback"; then
+                result=4
+            elif cmp -s -- "$work/b" "$work/readback" && [ "$rename_rc" -le 1 ] &&
+                [[ "$output" =~ ^NT_STATUS_OBJECT_NAME_COLLISION\ renaming\ files\  ]] &&
+                backend_get_probe "$relative/$a" "$work/readback" &&
+                cmp -s -- "$work/a" "$work/readback"; then
+                result=0
+            fi
+        fi
+    fi
+    if [ "$result" -eq 1 ] && [ -n "$renamed" ]; then
+        output=${output//$'\r'/}
+        output=${output//$'\n'/ | }
+        printf 'backend: smb rename probe (exit %s): %s\n' "$rename_rc" "${output:-<no rename output>}" >&2
+    elif [ "$result" -eq 1 ]; then
+        printf 'backend: smb rename probe: not reached, a probe upload to %s failed\n' "$relative" >&2
+    fi
+    for name in "$a" "$b"; do
+        # After a replacing or failed rename a probe name can be absent, so a
+        # failed delete is reported only when it is what turns 0 into 1.
+        _smb_silent_success "$relative" "del \"$name\"" || [ "$result" -ne 0 ] || {
+            printf 'backend: smb rename probe: could not confirm the deletion of %s/%s\n' "$relative" "$name" >&2
+            result=1
+        }
+    done
+    return "$result"
+)
+
+# Prove create-only publication works in <remote-dir> before a caller reserves
+# anything there: 0 it works, 4 the destination supports neither primitive,
+# 1 it could not be established. The SMB probe keeps its local files in the
+# caller-owned <scratch> directory. Neither probe leaves an entry behind.
+backend_check_atomic_new() {
+    local relative="$1" scratch="${2:-}" stage rc=0
+    _backend_generated_path_ok "$relative" || return 1
+    case "$_BACKEND" in
+        local)
+            _local_generated_entry "$relative" directory || return 1
+            stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$relative" .partial.XXXXXXXXXX) || return 1
+            _local_publish_new "$stage" "$stage.probe" || rc=$?
+            _t_ctl rm -f -- "$stage" "$stage.probe" || { [ "$rc" -ne 0 ] || rc=1; }
+            return "$rc"
+            ;;
+        smb) _smb_check_atomic_new "$relative" "$scratch" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Stage in the same directory. SMB PUT can replace files, so the caller must
+# hold the shared writer lock in the private namespace. Also require affirmative
+# absence at the randomly generated stage name before ever writing to it.
+backend_put_atomic_new() {
+    local source="$1" target="$2" scratch="$3" parent stage readback nonce rc=1 probe_rc=0
+    _backend_generated_path_ok "$target" && _t_ctl test -f "$source" || return 1
+    parent=$(dirname -- "$target") || return 1
+    case "$_BACKEND" in
+        local)
+            if _local_generated_entry "$parent" directory &&
+                stage=$(_t_ctl mktemp -p "$_BACKEND_LOCAL_ROOT/$parent" .partial.XXXXXXXXXX); then
+                if _t_xfer cp -T -- "$source" "$stage" &&
+                    _t_xfer cmp -s -- "$source" "$stage" &&
+                    _local_publish_new "$stage" "$_BACKEND_LOCAL_ROOT/$target"; then
+                    rc=0
+                fi
+                _t_ctl rm -f -- "$stage" || true
+            fi
+            ;;
+        smb)
+            [ "$source" != - ] && _smb_paths_ok "$source" "$scratch" || return 1
+            nonce=$(LC_ALL=C od -An -N16 -tx1 /dev/urandom) || nonce=""
+            nonce=${nonce// /}
+            [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || return 1
+            stage=".partial-$nonce"
+            if [ "$parent" != . ]; then stage="$parent/$stage"; fi
+            readback=$(mktemp -p "$scratch" .backend-readback.XXXXXXXXXX) || return 1
+            backend_get_probe "$stage" "$readback" || probe_rc=$?
+            if [ "$probe_rc" -eq 3 ]; then
+                if _SMB_OP_TIMEOUT="$_BACKEND_XFER_TIMEOUT" _smb_silent_success "$parent" "put \"$source\" \"${stage##*/}\"" &&
+                    backend_get_probe "$stage" "$readback" && _t_xfer cmp -s -- "$source" "$readback" &&
+                    _smb_silent_success "$parent" "rename \"${stage##*/}\" \"${target##*/}\""; then
+                    rc=0
+                else
+                    _smb_silent_success "$parent" "del \"${stage##*/}\"" || true
+                fi
+            fi
+            rm -f -- "$readback" || true
+            ;;
+    esac
+    return "$rc"
 }
 
 # Never publish a partly copied pooled object or manifest under its final name.
