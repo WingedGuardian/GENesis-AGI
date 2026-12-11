@@ -21,6 +21,9 @@ from collections import Counter
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from genesis.db.request_database import run_resource_thread
+from genesis.memory._locks import write_memory_ids
+
 if TYPE_CHECKING:
     import aiosqlite
     from qdrant_client import QdrantClient
@@ -467,8 +470,8 @@ async def _deprecate_memory(
 ) -> str | None:
     """Two-layer deprecation: Qdrant payload + SQLite metadata.
 
-    Returns None when the merge was applied. Otherwise returns the id of the
-    side SQLite had ALREADY retired, which the caller excludes for the rest of
+    Returns None when the merge was applied. Otherwise returns the ID of the
+    retired or unavailable side, which the caller excludes for the rest of
     the run and records no merge for: *memory_id* when it was retired before
     (its successor and run are kept), or *survivor_id* when the survivor is
     retired (the live *memory_id* is left untouched and stays eligible). Either
@@ -481,6 +484,7 @@ async def _deprecate_memory(
     (issue #2993 tracks the edge rewire).
     """
     from genesis.db.crud import memory as memory_crud
+    from genesis.memory.delete_tombstones import has_open_tombstone
     from genesis.qdrant.collections import update_payload
 
     # SQLite first, and only a LIVE row (``mark_dream_retired``): one SQLite
@@ -495,33 +499,49 @@ async def _deprecate_memory(
     # the edges of any memory whose ``deprecated_at`` has aged past the window,
     # and this merge copies no edges onto the survivor, so stamping it would
     # delete the retired memory's graph connections outright.
-    outcome = await memory_crud.mark_dream_retired(
-        db,
-        memory_id,
-        run_id=run_id,
-        successor_id=survivor_id,
-        timestamp=datetime.now(UTC).isoformat(),
-    )
-    await db.commit()
-    retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
-    if retired is not None:
-        # Keep that retirement's successor and run; only re-assert Qdrant's
-        # flag, which a failed earlier mirror leaves false.
+    async def retire() -> str | None:
+        if await has_open_tombstone(db, memory_id=survivor_id):
+            return survivor_id
+        if await memory_crud.get_metadata(db, survivor_id) is None:
+            # Legacy survivors may exist only in Qdrant. Verify their point
+            # under the lock, since it could have vanished during admission.
+            points = await run_resource_thread(
+                db, qdrant.retrieve,
+                collection_name=COLLECTION, ids=[survivor_id], with_payload=True, with_vectors=False,
+            )
+            if not points or (points[0].payload or {}).get("deprecated") is True:
+                return survivor_id
+        outcome = await memory_crud.mark_dream_retired(
+            db,
+            memory_id,
+            run_id=run_id,
+            successor_id=survivor_id,
+            timestamp=datetime.now(UTC).isoformat(),
+        )
+        await db.commit()
+        retired = {"already_retired": memory_id, "successor_retired": survivor_id}.get(outcome)
+        if retired is not None:
+            # Keep that retirement's successor and run; only re-assert Qdrant's
+            # flag, which a failed earlier mirror leaves false.
+            update_payload(
+                qdrant,
+                collection=COLLECTION,
+                point_id=retired,
+                payload={"deprecated": True},
+            )
+            return retired
+
         update_payload(
             qdrant,
             collection=COLLECTION,
-            point_id=retired,
-            payload={"deprecated": True},
+            point_id=memory_id,
+            payload={
+                "deprecated": True,
+                "merged_into": survivor_id,
+            },
         )
-        return retired
+        return None
 
-    update_payload(
-        qdrant,
-        collection=COLLECTION,
-        point_id=memory_id,
-        payload={
-            "deprecated": True,
-            "merged_into": survivor_id,
-        },
-    )
-    return None
+    # The callback commits its own update before mirroring it. Early exits
+    # must leave a pending transaction on the shared connection alone.
+    return await write_memory_ids(db, retire, memory_id, survivor_id, commit=False)

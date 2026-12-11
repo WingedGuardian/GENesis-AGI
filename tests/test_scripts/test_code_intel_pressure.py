@@ -277,3 +277,15 @@ def test_runtime_cpu_exception_requires_proof(tmp_path, cpu_max, location, reque
         text=True, capture_output=True, timeout=5,
     )
     assert result.returncode == expected, result.stdout + result.stderr
+
+
+def test_the_scope_lookup_kill_after_selects_gnu_timeout_inline():
+    """The sampler runs sealed, with no checkout to source gnu_timeout.sh from, so its
+    one kill-after picks GNU's `timeout` itself. The repo-wide sweep cannot see a call
+    on a variable (test_gnu_timeout.py), so this holds it."""
+    text = SAMPLER.read_text()
+    body = text[text.index("_pressure_scope_group() {"):]
+    body = body[:body.index("\n}\n")]
+    assert "[ -x /usr/bin/gnutimeout ] && t=/usr/bin/gnutimeout" in body
+    assert '"$t" --foreground --kill-after=' in body
+    assert "/usr/bin/timeout --" not in body

@@ -28,7 +28,7 @@ from datetime import UTC, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
 
-from genesis.guardian import live_drop
+from genesis.guardian import capacity_pressure, live_drop
 from genesis.guardian.alert.base import Alert, AlertSeverity
 from genesis.guardian.alert.dispatcher import AlertDispatcher
 from genesis.guardian.alert.telegram import (
@@ -1406,20 +1406,22 @@ async def _check_storage_pool_and_alert(
     """
     cfg = config.storage_pool
     if not cfg.enabled:
+        capacity_pressure.publish(config.shared_path, "disk", "unknown", {})
         return
 
     try:
         status = await measure_storage_pool(config)
     except Exception:
         logger.warning("storage-pool measurement failed", exc_info=True)
-        return
-    if not status.detected:
-        logger.debug("storage-pool not measurable: %s", status.detail)
+        capacity_pressure.publish(config.shared_path, "disk", "unknown", {})
         return
     # A report with no readable percentage carries no reading: tiering it would
     # read every axis as ``ok``, clear the held tier, and re-page the next tick.
-    if status.data_pct is None and status.metadata_pct is None and status.pool_used_pct is None:
+    if not status.detected or (
+        status.data_pct is None and status.metadata_pct is None and status.pool_used_pct is None
+    ):
         logger.debug("storage-pool has no readable percentage: %s", status.detail)
+        capacity_pressure.publish(config.shared_path, "disk", "unknown", {})
         return
 
     state_file = config.state_path / "pool_alert_state.json"
@@ -1457,6 +1459,9 @@ async def _check_storage_pool_and_alert(
     measured = worst_tier(status, cfg)
 
     now = datetime.now(UTC)
+    capacity_pressure.publish(config.shared_path, "disk", measured, {
+        "data": status.data_pct, "metadata": status.metadata_pct, "pool": status.pool_used_pct,
+    }, now=now)
     decision = decide_alert(tier, last_tier, last_alert_at, now, cfg.realert_hours)
     if not decision.should_alert:
         # One axis held at a tier must not hide another axis rising to it: a

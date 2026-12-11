@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
@@ -9,6 +10,7 @@ from qdrant_client import QdrantClient
 
 from genesis.db.crud import memory as memory_crud
 from genesis.db.crud import memory_links
+from genesis.db.request_database import run_resource_thread
 from genesis.memory.types import LinkRecord
 from genesis.qdrant.collections import search
 
@@ -66,6 +68,7 @@ class MemoryLinker:
         self._qdrant = qdrant_client
         self._db = db
         self._similarity_threshold = _validated_threshold(similarity_threshold)
+        self._auto_link_search = asyncio.Lock()
 
     async def auto_link(
         self,
@@ -81,12 +84,15 @@ class MemoryLinker:
             similarity_threshold = self._similarity_threshold
         else:
             similarity_threshold = _validated_threshold(similarity_threshold)
-        results = search(
-            self._qdrant,
-            collection=collection,
-            query_vector=vector,
-            limit=max_links + 1,
-        )
+        search_started_at = datetime.now(UTC).isoformat()
+        async with self._auto_link_search:
+            results = await run_resource_thread(
+                self._db, search, self._qdrant,
+                settle_on_cancel=True,
+                collection=collection,
+                query_vector=vector,
+                limit=max_links + 1,
+            )
 
         now = datetime.now(UTC).isoformat()
         links: list[LinkRecord] = []
@@ -105,13 +111,14 @@ class MemoryLinker:
             link_type = "extends" if score >= 0.90 else "supports"
 
             try:
-                await memory_links.create(
+                created = await memory_links.create(
                     self._db,
                     source_id=memory_id,
                     target_id=target_id,
                     link_type=link_type,
                     strength=score,
                     created_at=now,
+                    vector_search_started_at=search_started_at,
                 )
             except Exception:
                 # Duplicate PK / transient lock: one failed link must not abort
@@ -125,6 +132,8 @@ class MemoryLinker:
                 )
                 continue
 
+            if created is None:
+                continue
             links.append(
                 LinkRecord(
                     source_id=memory_id,

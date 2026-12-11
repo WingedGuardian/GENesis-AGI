@@ -110,8 +110,14 @@ _pressure_psi_avg10() {
         }' "$1" 2>/dev/null
 }
 
+# The kill-after needs GNU's `timeout`: uutils' (the system's on Ubuntu 26.04) kills
+# the direct child alone. This file also runs sealed, with no checkout beside it, so
+# it cannot source gnu_timeout.sh and picks GNU's inline, by absolute path like the rest
+# of this file (the unit lines pick it by name, #4501).
 _pressure_scope_group() {
-    /usr/bin/timeout --foreground --kill-after=.2s 1s /usr/bin/systemctl --user \
+    local t=/usr/bin/timeout
+    [ -x /usr/bin/gnutimeout ] && t=/usr/bin/gnutimeout
+    "$t" --foreground --kill-after=.2s 1s /usr/bin/systemctl --user \
         --no-ask-password show --property=ControlGroup --value "$1.scope" </dev/null 2>/dev/null
 }
 

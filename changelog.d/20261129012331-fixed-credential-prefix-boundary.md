@@ -1,0 +1,1 @@
+- Credential redaction and the outbound credential check match a vendor key at more of the boundaries where one can start in captured text, while still refusing a key that continues a longer word.

@@ -23,6 +23,12 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+#: Separates a finding key's component from its defect words
+#: (``<repo path or component>::<defect-words>``). Machine keys (inbox hashes,
+#: ``codex_private:``) never contain it.
+FINDING_KEY_SEP = "::"
+
+
 def _new_id() -> str:
     return uuid.uuid4().hex
 
@@ -160,6 +166,28 @@ async def exists_by_dedup_key(
         (dedup_key,),
     )
     return await cursor.fetchone() is not None
+
+
+async def find_by_dedup_key(
+    db: aiosqlite.Connection,
+    dedup_key: str,
+) -> dict | None:
+    """The follow-up holding *dedup_key*, in any status, or None.
+
+    Returns ``id``, ``status``, ``kind`` and ``escalated_to`` (where a tabled
+    finding promoted to an issue records the issue's URL). NULL/empty keys
+    never match. The partial unique index keeps it to one row.
+    """
+    if not dedup_key:
+        return None
+    cursor = await db.execute(
+        "SELECT id, status, kind, escalated_to FROM follow_ups WHERE dedup_key = ? LIMIT 1",
+        (dedup_key,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    return {"id": row[0], "status": row[1], "kind": row[2], "escalated_to": row[3]}
 
 
 async def get_by_id(db: aiosqlite.Connection, id: str) -> dict | None:
@@ -804,7 +832,10 @@ async def purge_completed(
 ) -> int:
     """Delete completed/failed follow-ups older than *max_age_days*.
 
-    Pinned follow-ups are always preserved regardless of age.
+    Pinned follow-ups are always preserved regardless of age, and so is a
+    tabled finding keyed ``<component>::<defect>`` (``FINDING_KEY_SEP``): its
+    key is what stops the same finding being tabled again, and it holds the
+    issue link once the finding is filed, so it must outlive the purge.
     Returns the number of records deleted.
     """
     cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
@@ -812,8 +843,9 @@ async def purge_completed(
         "DELETE FROM follow_ups "
         "WHERE status IN ('completed', 'failed') "
         "AND pinned = 0 "
+        "AND NOT (kind = 'tabled' AND dedup_key IS NOT NULL AND instr(dedup_key, ?) > 0) "
         "AND completed_at IS NOT NULL AND completed_at < ?",
-        (cutoff,),
+        (FINDING_KEY_SEP, cutoff),
     )
     await db.commit()
     return cursor.rowcount
