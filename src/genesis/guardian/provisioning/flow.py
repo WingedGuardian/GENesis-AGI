@@ -52,13 +52,22 @@ from genesis.guardian.provisioning.gate import (
     evaluate_memory_grow,
     evaluate_vzdump,
 )
-from genesis.guardian.provisioning.ledger import ProvisioningLedger
+from genesis.guardian.provisioning.ledger import LedgerUnavailable, ProvisioningLedger
 
 logger = logging.getLogger(__name__)
 
 _CONFLICT_BACKOFF_S = 5
 _CONFLICT_ALERT_THRESHOLD = 3
 _APPROVE_DENY = frozenset({"APPROVE", "DENY"})
+
+
+async def _ledger_refusal(dispatcher: AlertDispatcher, reason: str) -> dict:
+    await dispatcher.send(Alert(
+        severity=AlertSeverity.CRITICAL,
+        title="Provisioning ledger unavailable",
+        body=reason,
+    ))
+    return {"ok": False, "stage": "ledger_unavailable", "error": reason}
 
 
 @dataclass
@@ -183,10 +192,13 @@ async def execute_provisioning_action(
     """
     # 1. Fresh re-check (capacity + backup + rate cap) — no mutation on failure.
     cap = await adapter.get_capacity()
-    report = _evaluate(
-        request, cap, config, ledger.actions_in_window(action_prefix="grow_"),
-        await adapter.newest_backup_age_days(),
-    )
+    backup_age = await adapter.newest_backup_age_days()
+    try:
+        grow_count = ledger.actions_in_window(action_prefix="grow_")
+        pending = ledger.latest_unverified_disk(request.disk) if request.kind == "disk" else None
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = _evaluate(request, cap, config, grow_count, backup_age)
     if not report.passed:
         await dispatcher.send(Alert(
             severity=AlertSeverity.WARNING,
@@ -205,10 +217,10 @@ async def execute_provisioning_action(
     # (Memory grows are absolute + grow-only, so they need no such guard.)
     if request.kind == "disk":
         current = cap.disks.get(request.disk)
-        pending = ledger.latest_unverified_disk(request.disk)
         target = pending.get("target_bytes") if pending else None
-        if target and current is not None and current >= target:
-            ledger.mark_latest_disk_verified(request.disk)
+        if pending and target and current is not None and current >= target:
+            if not ledger.mark_latest_disk_verified(request.disk, expected=pending):
+                return await _ledger_refusal(dispatcher, "Could not record the prior disk grow result.")
             await dispatcher.send(Alert(
                 severity=AlertSeverity.INFO,
                 title=f"Prior disk grow already landed: {request.disk}",
@@ -221,10 +233,13 @@ async def execute_provisioning_action(
 
     # 2. Execute once + ledger (even if unverified — it may have landed).
     result = await _execute(request, adapter)
-    ledger.record_action(
+    if not ledger.record_action(
         result.action, result.requested, result.ok, result.verified,
         target_bytes=result.target_bytes,
-    )
+    ):
+        return await _ledger_refusal(
+            dispatcher, "Could not record the grow result. Check the provider before retrying.",
+        )
 
     expand_result = None
     if request.kind == "disk" and request.absorb_after and result.ok and result.verified:
@@ -297,9 +312,17 @@ async def execute_disk_limits_action(
     """
     requested = f"{disk} {request_text}"
     cap = await adapter.get_capacity()
+    try:
+        limits_count = ledger.actions_in_window(action_prefix="set_disk_limits")
+    except LedgerUnavailable as exc:
+        return {
+            **await _ledger_refusal(dispatcher, str(exc)),
+            "action": "set_disk_limits", "outcome": "refused", "disk": disk,
+            "requested": request_text,
+        }
     report = evaluate_disk_limits(
         cap, config.provisioning, disk, request_text,
-        ledger.actions_in_window(action_prefix="set_disk_limits"),
+        limits_count,
     )
     if not report.passed:
         await dispatcher.send(Alert(
@@ -328,8 +351,14 @@ async def execute_disk_limits_action(
     if result.attempted:
         marked = ledger.mark_limits_result(row_id, result.outcome)
         if not marked:
-            logger.warning("disk limits %s: ledger row %s not marked %s",
-                           requested, row_id, result.outcome)
+            return {
+                **await _ledger_refusal(
+                    dispatcher, f"Could not record the outcome of disk limits operation {row_id}.",
+                ),
+                "action": "set_disk_limits", "outcome": result.outcome, "disk": disk,
+                "requested": request_text, "ledger_marked": False,
+                "before": result.before, "after": result.after,
+            }
 
     before, after = _limits_text(result.before), _limits_text(result.after)
     if result.outcome == "applied":
@@ -397,10 +426,11 @@ async def run_provisioning_flow(
     # 1-2. Capacity + due-diligence gate — fail ⇒ refuse + alert, NEVER propose.
     cap = await adapter.get_capacity()
     backup_age = await adapter.newest_backup_age_days()
-    report = _evaluate(
-        request, cap, config,
-        ledger.actions_in_window(action_prefix="grow_"), backup_age,
-    )
+    try:
+        grow_count = ledger.actions_in_window(action_prefix="grow_")
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = _evaluate(request, cap, config, grow_count, backup_age)
 
     if not report.passed:
         body = "Due-diligence gate failed:\n" + "\n".join(report.as_lines())
@@ -522,11 +552,12 @@ async def execute_vzdump_start(
     :func:`verify_vzdump_step`, driven on the caller's cadence.
     """
     cap = await adapter.get_capacity()
-    report = evaluate_vzdump(
-        cap, config.provisioning,
-        ledger.actions_in_window(action_prefix="vzdump"),
-        in_flight_upid=_vzdump_in_flight_upid(config, ledger),
-    )
+    try:
+        backup_count = ledger.actions_in_window(action_prefix="vzdump")
+        in_flight_upid = _vzdump_in_flight_upid(config, ledger)
+    except LedgerUnavailable as exc:
+        return await _ledger_refusal(dispatcher, str(exc))
+    report = evaluate_vzdump(cap, config.provisioning, backup_count, in_flight_upid=in_flight_upid)
     if not report.passed:
         await dispatcher.send(Alert(
             severity=AlertSeverity.WARNING,
@@ -539,12 +570,16 @@ async def execute_vzdump_start(
                 "failed_checks": report.failed_names()}
 
     res = await adapter.vzdump_start()
-    if res.attempted:
-        # B1: ledger at start, even on a failed launch (conservative — the
-        # hypervisor may have begun work). A upid-less failure never latches.
-        ledger.record_action(
-            "vzdump", res.requested, ok=res.ok, verified=False, upid=res.upid,
-        )
+    # A failed launch can still have begun work. Record any attempted POST.
+    if res.attempted and not ledger.record_action(
+        "vzdump", res.requested, ok=res.ok, verified=False, upid=res.upid,
+    ):
+        return {
+            **await _ledger_refusal(
+                dispatcher, "Could not record the backup start. Check the provider before retrying.",
+            ),
+            "upid": res.upid,
+        }
     if not res.ok:
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
@@ -578,7 +613,10 @@ async def verify_vzdump_step(
     the backup itself.
     """
     if not upid:
-        entry = ledger.latest_backup()
+        try:
+            entry = ledger.latest_backup()
+        except LedgerUnavailable as exc:
+            return await _ledger_refusal(dispatcher, str(exc))
         if not entry or entry.get("verified") or not entry.get("upid"):
             return {"ok": False, "stage": "no_backup_in_flight",
                     "error": "no unverified backup with a task handle in the ledger"}
@@ -586,8 +624,15 @@ async def verify_vzdump_step(
 
     status = await adapter.vzdump_status(upid)
 
+    if status.state in ("verified", "failed") and not ledger.mark_latest_backup_verified(
+        upid, ok=status.state == "verified",
+    ):
+        return {
+            **await _ledger_refusal(dispatcher, "Could not record the backup task result."),
+            "upid": upid,
+        }
+
     if status.state == "verified":
-        ledger.mark_latest_backup_verified(upid, ok=True)
         prune_ok, prune_detail = await adapter.prune_backups()
         await dispatcher.send(Alert(
             severity=AlertSeverity.INFO,
@@ -604,7 +649,6 @@ async def verify_vzdump_step(
                 "prune_ok": prune_ok, "prune": prune_detail}
 
     if status.state == "failed":
-        ledger.mark_latest_backup_verified(upid, ok=False)
         await dispatcher.send(Alert(
             severity=AlertSeverity.CRITICAL,
             title="Backup task FAILED",

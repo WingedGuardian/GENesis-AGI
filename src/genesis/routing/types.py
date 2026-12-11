@@ -7,6 +7,27 @@ from enum import StrEnum
 from typing import Protocol
 
 
+class BeforeAttemptError(RuntimeError):
+    """A checked request could not be dispatched locally."""
+
+
+class BeforeAttemptTimeout(BeforeAttemptError):
+    """Local authorization exhausted the attempt budget before dispatch."""
+
+
+class BeforeAttemptUnavailable(BeforeAttemptError):
+    """The provider configuration has no verified authorization transport."""
+
+
+class BeforeAttemptAfterRedirect(BeforeAttemptError):
+    """A provider returned a redirect before the next request was denied."""
+
+    def __init__(self, denial: Exception, status_code: int) -> None:
+        super().__init__("Authorization stopped a redirected provider request")
+        self.denial = denial
+        self.status_code = status_code
+
+
 class ProviderState(StrEnum):
     CLOSED = "closed"
     OPEN = "open"
