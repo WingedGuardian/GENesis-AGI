@@ -2,10 +2,9 @@
 
 CONVERSATION.md and STEERING.md are never written in place: an edit is stored
 as the ``<stem>.local.md`` layer that makes the file resolve to it
-(``identity.paths.layer_for``), under the identity directory's lock, which the
-steering writer also takes. Reads return the resolved text with a version a
-save must send back, so a stale save is refused rather than dropping a rule
-captured while the editor was open.
+(``identity.paths.layer_for``), under the identity directory's lock. Reads
+return the resolved text with a version a save must send back. A stale save
+is refused, preserving edits made while the editor was open.
 
 Both functions return ``(body, status)`` for the route to send as JSON.
 """

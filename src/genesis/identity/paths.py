@@ -41,8 +41,8 @@ REPLACE_MARKER = "<!-- genesis: replace -->"
 SEPARATOR = "---"
 _LAYER_SEPARATOR = f"\n\n{SEPARATOR}\n\n"
 #: A line that could pass for file structure: a heading, an HTML comment (the
-#: replace marker is one), or a `_[` note like the resolver's own. The steering
-#: writer refuses a rule with one, so a block with one is never a captured rule.
+#: replace marker is one), or a `_[` note like the resolver's own. The learned
+#: rule validator and identity context readers use this same distinction.
 STRUCTURE_LINE = re.compile(r"^\s*(#|_\[)|<!--")
 
 
