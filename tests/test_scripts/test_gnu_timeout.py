@@ -27,7 +27,7 @@ _HELPER = _SCRIPTS / "lib" / "gnu_timeout.sh"
 # and the upstream defect covers a KILL sent as the main signal too.
 _EXPANSION = (
     r'(?:"\$\{(?:[A-Za-z_]|[0-9]|[@*])[^}"\n]*\}"'
-    r'|\$\{(?:[A-Za-z_]|[0-9]|[@*])[^}"\s]*\}'
+    r'|\$\{(?:[A-Za-z_]|[0-9]|[@*])[^}"\n]*\}'
     r'|"\$(?:[A-Za-z_]\w*|[0-9]+|[@*])"'
     r'|\$(?:[A-Za-z_]\w*|[0-9]+|[@*]))'
 )
@@ -91,6 +91,7 @@ def test_the_sweep_finds_the_known_users():
         ('timeout "$OPTS" --kill-after=10 30 cmd', True),
         ('timeout --foreground "${opts[@]}" -s KILL 30 cmd', True),
         ('timeout "${opts[@]:0: 1}" -k 1 30 true', True),
+        ('timeout ${opts[@]:0: 1} -k 1 30 true', True),
         ('timeout "$@" -k 1 30 true', True),
         ("timeout 30 sort -k 2", False),
         ('timeout "$DUR" sort -k 2', False),
