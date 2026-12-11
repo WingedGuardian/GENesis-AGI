@@ -2578,6 +2578,17 @@ async def _impl_settings_get(domain: str) -> dict:
     return result
 
 
+# Advisory only: `live` is still applied. Remove once #5525 (nightly consolidation and
+# the dashboard undo page) lands; the owner chose a warning over a refusal, 2026-12-11.
+_LEARNED_RULES_LIVE_WARNING = (
+    "learned_rules is now live: stored rules reach sessions. Consolidation and the "
+    "dashboard undo page (#5525) are not built yet, so a wrong rule stays in every "
+    "session until its row is retired by hand AND the learned files are re-rendered "
+    "(identity.learned.render_all, or a server restart). Setting mode back to shadow "
+    "stops all of them at once."
+)
+
+
 async def _impl_settings_update(
     domain: str,
     changes: dict,
@@ -2647,13 +2658,16 @@ async def _impl_settings_update(
             if dry_run:
                 # Show what the full merged config would look like
                 base = ego_base if ego_base is not None else _load_yaml(entry.config_filename)
-                return {
+                preview = {
                     "domain": domain,
                     "status": "dry_run_ok",
                     "changes_applied": changes,
                     "merged_preview": _deep_merge(base, new_local),
                     "needs_restart": entry.needs_restart,
                 }
+                if domain == "learned_rules" and changes.get("mode") == "live":
+                    preview["warning"] = _LEARNED_RULES_LIVE_WARNING
+                return preview
 
             # Capture the gate's EFFECTIVE value BEFORE the write, so the disable alert
             # fires only on a genuine true→false transition (a settings save that still
@@ -2694,6 +2708,8 @@ async def _impl_settings_update(
     }
     if entry.needs_restart:
         result["note"] = "Changes saved. Restart genesis-server for them to take effect."
+    if domain == "learned_rules" and changes.get("mode") == "live":
+        result["warning"] = _LEARNED_RULES_LIVE_WARNING
     if (
         domain == "autonomous_cli_policy"
         and changes.get("manual_approval_required") is False
