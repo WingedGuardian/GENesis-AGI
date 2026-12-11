@@ -108,7 +108,7 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
         identity_dir = identity_dir or Path(__file__).parent
         now = datetime.now(UTC)
         try:
-            text = read_identity(_NAME, identity_dir)
+            text = read_identity(_NAME, identity_dir, strict=True)
         except (OSError, UnicodeDecodeError, ValueError):
             # Unreadable says nothing about its size: neither alert nor resolve.
             # The session-start hook reports an unreadable identity file itself.

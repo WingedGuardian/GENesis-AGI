@@ -222,11 +222,13 @@ async def surplus_config():
 @_async_route
 async def update_surplus_config():
     """Update surplus config via local overlay."""
+    from genesis._config_overlay import ConfigWriteLockError
     from genesis.mcp.health.settings import (
         _atomic_yaml_write,
         _load_yaml_local,
         _load_yaml_merged,
         _local_filename,
+        _settings_write_lock,
         _validate_surplus,
     )
 
@@ -238,17 +240,22 @@ async def update_surplus_config():
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 422
 
-    # Merge into local overlay — NEVER write to the base config
-    local = _load_yaml_local("surplus.yaml")
-    # _deep_merge is PURE — discarding its return wrote the UNMERGED overlay
-    # back for months (pre-existing bug surfaced by the 2026-08-18 review).
-    local = _deep_merge(local, data)
-    _atomic_yaml_write(
-        _local_filename("surplus.yaml"), local,
-        provenance="user via dashboard surplus PUT",
-    )
+    try:
+        async with _settings_write_lock():
+            # Merge into local overlay — NEVER write to the base config
+            local = _load_yaml_local("surplus.yaml")
+            # _deep_merge is PURE — discarding its return wrote the UNMERGED overlay
+            # back for months (pre-existing bug surfaced by the 2026-08-18 review).
+            local = _deep_merge(local, data)
+            _atomic_yaml_write(
+                _local_filename("surplus.yaml"), local,
+                provenance="user via dashboard surplus PUT",
+            )
 
-    merged = _load_yaml_merged("surplus.yaml")
+            merged = _load_yaml_merged("surplus.yaml")
+    except ConfigWriteLockError:
+        logger.warning("Could not lock surplus configuration", exc_info=True)
+        return jsonify({"error": "Could not lock the local configuration directory"}), 503
     return jsonify({"ok": True, "config": merged})
 
 

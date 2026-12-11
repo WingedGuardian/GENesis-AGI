@@ -91,10 +91,25 @@ verifications cover weekly dream centrality and weekly worklist publication. The
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
+Linker and connection-pass Qdrant reads run off the event loop. The linker
+admits one search at a time per linker instance, retaining its slot through
+physical completion. Embedding recovery publishes its Qdrant point and SQLite
+status under the memory ID lock, which fresh-store supersession also takes for
+the old ID. Dream synthesis, entity retirement and rollback use the same
+locks through their SQLite and Qdrant updates. Rollback clears a removed
+synthesis's pending embedding after the vector delete succeeds. Its completed
+delete record lets delayed link searches recognize the removed synthesis.
+The late link insert checks retirement at both endpoints. An entity retirement
+that exits before its update leaves pending shared SQLite writes alone.
+The guarded hard delete uses its own SQLite transaction on file-backed stores.
+Rollback reports completed deletions and stops opening writers if cleanup fails.
+The memory locks coordinate writers within one process.
+
 **Shared-owner prerequisite (not activated):** nine thread boundaries in
 `memory/store.py`, `retrieval.py`, `intent.py` and `proactive.py` retain actual
-physical completion through their RequestDatabase unit. Legacy connections keep
-ordinary thread cancellation. The retriever forwards the facade to tag expansion;
+physical completion through their RequestDatabase unit. Legacy callers keep
+ordinary thread cancellation by default and can opt in to settlement while
+holding a lock. The retriever forwards the facade to tag expansion;
 tag scans run in independently admitted background units, with accepted-task
 completion as the single-flight release. Pressure or draining serves the stale
 query. The explicit shared factory additionally owns the builtin embedding
@@ -2893,13 +2908,17 @@ verified: 6b33f10fa 2026-12-05
   tail is deliberately unbounded (user decision 2026-07-16), watched via
   that count line.
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
-  (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
-  through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
+  (wired via perception). Its cache refreshes when the resolver's source paths
+  or file metadata change, including atomic dashboard saves. Every reader
+  resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
+  (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. Captured steering rules are
-  appended to the per-install `STEERING.local.md`, never to the tracked
-  STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
+  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  owner's own layer (dashboard editor); the triage pipeline no longer appends
+  captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
+  A damaged local layer leaves readable shipped text in force and displays a
+  recovery notice. Editors and steering writes require a successful strict read.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
   never-raises. On-demand, not a default judgment path.
@@ -3367,6 +3386,9 @@ verified: 204c69c1f 2026-11-22
   `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
   config and `/pending`, outcome applied / pending / failed / unverified /
   refused, never retried). A grep test locks each hop to its one caller.
+- The provisioning ledger serializes changes across host processes and
+  preserves unreadable history. Its failure disables capped provisioning
+  while read-only host capacity remains available to the container.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
@@ -3387,6 +3409,13 @@ verified: 204c69c1f 2026-11-22
   re-alert window (state `memory_alert_state.json`: `tier` = that peak,
   `axes`, `blind_since`). Read-only `disk-status`/`ram-status` verbs expose
   the same raw measurement to the container.
+- **Capacity reporting** publishes host storage and memory pressure to the
+  optional Guardian shared mount. Genesis combines fresh readings with
+  local alerts as context, or shows a standalone advisory when only the host
+  sees pressure. Host-only alerts do not open a Sentinel approval while the
+  outage path may own the same incident. Live provisioning remains
+  owner-approved in Genesis. Opted-in Proxmox installs retain the
+  confirmed-outage fallback.
 - **Pool RELIEF** (`pool_relief.py`) runs every tick, BEFORE `_check_cycle`
   (during an outage's diagnosis that is about hourly, since the tick is a
   oneshot). The tiers above only alert, and a thin pool once filled to 100%
@@ -4665,6 +4694,26 @@ verified: 242ea4a32 2026-11-30
   rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
   cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
   the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules capture, Genesis chat** (`cc/conversation.py`
+  `_capture_owner_turn`, `corrections.spawn_chat_capture`): each owner turn on an
+  owner-attended channel goes to the same capture as `genesis_chat`, in a
+  background task started before the Claude Code call, so a timeout or error
+  still captures. Telegram: only the owner's own messages (the first
+  `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
+  context is the Genesis message replied to (its text read from the update; the
+  voice transcript echo is not Genesis text), else the last Genesis reply, and
+  the quote check covers the 200 `telegram_messages` rows in the same thread
+  stored before the turn began (the chat lock runs each turn whole, so these are
+  the Genesis messages shown before it), each also as Telegram shows it (the
+  channel converter's output, HTML rows with tags dropped). Telegram's own
+  quote and code-block spans reach capture as Markdown quote and fence blocks,
+  so they count as pasted. Terminal: keyed by the Genesis session and a clock reading; context
+  and quote check come from the session's last 200 replies, which the loop keeps
+  in memory for its 50 most recently active terminal sessions (moved with a
+  stale-resume recovery, lost on restart). A terminal turn with no kept reply (a
+  session's first turn, or after a restart or reset) is not captured.
+  Memories name the Genesis session, no line. The triage pipeline no
+  longer writes `STEERING.local.md`; BIS still logs approach-failure corrections.
 - **Learned-rules files** (`identity/learned.py`): `render_all` writes each
   scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
   (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
@@ -5102,6 +5151,14 @@ verified: 9a95483a8e7f 2026-10-09
   `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
   re-add a module-level `import litellm` (locked by
   `tests/test_routing/test_litellm_lazy.py`).
+- **Checked provider attempts** (`Router.route_call(before_attempt=...)`): A
+  checked LiteLLM request authorizes each HTTP send, including redirects and
+  connection retries. The delegate admits verified model and adapter pairs on
+  the tested SDK version and checks the provider's HTTPS origin at dispatch.
+  An unverified model, SDK version, or dispatch setting skips that provider
+  locally. Genesis owns fallback and keeps checked prompts
+  out of the replay queue. When changing a model in `crag_grade` or `judge`, verify
+  the new pair with the recording transport test in `test_litellm_delegate.py`.
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while
@@ -5481,8 +5538,11 @@ logger or unrelated exceptions with copied text and no provenance.
   pending request per requesting process, and a grant consumed once within
   120 s for the exact host, action and label shown; `action_*` rows only.
   The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
-  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
-  turns it off.
+  per call). A successful rerun with a consumed grant returns `approved: true`
+  and the browser request `nonce`. That nonce joins `action_requested` and
+  `action_granted` via their `request` field to `action_consumed` via its
+  `nonce` field. `relay_purchase_approval.enabled` in `config/payments.yaml` turns
+  the approval flow off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite
@@ -5614,7 +5674,8 @@ logger or unrelated exceptions with copied text and no provenance.
   asyncio proxy, including joined-child work, before DB finalization/admission
   release. Ambiguous submission/canceled-before-start work retains its claim and
   fails shutdown; dependent provider closure requires positive settlement.
-  `run_resource_thread` preserves ordinary legacy thread cancellation. These are
+  `run_resource_thread` preserves ordinary legacy thread cancellation by default.
+  With `settle_on_cancel=True`, legacy workers settle before returning. These are
   internal prerequisites; the nine memory-consumer thread boundaries use them,
   and the explicit shared factory drains them before dependent provider closure.
   Lease budgets bound database
@@ -5977,7 +6038,10 @@ logger or unrelated exceptions with copied text and no provenance.
   awareness tick (`resilience/tailscale_watchdog_events.py`), never read into
   the annotation prompt.
 - **restore/**: thin CLI → `scripts/restore.sh` (counterpart of the 6h
-  encrypted `scripts/backup.sh` timer). `db/crud/peer_restore.py` resets peer
+  encrypted `scripts/backup.sh` timer). Normal restore keeps existing SQLite,
+  memory, eval, and local config overlay destinations unless forced. Verified
+  database-only recovery can replace a quarantined database.
+  `db/crud/peer_restore.py` resets peer
   permissions in staged backup restores and update's pre-migration rollback
   candidate: disabled mode, empty grants, renewed epochs; no credential reads.
   A connection-local SQLite authorizer refuses trigger/view execution and writes
@@ -6914,9 +6978,12 @@ verified: 81bbdb0a9 2026-11-08
   exhausted budget still requires approval. Head/review/ancestry checks remain.
   Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
   for the shared shell safety decisions and file guards on patch targets.
-  Native hook errors and approval-required decisions stop the tool. The
-  project loads guard code from the primary checkout and passes the native
-  tool's working directory into the shared guards.
+  Completed denials and approval-required decisions stop the tool. Individual
+  guard errors and timeouts warn while completed decisions still apply. Native
+  dispatcher failures stop the tool. The project loads guard code from the
+  primary checkout and passes the native tool's working directory into the
+  shared guards. Paired Bash events report tracked changes to the primary
+  checkout using the same advisory as Claude Code.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator

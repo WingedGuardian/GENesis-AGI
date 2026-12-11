@@ -498,7 +498,7 @@ class KnowledgeOrchestrator:
 
         import genesis.mcp.memory_mcp as memory_mod
         from genesis.db.connection import get_raw_db
-        from genesis.db.request_database import _settle
+        from genesis.db.request_database import settle_resource_task
         from genesis.env import genesis_db_path
         from genesis.knowledge.lifetime import unreferenced, writer
         from genesis.qdrant.collections import delete_point
@@ -617,9 +617,9 @@ class KnowledgeOrchestrator:
             _BACKGROUND_COMPENSATIONS.add(compensation)
             compensation.add_done_callback(_BACKGROUND_COMPENSATIONS.discard)
             try:
-                await _settle(compensation)
+                await settle_resource_task(compensation)
             except asyncio.CancelledError:
-                pass  # _settle has completed cleanup; preserve the original failure.
+                pass  # Cleanup has settled. Preserve the original failure.
             except Exception:
                 logger.warning("Compensation failed (%s)", why, exc_info=True)
 
@@ -839,7 +839,7 @@ class KnowledgeOrchestrator:
                         # through its separate connection. A cancelled rollback wait is
                         # not sufficient evidence that the writer slot has been released.
                         with contextlib.suppress(BaseException):
-                            await _settle(asyncio.ensure_future(own.rollback()))
+                            await settle_resource_task(asyncio.ensure_future(own.rollback()))
                         # Never compensate stale ids restored by rollback, or dedup hits.
                         await _finish_compensation("batch rollback")
 

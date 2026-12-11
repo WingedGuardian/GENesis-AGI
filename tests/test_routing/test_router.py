@@ -1,12 +1,18 @@
 """Tests for the Router."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from genesis.routing.circuit_breaker import CircuitBreakerRegistry
 from genesis.routing.cost_tracker import CostTracker
 from genesis.routing.degradation import DegradationTracker
+from genesis.routing.litellm_delegate import LiteLLMDelegate
 from genesis.routing.router import Router
 from genesis.routing.types import (
+    BeforeAttemptAfterRedirect,
+    BeforeAttemptUnavailable,
     CallResult,
     DegradationLevel,
     ErrorCategory,
@@ -18,6 +24,19 @@ from .conftest import MockDelegate
 @pytest.fixture
 def delegate():
     return MockDelegate()
+
+
+@pytest.fixture
+def checked_transport(sample_config, router, delegate):
+    transport = LiteLLMDelegate(sample_config)
+
+    async def call(*args, before_attempt, **kwargs):
+        await before_attempt()
+        return await delegate.call(*args, **kwargs)
+
+    transport.call = call
+    router.delegate = transport
+    return transport
 
 
 @pytest.fixture
@@ -70,6 +89,94 @@ async def test_fallback_on_failure(sample_config, breakers, cost_tracker, degrad
     assert result.provider_used == "free-2"
     assert result.fallback_used is True
     assert "free-1" in result.failed_providers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("denial", [PermissionError, BeforeAttemptUnavailable])
+async def test_before_attempt_runs_after_initial_send_and_can_stop_route(
+    router, delegate, checked_transport, status, denial,
+):
+    delegate.responses["free-1"] = CallResult(success=False, error="fixture failure", status_code=status)
+
+    async def authorize():
+        if delegate.calls:
+            raise denial("fixture revoked")
+
+    with pytest.raises(denial, match="fixture revoked"):
+        await router.route_call(
+            "test_mixed", [{"role": "user", "content": "fixture"}], before_attempt=authorize,
+        )
+    assert [call["provider"] for call in delegate.calls] == ["free-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_unchecked", [True, False])
+async def test_checked_transport_skip_never_counts_as_a_provider_attempt(router, checked_transport, all_unchecked):
+    activity = MagicMock()
+    router._activity_tracker = activity
+    call = checked_transport.call
+
+    async def skip_unchecked(provider, *args, **kwargs):
+        if all_unchecked or provider == "free-1":
+            raise BeforeAttemptUnavailable
+        return await call(provider, *args, **kwargs)
+
+    checked_transport.call = skip_unchecked
+    route = router.route_call("test_mixed", [{"role": "user", "content": "fixture"}], before_attempt=AsyncMock())
+    if all_unchecked:
+        with pytest.raises(BeforeAttemptUnavailable):
+            await route
+        activity.record.assert_not_called()
+    else:
+        result = await route
+        assert result.success and result.provider_used == "free-2" and result.attempts == 1
+        assert result.failed_providers == ("free-1",)
+        assert [call.args[0] for call in activity.record.call_args_list] == ["llm.free-2"]
+
+
+@pytest.mark.asyncio
+async def test_checked_requests_are_never_persisted_for_unchecked_replay(router, delegate, checked_transport):
+    enqueue = AsyncMock()
+    router._dead_letter = SimpleNamespace(enqueue=enqueue)
+    delegate.responses.update({
+        provider: CallResult(success=False, status_code=400)
+        for provider in ("free-1", "free-2", "paid-1")
+    })
+
+    result = await router.route_call("test_mixed", [{"role": "user", "content": "fixture"}], before_attempt=AsyncMock())
+
+    assert not result.success and result.attempts >= 1
+    assert not result.dead_lettered
+    enqueue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_checked_route_refuses_unverified_delegate_before_dispatch(router, delegate):
+    authorize = AsyncMock()
+    with pytest.raises(BeforeAttemptUnavailable):
+        await router.route_call("test_mixed", [{"role": "user", "content": "fixture"}], before_attempt=authorize)
+    assert not delegate.calls
+    authorize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_checked_route_accounts_for_redirect_before_denial(router, checked_transport):
+    router._daily_budget = MagicMock()
+    router._daily_budget.exhausted.return_value = False
+    router._daily_budget.record.return_value = False
+    enqueue = AsyncMock()
+    router._dead_letter = SimpleNamespace(enqueue=enqueue)
+    checked_transport.call = AsyncMock(side_effect=BeforeAttemptAfterRedirect(PermissionError("fixture revoked"), 307))
+
+    with pytest.raises(PermissionError, match="fixture revoked"):
+        await router.route_call("test_mixed", [{"role": "user", "content": "fixture"}], before_attempt=AsyncMock())
+
+    checked_transport.call.assert_awaited_once()
+    router._daily_budget.record.assert_called_once()
+    contacted = router._daily_budget.record.call_args.args[1]
+    assert contacted.reached_provider and contacted.status_code == 307
+    enqueue.assert_not_awaited()
 
 
 @pytest.mark.asyncio

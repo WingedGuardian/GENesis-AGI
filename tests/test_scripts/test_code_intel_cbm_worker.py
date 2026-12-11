@@ -86,7 +86,9 @@ def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant="", index_
         "import hashlib\n"
         "assert sys.argv[1:3]==['cli','--index-worker']\n"
         "assert sys.argv[sys.argv.index('--index-worker-build')+1]==hashlib.sha256(open(sys.argv[0],'rb').read()).hexdigest()\n"
-        f"assert sys.argv[sys.argv.index('index_repository')+1]=={json.dumps(expected_args)!r}\n"
+        "out=sys.argv.index('--response-out')\n"
+        "assert out==sys.argv.index('--index-worker-build')+4\n"
+        f"assert sys.argv[out-1]=={json.dumps(expected_args)!r}\n"
         "response=sys.argv[sys.argv.index('--response-out')+1]\n"
         "open(response,'w').write(json.dumps("
         + repr({"isError": error, "content": [{"type": "text", "text": "ok"}]})
