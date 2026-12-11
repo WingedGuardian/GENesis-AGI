@@ -98,20 +98,64 @@ def test_a_dispatched_session_gets_nothing(tmp_path):
     assert proc.stdout == ""
 
 
-def test_a_broken_reader_says_so_loudly_and_never_blocks(monkeypatch, capsys):
+def _run_in_process(monkeypatch, mode: str):
     import importlib.util
 
+    from genesis.learning import learned_rules_config
+
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setattr(learned_rules_config, "mode", lambda cfg=None: mode)
+    spec = importlib.util.spec_from_file_location("learned_rules_context_under_test", _SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.main()  # must not raise
+
+
+def _break_reader(monkeypatch):
     from genesis.identity import learned_read
 
     def broken(_scope):
         raise RuntimeError("broken")
 
-    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
     monkeypatch.setattr(learned_read, "learned_text", broken)
+
+
+def test_a_broken_reader_says_so_loudly_and_never_blocks(monkeypatch, capsys):
+    _break_reader(monkeypatch)
+    _run_in_process(monkeypatch, "live")
+    out = capsys.readouterr().out
+    assert "could not be read" in out and "UNKNOWN" in out
+
+
+def test_a_broken_reader_is_silent_while_the_lever_is_not_live(monkeypatch, capsys):
+    _break_reader(monkeypatch)
+    _run_in_process(monkeypatch, "shadow")
+    assert capsys.readouterr().out == ""
+
+
+def test_a_reader_that_cannot_import_is_silent_while_the_lever_is_not_live(monkeypatch, capsys):
+    # A degraded install (a missing dependency, or deploy skew): `None` in sys.modules
+    # makes the import raise ImportError.
+    monkeypatch.setitem(sys.modules, "genesis.identity.learned_read", None)
+    _run_in_process(monkeypatch, "shadow")
+    assert capsys.readouterr().out == ""
+
+
+def test_a_lever_that_cannot_import_reads_as_off(monkeypatch, capsys):
+    import importlib.util
+
+    monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
+    monkeypatch.setitem(sys.modules, "genesis.learning.learned_rules_config", None)
     spec = importlib.util.spec_from_file_location("learned_rules_context_under_test", _SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.main()  # must not raise
+    assert capsys.readouterr().out == ""
+
+
+def test_a_reader_that_cannot_import_says_so_when_live(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "genesis.identity.learned_read", None)
+    _run_in_process(monkeypatch, "live")
     out = capsys.readouterr().out
     assert "could not be read" in out and "UNKNOWN" in out
 

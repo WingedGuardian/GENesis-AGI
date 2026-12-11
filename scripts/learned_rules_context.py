@@ -56,11 +56,21 @@ def main() -> None:
     if repo_src not in sys.path:
         sys.path.insert(0, repo_src)
 
+    # The lever first, on its own: a reader that cannot import or run must not
+    # speak while the lever is not `live`. An unreadable lever reads as off.
     try:
-        from genesis.identity.learned_read import learned_text, path_for
         from genesis.learning import learned_rules_config
 
         live = learned_rules_config.mode() == "live"
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        return
+    if not live:
+        return
+
+    try:
+        from genesis.identity.learned_read import learned_text, path_for
+
         blocks, lost = [], []
         for scope, applies in _SCOPES:
             text = learned_text(scope).strip()
@@ -68,7 +78,7 @@ def main() -> None:
                 blocks.append(
                     (scope, f"[Learned rules · {scope}: {applies}]\n{text}", path_for(scope))
                 )
-            elif live and _holds_text(path_for(scope)):
+            elif _holds_text(path_for(scope)):
                 lost.append(scope)
     except Exception as exc:
         BoundedStdout(label="learned-rules").emit(
