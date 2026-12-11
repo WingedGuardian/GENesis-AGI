@@ -8,9 +8,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,33 @@ from tests.test_scripts.test_index_marker_fresh_cleanup import _historical
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF = "scripts/lib/code_intel_source.py"
+# A private PID namespace with a stacked proc mount gives this process no full
+# local PID view, so the real automatic_owner_boot refuses (correctly) and every
+# captured sweep reports "proc view unavailable". Fixtures whose owners all live
+# inside the test's own namespace may opt into the same seam that
+# test_code_intel_supervised_orphan.py patches in-process.
+PROC_VIEW_SEAM = (
+    "\n# Test fixture seam (tests/test_scripts/test_code_intel_source.py): the test\n"
+    "# runs in a private PID namespace with a stacked proc mount.\n"
+    "automatic_owner_boot = _boot\n"
+)
+
+
+def full_proc_view_unavailable() -> bool:
+    """True only for a stacked /proc whose view fails the strict check.
+
+    Any other partial view (hidepid, subset) still runs the real guard and fails loudly.
+    """
+    mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines()
+              if line.split()[4:5] == ["/proc"]]
+    if len(mounts) < 2:
+        return False
+    scope = runpy.run_path(str(ROOT / "scripts/lib/code_intel_scope.py"))
+    try:
+        scope["automatic_owner_boot"](Path("/proc"))
+    except scope["OwnerObservationUnavailable"]:
+        return True
+    return False
 PYTHON = (
     SELF,
     "scripts/lib/code_intel_busy.py",
@@ -90,7 +119,7 @@ def isolated_modules():
     sys.path[:] = path
 
 
-def case(tmp_path, monkeypatch, profile="entry", object_format="sha1"):
+def case(tmp_path, monkeypatch, profile="entry", object_format="sha1", *, proc_view_seam=False):
     # Assert inside the test call, so an absent implementation is a real RED.
     assert (ROOT / SELF).is_file(), "captured-source implementation is absent"
     root = tmp_path / "checkout with 'quotes' 雪"
@@ -99,6 +128,11 @@ def case(tmp_path, monkeypatch, profile="entry", object_format="sha1"):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ROOT / name).read_bytes())
+    if proc_view_seam and full_proc_view_unavailable():
+        scope = root / "scripts/lib/code_intel_scope.py"
+        scope.write_text(scope.read_text() + PROC_VIEW_SEAM)
+        warnings.warn("code-intel fixture: no full /proc view here; captured owner boot uses the "
+                      "proc fixture seam", stacklevel=2)
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     for args in (
         ("init", "-q", "--object-format=" + object_format),
