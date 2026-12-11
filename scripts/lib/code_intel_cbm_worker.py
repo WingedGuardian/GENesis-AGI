@@ -25,8 +25,9 @@ from types import MappingProxyType
 # v0.11.0 Linux x86_64 portable release, independently matched to release digest.
 BUILD = "ce11c141431aeadd788506c3a7e6942db8fd438dec369d0707a39ec9fd8c6510"  # pragma: allowlist secret (public executable digest, not a secret)
 RELEASES = MappingProxyType({
-    BUILD: MappingProxyType(dict(version="0.11.0", worker="v0.11.0-stock-worker")),
+    BUILD: MappingProxyType(dict(version="0.11.0", worker="v0.11.0-stock-worker", index_policy=None)),
 })
+INDEX_POLICY_MAX = MappingProxyType({"index_max_files": 10_000_000, "index_max_source_mb": 1_048_576})
 MAX_RESPONSE = 1024 * 1024
 JOB_CAP = 8 * 1024**3
 
@@ -36,6 +37,26 @@ def qualified_release(build: str):
     if not isinstance(build, str) or build not in RELEASES:
         raise ValueError("unsupported managed build; repeat acceptance before upgrading")
     return RELEASES[build]
+
+
+def worker_request(config: dict, args: argparse.Namespace) -> str:
+    release = qualified_release(config["build"])
+    if "index_policy" not in release:
+        raise ValueError("qualified record lacks a worker index policy declaration")
+    policy = release["index_policy"]
+    request = {"repo_path": config["main"], "mode": args.mode, "persistence": args.persistence == "true"}
+    if policy is not None:
+        if not isinstance(policy, MappingProxyType) or policy.keys() != INDEX_POLICY_MAX.keys():
+            raise ValueError("worker index policy requires both exact resource keys")
+        for key, maximum in INDEX_POLICY_MAX.items():
+            value = policy[key]
+            if type(value) is not str or (value != "off" and not (
+                len(value) <= len(str(maximum)) and value.isascii() and value.isdecimal()
+                and 1 <= int(value) <= maximum
+            )):
+                raise ValueError(f"worker index policy has an invalid {key}")
+        request["_cbm_index_policy"] = dict(policy)
+    return json.dumps(request)
 
 
 def verify_scope(env: dict[str, str]) -> int:
@@ -141,8 +162,9 @@ def _execute_stock_worker(path: Path, args: argparse.Namespace, cap: int, *, que
             ):
                 managed["require_enabled"](config)
                 managed["check_backend"](config)
+                request = worker_request(config, args)
                 spawn_started = True
-                return _spawn_worker(managed, config, binary, args, cap, Path(directory), resources,
+                return _spawn_worker(managed, config, binary, request, cap, Path(directory), resources,
                                      queued=queued, environment=environment)
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
             if queued is not None and queued.registration is not None and not spawn_started:
@@ -155,7 +177,7 @@ def _execute_stock_worker(path: Path, args: argparse.Namespace, cap: int, *, que
 
 
 def _spawn_worker(
-    managed: dict, config: dict, executable, args, cap: int, directory: Path, admission: ExitStack,
+    managed: dict, config: dict, executable, request: str, cap: int, directory: Path, admission: ExitStack,
     *, queued=None, environment=None,
 ) -> int:
     response = Path(directory) / "response.json"
@@ -166,13 +188,7 @@ def _spawn_worker(
         "--index-worker-build",
         config["build"],
         "index_repository",
-        json.dumps(
-            {
-                "repo_path": config["main"],
-                "mode": args.mode,
-                "persistence": args.persistence == "true",
-            }
-        ),
+        request,
         "--response-out",
         str(response),
         "--index-worker-memory-budget-bytes",

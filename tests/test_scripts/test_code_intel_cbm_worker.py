@@ -7,7 +7,7 @@ import importlib.util
 import json
 import runpy
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -76,13 +76,19 @@ def test_main_preserves_default_errors_and_propagates_private_reporter_errors(
         assert message in capsys.readouterr().err
 
 
-def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant=""):
+def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant="", index_policy=None):
     binary = tmp_path / "binary"
+    expected_args = dict(repo_path=str(tmp_path), mode="full", persistence=False)
+    if index_policy is not None:
+        expected_args["_cbm_index_policy"] = dict(index_policy)
     binary.write_text(
         "#!/usr/bin/python3\nimport json,sys\n"
         "import hashlib\n"
         "assert sys.argv[1:3]==['cli','--index-worker']\n"
         "assert sys.argv[sys.argv.index('--index-worker-build')+1]==hashlib.sha256(open(sys.argv[0],'rb').read()).hexdigest()\n"
+        "out=sys.argv.index('--response-out')\n"
+        "assert out==sys.argv.index('--index-worker-build')+4\n"
+        f"assert sys.argv[out-1]=={json.dumps(expected_args)!r}\n"
         "response=sys.argv[sys.argv.index('--response-out')+1]\n"
         "open(response,'w').write(json.dumps("
         + repr({"isError": error, "content": [{"type": "text", "text": "ok"}]})
@@ -90,7 +96,10 @@ def _fake_worker(tmp_path, monkeypatch, *, error=False, rc=0, variant=""):
     )
     binary.chmod(0o700)
     monkeypatch.setattr(worker, "BUILD", hashlib.sha256(binary.read_bytes()).hexdigest())
-    qualify_bytes(monkeypatch, worker.qualified_release, binary.read_bytes())
+    digest, = qualify_bytes(monkeypatch, worker.qualified_release, binary.read_bytes())
+    records = dict(worker.RELEASES)
+    records[digest] = MappingProxyType(dict(records[digest], index_policy=index_policy))
+    monkeypatch.setattr(worker, "RELEASES", MappingProxyType(records))
     managed = runpy.run_path(str(HELPER.parents[1] / "codebase_managed.py"))
     qualify_bytes(monkeypatch, managed["qualified_release"], binary.read_bytes())
     config = dict(
@@ -114,6 +123,34 @@ def test_verified_inode_exec_and_response_cleanup(tmp_path, monkeypatch, capsys,
     _fake_worker(tmp_path, monkeypatch)
     assert worker._execute_stock_worker(tmp_path / "settings", _args(tmp_path), 8 * 1024**3) == 0
     assert json.loads(capsys.readouterr().out)["isError"] is False
+    assert not list(tmp_path.glob("genesis-worker-*"))
+
+
+@pytest.mark.parametrize("files,source", [("off", "off"), ("1", "1048576"), ("10000000", "1")])
+def test_release_policy_reaches_executable(tmp_path, monkeypatch, files, source):
+    policy = MappingProxyType(dict(index_max_files=files, index_max_source_mb=source))
+    _fake_worker(tmp_path, monkeypatch, index_policy=policy)
+    assert worker._execute_stock_worker(tmp_path / "settings", _args(tmp_path), worker.JOB_CAP) == 0
+
+
+@pytest.mark.parametrize("policy", [
+    {"index_max_files": "1"},
+    {"index_max_files": "1", "index_max_source_mb": "1", "extra": "1"},
+    {"index_max_files": 1, "index_max_source_mb": "1"},
+    {"index_max_files": "10000001", "index_max_source_mb": "1"},
+    {"index_max_files": "1", "index_max_source_mb": "1048577"},
+    {"index_max_files": "0", "index_max_source_mb": "1"},
+    {"index_max_files": "１", "index_max_source_mb": "1"},
+])
+def test_invalid_release_policy_refuses_before_launch(tmp_path, monkeypatch, policy):
+    _fake_worker(tmp_path, monkeypatch, index_policy=MappingProxyType(policy))
+
+    def must_not_launch(*args, **kwargs):
+        pytest.fail("invalid worker policy reached spawn")
+
+    monkeypatch.setattr(worker, "_spawn_worker", must_not_launch)
+    with pytest.raises(ValueError, match="worker index policy"):
+        worker._execute_stock_worker(tmp_path / "settings", _args(tmp_path), worker.JOB_CAP)
     assert not list(tmp_path.glob("genesis-worker-*"))
 
 
