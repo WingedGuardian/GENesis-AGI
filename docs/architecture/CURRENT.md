@@ -1890,10 +1890,11 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: f62608045437 2026-11-09
+verified: 2c7b5acb 2026-12-10
 ```
 
-Verification refresh is limited to the inbox trace parent: the existing retry
+The December 10 verification covers MCP credential retry and source ownership against this base.
+The inbox trace parent was verified at `f62608045437`. The existing retry
 await has an advisory `inbox.evaluate` span linking observed child attempts by
 batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
