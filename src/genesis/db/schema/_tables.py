@@ -4,6 +4,8 @@ All tables live in a single genesis.db with WAL mode.
 Schema is derived from docs/architecture/genesis-v3-autonomous-behavior-design.md.
 """
 
+from genesis.db.credential_keys import CREDENTIAL_LOOKUP_INDEX
+
 # ─── Table DDL ────────────────────────────────────────────────────────────────
 
 TABLES = {
@@ -1008,8 +1010,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
     # (crud/knowledge.secret_ref_trigger_ddl, created in _migrations.py) refuse a
     # credential unit naming no row, and delete the row a unit stops naming;
     # sweep_orphan_secrets removes rows an interrupted upsert left unnamed.
-    # Read only through memory/reference_ops.resolve_value. Retention: one row
-    # per credential unit, retired with it. Backed up with the rest of
+    # Reference lookup reads held values for audited reveal. Recall query
+    # embedding reads a committed snapshot to prevent outbound disclosure.
+    # Retention: one row per credential unit, retired with it. Backed up with the rest of
     # genesis.db. Migration 20261105043443_reference_secrets creates the same
     # table, column and triggers on an existing database.
     "reference_secrets": """
@@ -3007,6 +3010,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_memory_meta_deprecated ON memory_metadata(deprecated)",
     "CREATE INDEX IF NOT EXISTS idx_memory_meta_superseded_by ON memory_metadata(superseded_by)",
     # knowledge_units
+    CREDENTIAL_LOOKUP_INDEX,
     "CREATE INDEX IF NOT EXISTS idx_knowledge_units_qdrant_id ON knowledge_units(qdrant_id)",
     # The secret_ref triggers and the orphan sweep look units up by secret_ref.
     "CREATE INDEX IF NOT EXISTS idx_knowledge_units_secret_ref ON knowledge_units(secret_ref) "

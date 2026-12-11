@@ -54,16 +54,24 @@ async def test_no_theme_verdict(tmp_path):
 async def test_ranked_verdict_and_entity_query(tmp_path):
     sessions, state = tmp_path / "s", tmp_path / "sa"
     _seed_theme(sessions)
+    path = tmp_path / "ambient ?#.db"
+    sqlite3.connect(path).close()
     fake = [{"memory_id": "m1", "score": 0.9, "lanes": ["vector"]}]
+
+    async def rank(**kwargs):
+        databases = await kwargs["db"].execute_fetchall("PRAGMA database_list")
+        assert next(filename for _, name, filename in databases if name == "main") == str(path)
+        return fake
+
     with patch.object(
-        worker_mod, "rank_candidates", new=AsyncMock(return_value=fake),
+        worker_mod, "rank_candidates", new=AsyncMock(side_effect=rank),
     ) as rc:
         result = await run_worker(
             SID,
             no_arbiter=True,
             sessions_root=sessions,
             state_root=state,
-            db_path=_tmp_db(tmp_path),
+            db_path=path,
             qdrant_url="http://127.0.0.1:1",
         )
     assert result["status"] == "no_arbiter"

@@ -39,6 +39,7 @@ from genesis.memory.intent import (
     expand_query,
     rank_by_intent,
 )
+from genesis.memory.query_embedding import QueryEmbeddingWithheld, embed_recall_query
 from genesis.memory.reranker import VoyageReranker
 from genesis.memory.types import RetrievalResult
 from genesis.observability.call_site_recorder import record_last_run
@@ -1369,7 +1370,7 @@ class HybridRetriever:
         embedding_available = True
         vector = None
         try:
-            vector = await self._embeddings.embed(query)
+            vector = await embed_recall_query(self._embeddings, query, db=self._db)
             # Fire the call-site heartbeat OFF the hot path (ac27b693): it's
             # best-effort telemetry, and blocking embed_ms on this write — which
             # queues behind the whole server's writes under load — is pure
@@ -1383,12 +1384,15 @@ class HybridRetriever:
                         "21b_query_embedding",
                         provider="embedding",
                         model_id="cloud-primary",
-                        response_text=f"Query embed: {query[:60]}",
+                        response_text="Query embedding completed",
                     ),
                     name="embed_last_run",
                 )
             except DatabaseScopeError:
                 logger.debug("Embedding heartbeat refused by database admission")
+        except QueryEmbeddingWithheld as exc:
+            embedding_available = False
+            logger.debug("Recall query embedding withheld: %s", exc)
         except EmbeddingUnavailableError:
             embedding_available = False
             logger.warning("Embedding unavailable, falling back to FTS5-only retrieval")

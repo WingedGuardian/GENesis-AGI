@@ -41,6 +41,7 @@ from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableErr
 from genesis.memory.graph import traverse as graph_traverse
 from genesis.memory.graph_telemetry import traversal_tally
 from genesis.memory.intent import classify_intent
+from genesis.memory.query_embedding import embed_recall_query
 from genesis.memory.types import RetrievalResult
 from genesis.qdrant import collections as qdrant_ops
 
@@ -102,7 +103,7 @@ async def _global_primer(
     # Vector search — broad, across all collections
     vector_ids: list[str] = []
     try:
-        query_vector = await embedding_provider.embed(query)
+        query_vector = await embed_recall_query(embedding_provider, query, db=db)
         for collection in source_collections:
             hits = qdrant_ops.search(
                 qdrant_client,
@@ -221,7 +222,7 @@ async def _local_drilldown(
 
     # Scoped vector search with wing filter
     try:
-        query_vector = await embedding_provider.embed(query)
+        query_vector = await embed_recall_query(embedding_provider, query, db=db)
         for collection in source_collections:
             hits = qdrant_ops.search(
                 qdrant_client,
