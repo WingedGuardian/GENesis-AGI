@@ -65,7 +65,10 @@ retaining its 30-minute cadence and 300-second per-check bound.
 Construct a server-owned `DirectSessionRequest(managed=True, notify=False,
 source_tag="agent_api", caller_context="agent_api:<receipt>")`. Only `observe`
 and `interact` profiles are supported in this mode; tool exceptions and origin
-delivery are refused. `timeout_s` must be an integer from 1 through 7200 seconds.
+delivery are refused. A managed session is also denied the owner-authority
+control tools in `_NO_PEER_TURN_CONTROL`, and `ego_decision` unless the request
+carries `owner_relay` (#5502; the list is in `agent-conversations.md`, "What a
+peer turn can reach"). `timeout_s` must be an integer from 1 through 7200 seconds.
 The normal background autonomy circuit breaker still applies. Effective
 background authority must permit observation (L1) or interaction (L3); missing
 authority fails closed. The child has external provenance and is unattended.
