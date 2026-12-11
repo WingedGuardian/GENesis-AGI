@@ -193,6 +193,36 @@ _NO_OPEN_QUESTION_AUTHORITY = [
 # unsupervised caller by guard_human_gate in the tool itself.
 _NO_EDGE_TRANSCRIPTS = ["mcp__genesis-health__edge_transcripts"]
 
+# A turn an enrolled peer's message starts (a managed agent_api session) is
+# input from another agent, not the owner. These tools change the owner's
+# campaigns, tasks, experiments, goals, reflexes, cognitive state, verification
+# record, zero-drop record or indexed documents, or start sessions of their
+# own (skill_replay_run), and none refuses a dispatched caller in its own body,
+# so a peer turn must not reach them (#5502). Owner and ego dispatches keep them.
+_NO_PEER_TURN_CONTROL = [
+    "mcp__genesis-health__campaign_create",
+    "mcp__genesis-health__campaign_update",
+    "mcp__genesis-health__campaign_resume",
+    "mcp__genesis-health__campaign_trigger",
+    "mcp__genesis-health__task_control",
+    "mcp__genesis-health__experiment_run",
+    "mcp__genesis-health__evo_run",
+    "mcp__genesis-health__reflex_signal_resolve",
+    "mcp__genesis-health__cognitive_modification_rollback",
+    "mcp__genesis-health__pr_verification_close",
+    "mcp__genesis-health__ego_goal_create",
+    "mcp__genesis-health__ego_goal_update",
+    "mcp__genesis-health__ego_goal_progress",
+    "mcp__genesis-health__ego_focus_reset",
+    "mcp__genesis-health__skill_replay_run",
+    "mcp__genesis-health__zero_drop_ack",
+    "mcp__genesis-memory__document_delete",
+]
+# Recording a ruling stays open to a peer holding owner_relay, which relays the
+# owner's own decisions (a decision talked through with Muse is recorded here);
+# a peer without that grant cannot write the owner's rulings (#5502).
+_NO_PEER_TURN_RULINGS = ["mcp__genesis-health__ego_decision"]
+
 _UNIVERSAL_DISALLOW = [
     "Bash",
     "Edit",
@@ -2153,6 +2183,15 @@ class DirectSessionRunner:
         # _UNIVERSAL_DISALLOW, so the edge transcript deny is added here whatever
         # the profile lists; the tool's own server-side refusal still backs it.
         disallowed += [t for t in _NO_EDGE_TRANSCRIPTS if t not in disallowed]
+        # Managed requests are exactly the peer turns (__post_init__ ties them to
+        # agent_api and refuses tool_exceptions, so nothing re-grants these). A
+        # contained peer never reaches here: it runs with no tools at all.
+        # request_from_payload does not carry `managed`, so any future path that
+        # parks or queues a managed run must carry it, or these denies are lost.
+        if request.managed:
+            disallowed += [t for t in _NO_PEER_TURN_CONTROL if t not in disallowed]
+            if not request.owner_relay:
+                disallowed += [t for t in _NO_PEER_TURN_RULINGS if t not in disallowed]
 
         # Give background sessions access to Genesis MCP servers. Profile
         # determines which servers (see module-level _PROFILE_TO_MCP, which

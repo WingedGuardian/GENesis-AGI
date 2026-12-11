@@ -2223,7 +2223,12 @@ the shared banner is not an assertion about all concurrent sessions.
   contexts and retries to relationship epochs, and admits at most two
   outstanding peer turns globally and per peer, without a daily submission
   quota. Same-owner turns use Genesis identity/cognition, available memory
-  enrichment and observe/interact tools. Cross-owner turns require an additional
+  enrichment and observe/interact tools, minus the owner-authority control tools
+  every managed (peer-turn) session is denied in `cc/direct_session.py`
+  (`_NO_PEER_TURN_CONTROL`: campaign, task, experiment and evolution runs, goal,
+  focus, reflex, cognitive-rollback, verification-close, zero-drop and
+  document-delete), and minus `ego_decision` unless the peer holds owner_relay
+  (#5502). Cross-owner turns require an additional
   explicit conversation_shared grant, use only public identity and mode-bound
   shared history, and select contained tools-free native execution before private
   builders. Saved receipt trust/epoch prevents reclassification from exposing old
