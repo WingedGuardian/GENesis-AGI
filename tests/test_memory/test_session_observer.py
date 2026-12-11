@@ -13,7 +13,7 @@ from genesis.memory.session_observer import (
     _format_observations_for_prompt,
     _infer_wing_from_files,
     _parse_notes,
-    _read_observations,
+    _read_lines,
     _recover_stale_processing_files,
     _restore_processing_files,
     process_pending_observations,
@@ -157,32 +157,15 @@ class TestFormatObservations:
         assert "file_path=/foo/bar.py" in text
 
 
-class TestReadObservations:
-    def test_read_valid_jsonl(self, tmp_path):
-        obs_file = tmp_path / "test.jsonl"
-        obs_file.write_text(
-            json.dumps({"tool_name": "Read", "ts": 1.0}) + "\n"
-            + json.dumps({"tool_name": "Edit", "ts": 2.0}) + "\n"
-        )
-        results = _read_observations(obs_file, limit=10)
-        assert len(results) == 2
-
-    def test_read_respects_limit(self, tmp_path):
+class TestReadLines:
+    def test_reads_every_non_empty_line_as_written(self, tmp_path):
         obs_file = tmp_path / "test.jsonl"
         lines = [json.dumps({"tool_name": f"Tool{i}", "ts": float(i)}) for i in range(20)]
-        obs_file.write_text("\n".join(lines) + "\n")
-        results = _read_observations(obs_file, limit=5)
-        assert len(results) == 5
+        obs_file.write_text("\n".join(lines) + "\n\n")
+        assert _read_lines(obs_file) == lines  # no cap: nothing is cut off
 
-    def test_read_handles_bad_json(self, tmp_path):
-        obs_file = tmp_path / "test.jsonl"
-        obs_file.write_text(
-            '{"tool_name": "Read"}\n'
-            'not json\n'
-            '{"tool_name": "Edit"}\n'
-        )
-        results = _read_observations(obs_file, limit=10)
-        assert len(results) == 2
+    def test_unreadable_file_reads_as_none(self, tmp_path):
+        assert _read_lines(tmp_path / "gone.jsonl") is None  # left alone, never settled as empty
 
 
 class TestFindObservationFiles:
@@ -441,11 +424,11 @@ class TestRecoverStaleProcessingFiles:
 
         captured = {}
 
-        def capture_read(path, limit=None):
+        def capture_read(path):
             captured["mtime"] = path.stat().st_mtime
             return []
 
-        monkeypatch.setattr(mod, "_read_observations", capture_read)
+        monkeypatch.setattr(mod, "_read_lines", capture_read)
 
         await process_pending_observations(store=AsyncMock(), router=AsyncMock())
 
@@ -471,3 +454,366 @@ class TestRecoverStaleProcessingFiles:
 
         assert original.read_text() == '{"tool": "Write"}\n{"tool": "Read"}\n'
         assert not stale.exists()
+
+
+
+# ── read position: nothing read is discarded (owner plan rev 3, 2026-12-09) ──
+
+
+def _obs(i: int, session: str = "sid-a") -> str:
+    return json.dumps(
+        {"tool_name": "Read", "key_info": {"file_path": f"/f{i}.py"}, "ts": float(i),
+         "session_id": session}
+    )
+
+
+def _session_file(root: Path, sid: str, n: int, start: int = 0) -> Path:
+    d = root / sid
+    d.mkdir()
+    f = d / "tool_observations.jsonl"
+    f.write_text("\n".join(_obs(start + i, sid) for i in range(n)) + "\n")
+    return f
+
+
+def _router(*, success=True, notes=1):
+    response = MagicMock()
+    response.success = success
+    response.error = None if success else "provider down"
+    response.content = json.dumps({"notes": [
+        {"title": f"note {k}", "type": "discovery", "narrative": "n", "files": [], "concepts": []}
+        for k in range(notes)
+    ]})
+    router = AsyncMock()
+    router.route_call.return_value = response
+    return router
+
+
+def _kept(active: Path) -> list[str]:
+    """The lines a session still has waiting: its backlog file beside the hook's."""
+    from genesis.memory.session_observer import BACKLOG_NAME
+
+    backlog = active.with_name(BACKLOG_NAME)
+    return backlog.read_text().splitlines() if backlog.exists() else []
+
+
+@pytest.fixture
+def sessions_root(tmp_path, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    monkeypatch.setattr(mod, "_sessions_dir", lambda: tmp_path)
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_lines_past_the_tick_budget_are_kept_not_deleted(sessions_root, monkeypatch):
+    import time
+
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 70)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", 5.0)
+    monkeypatch.setattr(mod, "MAX_OBS_PER_TICK", 50)
+
+    started = time.monotonic()
+    result = await process_pending_observations(store=AsyncMock(), router=_router())
+
+    # the 50 cap ends the tick at once; a loop that ignored it would spin until the 5 s budget
+    assert time.monotonic() - started < 2.0
+
+    assert result.observations_read == 70
+    assert result.observations_sent == 50
+    assert result.observations_kept == 20
+    # the 20 unsent lines are back where the hook writes, in order
+    assert _kept(f) == [_obs(i) for i in range(50, 70)]
+
+
+@pytest.mark.asyncio
+async def test_time_budget_keeps_what_was_not_sent(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 30)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", -1.0)  # out of time at once
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert result.observations_sent == 0
+    assert _kept(f) == [_obs(i) for i in range(30)]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_model_call_keeps_its_batch(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 20)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(
+        store=AsyncMock(), router=_router(success=False)
+    )
+
+    assert result.observations_sent == 0 and result.errors == 1
+    assert len(_kept(f)) == 20
+
+
+@pytest.mark.asyncio
+async def test_one_model_call_never_mixes_sessions(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    a = _session_file(sessions_root, "sid-a", 4)
+    b = _session_file(sessions_root, "sid-b", 4, start=100)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [a, b])
+    router = _router(notes=1)
+    store = AsyncMock()
+
+    await process_pending_observations(store=store, router=router)
+
+    assert router.route_call.await_count == 2
+    for call in router.route_call.await_args_list:
+        prompt = call.kwargs["messages"][0]["content"]
+        assert ("/f0.py" in prompt) != ("/f100.py" in prompt)
+    sids = [c.kwargs["source_session_id"] for c in store.store.await_args_list]
+    assert sorted(sids) == ["sid-a", "sid-b"]
+
+
+@pytest.mark.asyncio
+async def test_notes_carry_session_and_inference_provenance(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 2)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    store = AsyncMock()
+
+    await process_pending_observations(store=store, router=_router())
+
+    kw = store.store.await_args.kwargs
+    assert kw["source_session_id"] == "sid-a"
+    assert kw["assertion_provenance"] == "self_inference"
+    assert kw["memory_class"] == "fact"
+
+
+@pytest.mark.asyncio
+async def test_oldest_session_goes_first(sessions_root, monkeypatch):
+    import os
+
+    import genesis.memory.session_observer as mod
+
+    new = _session_file(sessions_root, "sid-new", 50)
+    old = _session_file(sessions_root, "sid-old", 50, start=500)
+    os.utime(old, (1_000_000, 1_000_000))
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [new, old])
+    monkeypatch.setattr(mod, "MAX_OBS_PER_TICK", 50)
+    store = AsyncMock()
+
+    await process_pending_observations(store=store, router=_router())
+
+    # only 50 fit in a tick: the older session gets them, the newer one waits intact
+    assert {c.kwargs["source_session_id"] for c in store.store.await_args_list} == {"sid-old"}
+    assert len(_kept(new)) == 50
+
+
+def test_session_id_falls_back_to_the_directory(tmp_path):
+    from genesis.memory.session_observer import _session_id
+
+    path = tmp_path / "sid-dir" / "tool_observations.jsonl.processing"
+    assert _session_id(path, ['{"tool_name": "Read"}']) == "sid-dir"
+
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_batch_keeps_failing_does_not_block_others(
+    sessions_root, monkeypatch
+):
+    import os
+
+    import genesis.memory.session_observer as mod
+
+    bad = _session_file(sessions_root, "sid-bad", 5)
+    good = _session_file(sessions_root, "sid-good", 5, start=100)
+    os.utime(bad, (1_000_000, 1_000_000))  # oldest: it leads every run
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [bad, good])
+
+    ok = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
+    down = MagicMock(success=False, error="poison batch", content="")
+
+    async def route_call(*, call_site_id, messages):
+        return down if "/f0.py" in messages[0]["content"] else ok
+
+    router = AsyncMock()
+    router.route_call.side_effect = route_call
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert result.observations_sent == 5  # the good session went through
+    assert len(_kept(bad)) == 5  # the failing batch is kept
+    assert not good.exists() and _kept(good) == []
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_keeps_progress_already_made(sessions_root, monkeypatch):
+    import asyncio
+
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 30)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    calls = 0
+    ok = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
+
+    async def route_call(*, call_site_id, messages):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise asyncio.CancelledError  # server shutdown during the second batch
+        return ok
+
+    router = AsyncMock()
+    router.route_call.side_effect = route_call
+
+    with pytest.raises(asyncio.CancelledError):
+        await process_pending_observations(store=AsyncMock(), router=router)
+
+    # the first batch of 15 is not re-sent next run; the rest is kept
+    assert _kept(f) == [_obs(i) for i in range(15, 30)]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_file_is_left_whole(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 5)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "_read_lines", lambda path: None)
+
+    await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert f.read_text().splitlines() == [_obs(i) for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_kept_lines_restored_after_newer_ones_are_sent_in_stamp_order(
+    sessions_root, monkeypatch
+):
+    import genesis.memory.session_observer as mod
+
+    d = sessions_root / "sid-a"
+    d.mkdir()
+    f = d / "tool_observations.jsonl"
+    # a newer line first (the hook wrote it after an earlier run kept older ones)
+    f.write_text(_obs(9) + "\n" + _obs(1) + "\n" + _obs(2) + "\n")
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = _router(notes=0)
+
+    await process_pending_observations(store=AsyncMock(), router=router)
+
+    prompt = router.route_call.await_args.kwargs["messages"][0]["content"]
+    assert prompt.index("/f1.py") < prompt.index("/f2.py") < prompt.index("/f9.py")
+
+
+@pytest.mark.asyncio
+async def test_a_large_backlog_is_reported(sessions_root, monkeypatch, caplog):
+    import logging
+
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 40)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "MAX_OBS_PER_TICK", 5)
+    monkeypatch.setattr(mod, "BACKLOG_WARN_LINES", 30)
+
+    with caplog.at_level(logging.WARNING):
+        await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert any("backlog: 35 lines kept" in r.getMessage() for r in caplog.records)
+
+
+
+# ── round 1 (#5489): backlog file, late appends, batch boundary ──
+
+
+@pytest.mark.asyncio
+async def test_the_backlog_never_grows_the_hooks_own_file(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 40)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "MAX_OBS_PER_TICK", 15)
+
+    await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert not f.exists()  # the hook's size gate sees only new activity
+    assert _kept(f) == [_obs(i) for i in range(15, 40)]
+
+    # the next run sends from the backlog first, then what the hook wrote since
+    f.write_text(_obs(99) + "\n")
+    router = _router(notes=0)
+    await process_pending_observations(store=AsyncMock(), router=router)
+    prompt = router.route_call.await_args_list[0].kwargs["messages"][0]["content"]
+    assert "/f15.py" in prompt and "/f99.py" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_a_hook_append_after_the_snapshot_is_kept(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    processing = f.with_suffix(".jsonl.processing")
+    real_send = mod._send_batch
+
+    async def send_then_late_append(*args, **kwargs):
+        # a hook that opened the file before the rename appends to the renamed file
+        with open(processing, "a") as late:
+            late.write(_obs(50) + "\n")
+        return await real_send(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_send_batch", send_then_late_append)
+
+    await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert not processing.exists()
+    assert _kept(f) == [_obs(50)]
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_reply_keeps_the_batch_and_the_run_goes_on(sessions_root, monkeypatch):
+    import os
+
+    import genesis.memory.session_observer as mod
+
+    bad = _session_file(sessions_root, "sid-bad", 3)
+    good = _session_file(sessions_root, "sid-good", 3, start=100)
+    os.utime(bad, (1_000_000, 1_000_000))
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [bad, good])
+
+    malformed = MagicMock(success=True, error=None, content=json.dumps({"notes": None}))
+    fine = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
+
+    async def route_call(*, call_site_id, messages):
+        return malformed if "/f0.py" in messages[0]["content"] else fine
+
+    router = AsyncMock()
+    router.route_call.side_effect = route_call
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert result.observations_sent == 3  # the good session still went through
+    assert _kept(bad) == [_obs(i, "sid-bad") for i in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_is_not_utf8_is_left_whole_and_others_go_on(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    broken = sessions_root / "sid-bad"
+    broken.mkdir()
+    raw = broken / "tool_observations.jsonl"
+    raw.write_bytes(b"\xff\xfe not utf-8\n")
+    good = _session_file(sessions_root, "sid-good", 3, start=100)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [raw, good])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(notes=0))
+
+    assert raw.read_bytes() == b"\xff\xfe not utf-8\n"  # back where the hook writes
+    assert result.observations_sent == 3

@@ -4968,13 +4968,8 @@ class AwarenessLoop:
             return
         async with self._session_observer_lock:
             try:
-                obs_result = await self._session_observer_fn()
-                if obs_result and obs_result.notes_stored > 0:
-                    logger.info(
-                        "Session observer: %d notes from %d observations",
-                        obs_result.notes_stored,
-                        obs_result.observations_read,
-                    )
+                # The observer logs its own per-run counts (read/sent/kept).
+                await self._session_observer_fn()
             except Exception:
                 logger.warning("Session observer processing failed", exc_info=True)
 

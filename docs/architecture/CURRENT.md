@@ -324,6 +324,17 @@ Easy-to-forget mechanisms:
   long prompts the top results shift (median 29% overlap with the unbounded
   ranking, measured 2026-10-08). The tag co-occurrence index also skips the
   `session_note` tag (on ~59% of rows), which otherwise widened every expansion.
+- **Session observer** (`memory/session_observer.py`, fed by the PostToolUse hook
+  `scripts/hooks/session_observer_hook.py`, one file per session under
+  `~/.genesis/sessions/<id>/`): each awareness tick sends sessions' observations,
+  oldest session first and never mixing sessions in one model call, in batches of
+  15 up to 50 per tick within a 45 s budget (call site `21_session_observer`). A
+  batch counts as sent only when its model call succeeded; every unsent line goes
+  to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
+  so the hook's 500 KB gate on its own file never counts it), and lines a hook
+  appended after the snapshot are re-read under the hook's flock. Notes are
+  stored with their `source_session_id`, `assertion_provenance=self_inference` and
+  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
