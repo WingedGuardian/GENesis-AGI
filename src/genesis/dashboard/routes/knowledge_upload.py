@@ -230,7 +230,7 @@ async def knowledge_ingest_upload():
     # raw body) and the knowledge browser excludes the partition outright — so
     # the document would be reachable through neither, which is data loss
     # wearing the shape of a successful upload.
-    if project_type == REFERENCE_PROJECT:
+    if isinstance(project_type, str) and project_type.strip().lower() == REFERENCE_PROJECT:
         return jsonify({
             "error": f"project_type '{REFERENCE_PROJECT}' is reserved for the reference store",
             "detail": "Reference entries are created through the references API, "

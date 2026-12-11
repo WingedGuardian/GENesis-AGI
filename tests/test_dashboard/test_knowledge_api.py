@@ -45,7 +45,7 @@ def _fake_rt(*, memory_store=_SENTINEL, is_bootstrapped=True, db=_SENTINEL):
     if memory_store is _SENTINEL:
         memory_store = MagicMock()  # .qdrant_client.delete is an auto-mock
     if db is _SENTINEL:
-        db = MagicMock()
+        db = SimpleNamespace(execute_fetchall=AsyncMock(return_value=[(0, "main", "")]))
     return SimpleNamespace(
         is_bootstrapped=is_bootstrapped, db=db, memory_store=memory_store
     )
@@ -63,7 +63,7 @@ def test_delete_removes_qdrant_via_memory_store_and_tombstones(
     MockRT.instance.return_value = rt
     mock_get.return_value = {"id": "u-1", "qdrant_id": "qid-1"}
     mock_delete.return_value = True
-    MockManifest.return_value.remove_unit.return_value = True
+    MockManifest.return_value.remove_unit_with_tombstones.return_value = True, []
 
     resp = client.delete("/api/genesis/knowledge/u-1")
 
@@ -78,7 +78,7 @@ def test_delete_removes_qdrant_via_memory_store_and_tombstones(
     assert kwargs["collection_name"] == "knowledge_base"
     # The RIGHT vector is deleted (the crux of the original bug).
     assert list(kwargs["points_selector"].points) == ["qid-1"]
-    MockManifest.return_value.remove_unit.assert_called_once_with("u-1")
+    MockManifest.return_value.remove_unit_with_tombstones.assert_called_once_with("u-1")
 
 
 @patch("genesis.knowledge.manifest.ManifestManager")
@@ -93,7 +93,7 @@ def test_delete_ok_when_memory_store_absent(
     MockRT.instance.return_value = _fake_rt(memory_store=None)
     mock_get.return_value = {"id": "u-1", "qdrant_id": "qid-1"}
     mock_delete.return_value = True
-    MockManifest.return_value.remove_unit.return_value = True
+    MockManifest.return_value.remove_unit_with_tombstones.return_value = True, []
 
     resp = client.delete("/api/genesis/knowledge/u-1")
 
@@ -117,7 +117,7 @@ def test_delete_404_when_unit_missing(
     resp = client.delete("/api/genesis/knowledge/missing")
 
     assert resp.status_code == 404
-    MockManifest.return_value.remove_unit.assert_not_called()
+    MockManifest.return_value.remove_unit_with_tombstones.assert_not_called()
 
 
 @patch("genesis.runtime.GenesisRuntime")

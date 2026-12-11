@@ -1890,10 +1890,11 @@ drop folder, web search/fetch, recon jobs, and the research pipeline.
 ```yaml subsystem-map
 entry: intake-research
 modules: [knowledge, inbox, research, recon, web, pipeline]
-verified: f62608045437 2026-11-09
+verified: 2c7b5acb 2026-12-10
 ```
 
-Verification refresh is limited to the inbox trace parent: the existing retry
+The December 10 verification covers MCP credential retry and source ownership against this base.
+The inbox trace parent was verified at `f62608045437`. The existing retry
 await has an advisory `inbox.evaluate` span linking observed child attempts by
 batch/row ID. Its returned state describes that await, not delivery, baseline
 completion or source acquisition. Existing execution decisions remain separate;
@@ -1907,6 +1908,18 @@ other intake evidence retains its dated basis.
   contrast the intake bypass in entry 4. A distilled batch's credential units
   go through the credential chokepoint; its other units are stored as written
   (uploaded documents are not redacted, owner ruling 2026-11-23).
+  MCP reference file, URL and batch ingestion keep a private SQLite receipt for
+  failed credential writes. A repeat of the same source, revision and options
+  replays only those units through the credential writer. Local retries check
+  file bytes and URL retries revalidate the processed source. Each credential
+  write removes its pending payload in the same transaction. The manifest
+  projects source ownership and completion without carrying pending content.
+  Deleting a source's last committed reference discards its pending generation
+  once it has no live units. SQLite retains at most one active generation per
+  source, keyed by a digest of the source identity. The read-only query CLI
+  blocks access to receipt rows, and backups follow existing retention.
+  Quality flags distinguish pending writes, unavailable retry state and
+  permanent card refusals.
   Scoped caller-file change: optional orchestrator read locations keep original
   source/directory identities in manifest/cache/tree keys; actual file extraction,
   original copies and PageIndex uploads use the read location. Omitted options

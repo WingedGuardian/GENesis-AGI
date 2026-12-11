@@ -993,6 +993,12 @@ async def knowledge_ingest_source(
     Detects source type, extracts content, distills into knowledge units,
     and stores with curated authority tier.
 
+    For a reference source with a failed credential write, repeat the same
+    source and options to retry the failed units. The result returns cumulative
+    unit IDs and counts only newly created units. A URL may be fetched again
+    to verify its revision. Check each result's quality flags for unresolved
+    credential writes and refusals.
+
     Args:
         source: File path or URL to ingest.
         project_type: Project classification (e.g., "professional", "cloud-eng").
@@ -1031,6 +1037,10 @@ async def knowledge_ingest_batch(
 ) -> dict:
     """Batch-ingest all supported files from a directory.
 
+    Repeating a reference batch with the same options can retry failed
+    credential writes for its unchanged files. Check each source's quality
+    flags for unresolved credential writes and refusals.
+
     Args:
         directory: Path to directory containing files to ingest.
         project_type: Project classification for all ingested content.
@@ -1056,6 +1066,7 @@ async def knowledge_ingest_batch(
                 "source": r.source,
                 "source_type": r.source_type,
                 "units_created": r.units_created,
+                "unit_ids": r.unit_ids,
                 "quality_flags": r.quality_flags,
                 "error": r.error,
             }
