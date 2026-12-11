@@ -102,6 +102,14 @@ not a task cancellation, owner approval, message execution or reply.
    names the rule and its `error.message` the next step: see "Refusal reasons"
    in agent-conversations.md.
 
+Genesis's own client of this contract is the peer collector, used between two
+Genesis installs owned by the same person (see "Collect from another Genesis"
+in agent-conversations.md). It differs from the list above in two places, each
+by design: its dedup row is written after the local turn is admitted, because
+the deterministic admission receipt already makes a repeat return the existing
+turn; and it does not follow the remote's task, because the reply's result is
+read and acted on by the remote's own turn.
+
 Recent native prompt/reply heads and outgoing request heads provide bounded
 logical history: newest8 events, heads up to4 KiB, overall64 KiB with omission
 markers. This is not a lossless transcript or resumed CLI process.
