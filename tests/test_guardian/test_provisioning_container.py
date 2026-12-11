@@ -54,6 +54,15 @@ def _status_ok():
     }}
 
 
+async def test_ledger_error_refuses_before_asking_for_approval():
+    remote = FakeRemote({**_status_ok(), "ledger_error": "cannot read the provisioning ledger"})
+    ask = _ask("APPROVE")
+    result = await coordinate_grow_disk(remote, ask, disk="scsi1", add_gib=32)
+    assert result["stage"] == "ledger_unavailable"
+    assert not hasattr(ask, "prompt")
+    assert remote.grow_disk_args is None
+
+
 async def test_approve_dispatches_disk_grow():
     remote = FakeRemote(_status_ok())
     ask = _ask("APPROVE")
@@ -262,6 +271,23 @@ async def test_poller_backup_failure_never_grows():
     assert res["state"] == "failed"
     assert remote.grow_disk_args is None
     assert any("NOT executed" in m for m in notify.messages)
+
+
+async def test_poller_stops_when_terminal_result_cannot_be_recorded():
+    remote = FakeChainRemote(_stale_status(), states=[
+        {"ok": False, "stage": "ledger_unavailable", "upid": "UPID:x"},
+        {"ok": True, "state": "verified"},
+    ])
+    notify = _Notify()
+
+    result = await _poll_vzdump(
+        remote, notify, upid="UPID:x", poll_interval_s=0.0, wall_s=30.0,
+        on_verified=lambda: remote.request_grow_disk("scsi1", 32),
+    )
+
+    assert result["stage"] == "ledger_unavailable"
+    assert remote.grow_disk_args is None
+    assert len(notify.messages) == 1
 
 
 async def test_poller_wall_bound_is_unverified_not_failed():

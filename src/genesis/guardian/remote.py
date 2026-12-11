@@ -309,14 +309,20 @@ class GuardianRemote:
 
     @staticmethod
     def _as_json(ok: bool, output: str, action: str) -> dict:
-        if not ok:
-            return {"ok": False, "action": action, "error": output[:300]}
         try:
-            return json.loads(output)
+            parsed = json.loads(output)
         except json.JSONDecodeError:
+            if not ok:
+                return {"ok": False, "action": action, "error": output[:300]}
             logger.warning("Guardian %s returned non-JSON: %s", action, output[:200])
             return {"ok": False, "action": action,
                     "error": "non-JSON response", "raw": output[:300]}
+        if ok:
+            return parsed
+        # Preserve the provider handle when local result persistence fails.
+        if isinstance(parsed, dict) and parsed.get("stage") == "ledger_unavailable":
+            return {**parsed, "ok": False, "action": action}
+        return {"ok": False, "action": action, "error": output[:300]}
 
     async def provision_status(self) -> dict:
         """Read-only host capacity (audit token). No approval, no mutation."""

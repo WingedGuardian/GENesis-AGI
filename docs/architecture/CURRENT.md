@@ -2913,9 +2913,9 @@ verified: 6b33f10fa 2026-12-05
   resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
   (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. Captured steering rules are
-  appended to the per-install `STEERING.local.md`, never to the tracked
-  STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
+  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  owner's own layer (dashboard editor); the triage pipeline no longer appends
+  captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
   A damaged local layer leaves readable shipped text in force and displays a
   recovery notice. Editors and steering writes require a successful strict read.
@@ -3386,6 +3386,9 @@ verified: 204c69c1f 2026-11-22
   `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
   config and `/pending`, outcome applied / pending / failed / unverified /
   refused, never retried). A grep test locks each hop to its one caller.
+- The provisioning ledger serializes changes across host processes and
+  preserves unreadable history. Its failure disables capped provisioning
+  while read-only host capacity remains available to the container.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
@@ -4691,6 +4694,26 @@ verified: 242ea4a32 2026-11-30
   rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
   cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
   the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules capture, Genesis chat** (`cc/conversation.py`
+  `_capture_owner_turn`, `corrections.spawn_chat_capture`): each owner turn on an
+  owner-attended channel goes to the same capture as `genesis_chat`, in a
+  background task started before the Claude Code call, so a timeout or error
+  still captures. Telegram: only the owner's own messages (the first
+  `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
+  context is the Genesis message replied to (its text read from the update; the
+  voice transcript echo is not Genesis text), else the last Genesis reply, and
+  the quote check covers the 200 `telegram_messages` rows in the same thread
+  stored before the turn began (the chat lock runs each turn whole, so these are
+  the Genesis messages shown before it), each also as Telegram shows it (the
+  channel converter's output, HTML rows with tags dropped). Telegram's own
+  quote and code-block spans reach capture as Markdown quote and fence blocks,
+  so they count as pasted. Terminal: keyed by the Genesis session and a clock reading; context
+  and quote check come from the session's last 200 replies, which the loop keeps
+  in memory for its 50 most recently active terminal sessions (moved with a
+  stale-resume recovery, lost on restart). A terminal turn with no kept reply (a
+  session's first turn, or after a restart or reset) is not captured.
+  Memories name the Genesis session, no line. The triage pipeline no
+  longer writes `STEERING.local.md`; BIS still logs approach-failure corrections.
 - **Learned-rules files** (`identity/learned.py`): `render_all` writes each
   scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
   (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
@@ -5128,6 +5151,14 @@ verified: 9a95483a8e7f 2026-10-09
   `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
   re-add a module-level `import litellm` (locked by
   `tests/test_routing/test_litellm_lazy.py`).
+- **Checked provider attempts** (`Router.route_call(before_attempt=...)`): A
+  checked LiteLLM request authorizes each HTTP send, including redirects and
+  connection retries. The delegate admits verified model and adapter pairs on
+  the tested SDK version and checks the provider's HTTPS origin at dispatch.
+  An unverified model, SDK version, or dispatch setting skips that provider
+  locally. Genesis owns fallback and keeps checked prompts
+  out of the replay queue. When changing a model in `crag_grade` or `judge`, verify
+  the new pair with the recording transport test in `test_litellm_delegate.py`.
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while
@@ -6831,7 +6862,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 81bbdb0a9 2026-11-08
+verified: 9665e4a35 2026-12-08
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -6902,7 +6933,10 @@ verified: 81bbdb0a9 2026-11-08
   budget. The push guard refuses a push, merge or PR create found in a payload
   rather than judging it as typed, refuses a dropped payload that names git or
   gh, and refuses a modelled launcher whose text spells a gated operation it
-  misread. A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
+  misread. It directs recognized low-level Git publishing operations to
+  `git push` in foreground and dispatched sessions, after enforcing the
+  existing subagent publication policy (#5315).
+  A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
   shell, `--config-env` aliases, the launchers listed below) are tracked on
   #4561. Proven inert
   fragments retain narrow relief; complex valid heredoc forms can still be

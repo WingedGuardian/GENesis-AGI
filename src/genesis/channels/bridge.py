@@ -94,6 +94,8 @@ def create_telegram_adapter(
         token=config["token"],
         conversation_loop=conversation_loop,
         allowed_users=config["allowed_users"],
+        # The owner is the first allowlist id as written (as payments/approval.py).
+        owner_id=(config.get("allowed_users_ordered") or (None,))[0],
         whisper_model=config["whisper_model"],
         tts_provider=tts_provider,
         config_loader=config_loader,
