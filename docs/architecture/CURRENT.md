@@ -4729,9 +4729,14 @@ verified: 242ea4a32 2026-11-30
   terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
   (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
   the global rules right after STEERING. Chat gets them in new conversations
-  only: a resumed turn carries no system prompt (`cc/conversation.py`). The session-start hook and dispatched sessions do not read
-  them yet. Do not switch the lever to `live` before consolidation and the
-  undo page land (#5525).
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). At
+  session start `scripts/learned_rules_context.py`, its own SessionStart entry
+  with its own output budget (never the steering part's room), emits the
+  global rules and then the dev rules (sessions in a Genesis checkout); it
+  prints nothing for a dispatched session, outside `live`, or when nothing is
+  rendered, and one UNKNOWN line when a live file holds text the reader refused
+  or could not read. Dispatched sessions do not read them yet. Do not switch
+  the lever to `live` before consolidation and the undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus

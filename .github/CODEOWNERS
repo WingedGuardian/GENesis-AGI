@@ -70,6 +70,7 @@
 /scripts/genesis_session_end.py     @WingedGuardian
 /scripts/genesis_stop_hook.py       @WingedGuardian
 /scripts/genesis_urgent_alerts.py   @WingedGuardian
+/scripts/learned_rules_context.py   @WingedGuardian
 /scripts/plan_bookmark_hook.py      @WingedGuardian
 /scripts/pretool_check.py           @WingedGuardian
 /scripts/proactive_memory_hook.py   @WingedGuardian
