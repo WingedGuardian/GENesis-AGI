@@ -931,9 +931,11 @@ jobs:
     needs: test
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
+    # pull-requests: read lets it read the PR body live for a Skip-added line.
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -996,7 +998,9 @@ jobs:
           python3 scripts/ci/skip_floor.py find-base --repo "$REPO" --start "$START" --out "$RUNNER_TEMP/skip-floor-base.xml" "${green[@]}"
       - name: Read the PR body for a Skip-added line
         id: body
-        if: ${{ github.event_name == 'pull_request' && steps.base.outputs.base != '' }}
+        # Read whether or not a base was found: a malformed Skip-added line is
+        # refused either way, though with no base nothing needs a valid one.
+        if: ${{ github.event_name == 'pull_request' && steps.head.outputs.junit != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1016,7 +1020,7 @@ jobs:
           BASE_SHA: ${{ steps.base.outputs.base }}
           BASE_JUNIT: ${{ steps.base.outputs.junit }}
           NO_BASE: ${{ steps.base.outputs.none }}
-          NO_BASE_API: ${{ steps.base.outputs.api }}
+          BOOTSTRAP: ${{ steps.base.outputs.bootstrap }}
           LAST: ${{ steps.window.outputs.last }}
           MODE: ${{ steps.body.outputs.mode }}
           EVENT_NAME: ${{ github.event_name }}
@@ -1026,14 +1030,6 @@ jobs:
             printf '## Skipped tests: NOT COMPARED\n\n%s.\n' "${NO_HEAD:-no report from the test job}" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [[ -z "$BASE_SHA" ]]; then
-            api=()
-            if [[ "${NO_BASE_API:-}" == "true" ]]; then api=(--base-unreadable); fi
-            exec python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --no-base "${NO_BASE:-no base report was found}" "${api[@]}"
-          fi
-          # -z: a non-ASCII path is otherwise C-quoted and matches no file.
-          git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
-          git log -z --format='%H%n%B' "$BASE_SHA..$LAST" > "$RUNNER_TEMP/skip-floor-window.txt"
           case "$MODE" in
             file) body=(--body-file "$RUNNER_TEMP/skip-floor-body.txt") ;;
             *)
@@ -1042,12 +1038,23 @@ jobs:
               if [[ "$EVENT_NAME" == "pull_request" ]]; then body=(--body-unreadable); else body=(--no-body); fi
               ;;
           esac
+          if [[ -z "$BASE_SHA" ]]; then
+            # Seeds only on find-base's positive bootstrap=true: a search that
+            # failed, warned on an API miss, or wrote nothing seeds no base.
+            boot=()
+            if [[ "${BOOTSTRAP:-}" == "true" ]]; then boot=(--bootstrap); fi
+            exec python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --no-base "${NO_BASE:-no base report was found}" "${boot[@]}" "${body[@]}"
+          fi
+          # -z: a non-ASCII path is otherwise C-quoted and matches no file.
+          git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
+          git log -z --format='%H%n%B' "$BASE_SHA..$LAST" > "$RUNNER_TEMP/skip-floor-window.txt"
           python3 scripts/ci/skip_floor.py compare "$HEAD_JUNIT" --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" "${body[@]}"
       # A later run takes this run's report as its base only when this step
-      # succeeded: the floor compared and passed, or found no base at all. A red,
-      # cancelled or API-failed floor leaves it skipped (skip_floor._unseeded).
+      # succeeded: the floor compared and passed, or find-base searched to its end
+      # and found no base at all (bootstrap=true). A red, cancelled or API-failed
+      # floor leaves it skipped (skip_floor._unseeded).
       - name: Skip floor seeds a base
-        if: ${{ steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
+        if: ${{ steps.base.outcome == 'success' && steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
         run: echo "this run's skip set may seed a later comparison"
 
   test-ubuntu-2404:

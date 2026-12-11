@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +18,20 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "ci" / "skip_floor.py"
 sys.path.insert(0, str(REPO / "scripts" / "ci"))
 import skip_floor  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_live_ci_files(monkeypatch):
+    """CI's test job sets both: a test that passes no override would otherwise
+    append a synthetic verdict to that job's real summary and outputs (and the
+    end-to-end subprocess inherits them). Tests that check them pass tmp paths."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+
+
+def test_no_test_here_writes_the_live_ci_summary_or_outputs():
+    """Review round 3: argparse reads both defaults from the environment."""
+    assert "GITHUB_STEP_SUMMARY" not in os.environ and "GITHUB_OUTPUT" not in os.environ
 
 
 def _junit(tmp_path: Path, name: str, cases: list[tuple[str, str, str | None]]) -> Path:
@@ -376,10 +391,19 @@ class _FakeGh:
                 {"id": 1000 + i, "name": "junit-test-report", "expired": run.get("expired", False)}
             ]
             if _ledger(run) is not None:
-                arts.append({"id": 2000 + i, "name": "rerun-ledger-1"})
+                arts.append(
+                    {
+                        "id": 2000 + i,
+                        "name": "rerun-ledger-1",
+                        "expired": run.get("ledger_expired", False),
+                    }
+                )
             return json.dumps({"artifacts": arts}).encode()
         art = int(path.split("/artifacts/")[1].split("/")[0])
         run = self.runs[art % 1000]
+        if art >= 2000 and run.get("ledger_expired"):
+            return None  # GitHub answers 410 Gone for an expired artifact's zip
+
         if not path.endswith("/zip"):
             return json.dumps(
                 {
@@ -697,7 +721,9 @@ def test_the_floor_is_its_own_job_after_test_with_actions_read():
     assert job["needs"] == "test"
     assert job["if"].startswith("${{ !cancelled() &&")
     assert "always()" not in job["if"]
-    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    # pull-requests: read, or the live PR-body read fails and a valid Skip-added
+    # line is refused as an unreadable body (review round 3).
+    assert job["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     names = [s.get("name") for s in job["steps"]]
     assert names[1:] == [
         "Resolve the window",
@@ -989,24 +1015,31 @@ def test_only_a_run_created_before_this_one_can_be_its_314_base(chain, tmp_path,
     assert "not created before this run" in capsys.readouterr().out
 
 
-def test_an_api_miss_is_flagged_so_the_floor_seeds_nothing(chain, tmp_path, monkeypatch):
+def test_only_a_completed_search_says_bootstrap(chain, tmp_path, monkeypatch):
+    """Review round 3: seeding needs a positive signal, so an API miss writes no
+    bootstrap output, and only a search that ran to its end writes one."""
     out = tmp_path / "gh-output"
     monkeypatch.setattr(skip_floor, "_gh", lambda args: None)
     argv = ["find-base", "--repo", "o/r", "--start", chain[3], "--out", str(tmp_path / "b.xml")]
     assert skip_floor.main([*argv, "--github-output", str(out)]) == 0
-    assert "api=true" in out.read_text()
+    assert "none=" in out.read_text() and "bootstrap=" not in out.read_text()
     monkeypatch.setattr(skip_floor, "_gh", _FakeGh([]))
     out.write_text("")
     assert skip_floor.main([*argv, "--github-output", str(out)]) == 0
-    assert "none=" in out.read_text() and "api=" not in out.read_text()
+    assert "none=" in out.read_text() and "bootstrap=true\n" in out.read_text()
+    monkeypatch.setattr(skip_floor, "_gh", _FakeGh([{"sha": chain[3], "test": "success"}]))
+    out.write_text("")
+    assert skip_floor.main([*argv, "--github-output", str(out)]) == 0
+    assert "bootstrap=" not in out.read_text()
 
 
 @pytest.mark.parametrize(
     "extra, seeds",
-    [((), True), (("--base-unreadable",), False)],
+    [((), False), (("--bootstrap",), True)],
 )
-def test_no_base_seeds_only_when_none_exists(tmp_path, extra, seeds):
-    """No base anywhere is the bootstrap; an API failure is not."""
+def test_no_base_seeds_only_on_the_bootstrap_signal(tmp_path, extra, seeds):
+    """No base anywhere is the bootstrap, said by find-base; a missing, empty or
+    garbled search result (a failed step, an API miss) seeds nothing."""
     head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
     out = tmp_path / "gh-output"
     rc = _compare(str(head), "--no-base", "none found", *extra, "--github-output", str(out))
@@ -1074,9 +1107,12 @@ def test_the_seed_step_follows_each_floor_and_the_report_id_is_wired():
     seed = floor["steps"][-1]
     assert "steps.floor.outputs.seeds == 'true'" in seed["if"]
     assert "steps.floor.outcome == 'success'" in seed["if"]
+    assert "steps.base.outcome == 'success'" in seed["if"]
     floor_run = floor["steps"][-2]
-    assert floor_run["id"] == "floor" and "--base-unreadable" in floor_run["run"]
-    assert floor_run["env"]["NO_BASE_API"] == "${{ steps.base.outputs.api }}"
+    assert floor_run["id"] == "floor" and "--bootstrap" in floor_run["run"]
+    assert "--base-unreadable" not in floor_run["run"]
+    assert floor_run["env"]["BOOTSTRAP"] == "${{ steps.base.outputs.bootstrap }}"
+    assert "if" not in floor_run, "the default success(): a failed base search skips it"
     test = _jobs("ci.yml")["test"]
     assert test["outputs"]["report_artifact"] == "${{ steps.report.outputs.artifact-id }}"
     assert any(
@@ -1091,6 +1127,13 @@ def test_the_seed_step_follows_each_floor_and_the_report_id_is_wired():
     assert names.index("Skip floor") + 1 == names.index(skip_floor.SEED_STEP)
     seed = job["steps"][names.index(skip_floor.SEED_STEP)]
     assert seed["if"].startswith("${{ !cancelled() &&") and "outputs.seeds" in seed["if"]
+    # Review round 3: a failed search wrote no outputs, and an empty base read as
+    # "no base anywhere", which seeded. The floor and the seed need its success.
+    weekly_floor = job["steps"][names.index("Skip floor")]
+    assert "steps.skip_base.outcome == 'success'" in weekly_floor["if"]
+    assert "steps.skip_base.outcome == 'success'" in seed["if"]
+    assert weekly_floor["env"]["BOOTSTRAP"] == "${{ steps.skip_base.outputs.bootstrap }}"
+    assert "--bootstrap" in weekly_floor["run"] and "--base-unreadable" not in weekly_floor["run"]
 
 
 # ── review round 1 (again): the base search is bounded by report retention ───
@@ -1405,3 +1448,183 @@ def test_a_page_short_of_its_stated_total_is_unreadable():
     data = {"total_count": 5, "jobs": [{"name": "x"}] * 3}
     with pytest.raises(skip_floor._Unreadable):
         skip_floor._jobs("o/r", 1, lambda args: json.dumps(data).encode())
+
+
+# ── review round 3: malformed answers, expired ledgers, own report, body ─────
+
+
+def _malformed(fake, part: str, bad):
+    """``fake`` with one answer's list replaced: ``bad`` None drops the key."""
+
+    def gh(args):
+        raw = fake(args)
+        path = args[1]
+        hit = {
+            "workflow_runs": "/actions/workflows/" in path,
+            "jobs": "/jobs?" in path,
+            "artifacts": "/artifacts?" in path,
+            "steps": "/jobs?" in path,
+        }[part]
+        if not hit:
+            return raw
+        data = json.loads(raw)
+        if part == "steps":
+            target, key = data["jobs"][0], "steps"
+        else:
+            target, key = data, part
+        if bad is None:
+            del target[key]
+        else:
+            target[key] = bad
+        return json.dumps(data).encode()
+
+    return gh
+
+
+@pytest.mark.parametrize("part", ["workflow_runs", "jobs", "artifacts", "steps"])
+@pytest.mark.parametrize("bad", [None, {"x": 1}, ["not an object"]])
+def test_a_malformed_api_answer_is_an_api_miss_never_no_base(chain, tmp_path, part, bad):
+    """A 200 without the list, or with another shape, read as an empty list:
+    "no base", which seeds. It is an API miss, which seeds nothing."""
+    fake = _FakeGh([{"sha": chain[3], "test": "success"}])
+    got = skip_floor.find_base("o/r", chain[3], tmp_path / "b.xml", gh=_malformed(fake, part, bad))
+    assert isinstance(got, skip_floor.ApiMiss), got
+    weekly = _FakeGh([{"sha": chain[1], "step": "success"}], job="test-python-314")
+    got = skip_floor.find_previous(
+        "o/r",
+        "test-python-314.yml",
+        0,
+        "HEAD",
+        tmp_path / "b.xml",
+        gh=_malformed(weekly, part, bad),
+        job="test-python-314",
+        step="Run tests",
+    )
+    assert isinstance(got, skip_floor.ApiMiss), got
+
+
+def test_an_explicit_empty_listing_is_still_no_base(chain, tmp_path):
+    got = _find(chain, tmp_path, [])
+    assert isinstance(got, str) and not isinstance(got, skip_floor.ApiMiss)
+
+
+def test_an_expired_ledger_passes_the_run_over_and_the_search_goes_on(chain, tmp_path, capsys):
+    """Its zip cannot be downloaded: reading it aborted the whole search as an
+    API miss, so after the last good report expired nothing ever seeded."""
+    s = chain
+    runs = [
+        {"sha": s[3], "test": "success", "floor": "success", "ledger_expired": True},
+        {"sha": s[2], "test": "success", "floor": "success"},
+    ]
+    got = skip_floor.find_base("o/r", s[3], tmp_path / "b.xml", gh=_FakeGh(runs), green_floor=True)
+    assert got[0] == s[2]
+    assert "no retry ledger" in capsys.readouterr().out
+    got = _previous(
+        chain,
+        tmp_path,
+        [
+            {"sha": s[2], "step": "failure", "floor_step": "success", "ledger_expired": True},
+            {"sha": s[1], "step": "failure", "floor_step": "success"},
+        ],
+    )
+    assert got[0] == s[1]
+
+
+_COLLECTION_ERROR = (
+    "<testsuites><testsuite>"
+    "<testcase classname='tests.test_a' name='t'><skipped/></testcase>"
+    "<testcase classname='' name='tests.test_b'><error message='collection failure'/></testcase>"
+    "</testsuite></testsuites>"
+)
+
+
+@pytest.mark.parametrize("with_base", [True, False])
+def test_this_run_s_partial_report_is_refused_and_seeds_nothing(tmp_path, with_base, capsys):
+    """Only the run's own report is refused outright: a collection error leaves a
+    partial skip set, whose missing skips read as removals and which would seed."""
+    root = _tree(tmp_path, "tests/test_a.py", "tests/test_b.py")
+    head = tmp_path / "head.xml"
+    head.write_text(_COLLECTION_ERROR)
+    out = tmp_path / "gh-output"
+    if with_base:
+        base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "skip")])
+        more = ["--base", str(base), "--changed", str(_changed(tmp_path)), "--root", str(root)]
+    else:
+        more = ["--no-base", "none found", "--bootstrap"]
+    rc = _compare(str(head), *more, "--no-body", "--github-output", str(out))
+    assert rc == 2
+    assert "this run's report records 1 collection error(s)" in capsys.readouterr().out
+    assert not out.exists() or "seeds=" not in out.read_text()
+
+
+def test_a_report_with_an_ordinary_test_error_is_still_compared(tmp_path):
+    root = _tree(tmp_path, "tests/test_a.py")
+    head = tmp_path / "head.xml"
+    head.write_text(
+        "<testsuites><testsuite>"
+        "<testcase classname='tests.test_a' name='t'><error message='boom'/></testcase>"
+        "</testsuite></testsuites>"
+    )
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    args = ["--base", str(base), "--changed", str(_changed(tmp_path)), "--root", str(root)]
+    assert _compare(str(head), *args, "--no-body") == 0
+
+
+@pytest.mark.parametrize("line", ["Skip-added:", "Skip-added:   ", "- Skip-added:"])
+def test_a_blank_skip_added_line_is_refused_like_a_typo(tmp_path, pair, line, capsys):
+    assert skip_floor.skip_added_lines(f"{line}\n") == [""]
+    assert skip_floor.parse_escape("") is None
+    assert _body_compare(tmp_path, pair, f"Summary\n\n{line}\n") == 2
+    assert "names no test file or skipped id" in capsys.readouterr().out
+
+
+def test_a_blank_window_line_is_ignored_with_a_notice(tmp_path, pair, capsys):
+    window = _window(tmp_path, ("e" * 40, "x (#6)\n\nSkip-added:\n"))
+    assert _compare_window(tmp_path, pair, window, "--no-body") == 1
+    assert f"::notice::SKIP-FLOOR: ignored a Skip-added line in commit {'e' * 12}" in (
+        capsys.readouterr().out
+    )
+
+
+def _no_base_body(tmp_path, text, *extra):
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
+    root = _tree(tmp_path, "tests/test_a.py")
+    out = tmp_path / "gh-output"
+    argv = [str(head), "--no-base", "none found", "--bootstrap", "--root", str(root)]
+    if text is None:
+        argv.append("--body-unreadable")
+    else:
+        body = tmp_path / "body.txt"
+        body.write_text(text)
+        argv += ["--body-file", str(body)]
+    rc = _compare(*argv, *extra, "--github-output", str(out))
+    return rc, out.read_text() if out.exists() else ""
+
+
+@pytest.mark.parametrize(
+    "text, rc, seeds",
+    [
+        ("Skip-added: tests/typo.py: deliberate\n", 2, False),
+        ("Skip-added:\n", 2, False),
+        ("Skip-added: tests/test_a.py: deliberate\n", 0, True),
+        ("No skip lines here.\n", 0, True),
+        (None, 0, True),  # unreadable: nothing needs a line with no base
+    ],
+)
+def test_a_body_line_is_held_to_the_rule_with_no_base_too(tmp_path, text, rc, seeds):
+    got, out = _no_base_body(tmp_path, text)
+    assert got == rc
+    assert ("seeds=true" in out) is seeds
+
+
+def test_a_pr_run_reads_its_body_and_passes_it_with_no_base_too():
+    """The body step no longer waits for a base, and the no-base call gets it."""
+    floor = _jobs("ci.yml")["skip-floor"]
+    steps = {s.get("name"): s for s in floor["steps"]}
+    body_if = steps["Read the PR body for a Skip-added line"]["if"]
+    assert "steps.base.outputs.base" not in body_if
+    assert "steps.head.outputs.junit != ''" in body_if
+    run = steps["Skip floor"]["run"]
+    no_base_call = next(line for line in run.splitlines() if "--no-base" in line)
+    assert '"${body[@]}"' in no_base_call
+    assert run.index('case "$MODE" in') < run.index("--no-base")

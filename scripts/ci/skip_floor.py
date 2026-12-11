@@ -43,8 +43,11 @@ what skipped) and whose head is an ancestor of this one; the weekly 3.14 run use
 it. Finding no base, or failing to read GitHub's API, is a warning and a pass, said
 in the summary: the skip axis was not compared (owner ruling, 2026-12-06). Only
 "no qualified base in reach" seeds the next base (the bootstrap: every report in
-reach expired, or every run there was disqualified); an API failure or a search
-cut short by its page cap does not.
+reach expired, or every run there was disqualified), and only on a positive
+signal: ``find-base`` writes ``bootstrap=true`` when its search ran to the end,
+and ``compare --no-base`` seeds only with ``--bootstrap``. An API failure, a
+malformed API answer, a search cut short by its page cap, or a search step that
+failed or wrote nothing does not.
 
 IDS. ``classname::name``, or ``name`` alone for a collection skip, whose classname
 is empty and whose name is the dotted module. The file is the dotted path with
@@ -53,8 +56,10 @@ trailing parts stripped until ``x/y.py`` exists. MEASURED 2026-11-25 on main run
 retried test appears twice in junit; the LAST element decides.
 
 EXITS. 0 ok (an accepted ``Skip-added`` included) / 1 unexplained new skip /
-2 refused (an unreadable report, or an unexplained skip whose PR body could not be
-read). Stdlib only, so the bare ``python3`` the workflow runs needs nothing.
+2 refused (an unreadable report, this run's report recording a collection or
+internal error, a malformed PR-body ``Skip-added`` line, base or no base, or an
+unexplained skip whose PR body could not be read). Stdlib only, so the bare
+``python3`` the workflow runs needs nothing.
 """
 
 from __future__ import annotations
@@ -76,8 +81,9 @@ from collected_floor import _readable_body, _Summary, read_changed, under_change
 
 TAG = "SKIP-FLOOR"
 OK, FAIL, REFUSED = 0, 1, 2
-# A leading list marker is allowed: PR bodies are often written as bullets.
-_SKIP_ADDED_RE = re.compile(r"^\s*(?:[-*+]\s+)?skip-added\s*:\s*(\S.*)$", re.IGNORECASE)
+# A leading list marker is allowed: PR bodies are often written as bullets. An
+# empty payload still matches: a blank line is malformed, refused like a typo.
+_SKIP_ADDED_RE = re.compile(r"^\s*(?:[-*+]\s+)?skip-added\s*:(.*)$", re.IGNORECASE)
 #: ci.yml keeps `junit-test-report` for 14 days. The base search reaches back
 #: that far (plus a day), so "no base" means every report really expired.
 REPORT_RETENTION_DAYS = 14
@@ -239,9 +245,25 @@ def _read(gh, path: str, what: str) -> dict:
     return data
 
 
+def _dicts(data: dict, key: str, what: str) -> list[dict]:
+    """``data[key]`` as a list of objects. A missing key or another shape is a
+    malformed answer, so it reads as an API miss (seeds nothing), never as an
+    empty list, which would read as "no base" and seed."""
+    items = data.get(key)
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise _Unreadable(f"could not read {what}: no {key} list")
+    return items
+
+
 def _ledger_missing(repo: str, artifacts: list[dict], gh) -> int | None | str:
-    """The newest retry ledger's ``missing``; None when the run has no ledger."""
-    ledgers = [a for a in artifacts if str(a.get("name", "")).startswith("rerun-ledger")]
+    """The newest unexpired retry ledger's ``missing``; None when the run has
+    none. An expired ledger cannot be downloaded, so reading it would abort the
+    whole search; without one, a run with a floor is passed over (``_take``)."""
+    ledgers = [
+        a
+        for a in artifacts
+        if str(a.get("name", "")).startswith("rerun-ledger") and not a.get("expired")
+    ]
     if not ledgers:
         return None
     newest = max(ledgers, key=lambda a: a.get("id", 0))
@@ -279,7 +301,7 @@ def _download_report(repo: str, artifacts: list[dict], out: Path, gh) -> str | N
 def _whole_page(data: dict, key: str, what: str) -> list[dict]:
     """``data[key]`` when it is the whole list. A page that may hide the rest
     would read a missing ledger, job or step as "before the feature"."""
-    items = data.get(key, [])
+    items = _dicts(data, key, what)
     total = data.get("total_count", len(items))
     if not isinstance(total, int) or total > len(items) or len(items) >= 100:
         raise _Unreadable(f"{what}: more than one page")
@@ -402,7 +424,12 @@ def _has_floor(jobs: list[dict], job: str, step: str | None) -> bool:
 def _jobs(repo: str, run_id: int, gh) -> list[dict]:
     path = f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
     what = f"the jobs of run {run_id}"
-    return _whole_page(_read(gh, path, what), "jobs", what)
+    jobs = _whole_page(_read(gh, path, what), "jobs", what)
+    for j in jobs:
+        # MEASURED 2026-12-10: every job carries ``steps``, a skipped one an
+        # empty list (19 of 19 on a main run, 9 of 9 skipped jobs on PR runs).
+        _dicts(j, "steps", f"{what}, job {j.get('name')!r}")
+    return jobs
 
 
 def _take(
@@ -450,7 +477,9 @@ def _list_runs(
             f"repos/{repo}/actions/workflows/{workflow_file}/runs"
             f"?{query}&status=completed&per_page=100&page={page}"
         )
-        runs = _read(gh, path, f"page {page} of {what}").get("workflow_runs", [])
+        runs = _dicts(
+            _read(gh, path, f"page {page} of {what}"), "workflow_runs", f"page {page} of {what}"
+        )
         found += runs
         oldest = min((str(r.get("created_at") or "") for r in runs), default="")
         if len(runs) < 100 or (horizon and oldest < horizon):
@@ -625,9 +654,10 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--base", help="the qualified base junit report")
     cp.add_argument("--no-base", metavar="REASON", help="no base could be found; warn and pass")
     cp.add_argument(
-        "--base-unreadable",
+        "--bootstrap",
         action="store_true",
-        help="with --no-base: the cause was a failed API read, so this run seeds no base",
+        help="with --no-base: find-base completed and said bootstrap=true, so this run "
+        "may seed the next base; without it, a run with no base seeds nothing",
     )
     cp.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
     cp.add_argument("--changed", help="file: `git diff -z --name-only <base> HEAD`")
@@ -687,8 +717,11 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(got, str):
             print(f"::warning::{TAG}: {got}; the skip axis is not compared on this run")
             _emit(args.github_output, f"none={got}\n")
-            if isinstance(got, ApiMiss):
-                _emit(args.github_output, "api=true\n")
+            if not isinstance(got, ApiMiss):
+                # The search ran to its end and no run in reach qualified: the one
+                # case that may seed (compare --bootstrap). Said positively, so a
+                # step that died, or an output nobody wrote, never seeds.
+                _emit(args.github_output, "bootstrap=true\n")
         else:
             _say(f"base run report at {got[0][:12]}")
             _emit(args.github_output, f"base={got[0]}\njunit={got[1]}\n")
@@ -757,19 +790,51 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
     return found
 
 
+def _check_body(args, head: dict[str, str], root: Path) -> str | None:
+    """Why a supplied PR body's Skip-added lines are refused, when nothing needs
+    them; else None.
+
+    A PR body's lines are held to the bound form even then: the documented rule
+    is that an unbound body line is refused, and a typo there would otherwise sit
+    unnoticed until a skip relied on it. A body or scanner that cannot be read
+    changes no verdict here: said, not refused."""
+    if not args.body_file:
+        return None
+    checked = _escapes(args, head, root)
+    if isinstance(checked, str):
+        if checked.startswith("Skip-added line in"):
+            return checked
+        print(f"::warning::{TAG}: {checked}; nothing here needs a Skip-added line")
+    return None
+
+
 def compare(args) -> int:
     head = skip_ids(args.head)
     if isinstance(head, str):
         return _refuse(head)
+    # A base candidate's bad report is passed over (``_take``); this run's own is
+    # refused: a run stopped by a collection error has a partial skip set, which
+    # would read its missing skips as removals and could seed a later base.
+    problem = report_problem(Path(args.head))
+    if problem:
+        return _refuse(f"this run's report {problem}")
+    root = Path(args.root)
     if args.no_base or not args.base:
         reason = args.no_base or "no base report given"
+        # The comparison is skipped, but a malformed body line is still refused:
+        # the rule does not depend on whether a base was found.
+        bad = _check_body(args, head, root)
+        if bad:
+            return _refuse(bad)
         print(f"::warning::{TAG}: {reason}; {len(head)} skip ids NOT compared")
         _write(
             args.summary, f"## Skipped tests: NOT COMPARED\n\n{reason}. {len(head)} skipped here.\n"
         )
-        if not args.base_unreadable:
-            # No base anywhere: this run is the bootstrap. Not after an API
-            # failure, or one blip would launder a skip into every later base.
+        if args.bootstrap:
+            # find-base searched to its end and no run in reach qualified: this
+            # run is the bootstrap. Only on that positive signal: an API failure,
+            # a failed search step or a lost output must not launder a skip into
+            # every later base.
             _emit(args.github_output, "seeds=true\n")
         return OK
     base = skip_ids(args.base)
@@ -780,7 +845,6 @@ def compare(args) -> int:
     changed = read_changed(args.changed)
     if isinstance(changed, str):
         return _refuse(changed)
-    root = Path(args.root)
     new = sorted(set(head) - set(base))
     gone = sorted(set(base) - set(head))
     file_of = {i: resolve_file(head[i], root) for i in new}
@@ -792,17 +856,10 @@ def compare(args) -> int:
     )
     verdict, accepted = OK, {}
     still: list[str] = []
-    # A PR body's Skip-added lines are held to the bound form even when nothing
-    # needs them: the documented rule is that an unbound body line is refused, and
-    # a typo there would otherwise sit unnoticed until a skip relied on it.
-    if args.body_file and not unexplained:
-        checked = _escapes(args, head, root)
-        if isinstance(checked, str):
-            if checked.startswith("Skip-added line in"):
-                return _refuse(checked)
-            # Nothing needs a Skip-added line, so a body or scanner that cannot
-            # be read changes no verdict: said, not refused.
-            print(f"::warning::{TAG}: {checked}; nothing here needs a Skip-added line")
+    if not unexplained:
+        bad = _check_body(args, head, root)
+        if bad:
+            return _refuse(bad)
     if unexplained:
         conftest_dirs = {
             p.rpartition("/")[0] for p in changed if p.rpartition("/")[2] == "conftest.py"

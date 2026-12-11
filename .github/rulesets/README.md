@@ -79,7 +79,8 @@ check that used to live inside `test` as a hand-kept `--ceiling` number, so, as
 with `collected-floor`, it is required from the same change. It needs `test`
 and reads that job's junit report, comparing skip ids with a qualified main
 run's (`scripts/ci/skip_floor.py`). Exit 1 is a new skip nothing explains;
-exit 2 is a window it could not resolve, a report it could not read, or no
+exit 2 is a window it could not resolve, a report it could not read or that
+records a collection or pytest internal error, a malformed `Skip-added:` line in the PR body, or no
 report although the tests ran. An unreadable GitHub API, or no qualified base run,
 is a warning and a pass (owner rulings). A deliberate skip clears it with a
 `Skip-added: <test file or id>: <reason>` line per file in the PR body and a

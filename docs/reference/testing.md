@@ -172,15 +172,19 @@ main run (`scripts/ci/skip_floor.py`):
   the body.
 - On main, a run becomes a base only when its own floor compared and passed,
   or found no qualified base within the 14-day report retention (the bootstrap:
-  every report there expired, or every run there was disqualified). A run with a
-  floor also needs its retry ledger. The
+  every report there expired, or every run there was disqualified). The bootstrap
+  seeds only on a positive signal: the base search writes `bootstrap=true` when
+  it ran to its end, and the floor passes it on as `--bootstrap`. A run with a
+  floor also needs its (unexpired) retry ledger. The
   step `Skip floor seeds a base` records that. A red floor, one cancelled before
-  it judged, or one that warned because GitHub's API failed seeds nothing, so a
+  it judged, one whose base search failed or wrote nothing, or one that warned
+  because GitHub's API failed or answered malformed seeds nothing, so a
   skip nobody explained keeps main red until a commit explains it, flagged at
   every merge by the merge gate's main-CI note. A PR run may use any green-test
   base, so a PR is judged only on its own change and not on another merge's skip.
 - A base report that does not parse, or records a collection error (a partial
-  skip set), is passed over for an older one. The job reads its own report by
+  skip set), is passed over for an older one; the run's own report with such an
+  error is refused, and seeds nothing. The job reads its own report by
   the artifact id the `test` job's upload returned, so a rerun of the test job
   never reads an earlier attempt's report. A test file is resolved from its
   junit class path; when two files fit, neither explains the skip, and only a
@@ -191,7 +195,9 @@ main run (`scripts/ci/skip_floor.py`):
   explains nothing, since `tests/conftest.py` covers the whole suite.
 - Tests no longer skipped are listed only. If no base run qualifies, or GitHub's
   API cannot be read, the job warns and passes, and the summary says the skip
-  axis was not compared. A missing report when the tests ran is refused.
+  axis was not compared. A missing report when the tests ran is refused, and so
+  is a malformed `Skip-added:` line in the PR body (a blank one included), base
+  or no base.
 
 After adding a `Skip-added:` line, re-run the `skip-floor` job alone (about a
 minute), not the suite.
