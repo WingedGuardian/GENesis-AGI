@@ -56,8 +56,8 @@ def test_runner_uses_typed_owner_and_exact_outcome_never_scalar_status(tmp_path,
     snapshot, queue, marker = prepared(tmp_path,monkeypatch,scenario)
     for name in snapshot.buffers:
         (snapshot.root/name).unlink()
-    env = dict(os.environ,CODE_INTEL_RUNNER_IDLE_LOAD='999999',CODE_INTEL_RUNNER_IDLE_IOWAIT='999999',
-        CODE_INTEL_RUNNER_IDLE_CLAUDE_CPU='999999')
+    env = dict(os.environ,CODE_INTEL_FAKE_LOADAVG='0',CODE_INTEL_FAKE_IOWAIT='0',
+        CODE_INTEL_FAKE_CLAUDE_CPU='0')
     with snapshot.sealed() as fd:
         result = subprocess.run(snapshot.resume_command('shell','runner'),stdin=fd,env=env,
                                 capture_output=True,text=True,cwd='/',timeout=30)

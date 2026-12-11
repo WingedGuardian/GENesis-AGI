@@ -114,22 +114,18 @@ _cbm_disabled() {
 
 # Returns 0 (idle enough to run) or 1. Relaxed gate once a marker is starved.
 _idle_ok() {
-    local age_s="$1" load iowait claude_cpu load_max iowait_max
-    load="$(pressure_loadavg1)"
-    iowait="$(pressure_iowait_pct)"
+    local age_s="$1" sample claude_cpu phase=idle
+    local load_max="$IDLE_LOAD" iowait_max="$IDLE_IOWAIT"
     if [ "$age_s" -ge "$RELAX_AFTER_S" ]; then
-        load_max="$RELAX_LOAD"; iowait_max="$RELAX_IOWAIT"
-        if pressure_gt "$load" "$load_max" || pressure_gt "$iowait" "$iowait_max"; then
-            _log "starved marker still not idle (load=$load iowait=$iowait%, relaxed) — deferring"
-            return 1
-        fi
-        return 0
+        phase=starved
+        load_max="$RELAX_LOAD"
+        iowait_max="$RELAX_IOWAIT"
     fi
-    load_max="$IDLE_LOAD"; iowait_max="$IDLE_IOWAIT"
-    if pressure_gt "$load" "$load_max" || pressure_gt "$iowait" "$iowait_max"; then
-        _log "not idle (load=$load iowait=$iowait%) — deferring"
+    if ! sample="$(pressure_sample "$(pressure_source)" "$phase" "$load_max" "$iowait_max")"; then
+        _log "not idle ($sample, gate=$phase) — deferring"
         return 1
     fi
+    [ "$phase" != starved ] || return 0
     claude_cpu="$(pressure_max_claude_cpu)"
     if pressure_gt "$claude_cpu" "$IDLE_CLAUDE_CPU"; then
         _log "CC session busy (max claude cpu=${claude_cpu}%) — deferring"

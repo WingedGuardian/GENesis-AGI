@@ -560,7 +560,7 @@ fi
 
 _log() { printf '[code-intel-index] %s\n' "$*"; }
 
-# Shared load/iowait sampler for the pressure watchdog. Best-effort: if it's
+# Shared host or container pressure sampler for the watchdog. If it is
 # missing (older checkout), the watchdog degrades to a wall-clock cap only.
 _PROC_PRESSURE="${_CODE_INTEL_ENTRYPOINT%/*}/proc_pressure.sh"
 # shellcheck source=proc_pressure.sh
@@ -576,8 +576,8 @@ else [ -f "$_PROC_PRESSURE" ] && . "$_PROC_PRESSURE"; fi
 _WD_INTERVAL="${CODE_INTEL_WATCHDOG_INTERVAL:-15}"        # steady-state sample gap (s)
 _WD_WARMUP_INTERVAL="${CODE_INTEL_WATCHDOG_WARMUP_INTERVAL:-5}"  # tighter during the burst window
 _WD_WARMUP_S="${CODE_INTEL_WATCHDOG_WARMUP_S:-30}"        # freeze-on-1-bad for the first N s
-_WD_LOAD_MAX="${CODE_INTEL_WATCHDOG_LOAD_MAX:-4}"         # loadavg1 above this = pressure
-_WD_IOWAIT_MAX="${CODE_INTEL_WATCHDOG_IOWAIT_MAX:-25}"    # iowait% above this = pressure
+_WD_LOAD_MAX="${CODE_INTEL_WATCHDOG_LOAD_MAX:-4}"         # host/VM load average
+_WD_IOWAIT_MAX="${CODE_INTEL_WATCHDOG_IOWAIT_MAX:-25}"    # host/VM iowait %
 _WD_BAD_SAMPLES="${CODE_INTEL_WATCHDOG_BAD_SAMPLES:-2}"   # consecutive bad samples before pause
 _WD_CONT_PAUSE_MAX="${CODE_INTEL_WATCHDOG_CONT_PAUSE_MAX:-600}"  # kill if paused this long CONTINUOUSLY
 _WD_WALL_FAST="${CODE_INTEL_WATCHDOG_WALL_FAST:-3600}"    # wall cap for fast/moderate (s)
