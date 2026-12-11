@@ -142,6 +142,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/genesis_session_end.py",
         "scripts/genesis_stop_hook.py",
         "scripts/genesis_urgent_alerts.py",
+        "scripts/learned_rules_context.py",
         "scripts/plan_bookmark_hook.py",
         "scripts/pretool_check.py",
         "scripts/proactive_memory_hook.py",
