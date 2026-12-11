@@ -135,6 +135,146 @@ def test_td2_a_rollback_killed_partway_finishes_toward_the_tag(w, victim):
     assert foreign_rows(w) == [], "the rollback's own files were reported as foreign"
 
 
+_HAND_TAG = "live-move-20261205T000000Z-4242"
+
+
+def _hand_row(w: World, phase: str = "moving") -> dict:
+    """A hand move's own row (the engine's, with no calling update.sh), its
+    rollback tag created at the tag commit as the engine creates it."""
+    _git(w.root, "tag", _HAND_TAG, w.tag)
+    row = w.row(phase, writer="deploy_candidates", rollback_tag=_HAND_TAG)
+    row.pop("deploy_head")
+    return row
+
+
+def test_a_hand_move_killed_mid_switch_is_healed_toward_its_tag(w):
+    """The Guardian's drop, or any hand move, killed while git wrote the tree:
+    its own row makes the half-written tree one the repair heals, exactly as
+    for update.sh's row."""
+    killed_tag_side(w, "Z3")
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 4, "control: the kill left a mixed tree"
+    before = w.snapshot()
+    r = w.repair()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert_healed(w, before)
+    assert _git(w.root, "rev-parse", "HEAD") == w.tag
+    assert not w.state.exists(), "the healed row was kept"
+
+
+def _hand_row_view(w: World) -> dict:
+    """The row as written, for guard_rc (its tag already exists)."""
+    return json.loads(w.state.read_text())
+
+
+@pytest.mark.parametrize("mode", ["--command", "--boot"])
+def test_a_finished_hand_move_whose_record_was_left_is_cleared(w, mode):
+    """HEAD reached the target on `live` but the engine never cleared its row
+    (killed after the switch): the move finished. The repair syncs the hooks to
+    what HEAD holds, clears the row and drops its tag, never moving `live` back
+    (a hand move has no rollback to finish)."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 10, "control: the shared rule calls it finished"
+    r = w.repair(mode=mode)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not w.state.exists(), "the finished hand row was kept"
+    assert _git(w.root, "rev-parse", "HEAD") == w.to, "`live` was moved back"
+    assert not _git(w.root, "tag", "-l", "live-move-*"), "its tag was left"
+    calls = w.hook_calls()
+    assert [c["argv"] for c in calls] == [["restore-hooks", w.tag, w.to]], calls
+
+
+def test_a_finished_hand_move_repair_stopped_before_its_clear_keeps_the_tag(w, mod, monkeypatch):
+    """The repair stopped after the hook sync and before the row was cleared:
+    the row must still name a tag that resolves, or it reads HOLD and no repair
+    retires it. The tag goes only once the row is gone, so the next run clears
+    both."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    w.write_state(_hand_row(w))
+    real = mod.Repair._clear
+
+    def die(self, *a, **kw):
+        raise Killed
+
+    monkeypatch.setattr(mod.Repair, "_clear", die)
+    with pytest.raises(Killed):
+        mod.Repair(str(w.state), str(w.root), False, 0).run()
+    monkeypatch.setattr(mod.Repair, "_clear", real)
+    assert w.state.exists(), "control: the stop came before the clear"
+    assert _git(w.root, "tag", "-l", _HAND_TAG) == _HAND_TAG, "the row's tag went before the row"
+    assert w.guard_rc(_hand_row_view(w)) == 10, "the row left behind is not judged finished"
+    r = w.repair()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not w.state.exists(), "the next run kept the row"
+    assert not _git(w.root, "tag", "-l", "live-move-*"), "the next run left its tag"
+
+
+def test_a_finished_hand_moves_failed_hook_sync_names_the_command_by_command(w):
+    """By command there is no page: the hook sync's failure and the command
+    that puts the hooks right are printed, since the row is cleared anyway."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    w.write_state(_hand_row(w))
+    r = w.repair(SPY_RC="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not w.state.exists(), "the finished hand row was kept"
+    want = f"scripts/deploy_candidates restore-hooks {w.tag} {w.to}"
+    assert want in r.stdout and "were not synced" in r.stdout, r.stdout + r.stderr
+
+
+def _assert_healed_forward(w: World, rel: str, saved: bytes) -> None:
+    """A hand row healed toward its target: the tree is the target's, HEAD and
+    `live` stay there, the row and its tag are gone, the hooks synced to the
+    target, and ``rel``'s bytes before the heal are saved in the backup."""
+    assert _git(w.root, "rev-parse", "HEAD") == w.to, "`live` was moved back"
+    assert _git(w.root, "symbolic-ref", "HEAD") == "refs/heads/live"
+    assert _git(w.root, "rev-parse", "live") == w.to
+    assert _git(w.root, "status", "--porcelain", "-uall", "--ignored") == "", (
+        "not the target's tree"
+    )
+    assert not w.state.exists(), "the healed row was kept"
+    assert not _git(w.root, "tag", "-l", "live-move-*"), "its tag was left"
+    assert (w.backups()[-1] / "tree" / rel).read_bytes() == saved, f"{rel} was not saved"
+    report = w.report()
+    assert report["result"] == "healed" and report["tag"] == w.to, report["result"]
+    assert report["hooks"] == "ok"
+    assert [c["argv"] for c in w.hook_calls()] == [["restore-hooks", w.tag, w.to]]
+
+
+def test_a_hand_move_at_its_target_with_an_edit_on_a_moved_path_heals_forward(w):
+    """Owner ruling: a hand move that finished has no rollback to finish. A
+    tracked edit since, on a path the move wrote, is saved aside and the path
+    put back to the target's bytes; `live` is never moved back to the tag."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    (w.root / "A").write_text("an edit made after the move\n")
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 4, "control: the edit is residue toward the tag"
+    r = w.repair()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (w.root / "A").read_text() == TO_FILES["A"]
+    _assert_healed_forward(w, "A", b"an edit made after the move\n")
+    assert [row["path"] for row in foreign_rows(w)] == ["A"], "the edit is not reported"
+
+
+@pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
+def test_a_hand_move_at_its_target_with_a_file_at_a_tag_only_path_heals_forward(w, ignored):
+    """A file at a path only the tag has (O), untracked or ignored, after the
+    hand move finished: saved aside and removed, the target's tree kept."""
+    _git(w.root, "checkout", "-q", "-B", "live", w.to)
+    (w.root / "O").write_text("a stray file\n")
+    if ignored:
+        (w.root / ".git" / "info").mkdir(exist_ok=True)
+        (w.root / ".git" / "info" / "exclude").write_text("O\n")
+    w.write_state(_hand_row(w))
+    assert w.guard_rc(_hand_row_view(w)) == 4, "control: the file is residue toward the tag"
+    r = w.repair()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (w.root / "O").exists()
+    if ignored:
+        (w.root / ".git" / "info" / "exclude").unlink()
+    _assert_healed_forward(w, "O", b"a stray file\n")
+
+
 def test_td2_a_detached_head_at_the_target_is_never_finished(w, mod):
     """The forward case is HEAD on `live` at the target, as the guard's live
     rule has it. Detached there (the guard made to say mixed regardless), the
@@ -1208,8 +1348,8 @@ def test_td20_a_non_merging_adopted_row_on_live_keeps_mains_wording(w):
 
 
 def test_explain_names_the_forward_steps():
-    """LOW-1/LOW-6: restore-hooks needs update.lock, which no by-hand route
-    takes, so the step names the route that does: re-running repair-move. A
+    """LOW-1/LOW-6: restore-hooks needs update.lock; the step names the wrapper,
+    which takes it, and re-running repair-move, which also retries the hooks. A
     row without a move record names its target by own_head."""
     r = subprocess.run(
         ["python3", "-I", "-S", str(MODULE), "--explain"], capture_output=True, text=True
