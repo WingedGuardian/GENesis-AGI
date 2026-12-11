@@ -8,6 +8,28 @@ import pytest
 
 from genesis.memory.retrieval import HybridRetriever, _rrf_fuse
 
+
+@pytest.fixture(autouse=True)
+def _no_credential_rows(monkeypatch):
+    """This file's fake db cannot answer the credential lookup that reranking and
+    grading make before sending text (a failed lookup sends nothing); none of its
+    candidates is a credential entry. tests/test_memory/test_rerank_holdout.py
+    covers the lookup itself."""
+
+    from genesis.memory import neighbour_labels
+
+    real = neighbour_labels.credential_snapshot
+
+    class _NoRows:
+        async def execute_fetchall(self, *_a, **_k):
+            return []
+
+    async def _snapshot(_db, entries, **kwargs):  # Keep real payload checks.
+        return await real(_NoRows(), entries, **kwargs)
+
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", _snapshot)
+
+
 # --- RRF unit tests ---
 
 
@@ -962,17 +984,17 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     reranker = MagicMock()
     reranker.enabled = True
 
-    async def _slow_rerank(*args, **kwargs):
-        await asyncio.sleep(5)
-        return [{"id": "mem-2"}]
+    async def pending_provider(*args, **kwargs):
+        await asyncio.Event().wait()
 
-    reranker.rerank = _slow_rerank
+    reranker.rerank = AsyncMock(side_effect=pending_provider)
     retriever = HybridRetriever(
         embedding_provider=embed_provider,
         qdrant_client=MagicMock(),
         db=MagicMock(spec_set=["execute", "commit"]),
         reranker=reranker,
     )
+    retriever._prepare_rerank = AsyncMock(side_effect=lambda query, docs, *_: (query, docs, set()))
 
     mock_qdrant.search.return_value = [
         _make_qdrant_hit("mem-1", 0.95),
@@ -987,7 +1009,7 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
         "test query",
         limit=5,
         rerank=True,
-        rerank_timeout_s=0.05,
+        rerank_timeout_s=0.3,
         stats=stats,
     )
 
@@ -995,7 +1017,8 @@ async def test_recall_rerank_timebox_expiry_keeps_rrf_order(
     assert [r.memory_id for r in results] == ["mem-1", "mem-2"]
     assert stats["rerank_executed"] is False
     assert stats["rerank_timed_out"] is True
-    assert stats["rerank_ms"] >= 50.0
+    reranker.rerank.assert_awaited_once()
+    assert stats["rerank_ms"] > 0
 
 
 @pytest.mark.asyncio

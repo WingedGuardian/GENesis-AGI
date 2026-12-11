@@ -11,6 +11,27 @@ import httpx
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_credential_rows(monkeypatch):
+    """This file's fake db cannot answer the credential lookup that reranking and
+    grading make before sending text (a failed lookup sends nothing); none of its
+    candidates is a credential entry. tests/test_memory/test_rerank_holdout.py
+    covers the lookup itself."""
+
+    from genesis.memory import neighbour_labels
+
+    real = neighbour_labels.credential_snapshot
+
+    class _NoRows:
+        async def execute_fetchall(self, *_a, **_k):
+            return []
+
+    async def _snapshot(_db, entries, **kwargs):
+        return await real(_NoRows(), entries, **kwargs)
+
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", _snapshot)
+
+
 @pytest.fixture
 def loaded(monkeypatch, tmp_path):
     from genesis.routing import standalone

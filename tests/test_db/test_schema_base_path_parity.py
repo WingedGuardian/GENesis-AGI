@@ -29,7 +29,7 @@ mirroring an unindexed column whose migration does a bare (unguarded)
 ``ADD COLUMN`` would itself collide with the runner and abort boot. So the
 guard is scoped to exactly the columns that can crash create_all_tables.
 
-Pure static analysis — no DB, no services, no network. Install-agnostic.
+Compile index statements in an empty in-memory SQLite schema. No services or network.
 """
 
 from __future__ import annotations
@@ -37,7 +37,9 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+import sqlite3
 import textwrap
+from contextlib import closing
 from pathlib import Path
 
 from genesis.db import migrations as _migrations_pkg
@@ -46,7 +48,7 @@ from genesis.db.schema import INDEXES, TABLES
 from genesis.db.schema import _migrations as _schema_migrations
 
 _ALTER_RE = re.compile(r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
-_INDEX_ON_RE = re.compile(r"\bON\s+(\w+)\s*\(([^)]+)\)(.*)$", re.IGNORECASE | re.DOTALL)
+_INDEX_ON_RE = re.compile(r"\bON\s+(\w+)\s*\(", re.IGNORECASE)
 
 
 def _alter_pairs_in_source(source: str) -> set[tuple[str, str]]:
@@ -70,78 +72,35 @@ def _alter_pairs_in_source(source: str) -> set[tuple[str, str]]:
     return pairs
 
 
-def _index_column_pairs() -> set[tuple[str, str]]:
-    """(table, column) pairs in the ON(...) list of each module-level INDEXES
-    statement. Strict — every token here is genuinely a column name."""
+def _index_references(indexes, columns: dict[str, set[str]]) -> set[tuple[str, str]]:
+    """Ask SQLite which columns the index and its predicate actually read."""
     pairs: set[tuple[str, str]] = set()
-    for stmt in INDEXES:
-        m = _INDEX_ON_RE.search(stmt)
-        if not m:
-            continue
-        table = m.group(1).lower()
-        for col in m.group(2).split(","):
-            name = col.strip().split()[0].strip('"').lower()  # drop ASC/DESC/collate
-            pairs.add((table, name))
+
+    def record(action, table, column, database, source):
+        if action == sqlite3.SQLITE_READ and table in columns and column:
+            pairs.add((table.lower(), column.lower()))
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        for table, names in columns.items():
+            ddl_columns = ", ".join(f'"{name}" TEXT' for name in sorted(names))
+            db.execute(f'CREATE TABLE "{table}" ({ddl_columns})')
+        db.set_authorizer(record)
+        for stmt in indexes:
+            target = _INDEX_ON_RE.search(stmt)
+            if target is not None and target.group(1).lower() in columns:
+                # Compile each statement independently. In particular, IF NOT
+                # EXISTS must not let a previous statement hide a bad index.
+                db.execute("EXPLAIN " + stmt)
     return pairs
 
 
-# SQL tokens that appear in a partial-index WHERE clause but are not columns.
-_SQL_PREDICATE_KEYWORDS = frozenset(
-    {
-        "and",
-        "or",
-        "not",
-        "is",
-        "null",
-        "in",
-        "like",
-        "glob",
-        "between",
-        "exists",
-        "case",
-        "when",
-        "then",
-        "else",
-        "end",
-        "cast",
-        "as",
-        "collate",
-        "escape",
-        "true",
-        "false",
-        "current_timestamp",
-        "current_date",
-        "current_time",
-    }
-)
-
-
-def _index_predicate_pairs() -> set[tuple[str, str]]:
-    """(table, column) identifiers in a partial index's WHERE clause, filtered to
-    plausible column names: string/numeric literals removed, SQL keywords
-    dropped, and function names (an identifier immediately followed by ``(``)
-    skipped. A partial index's predicate columns must exist at index-build time
-    exactly like its key columns, so both the crash-class and fresh-DB checks
-    consume this. Filtering keeps the fresh-DB check from flagging a keyword or
-    literal as a missing column."""
-    pairs: set[tuple[str, str]] = set()
-    for stmt in INDEXES:
-        m = _INDEX_ON_RE.search(stmt)
-        if not m:
-            continue
-        table = m.group(1).lower()
-        wm = re.search(r"\bWHERE\b(.*)$", m.group(3), re.IGNORECASE | re.DOTALL)
-        if not wm:
-            continue
-        clause = re.sub(r"'[^']*'", " ", wm.group(1))  # strip string literals
-        for tok_m in re.finditer(r"[A-Za-z_]\w*", clause):
-            tok = tok_m.group(0)
-            if tok.lower() in _SQL_PREDICATE_KEYWORDS:
-                continue
-            if clause[tok_m.end() :].lstrip().startswith("("):  # function call, not a column
-                continue
-            pairs.add((table, tok.lower()))
-    return pairs
+def _schema_columns(additions: set[tuple[str, str]]) -> dict[str, set[str]]:
+    columns = _canonical_columns()
+    for table, column in additions:
+        if table in columns:
+            columns[table].add(column)
+    return columns
 
 
 def _base_path_addable() -> set[tuple[str, str]]:
@@ -195,8 +154,10 @@ def test_no_indexed_column_is_migration_only():
     """The #1123 invariant: every INDEXES-referenced, migration-added column is
     also added by _migrate_add_columns (so it exists before the index build).
     Covers both ON(...) columns and partial-index WHERE-predicate columns."""
-    referenced = _index_column_pairs() | _index_predicate_pairs()
-    offenders = crash_class_columns(referenced, _migration_added(), _base_path_addable())
+    migration_added = _migration_added()
+    base_addable = _base_path_addable()
+    referenced = _index_references(INDEXES, _schema_columns(base_addable | migration_added))
+    offenders = crash_class_columns(referenced, migration_added, base_addable)
     assert not offenders, (
         "INDEXES references column(s) that only a numbered migration adds, so "
         "create_all_tables will crash on a legacy DB before the migration runs "
@@ -218,21 +179,15 @@ def test_every_indexed_column_is_creatable_before_index_build():
     neither means the index references something that exists nowhere — a fresh
     DB crashes on the index build. Covers ON(...) key columns and partial-index
     WHERE-predicate columns (a predicate column must exist at build time too)."""
-    canon = _canonical_columns()
-    addable = _base_path_addable()
-    missing = []
-    for table, col in sorted(_index_column_pairs() | _index_predicate_pairs()):
-        # unknown table (view/fts/dynamically-created) — out of scope for this guard
-        if table not in canon:
-            continue
-        if col not in canon[table] and (table, col) not in addable:
-            missing.append((table, col))
-    assert not missing, (
-        "INDEXES references column(s) present neither in the canonical CREATE "
-        "TABLE (src/genesis/db/schema/_tables.py) nor in _migrate_add_columns — "
-        "the column exists nowhere the base path creates it, so a fresh DB "
-        f"crashes building the index. Add it to one of them. Missing: {missing}"
-    )
+    _index_references(INDEXES, _schema_columns(_base_path_addable()))
+
+
+def test_expression_index_references_columns_inside_functions_and_predicate():
+    indexes = ["CREATE INDEX ix ON widgets (lower(trim(color, char(9, 10)))) WHERE active > 0"]
+    pairs = _index_references(indexes, {"widgets": {"color", "active"}})
+
+    assert pairs == {("widgets", "color"), ("widgets", "active")}
+    assert crash_class_columns(pairs, {("widgets", "color")}, set()) == {("widgets", "color")}
 
 
 def test_checker_detects_synthetic_gap():

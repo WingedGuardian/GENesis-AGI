@@ -218,10 +218,13 @@ def _degraded_reasons(
         reasons.append("rerank_breaker_open")
     if engine_stats.get("rerank_skipped_ratelimited"):
         reasons.append("rerank_ratelimited")
-    rerank_specific = any(
-        engine_stats.get(k)
-        for k in ("rerank_timed_out", "rerank_skipped_breaker_open", "rerank_skipped_ratelimited")
-    )
+    for reason in (
+        "holdout_timeout", "holdout_capacity", "holdout_error", "holdout_snapshot_changed", "scrubber_unavailable",
+        "query_holds_value", "query_unscrubbable", "all_held_out",
+    ):
+        if engine_stats.get(f"rerank_skipped_{reason}"):
+            reasons.append(f"rerank_{reason}")
+    rerank_specific = any(reason.startswith("rerank_") for reason in reasons)
     # Reranking runs on query TEXT + candidate content, not the vector, so a
     # missing embedding never explains a rerank that did not run — only a
     # rerank-specific reason replaces the generic one.

@@ -4,6 +4,8 @@ All tables live in a single genesis.db with WAL mode.
 Schema is derived from docs/architecture/genesis-v3-autonomous-behavior-design.md.
 """
 
+from genesis.db.credential_index import CREDENTIAL_LOOKUP_INDEX
+
 # ─── Table DDL ────────────────────────────────────────────────────────────────
 
 TABLES = {
@@ -2795,6 +2797,7 @@ KNOWLEDGE_FTS5_DDL = """
 # ─── Indexes ──────────────────────────────────────────────────────────────────
 
 INDEXES = [
+    CREDENTIAL_LOOKUP_INDEX,
     "CREATE INDEX IF NOT EXISTS idx_peer_outbox_collect ON peer_outbox(peer_id, epoch, created_at, message_id) WHERE acknowledged_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_peer_outbox_context ON peer_outbox(peer_id, epoch, context_id, created_at, message_id)",
     "CREATE INDEX IF NOT EXISTS idx_autonomy_events_cat_time ON autonomy_events(category, occurred_at)",

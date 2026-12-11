@@ -177,6 +177,7 @@ async def knowledge_recall(
                 # WS-3 stored provenance — carried so item_is_blockable can
                 # key on the stored class instead of re-deriving.
                 "origin_class": r.origin_class,
+                "_ranking_tags": (r.payload or {}).get("tags"),
             }
         )
 
@@ -203,6 +204,7 @@ async def knowledge_recall(
                     "source_pipeline": fts_row.get("source_pipeline"),
                     # WS-3 stored provenance (search_fts JOINs knowledge_units).
                     "origin_class": fts_row.get("origin_class"),
+                    "_ranking_tags": fts_row.get("tags"),
                 }
             )
 
@@ -276,6 +278,7 @@ async def knowledge_recall(
     blockable = 0
     for d in final:
         if isinstance(d, dict) and "content" in d:
+            d.pop("_ranking_tags", None)
             d["content"] = wrap_external_recall(
                 d["content"],
                 source_pipeline=d.get("source_pipeline"),

@@ -23,6 +23,27 @@ from genesis.routing.rate_gate import ProviderRateGate
 from genesis.routing.types import ErrorCategory, ProviderConfig
 
 
+@pytest.fixture(autouse=True)
+def _no_credential_rows(monkeypatch):
+    """This file's fake db cannot answer the credential lookup that reranking and
+    grading make before sending text (a failed lookup sends nothing); none of its
+    candidates is a credential entry. tests/test_memory/test_rerank_holdout.py
+    covers the lookup itself."""
+
+    from genesis.memory import neighbour_labels
+
+    real = neighbour_labels.credential_snapshot
+
+    class _NoRows:
+        async def execute_fetchall(self, *_a, **_k):
+            return []
+
+    async def _snapshot(_db, entries, **kwargs):  # Keep real payload checks.
+        return await real(_NoRows(), entries, **kwargs)
+
+    monkeypatch.setattr(neighbour_labels, "credential_snapshot", _snapshot)
+
+
 def _real_gate(rpm: int = 3) -> ProviderRateGate:
     return ProviderRateGate("voyage", rpm=rpm)
 
@@ -150,14 +171,18 @@ async def test_timeout_records_failure_only():
     async def _hang(*_a, **_k):
         await asyncio.sleep(1)
 
-    rr = _reranker(_hang)
+    rr = _reranker(AsyncMock(side_effect=_hang))
     gate = _gate(granted=True)
     breaker = _breaker(available=True)
     r = _retriever(reranker=rr, gate=gate, breaker=breaker)
 
-    result, fused, stats = await _run(r, timeout_s=0.01)
+    # Focus the tiny timebox on the provider. The separate hold-out test
+    # blocks real preparation and checks that it never trips the breaker.
+    r._outbound_rerank_docs = AsyncMock(return_value=("q", [{"id": "m1", "text": "note"}], set()))
+    result, fused, stats = await _run(r, timeout_s=0.1)
 
     assert result is fused  # kept RRF+graph
+    rr.rerank.assert_awaited_once()
     assert stats["rerank_timed_out"] is True
     breaker.record_failure.assert_called_once_with(ErrorCategory.TIMEOUT)
     breaker.record_success.assert_not_called()
@@ -232,9 +257,10 @@ async def test_integration_real_breaker_trips_after_consecutive_timeouts():
 
     breaker = _real_breaker()
     r = _retriever(reranker=_reranker(_hang), gate=None, breaker=breaker)
+    r._outbound_rerank_docs = AsyncMock(return_value=("q", [{"id": "m1", "text": "note"}], set()))
 
     for _ in range(3):
-        _, _, stats = await _run(r, timeout_s=0.01)
+        _, _, stats = await _run(r, timeout_s=0.1)
         assert stats["rerank_timed_out"] is True
     assert breaker.is_available() is False  # tripped OPEN by the 3rd timeout
 

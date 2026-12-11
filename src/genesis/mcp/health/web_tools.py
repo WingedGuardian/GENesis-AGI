@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC
 
 from genesis.mcp.health import mcp
@@ -199,7 +200,9 @@ async def _try_tinyfish_search(query: str, max_results: int) -> dict | None:
     return result
 
 
-async def _tinyfish_search_with_reason(query: str, max_results: int) -> tuple[dict | None, str | None]:
+async def _tinyfish_search_with_reason(
+    query: str, max_results: int, *, protected: bool = False,
+) -> tuple[dict | None, str | None]:
     """TinyFish search, plus why it produced nothing (for failure reports).
 
     The reason carries the exception TYPE only: an exception message can embed a
@@ -235,7 +238,7 @@ async def _tinyfish_search_with_reason(query: str, max_results: int) -> tuple[di
             "error": None,
         }, None
     except Exception as exc:
-        logger.debug("TinyFish search failed: %s", exc)
+        logger.debug("TinyFish search failed: %s", type(exc).__name__ if protected else exc)
         return None, type(exc).__name__
 
 
@@ -472,18 +475,26 @@ async def _impl_web_search(
     max_results: int = 10,
     include_domains: list[str] | None = None,
     exclude_domains: list[str] | None = None,
+    *,
+    authorize_query: Callable[[str], Awaitable[bool]] | None = None,
 ) -> dict:
     """Search the web and return structured results."""
     if not query or not query.strip():
         return {"error": "query is required"}
 
     query = query.strip()
+    if authorize_query is not None and not await authorize_query(query):
+        return {"error": "Search authorization was rejected", "results": []}
+    search_options = {} if authorize_query is None else {"authorize_query": authorize_query}
     max_results = min(max(1, max_results), 20)
     start = time.monotonic()
 
     if backend == "auto":
         # Primary: TinyFish (free, faster, better quality)
-        tf_result, tf_reason = await _tinyfish_search_with_reason(query, max_results)
+        if authorize_query is None:
+            tf_result, tf_reason = await _tinyfish_search_with_reason(query, max_results)
+        else:
+            tf_result, tf_reason = await _tinyfish_search_with_reason(query, max_results, protected=True)
         if tf_result and tf_result.get("results"):
             latency = (time.monotonic() - start) * 1000
             tf_result["latency_ms"] = round(latency, 1)
@@ -493,7 +504,7 @@ async def _impl_web_search(
 
         # Fallback: SearXNG → Brave
         searcher = _get_searcher()
-        response = await searcher.search(query, max_results=max_results)
+        response = await searcher.search(query, max_results=max_results, **search_options)
         latency = (time.monotonic() - start) * 1000
 
         results = [
@@ -518,7 +529,7 @@ async def _impl_web_search(
 
         searcher = _get_searcher()
         response = await searcher.search(
-            query, max_results=max_results, backends=(SearchBackend(backend),),
+            query, max_results=max_results, backends=(SearchBackend(backend),), **search_options,
         )
         latency = (time.monotonic() - start) * 1000
 

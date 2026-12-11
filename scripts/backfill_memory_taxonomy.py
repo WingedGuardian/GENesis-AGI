@@ -9,12 +9,14 @@ Safe to run multiple times (idempotent — overwrites existing wing/room values)
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from genesis.db.credential_index import normalize_indexed_tags
 from genesis.memory.taxonomy import classify
 
 
@@ -96,7 +98,19 @@ def main() -> None:
         if row:
             current_tags = row["tags"] or ""
             if wing_tag not in current_tags:
-                new_tags = f"{current_tags} {wing_tag}".strip()
+                try:
+                    raw_tags = json.loads(current_tags)
+                except (ValueError, RecursionError):
+                    raw_tags = None
+                # Keep existing JSON text so FTS sees the same spellings and escapes.
+                if isinstance(raw_tags, list):
+                    end = current_tags.rfind("]")
+                    separator = ", " if raw_tags else ""
+                    new_tags = f"{current_tags[:end]}{separator}{json.dumps(wing_tag)}{current_tags[end:]}"
+                elif isinstance(raw_tags, str):
+                    new_tags = f"[{current_tags}, {json.dumps(wing_tag)}]"
+                else:
+                    new_tags = f"{current_tags} {wing_tag}".strip()
                 # FTS5 update requires delete + reinsert of the row
                 content_row = db.execute(
                     "SELECT content, source_type, collection FROM memory_fts WHERE memory_id = ?",
@@ -108,7 +122,7 @@ def main() -> None:
                         "INSERT INTO memory_fts (memory_id, content, source_type, tags, collection) "
                         "VALUES (?, ?, ?, ?, ?)",
                         (memory_id, content_row["content"], content_row["source_type"],
-                         new_tags, content_row["collection"]),
+                         normalize_indexed_tags(new_tags), content_row["collection"]),
                     )
                     fts_updated += 1
 
