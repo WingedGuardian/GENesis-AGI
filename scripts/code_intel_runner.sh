@@ -40,6 +40,15 @@ else . "$SCRIPT_DIR/lib/proc_pressure.sh"; fi
 GENESIS_HOME="${GENESIS_HOME:-$HOME/.genesis}"
 LOCK_DIR="$GENESIS_HOME/locks"
 LOG_FILE="$GENESIS_HOME/code-intelligence-runner.log"
+# Health alerts go to this install's durable alert queue (drained to the owner).
+export GENESIS_ALERT_QUEUE_ROOT="${GENESIS_ALERT_QUEUE_ROOT:-$GENESIS_HOME/alerts/queue}"
+# shellcheck source=lib/alert_queue.sh
+if declare -F _ci_source >/dev/null; then _ci_source alert_queue.sh || exit 76
+else . "$SCRIPT_DIR/lib/alert_queue.sh"; fi
+# A request whose attempts have kept ending pending for this long alerts, counted
+# from its first still-unresolved attempt (owner ruling 2026-12-11; the alert
+# queue's 24 h dedup repeats it daily while it lasts).
+DEFERRAL_ALERT_S=7200
 
 # Idle-gate thresholds (env-overridable for tests / tuning).
 IDLE_LOAD="${CODE_INTEL_RUNNER_IDLE_LOAD:-2}"
@@ -305,6 +314,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
         if [ "${#_WIRE[@]}" -eq 4 ] &&
             [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == unclaimed &&
                "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" ]]; then
+            _log "native request not claimable (held, in flight, or no longer pending): $listed_repo (tools=$provider) - see status-recovery"
             continue
         fi
         _log "claim predicate lacks a matching acknowledgement — stopping tick"
@@ -392,6 +402,23 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
         exit 76
     fi
     _log "native request ${_WIRE[5]}: $repo (tools=$provider mode=$run_mode)"
+    if [ "${_WIRE[5]}" = pending ]; then
+        deferred_rc=0
+        _queue_capture deferral-age --hash "$hash" --provider "$provider" --nul || deferred_rc=$?
+        if [ "$deferred_rc" -ne 0 ] || ! _read_wire || [ "${#_WIRE[@]}" -ne 5 ] ||
+                ! [[ "${_WIRE[0]}" == 1 && "${_WIRE[1]}" == deferral-age &&
+                     "${_WIRE[2]}" == "$hash" && "${_WIRE[3]}" == "$provider" ]] ||
+                ! _wire_number "${_WIRE[4]}"; then
+            _log "deferral age unavailable: $repo (tools=$provider)"
+        elif [ "${_WIRE[4]}" -ge "$DEFERRAL_ALERT_S" ]; then
+            deferred_h=$(( ${_WIRE[4]} / 3600 ))
+            if ! queue_alert_try warning code_intel "Code-intel indexing deferred" \
+                    "Indexing attempts for $repo ($provider) have kept ending pending for $deferred_h h. The reason is in $LOG_FILE (for example a capacity refusal)." \
+                    "code-intel-deferred:$hash:$provider"; then
+                _log "deferral alert could not be queued: $repo (tools=$provider)"
+            fi
+        fi
+    fi
 done
 
 TICK_OUTCOME=nonbusy

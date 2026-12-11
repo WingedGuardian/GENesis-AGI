@@ -282,6 +282,66 @@ def test_complete_matching_unclaimed_ack_is_a_predicate(consumer):
     result = _fault(consumer, "claim-native", _wire("1", "unclaimed", consumer.hash, "gitnexus"), 1)
     assert result.returncode == 0 and not consumer.events(), result.stderr
     assert len(q.list_markers()) == 1 and _history(consumer) == []
+    # A held provider is no longer skipped silently (#5498).
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert ("native request not claimable (held, in flight, or no longer pending): "
+            + consumer.repo + " (tools=gitnexus) - see status-recovery") in log
+
+
+def _alerts(consumer):
+    return [json.loads(path.read_text())
+            for path in (consumer.directory / ".genesis/alerts/queue").glob("*.json")]
+
+
+@pytest.mark.parametrize("seconds", ["7199", "7200"])
+def test_attempts_pending_for_two_hours_queue_one_alert(consumer, seconds):
+    """#5498: attempts that keep ending pending for 2 h alert once per request."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    output = consumer.directory / "wire-fault.bin"
+    output.write_bytes(_wire("1", "deferral-age", consumer.hash, "gitnexus", seconds))
+    result = consumer.run(TEST_FAULT_COMMAND="deferral-age", TEST_WIRE_PATH=str(output),
+                          TEST_FAULT_STATUS="0", TEST_FAULT_AFTER_REAL="0", TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[0]["typed_applied_state"] == "pending"
+    alerts = _alerts(consumer)
+    if seconds == "7199":
+        assert alerts == []
+        return
+    assert [(a["source"], a["title"], a["dedupe_key"]) for a in alerts] == [
+        ("code_intel", "Code-intel indexing deferred",
+         "code-intel-deferred:" + consumer.hash + ":gitnexus")]
+    assert consumer.repo in alerts[0]["body"] and "for 2 h" in alerts[0]["body"]
+
+
+def test_deferral_clock_starts_at_the_first_unresolved_attempt(consumer):
+    """An old request's first refusal does not alert; the clock resets on success."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    with sqlite3.connect(q.database_path()) as db:  # waited 3 h for an idle host
+        db.execute("UPDATE pending SET requested_at=requested_at-10800")
+    result = consumer.run(TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[0]["typed_applied_state"] == "pending"
+    assert 0 <= q.deferred_seconds(consumer.hash, "gitnexus") < 600
+    assert _alerts(consumer) == []
+    with sqlite3.connect(q.database_path()) as db:  # that attempt was 2 h ago
+        db.execute("UPDATE executions SET control_closure=json_set(control_closure,'$.recorded_at',"
+                   "json_extract(control_closure,'$.recorded_at')-7300)")
+    assert q.deferred_seconds(consumer.hash, "gitnexus") >= 7200
+    # The real deferral-age verb, its framing and the runner's parse, end to end.
+    result = consumer.run(TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert [row["typed_applied_state"] for row in _history(consumer)] == ["pending", "pending"]
+    alerts = _alerts(consumer)
+    assert [a["dedupe_key"] for a in alerts] == ["code-intel-deferred:" + consumer.hash + ":gitnexus"]
+    assert "for 2 h" in alerts[0]["body"]
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "deferral age unavailable" not in log
+    result = consumer.run()
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[-1]["typed_applied_state"] == "consumed"
+    assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
 
 
 @pytest.mark.parametrize(

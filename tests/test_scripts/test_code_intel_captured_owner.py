@@ -47,11 +47,13 @@ def check_backend(config,**kwargs): return 'fixture'
 
 
 @pytest.mark.parametrize('scenario', ['unregistered', 'owner-dies', 'native', 'native-failure',
-                                      'stock-first', 'stock-second', 'stock-error'])
+                                      'stock-first', 'stock-second', 'stock-error', 'stock-capacity', 'stock-capacity-late'])
 def test_actual_captured_initial_owner_closes_only_after_actual_children(tmp_path, monkeypatch, scenario):
     stock = scenario.startswith('stock-')
     owner_dies, native = scenario == 'owner-dies', scenario in ('native', 'native-failure') or stock
     native_failure = scenario in ('native-failure', 'stock-error')
+    capacity = scenario == 'stock-capacity'  # #5498: refused at the headroom check, after registration
+    late = scenario == 'stock-capacity-late'  # passes after registration, refused again at native intent
     source, original, modules, _, _, marker = prepared(tmp_path, monkeypatch)
     root = original.root
     proof = root / 'scripts/lib/code_intel_execution.py'
@@ -83,7 +85,20 @@ def cleanup_observation(registration,digest,proof,*,owned_wait):
     payload = tmp_path / 'native-payload'
     if native:
         admission = root / 'scripts/lib/code_intel_cbm_admission.py'
-        admission.write_text(admission.read_text() + '\ndef assess(*args,**kwargs): pass\n')
+        admission.write_text(admission.read_text() + (
+            '\ndef assess(*args,headroom=True,**kwargs):\n'
+            ' if headroom:\n'
+            '  raise _short("headroom at cgroup level 0", limit=10*1024**3, charge=2*1024**3,'
+            ' reserve=2*1024**3, need=8*1024**3)\n'
+            if capacity else
+            '\n_FIXTURE_HEADROOM_CALLS = []\n'
+            'def assess(*args,headroom=True,**kwargs):\n'
+            ' if headroom:\n'
+            '  _FIXTURE_HEADROOM_CALLS.append(1)\n'
+            '  if len(_FIXTURE_HEADROOM_CALLS) > 1:\n'
+            '   raise _short("host available memory", available=9*1024**3, reserve=2*1024**3,'
+            ' need=8*1024**3)\n'
+            if late else '\ndef assess(*args,**kwargs): pass\n'))
         worker = root / 'scripts/lib/code_intel_cbm_worker.py'
         worker.write_text(worker.read_text() + '\nBUILD = ' + repr(build)
                           + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})'
@@ -221,6 +236,28 @@ PhysicalOwner.early=_fixture_pause_before_ack
             child.kill()  # This fixture's captured owner only; EOF retires its children.
             child.communicate(timeout=5)
     assert child.returncode == 0, errors.decode()
+    if capacity or late:
+        # Either admission point: pending, uncharged and unheld; nothing spawned;
+        # the reason (numbers only) is in the log.
+        assert output.split(b'\0') == [b'1', b'native-outcome', claimed['hash'].encode(), b'cbm',
+                                         context.encode(), b'pending', b''], errors.decode()
+        reason = (b'captured reporter refused/failed: AdmissionRefused: headroom at cgroup level 0: '
+                  b'limit 10240 MiB, charge 2048 MiB, reserve 2048 MiB, need 8192 MiB' if capacity else
+                  b'native intent refused: AdmissionRefused: host available memory: '
+                  b'available 9216 MiB, reserve 2048 MiB, need 8192 MiB')
+        assert reason in errors, errors.decode()
+        state = queue.execution_status(claimed['context'])
+        closure = state['control_closure']['data']
+        assert closure['state'] == 'clean' and closure['reason'] == 'normal'
+        assert state['scope_registration'] is not None and state['native_intent'] is None
+        assert state['terminal']['data']['report']['outcome'] == 'refused'
+        assert state['terminal']['data']['report']['payload_started'] is False
+        assert state['safety_kind'] is None and state['launch_permission'] == 'cancelled'
+        assert state['typed_applied_state'] == 'pending' and state['typed_charged_attempts'] == 0
+        assert queue.list_markers()[0]['attempts'] == 0
+        assert not marker.exists() and not payload.exists()
+        assert b'capsule-fixture-private-value' not in output + errors
+        return
     assert marker.read_text() == 'entered'
     fields = output.split(b'\0')
     assert fields == [b'1', b'native-outcome', claimed['hash'].encode(), b'cbm', context.encode(),
