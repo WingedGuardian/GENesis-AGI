@@ -3,7 +3,10 @@
 Genesis-originated messages use the [pull outbox](agent-outbox.md). A reply
 supplies the outgoing message's contextId and metadata.inReplyTo. The first
 distinct reply is reserved atomically with its native task; an exact retry
-reuses that task, and later conversation turns omit inReplyTo.
+reuses that task, and later conversation turns omit inReplyTo. For a same-owner peer, the
+turn a reply starts is told in its system prompt which outgoing message it
+answers, and is given that message's text when the bounded history no longer
+shows it, so the answer is not read as a fresh request.
 
 This is an asynchronous A2A 1.0 HTTP+JSON interface, using SDK 1.2.2 models on
 the existing Flask/runtime loop. Genesis reasons independently with its identity,
