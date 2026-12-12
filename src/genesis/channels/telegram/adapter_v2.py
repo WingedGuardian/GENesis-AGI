@@ -60,7 +60,7 @@ class TelegramAdapterV2(ChannelAdapter):
         conversation_loop: ConversationLoop,
         allowed_users: set[int] | None = None,
         whisper_model: str = "whisper-large-v3",
-        tts_provider: TTSProvider | None = None,
+        tts_ordered_providers: list | None = None,
         config_loader: TTSConfigLoader | None = None,
         reply_waiter: object | None = None,
         engagement_tracker: object | None = None,
@@ -73,7 +73,7 @@ class TelegramAdapterV2(ChannelAdapter):
         self.conversation_loop = conversation_loop
         self.allowed_users = allowed_users or set()
         self.whisper_model = whisper_model
-        self.tts_provider = tts_provider
+        self.tts_ordered_providers = tts_ordered_providers
         self._reply_waiter = reply_waiter
         self._engagement_tracker = engagement_tracker
         self._autonomous_cli_gate = autonomous_cli_gate
@@ -98,10 +98,10 @@ class TelegramAdapterV2(ChannelAdapter):
         # the litellm_delegate._should_log_failure fix (commit cf71db2).
         self._last_offset_write: float | None = None
 
-        if tts_provider:
+        if tts_ordered_providers:
             from genesis.channels.voice import VoiceDeliveryHelper
 
-            self._voice_helper = VoiceDeliveryHelper(tts_provider, config_loader)
+            self._voice_helper = VoiceDeliveryHelper(tts_ordered_providers, config_loader)
         else:
             self._voice_helper = None
 

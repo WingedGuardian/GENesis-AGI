@@ -23,15 +23,15 @@ class VoiceDeliveryHelper:
 
     def __init__(
         self,
-        provider: TTSProvider,
+        provider: TTSProvider | list[TTSProvider],
         config_loader: TTSConfigLoader | None = None,
     ) -> None:
-        self._provider = provider
+        self._provider = provider if isinstance(provider, list) else [provider]
         self._config_loader = config_loader
 
     @property
     def available(self) -> bool:
-        return self._provider is not None
+        return any(p is not None for p in self._provider)
 
     async def synthesize_and_deliver(
         self,
@@ -54,12 +54,22 @@ class VoiceDeliveryHelper:
             text, config.sanitization if config else None
         )
 
-        # Step 1: synthesize
+        # Step 1: synthesize with fallback across providers
         audio = None
-        try:
-            audio = await self._provider.synthesize(sanitized)
-        except Exception:
-            logger.error("TTS synthesis failed for %d chars", len(sanitized), exc_info=True)
+        last_error: str | None = None
+        for provider in self._provider:
+            try:
+                audio = await provider.synthesize(sanitized)
+                break
+            except Exception as exc:
+                last_error = str(exc)
+                logger.error(
+                    "TTS synthesis failed with %s, trying next provider",
+                    provider.__class__.__name__,
+                    exc_info=True,
+                )
+        if not audio:
+            logger.error("TTS synthesis failed across all providers: %s", last_error)
             return False
 
         if not audio:

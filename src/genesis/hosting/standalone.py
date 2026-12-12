@@ -918,23 +918,41 @@ class StandaloneAdapter:
             # TTS
             import os
 
-            tts_provider = None
+            tts_config_loader = None
+            tts_ordered_providers: list | None = None
             tts_enabled = os.environ.get(
                 "TTS_ENABLED", "true",
             ).lower() not in ("false", "0", "no")
             if tts_enabled and rt.provider_registry:
+                from genesis.channels.tts_config import TTSConfigLoader
                 from genesis.providers.types import ProviderCategory
 
+                tts_config_loader = TTSConfigLoader()
+                tts_config = tts_config_loader.load()
                 tts_providers = rt.provider_registry.list_by_category(
                     ProviderCategory.TTS,
                 )
-                if tts_providers:
-                    tts_provider = tts_providers[0]
+                # Build ordered list: configured provider first, then remaining available
+                configured_name = tts_config.provider
+                # Map config short name (e.g. "elevenlabs") to registry name (e.g. "elevenlabs_tts")
+                registry_name = configured_name + "_tts" if configured_name else ""
+                preferred: list = []
+                remaining: list = []
+                for p in tts_providers:
+                    if p.name == registry_name or p.name == configured_name:
+                        preferred.append(p)
+                    else:
+                        remaining.append(p)
+                ordered = preferred + remaining
+                if ordered:
+                    tts_ordered_providers = ordered
+                    log.info(
+                        "TTS provider (config=%s): %s",
+                        configured_name or "first-available",
+                        ordered[0].name,
+                    )
 
-            tts_config_loader = None
-            if tts_provider:
-                from genesis.channels.tts_config import TTSConfigLoader
-
+            if tts_config_loader is None and tts_enabled and rt.provider_registry:
                 tts_config_loader = TTSConfigLoader()
 
             # Reply waiter
@@ -952,7 +970,7 @@ class StandaloneAdapter:
                 config=config,
                 conversation_loop=conversation_loop,
                 runtime=rt,
-                tts_provider=tts_provider,
+                tts_ordered_providers=tts_ordered_providers,
                 config_loader=tts_config_loader,
                 reply_waiter=reply_waiter,
             )
