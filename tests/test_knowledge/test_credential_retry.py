@@ -25,7 +25,7 @@ from genesis.knowledge.processors.base import ProcessedContent
 from genesis.knowledge.processors.registry import ContentProcessorRegistry
 from genesis.knowledge.processors.text import TextProcessor
 from genesis.mcp import memory_mcp
-from genesis.mcp.memory.knowledge import knowledge_ingest_source, reference_delete
+from genesis.mcp.memory.knowledge import knowledge_ingest_source, reference_delete, reference_store
 from genesis.memory.store import MemoryStore
 from genesis.qdrant.collections import VECTOR_DIM, ensure_collections
 
@@ -373,6 +373,305 @@ async def test_cancelled_replay_settles_its_admitted_write_before_releasing_sour
     assert retry["units_created"] == 0 and set(retry["unit_ids"]) > set(initial["unit_ids"])
     assert await RetryReceipt.load(fixture.source) is None
     fixture.distill.distill.assert_awaited_once()
+
+
+async def test_cancelled_replay_leaves_later_pending_credentials_for_the_next_request(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    other = "synthetic-C3 held fixture"
+    fixture.distill.distill.return_value.append(KnowledgeUnit("", other, _DOMAIN))
+    transient = KnowledgeOrchestrator._store_credential_unit
+
+    async def failing(memory, unit, **kwargs):
+        if fixture.state.fail and unit.body == other:
+            raise OSError("synthetic credential write outage")
+        return await transient(memory, unit, **kwargs)
+
+    monkeypatch.setattr(KnowledgeOrchestrator, "_store_credential_unit", staticmethod(failing))
+    initial = await _ingest(fixture.source)
+    assert len((await RetryReceipt.load(fixture.source)).pending) == 2
+    fixture.state.fail = False
+    writing = asyncio.Event()
+    resume = asyncio.Event()
+    published = []
+    publish = RetryAcknowledgement.publish
+
+    async def pause(ack, write_kwargs):
+        published.append(ack.pending.id)
+        if len(published) == 1:
+            writing.set()
+            await resume.wait()
+        return await publish(ack, write_kwargs)
+
+    monkeypatch.setattr(RetryAcknowledgement, "publish", pause)
+    first = asyncio.create_task(_ingest(fixture.source))
+    await asyncio.wait_for(writing.wait(), timeout=5)
+    first.cancel()
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert len(published) == 1
+    assert len((await RetryReceipt.load(fixture.source)).pending) == 1
+
+    retry = await _ingest(fixture.source)
+    assert len(published) == 2
+    assert retry["units_created"] == 1 and len(retry["unit_ids"]) == 4
+    assert set(initial["unit_ids"]) < set(retry["unit_ids"])
+    assert await RetryReceipt.load(fixture.source) is None
+    fixture.distill.distill.assert_awaited_once()
+
+
+async def test_deleting_every_committed_unit_before_first_projection_retires_pending_work(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    retry_module = importlib.import_module("genesis.knowledge.credential_retry")
+    publish = retry_module.publish_source_generation
+    deletion = getattr(reference_delete, "fn", reference_delete)
+
+    async def delete_first(manifest, generation, **kwargs):
+        assert generation.unit_ids and generation.pending
+        for unit_id in generation.unit_ids:
+            assert await deletion(unit_id)
+        return await publish(manifest, generation, **kwargs)
+
+    monkeypatch.setattr(retry_module, "publish_source_generation", delete_first)
+    first = await _ingest(fixture.source)
+    assert first["unit_ids"] == [] and first["units_created"] == 0
+    assert "credential_retry_discarded" in first["quality_flags"]
+    assert "credential_retry_unavailable" not in first["quality_flags"]
+    assert await RetryReceipt.load(fixture.source) is None
+    assert not fixture.manifest.has_source(fixture.source)
+
+    # The deletion is honoured as one after projection is: a matching request
+    # processes the source again instead of replaying the retired credential.
+    monkeypatch.setattr(retry_module, "publish_source_generation", publish)
+    fixture.state.fail = False
+    again = await _ingest(fixture.source)
+    assert fixture.distill.distill.await_count == 2
+    assert again["units_created"] == 3 and not again["quality_flags"]
+    assert await RetryReceipt.load(fixture.source) is None
+
+
+async def _unsaved_receipt(fixture, monkeypatch):
+    save = RetryReceipt.save
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("synthetic receipt storage outage")
+
+    monkeypatch.setattr(RetryReceipt, "save", unavailable)
+    first = await _ingest(fixture.source)
+    monkeypatch.setattr(RetryReceipt, "save", save)
+    assert "credential_retry_unavailable" in first["quality_flags"] and first["error"] is None
+    assert await RetryReceipt.load(fixture.source) is None
+    assert fixture.manifest.source_record(fixture.source)["incomplete"]
+    fixture.state.fail = False
+    return first
+
+
+async def _credentials(fixture):
+    rows = await fixture.db.execute_fetchall("SELECT id FROM knowledge_units WHERE domain = ?", (_DOMAIN,))
+    return {row[0]: await knowledge.get_reference_secret(fixture.db, row[0]) for row in rows}
+
+
+def _rebuild_units(fixture, *, renamed):
+    plain, written, missing = fixture.distill.distill.return_value[:3]
+    if renamed:
+        written = KnowledgeUnit("first fixture renamed", _FIRST, _DOMAIN)
+    fixture.distill.distill.return_value = [plain, written, missing]
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_lost_receipt_extracts_again_and_retires_unreused_credentials(ingest_fixture, monkeypatch, renamed):
+    fixture = ingest_fixture
+    first = await _unsaved_receipt(fixture, monkeypatch)
+    assert len(first["unit_ids"]) == 2
+    old_credentials = await _credentials(fixture)
+    assert sorted(old_credentials.values()) == [_FIRST]
+    _rebuild_units(fixture, renamed=renamed)
+
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["error"] is None and rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert fixture.distill.distill.await_count == 2
+    credentials = await _credentials(fixture)
+    # Exactly one live copy of each credential value.
+    assert sorted(credentials.values()) == sorted([_FIRST, _MISSING])
+    # An identical credential is reused by the insert-only writer; a renamed
+    # one replaces the generation's old row, which is retired.
+    assert bool(set(credentials) & set(old_credentials)) is not renamed
+    assert set(rebuilt["unit_ids"]) == set(fixture.manifest.get_units_for_source(fixture.source))
+    assert set(credentials) < set(rebuilt["unit_ids"])
+    assert set(first["unit_ids"]) - set(old_credentials) < set(rebuilt["unit_ids"])
+    assert rebuilt["units_created"] == (2 if renamed else 1)
+    assert await RetryReceipt.load(fixture.source) is None
+
+    again = await _ingest(fixture.source)
+    assert again["source_type"] == "cached" and again["quality_flags"] == ["duplicate_source"]
+    assert fixture.distill.distill.await_count == 2
+
+
+async def test_failed_retirement_stays_visible_and_retryable(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    await _unsaved_receipt(fixture, monkeypatch)
+    old_credentials = await _credentials(fixture)
+    _rebuild_units(fixture, renamed=True)
+    reference_ops = importlib.import_module("genesis.memory.reference_ops")
+    delete = reference_ops._delete_reference_entry
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("synthetic retirement outage")
+
+    monkeypatch.setattr(reference_ops, "_delete_reference_entry", unavailable)
+    failed = await _ingest(fixture.source)
+    assert failed["error"] and failed["source_type"] != "cached"
+    assert "credential_retry_unavailable" in failed["quality_flags"]
+    assert "credential_retry_rebuilt" not in failed["quality_flags"]
+    assert set(old_credentials) <= set(await _credentials(fixture))
+    assert fixture.manifest.source_record(fixture.source)["incomplete"]
+
+    monkeypatch.setattr(reference_ops, "_delete_reference_entry", delete)
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert sorted((await _credentials(fixture)).values()) == sorted([_FIRST, _MISSING])
+
+
+async def test_rebuild_with_a_still_failing_credential_keeps_its_older_row(ingest_fixture, monkeypatch):
+    # Review repro: the rebuild's own write of A1 fails and the receipt is lost
+    # again, so A1's older row is its only stored copy and must survive.
+    fixture = ingest_fixture
+    await _unsaved_receipt(fixture, monkeypatch)
+    (a1_id,) = await _credentials(fixture)
+    save = RetryReceipt.save
+    transient = KnowledgeOrchestrator._store_credential_unit
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("synthetic receipt storage outage")
+
+    async def a1_outage(memory, unit, **kwargs):
+        if unit.body == _FIRST:
+            raise OSError("synthetic credential write outage")
+        return await transient(memory, unit, **kwargs)
+
+    _rebuild_units(fixture, renamed=True)
+    monkeypatch.setattr(RetryReceipt, "save", unavailable)
+    monkeypatch.setattr(KnowledgeOrchestrator, "_store_credential_unit", staticmethod(a1_outage))
+    partial = await _ingest(fixture.source)
+    assert "credential_unit_not_stored:OSError" in partial["quality_flags"]
+    assert (await _credentials(fixture))[a1_id] == _FIRST
+    entry = fixture.manifest.source_record(fixture.source)
+    assert entry["incomplete"] and a1_id in entry["generation_unit_ids"] and a1_id in entry["unit_ids"]
+
+    # The first complete rebuild retires the carried row once A1 is written again.
+    monkeypatch.setattr(RetryReceipt, "save", save)
+    monkeypatch.setattr(KnowledgeOrchestrator, "_store_credential_unit", staticmethod(transient))
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert sorted((await _credentials(fixture)).values()) == sorted([_FIRST, _MISSING])
+
+
+async def test_publication_failure_after_retirement_records_the_attempts_units(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    await _unsaved_receipt(fixture, monkeypatch)
+    old_credentials = await _credentials(fixture)
+    _rebuild_units(fixture, renamed=True)
+    add_source = ManifestManager.add_source
+
+    def unavailable(*args, **kwargs):
+        raise OSError("synthetic projection outage")
+
+    monkeypatch.setattr(ManifestManager, "add_source", unavailable)
+    failed = await _ingest(fixture.source)
+    assert failed["error"] and "credential_retry_unavailable" in failed["quality_flags"]
+    stored = await _credentials(fixture)
+    assert not set(old_credentials) & set(stored)
+    entry = fixture.manifest.source_record(fixture.source)
+    assert entry["incomplete"] and set(stored) <= set(entry["generation_unit_ids"]) & set(entry["unit_ids"])
+
+    monkeypatch.setattr(ManifestManager, "add_source", add_source)
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    credentials = await _credentials(fixture)
+    assert sorted(credentials.values()) == sorted([_FIRST, _MISSING])
+    assert set(credentials) <= set(fixture.manifest.get_units_for_source(fixture.source))
+
+
+async def test_failed_extraction_after_a_lost_receipt_deletes_nothing(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    await _unsaved_receipt(fixture, monkeypatch)
+    old_credentials = await _credentials(fixture)
+    _rebuild_units(fixture, renamed=True)
+    units = fixture.distill.distill.return_value
+    fixture.distill.distill.side_effect = OSError("synthetic distillation outage")
+    with pytest.raises(OSError):
+        await _ingest(fixture.source)
+    assert await _credentials(fixture) == old_credentials
+    assert fixture.manifest.source_record(fixture.source)["incomplete"]
+
+    fixture.distill.distill.side_effect = None
+    fixture.distill.distill.return_value = units
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert sorted((await _credentials(fixture)).values()) == sorted([_FIRST, _MISSING])
+
+
+async def test_lost_receipt_keeps_an_earlier_generations_credential(ingest_fixture, monkeypatch):
+    # Reproduces the review finding: the entry also carries an earlier
+    # revision's credential, which the receipt-less generation never wrote.
+    fixture = ingest_fixture
+    earlier = "synthetic-Z9 prior-content fixture"
+    plain = KnowledgeUnit("ordinary fixture", "Ordinary synthetic note", "reference.fact")
+    fixture.state.fail = False
+    fixture.distill.distill.return_value = [plain, KnowledgeUnit("old fixture", earlier, _DOMAIN)]
+    assert (await _ingest(fixture.source))["error"] is None
+    earlier_id, = (unit_id for unit_id, value in (await _credentials(fixture)).items() if value == earlier)
+
+    Path(fixture.source).write_text("A synthetic document, revised.")
+    fixture.state.fail = True
+    fixture.distill.distill.return_value = [
+        plain, KnowledgeUnit("first fixture", _FIRST, _DOMAIN), KnowledgeUnit("", _MISSING, _DOMAIN),
+    ]
+    await _unsaved_receipt(fixture, monkeypatch)
+    assert earlier_id in fixture.manifest.source_record(fixture.source)["unit_ids"]
+    _rebuild_units(fixture, renamed=True)
+
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    credentials = await _credentials(fixture)
+    assert credentials[earlier_id] == earlier
+    assert sorted(credentials.values()) == sorted([earlier, _FIRST, _MISSING])
+    assert earlier_id in rebuilt["unit_ids"]
+
+
+async def test_lost_receipt_keeps_a_user_edited_credential(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    await _unsaved_receipt(fixture, monkeypatch)
+    (edited_id,) = await _credentials(fixture)
+    monkeypatch.setattr(memory_mcp, "_qdrant", fixture.qdrant)
+    row = await knowledge.get(fixture.db, edited_id)
+    store = getattr(reference_store, "fn", reference_store)
+    edited_value = "synthetic-E5 user correction"
+    stored = await store(
+        kind="credentials", identifier="unused", value=edited_value, description="fixture",
+        entry_key=row["concept"],
+    )
+    assert stored.startswith(edited_id)
+
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert await knowledge.get_reference_secret(fixture.db, edited_id) == edited_value
+
+
+async def test_lost_receipt_keeps_another_writers_credential_it_deduplicated_onto(ingest_fixture, monkeypatch):
+    fixture = ingest_fixture
+    written = fixture.distill.distill.return_value[1]
+    uploaded_id = await KnowledgeOrchestrator._store_credential_unit(
+        memory_mcp, written, project_type="reference", source="an uploaded fixture",
+        purpose=None, origin_class="external_untrusted",
+    )
+    first = await _unsaved_receipt(fixture, monkeypatch)
+    assert uploaded_id in first["unit_ids"]
+    _rebuild_units(fixture, renamed=True)
+
+    rebuilt = await _ingest(fixture.source)
+    assert rebuilt["quality_flags"] == ["credential_retry_rebuilt"]
+    assert await knowledge.get_reference_secret(fixture.db, uploaded_id) == _FIRST
 
 
 async def test_changed_ingest_options_do_not_consume_old_replay(ingest_fixture):

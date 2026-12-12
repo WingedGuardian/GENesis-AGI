@@ -127,6 +127,7 @@ class KnowledgeOrchestrator:
     ) -> IngestResult:
         from genesis.db.request_database import settle_resource_task
         from genesis.knowledge.credential_retry import (
+            RETRY_REBUILT,
             RetryReceipt,
             fingerprint,
             publish_source_generation,
@@ -173,9 +174,9 @@ class KnowledgeOrchestrator:
                 retry_enabled and receipt is not None and receipt.options == options and file_before is not None
                 and receipt.file_digest == file_before[0]
             ):
-                return await settle_resource_task(asyncio.create_task(
-                    replay_credentials(self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose)
-                ))
+                return await replay_credentials(
+                    self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose,
+                )
 
         try:
             content, origin = await self._prepare_ingest_input(source, read_path, processor)
@@ -214,15 +215,18 @@ class KnowledgeOrchestrator:
             retry_enabled and receipt is not None and receipt.options == options and receipt.revision == revision
             and origin is None and receipt.file_digest is None
         ):
-            return await settle_resource_task(asyncio.create_task(
-                replay_credentials(self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose)
-            ))
+            return await replay_credentials(
+                self._manifest, self._store_credential_unit, receipt, project_type=project_type, purpose=purpose,
+            )
+        lost = None
         if receipt is None and retry_enabled:
             entry = self._manifest.source_record(source)
             if entry and entry.get("incomplete") and entry.get("content_hash") == content_hash and (
                 entry.get("ingest_options") == options
             ):
-                return IngestResult(source, "cached", 0, unit_ids=entry["unit_ids"], quality_flags=[RETRY_UNAVAILABLE])
+                # The receipt was never saved. Extract again; publication then
+                # retires the credentials this generation wrote that were not reused.
+                lost = entry
         if receipt is None and self._manifest.has_unchanged_source(source, content_hash, ingest_options=options):
             return IngestResult(
                 source=source,
@@ -374,7 +378,7 @@ class KnowledgeOrchestrator:
         try:
             unit_ids, created_count = await settle_resource_task(asyncio.create_task(publish_source_generation(
                 self._manifest, generation, managed=managed,
-                can_retry=origin is None or file_verified, flags=quality_flags,
+                can_retry=origin is None or file_verified, flags=quality_flags, lost=lost,
             )))
         except Exception as exc:
             if tree_task is not None:
@@ -386,6 +390,9 @@ class KnowledgeOrchestrator:
                 source, content.source_type, 0, quality_flags=[*quality_flags, RETRY_UNAVAILABLE],
                 error="Knowledge source provenance is unavailable.",
             )
+        if lost is not None:
+            # Reported once, on this response; replays of the new generation omit it.
+            quality_flags.insert(0, RETRY_REBUILT)
 
         # 9. Collect tree indexing result (if started)
         tree_doc_id = await self._collect_tree_result(tree_task, source, quality_flags)

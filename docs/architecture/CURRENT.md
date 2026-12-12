@@ -1918,8 +1918,22 @@ other intake evidence retains its dated basis.
   once it has no live units. SQLite retains at most one active generation per
   source, keyed by a digest of the source identity. The read-only query CLI
   blocks access to receipt rows, and backups follow existing retention.
-  Quality flags distinguish pending writes, unavailable retry state and
-  permanent card refusals.
+  If the receipt itself cannot be saved, the incomplete manifest entry records
+  the unit IDs that generation's own writes returned. The next matching request
+  extracts the source again first; the insert-only writer reuses identical
+  credentials. It first records the units it stored on the incomplete entry,
+  so a later failure leaves them retirable. If any credential is still
+  unwritten, it deletes nothing and carries the candidates forward. Otherwise,
+  under the knowledge writer lock, it deletes only that generation's
+  credentials the new extraction did not reuse, and only when the
+  held record shows an untrusted write whose provenance is this source and no
+  other source or receipt owns the unit. User-edited credentials, other
+  writers' credentials and earlier generations' credentials are kept. A failed
+  extraction deletes nothing. A failed retirement, a failed publication or an
+  unreadable manifest returns an error with the incomplete entry kept, so the
+  request stays retryable and is never cached.
+  Quality flags distinguish pending writes, unavailable retry state, a rebuilt
+  source and permanent card refusals.
   Scoped caller-file change: optional orchestrator read locations keep original
   source/directory identities in manifest/cache/tree keys; actual file extraction,
   original copies and PageIndex uploads use the read location. Omitted options

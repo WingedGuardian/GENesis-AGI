@@ -997,7 +997,12 @@ async def knowledge_ingest_source(
     source and options to retry the failed units. The result returns cumulative
     unit IDs and counts only newly created units. A URL may be fetched again
     to verify its revision. Check each result's quality flags for unresolved
-    credential writes and refusals.
+    credential writes and refusals. A result with an error may omit units
+    that were already committed from its count and unit IDs. If the retry
+    state could not be saved, a matching request extracts the source again,
+    reuses identical credentials and, once it has stored every credential,
+    deletes only credentials that attempt's ingest wrote and the new
+    extraction did not reproduce.
 
     Args:
         source: File path or URL to ingest.
@@ -1039,7 +1044,10 @@ async def knowledge_ingest_batch(
 
     Repeating a reference batch with the same options can retry failed
     credential writes for its unchanged files. Check each source's quality
-    flags for unresolved credential writes and refusals.
+    flags for unresolved credential writes and refusals. A source result with
+    an error may omit units that were already committed from its count and
+    unit IDs. If a file's retry state could not be saved, a repeat extracts
+    it again and retires only that attempt's own unreproduced credentials.
 
     Args:
         directory: Path to directory containing files to ingest.

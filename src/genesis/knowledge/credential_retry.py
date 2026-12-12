@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 CURATED_PIPELINE = "curated"
+RETRY_DISCARDED = "credential_retry_discarded"
+RETRY_REBUILT = "credential_retry_rebuilt"
 
 
 def fingerprint(*fields) -> str:
@@ -245,21 +247,50 @@ class RetryAcknowledgement:
 
 async def publish_source_generation(
     manifest: ManifestManager, generation: RetryReceipt, *, managed: bool, can_retry: bool, flags: list[str],
+    lost: dict | None = None,
 ) -> tuple[list[str], int]:
+    """Project a stored generation; ``lost`` is a replaced entry whose receipt was never saved."""
 
     # The same writer orders reference deletion and credential publication.
     # Refresh ownership here, after potentially lengthy extraction and storage.
     lock = writer(path=env.genesis_db_path()) if managed else contextlib.nullcontext()
+    own = list(generation.unit_ids)
+    carried: list[str] = []
     async with lock:
         prior = None
         if managed:
+            if lost is not None:
+                if lost.get("retry_generation"):
+                    # Record this attempt's stored units on the generation it
+                    # replaces first, so any later failure leaves them retirable.
+                    await publish_manifest(
+                        manifest.add_generation_units, generation.source, lost["retry_generation"], own,
+                    )
+                if generation.pending:
+                    # A credential is still unwritten, and its older row may be
+                    # the only copy. Retire nothing; carry the candidates forward.
+                    carried = [unit_id for unit_id in lost.get("generation_unit_ids", []) if unit_id not in own]
+                else:
+                    await _retire_lost_credentials(manifest, generation.source, lost, keep=set(own))
             prior = await RetryReceipt.load(generation.source)
             entry = manifest.source_record(generation.source)
             prior_ids = list(entry.get("unit_ids", [])) if entry else []
             if prior is not None:
                 prior_ids.extend(prior.unit_ids)
-            live_ids = await live_unit_ids(list(dict.fromkeys([*prior_ids, *generation.unit_ids])))
-            created = len((set(generation.unit_ids) - set(prior_ids)).intersection(live_ids))
+            committed = list(dict.fromkeys([*prior_ids, *generation.unit_ids]))
+            live_ids = await live_unit_ids(committed)
+            # Units only this attempt recorded on the lost entry are still new.
+            recorded = set(own) - set(lost.get("unit_ids", [])) if lost is not None else set()
+            created = len((set(generation.unit_ids) - (set(prior_ids) - recorded)).intersection(live_ids))
+            if generation.pending and committed and not live_ids:
+                # Every committed unit was deleted before this first projection.
+                # Retire the pending work, as a deletion after projection does;
+                # a generation that committed nothing stays retryable.
+                flags.append(RETRY_DISCARDED)
+                await retire_generation(manifest, generation, committed)
+                if prior is not None:
+                    await prior.remove()
+                return [], 0
             generation.unit_ids = live_ids
         else:
             created = len(generation.unit_ids)
@@ -281,6 +312,7 @@ async def publish_source_generation(
             extracted_path=generation.extracted_path, original_path=generation.original_path,
             unit_ids=generation.unit_ids, content_hash=generation.content_hash, ingest_options=generation.options,
             incomplete=bool(generation.pending), retry_generation=generation.generation if managed else None,
+            generation_unit_ids=[*own, *carried],
         )
         if saved:
             generation.projected = True
@@ -288,6 +320,64 @@ async def publish_source_generation(
         elif prior is not None:
             await prior.remove()
         return generation.unit_ids, created
+
+async def retire_generation(manifest: ManifestManager, generation: RetryReceipt, committed: list[str]) -> None:
+    """Tombstone a generation whose committed units are all gone, keeping no pending work."""
+    generation.pending, generation.unit_ids = [], committed
+    await publish_manifest(manifest.project_retry, generation, [])
+
+
+async def _retire_lost_credentials(manifest: ManifestManager, source: str, lost: dict, *, keep: set[str]) -> None:
+    """Delete credentials a receipt-less generation wrote that re-extraction did not reuse.
+
+    The caller holds the writer, so ownership and the deletes are decided
+    together. Only an untrusted credential this source's ingest wrote is
+    deleted. A user-edited credential, another writer's credential that the
+    ingest deduplicated onto, and anything another source or receipt also
+    owns are kept. An unreadable manifest raises before anything is deleted.
+
+    It deletes through the private ``_delete_reference_entry`` because the public
+    wrapper takes the same non-reentrant writer lock and would deadlock. That
+    also skips the wrapper's cancellation shield, so the caller must settle this
+    call against cancellation; the orchestrator does, by running
+    ``publish_source_generation`` under ``settle_resource_task``.
+    """
+    from genesis.db.crud import knowledge
+    from genesis.mcp import memory_mcp
+    from genesis.memory.reference_ops import _delete_reference_entry
+
+    candidates = [unit_id for unit_id in lost.get("generation_unit_ids", []) if unit_id not in keep]
+    if not candidates:
+        return
+    memory_mcp._require_init()
+    db = memory_mcp._db
+    elsewhere = manifest.units_owned_elsewhere(source)
+    for (receipt,) in await db.execute_fetchall(
+        "SELECT receipt FROM knowledge_credential_retries WHERE source_key != ?", (fingerprint(source),),
+    ):
+        elsewhere.update(json.loads(receipt).get("unit_ids", []))
+    for unit_id in candidates:
+        if unit_id in elsewhere:
+            continue
+        rows = await db.execute_fetchall(
+            "SELECT k.project_type, k.domain, k.ingestion_source, s.meta FROM knowledge_units k "
+            "LEFT JOIN reference_secrets s ON s.id = k.secret_ref WHERE k.id = ?",
+            (unit_id,),
+        )
+        if not rows:
+            continue
+        project_type, domain, ingested_from, meta = rows[0]
+        try:
+            provenance = json.loads(meta).get("provenance") if meta else None
+        except ValueError:
+            provenance = None
+        source_doc = provenance.get("source_doc") if isinstance(provenance, dict) else None
+        if (
+            knowledge.holds_secret(project_type, domain) and source_doc == source
+            and ingested_from in (None, source) and knowledge._meta_fields(meta)[1] == knowledge.UNTRUSTED
+        ):
+            await _delete_reference_entry(db, memory_mcp._store, unit_id)
+
 
 async def publish_manifest(operation, /, *args, **kwargs):
     from genesis.db.request_database import settle_resource_task
@@ -299,6 +389,7 @@ async def publish_manifest(operation, /, *args, **kwargs):
 async def replay_credentials(
     manifest: ManifestManager, store_credential, receipt: RetryReceipt, *, project_type: str, purpose: list[str] | None,
 ) -> IngestResult:
+    from genesis.db.request_database import settle_resource_task
     from genesis.mcp import memory_mcp
     from genesis.memory.provenance import derive_origin_class
 
@@ -306,17 +397,19 @@ async def replay_credentials(
     origin_class = derive_origin_class(source_pipeline="curated", collection="knowledge_base")
     for pending in receipt.pending:
         try:
-            await store_credential(
+            # Settle only the admitted write. A cancellation raises here and
+            # leaves the later pending items in the receipt for the next request.
+            await settle_resource_task(asyncio.create_task(store_credential(
                 memory_mcp, pending.unit, project_type=project_type, source=receipt.source, purpose=purpose,
                 origin_class=origin_class, retry_ack=RetryAcknowledgement(
                     receipt.source, receipt.generation, pending, manifest,
                 ),
-            )
+            )))
         except Exception as exc:
             logger.warning("A credential replay deferred (%s)", type(exc).__name__)
 
     try:
-        return await _finish_credential_retry(manifest, receipt)
+        return await settle_resource_task(asyncio.create_task(_finish_credential_retry(manifest, receipt)))
     except Exception as exc:
         logger.warning("Could not project credential retry state (%s)", type(exc).__name__)
         return IngestResult(
@@ -332,7 +425,7 @@ async def _finish_credential_retry(manifest: ManifestManager, receipt: RetryRece
         await db.execute("BEGIN IMMEDIATE")
         current = await RetryReceipt.load(receipt.source, db=db)
         if current is None and receipt.is_tombstoned(manifest):
-            return IngestResult(receipt.source, receipt.source_type, 0, quality_flags=["credential_retry_discarded"])
+            return IngestResult(receipt.source, receipt.source_type, 0, quality_flags=[RETRY_DISCARDED])
         if current is None or current.generation != receipt.generation:
             raise RuntimeError("Credential retry state changed during replay")
         live_ids = await current.live_unit_ids(db=db)
@@ -344,7 +437,7 @@ async def _finish_credential_retry(manifest: ManifestManager, receipt: RetryRece
             await current.save(db=db)
         await db.commit()
     if discarded:
-        return IngestResult(receipt.source, current.source_type, 0, quality_flags=["credential_retry_discarded"])
+        return IngestResult(receipt.source, current.source_type, 0, quality_flags=[RETRY_DISCARDED])
     new_ids = set(current.created_ids) - set(receipt.created_ids)
     return IngestResult(
         receipt.source, current.source_type, len(new_ids.intersection(live_ids)),

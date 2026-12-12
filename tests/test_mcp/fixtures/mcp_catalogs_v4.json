@@ -3470,7 +3470,7 @@
     {
       "name": "knowledge_ingest_batch",
       "title": "Knowledge Ingest Batch",
-      "description": "Batch-ingest all supported files from a directory.\n\nRepeating a reference batch with the same options can retry failed\ncredential writes for its unchanged files. Check each source's quality\nflags for unresolved credential writes and refusals.",
+      "description": "Batch-ingest all supported files from a directory.\n\nRepeating a reference batch with the same options can retry failed\ncredential writes for its unchanged files. Check each source's quality\nflags for unresolved credential writes and refusals. A source result with\nan error may omit units that were already committed from its count and\nunit IDs. If a file's retry state could not be saved, a repeat extracts\nit again and retires only that attempt's own unreproduced credentials.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -3532,7 +3532,7 @@
     {
       "name": "knowledge_ingest_source",
       "title": "Knowledge Ingest Source",
-      "description": "Ingest a file or URL into the knowledge base via the full pipeline.\n\nDetects source type, extracts content, distills into knowledge units,\nand stores with curated authority tier.\n\nFor a reference source with a failed credential write, repeat the same\nsource and options to retry the failed units. The result returns cumulative\nunit IDs and counts only newly created units. A URL may be fetched again\nto verify its revision. Check each result's quality flags for unresolved\ncredential writes and refusals.",
+      "description": "Ingest a file or URL into the knowledge base via the full pipeline.\n\nDetects source type, extracts content, distills into knowledge units,\nand stores with curated authority tier.\n\nFor a reference source with a failed credential write, repeat the same\nsource and options to retry the failed units. The result returns cumulative\nunit IDs and counts only newly created units. A URL may be fetched again\nto verify its revision. Check each result's quality flags for unresolved\ncredential writes and refusals. A result with an error may omit units\nthat were already committed from its count and unit IDs. If the retry\nstate could not be saved, a matching request extracts the source again,\nreuses identical credentials and, once it has stored every credential,\ndeletes only credentials that attempt's ingest wrote and the new\nextraction did not reproduce.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

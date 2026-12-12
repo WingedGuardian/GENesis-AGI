@@ -191,6 +191,7 @@ async def test_no_unexpected_tables(db):
         "peer_settings",  # peer registry: install-wide peer mode (one row)
         "peers",  # peer registry: admitted peers
         "peer_grants",  # peer registry: per-peer grants
+        "knowledge_credential_retries",  # private receipts for failed credential ingest writes
         "peer_outbox",  # retained collection and reply anchors
         "resume_marks",  # /resume done-marker verdicts, one row per judged session
         "learned_rules",  # rules learned from the owner's corrections
