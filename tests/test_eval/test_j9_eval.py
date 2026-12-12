@@ -1418,11 +1418,12 @@ async def test_run_weekly_aggregation_writes_new_dimensions(db):
         "goals",
         "noise",
         "dev_quality",
+        "misses",
     }
     missing = expected - results.keys()
     assert not missing, f"dimensions failed silently: {missing}"
 
-    for dim in ("approvals", "goals", "noise"):
+    for dim in ("approvals", "goals", "noise", "misses"):
         snap = await j9_eval.get_latest_snapshot(db, dimension=dim)
         assert snap is not None, f"no snapshot written for {dim}"
 

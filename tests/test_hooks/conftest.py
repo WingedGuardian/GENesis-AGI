@@ -238,6 +238,18 @@ def _hermetic_review_bodies(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _hermetic_check_runs(monkeypatch):
+    """Pin the substitute lookup's check-run read (#4927) for EVERY hook test.
+
+    ``_substitute_reviewers_at_head`` also asks GitHub for a reviewer's check run
+    at the head. Unpinned, every substitute test would spawn a real ``gh`` call.
+    No check runs is the honest default: a test that says nothing about them sees
+    none. tests/test_hooks/test_check_run_substitute.py overrides it per case."""
+    monkeypatch.setenv("_TEST_GH_CHECK_RUNS", '{"total_count": 0, "check_runs": []}')
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_rounds_row(monkeypatch):
     """Pin the ``--check-pr`` ``rounds`` row for EVERY hook test.
 

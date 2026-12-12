@@ -2539,6 +2539,33 @@ def test_no_defect_coverage_validates_cited_record(repo, tmp_path, monkeypatch, 
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("key", ["r20:2", "i30"])
+@pytest.mark.parametrize("shape,covered", [
+    ("(aside)\nNo-defect: {k}\nEvidence: fine.", True),
+    ("(aside)\n\nNo-defect: {k}\nEvidence: fine.", True),
+    ("(aside)\r\n\r\nNo-defect: {k}\r\nEvidence: fine.", True),
+    ("(aside)\n\n\nNo-defect: {k}\nEvidence: fine.", False),
+    ("(aside)\n(aside)\nNo-defect: {k}\nEvidence: fine.", False),
+    ("Note\nNo-defect: {k}\nEvidence: fine.", False),
+    ("(Aside)\nNo-defect: {k}\nEvidence: fine.", False),
+    ("(aside) x\nNo-defect: {k}\nEvidence: fine.", False),
+    ("(aside)\nNo-defect: {k}", False),
+    ("(aside)\nNo-defect: {k}\n \n", False),
+    ("(aside)", False),
+])
+def test_no_defect_comment_may_open_with_one_aside_line(repo, tmp_path, monkeypatch, key, shape, covered):
+    path, head = repo
+    _commit_reflection(path, tmp_path, _reflection(keys=[key], head=head, decision="acknowledge",
+        dispositions=[f"Disposition: {key} no-defect comment=9"]))
+    record = dict(id=9, author_association="OWNER", created_at="2026-01-01T00:00:00Z",
+                  updated_at="2026-01-01T00:00:00Z", body=shape.format(k=key),
+                  pull_request_url="https://api.github.com/repos/o/r/pulls/8",
+                  issue_url="https://api.github.com/repos/o/r/issues/8")
+    original = rr._run
+    monkeypatch.setattr(rr, "_run", lambda argv, **kw: (0, json.dumps(record), "") if argv[0] == "gh" else original(argv, **kw))
+    assert _covered(path, head, repo="o/r", number=8) == ({key} if covered else set())
+
+
 def test_superseded_normal_citation_is_not_fetched(repo, tmp_path, monkeypatch):
     path, head = repo
     for citation in (8, 9):

@@ -1,0 +1,1 @@
+- Add explicit commissioning and status commands for authenticated transcript-pool generations ahead of seeding and writer activation.
