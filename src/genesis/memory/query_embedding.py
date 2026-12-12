@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import json
 import re
 import sqlite3
 from contextlib import closing, suppress
@@ -107,27 +109,106 @@ def _stored_values(rows) -> set[str]:
     return values
 
 
-def _contains_value(text: str, values: set[str]) -> bool:
-    for view in {text, canonical_text(text)}:
+# A query above this length is withheld rather than checked or truncated. At
+# 4096 characters and 200 held values, the slowest synthetic shape measured
+# 78 to 110 ms for the whole preparation on a loaded host; 8192 characters
+# measured 138 to 217 ms.
+_MAX_QUERY_CHARS = 4096
+# Decoded string literals the check may compare, in characters per query.
+_MAX_VIEW_CHARS = 8 * _MAX_QUERY_CHARS
+_NESTED_LITERALS = 3
+# A start is any quote not escaped by an odd run of backslashes, so each
+# decoder reads each stretch of the query once.
+_UNESCAPED_QUOTE = {quote: re.compile(rf"(?<!\\)(?:\\\\)*({quote})") for quote in "\"'"}
+# The shortest Python literal body from a start: up to the next unescaped
+# quote of its kind or a line break.
+_PYTHON_BODY = {quote: re.compile(rf"(?:[^{quote}\\\r\n]|\\.)*", re.DOTALL) for quote in "\"'"}
+# Python's compiler warns about an unknown escape or an octal one above \377
+# rather than rejecting it. A body holding one is left to JSON, whose decoder
+# covers its spelling of the same text.
+_PYTHON_ESCAPE = re.compile(r"\\([4-7][0-7]{2}|.)", re.DOTALL)
+_PYTHON_ESCAPE_KINDS = frozenset("\n\\'\"abfnrtv01234567xNuU")
+
+
+def _python_warns(body: str) -> bool:
+    return any(
+        len(kind) == 3 or kind not in _PYTHON_ESCAPE_KINDS
+        for kind in (m.group(1) for m in _PYTHON_ESCAPE.finditer(body))
+    )
+
+
+def _string_literals(text: str):
+    """Decode the JSON and Python string literals in *text* with their own
+    parsers. A literal with no closing quote runs to the end of the line
+    (Python) or of the text (JSON), as truncated or fragmentary input does."""
+    closed = text + '"'
+    for start in [0, *(m.end() for m in _UNESCAPED_QUOTE['"'].finditer(text))]:
+        with suppress(ValueError):
+            literal, end = json.decoder.scanstring(closed, start, False)
+            if literal != closed[start : end - 1]:
+                yield literal
+    for quote in "\"'":
+        for start in [0, *(m.end() for m in _UNESCAPED_QUOTE[quote].finditer(text))]:
+            body = _PYTHON_BODY[quote].match(text, start).group()
+            if "\\" in body and not _python_warns(body):
+                with suppress(SyntaxError, ValueError):
+                    yield ast.literal_eval(quote + body + quote)
+
+
+def _views(text: str) -> set[str]:
+    """*text*, its canonical form, and every string literal it spells, decoded
+    exactly and then canonicalised, up to three nested layers."""
+    views: set[str] = set()
+    budget = _MAX_VIEW_CHARS
+    layer = [text]
+    for depth in range(_NESTED_LITERALS + 1):
+        found = []
+        for view in layer:
+            for spelling in (view, canonical_text(view)):
+                if spelling in views:
+                    continue
+                budget -= len(spelling)
+                if budget < 0:
+                    raise QueryEmbeddingWithheld("query_too_complex")
+                views.add(spelling)
+                if depth < _NESTED_LITERALS:
+                    found.extend(literal for literal in _string_literals(spelling) if literal not in views)
+        layer = found
+    return views
+
+
+def _needles(values: set[str]):
+    # Compare each held value as stored and in canonical form, since a
+    # canonical view also rewrites the value's own characters.
+    forms = {" ".join(form.split()) for value in values for form in (value, canonical_text(value))}
+    long_forms = [form for form in forms if len(form) >= 6]
+    short = [re.escape(form) for form in forms if 0 < len(form) < 6]
+    short_pattern = re.compile(rf"(?<!\w)(?:{'|'.join(short)})(?!\w)") if short else None
+    return long_forms, short_pattern
+
+
+def _contains_value(text: str, needles) -> bool:
+    long_forms, short_pattern = needles
+    for view in _views(text):
         normalized = " ".join(view.split())
-        for value in values:
-            if len(value) >= 6:
-                if value in normalized:
-                    return True
-            elif re.search(rf"(?<!\w){re.escape(value)}(?!\w)", normalized):
-                return True
+        if any(form in normalized for form in long_forms):
+            return True
+        if short_pattern is not None and short_pattern.search(normalized):
+            return True
     return False
 
 
 def _prepare_query(query: str, rows) -> str:
-    values = _stored_values(rows)
-    if _contains_value(query, values):
+    if len(query) > _MAX_QUERY_CHARS:
+        raise QueryEmbeddingWithheld("query_too_long")
+    needles = _needles(_stored_values(rows))
+    if _contains_value(query, needles):
         raise QueryEmbeddingWithheld("stored_credential")
     cleaned, failed = scrub.scrub_text(query)
     if failed or cleaned is None:
         raise QueryEmbeddingWithheld("query_scrub_unavailable")
     # Scrubbing structured text may turn a representation into a literal.
-    if _contains_value(cleaned, values) or any(
+    if _contains_value(cleaned, needles) or any(
         scan_outbound_normalised(view) - LOCATION_FINDINGS for view in {cleaned, canonical_text(cleaned)}
     ):
         raise QueryEmbeddingWithheld("protected_query")

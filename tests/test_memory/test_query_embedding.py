@@ -81,6 +81,57 @@ async def test_withholds_committed_full_value_before_cache(wire_provider, held):
             await embed_recall_query(provider, f"find {_FIXTURE_VALUE.replace(' ', chr(9))}", db=db)
 
 
+_A_UMLAUT = "\N{LATIN SMALL LETTER A WITH DIAERESIS}"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'fixture "clasp" indigo',
+        "fixture\\clasp\\indigo",
+        "fixture\nclasp\tindigo-\u00e4",
+        # Spellings canonical_text would alter beyond the escape itself.
+        "fixture-clasp-\N{GRINNING FACE}-indigo",
+        f"fix%41ture-clasp-{_A_UMLAUT}",
+        f"fix&amp;ture-clasp-{_A_UMLAUT}",
+        "fixture-clas\N{COMBINING ACUTE ACCENT}p",
+        "fixture-\N{HALFWIDTH KATAKANA LETTER A}clasp",
+        "fixture\N{FULLWIDTH LATIN CAPITAL LETTER A}clasp",
+        "fix" + "\\" + f"u0041ture-{_A_UMLAUT}",
+        "fixture\x01clasp",
+        "fixture-\N{TAG LATIN CAPITAL LETTER A}-clasp",
+    ],
+)
+async def test_value_inside_a_json_string_never_reaches_the_provider(wire_provider, value):
+    provider, wire = wire_provider
+    async with aiosqlite.connect(":memory:") as db:
+        await create_all_tables(db)
+        await _credential(db, value=value)
+        for query in (
+            "find " + json.dumps({"snippet": value}),
+            "find " + json.dumps(json.dumps({"snippet": value})),
+            "find " + repr(value),
+        ):
+            with pytest.raises(QueryEmbeddingWithheld, match="stored_credential"):
+                await embed_recall_query(provider, query, db=db)
+        clean = "find " + json.dumps({"snippet": "garden notes"})
+        assert await embed_recall_query(provider, clean, db=db) == _VECTOR
+    assert wire == [clean]
+
+
+async def test_over_length_query_is_withheld_not_truncated(wire_provider):
+    provider, wire = wire_provider
+    limit = query_embedding._MAX_QUERY_CHARS
+    at_limit = ("garden notes " * limit)[:limit]
+    async with aiosqlite.connect(":memory:") as db:
+        await create_all_tables(db)
+        await _credential(db)
+        with pytest.raises(QueryEmbeddingWithheld, match="query_too_long"):
+            await embed_recall_query(provider, at_limit + "x", db=db)
+        assert await embed_recall_query(provider, at_limit, db=db) == _VECTOR
+    assert wire == [at_limit]
+
+
 async def test_short_value_matches_whole_tokens_and_clean_query_supports_cache(wire_provider):
     provider, wire = wire_provider
     async with aiosqlite.connect(":memory:") as db:

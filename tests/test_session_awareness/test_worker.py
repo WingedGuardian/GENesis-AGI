@@ -87,6 +87,35 @@ async def test_ranked_verdict_and_entity_query(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_non_utf8_database_name_reaches_ranking(tmp_path):
+    sessions, state = tmp_path / "s", tmp_path / "sa"
+    _seed_theme(sessions)
+    # A non-UTF-8 byte arrives as a surrogate escape in the str path.
+    path = tmp_path / os.fsdecode(b"ambient \xff ?#.db")
+    conn = sqlite3.connect(os.fsencode(path))
+    with conn:
+        conn.execute("CREATE TABLE marker (x)")
+        conn.execute("INSERT INTO marker VALUES (7)")
+    conn.close()
+
+    async def rank(**kwargs):
+        assert await kwargs["db"].execute_fetchall("SELECT x FROM marker") == [(7,)]
+        return []
+
+    with patch.object(worker_mod, "rank_candidates", new=AsyncMock(side_effect=rank)) as rc:
+        result = await run_worker(
+            SID,
+            no_arbiter=True,
+            sessions_root=sessions,
+            state_root=state,
+            db_path=path,
+            qdrant_url="http://127.0.0.1:1",
+        )
+    assert rc.await_count == 1
+    assert result["status"] == "no_arbiter"
+
+
+@pytest.mark.asyncio
 async def test_slots_busy_fail_closed(tmp_path, monkeypatch):
     sessions, state = tmp_path / "s", tmp_path / "sa"
     _seed_theme(sessions)
