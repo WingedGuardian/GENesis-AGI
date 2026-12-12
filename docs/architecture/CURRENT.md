@@ -2479,7 +2479,9 @@ the shared banner is not an assertion about all concurrent sessions.
   settles as a preparation refusal (pending, uncharged, no provider hold) and the
   runner logs its MiB numbers; a refused claim logs a line each tick, and a request
   whose attempts keep ending pending for 2 h (from its first unresolved attempt)
-  queues a health alert.
+  queues a health alert. A claim refused because the provider holds a recorded
+  safety hold queues a health alert at once, per provider, repeated daily until
+  supervised recovery clears the hold.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible

@@ -988,6 +988,20 @@ once that has lasted 2 hours, counted from its first still-unresolved attempt
 (time spent waiting for an idle host does not count; a consumed or failed
 attempt resets it). The alert is per request, and the alert queue's 24-hour
 dedup repeats it daily while the condition lasts.
+When a claim is refused because the provider holds a recorded safety hold (the
+claim's own predicate, which `status-recovery` reports as
+`recorded_provider_hold`), the runner also queues a health alert right away,
+keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
+repeated daily by the same dedup. It names `status-recovery` and the supervised
+recovery verbs. It repeats while a retry grant is open but not yet claimed
+(`status-recovery` shows the grant), pauses while no request is pending (a
+claimed trial removes it), and stops for good once `accept-retry` accepts the
+hold. Only the provider hold alerts: a claim refused for a control obligation,
+which the queue reconciles itself, logs the line above without an alert (#2798
+tracks a broader queue health check). A request refused for another reason (in
+flight, no longer pending) does not alert, nor does a held request while CBM is disabled or the
+host is not idle (the runner skips those before claiming). A hold check that
+fails logs `hold state unavailable` and the tick continues.
 
 Provider safety persists across ordinary enqueue and commit generations. The
 reader recognizes coverage only from the exact selected trial's clean terminal,
