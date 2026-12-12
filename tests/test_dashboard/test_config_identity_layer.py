@@ -1,8 +1,8 @@
 """The dashboard edits CONVERSATION.md / STEERING.md into their local layer (#2862).
 
 A save never writes the tracked file. It stores the layer that makes the file
-resolve to the edited text, refuses a stale save, and shares the steering
-writer's lock.
+resolve to the edited text, refuses a stale save, and holds the identity
+directory's lock for the version check and the write.
 """
 
 from __future__ import annotations
@@ -105,10 +105,10 @@ def test_resaving_a_replaced_file_does_not_stack_notes(cfg):
     assert read_identity("STEERING.md", identity).count("is replaced by") == 1
 
 
-def test_a_stale_save_is_refused_and_keeps_the_captured_rule(cfg):
+def test_a_stale_save_is_refused_and_keeps_the_owner_rule(cfg):
     client, identity = cfg
     data = _open(client)
-    IdentityLoader(identity_dir=identity).add_steering_rule("Never drop this rule")
+    (identity / "STEERING.local.md").write_text("Never drop this rule\n", encoding="utf-8")
     resp = client.put(
         "/api/genesis/config-files/STEERING.md",
         json={"content": data["content"] + "\nedit\n", "version": data["version"]},

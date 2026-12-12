@@ -2529,7 +2529,13 @@ findings below, a gated `gh pr merge`:
   record with a BODY counts: an empty-body record at head is the wrapper GitHub
   makes when the bot replies inside a thread, not a review of the head. Asking in
   conversation replaced a native permission prompt the first version raised
-  (same ruling). The gate prints a NOTE naming the stand-in and marks its
+  (same ruling). A reviewer that posts no review object when it finds nothing
+  counts by its check run instead (#4927): CodeRabbit's `CodeRabbit` run from its
+  own App, at exactly the head, completed `success`, whose `details_url` names
+  this PR. Rate limited (`neutral`) and filtered (`skipped`) runs never count;
+  an unreadable read, or a finished run whose link names no readable PR, is said
+  as such in both the refusal and the `--check-pr` row (retry, do not override). The registry is
+  `review_findings.CHECK_RUN_REVIEWS`. The gate prints a NOTE naming the stand-in and marks its
   override-log row `codex-freshness:used`; every other gate still applies, and
   the `--match-head-commit` binding is labelled with the reviewer that verified
   the head, so no fallback-evidence file is needed on this path. With both sigils
