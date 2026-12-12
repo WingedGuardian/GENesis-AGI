@@ -1070,7 +1070,8 @@ that asks for the run: the timer, `request-retry`, `claim-selected` and
 `PWD` or a shell `PATH` would make a grant, its claim and its acceptance
 disagree. The values come from the environment the user manager gives the
 installed `genesis-code-intel.service`: the manager environment overlaid by the
-unit's merged `Environment=` (unit file plus drop-ins). Contents of an
+unit's merged `Environment=` (unit file plus drop-ins), with the unit's
+`UnsetEnvironment=` applied last, as systemd applies it. Contents of an
 `EnvironmentFile=` or `PassEnvironment=` are not visible on the bus; the shipped
 unit uses neither. An unloaded unit or an unreadable bus refuses.
 

@@ -72,14 +72,17 @@ def runner_environment() -> dict[str, str]:
     """What the user manager gives the installed runner unit, whoever asks (#5497).
 
     The manager environment overlaid by the unit's merged Environment= (unit
-    file plus drop-ins). EnvironmentFile= and PassEnvironment= contents are not
-    visible on the bus; the shipped runner unit declares neither.
+    file plus drop-ins), then UnsetEnvironment= applied last, as systemd does
+    (a name removes the variable, NAME=value only that exact assignment).
+    EnvironmentFile= and PassEnvironment= contents are not visible on the bus;
+    the shipped runner unit declares neither.
     """
     try:
         loaded = typed_property(loaded_properties(RUNNER_UNIT, "Unit"), "LoadState", "s")
         manager = bus_call("/org/freedesktop/systemd1", "org.freedesktop.DBus.Properties", "Get", "ss",
                            "org.freedesktop.systemd1.Manager", "Environment")
-        unit = loaded_properties(RUNNER_UNIT, "Service").get("Environment")
+        service = loaded_properties(RUNNER_UNIT, "Service")
+        unit, unset = service.get("Environment"), service.get("UnsetEnvironment")
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("code-intel runner unit environment is unreadable") from error
     if loaded != "loaded":
@@ -92,6 +95,13 @@ def runner_environment() -> dict[str, str]:
     if not isinstance(unit, dict) or unit.get("type") != "as":
         raise ValueError("invalid runner unit environment")
     environment.update(_environment_list(unit.get("data"), "runner unit"))
+    if (not isinstance(unset, dict) or unset.get("type") != "as" or not isinstance(unset.get("data"), list)
+            or not all(isinstance(item, str) and item for item in unset["data"])):
+        raise ValueError("invalid runner unit UnsetEnvironment")
+    for item in unset["data"]:
+        name, assigned, value = item.partition("=")
+        if not assigned or environment.get(name) == value:
+            environment.pop(name, None)
     if not environment.get("PATH"):
         raise ValueError("runner unit environment has no PATH")
     return environment

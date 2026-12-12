@@ -22,9 +22,11 @@ def unit(monkeypatch):
     return module
 
 
-def bus(monkeypatch, unit, *, manager, service, load_state="loaded"):
+def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None):
+    unset = {"type": "as", "data": []} if unset is None else unset
     properties = dict(
-        Unit={"LoadState": {"type": "s", "data": load_state}}, Service={"Environment": service}
+        Unit={"LoadState": {"type": "s", "data": load_state}},
+        Service={"Environment": service, "UnsetEnvironment": unset},
     )
     monkeypatch.setattr(
         unit,
@@ -56,12 +58,28 @@ def test_unit_environment_overlays_the_manager_and_later_entries_win(monkeypatch
     }
 
 
+def test_unset_environment_applies_last_like_systemd(monkeypatch, unit):
+    """Codex on #5538: a drop-in's UnsetEnvironment= must not be undone."""
+    bus(
+        monkeypatch,
+        unit,
+        manager={"type": "as", "data": ["PATH=/manager/bin", "CODE_INTEL_INDEX_DISABLE=1",
+                                        "LANG=C.UTF-8", "HOME=/home/owner"]},
+        service={"type": "as", "data": ["CODE_INTEL_WATCHDOG_LOAD_MAX=14"]},
+        unset={"type": "as", "data": ["CODE_INTEL_INDEX_DISABLE", "LANG=en_US.UTF-8",
+                                      "HOME=/home/owner", "CODE_INTEL_WATCHDOG_LOAD_MAX", "ABSENT"]},
+    )
+    assert unit.runner_environment() == {"PATH": "/manager/bin", "LANG": "C.UTF-8"}
+
+
 @pytest.mark.parametrize(
-    "case", ["not-found", "manager-type", "manager-item", "service-type", "no-path"]
+    "case", ["not-found", "manager-type", "manager-item", "service-type", "no-path",
+             "unset-missing", "unset-item"]
 )
 def test_unreadable_or_malformed_runner_environment_refuses(monkeypatch, unit, case):
     manager = {"type": "as", "data": ["PATH=/manager/bin"]}
     service = {"type": "as", "data": []}
+    unset = None
     load_state = "loaded"
     if case == "not-found":
         load_state = "not-found"
@@ -71,9 +89,13 @@ def test_unreadable_or_malformed_runner_environment_refuses(monkeypatch, unit, c
         manager = {"type": "as", "data": ["PATH"]}
     elif case == "service-type":
         service = {"type": "as", "data": [7]}
+    elif case == "unset-missing":
+        unset = {"type": "s", "data": ""}
+    elif case == "unset-item":
+        unset = {"type": "as", "data": [""]}
     else:
         manager = {"type": "as", "data": ["HOME=/home/owner"]}
-    bus(monkeypatch, unit, manager=manager, service=service, load_state=load_state)
+    bus(monkeypatch, unit, manager=manager, service=service, load_state=load_state, unset=unset)
     with pytest.raises(ValueError):
         unit.runner_environment()
 
