@@ -169,6 +169,17 @@ async def resolve_credential_update_key(
     if len(rows) > 1:
         raise CredentialKeyChanged("multiple live aliases for a credential update key")
     if not rows:
+        # A generic ingest before the held-value writer could store a credential
+        # under another spelling of its project or domain. Only inline rows
+        # remain in that state, and publishing one gives it the canonical spelling.
+        rows = await db.execute_fetchall(
+            f"SELECT id, qdrant_id FROM knowledge_units WHERE {INLINE_CREDENTIAL} AND concept = ? LIMIT 2",  # noqa: S608
+            (concept,),
+        )
+        if len(rows) > 1:
+            raise CredentialKeyChanged("multiple legacy spellings hold a credential update key")
+        if rows:
+            return concept, KeyObservation(rows[0][0], None, rows[0][1], None)
         return concept, observed
     canonical, *snapshot = rows[0]
     return canonical, KeyObservation(*snapshot)

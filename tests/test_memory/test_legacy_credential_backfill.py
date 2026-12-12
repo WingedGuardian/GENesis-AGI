@@ -43,12 +43,14 @@ async def db(tmp_path):
 
 async def _seed(
     db, *, key=_KEY, value=_VALUE, point_id=None, pipeline="reference_store",
-    origin="external_untrusted", trailer="",
+    origin="external_untrusted", trailer="", caller_tags=("fixture",),
+    project_type="reference", domain=_DOMAIN,
 ):
     """Seed the pre-holdout SQLite representation, then restore write guards."""
     unit_id = str(uuid.uuid4())
-    body = f"[{_DOMAIN}] {key}\n\n{_DETAIL}\n\nValue: {value}\nTags: fixture{trailer}"
-    tags = ["reference", "credentials", "fixture"]
+    tags_line = f"\nTags: {', '.join(caller_tags)}" if caller_tags else ""
+    body = f"[{_DOMAIN}] {key}\n\n{_DETAIL}\n\nValue: {value}{tags_line}{trailer}"
+    tags = ["reference", "credentials", *caller_tags]
     if pipeline == "extraction_job":
         body += "\nCaptured: via=extraction_job session=fixture"
         tags.append("auto_captured")
@@ -61,13 +63,16 @@ async def _seed(
     await db.execute(
         "INSERT INTO knowledge_units (id, project_type, domain, source_doc, concept, body, "
         "tags, ingested_at, qdrant_id, retrieved_count, source_pipeline, name_hash, name_origin, origin_class) "
-        "VALUES (?, 'reference', ?, 'fixture', ?, ?, ?, '2026-01-01', ?, 5, ?, ?, 'trusted', ?)",
-        (unit_id, _DOMAIN, key, body, json.dumps(tags), point_id, pipeline, reference_ops.name_hash(key), origin),
+        "VALUES (?, ?, ?, 'fixture', ?, ?, ?, '2026-01-01', ?, 5, ?, ?, 'trusted', ?)",
+        (
+            unit_id, project_type, domain, key, body, json.dumps(tags), point_id, pipeline,
+            reference_ops.name_hash(key), origin,
+        ),
     )
     await db.execute(
         "INSERT INTO knowledge_fts (unit_id, concept, body, tags, domain, project_type) "
-        "VALUES (?, ?, ?, 'fixture', ?, 'reference')",
-        (unit_id, key, body, _DOMAIN),
+        "VALUES (?, ?, ?, 'fixture', ?, ?)",
+        (unit_id, key, body, domain, project_type),
     )
     for _, sql in triggers:
         await db.execute(sql)
@@ -436,3 +441,53 @@ async def test_inline_delete_leaves_retirement_work_if_it_cannot_remove_the_poin
     outcome, = await DataMigrationRunner(db).run_pending()
     assert outcome["success"] and outcome["summary"]["retired"] == 1
     assert not qdrant.retrieve("episodic_memory", [old_point])
+
+
+async def test_mixed_spelling_legacy_row_is_selected_converted_and_canonicalized(db, migration_store):
+    _, qdrant, _ = migration_store
+    old_point = str(uuid.uuid4())
+    unit_id, body = await _seed(
+        db, key="example mixed spelling", point_id=old_point,
+        project_type="Reference", domain=" Reference.Credentials\t",
+    )
+    await memory.create(db, memory_id=old_point, content=body)
+    assert await legacy_credentials.legacy_unit_ids(db) == [unit_id]
+    outcome, = await DataMigrationRunner(db).run_pending()
+    assert outcome["success"] and outcome["summary"] == {"converted": 1, "retired": 1}
+    assert await legacy_credentials.remaining(db) == (0, 0)
+    row = await knowledge.get(db, unit_id)
+    assert (row["project_type"], row["domain"]) == ("reference", _DOMAIN) and row["secret_ref"]
+    assert reference_ops.OPAQUE_KEY.fullmatch(row["concept"])
+    assert await reference_ops.reveal_reference(db, row) == (_VALUE, _DETAIL)
+    indexed = (await db.execute_fetchall(
+        "SELECT concept, body, domain, project_type FROM knowledge_fts WHERE unit_id = ?", (unit_id,),
+    ))[0]
+    assert tuple(indexed)[2:] == (_DOMAIN, "reference")
+    assert all(_VALUE not in field for field in indexed)
+    assert not await db.execute_fetchall("SELECT 1 FROM memory_fts WHERE memory_id = ?", (old_point,))
+    assert len(await db.execute_fetchall("SELECT id FROM reference_secrets")) == 1
+
+
+async def test_mixed_spelling_row_whose_name_is_held_canonically_stays_unresolved(db, migration_store):
+    key = "example contested name"
+    held = await ingest_knowledge_unit(
+        db=db, store=_PointStore(), project="reference", domain=_DOMAIN, concept=key,
+        content=f"[{_DOMAIN}] {key}\n\nValue: canonical-synthetic-value",
+    )
+    unit_id, body = await _seed(db, key=key, project_type="REFERENCE")
+    outcome, = await DataMigrationRunner(db).run_pending()
+    assert not outcome["success"]
+    row = await knowledge.get(db, unit_id)
+    assert row["project_type"] == "REFERENCE" and row["body"] == body and row["secret_ref"] is None
+    kept = await knowledge.get(db, held)
+    assert await reference_ops.reveal_reference(db, kept) == ("canonical-synthetic-value", "")
+    assert len(await db.execute_fetchall("SELECT id FROM reference_secrets")) == 1
+
+
+async def test_nonempty_tag_list_of_an_empty_tag_keeps_its_trailer_out_of_the_value(db, migration_store):
+    unit_id, body = await _seed(db, key="example empty tag", caller_tags=("",))
+    assert body.endswith(f"Value: {_VALUE}\nTags: ")
+    outcome, = await DataMigrationRunner(db).run_pending()
+    assert outcome["success"]
+    row = await knowledge.get(db, unit_id)
+    assert await reference_ops.reveal_reference(db, row) == (_VALUE, _DETAIL)

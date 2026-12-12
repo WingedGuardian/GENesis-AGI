@@ -10,6 +10,8 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
+import aiosqlite
+
 from genesis.db.connection import get_db
 from genesis.db.crud import deferred_work, knowledge, pending_embeddings
 from genesis.db.request_database import settle_resource_task
@@ -21,7 +23,9 @@ logger = logging.getLogger(__name__)
 WORK_TYPE = knowledge.LEGACY_RETIREMENT_WORK_TYPE
 _REASON = "legacy credential predecessor"
 _VALUE_MARKER = "\n\nValue: "
-_LEGACY = "project_type = 'reference' AND domain = 'reference.credentials' AND secret_ref IS NULL"
+# One predicate for discovery, publication and completion: the writer's own
+# case- and space-insensitive credential rule.
+_LEGACY = knowledge.INLINE_CREDENTIAL
 
 
 class LegacyCredentialUnresolved(ValueError):  # noqa: N818 - names the row state
@@ -57,8 +61,11 @@ def legacy_fields(row: dict) -> tuple[str, str]:
     pipeline = row.get("source_pipeline")
     if pipeline == "extraction_job" and extra[-1:] == ["auto_captured"]:
         extra = extra[:-1]
-    expected_tags = ", ".join(extra) if extra and all(isinstance(tag, str) for tag in extra) else ""
-    trailer = f"\nTags: {expected_tags}" if expected_tags else ""
+    if not all(isinstance(tag, str) for tag in extra):
+        raise LegacyCredentialUnresolved("legacy credential tags cannot reproduce its stored trailer")
+    # The old writers emitted the trailer for any nonempty caller list, even
+    # one whose tags join to an empty string.
+    trailer = f"\nTags: {', '.join(extra)}" if extra else ""
 
     value = _strip_legacy_capture(row, value, trailer)
     if trailer:
@@ -129,7 +136,7 @@ async def legacy_unit_ids(db) -> list[str]:
 
 async def remaining(db) -> tuple[int, int]:
     rows = await db.execute_fetchall(
-        f"SELECT COUNT(*) FROM knowledge_units WHERE {knowledge.INLINE_CREDENTIAL}"  # noqa: S608
+        f"SELECT COUNT(*) FROM knowledge_units WHERE {_LEGACY}"  # noqa: S608
     )
     return rows[0][0], len(await retirement_ids(db))
 
@@ -201,14 +208,40 @@ async def publish(db, *, legacy: dict, new_key: str, upsert_kwargs: dict) -> tup
     """
     async def transaction() -> tuple[str, bool]:
         async with _transaction(db) as conn:
-            async with conn.execute(
-                f"UPDATE knowledge_units SET concept = ? WHERE {_LEGACY} "  # noqa: S608
-                "AND id = ? AND concept = ? AND body = ? AND qdrant_id IS ?",
-                (new_key, legacy["id"], legacy["concept"], legacy["body"], legacy["qdrant_id"]),
-            ) as cursor:
-                if cursor.rowcount != 1:
-                    raise knowledge.CredentialKeyChanged("the legacy credential changed during publication")
-            result = await knowledge.upsert(conn, **{**upsert_kwargs, "concept": new_key}, _commit=False)
+            # One statement gives the row its held pair and the canonical
+            # spelling: the credential triggers refuse a spelling change that
+            # leaves the value inline, and the canonical-key upsert below finds
+            # a row stored under another spelling only after this change.
+            held = await knowledge._insert_secret(
+                conn, upsert_kwargs["secret_value"], upsert_kwargs["secret_detail"],
+                upsert_kwargs["secret_meta"],
+            )
+            try:
+                async with conn.execute(
+                    "UPDATE knowledge_units SET project_type = 'reference', domain = ?, concept = ?, "  # noqa: S608
+                    f"body = ?, secret_ref = ? WHERE {_LEGACY} "
+                    "AND id = ? AND concept = ? AND body = ? AND qdrant_id IS ?",
+                    (
+                        knowledge.CREDENTIAL_DOMAIN, new_key, upsert_kwargs["body"], held,
+                        legacy["id"], legacy["concept"], legacy["body"], legacy["qdrant_id"],
+                    ),
+                ) as cursor:
+                    if cursor.rowcount != 1:
+                        raise knowledge.CredentialKeyChanged("the legacy credential changed during publication")
+            except aiosqlite.IntegrityError as exc:
+                if "name_hash" not in str(exc):
+                    raise
+                raise LegacyCredentialUnresolved(
+                    "another credential entry holds this name in the canonical spelling"
+                ) from exc
+            expected = knowledge.KeyObservation(
+                legacy["id"], held, legacy["qdrant_id"], upsert_kwargs["secret_value"],
+                upsert_kwargs["secret_detail"], upsert_kwargs["secret_meta"],
+            )
+            result = await knowledge.upsert(conn, **{
+                **upsert_kwargs, "concept": new_key, "expected": expected,
+                "secret_value": None, "secret_detail": None, "secret_meta": None,
+            }, _commit=False)
             old_id = legacy["qdrant_id"]
             if old_id and old_id != upsert_kwargs["qdrant_id"]:
                 await _record_retirement(conn, old_id)
