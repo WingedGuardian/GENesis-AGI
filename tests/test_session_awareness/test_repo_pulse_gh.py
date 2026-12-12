@@ -430,3 +430,20 @@ async def test_queue_pr_identity_runner_exception_is_a_read_error():
     out = await gh.read_queue_pr_identity("o/r", 9, runner=run)
 
     assert out == {"error": "PR identity read failed: identity command timed out"}
+
+
+def test_queue_graphql_argv_passes_strings_raw_and_ints_typed():
+    # gh's -F converts "true", "false", "null" and integers, so an all-digit owner
+    # login (GitHub has such users) arrived as an Int and failed String!.
+    # Strings go through raw -f; only integer variables use typed -F.
+    argv = gh._queue_graphql_argv(
+        "1234/5678", "query", {"number": 7, "after": "123", "cursor": "null", "flag": True, "skip": None}
+    )
+    pairs = list(zip(argv, argv[1:], strict=False))
+    assert ("-f", "owner=1234") in pairs
+    assert ("-f", "name=5678") in pairs
+    assert ("-F", "number=7") in pairs
+    assert ("-f", "after=123") in pairs
+    assert ("-f", "cursor=null") in pairs  # -F would turn this into JSON null
+    assert ("-F", "flag=true") in pairs  # gh's Boolean literal, not "True"
+    assert not any(v.startswith("skip=") for v in argv)

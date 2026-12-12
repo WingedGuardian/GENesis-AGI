@@ -382,10 +382,18 @@ def _queue_graphql_argv(repo: str, query: str, variables: dict) -> list[str]:
     if len(parts) != 2 or not all(parts):
         raise ValueError("repo must be an owner/name slug")
     argv = ["gh", "api", "graphql", "-f", f"query={query}"]
-    argv.extend(["-F", f"owner={parts[0]}", "-F", f"name={parts[1]}"])
+    # -F converts "true", "false", "null" and digits, so a String! variable such as
+    # an all-digit owner login would arrive as an Int. Strings go through raw -f;
+    # ints and bools through typed -F, a bool spelled as gh's lowercase literal.
+    argv.extend(["-f", f"owner={parts[0]}", "-f", f"name={parts[1]}"])
     for key, value in variables.items():
         if value is not None:
-            argv.extend(["-F", f"{key}={value}"])
+            if isinstance(value, bool):
+                argv.extend(["-F", f"{key}={str(value).lower()}"])
+            elif isinstance(value, int):
+                argv.extend(["-F", f"{key}={value}"])
+            else:
+                argv.extend(["-f", f"{key}={value}"])
     return argv
 
 
