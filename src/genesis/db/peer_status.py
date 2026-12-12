@@ -66,7 +66,7 @@ async def install(db):
     ):
         await db.execute(
             f"CREATE TRIGGER IF NOT EXISTS peer_status_approval_{suffix} AFTER {event} ON approval_requests "
-            f"BEGIN {_refresh(f'id IN ({ids}) AND source_tag=\'agent_api\'')} END"
+            "BEGIN " + _refresh(f"id IN ({ids}) AND source_tag='agent_api'") + " END"
         )
     await db.execute(
         f"UPDATE cc_sessions SET a2a_state=COALESCE(a2a_state,({_STATE})), "  # noqa: S608 — static projection expression
