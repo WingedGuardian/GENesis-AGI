@@ -712,7 +712,10 @@ class WatchdogChecker:
                     )
                     return None
                 since = now
-            elapsed = now - since
+            try:
+                elapsed = now - since
+            except OverflowError:
+                return None
             if math.isfinite(elapsed) and 0 <= elapsed < _STARTING_BOUND_S:
                 return "activating"
             logger.warning(
