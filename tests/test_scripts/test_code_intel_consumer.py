@@ -294,6 +294,27 @@ def _alerts(consumer):
             for path in (consumer.directory / ".genesis/alerts/queue").glob("*.json")]
 
 
+def test_deferral_age_never_creates_or_converts_the_queue(queue):
+    """CodeRabbit on #5542: the read-only verb answers 0 without creating or converting state."""
+    path = queue.database_path()
+    home = Path(os.environ["GENESIS_HOME"])
+
+    def state():
+        return sorted(str(p.relative_to(home)) for p in home.rglob("*")) if home.exists() else []
+
+    assert not path.exists()
+    before = state()
+    assert queue.deferred_seconds("4408aa696643ed00", "cbm") == 0
+    assert state() == before  # no queue, lock file or directory created
+    queue._connect().close()  # an older (untyped) schema, as the creating connector leaves it
+    with sqlite3.connect(path) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+    assert version != queue._recovery.SCHEMA_VERSION
+    before, data = state(), path.read_bytes()
+    assert queue.deferred_seconds("4408aa696643ed00", "cbm") == 0
+    assert state() == before and path.read_bytes() == data  # not converted, no sidecar left
+
+
 @pytest.mark.parametrize("seconds", ["7199", "7200"])
 def test_attempts_pending_for_two_hours_queue_one_alert(consumer, seconds):
     """#5498: attempts that keep ending pending for 2 h alert once per request."""
