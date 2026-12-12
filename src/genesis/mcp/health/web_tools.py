@@ -636,12 +636,29 @@ async def _impl_web_search(
             if not result.success:
                 return _explicit_search_failure(query, "perplexity", "Perplexity failed", result.error)
 
+            data = result.data or []
+            if isinstance(data, list) and data:
+                answer_text = data[0].snippet
+                results = [
+                    {
+                        "title": r.title,
+                        "url": r.url,
+                        "snippet": _SANITIZER.wrap_content(r.snippet, ContentSource.WEB_SEARCH),
+                        "source": r.source,
+                        "score": r.score,
+                    }
+                    for r in data
+                ]
+            else:
+                answer_text = None
+                results = []
+
             return {
                 "query": query,
-                "results": [],
+                "results": results,
                 "backend_used": "perplexity",
                 "fallback_used": False,
-                "answer": result.data if isinstance(result.data, str) else str(result.data),
+                "answer": _SANITIZER.wrap_content(answer_text, ContentSource.WEB_SEARCH) if answer_text else None,
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
