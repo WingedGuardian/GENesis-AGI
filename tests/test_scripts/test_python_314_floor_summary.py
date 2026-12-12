@@ -1,6 +1,7 @@
 """The weekly 3.14 job must say when its skip floor did not judge anything."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,14 +17,25 @@ def _step():
     return next(step for step in steps if step.get("name") == "Report an unjudged skip floor")
 
 
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        yield from (item for v in value.values() for item in _strings(v))
+    elif isinstance(value, list):
+        yield from (item for v in value for item in _strings(v))
+
+
 def test_summary_step_is_guarded_by_the_floor_outcome():
     steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
-    step_ids = {s.get("id") for s in steps}
-    # Every steps.<id> the summary step (or any step) references must exist in
-    # this job; actionlint flags references to steps this job never defines.
+    step_ids = {s.get("id") for s in steps if s.get("id")}
+    # Every steps.<id> any step references -- in its `if`, `env`, `run`, or
+    # `with` -- must exist in this job; actionlint flags references to steps
+    # this job never defines, and GitHub evaluates those as empty strings.
     for s in steps:
-        for ref in (s.get("if") or "").split("steps.")[1:]:
-            assert ref.split(".")[0] in step_ids, s.get("name")
+        for text in _strings(s):
+            for ref in re.findall(r"steps\.([A-Za-z0-9_-]+)", text):
+                assert ref in step_ids, (s.get("name"), ref)
     step = _step()
     assert "!cancelled()" in step["if"]
     assert "steps.dormancy_guard.outcome != 'success'" in step["if"]
@@ -50,6 +62,14 @@ def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, expec
     run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert f"Skipped tests: NOT JUDGED ({expected})" in summary.read_text()
+
+
+def test_preserve_step_fails_when_the_report_is_missing():
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Preserve the test report")
+    # upload-artifact's default (warn) succeeds when it finds no files, which
+    # is how a run can list no artifacts while the upload step stays green.
+    assert step["with"]["if-no-files-found"] == "error"
 
 
 def test_missing_report_is_flagged(tmp_path):

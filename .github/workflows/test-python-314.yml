@@ -62,6 +62,10 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
+          # The default (warn) lets this step succeed with no files found --
+          # the shape of run 46506402622's empty artifact list (#5533). Fail
+          # here instead, so a missing report is red at the upload itself.
+          if-no-files-found: error
       # A run that ends without its report leaves the next weekly run's base
       # search with nothing to find. Run 46506402622 listed no artifacts even
       # though "Preserve the test report" succeeded (#5533); the cause is not
