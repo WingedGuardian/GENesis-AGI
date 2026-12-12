@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from typing import TYPE_CHECKING
 
 from genesis.learning.skills.types import ChangeSize, SkillProposal, SkillReport
+from genesis.learning.skills.wiring import load_skill, get_skill_path
 
 if TYPE_CHECKING:
     from genesis.routing.router import Router
@@ -18,6 +20,30 @@ logger = logging.getLogger(__name__)
 # Shared with: (a) learning/skills/applicator.py:167 (second caller), and
 # (b) bookmark_enrichment via the alias mapping in router.py:405.
 _CALL_SITE = "33_skill_refiner"
+
+
+def _load_references_content(skill_name: str) -> str:
+    """Load the full contents of a skill's ``references/`` directory.
+
+    Returns concatenated text of all .md files found under
+    ``<skill_dir>/references/``, or ``""`` if the directory does not exist.
+    """
+    skill_path = get_skill_path(skill_name)
+    if skill_path is None:
+        return ""
+    ref_dir = skill_path.parent / "references"
+    if not ref_dir.is_dir():
+        return ""
+    parts: list[str] = []
+    for f in sorted(ref_dir.glob("*.md")):
+        try:
+            rel = f.relative_to(ref_dir)
+            parts.append(f"== {ref_dir.name}/{rel} ==\n")
+            parts.append(f.read_text(encoding="utf-8"))
+            parts.append("\n")
+        except Exception:
+            continue
+    return "\n".join(parts)
 
 
 class SkillRefiner:
@@ -104,6 +130,18 @@ class SkillRefiner:
                 "expected behavior and prevent output drift."
             )
 
+        # Load references/ content to ground the proposal in the skill's full substance
+        references = _load_references_content(report.skill_name)
+        if references:
+            notes.append(
+                "## References (full skill substance — DO NOT omit)\n"
+                f"{references}\n"
+                "The above references directory contains the core reference material "
+                "that gives this skill its capability. Any proposal must preserve and "
+                "build upon all concepts described herein; do not drop or redesign "
+                "reference-backed rules without explicit owner justification."
+            )
+
         notes_block = "\n\n".join(notes)
         if notes_block:
             notes_block = f"\n\n{notes_block}"
@@ -115,7 +153,7 @@ class SkillRefiner:
         )
 
         return (
-            f"Analyze this skill and propose improvements.\n\n"
+            f"Analyze this skill and propose targeted improvements.\n\n"
             f"## Skill Report\n"
             f"- Name: {report.skill_name}\n"
             f"- Usage: {report.usage_count} sessions\n"
@@ -132,6 +170,13 @@ class SkillRefiner:
             f'"change_size": "minor|moderate|major", '
             f'"confidence": 0.0-1.0, '
             f'"failure_patterns_addressed": ["..."]}}'
+            f"\n\nIMPORTANT: Your proposed_content MUST preserve every existing section "
+            f"and capability from the current SKILL.md and references (name, description, "
+            f"purpose, When to Use, Quick Mode, Modes, Stealth Mode, Workflow, Output "
+            f"Format, Examples, Register, References). Only add, extend, or modernize — "
+            f"never remove or re-scope sections unless the owner explicitly requests removal. "
+            f"Treat the references content as sacred — do not drop any referenced rules, "
+            "patterns, or guidance."
         )
 
     def _parse_response(

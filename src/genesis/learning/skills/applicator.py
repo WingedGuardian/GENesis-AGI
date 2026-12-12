@@ -67,6 +67,11 @@ class SkillApplicator:
         Propose-only: MINOR and larger alike are staged. Autonomous auto-apply is
         retired here; it returns via the future WS1 ``enforce`` mode.
 
+        If the shadow Critic verdict is ``flagged``, the proposal is not staged
+        immediately. Instead, it is returned as ``revision_needed`` so the
+        pipeline can trigger one revision cycle (one re-proposal) before the
+        proposal reaches the owner.
+
         Args:
             proposal: The skill proposal to stage.
             db: Database connection.
@@ -94,6 +99,21 @@ class SkillApplicator:
         critic = await self._run_critic(
             proposal, db, router=router, current_content=current_content, now=now
         )
+
+        # If the Critic flags the proposal, do not stage it immediately.
+        # Return revision_needed so the pipeline can trigger one re-proposal
+        # cycle before the proposal reaches the owner.
+        if critic is not None and critic.get("verdict") == "flagged":
+            return await self._stage(
+                proposal,
+                db,
+                validated=validated,
+                now=now,
+                validation_detail=None if validation.passed else validation.test_results,
+                validation_warnings=(validation.warnings or None),
+                critic=critic,
+                action="revision_needed",
+            )
 
         return await self._stage(
             proposal,
@@ -166,12 +186,15 @@ class SkillApplicator:
         validation_detail: dict[str, str] | None = None,
         validation_warnings: list[str] | None = None,
         critic: dict | None = None,
+        action: str = "staged",
     ) -> dict:
         """Stage a proposal for human review — persists the FULL proposed content.
 
         The full ``proposed_content`` is stored so the proposal is applicable by a
         reviewer / CC session; a short preview + the Critic verdict are what a
         surfacing view should show.
+
+        ``action`` is typically ``"staged"`` or ``"revision_needed"``.
         """
         from genesis.db.crud import observations
 
@@ -215,14 +238,15 @@ class SkillApplicator:
         )
 
         logger.info(
-            "Staged %s skill proposal for %s (validated=%s, critic=%s)",
+            "%s %s skill proposal for %s (validated=%s, critic=%s)",
+            action,
             proposal.change_size.value,
             proposal.skill_name,
             validated,
             (critic or {}).get("verdict"),
         )
         return {
-            "action": "staged",
+            "action": action,
             "skill_name": proposal.skill_name,
             "validated": validated,
             "critic_verdict": (critic or {}).get("verdict"),

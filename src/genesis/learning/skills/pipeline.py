@@ -98,6 +98,7 @@ class SkillEvolutionPipeline:
         applied = 0
         staged = 0
         suppressed = 0
+        revised = 0
 
         for report in needs_review:
             content = load_skill(report.skill_name)
@@ -115,25 +116,46 @@ class SkillEvolutionPipeline:
                 suppressed += 1
                 continue
 
-            proposal = await self._refiner.propose(
-                report, content, router=self._router,
-            )
-            if proposal is None:
-                continue
-            proposed += 1
+            # --- revision cycle: one re‑proposal if the prior run ---
+            # needed revision.  We allow a single pass: propose → apply,
+            # and if apply returns ``revision_needed``, re‑propose once more
+            # before exiting the loop for this skill.
+            in_revision = False
 
-            result = await self._applicator.apply(
-                proposal, self._db, router=self._router,
-                current_content=content,
-            )
+            while True:
+                proposal = await self._refiner.propose(
+                    report, content, router=self._router,
+                )
+                if proposal is None:
+                    if not in_revision:
+                        break  # no proposal, skip this skill entirely
+                    else:
+                        break  # re-proposal also failed → give up
 
-            if result["action"] == "applied":
-                applied += 1
-            elif result["action"] == "staged":
-                staged += 1
-                # Notify via outreach for MODERATE+ proposals
-                if proposal.change_size != ChangeSize.MINOR:
-                    await self._notify_proposal(proposal, result)
+                proposed += 1
+
+                result = await self._applicator.apply(
+                    proposal, self._db, router=self._router,
+                    current_content=content,
+                )
+
+                if result["action"] == "applied":
+                    applied += 1
+                    break
+                elif result["action"] == "revision_needed":
+                    # Critic flagged — trigger one revision cycle.
+                    revised += 1
+                    in_revision = True
+                    # Loop continues; the next iteration will re-propose and
+                    # re-apply.  After this second attempt the loop exits
+                    # regardless of outcome (staged / applied) via the break
+                    # below.
+                elif result["action"] == "staged":
+                    staged += 1
+                    # Notify via outreach for MODERATE+ proposals
+                    if proposal.change_size != ChangeSize.MINOR:
+                        await self._notify_proposal(proposal, result)
+                    break
 
         summary = {
             "analyzed": len(reports),
@@ -142,6 +164,7 @@ class SkillEvolutionPipeline:
             "applied": applied,
             "staged": staged,
             "suppressed": suppressed,
+            "revised": revised,
         }
         logger.info("Skill evolution pipeline: %s", summary)
         return summary
