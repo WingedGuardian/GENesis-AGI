@@ -153,8 +153,8 @@ def transfer(source, target, name):
 
 
 def check_pair(artifacts):
-    if JOURNAL in artifacts and (DB not in artifacts or not artifacts[DB]["size"]):
-        raise ValueError("rollback journal has no matching initialized database")
+    if JOURNAL in artifacts and DB not in artifacts:
+        raise ValueError("rollback journal has no matching database")
 
 
 def write_record(directory, name, value):
@@ -171,23 +171,37 @@ def write_record(directory, name, value):
 
 
 def capture(source, bundle):
-    with existing_directory(source) as original, existing_directory(
-        bundle.parent, reject_mount=False, exclude=(identity(original),)
-    ) as parent, directory_at(parent, bundle.name, create=True) as snapshot:
+    with existing_directory(source) as original:
         names = inventory(original)
-        initial = {name: fingerprint(os.stat(name, dir_fd=original, follow_symlinks=False)) for name in names}
-        with directory_at(snapshot, QUEUE, create=True) as saved:
-            artifacts = {name: transfer(original, saved, name) for name in names}
-            check_pair(artifacts)
-            if initial != {
-                name: fingerprint(os.stat(name, dir_fd=original, follow_symlinks=False))
-                for name in inventory(original)
-            }:
-                raise ValueError("queue changed during capture")
-        write_record(snapshot, MANIFEST, {
-            "version": 1, "rollback_journal": JOURNAL in artifacts, "artifacts": artifacts,
-        })
-    return {"captured_artifacts": len(artifacts)}
+        replayed = JOURNAL in names and DB in names and hot_journal(
+            original, not os.stat(DB, dir_fd=original, follow_symlinks=False).st_size)
+        with existing_directory(
+            bundle.parent, reject_mount=False, exclude=(identity(original),)
+        ) as parent:
+            # Replay only once the bundle path is known good, so a bad path
+            # never leaves the live queue changed behind a failed capture.
+            if replayed:
+                if bundle.name in os.listdir(parent):
+                    raise FileExistsError(f"bundle already exists: {bundle}")
+                replay_live_journal(original)
+            with directory_at(parent, bundle.name, create=True) as snapshot:
+                names = inventory(original)
+                initial = {name: fingerprint(os.stat(name, dir_fd=original, follow_symlinks=False)) for name in names}
+                with directory_at(snapshot, QUEUE, create=True) as saved:
+                    artifacts = {name: transfer(original, saved, name) for name in names}
+                    check_pair(artifacts)
+                    if initial != {
+                        name: fingerprint(os.stat(name, dir_fd=original, follow_symlinks=False))
+                        for name in inventory(original)
+                    }:
+                        raise ValueError("queue changed during capture")
+                    if JOURNAL in artifacts and hot_journal(saved, not artifacts[DB]["size"]):
+                        raise ValueError("queue still holds a rollback journal after SQLite replay; "
+                                         "a writer recreated it or replay could not remove it")
+                write_record(snapshot, MANIFEST, {
+                    "version": 1, "rollback_journal": JOURNAL in artifacts, "artifacts": artifacts,
+                })
+    return {"captured_artifacts": len(artifacts), "replayed_journal": replayed}
 
 
 def unique_keys(pairs):
@@ -218,12 +232,112 @@ def read_manifest(bundle):
     return artifacts
 
 
+def empty_initialization_journal(directory):
+    """Recognize the cold, header-only journal of an empty initialization."""
+    with open_owned(directory, JOURNAL) as (stream, info):
+        if not 512 <= info.st_size <= 65536:
+            return False
+        header = stream.read(info.st_size)
+    sector, page = (int.from_bytes(header[offset:offset + 4], "big") for offset in (20, 24))
+    return (len(header) == sector and sector == info.st_size
+            and 512 <= page <= 65536 and all((size & (size - 1)) == 0 for size in (sector, page))
+            and not any(header[:12]) and not any(header[16:20]) and not any(header[28:]))
+
+
+def hot_journal(directory, empty):
+    """Any journal except the cold header of an empty initialization."""
+    return not (empty and empty_initialization_journal(directory))
+
+
+def journal_damage(directory):
+    """Name damage that SQLite would replay silently, or return None.
+
+    SQLite ends playback without an error at a missing or mismatched page
+    record, restoring only part of the transaction. Under synchronous=FULL each
+    segment is fsynced before the pages it covers are written, so a live
+    journal is not expected to be torn. A cut exactly at a segment boundary
+    still looks complete, and a journal emptied or zeroed after its pages were
+    written reads as cold.
+    """
+    with open_owned(directory, JOURNAL) as (stream, info):
+        verify_artifact_shape(JOURNAL, stream, info.st_size)
+        data = stream.read()
+    if data[:8] != JOURNAL_MAGIC:
+        # Cold: before its first sync SQLite zeroes the magic and the record
+        # count together. Any other header is damage SQLite would still treat
+        # as hot and then discard, keeping half-written pages.
+        return "invalid journal header" if any(data[:12]) else None
+    sector, page = (int.from_bytes(data[offset:offset + 4], "big") for offset in (20, 24))
+    if not all(512 <= size <= 65536 and size & (size - 1) == 0 for size in (sector, page)):
+        return "invalid journal header"
+    if len(data) < sector:
+        return "journal header sector is truncated"
+    offset = 0
+    while offset + sector <= len(data) and data[offset:offset + 8] == JOURNAL_MAGIC:
+        count, seed = (int.from_bytes(data[offset + field:offset + field + 4], "big") for field in (8, 12))
+        offset += sector
+        if count == 0xFFFFFFFF:  # "All records to the end of the file."
+            count = (len(data) - offset) // (page + 8)
+        if offset + count * (page + 8) > len(data):
+            return "a segment declares more page records than the journal holds"
+        for _ in range(count):
+            body = data[offset + 4:offset + 4 + page]
+            checksum = (seed + sum(body[index] for index in range(page - 200, 0, -200))) & 0xFFFFFFFF
+            if not int.from_bytes(data[offset:offset + 4], "big") or checksum != int.from_bytes(
+                    data[offset + 4 + page:offset + 8 + page], "big"):
+                return "a page record fails its checksum"
+            offset += page + 8
+        offset = -(-offset // sector) * sector
+    return None
+
+
+def replay_live_journal(directory):
+    """Let SQLite settle the live queue's journal, as the indexer's next open would.
+
+    The queue's own connection keeps SQLite's file locks, so a hot journal is
+    rolled back only while no writer holds a transaction, and a busy queue
+    refuses. A cold journal from a crash before its first sync survives an
+    open; the queue's next write commit removes it, so commit one unchanged
+    header write here.
+    """
+    damage = journal_damage(directory)
+    if damage:
+        raise ValueError(f"live queue rollback journal is damaged ({damage}); "
+                         "SQLite would replay it partially, so nothing was captured")
+    with closing(queue._configured_connection(
+        Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=rw", queue.OUTCOME_LOCK_WAIT_S, uri=True,
+    )) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        try:
+            # The first read replays a hot journal or removes one beside an empty database.
+            checks = [tuple(row) for row in db.execute("PRAGMA integrity_check")]
+            if checks == [("ok",)] and db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                checks = [("foreign key check failed",)]
+        except sqlite3.OperationalError:
+            raise
+        except sqlite3.DatabaseError as error:
+            checks = [(str(error),)]
+        if checks != [("ok",)]:
+            raise ValueError("live queue failed SQLite integrity after replaying its rollback journal "
+                             f"({checks[0][0]}); nothing was captured")
+        if JOURNAL in os.listdir(directory):
+            with queue._transaction(db):
+                version = int(db.execute("PRAGMA user_version").fetchone()[0])
+                db.execute(f"PRAGMA user_version = {version}")
+
+
 def verify_database(directory, artifacts):
-    if DB not in artifacts or artifacts[DB]["size"] == 0:
+    empty = DB not in artifacts or artifacts[DB]["size"] == 0
+    if JOURNAL in artifacts and hot_journal(directory, empty):
+        # A matching digest verifies the copy. It cannot prove every rollback
+        # segment was present when the journal was captured. Capture replays
+        # the live journal first, so only an older or altered bundle has one.
+        raise ValueError("bundle holds a rollback journal; capture the queue again so SQLite replays it first")
+    if empty:
         return None
-    # Recover only the verified disposable database, never the bundle.
+    # Check the clean disposable database in read-only mode.
     with closing(sqlite3.connect(
-        Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=rw", uri=True, timeout=5,
+        Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=ro", uri=True, timeout=5,
     )) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -231,18 +345,38 @@ def verify_database(directory, artifacts):
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("restored queue failed SQLite foreign key check")
         version = queue._recovery.cutover_status(db, queue._native)["schema_version"]
-        if version < queue._recovery.SCHEMA_VERSION:
-            verify_legacy_schema(db, version)
-    with open_owned(directory, DB) as (stream, _):
-        os.fsync(stream.fileno())
+        verify_legacy_schema(db, version)
     return version
 
 
+def table_unique_keys(db, table):
+    """Column sets an ON CONFLICT target or INSERT OR IGNORE can rely on."""
+    primary = frozenset(name for name, in db.execute(
+        "SELECT name FROM pragma_table_info(?) WHERE pk > 0", (table,)))
+    keys = {(primary, 0)} if primary else set()
+    for index, unique, partial in db.execute(
+            'SELECT name, "unique", partial FROM pragma_index_list(?)', (table,)):
+        if unique:
+            columns = frozenset(name for name, in db.execute("SELECT name FROM pragma_index_info(?)", (index,)))
+            keys.add((columns, partial))
+    return keys
+
+
 def verify_legacy_schema(db, version):
-    """Compare with the queue's actual legacy or projected table definitions."""
+    """Compare with the queue's actual table definitions for this version.
+
+    Older versions need every required column. Every version needs the
+    uniqueness its upserts name, because matching column names do not prove
+    that strict cutover or later queue writes can use the restored copy.
+    """
     with closing(sqlite3.connect(":memory:")) as expected:
-        if version == 4:
+        if version >= 4:
             queue._write_current_schema(expected)
+            if version == queue._recovery.SCHEMA_VERSION:
+                expected.commit()
+                expected.execute("BEGIN")
+                queue._recovery.upgrade(expected, queue._legs, queue._native)
+                expected.commit()
         else:
             expected.executescript(queue._SCHEMA)
             if version == 1:
@@ -256,8 +390,12 @@ def verify_legacy_schema(db, version):
         for table, in expected.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             fields = "SELECT name FROM pragma_table_info(?)"
             required = set(expected.execute(fields, (table,)))
-            if table not in actual_tables or not required <= set(db.execute(fields, (table,))):
+            if table not in actual_tables or (
+                version < queue._recovery.SCHEMA_VERSION and not required <= set(db.execute(fields, (table,)))
+            ):
                 raise ValueError(f"restored database lacks required queue columns: {table}")
+            if not table_unique_keys(expected, table) <= table_unique_keys(db, table):
+                raise ValueError(f"restored database lacks required queue uniqueness: {table}")
 
 
 def restore(bundle, destination):

@@ -1,1 +1,1 @@
-- Add a disposable restore rehearsal for the indexing queue, including retained work files and SQLite rollback recovery.
+- Add a disposable restore rehearsal for the indexing queue. Capture lets SQLite replay a live rollback journal first and refuses a damaged one.

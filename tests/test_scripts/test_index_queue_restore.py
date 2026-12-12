@@ -1,4 +1,4 @@
-"""CLI restore rehearsals using disposable legacy queues and real SQLite recovery."""
+"""CLI restore rehearsals using disposable legacy queues and real SQLite journals."""
 
 import hashlib
 import json
@@ -30,7 +30,7 @@ def files(root):
             for path in root.iterdir()}
 
 
-def make_hot_queue(directory):
+def make_clean_queue(directory):
     database = directory / DB
     with sqlite3.connect(database) as db:
         db.executescript(index_marker._SCHEMA)
@@ -39,6 +39,11 @@ def make_hot_queue(directory):
         db.execute("INSERT INTO pending VALUES (?, ?, 'both', 'fast', 1, 0)",
                    (index_marker.marker_hash(repo), repo))
         db.execute("PRAGMA user_version = 2")
+
+
+def make_hot_queue(directory):
+    make_clean_queue(directory)
+    database = directory / DB
     subprocess.run([sys.executable, "-c", """
 import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -58,10 +63,137 @@ os._exit(0)
         assert db.execute("SELECT attempts FROM pending").fetchone() == (7,)
 
 
-def test_recovers_hot_journal_and_preserves_raw_artifacts(tmp_path):
+def make_cold_queue(directory):
+    """Kill a writer before its journal is ever synced, leaving a cold journal."""
+    make_clean_queue(directory)
+    subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN IMMEDIATE')
+db.execute('UPDATE pending SET attempts = 7')
+os._exit(0)
+""", str(directory / DB)], check=True, timeout=10)
+    assert not any((directory / JOURNAL).read_bytes()[:8])
+
+
+def rows(database):
+    with sqlite3.connect(database) as db:
+        return db.execute("SELECT * FROM pending").fetchall()
+
+
+@pytest.mark.parametrize("make_queue", [make_hot_queue, make_cold_queue], ids=["hot", "cold"])
+def test_capture_replays_live_journal_then_certifies(tmp_path, make_queue):
+    source, bundle, destination, reference = (
+        tmp_path / name for name in ("source", "bundle", "scratch", "reference"))
+    source.mkdir()
+    make_queue(source)
+    # SQLite's own answer: open an untouched copy of the pair normally.
+    reference.mkdir()
+    for name in (DB, JOURNAL):
+        (reference / name).write_bytes((source / name).read_bytes())
+    expected = rows(reference / DB)
+    assert [row[-1] for row in expected] == [0]
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 0, capture.stderr
+    assert json.loads(capture.stdout)["replayed_journal"] is True
+    assert JOURNAL not in files(source)
+    assert files(bundle / "index-requests") == files(source)
+    restore = run("restore", str(bundle), str(destination))
+    assert restore.returncode == 0, restore.stderr
+    assert json.loads(restore.stdout)["schema_version"] == 2
+    assert (destination / "restore-verified").is_file()
+    assert rows(destination / "index-requests" / DB) == expected
+
+
+def damage_journal(journal, how):
+    data = bytearray(journal.read_bytes())
+    if how == "truncated":
+        del data[512:]
+    elif how == "header-cut":
+        del data[300:]
+    elif how == "magic":
+        data[0] ^= 0xFF
+    else:
+        page = int.from_bytes(data[24:28], "big")
+        data[512 + 4 + page - 200] ^= 0xFF
+    journal.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("how", ["truncated", "header-cut", "magic", "checksum"])
+def test_capture_refuses_damaged_live_journal_without_replaying_it(tmp_path, how):
+    source, bundle = tmp_path / "source", tmp_path / "bundle"
+    source.mkdir()
+    make_hot_queue(source)
+    damage_journal(source / JOURNAL, how)
+    original = files(source)
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 2, capture.stdout
+    assert "live queue rollback journal is damaged" in capture.stderr
+    assert not bundle.exists()
+    assert files(source) == original
+
+
+def test_capture_to_an_existing_bundle_leaves_the_live_journal_alone(tmp_path):
+    source, bundle = tmp_path / "source", tmp_path / "bundle"
+    source.mkdir()
+    bundle.mkdir()
+    make_hot_queue(source)
+    original = files(source)
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 2, capture.stdout
+    assert files(source) == original
+
+
+def test_capture_refuses_live_queue_that_fails_integrity_after_replay(tmp_path):
+    source, bundle = tmp_path / "source", tmp_path / "bundle"
+    source.mkdir()
+    make_hot_queue(source)
+    journal = (source / JOURNAL).read_bytes()
+    page, count, size = (int.from_bytes(journal[offset:offset + 4], "big") for offset in (24, 8, 16))
+    replayed = {int.from_bytes(journal[512 + n * (page + 8):516 + n * (page + 8)], "big") for n in range(count)}
+    untouched = max(set(range(2, size + 1)) - replayed)
+    with (source / DB).open("r+b") as stream:
+        stream.seek((untouched - 1) * page)
+        stream.write(b"\xff" * 16)
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 2, capture.stdout
+    assert "failed SQLite integrity after replaying its rollback journal" in capture.stderr
+    assert not bundle.exists()
+
+
+@pytest.mark.parametrize("truncate", [False, True], ids=["intact", "truncated"])
+def test_never_certifies_a_bundle_that_holds_a_hot_journal(tmp_path, monkeypatch, truncate):
     source, bundle, destination = (tmp_path / name for name in ("source", "bundle", "scratch"))
     source.mkdir()
     make_hot_queue(source)
+    if truncate:
+        damage_journal(source / JOURNAL, "truncated")
+    original = files(source)
+    # An older or altered bundle: the raw pair, captured without replay.
+    monkeypatch.setattr(restore_tool, "hot_journal", lambda directory, empty: False)
+    restore_tool.capture(source, bundle)
+    restore = run("restore", str(bundle), str(destination))
+    assert restore.returncode == 2, restore.stdout
+    assert "capture the queue again" in restore.stderr
+    assert not (destination / "restore-verified").exists()
+    assert files(bundle / "index-requests") == original
+    assert files(source) == original
+
+
+def test_capture_refuses_a_journal_that_survives_replay(tmp_path, monkeypatch):
+    source, bundle = tmp_path / "source", tmp_path / "bundle"
+    source.mkdir()
+    make_hot_queue(source)
+    monkeypatch.setattr(restore_tool, "replay_live_journal", lambda directory: None)
+    with pytest.raises(ValueError, match="still holds a rollback journal after SQLite replay"):
+        restore_tool.capture(source, bundle)
+    assert not (bundle / "manifest").exists()
+
+
+def test_restores_clean_queue_and_preserves_raw_artifacts(tmp_path):
+    source, bundle, destination = (tmp_path / name for name in ("source", "bundle", "scratch"))
+    source.mkdir()
+    make_clean_queue(source)
     repo_hash = "a" * 16
     token = "b" * 32
     names = ["legacy\udcff.json", f"{repo_hash}.json.migrating-{token}",
@@ -90,20 +222,21 @@ def test_recovers_hot_journal_and_preserves_raw_artifacts(tmp_path):
 def test_refuses_unusable_backup(tmp_path, case):
     source, bundle, destination = (tmp_path / name for name in ("source", "bundle", "scratch"))
     source.mkdir()
-    make_hot_queue(source)
+    make_clean_queue(source)
     initial = run("capture", str(source), str(bundle))
     assert initial.returncode == 0, initial.stderr
-    raw = bundle / "index-requests" / JOURNAL
+    raw = bundle / "index-requests" / DB
     if case == "missing":
         raw.unlink()
     elif case == "corrupt":
-        raw.write_bytes(b"changed journal")
+        with raw.open("ab") as stream:
+            stream.write(b"changed database")
     elif case == "symlink":
         raw.unlink()
-        raw.symlink_to(source / JOURNAL)
+        raw.symlink_to(source / DB)
     elif case == "hardlink":
         raw.unlink()
-        raw.hardlink_to(source / JOURNAL)
+        raw.hardlink_to(source / DB)
     elif case == "occupied":
         destination.mkdir()
         (destination / "user-file").write_bytes(b"preserve")
@@ -196,6 +329,77 @@ def test_rehearses_queues_waiting_for_initialization(tmp_path, empty_db):
     assert restore.returncode == 0, restore.stderr
     assert json.loads(restore.stdout)["schema_version"] is None
     assert files(destination / "index-requests") == files(source)
+
+
+@pytest.mark.parametrize("append_payload", [False, True], ids=["header-only", "unexpected-payload"])
+def test_rehearses_interrupted_empty_initialization(tmp_path, append_payload):
+    source, bundle, destination = (tmp_path / name for name in ("source", "bundle", "scratch"))
+    source.mkdir()
+    subprocess.run([sys.executable, "-c", """
+import os, sys
+from pathlib import Path
+from scripts.lib import index_marker as queue
+with queue._configured_connection(Path(sys.argv[1]), 1) as db:
+    with queue._transaction(db):
+        queue._write_current_schema(db)
+        os._exit(0)
+""", str(source / DB)], cwd=ROOT, check=True, timeout=10)
+    assert (source / DB).stat().st_size == 0
+    assert (source / JOURNAL).stat().st_size >= 512
+    if append_payload:
+        with (source / JOURNAL).open("ab") as stream:
+            stream.write(b"unexpected")
+    original = files(source)
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 0, capture.stderr
+    assert json.loads(capture.stdout)["replayed_journal"] is append_payload
+    if append_payload:
+        # SQLite discards any journal beside an empty database on open.
+        assert files(source) == {DB: original[DB]}
+    else:
+        assert files(source) == original
+    restore = run("restore", str(bundle), str(destination))
+    assert restore.returncode == 0, restore.stderr
+    assert json.loads(restore.stdout)["schema_version"] is None
+    assert files(destination / "index-requests") == files(source)
+    assert files(bundle / "index-requests") == files(source)
+    cutover = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/lib/index_marker.py"), "strict-cutover"],
+        env=dict(os.environ, GENESIS_HOME=str(destination)), capture_output=True, text=True, timeout=10,
+    )
+    assert cutover.returncode == 0, cutover.stderr
+
+
+def strip_constraints(database, table):
+    """Rebuild a table with the same columns and rows but no key constraints."""
+    with sqlite3.connect(database) as db:
+        db.execute(f"ALTER TABLE {table} RENAME TO {table}_keyed")
+        db.execute(f"CREATE TABLE {table} AS SELECT * FROM {table}_keyed")
+        db.execute(f"DROP TABLE {table}_keyed")
+
+
+# queue_meta backs the cutover's ON CONFLICT(key) upsert, repo_state backs an
+# INSERT OR IGNORE that would silently duplicate rows, and provider_state is a
+# schema-5 conflict target that only the runtime's column check covered.
+@pytest.mark.parametrize("table", ["queue_meta", "repo_state", "provider_state"])
+def test_refuses_schema_without_required_uniqueness(queue, tmp_path, table):  # noqa: F811
+    if table == "provider_state":
+        db, _ = _old_database(queue, tmp_path, 2)
+        db.close()
+        queue.strict_cutover()
+        source = queue.marker_dir()
+    else:
+        source = tmp_path / "source"
+        source.mkdir()
+        make_clean_queue(source)
+    strip_constraints(source / DB, table)
+    bundle, destination = tmp_path / "bundle", tmp_path / "scratch"
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 0, capture.stderr
+    restore = run("restore", str(bundle), str(destination))
+    assert restore.returncode == 2, restore.stdout
+    assert f"lacks required queue uniqueness: {table}" in restore.stderr
+    assert not (destination / "restore-verified").exists()
 
 
 @pytest.mark.parametrize("missing_columns", [False, True])

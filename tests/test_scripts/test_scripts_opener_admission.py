@@ -202,7 +202,7 @@ def _queue_restore_fixture(rel, node, chain) -> bool:
     expressions = {
         "verify_database": (
             'sqlite3.connect(Path(f"/proc/self/fd/{directory}/{DB}").as_uri()'
-            ' + "?mode=rw", uri=True, timeout=5)'
+            ' + "?mode=ro", uri=True, timeout=5)'
         ),
         "verify_legacy_schema": 'sqlite3.connect(":memory:")',
     }

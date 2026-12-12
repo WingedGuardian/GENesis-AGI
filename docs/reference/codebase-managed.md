@@ -700,14 +700,29 @@ python3 scripts/index_queue_restore.py capture "${GENESIS_HOME:-$HOME/.genesis}/
 python3 scripts/index_queue_restore.py restore "$bundle" "$scratch"
 ```
 
-Keep the captured bundle intact. Its manifest records the exact filenames,
-nanosecond timestamps and digests, including the matching rollback journal when
-present. Use the same bundle for restore so a missing sidecar is detectable.
-Restore recovers and checks SQLite only on the disposable copy. A successful
-rehearsal returns the recovered schema version and leaves `restore-verified`
-next to the restored `index-requests` directory. A failure leaves any partial
-copy for diagnosis. Keep the complete bundle and treat both locations as private
-queue data. Production replacement requires its own recovery decision.
+Capture from the intact queue directory before moving any sidecar. The
+manifest records the exact filenames, nanosecond timestamps and digests of
+the database and its rollback journal when present. Use the same bundle for
+restore so any sidecar removed after capture is detected.
+A matching digest cannot prove that a copied journal held every rollback
+segment, and SQLite integrity passes after a partial replay. So when the live
+queue holds a rollback journal, capture first opens the live queue through the
+queue's own connection, as the indexer's next open would. SQLite rolls back a
+hot journal and discards one beside an empty database. One commit that rewrites
+the unchanged schema version removes a cold journal left by a crash before its
+first sync, as the queue's next write would. The capture
+then copies a queue with no journal and reports `replayed_journal`. Capture
+refuses, without copying, a live journal with a short segment or a failed page
+checksum, a queue that fails SQLite integrity after replay, and a journal that
+survives replay. The header-only cold journal beside a zero-byte database of an
+interrupted initialization is kept as is. Restore checks a clean SQLite copy
+read-only and refuses any other journal in a bundle. Verification also requires each
+table's primary keys and unique indexes for its schema version, because the
+cutover and queue writes target them. A successful rehearsal returns the
+schema version and leaves `restore-verified` next to `index-requests`. A failure
+keeps the available copy for diagnosis. Keep the bundle intact and treat both
+locations as private queue data. Production replacement requires its own
+recovery decision.
 
 `automatic-ready` checks the required queue columns on the same read-only
 snapshot as the completion record. It exits 0 for validated completion,
@@ -1412,7 +1427,9 @@ first-tick timeout.
 Permission-denial fixtures first verify the specific denied role with effective
 IDs. If privilege defeats that premise, only that case skips with its role in
 the reason; ordinary refusal assertions and writable positive controls still
-run. The hot-journal positive case performs real SQLite recovery. Copy-source
+run. The restore tests use a real interrupted initialization, replay real hot
+and cold journals before capture, refuse damaged live journals unread, and
+confirm a bundle holding a hot journal is never certified. Copy-source
 configuration retains its mode-bit contract independently of effective execute
 access, so its positive case also runs when privilege permits execution.
 
