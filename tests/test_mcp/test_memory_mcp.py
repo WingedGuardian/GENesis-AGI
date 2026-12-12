@@ -1605,6 +1605,50 @@ async def test_memory_recall_no_drift_when_wing_specified():
         mod._store, mod._db, mod._retriever, mod._qdrant = old
 
 
+async def test_memory_recall_time_range_gates_to_in_window_results(db):
+    """#4047: a time_range hard-gates results, so an off-window hit with a
+    higher score cannot outrank the in-window memory."""
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    off_window = _res("off", 0.9)
+    in_window = _res("in", 0.1)
+
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = AsyncMock(return_value=[off_window, in_window])
+    mock_retriever._embeddings = MagicMock()
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        with patch.object(
+            memory_events,
+            "get_memory_ids_in_range",
+            new_callable=AsyncMock,
+            return_value=["in"],
+        ):
+            tools = await _get_tools()
+            results = await tools["memory_recall"].fn(
+                query="q", time_range="2026-05-01/2026-05-05",
+                source="both", limit=10, compact=True,
+            )
+        assert [r["memory_id"] for r in results] == ["in"]
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
 async def test_memory_recall_defaults_to_both():
     """memory_recall with no explicit source should pass source='both' to retriever."""
     import genesis.mcp.memory_mcp as mod

@@ -75,6 +75,32 @@ class TestTemporalParser:
         result = parse_temporal_reference("what happened 2 months ago", now=jan)
         assert result == ("2025-11-01", "2025-11-30")
 
+    def test_default_now_resolves_in_user_timezone(self, monkeypatch):
+        """Day phrases follow the user's zone, not UTC (#4047).
+
+        02:00 UTC on May 8 is still May 7 in Los Angeles, so a UTC clock
+        would answer "today" with May 8 and "yesterday" with May 7.
+        """
+        import genesis.memory.temporal as temporal
+
+        class _FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = datetime(2026, 5, 8, 2, 0, tzinfo=UTC)
+                return instant.astimezone(tz) if tz is not None else instant
+
+        monkeypatch.setattr(temporal, "datetime", _FrozenDateTime)
+        monkeypatch.setattr(temporal, "user_timezone", lambda: "America/Los_Angeles")
+
+        assert temporal.parse_temporal_reference("what happened today") == (
+            "2026-05-07",
+            "2026-05-07",
+        )
+        assert temporal.parse_temporal_reference("what happened yesterday") == (
+            "2026-05-06",
+            "2026-05-06",
+        )
+
 
 class TestTemporalMarkers:
     """Tests for has_temporal_markers()."""
