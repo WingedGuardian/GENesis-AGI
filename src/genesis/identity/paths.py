@@ -41,8 +41,8 @@ REPLACE_MARKER = "<!-- genesis: replace -->"
 SEPARATOR = "---"
 _LAYER_SEPARATOR = f"\n\n{SEPARATOR}\n\n"
 #: A line that could pass for file structure: a heading, an HTML comment (the
-#: replace marker is one), or a `_[` note like the resolver's own. The steering
-#: writer refuses a rule with one, so a block with one is never a captured rule.
+#: replace marker is one), or a `_[` note like the resolver's own. The learned
+#: rule validator and identity context readers use this same distinction.
 STRUCTURE_LINE = re.compile(r"^\s*(#|_\[)|<!--")
 
 
@@ -57,9 +57,16 @@ def sources(name: str, identity_dir: Path) -> list[Path]:
         return [path] if path.exists() else [example] if example.exists() else []
     found = [path] if path.exists() else []
     if policy == LAYER:
-        local = identity_dir / f"{Path(name).stem}.local.md"
-        if local.exists():
-            found.append(local)
+        local = local_path(name, identity_dir)
+        try:
+            local.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return found
+        except OSError:
+            # A failed probe cannot establish absence. Let the read report
+            # the failure with this path, including an inaccessible symlink.
+            pass
+        found.append(local)
     return found
 
 
@@ -135,19 +142,36 @@ def effective_sources(name: str, identity_dir: Path) -> list[Path]:
     return found
 
 
-def read_identity(name: str, identity_dir: Path) -> str | None:
+def read_identity(name: str, identity_dir: Path, *, strict: bool = False) -> str | None:
     """The text a reader should use for *name*, or None when no file exists.
 
-    A single source comes back verbatim. Read errors (OSError,
-    UnicodeDecodeError) propagate: callers report "unreadable" differently
-    from "absent".
+    If a local layer is unreadable, runtime readers still receive readable
+    shipped text and a recovery notice. Editors use strict reads so a degraded
+    result cannot become the basis of a write.
     """
     found = sources(name, identity_dir)
     if not found:
         return None
     if POLICY.get(name) != LAYER or found[-1].name == name:
         return _read_text(found[0])
-    return compose(name, *read_layers(name, identity_dir))
+    try:
+        return compose(name, *read_layers(name, identity_dir))
+    except (OSError, UnicodeDecodeError) as exc:
+        if strict or len(found) < 2 or getattr(exc, "filename", None) != str(found[-1]):
+            raise
+        try:
+            shipped = _read_text(found[0])
+        except (OSError, UnicodeDecodeError):
+            # Both are broken. Report the first failure as the strict reader
+            # would have done, and do not claim the defaults are in effect.
+            raise exc from None
+        local = found[-1].absolute()
+        return (
+            f"## GENESIS ALERT: `{local.name}` could not be read\n\n"
+            f"The shipped {name} remains in effect. Read {local} directly "
+            "after repairing the local layer.\n\n"
+            f"{shipped}"
+        )
 
 
 def read_layers(name: str, identity_dir: Path) -> tuple[str | None, str | None]:

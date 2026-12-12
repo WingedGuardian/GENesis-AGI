@@ -15,6 +15,7 @@ from flask import Flask
 import genesis.dashboard.routes.config as config_mod
 import genesis.dashboard.routes.files as files_mod
 from genesis.dashboard.api import blueprint
+from genesis.identity.loader import IdentityLoader
 from genesis.identity.paths import REPLACE_MARKER, is_replace, read_identity
 
 _SHIPPED = "# Steering\n\n---\n\nshipped rule\n"
@@ -72,6 +73,8 @@ def _read(client, path):
 def test_steering_reads_resolved_and_saves_into_the_local_layer(env):
     client, _repo, identity = env
     (identity / "STEERING.local.md").write_text("---\n\nlocal rule\n")
+    loaders = [IdentityLoader(identity_dir=identity) for _ in range(2)]
+    assert all(loader.steering_rules() == ["shipped rule", "local rule"] for loader in loaders)
     data = _read(client, identity / "STEERING.md").get_json()
     assert data["layered"] is True and "local rule" in data["content"]
     resp = client.put(
@@ -85,6 +88,7 @@ def test_steering_reads_resolved_and_saves_into_the_local_layer(env):
     assert resp.status_code == 200
     assert (identity / "STEERING.md").read_text() == _SHIPPED
     assert "my rule" in read_identity("STEERING.md", identity)
+    assert all(loader.steering_rules()[-1] == "my rule" for loader in loaders)
     assert "warning" not in resp.get_json()
 
 

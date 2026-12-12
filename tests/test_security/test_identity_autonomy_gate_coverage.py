@@ -92,23 +92,15 @@ _LOADER_WRITE_METHODS = {
     "write_user_md",
     "write_user_knowledge_md",
     "_write_narrative_knowledge",
-    "_append_block",  # add_steering_rule appends to STEERING.local.md through it (#2862)
 }
 
 # Public writer entry points whose CALLERS must be classified.
-_IDENTITY_WRITER_NAMES = {"add_steering_rule", "write_user_knowledge_md", "write_user_md"}
+_IDENTITY_WRITER_NAMES = {"write_user_knowledge_md", "write_user_md"}
 
 # discovered caller "relpath::func" -> (disposition, emitter_ref | None, why)
 # emitter_ref: for 'gated-via', the enclosing function that carries the emit
 # (the write call and the emit may live in different frames).
 IDENTITY_GATE_SITES: dict[str, tuple[str, str | None, str]] = {
-    "learning/pipeline.py::_extract_steering_rule": (
-        "gated-via",
-        "learning/pipeline.py::_run_pipeline",
-        "steering write; the async caller emits ONLY on a real write (the "
-        "directive-filter reject is a non-event), origin from _CHANNEL_ORIGIN "
-        "(owner allow-map, unknown/voice -> external_untrusted fail-closed)",
-    ),
     "runtime/init/learning.py::_evolve_user_model": (
         "gated",
         None,

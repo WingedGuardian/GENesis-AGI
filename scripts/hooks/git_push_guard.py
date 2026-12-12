@@ -18186,6 +18186,19 @@ def _run_merge_and_push_gates() -> int:
                 print(_SUBAGENT_UNREADABLE_DENY, file=sys.stderr)
                 return 2
 
+        # Keep the subagent hand-back above. These publishing verbs use a
+        # separate argument grammar, so direct eligible callers to git push.
+        for seg in segs:
+            if seg.exe != "git":
+                continue
+            verb_index = git_subcommand_index(seg.argv)
+            if verb_index is None or seg.argv[verb_index] not in ("send-pack", "http-push"):
+                continue
+            if seg.argv[verb_index + 1:] in (["-h"], ["--help"]):
+                continue
+            print("BLOCKED: Use `git push` so the publishing guard can check it.", file=sys.stderr)
+            return 2
+
         # Each git push / gh pr merge is a SEPARATE gated action. A single Bash
         # command carrying more than one would collapse into ONE ask/gate
         # (evaluated only for the first), so approving it would run every push —

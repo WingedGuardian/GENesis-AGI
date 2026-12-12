@@ -185,6 +185,14 @@ the domain's `needs_restart` flag is the stated contract.
   save copies a repo-sibling overlay into the user dir, which then shadows it.
   `outreach` and `confidence_gates` have no validator, so their values are written
   unchecked (#2446).
+- **Concurrent saves:** the MCP settings tool, dashboard Settings and Surplus
+  endpoints, and Board setup acquire an exclusive advisory lock at
+  `~/.genesis/.config-write.lock` before reading the overlay they will update.
+  The lock lives alongside the config tree and outside its backup inventory.
+  A waiting save can be cancelled, and the lock wait is limited to five seconds.
+  Board setup publishes the new project number only after re-reading the
+  overlay following GitHub project creation. If another project was recorded
+  meanwhile, setup leaves the recorded project and reports the new project number.
 - **Ego settings:** when `~/.genesis/config/ego.yaml` exists, it is the base.
   The runtime and both settings surfaces use the overlay selected for that
   base, so a save cannot activate a repo-local value the Ego was ignoring.
@@ -280,21 +288,21 @@ names, so an overlay of a read-only file is editable (#2446).
   export them before running the installer.
 - **Identity** — `src/genesis/identity/*.md`. Tracked prompts, plus gitignored per-install
   files: `USER.md` (user-edited, seeded from `USER.md.example`) and runtime-generated
-  `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches
-  per instance (the runtime's perception loader is built at init, so hand edits need a
-  restart); `src/genesis/cc/system_prompt.py` re-reads per call. Every reader resolves
+  `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches each
+  instance's resolved text and refreshes it when the source files change.
+  `src/genesis/cc/system_prompt.py` reads the current files on each call. Every reader resolves
   `SOUL.md`/`VOICE.md`/`CONVERSATION.md`/`STEERING.md` through
   `src/genesis/identity/paths.py`: SOUL and VOICE read `<name>`, else `<name>.example`;
   CONVERSATION and STEERING read the tracked file with a per-install `<stem>.local.md`
   appended after a `---` (a local file whose first line is `<!-- genesis: replace -->`
-  replaces the tracked text, and the result opens with a line saying so). The
-  steering writer (`IdentityLoader.add_steering_rule`) appends captured rules to
-  `STEERING.local.md`, never to the tracked file. The dashboard file editor
+  replaces the tracked text, and the result opens with a line saying so). Owner
+  edits control `STEERING.local.md`. Captured learned rules use the database
+  and per-scope files described below. The dashboard file editor
   may edit these, and may create one only where a `.example` exists. For
   CONVERSATION.md and STEERING.md it shows the resolved text and saves an edit
   into `<stem>.local.md` (an append layer when the edit only adds after the
-  shipped text, otherwise a replace layer), under the same directory lock as the
-  steering writer; a save made against an older version of the text is refused.
+  shipped text, otherwise a replace layer). The dashboard serializes identity
+  writes with its directory lock and refuses a save against an older version.
   The generic file browser (`dashboard/routes/files.py`) does the same for those
   two files in the server's own identity directory, refuses a direct write,
   create or rename of a `.local.md` there, and saves any other tracked file of a
@@ -304,6 +312,9 @@ names, so an overlay of a read-only file is editable (#2446).
   mode or an unreadable file reads as off. The rules, the owner words they rest on and
   their history live in `genesis.db` (`learned_rules`, `learned_rule_evidence`,
   `learned_rules_history`; `genesis.db.crud.learned_rules`).
+  The rendered files live in `$GENESIS_HOME/learned/` (`GLOBAL.md` and `DEV.md`).
+  The default directory is `~/.genesis/learned/`. `identity.learned_read.learned_text`
+  returns a scope's file only in `live`; no session reads these files yet.
 - **Claude Code** — `.claude/settings.json` (tracked, hook wiring, ships to every clone);
   `.claude/settings.local.json` (gitignored); `~/.claude/settings.json` (user level;
   `scripts/setup_claude_config.py --global` applies `config/cc-global-settings.yaml`, and

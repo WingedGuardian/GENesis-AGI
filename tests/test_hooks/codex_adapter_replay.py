@@ -158,7 +158,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
 # Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
 # command and its failure is `_WalkRaised`; the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "913966fb31c63800197edd4aeb6eeda037644a791c1e489587328dddf5743cb8"
+# Re-pinned for #5315 over its merge with main (#5234's walk and #5470): low-level
+# publishing is refused before push allowances.
+PUBLISHING_GUARD_DIGEST = "3161d5267b94264e9ff320bb50f39f46edbbda330f459982833dd78fe95054d1"
 
 
 def direct_publishing_allowance(request, guard):

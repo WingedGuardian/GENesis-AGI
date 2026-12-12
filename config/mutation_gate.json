@@ -44,6 +44,15 @@
       "why": "The registered MCP tool must refuse an otherwise valid close with no receipt, without changing the owned row."
     },
     {
+      "label": "Low-level Git publishing loses its refusal",
+      "path": "scripts/hooks/git_push_guard.py",
+      "anchor": "            print(\"BLOCKED: Use `git push` so the publishing guard can check it.\", file=sys.stderr)\n            return 2",
+      "replacement": "            continue",
+      "validator": "python",
+      "test": "tests/test_hooks/test_git_push_guard_launchers.py::test_low_level_publish_requires_git_push[direct-foreground]",
+      "why": "A synthetic hook payload must receive the dedicated refusal before reaching ordinary push processing."
+    },
+    {
       "label": "rm-guard depth floor weakened from 4 to 1",
       "path": "scripts/hooks/destructive_command_guard.py",
       "anchor": "    if len(parts) < 4:",

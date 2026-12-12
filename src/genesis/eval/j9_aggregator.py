@@ -130,6 +130,7 @@ async def run_weekly_aggregation(db: aiosqlite.Connection) -> dict[str, dict]:
         ("goals", _compute_goal_completion),
         ("noise", _compute_noise_passivity),
         ("dev_quality", _compute_dev_quality),
+        ("misses", _compute_misses),
     ]:
         try:
             metrics, sample_count = await fn(db, period_start, period_end)
@@ -961,6 +962,49 @@ async def _compute_noise_passivity(
         "realist_quality_hold": verdicts.get("quality_hold", 0),
     }
     return metrics, ego_cycles + proposals_in_period
+
+
+async def _compute_misses(
+    db: aiosqlite.Connection, since: str, until: str,
+) -> tuple[dict, int]:
+    """Tool-call misses (#4750): the failed-call rate and the repeat share for
+    the week, each with its numerator and denominator (None on zero). A falling
+    repeat share over the weeks is the prediction loop's measure of learning.
+
+    Its miss rate will not match dev_quality's failure rate, which reads the
+    same table: this one counts only calls since the transcript writer's first
+    insert (coverage_start), dev_quality counts every row. ``sessions`` counts
+    sessions with a call, ``share_sessions`` the ones the week's shares rest on;
+    a few sessions make a noisy share.
+
+    Snapshot-only dimension (writes no eval_events).
+    """
+    from genesis.db.crud import loop_closure
+
+    m = await loop_closure.miss_funnel(db, since=since, until=until)
+    window = m.get("window", {})
+    metrics = {
+        "definition_version": m["definition_version"],
+        "sessions": m.get("sessions", 0),
+        "share_sessions": m.get("share_sessions", 0),
+        "trend_ready": m.get("trend_ready", False),
+        "calls": m["calls"],
+        "misses": m["misses"],
+        "miss_rate": m.get("miss_rate"),
+        "repeatable_pairs": m.get("repeatable_pairs", 0),
+        "repeats": m.get("repeats", 0),
+        "repeat_share": m.get("repeat_share"),
+        "repeat_share_hook": m.get("repeat_share_hook"),
+        "repeat_share_other": m.get("repeat_share_other"),
+        "repeat_share_hook_script": m.get("repeat_share_hook_script"),
+        "reason_unknown": m.get("reason_unknown", 0),
+        "by_class": m.get("by_class", {}),
+        "coverage_start": m["coverage_start"],
+        # False until a full lookback of history exists: repeats rise
+        # mechanically in that stretch and are not a trend.
+        "lookback_complete": window.get("lookback_complete", False),
+    }
+    return metrics, m["calls"]
 
 
 # ── Dimension 10: Dev Quality (component g) ──────────────────────────────────

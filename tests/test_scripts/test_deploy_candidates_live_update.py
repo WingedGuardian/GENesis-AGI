@@ -146,6 +146,19 @@ def test_restore_hooks_needs_update_lock(dc, dc_ready, capsys):
     assert "update.lock" in capsys.readouterr().err
 
 
+def test_restore_hooks_from_a_plain_shell_takes_update_lock(dc, dc_ready, capsys):
+    """The command the live-move repair names when a finished hand move's hook
+    sync failed: the entry takes update.lock for it, as for rebuild, drop and
+    add, so it runs from an ordinary shell (the engine refuses it unlocked)."""
+    w = dc_ready
+    before, tip = _hook_live(w, dc, capsys)
+    _roll_back(w, before)
+    w.install_engine()
+    res = w.plain_shell("restore-hooks", tip, before, "--wait", "1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _installed(w) == BASE_HOOK
+
+
 # restore-hooks exits 1 whenever it leaves an installed hook other than HEAD's:
 # update.sh's live rollback reads that exit code as "the hooks did not come back"
 # (#3492 gap 2). Each case below names the step that failed.

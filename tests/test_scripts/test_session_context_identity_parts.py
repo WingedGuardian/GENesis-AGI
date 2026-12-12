@@ -180,6 +180,31 @@ def test_a_decode_error_names_the_file_that_failed(monkeypatch, capsys, tmp_path
     out = _direct_part(monkeypatch, capsys, ident, part)
     assert f"`{bad}` could not be read" in out, out[-600:]
     assert f"Read {ident / bad} directly" in out
+    if bad == "STEERING.local.md":
+        assert "# Steering" in out
+        assert "remains in effect" in out
+
+
+def test_local_permission_denial_keeps_shipped_steering(monkeypatch, capsys, tmp_path):
+    ident = tmp_path / "identity"
+    ident.mkdir()
+    (ident / "STEERING.md").write_text("# Shipped constraints\n")
+    local = ident / "STEERING.local.md"
+    local.write_text("Owner rule\n")
+    paths = _ctx._identity_paths()
+    original = paths._read_text
+
+    def deny_local(path):
+        if path == local:
+            raise PermissionError(13, "Permission denied", str(local))
+        return original(path)
+
+    monkeypatch.setattr(paths, "_read_text", deny_local)
+    monkeypatch.setattr(_ctx, "_identity_paths", lambda: paths)
+    out = _direct_part(monkeypatch, capsys, ident, "steering")
+    assert "# Shipped constraints" in out
+    assert "`STEERING.local.md` could not be read" in out
+    assert "Owner rule" not in out
 
 
 @pytest.mark.parametrize(
@@ -248,7 +273,7 @@ def test_the_steering_size_alert_room_is_the_hooks(monkeypatch, capsys, tmp_path
     assert abs(steering_size.STEERING_ROOM - room) <= slack, (room, len(str(ident)))
 
 
-# ── #5175: over its room, steering leaves out the OLDEST captured rules ──
+# ── #5175: over its room, steering leaves out the OLDEST local rules ──
 
 _SHIPPED_STEERING = (
     "# Steering Rules\n\nShipped preamble.\n\n---\n\n## Capability Honesty\n\nNever bluff.\n"
@@ -275,7 +300,7 @@ def _assert_newest_kept(out: str, n: int, ident: Path, total: int | None = None)
     # Left out from the oldest end only: every kept rule is a newest suffix.
     kept = [i for i in range(n) if _rule(i).strip() in out]
     assert kept == list(range(n - len(kept), n))
-    assert f"_[{(total or n) - len(kept)} older captured steering rules" in out
+    assert f"_[{(total or n) - len(kept)} older local steering rules" in out
 
 
 @pytest.mark.parametrize("part", ["steering", "identity-core"])
@@ -333,7 +358,7 @@ def test_a_single_oversized_rule_still_truncates(monkeypatch, capsys, tmp_path):
     (ident / "STEERING.local.md").write_text(_rules_layer(3) + "---\n\n" + "Z" * 12_000 + "\n")
     out = _direct_part(monkeypatch, capsys, ident, "steering")
     assert _ctx.utf16_len(out) <= _ctx._PART_BUDGET
-    assert "_[3 older captured steering rules (of 4)" in out
+    assert "_[3 older local steering rules (of 4)" in out
     assert "Z" * 1_000 in out and "truncated at" in out
     assert "## Ambiguous Signals" in out
 
@@ -374,7 +399,7 @@ def test_leaving_out_rules_takes_a_few_measures_whatever_the_rule_count(monkeypa
     text = _ctx._steering_within(_ctx._identity_paths(), fits)
     assert len(calls) <= 14  # 1 + ceil(log2(3_000))
     assert _ctx.utf16_len(text) <= 9_000 and _rule(2_999).strip() in text
-    assert "older captured steering rules (of 3000)" in text
+    assert "older local steering rules (of 3000)" in text
     # The fewest left out: leaving out one rule fewer was measured, and did not fit.
     dropped = int(re.search(r"_\[(\d+) older", text).group(1))
     assert calls[dropped] is True and calls[dropped - 1] is False
@@ -404,6 +429,6 @@ def test_the_rules_left_out_do_not_depend_on_the_compose_branch(monkeypatch, tmp
     (ident / "STEERING.local.md").write_text((REPLACE_MARKER + "\n" if replace else "") + body)
     monkeypatch.setattr(_ctx, "_IDENTITY_DIR", ident)
     text = _ctx._steering_within(_ctx._identity_paths(), lambda t: False)
-    assert "_[2 older captured steering rules (of 3)" in text
+    assert "_[2 older local steering rules (of 3)" in text
     assert "A hand-written preamble line" in text and "Rule three" in text
     assert "Rule one" not in text and "Rule two" not in text

@@ -1,0 +1,1 @@
+- Removed the old writer that appended captured steering rules to `STEERING.local.md`. Nothing called it since learned rules replaced it: rules Genesis learns from your corrections go to its learned-rules store unless learned rules are turned off. Rules already in your `STEERING.local.md` are untouched and still apply.

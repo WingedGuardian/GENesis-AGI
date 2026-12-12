@@ -1,0 +1,1 @@
+- Checked routing supports per-request authorization on verified LiteLLM model and adapter pairs and keeps those prompts out of deferred replay.
