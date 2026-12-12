@@ -10,6 +10,7 @@ score and the builder call are faked.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -294,6 +295,93 @@ async def test_the_drain_still_processes_at_most_one_batch(db, monkeypatch):
     pending = await _drain(db, monkeypatch, builder)
     assert len(builder.calls) == ej._DRAIN_BATCH
     assert len(pending) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_holds_the_remaining_slots_until_released(db):
+    """#4965: the second reservation gets nothing while the first is held, the
+    stored lessons count against it, and an expired hold frees its slots."""
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots == 1 and token
+    assert await ej._reserve_lesson_cap(db, CC, 7) == (None, 0)
+    assert await ej._lesson_cap_left(db, CC, 7) == 0  # the held slot counts as used
+    await ej._release_lesson_cap(db, token)
+    token2, slots2 = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots2 == 1 and token2 != token
+    await ej._release_lesson_cap(db, token2)
+
+    # An expired row from a crashed holder must not block the cap.
+    await db.execute(
+        "INSERT INTO lesson_cap_reservations VALUES ('stale', ?, 7, ?, ?)",
+        (CC, datetime.now(UTC).isoformat(), (datetime.now(UTC) - timedelta(minutes=1)).isoformat()),
+    )
+    await db.commit()
+    token3, slots3 = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots3 == 1 and token3
+    await ej._release_lesson_cap(db, token3)
+
+
+async def _file_conn(path):
+    conn = await aiosqlite.connect(path)
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode=WAL")
+    await conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_drains_share_the_last_slot(tmp_path, monkeypatch):
+    """#4965: two drains on separate connections, two different queue items for
+    one session, cap of one. The first pauses inside its builder; the second
+    must not also receive the last slot. It leaves its item pending with no
+    attempt spent, exactly as the serial capped drain does."""
+    _set_mode(monkeypatch, "live")
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def paused_builder(
+        db_, spine, haystack, score, router, *, source_session_id, max_new, shadow=False,
+    ):
+        calls.append(max_new)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        if max_new:
+            await _add_lesson(db_, session=source_session_id)
+            return ["x"]
+        return []
+
+    monkeypatch.setattr(ej, "_find_transcript", lambda d, s: Path("/fake/x.jsonl"))
+    _fake_parse(monkeypatch, paused_builder)
+    path = str(tmp_path / "cap.db")
+    setup = await _file_conn(path)
+    await create_all_tables(setup)
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC)
+    await ej._enqueue_procedure_rebuild(setup, "s1", CC)
+    await setup.close()
+
+    conn1, conn2 = await _file_conn(path), await _file_conn(path)
+    try:
+        async def drain(conn):
+            await ej._drain_procedure_rebuilds(
+                db=conn, router=MagicMock(), transcript_dir=Path("/fake"),
+                summary={}, max_procedures_per_session=1,
+            )
+
+        first = asyncio.create_task(drain(conn1))
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(asyncio.create_task(drain(conn2)), 10)
+        assert calls == [1]  # the second drain never reached its builder
+        release.set()
+        await asyncio.wait_for(first, 10)
+        assert await _lessons(conn1) == 1
+        pending = await dw_crud.query_pending(conn1, work_type="procedure_rebuild", limit=50)
+        assert len(pending) == 1 and pending[0]["attempts"] == 0
+    finally:
+        await conn1.close()
+        await conn2.close()
 
 
 # ── the lever ───────────────────────────────────────────────────────────────
