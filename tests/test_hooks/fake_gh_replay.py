@@ -303,8 +303,8 @@ _GRAPHQL_VARIABLES = {
     "review_budget": {"owner": "-f", "name": "-f", "number": "-F"},
     "review_budget_reread": {"owner": "-f", "name": "-f", "number": "-F"},
     "delivery_changes": {
-        "o": "-F",
-        "r": "-F",
+        "o": "-f",
+        "r": "-f",
         "pr": "-F",
         "issue": "-F",
         "has": "-F",
