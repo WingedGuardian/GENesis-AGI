@@ -475,6 +475,67 @@ def test_select_stalled_drops_malformed_rows():
     assert [p["number"] for p in out] == [1]
 
 
+def _marked(number, days_since_marking, *, touched_after_s=0):
+    """A PR the inactive-PR workflow marked ``days_since_marking`` ago, last updated
+    ``touched_after_s`` seconds after the marking."""
+    marked_at = NOW - timedelta(days=days_since_marking)
+    pr = _openpr(number, 0)
+    pr["staleMarkedAt"] = marked_at.isoformat()
+    pr["updatedAt"] = (marked_at + timedelta(seconds=touched_after_s)).isoformat()
+    return pr
+
+
+def test_select_stalled_ages_a_marked_pr_from_before_its_marking():
+    # The marking moved updatedAt to the marking time; the PR has been idle at
+    # least STALE_PR_MARK_DAYS more than that.
+    out = rp.select_stalled_open_prs([_marked(5, 2)], now=NOW, stale_days=7)
+    assert [p["number"] for p in out] == [5]
+    assert out[0]["stale_days"] == 2 + rp.STALE_PR_MARK_DAYS
+    assert out[0]["age_floor"] is True
+
+
+def test_select_stalled_marking_settle_window():
+    # The workflow's comment and label land seconds apart: still the marking.
+    inside = _marked(5, 2, touched_after_s=rp.STALE_MARK_SETTLE_S)
+    assert rp.select_stalled_open_prs([inside], now=NOW, stale_days=7)[0]["age_floor"] is True
+    # Activity after the window is real work: aged by updatedAt (2 days, not stalled).
+    outside = _marked(6, 2, touched_after_s=rp.STALE_MARK_SETTLE_S + 1)
+    assert rp.select_stalled_open_prs([outside], now=NOW, stale_days=7) == []
+    # The window is symmetric: an updatedAt just before the label event is still
+    # the marking; one well before it is aged exactly by updatedAt.
+    before = _marked(7, 2, touched_after_s=-rp.STALE_MARK_SETTLE_S)
+    assert rp.select_stalled_open_prs([before], now=NOW, stale_days=7)[0]["age_floor"] is True
+    long_before = _marked(8, 2, touched_after_s=-(rp.STALE_MARK_SETTLE_S + 1))
+    assert rp.select_stalled_open_prs([long_before], now=NOW, stale_days=7) == []
+
+
+def test_select_stalled_marked_then_touched_is_exact_age():
+    # Marked 20 days ago, worked on 10 days ago, label still on (the workflow was
+    # switched off): 10 days idle, exact, not 50.
+    pr = _marked(5, 20)
+    pr["updatedAt"] = (NOW - timedelta(days=10)).isoformat()
+    out = rp.select_stalled_open_prs([pr], now=NOW, stale_days=7)
+    assert out[0]["stale_days"] == 10
+    assert out[0]["age_floor"] is False
+
+
+def test_select_stalled_ignores_missing_or_malformed_marking_time():
+    for value in (None, "", "not-a-date", 12345):
+        pr = _openpr(5, 2)
+        pr["staleMarkedAt"] = value
+        assert rp.select_stalled_open_prs([pr], now=NOW, stale_days=7) == []
+
+
+def test_select_stalled_unmarked_pr_is_exact_age():
+    out = rp.select_stalled_open_prs([_openpr(1, 12)], now=NOW, stale_days=7)
+    assert out[0]["age_floor"] is False
+
+
+def test_format_open_pr_clause_marks_an_age_floor():
+    pr = {"number": 5, "stale_days": 32, "age_floor": True, "is_draft": True}
+    assert rp.format_open_pr_clause(pr) == "#5 (≥32d, draft)"
+
+
 def test_format_open_pr_clause_tags():
     assert rp.format_open_pr_clause({"number": 7, "stale_days": 12}) == "#7 (12d)"
     dep = {"number": 8, "stale_days": 12, "is_bot": True, "author_login": "dependabot[bot]"}

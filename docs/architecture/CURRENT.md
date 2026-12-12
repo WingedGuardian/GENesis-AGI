@@ -3904,7 +3904,15 @@ verified: 41c7343b3 2026-11-15
 - **Open-PR resurfacing** (LIVE): a SessionStart surface lists open PRs left
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
-  one is age-based and passive. `session_awareness/repo_pulse*.py`.
+  one is age-based and passive. `session_awareness/repo_pulse*.py`. A PR the
+  repository's inactive-PR workflow (`.github/workflows/stale-prs.yml`) has
+  labelled `stale` is fetched by a second listing (GraphQL, with the time the
+  workflow's `github-actions` actor applied the label). While nothing has touched
+  the PR since that marking it is aged as at least 30 days plus the time since
+  (rendered `≥Nd`), because the marking itself moves `updatedAt`; any later
+  update ages it by `updatedAt` as usual, label or not. The label name and the
+  30 days are `repo_pulse.STALE_PR_LABEL` / `STALE_PR_MARK_DAYS`, held equal to
+  the workflow's by `tests/test_scripts/test_stale_pr_workflow.py`.
 - **PR queue worklist** (#4519; merged, live verification pending): a
   read-only hourly sweep
   (`scripts/pr_queue_sweep.py`,
