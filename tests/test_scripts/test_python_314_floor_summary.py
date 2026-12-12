@@ -67,9 +67,7 @@ def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, expec
 def test_dormancy_guard_ceiling_is_read_from_ci_yml():
     ci = ROOT / ".github/workflows/ci.yml"
     ceiling = subprocess.run(
-        ["bash", "-c",
-         "sed -n 's/.*check_skip_ceiling\\.py \"\\$GENESIS_JUNIT_REPORT\" --ceiling \\([0-9][0-9]*\\).*/\\1/p' "
-         + str(ci)],
+        ["sed", "-n", "s/.*check_skip_ceiling\\.py \"\\$GENESIS_JUNIT_REPORT\" --ceiling \\([0-9][0-9]*\\).*/\\1/p", str(ci)],
         capture_output=True, text=True,
     ).stdout.strip()
     # The main suite's check_skip_ceiling.py call (the one using

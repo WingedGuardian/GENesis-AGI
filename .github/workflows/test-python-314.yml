@@ -105,4 +105,6 @@ jobs:
           if [[ -z "${TESTS_OUTCOME:-}" ]]; then reason="the tests did not run"
           elif [[ "$TESTS_OUTCOME" != success && "$TESTS_OUTCOME" != failure ]]; then reason="the tests were $TESTS_OUTCOME"
           elif [[ "${GUARD_OUTCOME:-}" == "skipped" ]]; then reason="the skip ceiling check was skipped"; fi
-          echo "Skipped tests: NOT JUDGED ($reason)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${GUARD_OUTCOME:-}" != "failure" ]]; then
+            echo "Skipped tests: NOT JUDGED ($reason)" >> "$GITHUB_STEP_SUMMARY"
+          fi
