@@ -262,6 +262,17 @@ rechecks its existing breaker and ceiling before hooks or execution. Native
 profile/roster model selection still applies; interact currently pins Opus before
 normal roster handling, so a requested tier is not a guaranteed provider/model.
 
+An enrolled same-owner voice integration with `owner_relay=allow` may set the
+send request's top-level `metadata.voiceProvenance` to `"owner_live_voice"`.
+Send one nonblank text part of at most 4,096 UTF-8 bytes, containing the live
+utterance. A marked send from a peer without the grant returns 403. Exact
+message retries use the existing receipt while the grant remains active.
+Scheduled memory extraction records the accepted input as **owner via peer**
+with the enrolled peer's via tag and external-untrusted treatment. The label
+expresses the authenticated relay's speaker claim. A spoken ruling requires
+direct owner confirmation through an existing owner channel. Enable sender
+emission only after verifying the receiver on the deployed version.
+
 Managed turns now perform provider readiness selection before executing the
 task: a home-provider rate/quota refusal can select a configured roster backup.
 Preflight remains inside the existing task deadline and concurrency reservation;

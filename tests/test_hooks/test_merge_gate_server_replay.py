@@ -104,6 +104,7 @@ GH_CALLERS = {
     "_pr_changed_files_uncached": "api pulls/N/files --paginate",
     "_pr_commit_rows": "api pulls/N/commits",
     "_commit_at_prefix": "api commits/<sha>",
+    "_check_runs_named": "api commits/<sha>/check-runs (a reviewer's check run, #4927)",
     "_commit_info": "api commits/<sha> (the no-change note)",
     "_commit_touched_files": "api commits/<sha> --paginate",
     "_edit_histories": "api graphql, stored document edit_history (reviewer comment edits)",

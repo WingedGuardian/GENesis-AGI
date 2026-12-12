@@ -295,14 +295,14 @@ names, so an overlay of a read-only file is editable (#2446).
   `src/genesis/identity/paths.py`: SOUL and VOICE read `<name>`, else `<name>.example`;
   CONVERSATION and STEERING read the tracked file with a per-install `<stem>.local.md`
   appended after a `---` (a local file whose first line is `<!-- genesis: replace -->`
-  replaces the tracked text, and the result opens with a line saying so). The
-  steering writer (`IdentityLoader.add_steering_rule`) appends captured rules to
-  `STEERING.local.md`, never to the tracked file. The dashboard file editor
+  replaces the tracked text, and the result opens with a line saying so). Owner
+  edits control `STEERING.local.md`. Captured learned rules use the database
+  and per-scope files described below. The dashboard file editor
   may edit these, and may create one only where a `.example` exists. For
   CONVERSATION.md and STEERING.md it shows the resolved text and saves an edit
   into `<stem>.local.md` (an append layer when the edit only adds after the
-  shipped text, otherwise a replace layer), under the same directory lock as the
-  steering writer; a save made against an older version of the text is refused.
+  shipped text, otherwise a replace layer). The dashboard serializes identity
+  writes with its directory lock and refuses a save against an older version.
   The generic file browser (`dashboard/routes/files.py`) does the same for those
   two files in the server's own identity directory, refuses a direct write,
   create or rename of a `.local.md` there, and saves any other tracked file of a
@@ -312,6 +312,9 @@ names, so an overlay of a read-only file is editable (#2446).
   mode or an unreadable file reads as off. The rules, the owner words they rest on and
   their history live in `genesis.db` (`learned_rules`, `learned_rule_evidence`,
   `learned_rules_history`; `genesis.db.crud.learned_rules`).
+  The rendered files live in `$GENESIS_HOME/learned/` (`GLOBAL.md` and `DEV.md`).
+  The default directory is `~/.genesis/learned/`. `identity.learned_read.learned_text`
+  returns a scope's file only in `live`; no session reads these files yet.
 - **Claude Code** — `.claude/settings.json` (tracked, hook wiring, ships to every clone);
   `.claude/settings.local.json` (gitignored); `~/.claude/settings.json` (user level;
   `scripts/setup_claude_config.py --global` applies `config/cc-global-settings.yaml`, and

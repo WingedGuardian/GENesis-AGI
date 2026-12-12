@@ -650,15 +650,35 @@ def list_markers() -> list[dict]:
         db.close()
 
 
+def _read_only_queue():
+    """A query-only connection to an existing queue, or None when there is none.
+
+    Never creates, initializes or converts the queue (the reader import_status
+    uses); a busy queue raises like any other read.
+    """
+    path = database_path()
+    if not _legacy.rollback_queue_present(path):
+        return None
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=OUTCOME_LOCK_WAIT_S)
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
 def deferred_seconds(h: str, provider: str) -> int:
     """Seconds since this request's first still-unresolved typed attempt (#5498).
 
     Counts from the control closure of the oldest ``pending`` execution after the
     last ``consumed``/``failed`` one, so time spent waiting for an idle host is
-    not counted. 0 when no attempt is unresolved. Read-only.
+    not counted. 0 when no attempt is unresolved, when there is no queue, or on
+    a schema older than the typed one (no typed attempts exist there). Read-only:
+    never creates or converts the queue.
     """
-    db = _connect()
+    db = _read_only_queue()
+    if db is None:
+        return 0
     try:
+        if db.execute("PRAGMA user_version").fetchone()[0] != _recovery.SCHEMA_VERSION:
+            return 0
         last = db.execute(
             "SELECT coalesce(max(execution_seq), 0) FROM executions WHERE hash=? AND provider=? "
             "AND typed_applied_state IN ('consumed','failed')", (h, provider)).fetchone()[0]

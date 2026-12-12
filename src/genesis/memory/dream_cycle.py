@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
 from genesis.memory._locks import memory_id_lock, write_memory_ids
 from genesis.memory.adversarial_review import SynthesisBlockedError
+from genesis.memory.provenance import RELAY_VOICE_SOURCE
 from genesis.observability.failure_details import error_summary
 
 logger = logging.getLogger(__name__)
@@ -843,7 +844,7 @@ def _scroll_and_group_sync(
         for point in points:
             payload = point.get("payload", {})
             # Skip already-deprecated memories
-            if payload.get("deprecated") is True:
+            if payload.get("deprecated") is True or payload.get("source_pipeline") == RELAY_VOICE_SOURCE:
                 continue
             wing = payload.get("wing") or "general"
             room = payload.get("room") or "uncategorized"
@@ -1288,6 +1289,10 @@ async def _synthesize_and_deprecate(
     # adjudication, an earlier run) must not have its text folded into a new
     # live memory, so it leaves the cluster before the LLM sees it.
     ids = [item["id"] for item in cluster]
+    from genesis.db.crud.memory import relay_voice_by_ids
+
+    if await relay_voice_by_ids(db, ids):
+        raise SynthesisBlockedError(error="Relayed voice observations retain their original attribution")
     marks = ",".join("?" * len(ids))
     retired = {
         row[0]

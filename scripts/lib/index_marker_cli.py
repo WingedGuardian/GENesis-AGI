@@ -91,7 +91,11 @@ def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
                                  "provider-held"):
         api['_machine_hash'](args.hash)
     if args.cmd == "deferral-age":
-        seconds = api['deferred_seconds'](args.hash, args.provider)
+        try:
+            seconds = api['deferred_seconds'](args.hash, args.provider)
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            print(f"index_marker: deferral-age unavailable: {exc}", file=sys.stderr)
+            return api['BUSY_STATUS'] if api['_queue_busy'](exc) else 2
         if machine:
             api['_write_machine']([("1", "deferral-age", args.hash, args.provider, str(seconds))])
         else:
