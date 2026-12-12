@@ -8396,13 +8396,14 @@ def _codex_signal_evidence(pr_num: str, repo: str | None = None) -> dict | None:
     raw = os.environ.get("_TEST_GH_CODEX_SIGNAL")
     if raw is None:
         owner, _, name = (repo or "{owner}/{repo}").partition("/")
+        name_flag = "-f" if repo else "-F"
         try:
             result = subprocess.run(
                 [
                     "gh", "api", "graphql",
                     "-f", f"query={_CODEX_SIGNAL_QUERY}",
-                    "-F", f"owner={owner}",
-                    "-F", f"name={name}",
+                    name_flag, f"owner={owner}",
+                    name_flag, f"name={name}",
                     "-F", f"number={pr_num}",
                 ],
                 capture_output=True,
