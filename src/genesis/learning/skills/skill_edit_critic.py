@@ -1,15 +1,14 @@
 """Skill-edit Critic — shadow screen for self-proposed SKILL.md edits.
 
-The skill-evolution pipeline auto-applies MINOR skill edits with only a
-*structural* check (``SkillValidator``). This Critic adds a semantic screen for
-the failure modes of autonomous self-modification — reward-hacking,
-catastrophic forgetting, under-exploration, and constraint-stripping — via the
-``skill_edit_regression`` rubric run through the shared ``LLMJudgeScorer``
-(``judge`` call site → cost tracking + chain fallback + degrade-to-NULL).
+Under propose-only, autonomous skill-evolution never writes a skill file.
+Every proposal — MINOR or larger — is staged for human review through the
+normal worktree/PR flow. The structural validator result, the MODERATE+ apply
+recommendation, and the shadow Critic verdict all ride the staged proposal (with
+the full proposed content) so a reviewer can decide.
 
 SHADOW BY CONSTRUCTION (WS1): :func:`run_critic` only *computes* a verdict; the
 caller (``applicator.apply``) logs it as an observation AFTER the edit has
-already been written, and never blocks on it. Never raises — a judge problem
+already been staged, and never blocks on it. Never raises — a judge problem
 must never disturb the skill-evolution pass. This mirrors the battle-tested
 ``surplus.quality_judge.run_quality_judge`` wrapper.
 
@@ -151,8 +150,8 @@ async def run_critic(
 
         scorer = LLMJudgeScorer(router=router)
         passed, score, detail = await scorer.score_async(
-            actual=_cap(proposal.proposed_content),
-            expected=_cap(current_content),
+            actual=proposal.proposed_content,
+            expected=current_content,
             config={
                 "rubric_name": _RUBRIC_NAME,
                 "removed_content": removed[:_REMOVED_CHAR_BUDGET] or "(no lines removed)",
