@@ -1879,6 +1879,26 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         genesis_install_managed_unit "scripts/systemd/$svc_name.template" "$_mu_render" "$target"
     done
     rm -rf "$_mu_dir"
+    # --- Qdrant legacy-default migration ---
+    # Qdrant has no template (install.sh writes it inline with the detected
+    # binary path), so the loop above can never heal its legacy defaults the
+    # way it heals genesis-server and agent-zero. Run the ONE shared migration
+    # (lib/qdrant_unit.sh, also used by install.sh Step 11) here, before the
+    # daemon-reload below, so the normal update path (update.sh invokes this
+    # script) migrates an existing install too. Only the exact old defaults
+    # (MemoryMax=4G, OOMScoreAdjust=-500) change; a custom value is preserved.
+    # shellcheck source=lib/qdrant_unit.sh
+    . "$SCRIPT_DIR/lib/qdrant_unit.sh"
+    if [[ -f "$SYSTEMD_USER_DIR/qdrant.service" ]]; then
+        _qd_rc=0
+        genesis_qdrant_unit_migrate "$SYSTEMD_USER_DIR/qdrant.service" || _qd_rc=$?
+        if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
+            SERVICES_UPDATED=1
+            genesis_mu_summary "updated qdrant.service: legacy MemoryMax/OOMScoreAdjust defaults migrated; try-restart after daemon-reload"
+        elif [[ "$_qd_rc" = "2" ]]; then
+            genesis_mu_summary "WARNING qdrant.service: legacy-default migration could not be written; left unchanged"
+        fi
+    fi
     if [[ "$GENESIS_MU_CHANGED" = "1" ]]; then SERVICES_UPDATED=1; fi
     # Always reload before enabling — cheap + idempotent, and covers a prior run
     # that wrote a unit then crashed before reloading (files unchanged this run,
@@ -1886,6 +1906,13 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
     systemctl --user daemon-reload 2>/dev/null || true
     if [[ "$SERVICES_UPDATED" = "1" ]]; then
         echo "  systemd daemon reloaded (units changed)"
+    fi
+    # OOMScoreAdjust is an EXEC-time property: daemon-reload alone does NOT
+    # re-apply it to the running process, so a migrated qdrant needs the
+    # restart to take effect. try-restart is a no-op when qdrant is not
+    # running, and it is requested ONLY when the migration rewrote the unit.
+    if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
+        systemctl --user try-restart qdrant.service 2>/dev/null || true
     fi
     # Retire graph engine copies no unit runs: everything under the deps dir
     # except this run's verified copy and the one the unit (as it now stands,

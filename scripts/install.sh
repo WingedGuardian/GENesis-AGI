@@ -1382,30 +1382,27 @@ WantedBy=default.target
 QDSERVICE
     echo "    + qdrant.service created"
 elif [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
-    # Migrate the legacy hardcoded cap to the portable percentage in place.
-    # Only the exact old default is touched, so a custom value is never clobbered.
-    _qd_migrated=0
-    if grep -q '^MemoryMax=4G$' "$SYSTEMD_USER_DIR/qdrant.service"; then
-        sed -i 's/^MemoryMax=4G$/MemoryMax=25%/' "$SYSTEMD_USER_DIR/qdrant.service"
-        echo "    ~ qdrant.service MemoryMax 4G -> 25% (portable)"
-        _qd_migrated=1
-    fi
-    # Same in-place shape for the dead OOM score. Qdrant is NOT a template, so
-    # bootstrap.sh's template-sync cannot heal it the way it heals genesis-server
-    # and agent-zero — without this, every existing install keeps a declaration
-    # the user manager silently refuses. Only the exact old default is touched,
-    # so a custom value is never clobbered.
-    if grep -q '^OOMScoreAdjust=-500$' "$SYSTEMD_USER_DIR/qdrant.service"; then
-        sed -i 's/^OOMScoreAdjust=-500$/OOMScoreAdjust=100/' "$SYSTEMD_USER_DIR/qdrant.service"
-        echo "    ~ qdrant.service OOMScoreAdjust -500 -> 100 (the -500 never applied)"
-        _qd_migrated=1
-    fi
-    if [ "$_qd_migrated" = "1" ]; then
+    # Migrate the exact legacy defaults in place (MemoryMax 4G -> 25%, and the
+    # dead OOMScoreAdjust=-500 -> 100 — see lib/qdrant_unit.sh). Qdrant is NOT
+    # a template, so bootstrap.sh's template-sync cannot heal it the way it
+    # heals genesis-server and agent-zero; the lib is shared with that loop so
+    # the normal update path (update.sh -> bootstrap.sh) migrates it too.
+    # Only the exact old defaults are touched, so a custom value is never
+    # clobbered.
+    # shellcheck source=lib/qdrant_unit.sh
+    . "$SCRIPT_DIR/lib/qdrant_unit.sh"
+    # shellcheck disable=SC2034  # read by genesis_qdrant_unit_migrate (lib/qdrant_unit.sh)
+    GENESIS_QDRANT_UNIT_PREFIX="    "
+    _qd_rc=0
+    genesis_qdrant_unit_migrate "$SYSTEMD_USER_DIR/qdrant.service" || _qd_rc=$?
+    if [ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]; then
         # OOMScoreAdjust is an EXEC-time property: daemon-reload alone does NOT
         # re-apply it to the running process, so the restart is what makes the
         # new value take effect.
         systemctl --user daemon-reload 2>/dev/null || true
         systemctl --user try-restart qdrant.service 2>/dev/null || true
+    elif [ "$_qd_rc" = "2" ]; then
+        echo "    WARNING: qdrant.service legacy-default migration failed (see above); continuing"
     else
         echo "    . qdrant.service already exists"
     fi

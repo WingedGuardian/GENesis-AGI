@@ -1,0 +1,228 @@
+"""Issue #4109: the Qdrant exact-default migration must run on the update path.
+
+scripts/install.sh carried the only copy of the migration (MemoryMax 4G ->
+25%, OOMScoreAdjust -500 -> 100), but qdrant.service is written inline by the
+installer and has no template, so bootstrap.sh's template-sync loop -- the
+path update.sh runs on every normal update -- could never reach it. The
+migration now lives once in scripts/lib/qdrant_unit.sh and is called from
+both install.sh and bootstrap.sh.
+
+These tests execute the shipped bootstrap block verbatim (extracted between
+its anchor comments, the same way test_managed_units_sh.py drives bootstrap
+blocks) against owned unit files, with systemctl stubbed to record its calls
+and do nothing. The matrix is the one issue #4109 measured for the installer:
+three MemoryMax values (legacy 4G, current 25%, custom 8G) by three
+OOMScoreAdjust values (legacy -500, current 100, custom 200), plus a
+repeat-run idempotence control.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
+BOOTSTRAP = SCRIPTS / "bootstrap.sh"
+INSTALL = SCRIPTS / "install.sh"
+UPDATE = SCRIPTS / "update.sh"
+LIB = SCRIPTS / "lib" / "qdrant_unit.sh"
+
+UNIT_TEMPLATE = """\
+[Unit]
+Description=Qdrant Vector Database
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/qdrant --config-path /opt/qdrant/config.yaml
+MemoryMax={memory}
+OOMScoreAdjust={oom}
+Restart=on-failure
+"""
+
+MEMORY_CASES = {"4G": "25%", "25%": "25%", "8G": "8G"}
+OOM_CASES = {"-500": "100", "100": "100", "200": "200"}
+
+
+def _bootstrap_qdrant_block() -> str:
+    """The shipped bootstrap migration block, verbatim, anchors included."""
+    text = BOOTSTRAP.read_text()
+    start = text.index("    # --- Qdrant legacy-default migration ---")
+    end = text.index("    # Retire graph engine copies", start)
+    block = text[start:end]
+    assert "genesis_qdrant_unit_migrate" in block
+    assert "try-restart qdrant.service" in block
+    return block
+
+
+def _run_bootstrap_block(tmp_path: Path, unit_text: str | None, *, runs: int = 1):
+    """Run the bootstrap block `runs` times against an owned unit dir.
+
+    systemctl is a recording stub: no service is touched. Returns
+    (CompletedProcess, recorded calls, unit path, summary path).
+    """
+    units = tmp_path / "units"
+    units.mkdir()
+    unit = units / "qdrant.service"
+    if unit_text is not None:
+        unit.write_text(unit_text)
+    calls = tmp_path / "systemctl.calls"
+    summary = tmp_path / "summary"
+    block = _bootstrap_qdrant_block()
+    script = (
+        "set -euo pipefail\n"
+        f"SYSTEMD_USER_DIR={str(units)!r}\n"
+        f"SCRIPT_DIR={str(SCRIPTS)!r}\n"
+        "SERVICES_UPDATED=0\n"
+        "GENESIS_MU_CHANGED=0\n"
+        f"GENESIS_DEPLOY_SUMMARY={str(summary)!r}\n"
+        f"systemctl() {{ printf '%s\\n' \"$*\" >> {str(calls)!r}; }}\n"
+        "genesis_mu_summary() { printf '%s\\n' \"$*\" >> \"$GENESIS_DEPLOY_SUMMARY\"; }\n"
+        + (block * runs)
+        + 'echo "MIGRATED=${GENESIS_QDRANT_MIGRATED:-unset}"\n'
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    recorded = calls.read_text().splitlines() if calls.exists() else []
+    return result, recorded, unit, summary
+
+
+@pytest.mark.parametrize("memory", list(MEMORY_CASES))
+@pytest.mark.parametrize("oom", list(OOM_CASES))
+def test_bootstrap_migrates_only_the_exact_legacy_defaults(tmp_path, memory, oom):
+    result, calls, unit, _summary = _run_bootstrap_block(
+        tmp_path, UNIT_TEMPLATE.format(memory=memory, oom=oom)
+    )
+    migrated = memory == "4G" or oom == "-500"
+    expected = UNIT_TEMPLATE.format(memory=MEMORY_CASES[memory], oom=OOM_CASES[oom])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unit.read_text() == expected, "only the exact legacy defaults may change"
+    assert f"MIGRATED={'1' if migrated else '0'}" in result.stdout
+    # daemon-reload always runs (bootstrap reloads unconditionally); the
+    # try-restart -- inert here, a recording stub -- is requested only when
+    # the migration rewrote the unit, and only after the reload.
+    assert calls == ["--user daemon-reload"] + (
+        ["--user try-restart qdrant.service"] if migrated else []
+    )
+    if memory == "4G":
+        assert "~ qdrant.service MemoryMax 4G -> 25%" in result.stdout
+    if oom == "-500":
+        assert "~ qdrant.service OOMScoreAdjust -500 -> 100" in result.stdout
+
+
+def test_bootstrap_qdrant_migration_is_idempotent_on_repeat_run(tmp_path):
+    result, calls, unit, _summary = _run_bootstrap_block(
+        tmp_path, UNIT_TEMPLATE.format(memory="4G", oom="-500"), runs=2
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unit.read_text() == UNIT_TEMPLATE.format(memory="25%", oom="100")
+    # One restart total: the second run finds the current defaults and does
+    # not ask for another.
+    assert calls.count("--user try-restart qdrant.service") == 1
+    assert calls.count("--user daemon-reload") == 2
+
+
+def test_bootstrap_leaves_a_unit_without_the_directives_alone(tmp_path):
+    text = "[Service]\nExecStart=/usr/local/bin/qdrant\n"
+    result, calls, unit, _summary = _run_bootstrap_block(tmp_path, text)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unit.read_text() == text
+    assert calls == ["--user daemon-reload"]
+    assert "MIGRATED=0" in result.stdout
+
+
+def test_bootstrap_never_writes_through_a_symlinked_qdrant_unit(tmp_path):
+    elsewhere = tmp_path / "elsewhere.service"
+    elsewhere.write_text(UNIT_TEMPLATE.format(memory="4G", oom="-500"))
+    units = tmp_path / "units"
+    units.mkdir()
+    link = units / "qdrant.service"
+    link.symlink_to(elsewhere)
+    calls = tmp_path / "systemctl.calls"
+    summary = tmp_path / "summary"
+    script = (
+        "set -euo pipefail\n"
+        f"SYSTEMD_USER_DIR={str(units)!r}\n"
+        f"SCRIPT_DIR={str(SCRIPTS)!r}\n"
+        "SERVICES_UPDATED=0 GENESIS_MU_CHANGED=0\n"
+        f"GENESIS_DEPLOY_SUMMARY={str(summary)!r}\n"
+        f"systemctl() {{ printf '%s\\n' \"$*\" >> {str(calls)!r}; }}\n"
+        "genesis_mu_summary() { printf '%s\\n' \"$*\" >> \"$GENESIS_DEPLOY_SUMMARY\"; }\n"
+        + _bootstrap_qdrant_block()
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert elsewhere.read_text() == UNIT_TEMPLATE.format(memory="4G", oom="-500"), (
+        "the migration wrote through a symlink"
+    )
+    assert link.is_symlink()
+    assert (calls.read_text().splitlines() if calls.exists() else []) == ["--user daemon-reload"]
+
+
+def test_bootstrap_without_a_qdrant_unit_creates_and_restarts_nothing(tmp_path):
+    result, calls, unit, _summary = _run_bootstrap_block(tmp_path, None)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not unit.exists()
+    assert calls == ["--user daemon-reload"]
+
+
+def test_the_migration_is_shared_by_install_and_bootstrap_not_copied():
+    """One implementation: install.sh and bootstrap.sh both call the lib, and
+    neither carries its own copy of the legacy-default rewrites. update.sh is
+    the caller that reaches bootstrap on the normal update path."""
+    for script in (INSTALL, BOOTSTRAP):
+        text = script.read_text()
+        assert "lib/qdrant_unit.sh" in text, f"{script.name} does not source the shared lib"
+        assert "genesis_qdrant_unit_migrate" in text
+        assert "s/^MemoryMax=4G$/" not in text
+        assert "s/^OOMScoreAdjust=-500$/" not in text
+    assert '"$GENESIS_ROOT/scripts/bootstrap.sh"' in UPDATE.read_text()
+
+
+def test_lib_reports_prefix_return_codes_and_leaves_current_values(tmp_path):
+    """Direct lib control for install.sh's deeper indent and rc contract:
+    0 = migrated, 1 = unchanged on the repeat call."""
+    unit = tmp_path / "qdrant.service"
+    unit.write_text(UNIT_TEMPLATE.format(memory="4G", oom="100"))
+    script = (
+        "set -euo pipefail\n"
+        f"source {str(LIB)!r}\n"
+        'GENESIS_QDRANT_UNIT_PREFIX="    "\n'
+        f"_rc=0; genesis_qdrant_unit_migrate {str(unit)!r} || _rc=$?\n"
+        'echo "first rc=$_rc migrated=$GENESIS_QDRANT_MIGRATED"\n'
+        f"_rc=0; genesis_qdrant_unit_migrate {str(unit)!r} || _rc=$?\n"
+        'echo "second rc=$_rc migrated=$GENESIS_QDRANT_MIGRATED"\n'
+    )
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "first rc=0 migrated=1" in result.stdout
+    assert "second rc=1 migrated=0" in result.stdout
+    assert "    ~ qdrant.service MemoryMax 4G -> 25% (portable)" in result.stdout
+    assert unit.read_text() == UNIT_TEMPLATE.format(memory="25%", oom="100")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory write permission")
+def test_lib_reports_rc2_and_changes_nothing_when_the_unit_dir_is_unwritable(tmp_path):
+    unit_dir = tmp_path / "units"
+    unit_dir.mkdir()
+    unit = unit_dir / "qdrant.service"
+    original = UNIT_TEMPLATE.format(memory="4G", oom="-500")
+    unit.write_text(original)
+    script = (
+        "set -euo pipefail\n"
+        f"source {str(LIB)!r}\n"
+        f"_rc=0; genesis_qdrant_unit_migrate {str(unit)!r} || _rc=$?\n"
+        'echo "rc=$_rc migrated=$GENESIS_QDRANT_MIGRATED"\n'
+    )
+    unit_dir.chmod(0o500)
+    try:
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    finally:
+        unit_dir.chmod(0o700)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "rc=2 migrated=0" in result.stdout
+    assert "WARNING: could not migrate qdrant.service" in result.stdout
+    assert unit.read_text() == original
