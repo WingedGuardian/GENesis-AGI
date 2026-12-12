@@ -103,44 +103,21 @@ two mechanical facts follow:
   none of the review evidence the build session recorded.
 
 So the protocol is **reuse the build session's worktree in place** — it is the
-only tree that inherits the review marker — after establishing it is not live:
+only tree that inherits the review marker — after establishing it is not live.
+
+Before any write in a worktree this session did not create (merge, commit, push,
+bulk updates included), run:
 
 ```bash
-git -C <worktree> status --short          # uncommitted work = another session's
-
-# Who last committed here? The prepare-commit-msg hook stamps every in-session
-# commit with the session id (scripts/hooks/prepare-commit-msg).
-sid8=$(git -C <worktree> log -1 --format='%(trailers:key=Genesis-Session,valueonly)')
-
-# Is a session with that id still alive? session_heartbeats is written every
-# prompt; 10 minutes is the staleness window its own reader uses.
-#
-# GUARD THE EMPTY TRAILER FIRST. 45 of 164 worktrees have none, and an empty
-# `sid8` makes the predicate `LIKE '%'`, which matches every live session
-# INCLUDING YOUR OWN — MEASURED: 3 of 3 rows. That reports an idle worktree as
-# owned and stalls the queue, so an empty trailer must fall through to the
-# recent_files scan below, never to this query.
-#
-# And compare the timestamps with `julianday`, not as text. `updated_at` is
-# written by `datetime.now(UTC).isoformat()` (`2026-09-15T15:17:36.5+00:00`)
-# while `datetime('now', …)` returns `2026-09-15 15:08:09` — a space where the
-# stored value has `T`. MEASURED: `'…T12:00:00+00:00' > '… 14:00:00'` is TRUE
-# because `T` sorts after a space, so a two-hour-stale heartbeat passes a
-# ten-minute window and the advertised staleness check is fiction for any
-# heartbeat sharing today's date. `julianday` parses both spellings and
-# returns FALSE on that same pair.
-if [ -n "$sid8" ]; then
-  sqlite3 "file:$HOME/genesis/data/genesis.db?mode=ro" \
-    "SELECT cc_session_id, topic FROM session_heartbeats
-      WHERE cc_session_id LIKE '${sid8}%'
-        AND julianday(updated_at) > julianday('now','-10 minutes');"
-fi
-
-# Coverage filler: a session that has TOUCHED this worktree without committing
-# yet. Cross-check each id against the heartbeat query above — this file
-# outlives the session that wrote it, so on its own it reports the dead as live.
-grep -l '<worktree>' ~/.genesis/sessions/*/recent_files.json
+python3 scripts/worktree_liveness.py <worktree>
 ```
+
+The script checks all liveness signals — Genesis-Session trailer on
+``origin/main..HEAD``, ``recent_files.json``, and the worktree lock — and exits
+non-zero when any signal says the worktree is live.  A non-zero exit means the
+PR is not this session's to touch; a zero exit means it is safe to proceed.
+
+See `scripts/worktree_liveness.py` for the full check logic (stdlib only).
 
 **Do NOT use a `/proc` cwd scan for this.** The obvious form —
 
@@ -180,6 +157,11 @@ beyond them — this is evidence, read the same way the repo reads a peer's clai
 collision visible; it does not prevent one. So the standing rule still governs:
 every other worktree is an active session until shown otherwise, the PR is not
 yours to work if it is live, and you never `git worktree remove` it.
+
+A claim lock whose pid is live means the PR is not this session's to touch:
+the worktree is owned by a running Claude Code session.  If the script
+`python3 scripts/worktree_liveness.py <worktree>` exits non-zero because of a
+claim lock with a live pid, do not write to that worktree.
 
 **If the build worktree was archived by the reaper** (its
 `git worktree list --porcelain` entry reads `locked archived by the reaper -> …`),
