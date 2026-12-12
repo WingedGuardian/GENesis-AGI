@@ -7,6 +7,7 @@ dependency. The Guardian must run with minimal dependencies (stdlib + pyyaml).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -138,6 +139,16 @@ class TelegramAlertChannel(AlertChannel):
         # (alert/sent_log.py). None = not recorded (e.g. a container-side use).
         self._sent_log_path = sent_log_path
         self._sent_log_skip_warned = False
+        # Opaque fingerprint of the bot + chat (+ thread) this channel's gate
+        # prompts belong to (#5348): Telegram message ids are only unique per
+        # chat, so a prompt id is persisted WITH this destination and only
+        # re-attached to when the destination still matches — a chat/bot
+        # change must issue a fresh prompt, never reuse the id in a new chat
+        # where an unrelated message may carry it. Hashed, so neither the
+        # token nor the chat id lands in the persisted guardian state.
+        self._gate_destination = hashlib.sha256(
+            f"{bot_token}\0{chat_id}\0{thread_id or ''}".encode()
+        ).hexdigest()[:32]
         # Update ids already reported as stale answers, or already consumed
         # as an active gate's answer (#5348), so one replayed update is
         # answered at most once: with no offset every poll replays it, and a
@@ -153,6 +164,13 @@ class TelegramAlertChannel(AlertChannel):
         else:
             self._chat_numeric = None
             self._chat_username = str(chat_id).lstrip("@").lower()
+
+    @property
+    def gate_destination(self) -> str:
+        """Fingerprint of this channel's bot/chat/thread (see __init__):
+        persisted beside each open gate's message id so a later run only
+        re-attaches to a prompt sent to this same destination (#5348)."""
+        return self._gate_destination
 
     async def send(self, alert: Alert) -> bool:
         """Format and send alert as HTML message to Telegram.

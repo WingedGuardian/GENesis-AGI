@@ -549,6 +549,25 @@ class TestTelegramGateButtons:
             )
         return kw, calls
 
+    def test_gate_destination_binds_bot_chat_and_thread_without_leaking_them(
+        self, channel,
+    ) -> None:
+        """#5348: a prompt id is persisted with this fingerprint and only
+        re-attached to in the same destination. Same bot/chat/thread matches;
+        changing any of them does not; neither token nor chat id is in it."""
+        same = TelegramAlertChannel(
+            bot_token="test-token", chat_id="12345", thread_id="67890",
+        )
+        assert channel.gate_destination == same.gate_destination
+        assert "test-token" not in channel.gate_destination
+        for other in (
+            TelegramAlertChannel(bot_token="other-token", chat_id="12345", thread_id="67890"),
+            TelegramAlertChannel(bot_token="test-token", chat_id="99999", thread_id="67890"),
+            TelegramAlertChannel(bot_token="test-token", chat_id="12345", thread_id="11111"),
+            TelegramAlertChannel(bot_token="test-token", chat_id="12345"),
+        ):
+            assert other.gate_destination != channel.gate_destination
+
     @pytest.mark.parametrize("word", ["APPROVE", "DENY"])
     def test_a_tap_on_the_gate_button_answers_it(self, channel, word) -> None:
         kw, calls = self._poll(channel, [_tap(100, f"guardian:{word}")])

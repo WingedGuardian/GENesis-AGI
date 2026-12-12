@@ -339,6 +339,60 @@ class TestStatePersistence:
         })
         assert bad.open_gate_expires_at == {}
 
+    def test_open_gate_destination_round_trip_and_drop(
+        self, sm: ConfirmationStateMachine,
+    ) -> None:
+        """A gate prompt's destination persists with its id (#5348) and drops
+        with it on finish/retire/clear; recording without one drops an
+        earlier destination; a corrupt record reads as none (unprovable)."""
+        sm.record_open_gate("Gate 1 (investigate)", 42, destination="dest-a")
+        again = StateData.from_dict(json.loads(json.dumps(sm.state.to_dict())))
+        assert again.open_gate_destinations == {"Gate 1 (investigate)": "dest-a"}
+        assert sm.open_gate_destination("Gate 1 (investigate)") == "dest-a"
+        assert sm.open_gate_destination("Gate 2 (action)") is None
+
+        sm.record_open_gate("Gate 1 (investigate)", 43)  # replaced, no destination
+        assert sm.state.open_gate_destinations == {}
+        sm.record_open_gate("Gate 1 (investigate)", 42, destination="dest-a")
+        sm.finish_open_gate("Gate 1 (investigate)", 42)
+        assert sm.state.open_gate_destinations == {}
+        sm.record_open_gate("Gate 2 (action)", 55, destination="dest-a")
+        sm.retire_open_gate("Gate 2 (action)", remember_stale=False)
+        assert sm.state.open_gate_destinations == {}
+        assert 55 not in sm.state.stale_gate_ids  # dropped, not remembered
+        sm.record_open_gate("Gate 2 (action)", 55, destination="dest-a")
+        sm.clear_gates()
+        assert sm.state.open_gate_destinations == {}
+
+        bad = StateData.from_dict({
+            "open_gates": {"Gate 1 (investigate)": 42},
+            "open_gate_destinations": {"Gate 1 (investigate)": 42, "": "x", 9: "y"},
+        })
+        assert bad.open_gate_destinations == {}
+
+    def test_gate1_approved_pending_round_trip_and_clear(
+        self, sm: ConfirmationStateMachine,
+    ) -> None:
+        """The between-gates continuation (#5348) persists across a reload
+        (a kill during the post-Gate-1 diagnosis), survives _reset_to_healthy
+        like the open gates, and is cleared when the flow concludes."""
+        assert sm.gate1_approval_pending() is False
+        sm.mark_gate1_approved_pending()
+        again = StateData.from_dict(json.loads(json.dumps(sm.state.to_dict())))
+        assert again.gate1_approved_pending is True
+        sm._reset_to_healthy(datetime.now(UTC).isoformat())
+        assert sm.gate1_approval_pending() is True  # auto-reset keeps it
+
+        sm.clear_gate1_approved_pending()
+        assert sm.gate1_approval_pending() is False
+        sm.mark_gate1_approved_pending()
+        sm.clear_down_alert_sent()  # concluding the flow clears it with the gates
+        assert sm.gate1_approval_pending() is False
+
+        bad = StateData.from_dict({"gate1_approved_pending": "yes"})
+        assert bad.gate1_approved_pending is False
+        assert StateData.from_dict({}).gate1_approved_pending is False
+
     def test_load_restores_state(self, config: GuardianConfig, state_dir: Path) -> None:
         state_file = state_dir / "state.json"
         state_file.write_text(json.dumps({

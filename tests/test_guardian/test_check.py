@@ -961,6 +961,42 @@ class TestGuardianAlertOnce:
         assert sm.state.open_gates == {}
 
     @pytest.mark.asyncio
+    async def test_a_kill_between_gates_reopens_the_episode_not_quiet(
+        self, config: GuardianConfig,
+    ) -> None:
+        """#5348: Gate 1 approved and the run killed during the ensuing
+        diagnosis leaves down_alert_sent set, no open prompt, and only the
+        persisted continuation. The next run must restart the approval flow
+        (fresh diagnosis into Gate 1), not stay quiet behind the latch until
+        an auto-reset — or forever once the reset budget is spent."""
+        sm = ConfirmationStateMachine(config)
+        sm._state.current_state = GuardianState.CONFIRMED_DEAD
+        sm._state.down_alert_sent = True
+        sm._state.first_failure_at = _now_iso()
+        sm.mark_gate1_approved_pending()
+        assert sm.state.open_gates == {}  # Gate 1's record is already gone
+
+        dispatcher = MagicMock()
+        dispatcher.send = AsyncMock()
+        diagnosis_engine = MagicMock()
+        diagnosis_engine.diagnose = AsyncMock(return_value=_proposed_diagnosis())
+        recovery_engine = MagicMock()
+        recovery_engine.execute = AsyncMock()
+        approve_flow = AsyncMock()
+
+        with (
+            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
+            patch("genesis.guardian.check.write_diagnosis_result"),
+            patch("genesis.guardian.check._execute_recovery_with_approval", approve_flow),
+        ):
+            await _handle_confirmed_dead(
+                config, sm, dispatcher, diagnosis_engine, recovery_engine,
+            )
+
+        diagnosis_engine.diagnose.assert_awaited_once()  # resumed, not quiet
+        approve_flow.assert_awaited_once()  # ...into a fresh Gate 1 flow
+
+    @pytest.mark.asyncio
     async def test_handle_confirmed_dead_proceeds_and_marks_flag_when_clear(
         self, config: GuardianConfig
     ) -> None:
@@ -1781,14 +1817,16 @@ class TestTwoGateApproval:
         first = self._sm(config)
         state_file = tmp_path / "state.json"
         first.load_state(state_file)
-        first.record_open_gate(_GATE1_LABEL, 42)
+        first.record_open_gate(_GATE1_LABEL, 42, destination="dest-1")
         assert first.persist()  # what a killed run leaves on disk
 
         sm = ConfirmationStateMachine(config)  # the next run, a fresh process
         sm.load_state(state_file)
         assert sm.open_gate(_GATE1_LABEL) == 42
+        assert sm.open_gate_destination(_GATE1_LABEL) == "dest-1"
 
         channel = MagicMock()
+        channel.gate_destination = "dest-1"  # same chat/bot: re-attach allowed
         channel.send_text = AsyncMock(return_value=1)
         channel.send_gate = AsyncMock(side_effect=[99])  # only Gate 2 may send
         channel.close_gate = AsyncMock()
@@ -1950,6 +1988,97 @@ class TestTwoGateApproval:
         stale_poll = channel.poll_for_keyword.await_args_list[1]
         assert stale_poll.args[0] == (20,) and stale_poll.args[3] == (10,)
         recovery_engine.execute.assert_not_called()  # Gate 2 denied, stale ignored
+
+    @pytest.mark.asyncio
+    async def test_gate1_approval_persists_a_continuation_before_the_diagnosis(
+        self, config: GuardianConfig, tmp_path: Path,
+    ) -> None:
+        """#5348: the run is killed during the diagnosis that follows a Gate 1
+        APPROVE. The continuation was persisted before Gate 1's record was
+        removed, so disk shows down_alert_sent with no open prompt but the
+        episode resumable — not the silent latch the next run would sit on."""
+        sm = self._sm(config)
+        state_file = tmp_path / "state.json"
+        sm.load_state(state_file)
+        channel = MagicMock()
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(side_effect=[10])  # Gate 1 only
+        channel.close_gate = AsyncMock()
+        channel.poll_for_keyword = AsyncMock(side_effect=["APPROVE"])
+        dispatcher = MagicMock()
+        dispatcher.send = AsyncMock()
+        recovery_engine = MagicMock()
+        recovery_engine.execute = AsyncMock()
+
+        with (
+            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
+            patch(
+                "genesis.guardian.check.collect_all_signals",
+                AsyncMock(return_value=_dead_snapshot()),
+            ),
+            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
+            patch.object(
+                DiagnosisEngine, "diagnose",
+                AsyncMock(side_effect=RuntimeError("killed during diagnosis")),
+            ),
+            pytest.raises(RuntimeError, match="killed during diagnosis"),
+        ):
+            await _execute_recovery_with_approval(
+                config, sm, dispatcher, recovery_engine, _proposed_diagnosis(),
+            )
+
+        assert sm.state.open_gates == {}  # Gate 1 closed when its wait ended
+        assert sm.state.gate1_approved_pending is True
+        assert sm.state.down_alert_sent is True  # ...the latch a quiet run sits on
+        fresh = ConfirmationStateMachine(config)  # what the next run loads
+        fresh.load_state(state_file)
+        assert fresh.gate1_approval_pending() is True
+        assert fresh.state.open_gates == {}
+        recovery_engine.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_gate1_prompt_from_another_chat_is_not_reused(
+        self, config: GuardianConfig,
+    ) -> None:
+        """#5348: telegram_chat_id changed while Gate 1 was open. The old
+        prompt's id in the new chat may be an unrelated message, so it is
+        never waited on (a reply there must not supply the approval) nor
+        closed here: a fresh Gate 1 goes out in this chat instead."""
+        sm = self._sm(config)
+        sm.record_open_gate(_GATE1_LABEL, 42, destination="chat-a")
+        channel = MagicMock()
+        channel.gate_destination = "chat-b"
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(side_effect=[99])
+        channel.close_gate = AsyncMock()
+        channel.poll_for_keyword = AsyncMock(side_effect=["DENY"])
+        dispatcher = MagicMock()
+        dispatcher.send = AsyncMock()
+        recovery_engine = MagicMock()
+        recovery_engine.execute = AsyncMock()
+
+        with (
+            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
+            patch(
+                "genesis.guardian.check.collect_all_signals",
+                AsyncMock(return_value=_dead_snapshot()),
+            ),
+        ):
+            await _execute_recovery_with_approval(
+                config, sm, dispatcher, recovery_engine, _proposed_diagnosis(),
+            )
+
+        # Waited on the fresh prompt, never the old id in this chat.
+        assert channel.poll_for_keyword.await_args_list[0].args[0] == (99,)
+        assert "still open" not in " ".join(
+            c.args[0] for c in channel.send_text.await_args_list
+        )
+        closed = [c.args[0] for c in channel.close_gate.await_args_list]
+        assert 42 not in closed and closed == [99]  # only the fresh prompt closed
+        assert 42 not in sm.state.stale_gate_ids  # not remembered in this chat
+        assert sm.state.open_gates == {}  # DENY concluded the restarted flow
+        assert sm.state.gate1_approved_pending is False
+        recovery_engine.execute.assert_not_called()
 
 
 class TestGateWaitUnitTimeout:

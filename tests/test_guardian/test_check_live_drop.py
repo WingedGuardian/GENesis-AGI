@@ -1379,6 +1379,31 @@ async def test_a_frozen_prompt_a_killed_run_left_open_is_waited_on_again():
     assert sm.state.waiting_on_update_lock is True and sm.state.open_gates == {}
 
 
+async def test_a_frozen_prompt_from_another_chat_is_not_waited_on():
+    """#5348: the frozen prompt a killed run left open was sent to a different
+    Telegram destination than this channel's (chat/bot changed): its id here
+    may be an unrelated message, so it is dropped (not closed in this chat,
+    not remembered stale) and a fresh frozen prompt is waited on instead."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)  # the gate went out minutes ago, not 2 h
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42, destination="chat-a",
+        expires_at=(datetime.now(UTC) + timedelta(minutes=50)).isoformat(),
+    )
+    channel = _frozen_channel("DENY")
+    channel.gate_destination = "chat-b"
+    channel.send_gate = AsyncMock(return_value=7)
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.send_gate.assert_awaited_once()  # a fresh prompt in this chat
+    assert channel.poll_for_keyword.await_args_list[0].args[0] == (7,)  # never 42
+    channel.close_gate.assert_awaited_once_with(7)  # 42 not closed here
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert not any("still open" in t for t in texts)
+    assert 42 not in sm.state.stale_gate_ids
+    assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
+
+
 async def test_a_frozen_prompt_whose_window_elapsed_is_retired_not_waited_on():
     """#5348: a prompt sent at t=0 with a ~1 h window, re-attached to after
     that window, is not waited on with a fresh window: buttons off, owner
