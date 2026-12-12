@@ -66,22 +66,27 @@ jobs:
       # with its tests gone would read as clean. The ceiling is read from ci.yml, which
       # raises it in the commit that adds a skip.
       - name: Suite dormancy guard
+        id: dormancy_guard
         if: ${{ !cancelled() }}
         run: |
           ceiling="$(sed -n 's/.*check_skip_ceiling\.py junit\.xml --ceiling \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml)"
           [ -n "$ceiling" ] || { echo "could not read the skip ceiling from ci.yml"; exit 1; }
           python scripts/check_skip_ceiling.py junit.xml --ceiling "$ceiling"
-      # The floor writes its own summary only when it ran and passed. A skipped
-      # or failed floor leaves the weekly job's known red tests (#5004) as the
-      # only signal, so say plainly that the skip axis was not judged (#5533).
+      # The dormancy guard above is this job's skip judge (it has no base
+      # search or floor compare; that is #5025/#5419, not merged here), and it
+      # writes no summary of its own. If it does not succeed -- skipped, or
+      # failed before it could judge the report (ceiling unreadable, report
+      # missing or invalid) -- the weekly job's known red tests (#5004) are
+      # the only signal, so say plainly that the skip axis was not judged
+      # (#5533).
       - name: Report an unjudged skip floor
-        if: ${{ !cancelled() && steps.floor.outcome != 'success' }}
+        if: ${{ !cancelled() && steps.dormancy_guard.outcome != 'success' }}
         env:
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
-          BASE_OUTCOME: ${{ steps.skip_base.outcome }}
+          GUARD_OUTCOME: ${{ steps.dormancy_guard.outcome }}
         run: |
-          reason="the comparison did not succeed"
+          reason="the skip ceiling check did not succeed"
           if [[ -z "${TESTS_OUTCOME:-}" ]]; then reason="the tests did not run"
-          elif [[ "${BASE_OUTCOME:-}" != "success" ]]; then reason="the base search did not succeed"
-          elif [[ "$TESTS_OUTCOME" != success && "$TESTS_OUTCOME" != failure ]]; then reason="the tests were $TESTS_OUTCOME"; fi
+          elif [[ "$TESTS_OUTCOME" != success && "$TESTS_OUTCOME" != failure ]]; then reason="the tests were $TESTS_OUTCOME"
+          elif [[ "${GUARD_OUTCOME:-}" == "skipped" ]]; then reason="the skip ceiling check was skipped"; fi
           echo "Skipped tests: NOT JUDGED ($reason)" >> "$GITHUB_STEP_SUMMARY"
