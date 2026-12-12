@@ -57,6 +57,22 @@ _WORD_LEVEL_RE = re.compile(r"\b(BLOCKER|SHOULD-FIX|NOTE)\b", re.IGNORECASE)
 _P_TO_BUCKET = {"1": "blocker", "2": "should_fix", "3": "note"}
 _WORD_TO_BUCKET = {"blocker": "blocker", "should-fix": "should_fix", "note": "note"}
 
+# CodeSeverity: CodeRabbit italic/bold headers, Devin markers.
+# - CodeRabbit italic: _⚠️ Potential issue_ or _🟠 Major_ at start of line
+# - CodeRabbit bold: **🟠 Major** or **🩺 Stability & Availability** | **🟠 Major** | **⚡ Quick win**
+# - CodeRabbit middle-dot: **<picture>…** · Major · … (from 2026-10-25)
+# - Devin markers: 🔴/🟥=floor (blocker), 🟡/🟨=minor (note), 🔍=analysis (unlabeled)
+_CR_HEADER_RE = re.compile(r"^(?:_([^_\n]{1,64})_|\*\*([^*\n]{1,64})\*\*)", re.MULTILINE)
+_CR_SEVERITY_WORD_RE = re.compile(r"\b(critical|major|minor|trivial|info)\b", re.IGNORECASE)
+_DEVIN_META_RE = re.compile(r"<!--\s*devin-review-comment\s+(\{.*?\})\s*-->")
+_DEVIN_MARKERS: dict[str, str] = {
+    "🔴": "blocker",   # severe bug
+    "🟥": "blocker",   # critical security
+    "🟡": "note",      # non-severe bug
+    "🟨": "note",      # security warning
+    "🔍": "unlabeled", # informational — asserts no defect
+}
+
 SEVERITY_BUCKETS = ("blocker", "should_fix", "note", "unlabeled")
 
 
@@ -81,6 +97,35 @@ async def _default_runner(argv: list[str]) -> tuple[int, str, str]:
 
 def parse_severity(body: str) -> str:
     """Map a review-comment body to a canonical severity bucket."""
+    # 1. CodeRabbit header: italic _word_ or bold **word** at start of line
+    m = _CR_HEADER_RE.search(body or "")
+    if m:
+        field = m.group(1) or m.group(2)
+        if not field:
+            return "unlabeled"
+        words = field.split()
+        if words:
+            level = words[-1].casefold()
+            if level in _CR_SEVERITY_WORD_RE.findall(field.casefold()):
+                # Map the level word to a bucket
+                level_map = {"critical": "blocker", "major": "should_fix",
+                             "minor": "note", "trivial": "note", "info": "note"}
+                if level in level_map:
+                    return level_map[level]
+        return "unlabeled"
+
+    # 2. Devin marker: parse <!-- devin-review-comment {..} --> prefix
+    m = _DEVIN_META_RE.search(body or "")
+    if m:
+        try:
+            meta = json.loads(m.group(1))
+            marker = meta.get("marker", "")
+            return _DEVIN_MARKERS.get(marker, "unlabeled")
+        except Exception:
+            pass
+        return "unlabeled"
+
+    # 3. Original P-level and word-level checks
     m = _P_LEVEL_RE.search(body or "")
     if m:
         return _P_TO_BUCKET[m.group(1)]
