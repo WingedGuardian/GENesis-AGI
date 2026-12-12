@@ -711,8 +711,21 @@ class TestApplicator:
             "genesis.learning.skills.skill_edit_critic.run_critic", fake_critic
         )
 
+        # #5356: a flagged first attempt is a revision draft — NOT staged.
         result = await applicator.apply(
             proposal, db, router=MagicMock(), current_content="old"
+        )
+        assert result["action"] == "revision_needed"
+        assert result["critic_verdict"] == "flagged"
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n FROM observations WHERE type='skill_proposal'"
+        )
+        assert dict(await cursor.fetchone())["n"] == 0
+
+        # On the final attempt the flagged proposal stages with its verdict.
+        result = await applicator.apply(
+            proposal, db, router=MagicMock(), current_content="old",
+            final_attempt=True,
         )
         assert result["critic_verdict"] == "flagged"
 
@@ -1103,7 +1116,7 @@ async def test_stage_returns_observation_id_and_critic(db, monkeypatch):
         change_size=ChangeSize.MINOR,
     )
     result = await applicator.apply(
-        proposal, db, router=MagicMock(), current_content="old"
+        proposal, db, router=MagicMock(), current_content="old", final_attempt=True
     )
     cursor = await db.execute(
         "SELECT id FROM observations WHERE type='skill_proposal' AND category='git-sync'"
@@ -1115,3 +1128,139 @@ async def test_stage_returns_observation_id_and_critic(db, monkeypatch):
         "pathologies": ["constraint_stripping"],
     }
     assert result["critic_verdict"] == "flagged"
+
+
+class TestRevisionCycle5356:
+    """#5356: flagged/preservation drafts stay out of the owner queue, the
+    revision receives the rejected edit + Critic feedback, and the cycle is
+    bounded at two attempts."""
+
+    _CURRENT = (
+        "---\nname: s\ndescription: a sufficiently long description here\n---\n"
+        "# S\n\n## When to Use\n\nUse it.\n\n## Quick Mode\n\nFast path.\n\n"
+        "## Workflow\n\n1. Do the thing properly now.\n\n"
+        "## Output Format\n\nA report.\n\n## Examples: Not Required\n\nn/a\n"
+    )
+
+    @pytest.mark.asyncio
+    async def test_preservation_failure_rejected_before_staging(self, db):
+        """Dropping ## Quick Mode is rejected pre-staging even when clean."""
+        proposed = self._CURRENT.replace("## Quick Mode\n\nFast path.\n\n", "")
+        proposal = SkillProposal(
+            skill_name="s", proposed_content=proposed, rationale="r",
+            change_size=ChangeSize.MAJOR,
+        )
+        applicator = SkillApplicator()
+        result = await applicator.apply(
+            proposal, db, current_content=self._CURRENT, final_attempt=True
+        )
+        assert result["action"] == "rejected_preservation"
+        assert any("preservation" in f for f in result["validation_failures"])
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n FROM observations WHERE type='skill_proposal'"
+        )
+        assert dict(await cursor.fetchone())["n"] == 0
+
+    def test_preservation_allows_owner_authorized_removal(self):
+        proposed = self._CURRENT.replace("## Quick Mode\n\nFast path.\n\n", "")
+        proposal = SkillProposal(
+            skill_name="s", proposed_content=proposed, rationale="r",
+            change_size=ChangeSize.MAJOR,
+            owner_authorized_removals=["Quick Mode"],
+        )
+        result = SkillValidator().validate(proposal, self._CURRENT)
+        assert not any(
+            f.startswith("preservation:") for f in result.blocking_failures
+        ), result.blocking_failures
+
+    @pytest.mark.asyncio
+    async def test_pipeline_stops_after_two_flagged_attempts(self, db, monkeypatch):
+        async def fake_critic(**kw):
+            return {"verdict": "flagged", "score": 0.4, "rationale": "cuts",
+                    "pathologies": ["constraint_stripping"]}
+
+        monkeypatch.setattr(
+            "genesis.learning.skills.skill_edit_critic.run_critic", fake_critic
+        )
+        import genesis.learning.skills.pipeline as pipeline_mod
+        monkeypatch.setattr(pipeline_mod, "load_skill", lambda name: self._CURRENT)
+        pipeline = SkillEvolutionPipeline(db=db, router=MagicMock())
+        report = SkillReport(skill_name="s", usage_count=5, success_count=2,
+                             failure_count=3, success_rate=0.4)
+        pipeline._analyzer.analyze_all = AsyncMock(return_value=[report])
+        pipeline._analyzer.needs_review = lambda r: True
+        good = self._CURRENT.replace("Fast path.", "Faster path.")
+        pipeline._refiner.propose = AsyncMock(return_value=SkillProposal(
+            skill_name="s", proposed_content=good, rationale="r",
+            change_size=ChangeSize.MAJOR))
+        summary = await pipeline.run()
+        # Bounded: exactly two propose calls, one revision, terminal staging.
+        assert summary["proposed"] == 2
+        assert summary["revised"] == 1
+        assert summary["staged"] == 1
+        cursor = await db.execute(
+            "SELECT COUNT(*) AS n FROM observations WHERE type='skill_proposal' "
+            "AND category='s'"
+        )
+        assert dict(await cursor.fetchone())["n"] == 1
+        # The revision call received the rejected proposal + Critic feedback.
+        second_kwargs = pipeline._refiner.propose.await_args_list[1].kwargs
+        assert second_kwargs["previous_proposal"] is not None
+        feedback = second_kwargs["critic_feedback"]
+        assert feedback["critic"]["verdict"] == "flagged"
+
+    def test_refiner_applies_structured_edits(self):
+        refiner = SkillRefiner()
+        text = json.dumps({
+            "edits": [{"find": "Fast path.", "replace": "Faster path."}],
+            "rationale": "r", "change_size": "minor",
+        })
+        result = refiner._parse_response(
+            "s", text, current_content=self._CURRENT, proposing_model="m1"
+        )
+        assert result is not None
+        assert "Faster path." in result.proposed_content
+        assert result.edits == [{"find": "Fast path.", "replace": "Faster path."}]
+        assert result.proposing_model == "m1"
+
+    def test_refiner_edits_with_stale_find_return_none(self):
+        refiner = SkillRefiner()
+        text = json.dumps({
+            "edits": [{"find": "not in the skill", "replace": "x"}],
+            "change_size": "minor",
+        })
+        assert refiner._parse_response(
+            "s", text, current_content=self._CURRENT
+        ) is None
+
+    def test_revision_prompt_names_rejected_edit_and_critic(self):
+        refiner = SkillRefiner()
+        report = SkillReport(skill_name="s", usage_count=1, success_count=1,
+                             failure_count=0, success_rate=1.0)
+        previous = SkillProposal(skill_name="s", proposed_content="BAD EDIT",
+                                 rationale="cut things",
+                                 change_size=ChangeSize.MAJOR)
+        prompt = refiner._build_prompt(
+            report, self._CURRENT, previous_proposal=previous,
+            critic_feedback={"critic": {"verdict": "flagged", "score": 0.5,
+                                         "pathologies": ["constraint_stripping"],
+                                         "rationale": "drops constraints"}},
+        )
+        assert "BAD EDIT" in prompt
+        assert "constraint stripping" in prompt
+        assert "drops constraints" in prompt
+
+    @pytest.mark.asyncio
+    async def test_llm_validate_excludes_proposing_model(self):
+        mock_result = MagicMock()
+        mock_result.content = json.dumps({"approved": True, "reason": "ok"})
+        router = MagicMock()
+        router.route_call = AsyncMock(return_value=mock_result)
+        applicator = SkillApplicator()
+        proposal = SkillProposal(
+            skill_name="x", proposed_content="c", rationale="r",
+            change_size=ChangeSize.MODERATE, proposing_model="proposer-1",
+        )
+        assert await applicator._llm_validate(proposal, router=router) is True
+        kwargs = router.route_call.await_args.kwargs
+        assert kwargs["exclude_models"] == ("proposer-1",)

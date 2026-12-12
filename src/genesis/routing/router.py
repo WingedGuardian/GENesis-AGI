@@ -240,6 +240,7 @@ class Router:
         budget_override: bool = False,
         suppress_dead_letter: bool = False,
         chain_offset: int = 0,
+        exclude_models: tuple[str, ...] | frozenset[str] = (),
         **kwargs,
     ) -> RoutingResult:
         """Route a call through the provider chain for the given call site.
@@ -264,6 +265,7 @@ class Router:
                 budget_override=budget_override,
                 suppress_dead_letter=suppress_dead_letter,
                 chain_offset=chain_offset,
+                exclude_models=exclude_models,
                 **kwargs,
             )
             if result.success:
@@ -297,6 +299,7 @@ class Router:
         budget_override: bool = False,
         suppress_dead_letter: bool = False,
         chain_offset: int = 0,
+        exclude_models: tuple[str, ...] | frozenset[str] = (),
         **kwargs,
     ) -> RoutingResult:
         """Route a call through the provider chain (the actual routing logic)."""
@@ -332,6 +335,14 @@ class Router:
 
         # 3. Filter chain (and rotate for parallelization)
         chain = self._filter_chain(site, config)
+        if exclude_models:
+            # Drop every provider configured with an excluded model — primary
+            # and fallbacks alike (#5356: a proposer must not review itself).
+            excluded = set(exclude_models)
+            chain = [
+                name for name in chain
+                if config.providers[name].model_id not in excluded
+            ]
         if not chain:
             return RoutingResult(
                 success=False,

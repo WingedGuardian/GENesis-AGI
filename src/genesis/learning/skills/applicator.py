@@ -52,6 +52,11 @@ class SkillApplicator:
             "confidence": proposal.confidence,
             "failure_patterns_addressed": proposal.failure_patterns_addressed,
             "provenance_trace": proposal.provenance_trace,
+            "proposing_model": getattr(proposal, "proposing_model", None),
+            "edits": getattr(proposal, "edits", []) or [],
+            "owner_authorized_removals": (
+                getattr(proposal, "owner_authorized_removals", []) or []
+            ),
         }
 
     async def apply(
@@ -61,27 +66,74 @@ class SkillApplicator:
         *,
         router: object | None = None,
         current_content: str | None = None,
+        final_attempt: bool = False,
     ) -> dict:
         """Stage a skill proposal for human review — never writes a skill file.
 
         Propose-only: MINOR and larger alike are staged. Autonomous auto-apply is
         retired here; it returns via the future WS1 ``enforce`` mode.
 
-        If the shadow Critic verdict is ``flagged``, the proposal is not staged
-        immediately. Instead, it is returned as ``revision_needed`` so the
-        pipeline can trigger one revision cycle (one re-proposal) before the
-        proposal reaches the owner.
+        Revision cycle (#5356): a Critic-flagged proposal — or one that drops
+        an existing section (preservation) — is NOT written to the final
+        ``skill_proposal`` queue on a non-final attempt. It returns
+        ``revision_needed`` (unsaved; only the separate ``skill_edit_critic``
+        observation is logged) so the pipeline can re-propose once with the
+        rejection reason. On the final attempt a flagged proposal is staged
+        with its verdict for the owner, while a preservation failure is
+        rejected before staging outright.
 
         Args:
             proposal: The skill proposal to stage.
             db: Database connection.
             router: LLM router for the MODERATE+ apply-recommendation + the Critic.
             current_content: Current SKILL.md content (Critic baseline + validation).
+            final_attempt: True on the pipeline's second (last) attempt.
         """
         now = datetime.now(UTC).isoformat()
 
         # Structural validation — informs the reviewer (and the future enforce gate).
         validation = self._validator.validate(proposal, current_content)
+
+        # Shadow Critic (WS1): screens for self-modification pathologies. Its
+        # verdict rides the staged proposal for the reviewer and, on a flagged
+        # first attempt, drives the one revision cycle.
+        critic = await self._run_critic(
+            proposal, db, router=router, current_content=current_content, now=now
+        )
+
+        # Preservation failures never reach the final queue (#5356): reject
+        # outright on the final attempt, else send back for one revision.
+        if any(f.startswith("preservation:") for f in validation.blocking_failures):
+            result = self._unstaged_result(
+                proposal,
+                validated=False,
+                critic=critic,
+                validation_failures=list(validation.blocking_failures),
+            )
+            if final_attempt:
+                result["action"] = "rejected_preservation"
+                logger.info(
+                    "Rejected %s skill proposal for %s before staging (preservation)",
+                    proposal.change_size.value,
+                    proposal.skill_name,
+                )
+            return result
+
+        # A flagged Critic on a non-final attempt returns revision_needed
+        # WITHOUT staging — the draft stays out of the owner queue and the
+        # dampening check (both keyed on type='skill_proposal').
+        if (
+            critic is not None
+            and critic.get("verdict") == "flagged"
+            and not final_attempt
+        ):
+            return self._unstaged_result(
+                proposal,
+                validated=False,
+                critic=critic,
+                validation_failures=list(validation.blocking_failures),
+            )
+
         # `validated` = passed the applicable gate: the structural validator for
         # MINOR, the LLM apply-recommendation for MODERATE+ (False when there is no
         # router to run it). Same semantics as before, now on the staging path.
@@ -92,29 +144,6 @@ class SkillApplicator:
         else:
             validated = False
 
-        # Shadow Critic (WS1): screens for self-modification pathologies. Under
-        # propose-only this is pure ENRICHMENT — it logs the WS1 shadow observation
-        # AND its verdict rides the staged proposal for the reviewer. It never
-        # gates anything (nothing auto-applies).
-        critic = await self._run_critic(
-            proposal, db, router=router, current_content=current_content, now=now
-        )
-
-        # If the Critic flags the proposal, do not stage it immediately.
-        # Return revision_needed so the pipeline can trigger one re-proposal
-        # cycle before the proposal reaches the owner.
-        if critic is not None and critic.get("verdict") == "flagged":
-            return await self._stage(
-                proposal,
-                db,
-                validated=validated,
-                now=now,
-                validation_detail=None if validation.passed else validation.test_results,
-                validation_warnings=(validation.warnings or None),
-                critic=critic,
-                action="revision_needed",
-            )
-
         return await self._stage(
             proposal,
             db,
@@ -124,6 +153,36 @@ class SkillApplicator:
             validation_warnings=(validation.warnings or None),
             critic=critic,
         )
+
+    @staticmethod
+    def _unstaged_result(
+        proposal: SkillProposal,
+        *,
+        validated: bool,
+        critic: dict | None,
+        validation_failures: list[str],
+    ) -> dict:
+        """Result for a revision draft — deliberately NOT persisted as a
+        ``skill_proposal``, so it cannot surface in the owner queue or trip
+        the 60-day dampening check while the revision is in flight."""
+        return {
+            "action": "revision_needed",
+            "skill_name": proposal.skill_name,
+            "validated": validated,
+            "critic_verdict": (critic or {}).get("verdict"),
+            "validation_failures": validation_failures,
+            "proposal": proposal,
+            "critic": (
+                {
+                    "verdict": critic.get("verdict"),
+                    "score": critic.get("score"),
+                    "pathologies": critic.get("pathologies"),
+                    "rationale": critic.get("rationale"),
+                }
+                if critic is not None
+                else None
+            ),
+        }
 
     async def _run_critic(
         self,
@@ -279,9 +338,18 @@ class SkillApplicator:
         try:
             # 33_skill_refiner — second caller of this site (besides skills/refiner.py:18).
             # Also aliased by bookmark_enrichment via router.py:405.
+            # #5356: the proposing model must not approve its own proposal —
+            # exclude it from the whole chain (fallbacks included). Only pass
+            # the kwarg when known, so non-Router fakes keep their old shape;
+            # a router that rejects it fails closed below (not validated).
+            route_kwargs: dict = {}
+            proposing_model = getattr(proposal, "proposing_model", None)
+            if isinstance(proposing_model, str) and proposing_model:
+                route_kwargs["exclude_models"] = (proposing_model,)
             result = await router.route_call(  # type: ignore[union-attr]
                 call_site_id="33_skill_refiner",
                 messages=[{"role": "user", "content": prompt}],
+                **route_kwargs,
             )
             if not result.success or not result.content:
                 logger.warning(

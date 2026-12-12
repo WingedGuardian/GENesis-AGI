@@ -262,7 +262,7 @@ async def _fetch_gate_obs(db):
     return await cur.fetchall()
 
 
-async def test_wiring_flagged_verdict_logs_and_still_stages(db, tmp_path, monkeypatch):
+async def test_wiring_flagged_verdict_logs_and_needs_revision(db, tmp_path, monkeypatch):
     applicator, skill_md, proposal, restore = _minor_applicator_setup(tmp_path)
 
     async def fake_run_critic(**kwargs):
@@ -282,12 +282,12 @@ async def test_wiring_flagged_verdict_logs_and_still_stages(db, tmp_path, monkey
     finally:
         restore()
 
-    # Propose-only invariant: the outcome is always STAGE — the Critic never
-    # changes it, and the applicator never writes a file.
-    assert result["action"] == "staged"
+    # #5356: a flagged first attempt goes back for one revision instead of
+    # staging — but the propose-only invariant still holds: the applicator
+    # never writes a skill file.
+    assert result["action"] == "revision_needed"
     assert skill_md.read_text() == "old content\nguard: do NOT use when X"
-    # A flagged verdict is logged at high priority (visible during bake) and
-    # rides the staged proposal.
+    # A flagged verdict is logged at high priority (visible during bake).
     rows = await _fetch_gate_obs(db)
     assert len(rows) == 1
     assert rows[0]["priority"] == "high"

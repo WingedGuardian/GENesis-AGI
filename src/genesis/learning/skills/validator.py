@@ -73,6 +73,12 @@ class SkillValidator:
             results["consistency"] = self._test_consistency(
                 proposal, current_content, failures, warnings
             )
+            # Test 7: Section preservation (#5356) — applies at every change
+            # size: a proposal must not drop an existing section/capability
+            # unless the owner authorized that removal.
+            results["preservation"] = self._test_preservation(
+                proposal, current_content, failures
+            )
 
         return ValidationResult(
             passed=len(failures) == 0,
@@ -213,6 +219,50 @@ class SkillValidator:
             "Consider adding examples or '## Examples: Not Required' with rationale."
         )
         return "WARN: no examples section"
+
+    @staticmethod
+    def _headings(content: str) -> list[str]:
+        """Normalized ``##`` headings (lowercased, whitespace-collapsed)."""
+        return [
+            re.sub(r"\s+", " ", m.group(1)).strip().lower()
+            for m in re.finditer(r"^##\s+(.+?)\s*$", content, re.MULTILINE)
+        ]
+
+    def _test_preservation(
+        self,
+        proposal: SkillProposal,
+        current_content: str,
+        failures: list[str],
+    ) -> str:
+        """Test 7: every existing ``##`` section survives (#5356).
+
+        A prompt instruction alone does not stop a rewrite dropping e.g.
+        ``Quick Mode`` while retaining ``Workflow`` — this is the enforced
+        pre-staging check. Headings named in
+        ``proposal.owner_authorized_removals`` are the permitted exception;
+        additive edits (new sections, longer sections) always pass.
+        """
+        current_headings = self._headings(current_content)
+        if not current_headings:
+            return "SKIP: no sections in current content"
+        proposed_headings = set(self._headings(proposal.proposed_content))
+        authorized = {
+            re.sub(r"\s+", " ", h).strip().lower().lstrip("#").strip()
+            for h in (getattr(proposal, "owner_authorized_removals", None) or [])
+            if isinstance(h, str)
+        }
+        missing = [
+            h for h in current_headings
+            if h not in proposed_headings and h not in authorized
+        ]
+        if missing:
+            failures.append(
+                "preservation: proposal drops existing section(s) "
+                + ", ".join(repr(h) for h in missing)
+                + " — rejected before staging (#5356)"
+            )
+            return f"FAIL: missing {', '.join(missing)}"
+        return "PASS"
 
     def _test_consistency(
         self,

@@ -116,46 +116,20 @@ class SkillEvolutionPipeline:
                 suppressed += 1
                 continue
 
-            # --- revision cycle: one re‑proposal if the prior run ---
-            # needed revision.  We allow a single pass: propose → apply,
-            # and if apply returns ``revision_needed``, re‑propose once more
-            # before exiting the loop for this skill.
-            in_revision = False
-
-            while True:
-                proposal = await self._refiner.propose(
-                    report, content, router=self._router,
-                )
-                if proposal is None:
-                    if not in_revision:
-                        break  # no proposal, skip this skill entirely
-                    else:
-                        break  # re-proposal also failed → give up
-
-                proposed += 1
-
-                result = await self._applicator.apply(
-                    proposal, self._db, router=self._router,
-                    current_content=content,
-                )
-
-                if result["action"] == "applied":
-                    applied += 1
-                    break
-                elif result["action"] == "revision_needed":
-                    # Critic flagged — trigger one revision cycle.
-                    revised += 1
-                    in_revision = True
-                    # Loop continues; the next iteration will re-propose and
-                    # re-apply.  After this second attempt the loop exits
-                    # regardless of outcome (staged / applied) via the break
-                    # below.
-                elif result["action"] == "staged":
-                    staged += 1
-                    # Notify via outreach for MODERATE+ proposals
-                    if proposal.change_size != ChangeSize.MINOR:
-                        await self._notify_proposal(proposal, result)
-                    break
+            result, proposal, was_revised, attempts = await self._propose_and_apply(
+                report, content
+            )
+            proposed += attempts
+            if was_revised:
+                revised += 1
+            if result is None or proposal is None:
+                continue
+            if result["action"] == "applied":
+                applied += 1
+            elif result["action"] == "staged":
+                staged += 1
+            # revision_needed (last result) / rejected_preservation: terminal
+            # for this skill — already bounded inside _propose_and_apply.
 
         summary = {
             "analyzed": len(reports),
@@ -191,21 +165,75 @@ class SkillEvolutionPipeline:
             )
             return {"action": "suppressed", "skill_name": skill_name, "reason": "pending_proposal"}
 
-        proposal = await self._refiner.propose(
-            report, content, router=self._router,
+        result, proposal, _was_revised, _attempts = await self._propose_and_apply(
+            report, content
         )
         if proposal is None:
             return None
-
-        result = await self._applicator.apply(
-            proposal, self._db, router=self._router,
-            current_content=content,
-        )
-
-        if result["action"] == "staged" and proposal.change_size != ChangeSize.MINOR:
-            await self._notify_proposal(proposal, result)
-
         return result
+
+    async def _propose_and_apply(
+        self, report, content: str
+    ) -> tuple[dict | None, SkillProposal | None, bool, int]:
+        """Propose → apply with ONE bounded revision cycle (#5356).
+
+        At most two attempts: if the first apply returns
+        ``revision_needed`` (Critic-flagged or preservation failure), the
+        refiner is called again with the rejected proposal and the Critic /
+        validation feedback. The second attempt is final — a second flag
+        stages for the owner with its verdict, a preservation failure is
+        rejected — so this never loops on a persistently flagged skill.
+
+        Returns ``(result, proposal, revised, attempts)``; ``result`` and
+        ``proposal`` are the last attempt's, or ``None`` if the refiner
+        produced no proposal.
+        """
+        previous_proposal: SkillProposal | None = None
+        critic_feedback: dict | None = None
+        revised = False
+        attempts = 0
+        result: dict | None = None
+        proposal: SkillProposal | None = None
+
+        for attempt in range(2):  # noqa: PLR2004 — exactly one revision
+            proposal = await self._refiner.propose(
+                report,
+                content,
+                router=self._router,
+                previous_proposal=previous_proposal,
+                critic_feedback=critic_feedback,
+            )
+            if proposal is None:
+                # Keep the prior attempt's result (revision_needed) if the
+                # re-proposal itself failed; never read an unset variable.
+                return result, previous_proposal, revised, attempts
+            attempts += 1
+
+            result = await self._applicator.apply(
+                proposal,
+                self._db,
+                router=self._router,
+                current_content=content,
+                final_attempt=attempt == 1,
+            )
+
+            if result["action"] == "revision_needed":
+                revised = True
+                previous_proposal = proposal
+                critic_feedback = {
+                    "critic": result.get("critic"),
+                    "validation_failures": result.get("validation_failures") or [],
+                }
+                continue
+
+            if (
+                result["action"] == "staged"
+                and proposal.change_size != ChangeSize.MINOR
+            ):
+                await self._notify_proposal(proposal, result)
+            return result, proposal, revised, attempts
+
+        return result, previous_proposal, revised, attempts
 
     async def _has_pending_proposal(self, skill_name: str) -> bool:
         """True if an UNRESOLVED skill proposal already awaits review for this skill.

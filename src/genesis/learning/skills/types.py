@@ -50,6 +50,15 @@ class SkillProposal:
     # Why this refinement was triggered (SkillReport signals: trend, usage,
     # success rate, failure patterns). Recorded in the cognitive-mod ledger.
     provenance_trace: str | None = None
+    # Model that produced this proposal (routing ``model_id``). The apply
+    # recommendation must exclude it — a model must not approve its own edit.
+    proposing_model: str | None = None
+    # Structured find/replace edits the refiner returned instead of a whole
+    # replacement file (#5356). Empty when the model returned full content.
+    edits: list[dict] = field(default_factory=list)
+    # Section headings the owner explicitly authorized removing. The
+    # preservation check (#5356) still blocks every other dropped section.
+    owner_authorized_removals: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
