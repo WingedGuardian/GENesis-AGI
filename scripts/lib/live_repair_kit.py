@@ -28,7 +28,7 @@ therefore read the previous release's update state.
 
     install <repo> <home>   exit 0 installed or already current; 1 not (the old kit is kept)
     status <repo> <home>    one JSON object: state (ok, missing, foreign, corrupt,
-                            partial, stale), kit_id, commit, differs
+                            partial, stale), kit_id, commit, head_commit, differs
 
 Exit 2 on usage. Standard library only: run as python3 -I -S.
 """
@@ -398,7 +398,20 @@ def install(repo: str, home: str) -> int:
 
 
 def status(repo: str, home: str) -> dict:
-    out: dict = {"state": "missing", "kit_id": None, "commit": None, "head_commit": None, "differs": []}
+    """The installed kit's identity and how it compares with the checkout.
+
+    ``commit`` is the commit that built the installed bytes (from KIT.json): it
+    keeps naming the older commit after a no-op reuse, when every payload blob
+    still matches. ``head_commit`` is the HEAD those bytes were checked against
+    in this call, so ``state`` ok means the kit matches that revision.
+    """
+    out: dict = {
+        "state": "missing",
+        "kit_id": None,
+        "commit": None,
+        "head_commit": None,
+        "differs": [],
+    }
     root = os.path.join(home, ".genesis", "lib")
     cur = os.path.join(root, "live-repair", "current")
     if not os.path.lexists(cur):
