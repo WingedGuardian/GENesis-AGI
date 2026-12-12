@@ -1209,9 +1209,19 @@ class CareerOutreachMonitor:
         """Push ONE owner Telegram nudge that a company advanced into an engaged stage.
         ``dedup_key`` is the caller's per-(full company_id, stage) marker hash (``_bite_hash``).
         Returns the delivery ``OutreachStatus`` (``None`` if no pipeline / the send
-        raised) so the caller marks only on DELIVERED. Plain ``submit_raw`` (mirrors
-        ``_nudge``) — NOTE: the ``best_effort`` no-retry flag is not on origin/main yet
-        (PR #1585); applying it to the career nudges is a follow-up once that lands."""
+        raised) so the caller marks only on DELIVERED.
+
+        Delivery policy: BEST EFFORT (``best_effort=True``) — deliberately NO deferred
+        retry. The advance's source record is durable (the external pipeline still
+        reports the company in this stage), and the permanent ``career_bite`` marker is
+        written only AFTER confirmed delivery, so the next monitor tick re-derives and
+        re-sends an unmarked advance. A deferred retry would be a SECOND retrier racing
+        that tick: the tick can send a fresh nudge before the deferred copy lands, and
+        the pipeline dedup only sees already-delivered history rows, so both copies
+        would reach the owner. With no retry, one tick owns one attempt, and the marker
+        plus the delivered-topic recovery keep the advance from being re-nudged. The
+        cost is that a transient miss waits for the next (daily) tick, which is
+        acceptable for an informational stage-advance nudge."""
         from genesis.outreach.types import OutreachCategory, OutreachRequest, OutreachStatus
 
         pipeline = self._pipeline()
@@ -1249,7 +1259,7 @@ class CareerOutreachMonitor:
             verbatim=True,
         )
         try:
-            result = await pipeline.submit_raw(text, request)
+            result = await pipeline.submit_raw(text, request, best_effort=True)
         except Exception:
             logger.error("career outreach bite-relay: nudge failed", exc_info=True)
             return None
