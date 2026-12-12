@@ -623,7 +623,11 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     The closed allowlist means new error shapes are never assumed to be
     capacity refusals (the same principle that closed generator‑A in #1646).
     """
-    from genesis.cc.exceptions import CCProcessError, CCQuotaExhaustedError, CCRateLimitError, CCMCPError
+    from genesis.cc.exceptions import (
+        CCMCPError,
+        CCQuotaExhaustedError,
+        CCRateLimitError,
+    )
 
     # MCP evidence is never evidence about the peer (split-stream safe:
     # MCP marker on stdout with limit text on stderr).
@@ -639,14 +643,17 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     # Reject rate_limit_event with no following result — this is not a
     # peer capacity refusal.
     raw_event = getattr(exc, "raw_event", None)
-    if raw_event is not None and isinstance(raw_event, dict):
-        if raw_event.get("type") == "rate_limit_event" and "result" not in raw_event:
-            return False
+    if (
+        isinstance(raw_event, dict)
+        and raw_event.get("type") == "rate_limit_event"
+        and "result" not in raw_event
+    ):
+        return False
 
     # CCQuotaExhaustedError for context-length or request-size is not a
     # peer account-capacity refusal.
     if isinstance(exc, CCQuotaExhaustedError):
-        raw_text = (getattr(exc, "raw_text") or "").lower()
+        raw_text = (exc.raw_text or "").lower()
         context_size_signals = {
             "context length", "request size", "token limit", "max tokens",
         }
@@ -658,14 +665,14 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     # "insufficient_quota" is included here because the global classifier
     # deliberately does not surface these phrases (see
     # test_a_drained_account_is_evidence_when_the_classifier_can_see_it).
-    blob = str(exc).lower()
-    allowlist = (
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient funds",
-        "insufficient_quota",
-    )
-    if any(p in blob for p in allowlist):
+    # str() is guarded: a hostile __str__ must not turn this observation helper
+    # into an outage amplifier (see is_provider_refusal's docstring), and a type
+    # that is a refusal on its own still is when its text cannot be read.
+    try:
+        blob = str(exc).lower()
+    except Exception:
+        blob = ""
+    if any(p in blob for p in _BALANCE_REFUSALS):
         return True
 
     # CCQuotaExhaustedError for genuine peer quota exhaustion — accepted
@@ -675,12 +682,9 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     if isinstance(exc, CCQuotaExhaustedError):
         return True
 
-    # CCRateLimitError is a genuine peer rate limit refusal.
-    if isinstance(exc, CCRateLimitError):
-        return True
-
-    # Any other exception type is not a provider refusal.
-    return False
+    # CCRateLimitError is a genuine peer rate limit refusal; any other
+    # exception type is not.
+    return isinstance(exc, CCRateLimitError)
 
 
 def note_failure(peer: str, exc: BaseException) -> bool:
