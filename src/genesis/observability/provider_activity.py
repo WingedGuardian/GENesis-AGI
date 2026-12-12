@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -216,66 +216,94 @@ class ProviderActivityTracker:
         return [self._provider_summary(p) for p in sorted(self._calls)]
 
     async def summary_with_db_fallback(self, *, db_window_hours: int | None = None) -> list[dict]:
-        """Return summary, merging in-memory and DB data.
+        """Return summary, merging in-memory and DB data over one window.
 
-        Merges the in-memory rolling-window counter with DB-persisted activity,
-        avoiding double counting.  Uses the tracker's window when ``db_window_hours``
-        is not supplied so the RAM and DB paths share the same visibility period.
+        Contract (#4183): RAM and DB rows are read over the SAME window —
+        the tracker's rolling window unless ``db_window_hours`` overrides
+        it — so a provider's counts never depend on which source happened
+        to answer.  The result is the union of both sources: a DB row
+        already represented in RAM (warmed at bootstrap or flushed by
+        ``record``) is counted once, matched on its
+        ``(latency_ms, success, cache_hit)`` signature, and every other
+        DB row in the window is counted alongside the RAM records.  A
+        local call therefore cannot hide stored activity — for a
+        different provider, or for the same one.
+
+        Signature matching is exact for warmed/flushed rows (the DB
+        stores the same float/int values ``record`` was given); two
+        distinct calls with identical signatures can collapse into one
+        match, which under-counts by that overlap rather than
+        double-counting or dropping a whole provider.
         """
-        mem = self.summary()  # list of dicts, one per provider in RAM
+        # Exact-second window: truncating to whole hours made any
+        # sub-hour tracker window a zero-width DB window.
+        window_seconds = (
+            self._window if db_window_hours is None else db_window_hours * 3600
+        )
+        window_hours: int | float = (
+            window_seconds // 3600 if window_seconds % 3600 == 0 else window_seconds / 3600
+        )
+
+        def ram_rows(records_by_provider: dict[str, list[CallRecord]]) -> list[dict]:
+            return [
+                {**self._summarize_records(p, recs), "window_hours": window_hours}
+                for p, recs in sorted(records_by_provider.items())
+            ]
+
+        ram_records: dict[str, list[CallRecord]] = {}
+        for provider in list(self._calls):
+            self._evict(provider)
+            ram_records[provider] = list(self._calls.get(provider, deque()))
 
         if not self._db:
-            return mem
+            return ram_rows(ram_records)
 
-        # Use the tracker's window when db_window_hours is not supplied,
-        # so the RAM and DB paths share the same visibility period.
-        if db_window_hours is None:
-            db_window_hours = self._window // 3600  # seconds -> hours
-
-        # Query DB directly using the agreed visibility window.
         try:
-            cutoff = (datetime.now(UTC) - timedelta(hours=db_window_hours)).isoformat()
+            cutoff = (datetime.now(UTC) - timedelta(seconds=window_seconds)).isoformat()
             cursor = await self._db.execute(
-                "SELECT provider, COUNT(*) as calls, "
-                "SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) as errors, "
-                "AVG(latency_ms) as avg_lat, "
-                "SUM(cache_hit) as cache_hits "
+                "SELECT provider, latency_ms, success, cache_hit "
                 "FROM activity_log WHERE created_at >= ? "
-                "GROUP BY provider ORDER BY provider",
+                "ORDER BY provider, created_at",
                 (cutoff,),
             )
             db_rows = await cursor.fetchall()
         except Exception:
             logger.debug("activity_log DB fallback query failed", exc_info=True)
-            return mem
+            return ram_rows(ram_records)
 
-        # Index RAM data by provider so we can merge without double counting.
-        mem_by_provider: dict[str, dict] = {r["provider"]: r for r in mem}
-        result: list[dict] = list(mem_by_provider.values())
-        ram_provider_set = set(mem_by_provider.keys())
+        # DB rows already represented in RAM (one signature slot each)
+        # are skipped; the rest belong to the union.
+        ram_signatures: dict[str, Counter] = {
+            provider: Counter(
+                (r.latency_ms, r.success, r.cache_hit) for r in recs
+            )
+            for provider, recs in ram_records.items()
+        }
+        db_only: dict[str, list[CallRecord]] = defaultdict(list)
+        for prov, latency_ms, success, cache_hit in db_rows:
+            signature = (latency_ms, bool(success), bool(cache_hit))
+            counter = ram_signatures.get(prov)
+            if counter is not None and counter[signature] > 0:
+                counter[signature] -= 1
+                continue
+            db_only[prov].append(
+                CallRecord(0.0, latency_ms, bool(success), bool(cache_hit))
+            )
 
-        # Add DB-only providers (not already in RAM).
-        for row in db_rows:
-            prov, calls, errors, avg_lat, cache_hits = row
-            if prov not in ram_provider_set:
-                result.append({
-                    "provider": prov,
-                    "calls": calls,
-                    "errors": errors,
-                    "error_rate": round(errors / calls, 4) if calls else 0.0,
-                    "avg_latency_ms": round(avg_lat or 0, 2),
-                    "p95_latency_ms": 0.0,
-                    "cache_hits": cache_hits or 0,
-                    "cache_hit_rate": round((cache_hits or 0) / calls, 4) if calls else 0.0,
-                    "window_hours": db_window_hours,
-                })
-
+        result: list[dict] = []
+        for provider in sorted(set(ram_records) | set(db_only)):
+            records = ram_records.get(provider, []) + db_only.get(provider, [])
+            result.append(
+                {**self._summarize_records(provider, records), "window_hours": window_hours}
+            )
         return result
 
     def _provider_summary(self, provider: str) -> dict:
         self._evict(provider)
-        records = self._calls.get(provider, deque())
+        return self._summarize_records(provider, self._calls.get(provider, deque()))
 
+    @staticmethod
+    def _summarize_records(provider: str, records) -> dict:
         total = len(records)
         if total == 0:
             return {

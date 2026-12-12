@@ -1,7 +1,10 @@
 """Tests for ProviderActivityTracker."""
 
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
+
+import aiosqlite
 
 from genesis.observability.provider_activity import ProviderActivityTracker
 
@@ -83,6 +86,114 @@ def test_all_providers_summary():
     assert len(results) == 2
     names = {r["provider"] for r in results}
     assert names == {"mistral", "ollama"}
+
+
+async def _db_with_activity(rows):
+    """In-memory activity_log; rows are (provider, latency_ms, success,
+    cache_hit, age) with age a timedelta before now."""
+    db = await aiosqlite.connect(":memory:")
+    await db.execute(
+        "CREATE TABLE activity_log ("
+        "provider TEXT, latency_ms REAL, success INTEGER, "
+        "cache_hit INTEGER, error_message TEXT, created_at TEXT)"
+    )
+    now = datetime.now(UTC)
+    await db.executemany(
+        "INSERT INTO activity_log VALUES (?, ?, ?, ?, NULL, ?)",
+        [
+            (provider, latency, int(success), int(cache_hit), (now - age).isoformat())
+            for provider, latency, success, cache_hit, age in rows
+        ],
+    )
+    await db.commit()
+    return db
+
+
+async def test_db_fallback_local_call_does_not_hide_stored_providers():
+    """#4183: one RAM-only call must not suppress stored providers."""
+    tracker = ProviderActivityTracker()
+    tracker.record("owned.local", latency_ms=10, success=True)
+    db = await _db_with_activity(
+        [
+            ("owned.recent", 100, True, False, timedelta(minutes=5)),
+            ("owned.recent", 300, False, False, timedelta(minutes=1)),
+            ("owned.old", 999, True, False, timedelta(hours=2)),
+        ]
+    )
+    try:
+        tracker.set_db(db)
+        rows = await tracker.summary_with_db_fallback()
+    finally:
+        await db.close()
+    by_provider = {r["provider"]: r for r in rows}
+    assert by_provider["owned.local"]["calls"] == 1
+    assert by_provider["owned.recent"]["calls"] == 2
+    assert by_provider["owned.recent"]["errors"] == 1
+    # The two-hour-old row is outside the one-hour tracker window.
+    assert "owned.old" not in by_provider
+    assert all(r["window_hours"] == 1 for r in rows)
+
+
+async def test_db_fallback_unions_same_provider_without_double_counting():
+    """A DB row already in RAM counts once; DB-only rows for the same
+    provider still count (RAM preference would hide them)."""
+    tracker = ProviderActivityTracker()
+    tracker.record("both", latency_ms=100, success=True)  # also in DB below
+    db = await _db_with_activity(
+        [
+            ("both", 100, True, False, timedelta(minutes=5)),
+            ("both", 200, True, False, timedelta(minutes=4)),
+        ]
+    )
+    try:
+        tracker.set_db(db)
+        rows = await tracker.summary_with_db_fallback()
+    finally:
+        await db.close()
+    (row,) = [r for r in rows if r["provider"] == "both"]
+    assert row["calls"] == 2
+    assert row["avg_latency_ms"] == 150.0
+
+
+async def test_db_fallback_sub_hour_window_is_not_truncated_to_zero():
+    """A 30-minute tracker window must not become a 0-hour DB window."""
+    tracker = ProviderActivityTracker(window_seconds=1800)
+    db = await _db_with_activity(
+        [
+            ("stored", 50, True, False, timedelta(minutes=10)),
+            ("stored", 999, True, False, timedelta(hours=2)),
+        ]
+    )
+    try:
+        tracker.set_db(db)
+        rows = await tracker.summary_with_db_fallback()
+    finally:
+        await db.close()
+    (row,) = rows
+    assert row["calls"] == 1
+    assert row["avg_latency_ms"] == 50.0
+    assert row["window_hours"] == 0.5
+
+
+async def test_db_fallback_db_error_returns_ram_summary():
+    class BrokenDB:
+        async def execute(self, *args, **kwargs):
+            raise RuntimeError("no such table")
+
+    tracker = ProviderActivityTracker()
+    tracker.record("local", latency_ms=10, success=True)
+    tracker.set_db(BrokenDB())
+    rows = await tracker.summary_with_db_fallback()
+    assert [r["provider"] for r in rows] == ["local"]
+    assert rows[0]["calls"] == 1
+
+
+async def test_db_fallback_without_db_returns_ram_summary():
+    tracker = ProviderActivityTracker()
+    tracker.record("local", latency_ms=10, success=True)
+    rows = await tracker.summary_with_db_fallback()
+    assert [r["provider"] for r in rows] == ["local"]
+    assert rows[0]["window_hours"] == 1
 
 
 def test_all_cache_hits_zero_latency():
