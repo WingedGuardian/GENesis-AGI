@@ -2151,6 +2151,7 @@ class CCInvoker:
         self._cc_versions: dict[tuple[str, int, int], tuple[int, int, int]] = {}
         self._cc_version_failed_at: dict[tuple[str, int, int], float] = {}
         self._cc_version_warned: set[tuple[str, int, int] | str] = set()
+        self._cc_version_in_flight: dict[tuple[str, int, int], asyncio.Event] = {}
         self._clock: Callable[[], float] = time.monotonic  # injectable for tests
 
         # Advisory check — warn early if the CLI binary is not findable.
@@ -2200,9 +2201,22 @@ class CCInvoker:
         cached = self._cc_versions.get(key)
         if cached is not None:
             return cached
+        ev = self._cc_version_in_flight.get(key)
+        if ev is not None:
+            await ev.wait()
+            cached = self._cc_versions.get(key)
+            if cached is not None:
+                return cached
+        else:
+            ev = asyncio.Event()
+            self._cc_version_in_flight[key] = ev
+
         failed_at = self._cc_version_failed_at.get(key)
         if failed_at is not None and self._clock() - failed_at < _CC_VERSION_RETRY_S:
+            self._cc_version_in_flight.pop(key, None)
+            ev.set()
             return None
+
         try:
             proc = await asyncio.to_thread(
                 subprocess.run,
@@ -2215,6 +2229,8 @@ class CCInvoker:
         except (OSError, subprocess.SubprocessError) as exc:
             self._cc_version_failed_at[key] = self._clock()
             self._warn_version_once(key, f"{type(exc).__name__}: {exc}")
+            self._cc_version_in_flight.pop(key, None)
+            ev.set()
             return None
         version = parse_cc_version(proc.stdout) if proc.returncode == 0 else None
         if version is None:
@@ -2222,8 +2238,12 @@ class CCInvoker:
             self._warn_version_once(
                 key, f"exit {proc.returncode}, stdout {proc.stdout.strip()[:80]!r}"
             )
+            self._cc_version_in_flight.pop(key, None)
+            ev.set()
             return None
         self._cc_versions[key] = version
+        self._cc_version_in_flight.pop(key, None)
+        ev.set()
         return version
 
     def _warn_version_once(self, key: tuple[str, int, int] | str, why: str) -> None:
