@@ -437,26 +437,33 @@ def test_chain_skips_malformed_lines(tmp_path):
     assert _chain(tmp_path, "x 1\n100\n100 5a\n") == []
 
 
-# ── pageinfo: command line and owning session at page time ────────
+# ── pageinfo: owning session at page time (never a command line) ──
 
 
 def _cmdline_of(proc: Path, pid: int, argv: list[str]) -> None:
     (proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
 
 
-def test_pageinfo_names_the_command_and_the_claude_ancestors_session(tmp_path, monkeypatch):
-    """Issue #5355: claude (100) -> bash (200) -> python (201). The python
-    writer's command line and the session its claude holds are read through
-    the writers' own handles."""
+def test_pageinfo_names_the_claude_ancestors_session_and_no_command_line(tmp_path, monkeypatch):
+    """Issue #5355: claude (100) -> bash (200) -> python (201). The session
+    its claude holds is read through the writers' own handles; the writer's
+    command line is never in the row, whatever it carries."""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     _cfake(tmp_path, 100, b"claude", 1, 500)
     _cfake(tmp_path, 200, b"bash", 100, 2000)
     _cfake(tmp_path, 201, b"python", 200, 2010)
     _cmdline_of(tmp_path, 100, ["claude", "--session-id", "sess-1"])
     _cmdline_of(tmp_path, 200, ["bash", "-c", "pip install bigwheel"])
-    _cmdline_of(tmp_path, 201, ["python", "-m", "pip", "install", "bigwheel"])
+    _cmdline_of(
+        tmp_path, 201,
+        ["python", "-m", "pip", "install", "--token", "supersecretvalue",
+         "https://user:hunter2pass@example.com/big.whl"],
+    )
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
-    assert rows == [["201", "2010", "python -m pip install bigwheel", "100", "500", "sess-1"]]
+    assert rows == [["201", "2010", "100", "500", "sess-1"]]
+    joined = "\t".join(rows[0])
+    assert "supersecretvalue" not in joined and "hunter2pass" not in joined
+    assert "pip" not in joined
 
 
 def test_pageinfo_reads_the_session_from_the_registry(tmp_path, monkeypatch):
@@ -473,7 +480,7 @@ def test_pageinfo_reads_the_session_from_the_registry(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("HOME", str(home))
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
-    assert rows[0][3:] == ["100", "500", "sess-reg"]
+    assert rows[0][2:] == ["100", "500", "sess-reg"]
 
 
 def test_pageinfo_a_stale_registry_entry_names_no_session(tmp_path, monkeypatch):
@@ -492,27 +499,47 @@ def test_pageinfo_a_stale_registry_entry_names_no_session(tmp_path, monkeypatch)
     )
     monkeypatch.setenv("HOME", str(home))
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
-    assert rows[0][5] == "", "the claude ancestor is found; its session is not guessed"
+    assert rows[0][4] == "", "the claude ancestor is found; its session is not guessed"
 
 
-def test_the_shown_command_line_is_scrubbed_and_bounded():
-    shown = wg._scrubbed_cmdline(
-        ["python", "-m", "pip", "install", "--token", "supersecretvalue1234567890",
-         "https://user:hunter2pass@example.com/big.whl", "x" * 400]
-    )
-    assert "supersecretvalue" not in shown
-    assert "hunter2pass" not in shown
-    assert "[REDACTED]" in shown
-    assert len(shown) <= wg.CMDLINE_MAX
-    assert shown.endswith("...")
-    assert "\t" not in shown and "\n" not in shown
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # Attached short option: a separate-token scrubber misses this form.
+        ["curl", "-ualice:private-password", "https://example.com/big.whl"],
+        # Credential inside a single shell string: not separate argv tokens.
+        ["bash", "-c", "curl -u alice:private-password https://example.com/big.whl"],
+        ["bash", "-c", "pip install https://user:hunter2pass@example.com/big.whl"],
+        ["python", "-m", "pip", "install", "--token=supersecretvalue", "x" * 400],
+        ["bash", "-c", "echo line\n" * 3000],
+    ],
+)
+def test_pageinfo_never_emits_the_writers_command_line(tmp_path, argv):
+    """A page names a process, never its arguments: no credential form --
+    attached option, shell string, URL password, labelled flag -- and no
+    unbounded/multiline argument reaches the row at all. There is no
+    scrubber to fail open: the argv is simply not output."""
+    _cfake(tmp_path, 201, b"bash", 1, 2010)
+    _cmdline_of(tmp_path, 201, argv)
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows == [["201", "2010", "-", "-", ""]]
+    joined = "\t".join(rows[0])
+    for secret in ("private-password", "alice", "hunter2pass", "supersecretvalue", "echo"):
+        assert secret not in joined
 
 
-def test_a_multiline_argument_collapses_to_one_bounded_line():
-    shown = wg._scrubbed_cmdline(["bash", "-c", "echo line\n" * 3000])
-    assert "\n" not in shown
-    assert len(shown) <= wg.CMDLINE_MAX
-    assert shown.startswith("bash -c echo line")
+def test_pageinfo_empty_writer_cmdline_keeps_every_field(tmp_path, monkeypatch):
+    """The writer's cmdline is empty/unreadable but its ancestry is not:
+    every field still lands in its own column (no placeholder command line
+    shifting the claude pid/session), now that the row carries no command
+    line at all."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "sess-empty-cmd"])
+    # 201 has no cmdline file at all.
+    rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
+    assert rows == [["201", "2010", "100", "500", "sess-empty-cmd"]]
 
 
 def test_pageinfo_walks_through_the_comm_status_fallback(tmp_path):
@@ -528,14 +555,14 @@ def test_pageinfo_walks_through_the_comm_status_fallback(tmp_path):
         (d / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
         _cmdline_of(tmp_path, pid, argv)
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 -"])]
-    assert rows == [["201", "?", "python -m pip install bigwheel", "100", "?", "sess-fallback"]]
+    assert rows == [["201", "?", "100", "?", "sess-fallback"]]
 
 
-def test_pageinfo_a_recycled_pid_shows_no_other_processs_command(tmp_path):
+def test_pageinfo_a_recycled_pid_shows_no_other_processs_ancestry(tmp_path):
     _cfake(tmp_path, 201, b"python", 1, 2010)
     _cmdline_of(tmp_path, 201, ["python", "-m", "pip"])
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 9999"])]
-    assert rows == [["201", "9999", "", "-", "-", ""]]
+    assert rows == [["201", "9999", "-", "-", ""]]
 
 
 def test_chain_says_gone_when_the_process_itself_exits_mid_walk(tmp_path, monkeypatch):

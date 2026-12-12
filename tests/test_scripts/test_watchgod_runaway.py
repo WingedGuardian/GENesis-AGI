@@ -12,9 +12,10 @@ What these pin:
   * a reader, a small file, and a file on an unwatched filesystem page nothing;
   * one page per file per mode, and observe mode still sends it;
   * a file under cc-tmp names its Claude Code session;
-  * a page names each writer's scrubbed, bounded command line, captured at
-    page time, and the session found through the writer's ancestry when the
-    file's path holds none;
+  * a page names each writer (program, pid, parent) and the session found
+    through the writer's ancestry when the file's path holds none, and
+    never shows a command line (in any credential form, or when the
+    ancestry read fails);
   * when the named writers exit and the file is gone or has stopped
     growing, one follow-up closes the page;
   * detection changes nothing: no signal, no file touched.
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -153,10 +155,11 @@ def test_a_writer_holding_a_large_share_of_its_filesystem_pages(box):
     assert page["title"] == f"Runaway file on {box['data']}: out.log"
     assert str(f) in page["body"]
     assert "pid 4242 grep" in page["body"] and "pid 4241 bash" in page["body"]
-    # The command line is captured at page time (scrubbed and bounded; the
-    # scrubbing itself is pinned by the tests below), because the writer
-    # may be gone by the time anyone reads the page.
-    assert "cmd: grep -r needle /home" in page["body"]
+    # No command line is ever shown: a page names the process, never its
+    # arguments (the writer may be gone, but its arguments may carry a
+    # credential and the page leaves the machine).
+    assert "cmd:" not in page["body"]
+    assert "needle" not in page["body"]
     assert "30% of" in page["body"]
     assert page["dedupe_key"].startswith("watchgod:runaway:")
 
@@ -390,16 +393,18 @@ def _pip_writer(box, f: Path, *, claude_cmdline: str = "claude --session-id sess
     _stat(box, 201, "python", 200, 2010)
 
 
-def test_a_writer_under_the_temp_root_names_its_command_and_ancestry_session(box):
+def test_a_writer_under_the_temp_root_names_its_ancestry_session_and_no_command(box):
     """Issue #5355: a wheel in a pip-unpack directory carries no session in
-    its path. The page names the writer's command line and the session
-    found by walking its ancestry to its claude process."""
+    its path. The page names the session found by walking its ancestry to
+    its claude process, and no part of the writer's command line."""
     f = _file(box, "pip-unpack-xyz/big.whl", 60)
     _pip_writer(box, f)
     _check(box, _domain(box, 200))
     pages = _pages(box)
     assert len(pages) == 1
-    assert "cmd: python -m pip install bigwheel" in pages[0]["body"]
+    assert "pid 201 python" in pages[0]["body"]
+    assert "cmd:" not in pages[0]["body"]
+    assert "pip install" not in pages[0]["body"]
     assert "Claude Code session: sess-ancestry-1" in pages[0]["body"]
 
 
@@ -420,9 +425,50 @@ def test_the_ancestry_session_comes_from_the_registry_when_the_command_line_name
     assert "Claude Code session: sess-registry-1" in pages[0]["body"]
 
 
-def test_a_writers_command_line_is_scrubbed_and_bounded_on_the_page(box):
-    """A page leaves the machine: a credential in the command line (a flag
-    value, a URL password) is redacted, and a long line is bounded."""
+def test_a_writers_command_line_is_never_shown_on_the_page(box):
+    """A page leaves the machine: a credential in the command line is not
+    scrubbed-and-shown, it is not shown at all -- in the forms a token
+    scrubber misses (an attached short option, a password inside a
+    `bash -c` string, a URL password, a labelled flag)."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _holder(
+        box,
+        201,
+        f,
+        comm="curl",
+        ppid=200,
+        cmdline=(
+            "curl -ualice:private-password --token supersecretvalue1234567890 "
+            "https://user:hunter2pass@example.com/big.whl " + "x" * 400
+        ),
+    )
+    _holder(
+        box,
+        202,
+        f,
+        comm="bash",
+        ppid=200,
+        cmdline="bash -c curl -u bob:other-password https://example.com/big.whl",
+    )
+    _check(box, _domain(box, 200))
+    pages = _pages(box)
+    assert len(pages) == 1
+    body = pages[0]["body"]
+    for secret in (
+        "private-password", "alice", "other-password", "bob",
+        "supersecretvalue", "hunter2pass",
+    ):
+        assert secret not in body
+    assert "cmd:" not in body
+    assert "pid 201 curl" in body and "pid 202 bash" in body
+    assert len(body) < 2000
+
+
+def test_a_failed_pageinfo_read_shows_no_command_line(box, tmp_path):
+    """Fail-open guard: when the ancestry read fails (here the python
+    helper exits nonzero, as a timeout would), the page omits the command
+    line entirely. It must never fall back to a weaker shell scrubber over
+    the raw cmdline, which let a URL password through."""
     f = _file(box, "pip-unpack-xyz/big.whl", 60)
     _holder(
         box,
@@ -430,20 +476,34 @@ def test_a_writers_command_line_is_scrubbed_and_bounded_on_the_page(box):
         f,
         comm="python",
         ppid=200,
-        cmdline=(
-            "python -m pip install --token supersecretvalue1234567890abcdef "
-            "https://user:hunter2pass@example.com/big.whl " + "x" * 400
-        ),
+        cmdline="python -m pip install https://user:hunter2pass@example.invalid/big.whl",
     )
+    stub = tmp_path / "fail.py"
+    stub.write_text("import sys; sys.exit(124)\n")
+    _run(box, f"_RW_PROC_PY='{stub}'; wg_runaway_check '{_domain(box, 200)}'")
+    pages = _pages(box)
+    assert len(pages) == 1
+    body = pages[0]["body"]
+    assert "hunter2pass" not in body
+    assert "pip install" not in body
+    assert "cmd:" not in body
+    assert "pid 201 python" in body
+
+
+def test_an_empty_writer_cmdline_does_not_shift_the_ancestry_columns(box):
+    """Empty-field parsing: the writer's cmdline is unreadable but its
+    ancestry is not. The page must still show the claude ancestor and its
+    session in their own slots -- not `cmd: 100` / `claude pid 500`."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _pip_writer(box, f)
+    (box["proc"] / "201" / "cmdline").unlink()
     _check(box, _domain(box, 200))
     pages = _pages(box)
     assert len(pages) == 1
     body = pages[0]["body"]
-    assert "supersecretvalue" not in body
-    assert "hunter2pass" not in body
-    assert "[REDACTED]" in body
-    assert "python -m pip install" in body
-    assert len(body) < 2000
+    assert "Claude Code session: sess-ancestry-1" in body
+    assert "claude pid 500" not in body
+    assert "cmd: 100" not in body
 
 
 def test_a_writer_that_exits_after_the_page_closes_it_when_the_file_is_gone(box):
@@ -542,20 +602,18 @@ def test_growth_is_judged_per_poll_interval_not_per_poll(box):
     assert "it grew 160 MB in " in pages[0]["body"]
 
 
-def test_a_multiline_command_line_cannot_make_the_page_undeliverable(box):
-    """A Claude Code Bash call's command line can span thousands of lines. The
-    page shows it collapsed to one bounded line (the writer may be gone by
-    the time it is read), never thousands of lines: the oversized body could
-    not be queued."""
+def test_a_multiline_command_line_is_never_shown_on_the_page(box):
+    """A Claude Code Bash call's command line can span thousands of lines.
+    The page never shows it (bounded or otherwise), so it cannot make the
+    page undeliverable, and no fragment of it reaches the body."""
     f = _file(box, "out.log", 60)
     _holder(box, 5, f)
     (box["proc"] / "5" / "cmdline").write_bytes(b"bash\0-c\0" + b"echo line\n" * 3000 + b"\0")
     _check(box, _domain(box, 200))
     pages = _pages(box)
     assert len(pages) == 1
-    assert "bash -c echo line echo line" in pages[0]["body"]
-    assert pages[0]["body"].count("echo line") < 20, "the shown command line is length-bounded"
-    assert "..." in pages[0]["body"], "the bound is visible, not a silent cut"
+    assert "echo line" not in pages[0]["body"]
+    assert "cmd:" not in pages[0]["body"]
     assert len(pages[0]["body"]) < 2000
 
 
@@ -1623,3 +1681,120 @@ def test_without_the_identity_read_names_keep_printable_ascii_only(box, tmp_path
     body = _pages(box)[0]["body"]
     assert "pid 4242 evil???FAKE: all clear" in body
     assert "\u2028" not in body
+
+
+# ── replacement writers, bounded disappearance probe ──────────────
+
+
+def test_a_replacement_writer_is_not_closed_as_exited(box):
+    """Pid 201 is paged, exits, and pid 202 takes over the same file at the
+    same size: that poll must not send "the writer exited; nothing needs
+    to be stopped" (unchanged size + departed paged writer would have).
+    Tracking transfers to 202: its later exit, file still present, is what
+    closes the page."""
+    f = _file(box, "big.whl", 60)
+    _holder(box, 201, f, comm="python", ppid=200, cmdline="python -m pip install bigwheel")
+    _stat(box, 201, "python", 200, 2010)
+    _holder(box, 202, f, comm="python", ppid=200, cmdline="python -m pip install bigwheel")
+    _stat(box, 202, "python", 200, 2020)
+    hidden = box["tmp"] / "hidden202"
+    (box["proc"] / "202").rename(hidden)
+    dom = _domain(box, 200)
+    out = _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        echo AFTER_PAGE=$(ls '{box["queue"]}' | wc -l)
+        rm -rf '{box["proc"]}/201'; mv '{hidden}' '{box["proc"]}/202'
+        wg_runaway_check '{dom}'
+        echo AFTER_REPLACEMENT=$(ls '{box["queue"]}' | wc -l)
+        {_alloc(f, 80)}
+        _RW_PREV_T=$(( _RW_PREV_T - 30 )); wg_runaway_check '{dom}'
+        echo AFTER_GROWTH=$(ls '{box["queue"]}' | wc -l)
+        rm -rf '{box["proc"]}/202'
+        wg_runaway_check '{dom}'
+        echo AFTER_EXIT=$(ls '{box["queue"]}' | wc -l)
+        """,
+    )
+    assert "AFTER_PAGE=1" in out.stdout, out.stdout
+    assert "AFTER_REPLACEMENT=1" in out.stdout, out.stdout
+    assert "AFTER_GROWTH=1" in out.stdout, out.stdout
+    assert "AFTER_EXIT=2" in out.stdout, out.stdout
+    pages = _pages(box)
+    assert pages[1]["title"].startswith("Runaway file writer exited:")
+    assert "has stopped growing" in pages[1]["body"]
+
+
+def test_the_disappearance_probe_is_bounded_and_unknown_on_timeout(box):
+    """The follow-up's existence probe runs under the scan timeout: a stat
+    that hangs (here a PATH shim sleeping only for the probe's
+    `stat -c %F`) is killed at the bound, reads unknown -- never "gone" --
+    defers the close, and does not hang the poll loop. Present and absent
+    paths answer 1 and 0 respectively, quickly."""
+    f = _file(box, "out.log", 60)
+    shim = box["tmp"] / "shim"
+    shim.mkdir()
+    real = shutil.which("stat")
+    probe = shim / "stat"
+    probe.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do [ "$a" = "%F" ] && exec sleep 5; done\n'
+        f'exec "{real}" "$@"\n'
+    )
+    probe.chmod(0o755)
+    out = _run(
+        box,
+        f"""
+        rc=0; _rw_path_absent '{f}' || rc=$?
+        echo PRESENT_RC=$rc
+        rc=0; _rw_path_absent '{f}.absent' || rc=$?
+        echo ABSENT_RC=$rc
+        export PATH='{shim}':"$PATH"
+        DG_RUNAWAY_SCAN_TIMEOUT_S=1
+        start=$SECONDS
+        rc=0; _rw_path_absent '{f}' || rc=$?
+        echo SLOW_RC=$rc ELAPSED=$(( SECONDS - start ))
+        """,
+    )
+    assert "PRESENT_RC=1" in out.stdout, out.stdout
+    assert "ABSENT_RC=0" in out.stdout, out.stdout
+    assert "SLOW_RC=2" in out.stdout, out.stdout
+    elapsed = int(out.stdout.split("ELAPSED=")[1].split()[0])
+    assert elapsed < 5, out.stdout
+
+
+def test_a_timed_out_disappearance_probe_defers_the_followup(box):
+    """Integration: the paged writer departed and the file is left behind,
+    but the probe times out. The poll finishes within its bound and sends
+    no follow-up claiming the file is gone or stopped."""
+    f = _file(box, "out.log", 60)
+    _holder(box, 201, f, comm="python", ppid=200)
+    _stat(box, 201, "python", 200, 2010)
+    shim = box["tmp"] / "shim2"
+    shim.mkdir()
+    real = shutil.which("stat")
+    probe = shim / "stat"
+    probe.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do [ "$a" = "%F" ] && exec sleep 5; done\n'
+        f'exec "{real}" "$@"\n'
+    )
+    probe.chmod(0o755)
+    dom = _domain(box, 200)
+    out = _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        echo AFTER_PAGE=$(ls '{box["queue"]}' | wc -l)
+        rm -rf '{box["proc"]}/201'
+        export PATH='{shim}':"$PATH"
+        DG_RUNAWAY_SCAN_TIMEOUT_S=1
+        start=$SECONDS
+        wg_runaway_check '{dom}'
+        echo ELAPSED=$(( SECONDS - start )) AFTER_PROBE=$(ls '{box["queue"]}' | wc -l)
+        """,
+    )
+    assert "AFTER_PAGE=1" in out.stdout, out.stdout
+    assert "AFTER_PROBE=1" in out.stdout, out.stdout
+    elapsed = int(out.stdout.split("ELAPSED=")[1].split()[0])
+    assert elapsed < 10, out.stdout

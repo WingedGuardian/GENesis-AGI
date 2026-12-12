@@ -91,18 +91,21 @@
 # (review finding: during a delivery outage those copies would pile up), and a
 # slow refill still finds the baseline that ends its episode.
 #
-# A page names each writer's command line, captured at the moment of the
-# page: the writer may exit a moment later (a package installer downloading
-# a large wheel into the temp root did, before anyone read its page), and a
-# command line read later is a process that is gone. A command line can
-# carry a credential and a page leaves the machine, so the line is scrubbed
-# of credential shapes and length-bounded (wg_proc.py pageinfo, through the
-# writer's own /proc handle) before it is shown. The page also names the
-# owning Claude Code session found by walking the writer's ancestry to its
-# claude process (its registry entry, else the --session-id that claude was
-# started with), falling back to the session in the file's path when the
-# ancestry has none: a file written directly under the temp root, like a
-# package manager's scratch directory, carries no session in its path.
+# A page names each writer (program, pid, parent) and its owning Claude Code
+# session, captured at the moment of the page: the writer may exit a moment
+# later (a package installer downloading a large wheel into the temp root
+# did, before anyone read its page), and an identity read later is a process
+# that is gone. A page never shows a command line: it leaves the machine,
+# and no scrubber catches every way a password can ride in arguments
+# (attached short options such as `curl -ualice:secret`, or a credential
+# inside a `bash -c` string), so there is deliberately no command-line text
+# and no fallback of any kind to show when the ancestry read fails. The
+# session is found by walking the writer's ancestry to its claude process
+# (wg_proc.py pageinfo, through each writer's own /proc handle; its registry
+# entry, else the --session-id that claude was started with), falling back
+# to the session in the file's path when the ancestry has none: a file
+# written directly under the temp root, like a package manager's scratch
+# directory, carries no session in its path.
 # When every writer a page named has exited and the file is gone or has
 # stopped growing, a short follow-up closes that page, so nobody is told to
 # stop a process that no longer exists.
@@ -158,9 +161,9 @@ declare -gA _RW_LINKS=() _RW_DUE=()
 # has been sent. _RW_GONE_POLLS counts consecutive polls with every paged
 # writer gone, the file unseen and still on disk (see the follow-up below).
 declare -gA _RW_PAGE_WRITERS=() _RW_PAGE_PATH=() _RW_PAGE_CLOSED=() _RW_GONE_POLLS=()
-# Per pid, at page time only: the writer's scrubbed command line, its
-# nearest claude ancestor's pid, and the session that ancestor holds.
-declare -gA _RW_CMDLINE=() _RW_ANCESTOR_CLAUDE=() _RW_ANCESTOR_SESSION=()
+# Per pid, at page time only: its nearest claude ancestor's pid, and the
+# session that ancestor holds. (Never its command line: see the header.)
+declare -gA _RW_ANCESTOR_CLAUDE=() _RW_ANCESTOR_SESSION=()
 # When a baseline in _RW_PREV is older than the last poll: a file an
 # incomplete walk did not report keeps its last size and the time it was
 # measured, so growth is still judged against it (review finding).
@@ -299,28 +302,18 @@ _rw_holders() {
     done
 }
 
-_rw_cmdline_fallback() {
-    # $1 pid: its command line from cmdline directly (no python3, or the
-    # pageinfo read failed): NULs become spaces, whitespace collapses, a
-    # labelled secret value is redacted, and the result is bounded. The
-    # ancestry walk above needs the handle-bound read, so without python3
-    # the page still names the command but falls back to the path session.
-    local raw=""
-    raw="$(tr '\0' ' ' 2>/dev/null < "${DG_PROC:-/proc}/$1/cmdline")" || return 0
-    raw="$(printf '%s' "$raw" | tr -s '[:space:]' ' ')"
-    raw="$(printf '%s' "$raw" | sed -E 's/((--?)(password|passwd|passphrase|pwd|token|api[-_]?key|secret|authorization)[= ])[^ ]+/\1[REDACTED]/gi')"
-    printf '%s' "${raw:0:160}"
-}
-
 _rw_page_info() {
-    # Fill _RW_CMDLINE, _RW_ANCESTOR_CLAUDE and _RW_ANCESTOR_SESSION for the
-    # writer pids in $@, read at page time through each writer's own /proc
-    # handle (wg_proc.py pageinfo: the scrubbed, bounded command line, the
-    # nearest claude ancestor, and the session it holds). A failed read
-    # leaves the maps empty for that pid, and the page falls back to the
-    # plain holder lines and the path's session: never a guess.
-    _RW_CMDLINE=(); _RW_ANCESTOR_CLAUDE=(); _RW_ANCESTOR_SESSION=()
-    local pid st in="" out p_pid p_st cmd cpid cst sess
+    # Fill _RW_ANCESTOR_CLAUDE and _RW_ANCESTOR_SESSION for the writer pids
+    # in $@, read at page time through each writer's own /proc handle
+    # (wg_proc.py pageinfo: pid, start, claude pid, claude start, session).
+    # No command line is read or shown, on success or on failure: a failed
+    # read (no python3, an error, a timeout) leaves the maps empty for that
+    # pid, and the page falls back to the plain holder lines and the path's
+    # session: never a guess, and never text processed by a weaker scrubber.
+    _RW_ANCESTOR_CLAUDE=(); _RW_ANCESTOR_SESSION=()
+    [[ -n "$*" ]] || return 0
+    local pid st in="" out line p_pid cpid sess rest
+    local -a f=()
     for pid in "$@"; do
         st="${_RW_IDENT[$pid]:-}"; st="${st%%$'\t'*}"
         [[ "$st" =~ ^[0-9]+$ ]] || st="-"
@@ -329,20 +322,37 @@ _rw_page_info() {
     if [[ -n "$in" ]] && command -v python3 >/dev/null 2>&1; then
         if out="$(timeout -k 2 "$DG_RUNAWAY_SCAN_TIMEOUT_S" python3 -I -S "$_RW_PROC_PY" "${DG_PROC:-/proc}" pageinfo \
                       <<< "$in" 2>/dev/null)"; then
-            while IFS=$'\t' read -r p_pid p_st cmd cpid cst sess; do
+            # Split each row on tabs EXPLICITLY, preserving empty fields:
+            # `IFS=$'\t' read` treats tab as IFS whitespace, so adjacent
+            # tabs collapse and an empty field shifts every later column
+            # (a known session was once shown as a claude pid). Fields
+            # before the session are "-" placeholders in pageinfo's rows,
+            # and this split keeps them where they belong even if a field
+            # is empty.
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                f=(); rest="$line"
+                while [[ "$rest" == *$'\t'* ]]; do
+                    f+=("${rest%%$'\t'*}"); rest="${rest#*$'\t'}"
+                done
+                f+=("$rest")
+                p_pid="${f[0]:-}"
+                if (( ${#f[@]} >= 6 )); then
+                    # A legacy six-field row (pid start cmdline claude
+                    # claude-start session): the cmdline column is dropped
+                    # unread, but its position is preserved by the split
+                    # above, so an empty cmdline cannot shift the rest.
+                    cpid="${f[3]:-}"; sess="${f[5]:-}"
+                else
+                    cpid="${f[2]:-}"; sess="${f[4]:-}"
+                fi
                 [[ "$p_pid" =~ ^[0-9]+$ ]] || continue
-                [[ -n "$cmd" ]] && _RW_CMDLINE[$p_pid]="$cmd"
                 [[ "$cpid" =~ ^[0-9]+$ ]] && _RW_ANCESTOR_CLAUDE[$p_pid]="$cpid"
                 [[ -n "$sess" ]] && _RW_ANCESTOR_SESSION[$p_pid]="$sess"
             done <<< "$out"
             return 0
         fi
-        _wg_warn_once rw_pageinfo_fail "runaway-file command-line read failed; its page names writers without their command line"
+        _wg_warn_once rw_pageinfo_fail "runaway-file ancestry read failed; its page names writers without their owning session"
     fi
-    for pid in "$@"; do
-        cmd="$(_rw_cmdline_fallback "$pid")"
-        [[ -n "$cmd" ]] && _RW_CMDLINE[$pid]="$cmd"
-    done
     return 0
 }
 
@@ -360,6 +370,27 @@ _rw_pid_departed() {
     fi
 }
 
+_rw_path_absent() {
+    # $1 path: 0 when confidently absent, 1 when present, 2 when unknown.
+    # Present means the path itself or a symlink at it exists (stat without
+    # -L: a dangling symlink is present, exactly `test -e || test -L`).
+    # The check runs under the scan timeout: a remembered pathname on a
+    # FUSE/NFS mount whose lookup blocks must not hang the poll loop (the
+    # builtin `[[ -e ]]` ran outside every timeout the scan and the
+    # descriptor revalidation already have). A timeout (124, or 137 when
+    # the -k kill lands) or any error other than "no such file" is UNKNOWN,
+    # never absent: stat exits 1 for EACCES too, and nothing here may claim
+    # the file is gone on a check that did not finish. LC_ALL=C keeps that
+    # message comparable.
+    local st=0 err=""
+    err="$(LC_ALL=C timeout -k 2 "${DG_RUNAWAY_SCAN_TIMEOUT_S:-10}" stat -c %F -- "$1" 2>&1 >/dev/null)" || st=$?
+    case "$st" in
+        0) return 1 ;;
+        1) [[ "$err" == *"No such file or directory"* ]] && return 0 || return 2 ;;
+        *) return 2 ;;
+    esac
+}
+
 _rw_writer_exit_followup() {
     # Close a sent runaway page once every writer it named has exited and
     # the file is gone or has stopped growing. $1 now, $2 walk-ok, $3 mode
@@ -367,12 +398,30 @@ _rw_writer_exit_followup() {
     # poll's) from wg_runaway_check's scope.
     local now="$1" walk_ok="$2" pg="$3"
     (( walk_ok )) || return 0
-    local gen writers w pid st all_departed numeric seen gone_file stopped when spath fileline body title pkey closedkey raw
+    local gen writers w pid st all_departed numeric seen gone_file probe_unknown probe_rc stopped when spath fileline body title pkey closedkey raw cur_writers pf cpid cst cw
     for gen in "${!_RW_PAGE_WRITERS[@]}"; do
         [[ -n "${_RW_PAGED[$gen]:-}" ]] || continue
         closedkey="${gen}${pg}:${_RW_EP[$gen]:-0}"
         [[ -z "${_RW_PAGE_CLOSED[$closedkey]:-}" ]] || continue
         writers="${_RW_PAGE_WRITERS[$gen]}"
+        seen=0
+        [[ -n "${size_now[$gen]:-}" ]] && seen=1
+        # The current writer set, this poll: _RW_LINKS[gen] was rebuilt by
+        # the scan above from descriptors revalidated to still lead to this
+        # file (and seen says it was rebuilt this poll, not remembered from
+        # an earlier one). A replacement writer holding the file now must
+        # be accounted for before any close: if it took over after the
+        # paged writer exited, one unchanged-size poll is not "stopped".
+        cur_writers=""
+        if (( seen )) && [[ -n "${_RW_LINKS[$gen]:-}" ]]; then
+            for pf in ${_RW_LINKS[$gen]}; do
+                cpid="${pf%/*}"
+                cst="${_RW_IDENT[$cpid]:-}"; cst="${cst%%$'\t'*}"
+                [[ "$cst" =~ ^[0-9]+$ ]] || cst="?"
+                case " $cur_writers " in *" $cpid:$cst "*) continue ;; esac
+                cur_writers+="${cur_writers:+ }$cpid:$cst"
+            done
+        fi
         all_departed=1; numeric=1
         for w in $writers; do
             pid="${w%%:*}"; st="${w#*:}"
@@ -381,14 +430,49 @@ _rw_writer_exit_followup() {
             _rw_pid_departed "$pid" "$st" || all_departed=0
         done
         if (( ! all_departed )); then
+            # Still tracked writers present. Adopt any current writer not
+            # yet tracked, so when the paged writer later exits the
+            # replacement's own exit is what closes the page.
+            if [[ -n "$cur_writers" ]]; then
+                for cw in $cur_writers; do
+                    case " $writers " in *" $cw "*) ;; *) writers+="${writers:+ }$cw" ;; esac
+                done
+                _RW_PAGE_WRITERS[$gen]="$writers"
+            fi
             unset "_RW_GONE_POLLS[$gen]"
             continue
         fi
-        seen=0
-        [[ -n "${size_now[$gen]:-}" ]] && seen=1
+        if (( seen )) && [[ -n "$cur_writers" ]]; then
+            # Every writer the page named has departed, yet a writer holds
+            # the file now: a replacement took over (or the pid was reused
+            # between polls, which _rw_pid_departed above established for
+            # the paged generation). The page stays open -- it still names
+            # a live runaway -- and tracking transfers to the current
+            # writers, so their later exit closes it. Closing it here as
+            # "writer exited; nothing needs to be stopped" would be false,
+            # and _RW_PAGED would then suppress any later page for the
+            # replacement's growth.
+            _RW_PAGE_WRITERS[$gen]="$cur_writers"
+            unset "_RW_GONE_POLLS[$gen]"
+            continue
+        fi
         raw="${_RW_PAGE_PATH[$gen]:-}"
-        gone_file=0
-        [[ -n "$raw" && ! -e "$raw" && ! -L "$raw" ]] && gone_file=1
+        gone_file=0; probe_unknown=0
+        if [[ -n "$raw" && "$raw" != "?" ]]; then
+            probe_rc=0
+            _rw_path_absent "$raw" || probe_rc=$?
+            case "$probe_rc" in
+                0) gone_file=1 ;;
+                2) probe_unknown=1 ;;
+            esac
+        fi
+        if (( probe_unknown )); then
+            # The disappearance check could not be completed within its
+            # bound: unknown, not gone. Defer the close to a later poll
+            # rather than claiming the file is gone (or stopped) on a
+            # lookup that never finished.
+            continue
+        fi
         stopped=0
         if (( seen )) && [[ -n "${_RW_PREV[$gen]:-}" && "${size_now[$gen]}" == "${_RW_PREV[$gen]}" ]]; then
             stopped=1
@@ -781,9 +865,10 @@ wg_runaway_check() {
         (( opened )) && continue
         [[ " ${_RW_PAGED[$gen]:-} " == *" mode${pg} "* ]] && continue
         # The raw path stays the key for the domain and the session; only
-        # what is shown goes through the sanitiser. The writers' command
-        # lines and owning session are captured now, at page time (see the
-        # header): the ancestry session wins, the path's is the fallback.
+        # what is shown goes through the sanitiser. The writers' owning
+        # session is captured now, at page time (see the header): the
+        # ancestry session wins, the path's is the fallback. No writer's
+        # command line is shown: a page names a process, never its arguments.
         local spath
         spath="$(_rw_show "$path")"
         local -a shown=("${holders[@]:0:DG_RUNAWAY_MAX_HOLDERS}")
@@ -791,7 +876,6 @@ wg_runaway_check() {
         local writers_block="" wline wsid="" wcpid=""
         for pid in "${shown[@]}"; do
             wline="$(_rw_holders "$pid")"
-            [[ -n "${_RW_CMDLINE[$pid]:-}" ]] && wline+=" cmd: $(_rw_show "${_RW_CMDLINE[$pid]}")"
             writers_block+="${writers_block:+$'\n'}${wline}"
             [[ -z "$wsid" && -n "${_RW_ANCESTOR_SESSION[$pid]:-}" ]] && wsid="${_RW_ANCESTOR_SESSION[$pid]}"
             [[ -z "$wcpid" && -n "${_RW_ANCESTOR_CLAUDE[$pid]:-}" ]] && wcpid="${_RW_ANCESTOR_CLAUDE[$pid]}"
