@@ -1422,8 +1422,8 @@ if [ -d "$_CLAUDE_SRC/skills" ]; then
         while IFS= read -r -d '' sf; do
             [ -f "$sf" ] || continue
             _candidate_files+=("$sf")
-        done < <(find "$sdir" -maxdepth 1 -type f -print0 2>/dev/null)
-    done < <(find "$_CLAUDE_SRC/skills" -maxdepth 1 -type d -print0 2>/dev/null)
+        done < <(find "$sdir" -type f -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/skills" -type d -print0 2>/dev/null)
 fi
 # hookify/*.local.md
 if [ -d "$_CLAUDE_SRC/hookify" ]; then
@@ -1469,16 +1469,19 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
             _claude_read=0
             while IFS= read -r -d '' src; do
                 _claude_read=$((_claude_read + 1))
-                name="$(basename "$src")"
-                dst="claude_backup/${name}.gpg"
-                # Skip re-encryption when the encrypted copy is newer than the source.
-                if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+                rel="${src#"$_CLAUDE_SRC"/}"
+                dst="claude_backup/${rel}.gpg"
+                # Skip re-encryption when the encrypted copy is newer than the source
+                # AND the current passphrase can open it (prevents skipping after
+                # passphrase rotation). Falls through to re-encryption if the copy
+                # was made under a different passphrase.
+                if [ -f "$dst" ] && [ "$dst" -nt "$src" ] && _identity_copy_matches "$dst" "$src"; then
                     continue
                 fi
                 if encrypt_file "$src" "$dst" stamp; then
-                    _claude_proven+=("$name.gpg")
+                    _claude_proven+=("${rel}.gpg")
                 else
-                    log "WARNING: failed to encrypt Claude config $name — this snapshot lacks its current copy"
+                    log "WARNING: failed to encrypt Claude config $rel — this snapshot lacks its current copy"
                 fi
             done <"$_claude_list"
             if [ "$_claude_read" -ne "$_claude_listed" ]; then
@@ -1502,7 +1505,46 @@ if [ ${#_candidate_files[@]} -gt 0 ]; then
                             log "WARNING: claude_backup/${_cn%.gpg}: kept copy was made under another passphrase and no source re-made it this run; set aside in claude_backup/unopenable/"
                         else
                             log "WARNING: claude_backup/${_cn%.gpg}: kept copy could not be verified; left in place"
-                        fi
+    fi
+    # Upload claude_backup — install-local Claude Code config (encrypted)
+    if [ -d claude_backup ]; then
+        backend_mkdir "${_T2_DIR}/claude_backup"
+        while IFS= read -r -d '' f; do
+            rel="${f#claude_backup/}"
+            if backend_put "$f" "${_T2_DIR}/claude_backup/${rel}"; then
+                log "  off-site: uploaded claude_backup/${rel}"
+            else
+                log "WARNING: off-site upload failed for claude_backup/${rel}"
+                _T2_OK=false
+            fi
+        done < <(find claude_backup -type f -name '*.gpg' -print0 2>/dev/null)
+    fi
+    # Upload browser_profiles — browser automation logged-in sessions (encrypted)
+    if [ -d browser_profiles ]; then
+        backend_mkdir "${_T2_DIR}/browser_profiles"
+        while IFS= read -r -d '' f; do
+            rel="${f#browser_profiles/}"
+            if backend_put "$f" "${_T2_DIR}/browser_profiles/${rel}"; then
+                log "  off-site: uploaded browser_profiles/${rel}"
+            else
+                log "WARNING: off-site upload failed for browser_profiles/${rel}"
+                _T2_OK=false
+            fi
+        done < <(find browser_profiles -type f -name '*.gpg' -print0 2>/dev/null)
+    fi
+    # Upload codex_home — Codex CLI home (encrypted)
+    if [ -d codex_home ]; then
+        backend_mkdir "${_T2_DIR}/codex_home"
+        while IFS= read -r -d '' f; do
+            rel="${f#codex_home/}"
+            if backend_put "$f" "${_T2_DIR}/codex_home/${rel}"; then
+                log "  off-site: uploaded codex_home/${rel}"
+            else
+                log "WARNING: off-site upload failed for codex_home/${rel}"
+                _T2_OK=false
+            fi
+        done < <(find codex_home -type f -name '*.gpg' -print0 2>/dev/null)
+    fi
                     done < <(find claude_backup -maxdepth 1 -type f -name '*.gpg' -print0 2>/dev/null)
                 fi
                 [ -n "${_claude_sweep_list:-}" ] && rm -f -- "$_claude_sweep_list"
@@ -1519,49 +1561,62 @@ fi
 #       the protected-paths guard already treats these as must-keep data) ---
 # Profiles directory for browser automation (Camoufox/Chromium). These hold
 # logged-in session state that cannot be rebuilt from the repo.
-_BROWSER_SRC="$HOME/.genesis/browser-profiles"
-_BROWSER_COUNT=0
-mkdir -p browser_profiles
-find browser_profiles -type f ! -name '*.gpg' -delete 2>/dev/null || true
-if [ -d "$_BROWSER_SRC" ]; then
-    if ! $_ENCRYPT_READY; then
-        log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping browser profiles (refusing plaintext)"
-    else
-        _browser_list_ok=true
-        _browser_proven=()
-        _browser_list="$(mktemp -p "$GENESIS_BIG_TMP" browser-list.XXXXXX)" || _browser_list_ok=false
-        if $_browser_list_ok; then
-            find "$_BROWSER_SRC" -type f -print0 >"$_browser_list" || _browser_list_ok=false
-        fi
-        if ! $_browser_list_ok; then
-            log "WARNING: could not list browser profiles — copies left as they are"
-        else
-            _browser_listed=$(tr -cd '\0' <"$_browser_list" | wc -c)
-            _browser_read=0
-            while IFS= read -r -d '' src; do
-                _browser_read=$((_browser_read + 1))
-                name="$(basename "$src")"
-                dst="browser_profiles/${name}.gpg"
-                if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
-                    continue
-                fi
-                if encrypt_file "$src" "$dst" stamp; then
-                    _browser_proven+=("$name.gpg")
-                else
-                    log "WARNING: failed to encrypt browser profile $name"
-                fi
-            done <"$_browser_list"
-            if [ "$_browser_read" -ne "$_browser_listed" ]; then
-                log "WARNING: read $_browser_read of $_browser_listed browser profile names"
-            fi
-        fi
-        [ -n "${_browser_list:-}" ] && rm -f -- "$_browser_list"
-        _BROWSER_COUNT=$(find browser_profiles -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
-        log "Browser profiles: $_BROWSER_COUNT files (encrypted)"
-    fi
-else
-    log "WARNING: browser profiles directory not found at $_BROWSER_SRC"
+# Chromium creates ~/.genesis/browser-profile; Camoufox uses ~/.genesis/camoufox-profile.
+# Neither producer uses the browser-profiles directory.
+_browser_roots=()
+[ -d "$HOME/.genesis/browser-profile" ] && _browser_roots+=("$HOME/.genesis/browser-profile")
+[ -d "$HOME/.genesis/camoufox-profile" ] && _browser_roots+=("$HOME/.genesis/camoufox-profile")
+if [ ${#_browser_roots[@]} -eq 0 ]; then
+    log "WARNING: no browser profile directory found at ~/.genesis/browser-profile or ~/.genesis/camoufox-profile"
 fi
+_browser_root_idx=0
+while [ $_browser_root_idx -lt ${#_browser_roots[@]} ]; do
+    _BROWSER_SRC="${_browser_roots[$_browser_root_idx]}"
+    _browser_root_name="$(basename "$_BROWSER_SRC")"
+    _browser_count=0
+    mkdir -p browser_profiles
+    find browser_profiles -type f ! -name '*.gpg' -delete 2>/dev/null || true
+    if [ -d "$_BROWSER_SRC" ]; then
+        if ! $_ENCRYPT_READY; then
+            log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping browser profiles (refusing plaintext)"
+        else
+            _browser_list_ok=true
+            _browser_proven=()
+            _browser_list="$(mktemp -p "$GENESIS_BIG_TMP" browser-list.XXXXXX)" || _browser_list_ok=false
+            if $_browser_list_ok; then
+                find "$_BROWSER_SRC" -type f -print0 >"$_browser_list" || _browser_list_ok=false
+            fi
+            if ! $_browser_list_ok; then
+                log "WARNING: could not list browser profiles — copies left as they are"
+            else
+                _browser_listed=$(tr -cd '\0' <"$_browser_list" | wc -c)
+                _browser_read=0
+                while IFS= read -r -d '' src; do
+                    _browser_read=$((_browser_read + 1))
+                    name="${_BROWSER_ROOT_NAME}_$(basename "$src")"
+                    dst="browser_profiles/${name}.gpg"
+                    if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+                        continue
+                    fi
+                    if encrypt_file "$src" "$dst" stamp; then
+                        _browser_proven+=("$name.gpg")
+                    else
+                        log "WARNING: failed to encrypt browser profile $name"
+                    fi
+                done <"$_browser_list"
+                if [ "$_browser_read" -ne "$_browser_listed" ]; then
+                    log "WARNING: read $_browser_read of $_browser_listed browser profile names"
+                fi
+            fi
+            [ -n "${_browser_list:-}" ] && rm -f -- "$_browser_list"
+            _browser_count=$(find browser_profiles -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
+            log "Browser profiles ($_BROWSER_ROOT_NAME): $_browser_count files (encrypted)"
+        fi
+    else
+        log "WARNING: browser profiles directory not found at $_BROWSER_SRC"
+    fi
+    _browser_root_idx=$((_browser_root_idx + 1))
+done
 # --- 6j. Codex CLI home (encrypted — sessions, memories, config) ---
 # The Codex CLI home directory holds sessions, per-user memories and config that
 # is specific to this install and cannot be regenerated from the repo.
@@ -2174,10 +2229,10 @@ if $_ENCRYPT_READY; then
         "$HOME/.genesis/config/genesis.yaml:genesis.yaml" \
         "$HOME/.genesis/release-fingerprints.txt:release-fingerprints.txt" \
         "$HOME/.genesis/boundary_key:boundary_key" \
-        "$HOME/cc_oauth_token.env:cc_oauth_token.env" \
-        "$HOME/flask_secret_key:flask_secret_key" \
-        "$HOME/internal_api_token:internal_api_token" \
-        "$HOME/vnc_passwd:vnc_passwd"; do
+         "$HOME/.genesis/cc_oauth_token.env:cc_oauth_token.env" \
+         "$HOME/.genesis/flask_secret_key:flask_secret_key" \
+         "$GENESIS_HOME/internal_api_token:internal_api_token" \
+         "$HOME/.genesis/vnc_passwd:vnc_passwd"; do
         _srcf="${_spec%%:*}"; _dstn="${_spec##*:}"
         [ -f "$_srcf" ] || continue
         if encrypt_file "$_srcf" "creds/${_dstn}.gpg"; then
