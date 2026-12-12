@@ -704,9 +704,12 @@ def provider_held(h: str, provider: str) -> bool:
     The claim's own provider predicate, so it agrees with the refusal; on the
     current schema it is what ``status-recovery`` reports as
     ``recorded_provider_hold``. Control obligations, which the queue reconciles
-    itself, are not a hold. Never mutates the queue.
+    itself, are not a hold. Read-only: never creates or converts the queue (no
+    queue holds nothing).
     """
-    db = _connect()
+    db = _read_only_queue()
+    if db is None:
+        return False
     try:
         return bool(_native._provider_blocked(db, h, provider))
     finally:

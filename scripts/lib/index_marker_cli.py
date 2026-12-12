@@ -102,7 +102,11 @@ def main(argv: list[str] | None, api: dict, *, supervisor=None) -> int:
             print(seconds)
         return 0
     if args.cmd == "provider-held":
-        held = "1" if api['provider_held'](args.hash, args.provider) else "0"
+        try:
+            held = "1" if api['provider_held'](args.hash, args.provider) else "0"
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            print(f"index_marker: provider-held unavailable: {exc}", file=sys.stderr)
+            return api['BUSY_STATUS'] if api['_queue_busy'](exc) else 2
         if machine:
             api['_write_machine']([("1", "provider-held", args.hash, args.provider, held)])
         else:

@@ -386,9 +386,41 @@ def test_deferral_clock_starts_at_the_first_unresolved_attempt(consumer):
     assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
 
 
+def test_provider_held_never_creates_or_converts_the_queue(queue):
+    """The hold check is read-only: no queue holds nothing, and an older queue is not converted."""
+    path = queue.database_path()
+    home = Path(os.environ["GENESIS_HOME"])
+
+    def state():
+        return sorted(str(p.relative_to(home)) for p in home.rglob("*")) if home.exists() else []
+
+    before = state()
+    assert queue.provider_held("4408aa696643ed00", "cbm") is False
+    assert state() == before and not path.exists()
+    queue._connect().close()  # an older (untyped) schema, as the creating connector leaves it
+    before, data = state(), path.read_bytes()
+    assert queue.provider_held("4408aa696643ed00", "cbm") is False
+    assert state() == before and path.read_bytes() == data
+
+
 def _hold(consumer, kind):
-    with sqlite3.connect(consumer.queue.database_path()) as db:
-        db.execute("UPDATE executions SET safety_kind=?", (kind,))
+    """Record (or clear) a safety hold through the queue's own writer, so provider_state
+    advances exactly as a real hazard does (by-name readers then see the row)."""
+    q = consumer.queue
+    db = q._connect()
+    try:
+        with q._transaction(db):
+            for row in db.execute("SELECT * FROM executions").fetchall():
+                before = dict(row)
+                db.execute("UPDATE executions SET safety_kind=? WHERE execution_seq=?",
+                           (kind, row["execution_seq"]))
+                after = dict(db.execute("SELECT * FROM executions WHERE execution_seq=?",
+                                        (row["execution_seq"],)).fetchone())
+                q._recovery.note_transition(db, before, after)
+        if kind is not None:
+            assert db.execute("SELECT hazard_revision FROM provider_state").fetchone()[0] >= 1
+    finally:
+        db.close()
 
 
 def test_recorded_provider_hold_queues_one_alert_until_cleared(consumer):
