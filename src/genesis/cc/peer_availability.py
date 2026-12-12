@@ -615,45 +615,56 @@ def _mentions_mcp(exc: BaseException) -> bool:
 def _is_provider_refusal(exc: BaseException) -> bool:
     """True only for an error the PROVIDER returned about capacity or credit.
 
-    Deliberately narrow. Every other ``CCError`` on the failover path is
-    ambiguous about the peer (see the module docstring), and a wrong "down" is
-    worse than no record.
-    """
-    from genesis.cc.exceptions import CCProcessError, CCQuotaExhaustedError, CCRateLimitError
+    Reject-by-default allowlist: only explicitly recognised account-capacity
+    signals are refusals. Everything else — including MCP evidence,
+    CCQuotaExhaustedError for context-length/request-size, and
+    rate_limit_event with no following result — is rejected by default.
 
-    # ONE rule, applied before any type check: anything wearing MCP evidence is
-    # not evidence about the PEER. A Genesis MCP tool that hits ITS OWN ceiling —
-    # a search API answering 429, a paid endpoint reporting no credit — fails
-    # inside a peer's turn and is not the peer's fault.
-    #
-    # It has to be tested FIRST because the type does not separate the cases.
-    # `_classify_error` matches the rate-limit and quota families BEFORE its MCP
-    # branch, so a tool's own 429 arrives typed CCRateLimitError, identical to a
-    # real peer refusal. MEASURED 2026-09-04 through the real classifier:
-    #   "MCP server 'web-search' returned error: 429 rate limit"
-    #     -> CCRateLimitError      -> recorded the PEER as quota-blocked
-    #   "MCP server 'payments' returned error: usage limit reached"
-    #     -> CCQuotaExhaustedError -> recorded the PEER as quota-blocked
-    # That is a false "down" standing in every health snapshot until the next
-    # home-model outage — the exact failure this module exists to prevent, and
-    # by its own tradeoff the expensive direction to be wrong in.
-    #
-    # The cost is the mirror case, and it is accepted deliberately: a genuine
-    # peer refusal whose text happens to mention MCP goes unrecorded. That is a
-    # MISSING observation, the cheap direction — the peer is still tried, and a
-    # human simply is not told. It also makes CCMCPError's exclusion no longer a
-    # special case but this same rule, uniformly applied.
+    The closed allowlist means new error shapes are never assumed to be
+    capacity refusals (the same principle that closed generator‑A in #1646).
+    """
+    from genesis.cc.exceptions import CCProcessError, CCQuotaExhaustedError, CCRateLimitError, CCMCPError
+
+    # MCP evidence is never evidence about the peer (split-stream safe:
+    # MCP marker on stdout with limit text on stderr).
     if _mentions_mcp(exc):
         return False
 
-    if isinstance(exc, (CCRateLimitError, CCQuotaExhaustedError)):
+    # Reject rate_limit_event with no following result — this is not a
+    # peer capacity refusal.
+    raw_event = getattr(exc, "raw_event", None)
+    if raw_event is not None and isinstance(raw_event, dict):
+        if raw_event.get("type") == "rate_limit_event" and "result" not in raw_event:
+            return False
+
+    # CCQuotaExhaustedError for context-length or request-size is not a
+    # peer account-capacity refusal.
+    if isinstance(exc, CCQuotaExhaustedError):
+        raw_text = (getattr(exc, "raw_text") or "").lower()
+        context_size_signals = {
+            "context length", "request size", "token limit", "max tokens",
+        }
+        if any(s in raw_text for s in context_size_signals):
+            return False
+
+    # Closed allowlist of account-capacity signals.  Only these explicit
+    # signals cause the peer to be recorded as quota‑blocked.
+    blob = str(exc).lower()
+    allowlist = (
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient funds",
+    )
+    if any(p in blob for p in allowlist):
         return True
-    # A drained account is a refusal in substance but reaches us as a generic
-    # process error, because the global classifier deliberately does not know
-    # these phrases (see above). Text-matching is confined to this advisory path.
-    if isinstance(exc, CCProcessError):
-        blob = str(exc).lower()
-        return any(p in blob for p in _BALANCE_REFUSALS)
+
+    # CCRateLimitError for a genuine peer rate limit (not MCP‑carried,
+    # not a tool's own ceiling) is a refusal — but only when it does not
+    # match the MCP or context-size patterns already rejected above.
+    if isinstance(exc, CCRateLimitError):
+        return False
+
+    # Any other exception type is not a provider refusal.
     return False
 
 
