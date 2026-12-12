@@ -38,7 +38,7 @@ def runtime(captured, modules):
     return dict(context=context, reservation=reserved, policy=policy,
                 provider_options=dict(managed_config=str(captured.root / 'settings.json'), persistence='true'),
                 environment_recipe=dict(frozen={'PATH': '/usr/bin:/bin',
-                                                 'SYNTHETIC_RUNTIME_VALUE': 'capsule-fixture-private-value'},
+                                                 'GITNEXUS_SYNTHETIC_RUNTIME_VALUE': 'capsule-fixture-private-value'},
                                         registration_slots={'INVOCATION_ID': 'scope.invocation_id'}))
 
 
@@ -51,7 +51,7 @@ def bind(captured, value):
 def test_private_runtime_roundtrip_and_actual_describe_survive_source_removal(tmp_path, monkeypatch):
     root, module, captured = case(tmp_path, monkeypatch, 'runner')
     value = runtime(captured, captured.assemble())
-    secret = value['environment_recipe']['frozen']['SYNTHETIC_RUNTIME_VALUE']
+    secret = value['environment_recipe']['frozen']['GITNEXUS_SYNTHETIC_RUNTIME_VALUE']
     bound = bind(captured, value)
     assert json.loads(captured._payload())['version'] == 1
     assert json.loads(bound._payload())['version'] == 2
@@ -128,7 +128,7 @@ def test_runtime_binding_requires_runner_profile(tmp_path, monkeypatch):
 def test_runtime_size_bound_includes_private_values(tmp_path, monkeypatch):
     _, module, captured = case(tmp_path, monkeypatch, 'runner')
     value = runtime(captured, captured.assemble())
-    value['environment_recipe']['frozen']['SYNTHETIC_RUNTIME_VALUE'] = 'x' * module.CAPSULE_LIMIT
+    value['environment_recipe']['frozen']['GITNEXUS_SYNTHETIC_RUNTIME_VALUE'] = 'x' * module.CAPSULE_LIMIT
     with pytest.raises(ValueError, match='oversized|runtime'):
         bind(captured, value)
 

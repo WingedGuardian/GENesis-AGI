@@ -97,6 +97,7 @@ def main(argv,*,queued_factory,queued_native_environment):
  args=SimpleNamespace(repo_path=argv[argv.index('--repo-path')+1],
   mode=argv[argv.index('--mode')+1],persistence=argv[argv.index('--persistence')+1])
  settings=Path(argv[argv.index('--managed-config')+1]).read_bytes()
+ assert 'capsule-fixture-private-value' in queued_native_environment.frozen['XDG_RUNTIME_DIR']
  run=queued_factory(json.loads(settings),args,8*1024**3,settings,queued_native_environment.frozen)
  run.register()
  with _PROGRAM.open('rb') as stream:
@@ -125,6 +126,12 @@ def verified_binary(path,build,**kwargs): return open('/dev/null','rb')
             db.executemany('INSERT INTO config VALUES (?,?)',
                            [(key, 'false') for key in modules['managed'].DISABLED_KEYS])
             db.commit()
+    unit = root / 'scripts/lib/codebase_managed_unit.py'
+    unit.write_text(unit.read_text() + '''
+def runner_environment():
+ # Fixture: this process plays the timer; the unit also carries a private value into the frozen env.
+ return dict(os.environ, XDG_RUNTIME_DIR='/run/user/capsule-fixture-private-value')
+''')
     owner = root / 'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text() + '''
 def scope_command(snapshot,modules,ack_fd):
@@ -178,8 +185,7 @@ PhysicalOwner.early=_fixture_pause_before_ack
         *snapshot.resume_command('owner', context, 'fast', str(settings))]
     env = {**os.environ, 'CODE_INTEL_WORKLOAD_SLICE': '1', 'CODE_INTEL_INDEX_DISABLE': '0',
         'CODE_INTEL_CBM_MEMORY_MAX': '8G', 'CODE_INTEL_FAKE_LOADAVG': '0', 'CODE_INTEL_FAKE_IOWAIT': '0',
-        'CODE_INTEL_WATCHDOG_INTERVAL': '.02', 'CODE_INTEL_WATCHDOG_WARMUP_INTERVAL': '.02',
-        'SYNTHETIC_RUNTIME_VALUE': 'capsule-fixture-private-value'}
+        'CODE_INTEL_WATCHDOG_INTERVAL': '.02', 'CODE_INTEL_WATCHDOG_WARMUP_INTERVAL': '.02'}
     with snapshot.sealed() as capsule:
         child = subprocess.Popen(command, stdin=capsule, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if owner_dies:

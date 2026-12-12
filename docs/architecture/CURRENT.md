@@ -66,6 +66,17 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The scheduled extraction runner projects marked peer voice admissions into
+episodic memory. Each admitted receipt supplies one bounded input and a stable
+memory ID. A private SQLite transaction commits the keyword record, its
+server-authored peer attribution, the pending embedding, and receipt completion.
+The existing embedding worker mirrors it to Qdrant. Recall uses SQLite peer
+attribution and preserves `external_untrusted` treatment. The ordinary
+transcript harvester continues to exclude peer transcripts. Relayed observations
+retain their individual attribution outside dream synthesis and ordinary
+content-based deduplication. See the
+[peer conversation reference](../reference/agent-conversations.md).
+
 The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
 One worker thread per process opens the disk cache on first use and owns one
 connection per cache directory. It also handles reads, writes, eviction, and
@@ -335,7 +346,15 @@ Easy-to-forget mechanisms:
   EXTRACTED/INFERRED/AMBIGUOUS provenance, `merge_entity` tombstone-with-
   redirect), `memory/entity_registry.py` (string→ID resolution tiering; fuzzy
   matches queue `entity_adjudication`), `memory/entity_seed.py` (curated spine
-  incl. the repo-split rule). **Adjudication drainer**
+  incl. the repo-split rule). **Aliases** (`~/.genesis/config/entity_aliases.yaml`,
+  `entity_resolution.normalize_content`) shape entity name keys and session
+  keywords only, and expand an alias only where it stands as a prose word, so
+  paths and identifiers (`src/genesis/cc/x.py`, `~/.genesis/cc-tmp`, `--cc`, `cc:x`) keep their text;
+  stored memory text is kept as written (`MemoryStore` no longer rewrites it; until
+  the stored-text repair, dedup also checks the old rewritten form). Editing the
+  alias file re-keys nothing: existing `norm_name`s keep the old key until a
+  re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
   digit-guard rules out numeric-suffix pairs, then a two-model LLM judgment
@@ -2423,6 +2442,11 @@ the shared banner is not an assertion about all concurrent sessions.
   evidence to use the acceptance watermark. Trial/newer hazards and physical
   obligations remain independent holds. Cutover and automatic readiness remain
   separate gates.
+  Typed native runs take their environment (a fixed list) and resource policy
+  from the installed runner unit's environment, never the calling process, so a
+  grant, its claim and its acceptance compute the same identity from different
+  sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
+  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -2918,7 +2942,7 @@ verified: 6b33f10fa 2026-12-05
   captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
   A damaged local layer leaves readable shipped text in force and displays a
-  recovery notice. Editors and steering writes require a successful strict read.
+  recovery notice. Editors require a successful strict read.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
   never-raises. On-demand, not a default judgment path.
@@ -4736,7 +4760,7 @@ verified: 242ea4a32 2026-11-30
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
   task. The model gauntlet is weekly but OFF by default (paid inference) and
-  NEVER auto-mutates the roster. Ten snapshot dimensions: the original five
+  NEVER auto-mutates the roster. Eleven snapshot dimensions: the original five
   (memory/system/ego/cognitive/procedure) + cognitive_drift + three
   snapshot-only WS-1 A2 series (approvals gate-throughput, goals scaffold,
   noise/passivity) + `dev_quality` (findings-per-PR by severity, code-audit
@@ -4745,7 +4769,9 @@ verified: 242ea4a32 2026-11-30
   so a gh outage degrades to stale rows instead of silently nulling the
   dimension; the harvester reads INLINE PR comments via
   `gh api pulls/N/comments` — `gh pr view --json reviews,comments` misses
-  bot findings). `run_weekly_aggregation` swallows per-dimension failures
+  bot findings) + `misses` (snapshot-only: failed-call rate and the repeat
+  share over `tool_call_outcomes`, with `trend_ready`; #4750).
+  `run_weekly_aggregation` swallows per-dimension failures
   silently — the registration test in `tests/test_eval/test_j9_eval.py` is
   the guard; keep it in sync when adding a dimension. Resolver-origin
   classification for the approvals series is canonical in
@@ -6288,7 +6314,23 @@ logger or unrelated exceptions with copied text and no provenance.
   written before the move refuses it; the row outlives the run, so a crash
   leaves it for every reader; the old `~/.genesis/live_move.json` side file is
   no longer written or read: no engine ever moved a checkout before it, as
-  readiness refuses every move until PR C2's marker exists), never inferred from git: a moved checkout is adopted only when HEAD is on
+  readiness refuses every move until PR C2's marker exists). A move with no
+  calling update.sh (a hand `rebuild`/`drop`, the Guardian's drop) writes a
+  row of its own into `update_state.json` at its first record point (it holds
+  update.lock and proceeds only when no row stands, after retiring a harmless
+  one): `writer: "deploy_candidates"`, phase "merging", `started_at`, a rollback
+  tag `live-move-<UTC>-<pid>` it creates at the source head, and the same
+  `live_move` record. `clean` and a finished move (after the hook sync, before
+  drop's own confirmation) remove the row and the tag; a kill leaves them, so
+  every reader of the file treats a killed hand move as it treats a killed
+  update, and the boot repair heals it. The shared rule calls a hand row on
+  `live` at its target SAFE (a hand move never bootstraps); the repair then
+  syncs the hooks to HEAD (a sync that fails pages with the `restore-hooks`
+  command, and never keeps the row), clears the row and drops its tag, never
+  moving `live` back; a hand-run bootstrap there refuses naming `repair-move`,
+  never `--post-merge`, and records no crashed update. Orphan `live-move-*`
+  tags are pruned by the next hand move.
+  What the engine did is read from that record, never inferred from git: a moved checkout is adopted only when HEAD is on
   `live` at exactly the commit the record names, then moved back to the
   rollback tag with its git hooks restored (`restore-hooks`), and the services
   restart on the old tip. `restore-hooks` exits 1 when a hook could not be
@@ -6870,7 +6912,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 81bbdb0a9 2026-11-08
+verified: 9665e4a35 2026-12-08
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -6941,7 +6983,10 @@ verified: 81bbdb0a9 2026-11-08
   budget. The push guard refuses a push, merge or PR create found in a payload
   rather than judging it as typed, refuses a dropped payload that names git or
   gh, and refuses a modelled launcher whose text spells a gated operation it
-  misread. A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
+  misread. It directs recognized low-level Git publishing operations to
+  `git push` in foreground and dispatched sessions, after enforcing the
+  existing subagent publication policy (#5315).
+  A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
   shell, `--config-env` aliases, the launchers listed below) are tracked on
   #4561. Proven inert
   fragments retain narrow relief; complex valid heredoc forms can still be

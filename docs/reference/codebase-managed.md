@@ -707,6 +707,57 @@ reply, keep the timer stopped and the freeze held. Inspect the read-only readine
 and import status before retrying. Replay uses retained identities. Preserve the
 backup and do not overwrite a queue that accepted newer writes.
 
+#### Queue backup and restore rehearsal
+
+Keep the runner, index writers and enqueue producers quiescent for the entire
+capture. This includes scheduled jobs, hooks and manual enqueues. The freeze
+alone does not stop enqueue producers. Use a private storage parent and new
+absolute paths for the bundle and rehearsal directory.
+
+```bash
+python3 scripts/index_queue_restore.py capture "${GENESIS_HOME:-$HOME/.genesis}/index-requests" "$bundle"
+python3 scripts/index_queue_restore.py restore "$bundle" "$scratch"
+```
+
+Capture from the intact queue directory before moving any sidecar. The
+manifest records the exact filenames, nanosecond timestamps and digests of
+the database and its rollback journal when present. Use the same bundle for
+restore so any sidecar removed after capture is detected.
+A matching digest cannot prove that a copied journal held every rollback
+segment, and SQLite integrity passes after a partial replay. So when the live
+queue holds a rollback journal, capture first opens the live queue through the
+queue's own connection, as the indexer's next open would. SQLite rolls back a
+hot journal and discards one beside an empty database. One commit that rewrites
+the unchanged schema version removes a cold journal left by a crash before its
+first sync, as the queue's next write would. Before SQLite opens the live
+queue, capture holds the queue's initialization lock and refuses a database or
+journal that is not an ordinary single-link file on the queue's mount, or a
+database without a rollback-journal header, so replay refuses a link to a file
+outside the queue that exists when capture runs. SQLite reopens the files by
+path, so a link or a path swapped in after those checks is not caught; capture
+relies on the queue being quiesced for that. The capture
+then copies a queue with no journal and reports `replayed_journal`. Capture
+refuses, without copying, a live journal with a short segment, a failed page
+checksum or a page record outside the database's original size, a queue that
+fails SQLite integrity after replay, and a journal that survives replay. That
+journal check is a best-effort alarm, not a proof: the bytes cannot show a cut
+at a segment boundary, a segment whose count reads zero, a wrong page number
+within range, or a journal zeroed after its pages were written. The
+header-only cold journal beside a zero-byte database of an
+interrupted initialization is kept as is. Restore checks a clean SQLite copy
+read-only and refuses any other journal in a bundle, so a certified bundle never
+holds a hot journal. Certification then runs the production `strict-cutover` and
+`automatic-ready` commands on a second throwaway copy, removed afterwards, and
+writes `restore-verified` only when both exit 0. So `restore-verified` means
+the production commands accept the copy, not that every key and constraint is
+present: strict cutover currently accepts a queue whose `provider_state` lost
+its key (#5555). A successful rehearsal returns
+the schema version and the cutover state and leaves `restore-verified` next to
+`index-requests`. A failure
+keeps the available copy for diagnosis. Keep the bundle intact and treat both
+locations as private queue data. Production replacement requires its own
+recovery decision.
+
 `automatic-ready` checks the required queue columns on the same read-only
 snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an
@@ -1061,6 +1112,53 @@ capsules, and diagnostics never print their values. The private owner/monitor
 endpoint below supplies typed provider dispatch; supervised recovery remains
 separate.
 
+#### Native environment and policy source
+
+A typed native indexer (Codebase or GitNexus) runs with, and its source identity
+is computed over, a fixed list of environment values. None comes from the process
+that asks for the run: the timer, `request-retry`, `claim-selected` and
+`accept-retry` run in different processes, so an ambient value such as `TERM`,
+`PWD` or a shell `PATH` would make a grant, its claim and its acceptance
+disagree. The values come from the environment the user manager gives the
+installed `genesis-code-intel.service`: the manager environment overlaid by the
+unit's merged `Environment=` (unit file plus drop-ins), with the unit's
+`UnsetEnvironment=` applied last, as systemd applies it. Contents of an
+`EnvironmentFile=` or `PassEnvironment=` are not visible on the bus, so a runner
+unit that declares either refuses, and the runner log names the cause (set those
+values with `Environment=`); the
+shipped unit uses neither. An unloaded unit or an unreadable bus refuses.
+
+| Key | Value |
+|---|---|
+| `PATH` | the runner unit's; GitNexus prepends the directory of an explicitly selected Node |
+| `HOME` | the runner unit's, else the account's home directory |
+| `XDG_RUNTIME_DIR` | the runner unit's, else `/run/user/<uid>` |
+| `GENESIS_HOME` | the runner unit's, else `HOME/.genesis` |
+| `GITNEXUS_*` | GitNexus only: those the runner unit sets |
+| `CODE_INTEL_CHILD_REQUIRE_WORKLOAD_SLICE`, `_CAP_BYTES`, `_SCOPE_UNIT`, `_RESERVE_BYTES`, `CODE_INTEL_FILE_CACHE_RESERVE_BYTES` | derived from the reservation and policy (any other `CODE_INTEL_CHILD_*` is dropped) |
+| `CBM_CACHE_DIR`, `CBM_RUNTIME_DIR`, `CBM_ALLOWED_ROOT` | the managed settings (Codebase only) |
+| `INVOCATION_ID` | the registered scope, at launch only |
+
+Everything else is dropped, including `TMPDIR`, `LANG`/`LC_*` and API keys. The
+resource policy (`CODE_INTEL_INDEX_*`, `CODE_INTEL_WORKLOAD_SLICE`,
+`CODE_INTEL_*_MEMORY_MAX`, `CODE_INTEL_SIBLING_RESERVE_BYTES`,
+`CODE_INTEL_FILE_CACHE_RESERVE_BYTES`, `CODE_INTEL_WATCHDOG_*`) and
+`CODE_INTEL_INDEX_PERSISTENCE` are read from the same runner-unit environment,
+and from one read of it per decision: a grant, a claim or an owner run reads it
+once, and acceptance takes one read per observation for the policy and inputs
+it compares (its deadline comes from a read taken when it starts), so a drop-in
+edited mid-request is never half applied.
+GitNexus selection resolves from `/`, the runner's working directory, not the
+caller's.
+To change any of them for typed runs, set it on the runner unit (a drop-in under
+`~/.config/systemd/user/genesis-code-intel.service.d/`, then
+`systemctl --user daemon-reload`), not in the calling shell. A grant issued
+before such a change refuses acceptance afterwards, as any other changed input
+does. The Codebase `inherit` route still takes its slice from the calling
+process's control group (#5507), and the calling process's `GENESIS_HOME` still
+selects which queue and lock files it uses; neither enters the native
+environment.
+
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
 startup ACK before entering the worker, then brackets its own identity, its live
@@ -1374,10 +1472,11 @@ The accepted pin remains GitNexus 1.6.12 and Node `^22.18.0 || >=24.11.0`.
 An implicit unknown npm prefix, several distinct installations, a wrapper or an
 unpackaged executable may refuse even when the standalone resolver could run it.
 Use the existing explicit `GITNEXUS_BIN` and `GITNEXUS_NODE_BIN` selections when
-needed; the typed adapter does not rewrite npm configuration or install tools.
+needed, set on the runner unit (see "Native environment and policy source"); the
+typed adapter does not rewrite npm configuration or install tools.
 
 The source identity binds Node's executable digest, the exact package/ESM-entry
-metadata and bytes, caller resolution directory, environment, resource policy
+metadata and bytes, resolution directory (`/`), environment, resource policy
 and exact invocation arguments: ordinary generated work uses `analyze`;
 an explicitly selected recovery uses `analyze --force --no-parse-cache`.
 The adapter compares those arguments with the retained execution origin before
@@ -1410,7 +1509,9 @@ first-tick timeout.
 Permission-denial fixtures first verify the specific denied role with effective
 IDs. If privilege defeats that premise, only that case skips with its role in
 the reason; ordinary refusal assertions and writable positive controls still
-run. The hot-journal positive case performs real SQLite recovery. Copy-source
+run. The restore tests use a real interrupted initialization, replay real hot
+and cold journals before capture, refuse damaged live journals unread, and
+confirm a bundle holding a hot journal is never certified. Copy-source
 configuration retains its mode-bit contract independently of effective execute
 access, so its positive case also runs when privilege permits execution.
 

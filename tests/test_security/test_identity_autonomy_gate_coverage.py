@@ -92,11 +92,10 @@ _LOADER_WRITE_METHODS = {
     "write_user_md",
     "write_user_knowledge_md",
     "_write_narrative_knowledge",
-    "_append_block",  # add_steering_rule appends to STEERING.local.md through it (#2862)
 }
 
 # Public writer entry points whose CALLERS must be classified.
-_IDENTITY_WRITER_NAMES = {"add_steering_rule", "write_user_knowledge_md", "write_user_md"}
+_IDENTITY_WRITER_NAMES = {"write_user_knowledge_md", "write_user_md"}
 
 # discovered caller "relpath::func" -> (disposition, emitter_ref | None, why)
 # emitter_ref: for 'gated-via', the enclosing function that carries the emit
