@@ -14,7 +14,12 @@ import pytest
 
 from genesis.autonomy.executor import worktree_mgr
 from genesis.autonomy.executor.engine import MAX_REVIEW_ITERATIONS, CCSessionExecutor
-from genesis.autonomy.executor.review import PreMortemResult, ReviewResult, VerifyResult
+from genesis.autonomy.executor.review import (
+    PreMortemResult,
+    ReviewResult,
+    TaskReviewer,
+    VerifyResult,
+)
 from genesis.autonomy.executor.types import (
     StepResult,
     TaskPhase,
@@ -1887,6 +1892,8 @@ async def test_capacity_review_feedback_blocks_and_resumes_completed_steps(
 
     capacity = '{"verdict":"pass","extra":' + ("[" * 20000) + "0" + ("]" * 20000) + "}"
     reviewer = TaskReviewer(router=AsyncMock())
+    reviewer.review_plan = AsyncMock(return_value=ReviewResult(passed=True))
+    reviewer.pre_mortem = AsyncMock(return_value=None)
     reviewer._llm_review = AsyncMock(side_effect=[capacity, capacity])
     reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
 
