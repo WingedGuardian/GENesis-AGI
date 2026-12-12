@@ -113,8 +113,18 @@ class TestParseNotes:
         assert notes == []
 
     def test_parse_invalid_json(self):
-        notes = _parse_notes("not json at all")
-        assert notes == []
+        with pytest.raises(ValueError):
+            _parse_notes("not json at all")
+
+    def test_a_reply_without_a_notes_list_is_an_error_not_an_empty_answer(self):
+        for reply in ('No notes to report.', '{"notes": null}', '{"notes": "none"}',
+                      '{"title": "t", "type": "bugfix"}', '"just a string"'):
+            with pytest.raises(ValueError):
+                _parse_notes(reply)
+
+    def test_a_note_with_null_lists_is_read(self):
+        notes = _parse_notes('{"notes": [{"title": "t", "files": null, "concepts": "x"}]}')
+        assert notes[0].files == [] and notes[0].concepts == []
 
     def test_parse_missing_title_skipped(self):
         response = '```json\n{"notes": [{"type": "bugfix"}]}\n```'
@@ -501,6 +511,7 @@ def sessions_root(tmp_path, monkeypatch):
     import genesis.memory.session_observer as mod
 
     monkeypatch.setattr(mod, "_sessions_dir", lambda: tmp_path)
+    monkeypatch.setattr(mod, "_FAILED_RUNS", {}, raising=False)
     return tmp_path
 
 
@@ -918,3 +929,101 @@ async def test_an_undecodable_stale_snapshot_does_not_stop_other_sessions(sessio
     assert result.observations_sent == 3  # sid-b went through
     assert b"\xff\xfe not utf-8\n" in bad.read_bytes()  # moved whole, not lost
     assert not stranded.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_plain_text_reply_keeps_the_batch(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    router = AsyncMock()
+    router.route_call.return_value = MagicMock(
+        success=True, error=None, content="No notes to report."
+    )
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    assert result.observations_sent == 0
+    assert _kept(f) == [_obs(i) for i in range(3)]
+
+
+@pytest.mark.asyncio
+async def test_two_failing_sessions_do_not_starve_a_healthy_one(sessions_root, monkeypatch):
+    import os
+
+    import genesis.memory.session_observer as mod
+
+    bad1 = _session_file(sessions_root, "sid-bad1", 2)
+    bad2 = _session_file(sessions_root, "sid-bad2", 2, start=50)
+    good = _session_file(sessions_root, "sid-good", 2, start=100)
+    os.utime(bad1, (1_000_000, 1_000_000))
+    os.utime(bad2, (1_000_001, 1_000_001))  # both older than the healthy session
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [bad1, bad2, good])
+
+    malformed = MagicMock(success=True, error=None, content=json.dumps({"notes": None}))
+    fine = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
+
+    async def route_call(*, call_site_id, messages):
+        return fine if "/f100.py" in messages[0]["content"] else malformed
+
+    router = AsyncMock()
+    router.route_call.side_effect = route_call
+
+    first = await process_pending_observations(store=AsyncMock(), router=router)
+    assert first.observations_sent == 0  # the two failures ended this run
+
+    second = await process_pending_observations(store=AsyncMock(), router=router)
+    assert second.observations_sent == 2  # the healthy session now goes first
+    assert not good.exists() and _kept(good) == []
+    assert len(_kept(bad1)) == 2 and len(_kept(bad2)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_folding_leaves_no_file_renamed(sessions_root, monkeypatch):
+    """Folding stranded files happens before any rename, so a cancel during
+    it leaves every session's hook file where the finder looks for it."""
+    import asyncio
+
+    import genesis.memory.session_observer as mod
+
+    first = _session_file(sessions_root, "sid-a", 2)
+    second = _session_file(sessions_root, "sid-b", 2, start=10)
+    second.with_name("tool_observations.jsonl.processing").write_text(_obs(5, "sid-b") + "\n")
+    find = mod._find_observation_files
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [first, second])
+    started = asyncio.Event()
+    real_to_thread = mod.asyncio.to_thread
+
+    async def to_thread(fn, *a, **k):
+        if fn is mod._fold_all_stranded:
+            started.set()
+            await asyncio.sleep(30)
+        return await real_to_thread(fn, *a, **k)
+
+    monkeypatch.setattr(mod.asyncio, "to_thread", to_thread)
+    task = asyncio.ensure_future(process_pending_observations(store=AsyncMock(), router=_router()))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert first.exists() and second.exists()
+    assert not first.with_name("tool_observations.jsonl.processing").exists()
+    assert set(find()) == {first, second}  # the production finder still sees both
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_is_not_an_observation_is_skipped_not_fatal(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 2)
+    good = f.read_text()
+    f.write_text("5\n[]\n" + json.dumps({"tool_name": "Read", "key_info": None, "ts": 0.5}) + "\n" + good)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert result.invalid_lines == 2
+    assert result.observations_sent == 3  # the null key_info line and the two good ones
+    assert _kept(f) == []

@@ -313,8 +313,11 @@ Easy-to-forget mechanisms:
   `scripts/hooks/session_observer_hook.py`, one file per session under
   `~/.genesis/sessions/<id>/`): each awareness tick sends sessions' observations,
   oldest session first and never mixing sessions in one model call, in batches of
-  15 up to 50 per tick within a 45 s budget (call site `21_session_observer`). A
-  batch counts as sent only when its model call succeeded; every unsent line goes
+  15 up to 50 per run within a 240 s budget (call site `21_session_observer`). A
+  batch counts as sent only when its model call succeeded and its reply is the
+  asked-for JSON (`{"notes": []}` is a valid empty answer); a session whose batch
+  failed goes after the others on later runs, so it cannot starve them, and a run
+  stops after two failed sessions (provider down). Every unsent line goes
   to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
   so the hook's 500 KB gate on its own file never counts it), and lines a hook
   appended after the snapshot are re-read under the hook's flock. Notes are
