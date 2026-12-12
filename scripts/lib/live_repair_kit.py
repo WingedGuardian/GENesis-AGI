@@ -398,7 +398,7 @@ def install(repo: str, home: str) -> int:
 
 
 def status(repo: str, home: str) -> dict:
-    out: dict = {"state": "missing", "kit_id": None, "commit": None, "differs": []}
+    out: dict = {"state": "missing", "kit_id": None, "commit": None, "head_commit": None, "differs": []}
     root = os.path.join(home, ".genesis", "lib")
     cur = os.path.join(root, "live-repair", "current")
     if not os.path.lexists(cur):
@@ -411,16 +411,21 @@ def status(repo: str, home: str) -> dict:
         return out  # dangling
     bad, manifest = _check(kit)
     if manifest is not None:
-        out.update(kit_id=manifest.get("kit_id"), commit=manifest.get("commit"))
+        out.update(
+            kit_id=manifest.get("kit_id"),
+            commit=manifest.get("commit"),
+            head_commit=None,
+        )
     if bad is not None:
         return {**out, "state": bad[0], "why": bad[1]}
     try:
-        _, _, names, files = _head(repo, branch=False)
+        head_commit, _, names, files = _head(repo, branch=False)
     except KitError as e:
         return {**out, "state": "stale", "why": str(e)}
     have = manifest["files"] if manifest else {}
     out["differs"] = sorted(n for n in {*names, *have} if have.get(n) != files.get(n))
     out["state"] = "stale" if out["differs"] else "ok"
+    out["head_commit"] = head_commit
     return out
 
 
