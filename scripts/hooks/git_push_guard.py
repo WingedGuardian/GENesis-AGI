@@ -154,6 +154,15 @@ except Exception as _helper_exc:  # noqa: BLE001 — a missing NEW helper must b
         pass
     os._exit(2)
 
+from scripts.lib.git_env import GIT_ENV_UNSET  # noqa: E402 — shared list; must not raise
+
+# Process-level scrub: when this script is run directly (not via .claude/hooks/genesis-hook),
+# remove git location variables that could point git at a different repository or index.
+# The hook launcher (.claude/hooks/genesis-hook) normally does this, but when run from a
+# shell ambient variables can affect git behaviour.
+for key in GIT_ENV_UNSET:
+    os.environ.pop(key, None)
+
 try:
     from native_approval import emit_native_ask  # noqa: E402
 except Exception as _approval_exc:  # noqa: BLE001 — missing new helper must block.

@@ -25,6 +25,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
+from scripts.lib.git_env import GIT_ENV_UNSET  # noqa: E402 — shared list; must not raise
+
+# Process-level scrub: when this script is run directly (not via .claude/hooks/genesis-hook),
+# remove git location variables that could point git at a different repository or index.
+# The hook launcher (.claude/hooks/genesis-hook) normally does this, but when run from a
+# shell ambient variables can affect git behaviour.
+for key in GIT_ENV_UNSET:
+    os.environ.pop(key, None)
+
 # The shared hook-input helper lives in scripts/hooks/; this script runs from
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hooks"))
