@@ -18,7 +18,7 @@ from tests.test_scripts.test_index_marker_execution import _reservation
 
 
 def setup(tmp_path, monkeypatch, profile):
-    root, source, snapshot = case(tmp_path, monkeypatch, profile)
+    root, source, snapshot = case(tmp_path, monkeypatch, profile, proc_view_seam=True)
     modules = snapshot.assemble()
     queue = modules["queue"]
     queue._prepare()
