@@ -116,7 +116,16 @@ async def get_active_foreground(
 #: How a session ENDED. ``unreported`` = it exited cleanly and nothing said
 #: whether it did its job; ``parked`` = stopped for a rate limit, resumed later.
 OUTCOMES = frozenset(
-    {"finished", "blocked", "failed", "partial", "unreported", "expired", "parked"}
+    {
+        "finished",
+        "blocked",
+        "failed",
+        "partial",
+        "unreported",
+        "expired",
+        "parked",
+        "refused",
+    }
 )
 #: The outcome a terminal status implies when the writer judged nothing, so a
 #: terminal row can never be left unjudged by a writer that forgot the field.
@@ -364,8 +373,9 @@ async def query_active(db: aiosqlite.Connection) -> list[dict]:
 
 #: Outcomes that mean a background session STOPPED without doing its job.
 #: ``parked`` resumes on its own and ``unreported`` is a clean exit with no
-#: verdict, so neither is a stop.
-STOP_OUTCOMES = ("failed", "partial", "blocked", "expired")
+#: verdict, so neither is a stop. ``refused`` is one: the model declined the
+#: ask and its refusal text is not a deliverable.
+STOP_OUTCOMES = ("failed", "partial", "blocked", "expired", "refused")
 
 
 async def list_unpaged_stops(

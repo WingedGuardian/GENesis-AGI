@@ -128,6 +128,67 @@ def _result_error_texts(payload: dict) -> list[str]:
     return texts
 
 
+def _clean_stop_reason(value: object) -> str | None:
+    """One provider stop reason, or None: only a short non-empty string counts.
+
+    The values are a closed provider vocabulary ("end_turn", "refusal", ...);
+    anything else (a null fragment, a number, a swallowed dict) is no
+    observation, and a pathological string is cut rather than carried whole
+    into session rows and reports.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()[:64]
+    return cleaned or None
+
+
+def _event_stop_reason(event_raw: dict) -> str | None:
+    """The stop reason one wire event asserts, across the shapes that carry one.
+
+    A CLI assistant line nests it under ``message``; an Anthropic-style
+    ``message_delta`` nests it under ``delta``; a result event may carry it at
+    the top level. A synthetic assistant line (CC's own usage-limit notice,
+    ``message.model == "<synthetic>"``) is not the model's answer, so its
+    stop reason never counts as the session's.
+    """
+    etype = event_raw.get("type")
+    if etype == "assistant":
+        message = event_raw.get("message")
+        if not isinstance(message, dict) or message.get("model") == "<synthetic>":
+            return None
+        if event_raw.get("isApiErrorMessage") is True:
+            return None
+        return _clean_stop_reason(message.get("stop_reason"))
+    if etype == "message_delta":
+        delta = event_raw.get("delta")
+        return _clean_stop_reason(delta.get("stop_reason")) if isinstance(delta, dict) else None
+    if etype == "result":
+        return _clean_stop_reason(event_raw.get("stop_reason"))
+    return None
+
+
+def _observed_stop_reason(stdout_text: str) -> str | None:
+    """The last stop reason in a captured stdout, for the non-streaming path.
+
+    Scans physical lines newest-first (the same LF framing
+    ``_cli_result_payload`` uses, so a separator inside a JSON string cannot
+    forge a record) and stops at the first event that asserts one. A plain
+    text result asserts none and reads as no observation.
+    """
+    for line in reversed(stdout_text.split("\n")):
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            reason = _event_stop_reason(data)
+            if reason is not None:
+                return reason
+    return None
+
+
 def _int_or_none(value: object) -> int | None:
     """An int from a JSON field: a real int, or a string of digits. Never a bool."""
     if isinstance(value, bool):
@@ -3762,6 +3823,10 @@ class CCInvoker:
         collected_text: list[str] = []
         event_types: list[str] = []
         tools_seen: list[str] = []
+        # Last provider stop reason observed on the wire (see CCOutput). A
+        # streamed message's fragments carry null until the last one, so only
+        # a non-empty value replaces what an earlier turn asserted.
+        last_stop_reason: str | None = None
         rate_limit_raw: dict | None = None
         timed_out = False
         terminated_after_result = False
@@ -3887,6 +3952,9 @@ class CCInvoker:
 
                     etype = event_raw.get("type", "?")
                     event_types.append(etype)
+                    observed_stop = _event_stop_reason(event_raw)
+                    if observed_stop is not None:
+                        last_stop_reason = observed_stop
                     if etype == "rate_limit_event":
                         # Retain the raw payload (otherwise discarded) so the
                         # durability layer can parse a reset time off it.
@@ -4168,6 +4236,10 @@ class CCInvoker:
             output = replace(
                 output,
                 tools_used=None if oversized_dropped else tuple(tools_seen),
+                # The last assistant stop reason on the wire outranks one the
+                # result line asserted; with neither, output.stop_reason
+                # (from the result) already stands.
+                stop_reason=last_stop_reason or output.stop_reason,
             )
             # When CC uses extended thinking, the result field can be empty
             # but the actual response was emitted as text events during streaming
@@ -4313,6 +4385,7 @@ class CCInvoker:
             bg_truncated=bg_truncated,
             tools_used=tuple(tools_seen),
             stream_lines_dropped=oversized_dropped,
+            stop_reason=last_stop_reason,
         )
         if bg_truncated:
             await _emit_bg_truncation_event(output.session_id)
@@ -4406,6 +4479,7 @@ class CCInvoker:
             model_requested=str(inv.model),
             downgraded=downgraded,
             via_proxy=bool(inv.anthropic_base_url),
+            stop_reason=_clean_stop_reason(result_data.get("stop_reason")),
         )
 
     def _parse_output(self, raw: str, inv: CCInvocation, elapsed_ms: int) -> CCOutput:
@@ -4429,7 +4503,14 @@ class CCInvoker:
         result_data = _cli_result_payload(raw)
 
         if result_data is not None:
-            return self._parse_result_dict(result_data, inv, elapsed_ms)
+            output = self._parse_result_dict(result_data, inv, elapsed_ms)
+            if output.stop_reason is None:
+                # The result line itself need not carry one; an assistant line
+                # in the same capture may. Last observed wins (see CCOutput).
+                observed = _observed_stop_reason(raw)
+                if observed is not None:
+                    output = replace(output, stop_reason=observed)
+            return output
 
         # Fallback: no structured output found, treat as plain text.
         # This likely means CC's output schema changed — log for diagnosis.
@@ -4451,4 +4532,5 @@ class CCInvoker:
             exit_code=0,
             model_requested=str(inv.model),
             via_proxy=bool(inv.anthropic_base_url),
+            stop_reason=_observed_stop_reason(raw),
         )
