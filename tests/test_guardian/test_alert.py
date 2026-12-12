@@ -395,6 +395,46 @@ class TestTelegramKeywordGate:
             kw = channel._poll_for_keyword_sync(100, frozenset({"APPROVE", "DENY"}))
         assert kw == "APPROVE"
 
+    def test_poll_accepts_a_reply_to_an_earlier_gate_id_of_the_same_episode(
+        self,
+        channel: TelegramAlertChannel,
+    ) -> None:
+        """#5348: a later run waits on several ids (its own prompt and an
+        earlier run's still-open one); a reply to the earlier id counts."""
+        updates = {
+            "ok": True,
+            "result": [
+                {"update_id": 7, "message": {"text": "approve", "chat": {"id": 12345}, "reply_to_message": {"message_id": 42}}},
+            ],
+        }
+        with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
+            kw = channel._poll_for_keyword_sync((42, 100), frozenset({"APPROVE", "DENY"}))
+        assert kw == "APPROVE"
+
+    def test_poll_reports_a_stale_reply_once_not_on_every_replay(
+        self,
+        channel: TelegramAlertChannel,
+    ) -> None:
+        """#5348: a keyword reply to a stale (closed/superseded) prompt is
+        STALE_SENTINEL once; with no offset the same update replays on the
+        next poll and must not be reported (or answered) again."""
+        from genesis.guardian.alert.telegram import STALE_SENTINEL
+
+        updates = {
+            "ok": True,
+            "result": [
+                {"update_id": 9, "message": {"text": "APPROVE", "chat": {"id": 12345}, "reply_to_message": {"message_id": 55}}},
+            ],
+        }
+        with patch.object(urllib.request, "urlopen", return_value=_urlopen_returning(updates)):
+            first = channel._poll_for_keyword_sync(
+                100, frozenset({"APPROVE", "DENY"}), stale_message_ids=(55,),
+            )
+            second = channel._poll_for_keyword_sync(
+                100, frozenset({"APPROVE", "DENY"}), stale_message_ids=(55,),
+            )
+        assert first == STALE_SENTINEL and second is None
+
     def test_poll_ignores_reply_to_other_message(
         self,
         channel: TelegramAlertChannel,
@@ -489,7 +529,8 @@ class TestTelegramGateButtons:
     def channel(self) -> TelegramAlertChannel:
         return TelegramAlertChannel(bot_token="test-token", chat_id="12345", thread_id="67890")
 
-    def _poll(self, channel, updates, keywords=frozenset({"APPROVE", "DENY"})):
+    def _poll(self, channel, updates, keywords=frozenset({"APPROVE", "DENY"}),
+              gate_message_id=100, stale_message_ids=()):
         calls: list[tuple[str, dict]] = []
 
         def _fake(req, timeout=None):
@@ -503,7 +544,9 @@ class TestTelegramGateButtons:
             patch.object(urllib.request, "urlopen", side_effect=_fake),
             patch("genesis.guardian.alert.telegram.threading.Thread", _InlineThread),
         ):
-            kw = channel._poll_for_keyword_sync(100, keywords)
+            kw = channel._poll_for_keyword_sync(
+                gate_message_id, keywords, stale_message_ids=stale_message_ids,
+            )
         return kw, calls
 
     @pytest.mark.parametrize("word", ["APPROVE", "DENY"])
@@ -526,6 +569,24 @@ class TestTelegramGateButtons:
         kw, calls = self._poll(channel, [update])
         assert kw is None
         assert [m for m, _ in calls] == ["getUpdates"]
+
+    def test_a_tap_on_an_earlier_gate_id_answers_and_a_stale_tap_says_so(
+        self, channel,
+    ) -> None:
+        """#5348: a tap counts on any waited-on id of the episode; a tap on a
+        stale prompt is answered 'No longer active', never as the answer."""
+        from genesis.guardian.alert.telegram import STALE_SENTINEL
+
+        kw, _calls = self._poll(channel, [_tap(42, "guardian:APPROVE")], gate_message_id=(42, 100))
+        assert kw == "APPROVE"
+        kw, calls = self._poll(
+            channel, [_tap(55, "guardian:APPROVE")], stale_message_ids=(55,),
+        )
+        assert kw == STALE_SENTINEL
+        assert (
+            "answerCallbackQuery",
+            {"callback_query_id": "q1", "text": "No longer active"},
+        ) in calls
 
     def test_a_typed_reply_still_answers_the_gate(self, channel) -> None:
         reply = {"update_id": 8, "message": {

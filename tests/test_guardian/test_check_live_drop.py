@@ -1356,6 +1356,26 @@ async def test_the_frozen_gate_waits_quietly_until_due():
     dispatcher.send.assert_not_awaited()
 
 
+async def test_a_frozen_prompt_a_killed_run_left_open_is_waited_on_again():
+    """#5348: the frozen gate a killed run was waiting on (its id persisted,
+    its last alert only minutes old, so no 2 h re-alert is due) is due at
+    once: this tick waits on that same message and sends no new prompt, so a
+    reply to the earlier message is honoured."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)  # the gate went out minutes ago, not 2 h
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate("frozen-lock gate", 42)
+    channel = _frozen_channel("DENY")
+    channel.send_gate = AsyncMock(return_value=7)  # its own mock, must stay unused
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.send_gate.assert_not_awaited()  # no new prompt
+    assert channel.poll_for_keyword.await_args_list[0].args[0] == (42,)
+    channel.close_gate.assert_awaited_once_with(42)  # buttons off once denied
+    texts = [c.args[0] for c in channel.send_text.await_args_list]
+    assert any("still open" in t for t in texts)  # told it is waited on
+    assert sm.state.waiting_on_update_lock is True and sm.state.open_gates == {}
+
+
 async def test_frozen_approve_restarts_while_the_lock_is_still_unreadable():
     config = _armed()
     sm = _waiting_sm(config, 2.5)

@@ -274,6 +274,41 @@ class TestStatePersistence:
         assert data["current_state"] == "signal_dropped"
         assert data["consecutive_failures"] == 1
 
+    def test_open_gates_round_trip_and_stale_lifecycle(
+        self, sm: ConfirmationStateMachine,
+    ) -> None:
+        """#5348: a gate prompt recorded before its wait survives a reload (a
+        killed run's next run re-attaches to it); finishing/retiring it
+        remembers it as stale, and concluding the flow (clear_down_alert_sent)
+        forgets both. The auto-reset's _reset_to_healthy must NOT forget an
+        open prompt: it is the same outage."""
+        sm.record_open_gate("Gate 1 (investigate)", 42)
+        sm.record_open_gate("Gate 2 (action)", 55)
+        again = StateData.from_dict(json.loads(json.dumps(sm.state.to_dict())))
+        assert again.open_gates == {"Gate 1 (investigate)": 42, "Gate 2 (action)": 55}
+        assert again.stale_gate_ids == []
+
+        sm.finish_open_gate("Gate 2 (action)", 55)
+        assert sm.retire_open_gate("Gate 1 (investigate)") == 42
+        assert sm.open_gate("Gate 1 (investigate)") is None
+        assert sm.stale_gate_ids(excluding=(42,)) == (55,)
+        again = StateData.from_dict(json.loads(json.dumps(sm.state.to_dict())))
+        assert again.stale_gate_ids == [55, 42]
+
+        sm.record_open_gate("Gate 1 (investigate)", 42)  # re-opened: not stale
+        assert sm.state.stale_gate_ids == [55]
+        sm.clear_down_alert_sent()
+        assert sm.state.open_gates == {} and sm.state.stale_gate_ids == []
+
+    def test_a_corrupt_open_gates_record_reads_as_empty(self) -> None:
+        """A hand-edited or older state file must not resurrect bogus prompts."""
+        bad = StateData.from_dict({
+            "open_gates": {"Gate 1 (investigate)": "42", "": 7, 9: 10, "x": True},
+            "stale_gate_ids": "42",
+        })
+        assert bad.open_gates == {} and bad.stale_gate_ids == []
+        assert StateData.from_dict({}).open_gates == {}
+
     def test_load_restores_state(self, config: GuardianConfig, state_dir: Path) -> None:
         state_file = state_dir / "state.json"
         state_file.write_text(json.dumps({

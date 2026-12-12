@@ -13,6 +13,7 @@ import logging
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -71,6 +72,18 @@ def _cut(text: str, limit: int) -> str:
         kept.append(ch)
     return "".join(kept) + " … (cut)"
 
+def _gate_id_set(value: int | Iterable[int] | None) -> frozenset[int]:
+    """Gate message ids to match: one id, several (a later run re-attached to
+    an earlier run's still-open prompt waits on both), or none."""
+    if value is None:
+        return frozenset()
+    if isinstance(value, int) and not isinstance(value, bool):
+        return frozenset({value})
+    return frozenset(
+        v for v in value if isinstance(v, int) and not isinstance(v, bool)
+    )
+
+
 def _is_numeric_id(value: str) -> bool:
     """A Telegram chat or thread id in its numeric form (``-100…`` or digits)."""
     value = str(value)
@@ -84,6 +97,13 @@ def _is_numeric_id(value: str) -> bool:
 # uses this to alert "cannot confirm Genesis is down" rather than treating it
 # as "no reply yet".
 CONFLICT_SENTINEL = "__CONFLICT__"
+
+# Sentinel returned by _poll_for_keyword_sync when the owner answers a gate
+# prompt that is no longer the gate being waited on (superseded or closed,
+# #5348): the caller says so and keeps waiting, instead of the reply being
+# silently ignored. Reported once per Telegram update on this channel
+# instance (with no offset, the same update is replayed on every poll).
+STALE_SENTINEL = "__STALE__"
 
 # Inline buttons on an approval gate. A tap arrives as a callback_query whose
 # data is this prefix plus the keyword the callers already branch on. A tap the
@@ -118,6 +138,9 @@ class TelegramAlertChannel(AlertChannel):
         # (alert/sent_log.py). None = not recorded (e.g. a container-side use).
         self._sent_log_path = sent_log_path
         self._sent_log_skip_warned = False
+        # Update ids already reported as stale answers (#5348), so one replayed
+        # stale reply is answered once, not on every poll of a long wait.
+        self._stale_seen: set[int] = set()
         # A tap counts only from the configured chat (message ids are per
         # chat). Decided once here so the poll never parses the config: a
         # numeric id compares as int, an @name with the chat's username.
@@ -234,13 +257,15 @@ class TelegramAlertChannel(AlertChannel):
         username = chat.get("username")
         return isinstance(username, str) and username.lower() == self._chat_username
 
-    def _gate_tap(self, update: dict, gate_message_id: int, keywords: frozenset[str]):
-        """(keyword, callback id) for a tap on the gate's own button, else None."""
+    def _gate_tap(
+        self, update: dict, gate_message_ids: frozenset[int], keywords: frozenset[str]
+    ):
+        """(keyword, callback id) for a tap on a waited-on gate's button, else None."""
         query = update.get("callback_query")
         if not isinstance(query, dict):
             return None
         message = query.get("message")
-        if not isinstance(message, dict) or message.get("message_id") != gate_message_id:
+        if not isinstance(message, dict) or message.get("message_id") not in gate_message_ids:
             return None
         if not self._chat_matches(message.get("chat")):
             return None
@@ -254,19 +279,22 @@ class TelegramAlertChannel(AlertChannel):
 
     async def poll_for_keyword(
         self,
-        gate_message_id: int,
+        gate_message_id: int | Iterable[int],
         keywords: frozenset[str],
         timeout_s: int = 25,
+        stale_message_ids: int | Iterable[int] = (),
     ) -> str | None:
         """Async wrapper over _poll_for_keyword_sync (mirrors `send`).
 
         Returns the matched keyword (uppercased), CONFLICT_SENTINEL on a 409
-        getUpdates conflict, or None if no matching reply arrived in this
-        long-poll window.
+        getUpdates conflict, STALE_SENTINEL for a first answer to a stale
+        (closed/superseded) prompt in ``stale_message_ids``, or None if no
+        matching reply arrived in this long-poll window.
         """
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None, self._poll_for_keyword_sync, gate_message_id, keywords, timeout_s,
+            stale_message_ids,
         )
 
     async def test_connectivity(self) -> bool:
@@ -371,11 +399,36 @@ class TelegramAlertChannel(AlertChannel):
             logger.error("Telegram sendMessage failed: %s", exc, exc_info=True)
             return None
 
+    def _answer_tap(self, query_id: object, text: str = "Received") -> None:
+        """Answer a tap on a separate thread (see the poll's tap path): the
+        acknowledgement is cosmetic and must never delay or lose a keyword."""
+        if query_id:
+            threading.Thread(
+                target=self._api_call,
+                args=("answerCallbackQuery",
+                      {"callback_query_id": query_id, "text": text}),
+                daemon=True,
+            ).start()
+
+    def _first_stale(self, update: dict) -> bool:
+        """True once per update id for a stale answer (#5348). An update
+        without an integer id cannot be deduped and is reported each poll."""
+        update_id = update.get("update_id")
+        if not isinstance(update_id, int) or isinstance(update_id, bool):
+            return True
+        if update_id in self._stale_seen:
+            return False
+        if len(self._stale_seen) >= 1000:  # bound a very long wait's memory
+            self._stale_seen.clear()
+        self._stale_seen.add(update_id)
+        return True
+
     def _poll_for_keyword_sync(
         self,
-        gate_message_id: int,
+        gate_message_id: int | Iterable[int],
         keywords: frozenset[str],
         timeout_s: int = 25,
+        stale_message_ids: int | Iterable[int] = (),
     ) -> str | None:
         """Long-poll getUpdates for a button tap on, or a keyword REPLY to, the gate message.
 
@@ -407,11 +460,16 @@ class TelegramAlertChannel(AlertChannel):
         poll, so a lost keyword would leave the gate unanswerable).
 
         Returns:
-            - the matched keyword (uppercased) if a tap or reply matches,
+            - the matched keyword (uppercased) if a tap or reply matches one
+              of the gate ids (one id, or several when a later run waits on an
+              earlier run's still-open prompt as well as its own, #5348),
+            - STALE_SENTINEL for the first tap/reply to a stale gate id,
             - CONFLICT_SENTINEL on HTTP 409 (main bot is long-polling the same
               token — proof it's alive),
             - None if no matching reply arrived in this window (caller loops).
         """
+        gate_ids = _gate_id_set(gate_message_id)
+        stale_ids = _gate_id_set(stale_message_ids) - gate_ids
         url = f"{self._api_base}/getUpdates"
         payload: dict[str, Any] = {
             "timeout": timeout_s,
@@ -441,20 +499,20 @@ class TelegramAlertChannel(AlertChannel):
             for update in result.get("result", []):
                 if not isinstance(update, dict):
                     continue
-                tap = self._gate_tap(update, gate_message_id, keywords)
+                tap = self._gate_tap(update, gate_ids, keywords)
                 if tap is not None:
                     keyword, query_id = tap
-                    if query_id:
-                        # Off the answer path: the acknowledgement is cosmetic
-                        # and can take up to the socket timeout, which must
-                        # never turn a tap made before a deadline into a late one.
-                        threading.Thread(
-                            target=self._api_call,
-                            args=("answerCallbackQuery",
-                                  {"callback_query_id": query_id, "text": "Received"}),
-                            daemon=True,
-                        ).start()
+                    # Off the answer path: the acknowledgement is cosmetic
+                    # and can take up to the socket timeout, which must
+                    # never turn a tap made before a deadline into a late one.
+                    self._answer_tap(query_id)
                     return keyword
+                stale_tap = self._gate_tap(update, stale_ids, keywords) if stale_ids else None
+                if stale_tap is not None:
+                    if self._first_stale(update):
+                        self._answer_tap(stale_tap[1], "No longer active")
+                        return STALE_SENTINEL
+                    continue
                 message = update.get("message")
                 if not isinstance(message, dict):
                     continue
@@ -464,14 +522,17 @@ class TelegramAlertChannel(AlertChannel):
                 reply_to = message.get("reply_to_message")
                 if not isinstance(reply_to, dict):
                     continue
-                if reply_to.get("message_id") != gate_message_id:
-                    continue
                 text = message.get("text")
                 if not isinstance(text, str):
                     continue
                 candidate = text.strip().upper()
-                if candidate in keywords:
+                if candidate not in keywords:
+                    continue
+                replied_to = reply_to.get("message_id")
+                if replied_to in gate_ids:
                     return candidate
+                if replied_to in stale_ids and self._first_stale(update):
+                    return STALE_SENTINEL
             return None
         except urllib.error.HTTPError as exc:
             if exc.code == 409:
