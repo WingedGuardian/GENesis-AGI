@@ -66,6 +66,17 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The scheduled extraction runner projects marked peer voice admissions into
+episodic memory. Each admitted receipt supplies one bounded input and a stable
+memory ID. A private SQLite transaction commits the keyword record, its
+server-authored peer attribution, the pending embedding, and receipt completion.
+The existing embedding worker mirrors it to Qdrant. Recall uses SQLite peer
+attribution and preserves `external_untrusted` treatment. The ordinary
+transcript harvester continues to exclude peer transcripts. Relayed observations
+retain their individual attribution outside dream synthesis and ordinary
+content-based deduplication. See the
+[peer conversation reference](../reference/agent-conversations.md).
+
 The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
 One worker thread per process opens the disk cache on first use and owns one
 connection per cache directory. It also handles reads, writes, eviction, and
@@ -2520,7 +2531,10 @@ the shared banner is not an assertion about all concurrent sessions.
   OOM observations survive the handoff; either hierarchical or local sampled
   kills refuse startup. The existing private output carries framed control
   data, with provider output routed to logging. Watchdog/CPU/IO policy binds
-  the same source identity. The private initial-owner endpoint takes the
+  the same source identity. On Incus, the timer gates on container cgroup PSI
+  and the scoped watchdog uses local I/O and memory stalls with a verified CPU
+  quota and spare core. Unproved bounds retain the local CPU stall check.
+  The private initial-owner endpoint takes the
   canonical locks, reserves its actual self once, owns scoped reporter and
   monitor children, and sends ACK only after fresh child checks. Its sole
   private cancellation-pipe writer retires the monitor through EOF. Required
