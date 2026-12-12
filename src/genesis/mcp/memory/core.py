@@ -310,6 +310,12 @@ async def memory_recall(
                     exc_info=True,
                 )
 
+    # Hard-gate: when time_range is specified, filter results to only include
+    # memories that fall within the range. This prevents off-window high-score
+    # memories from outranking the correct in-window result (issue #4047).
+    if time_range and event_boost_ids:
+        results = [r for r in results if r.memory_id in event_boost_ids]
+
     # KB noise control: when searching both collections, apply a score floor
     # to knowledge_base results to suppress low-relevance bulk intelligence.
     # Episodic results are unfiltered. The floor is RELATIVE to the strongest
