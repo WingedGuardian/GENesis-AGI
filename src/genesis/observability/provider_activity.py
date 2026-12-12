@@ -215,14 +215,24 @@ class ProviderActivityTracker:
             return self._provider_summary(provider)
         return [self._provider_summary(p) for p in sorted(self._calls)]
 
-    async def summary_with_db_fallback(self, *, db_window_hours: int = 24) -> list[dict]:
-        """Return summary, falling back to DB query if in-memory is empty."""
-        mem = self.summary()
-        if mem:
-            return mem
+    async def summary_with_db_fallback(self, *, db_window_hours: int | None = None) -> list[dict]:
+        """Return summary, merging in-memory and DB data.
+
+        Merges the in-memory rolling-window counter with DB-persisted activity,
+        avoiding double counting.  Uses the tracker's window when ``db_window_hours``
+        is not supplied so the RAM and DB paths share the same visibility period.
+        """
+        mem = self.summary()  # list of dicts, one per provider in RAM
+
         if not self._db:
-            return []
-        # In-memory empty — query DB directly using a wider visibility window.
+            return mem
+
+        # Use the tracker's window when db_window_hours is not supplied,
+        # so the RAM and DB paths share the same visibility period.
+        if db_window_hours is None:
+            db_window_hours = self._window // 3600  # seconds -> hours
+
+        # Query DB directly using the agreed visibility window.
         try:
             cutoff = (datetime.now(UTC) - timedelta(hours=db_window_hours)).isoformat()
             cursor = await self._db.execute(
@@ -234,25 +244,33 @@ class ProviderActivityTracker:
                 "GROUP BY provider ORDER BY provider",
                 (cutoff,),
             )
-            rows = await cursor.fetchall()
-            result = []
-            for row in rows:
-                prov, calls, errors, avg_lat, cache_hits = row
+            db_rows = await cursor.fetchall()
+        except Exception:
+            logger.debug("activity_log DB fallback query failed", exc_info=True)
+            return mem
+
+        # Index RAM data by provider so we can merge without double counting.
+        mem_by_provider: dict[str, dict] = {r["provider"]: r for r in mem}
+        result: list[dict] = list(mem_by_provider.values())
+        ram_provider_set = set(mem_by_provider.keys())
+
+        # Add DB-only providers (not already in RAM).
+        for row in db_rows:
+            prov, calls, errors, avg_lat, cache_hits = row
+            if prov not in ram_provider_set:
                 result.append({
                     "provider": prov,
                     "calls": calls,
                     "errors": errors,
                     "error_rate": round(errors / calls, 4) if calls else 0.0,
                     "avg_latency_ms": round(avg_lat or 0, 2),
-                    "p95_latency_ms": 0.0,  # can't compute p95 from aggregate
+                    "p95_latency_ms": 0.0,
                     "cache_hits": cache_hits or 0,
                     "cache_hit_rate": round((cache_hits or 0) / calls, 4) if calls else 0.0,
                     "window_hours": db_window_hours,
                 })
-            return result
-        except Exception:
-            logger.debug("activity_log DB fallback query failed", exc_info=True)
-            return []
+
+        return result
 
     def _provider_summary(self, provider: str) -> dict:
         self._evict(provider)
