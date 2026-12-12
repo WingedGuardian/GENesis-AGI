@@ -1010,11 +1010,40 @@ async def run_extraction_cycle(
                         db, cc_session_id, max_procedures_per_session, shadow=shadow,
                     )
                     if cap_left == 0:
-                        logger.info(
-                            "Procedure builder skipped for %s: %d lessons already "
-                            "built from it in the last 24h",
-                            session_id, max_procedures_per_session,
+                        # Distinguish temporary reservation contention from a
+                        # genuinely exhausted cap: if another worker currently
+                        # holds a reservation for this session, enqueue a live
+                        # rebuild (the cap will be released when that builder
+                        # finishes). If the cap is truly spent, the rebuild will
+                        # simply find no room and complete quickly, but at least
+                        # the newer transcript content will be reconsidered.
+                        from genesis.db.crud import cc_sessions as sessions_crud
+
+                        reservation_row = await db.execute(
+                            "SELECT token FROM lesson_cap_reservations"
+                            " WHERE cc_session_id = ?"
+                            " AND datetime(expires_at) > datetime(?)",
+                            (cc_session_id, datetime.now(UTC).isoformat()),
                         )
+                        has_active_reservation = (
+                            await reservation_row.fetchone()
+                        ) is not None
+                        if has_active_reservation:
+                            # Temporary contention: another worker holds the slot;
+                            # enqueue a live rebuild so the session is reconsidered
+                            # when the reservation is released.
+                            await _enqueue_procedure_rebuild(
+                                db, session_id, cc_session_id,
+                                trigger="candidates" if session_candidates else "score",
+                            )
+                        else:
+                            # Genuinely exhausted cap: log and skip (no rebuild needed).
+                            logger.info(
+                                "Procedure builder skipped for %s: %d lessons already "
+                                "built from it in the last 24h; cap genuinely exhausted",
+                                session_id, max_procedures_per_session,
+                            )
+                        cap_left = 0  # ensure builder is not run below
                 if cap_left:
                     try:
                         from genesis.learning.procedural.judge import (
