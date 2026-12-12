@@ -33,6 +33,7 @@ import re
 from collections.abc import Awaitable, Callable
 
 from genesis.env import repo_root
+from genesis.session_awareness.repo_pulse import STALE_PR_LABEL, STALE_PR_MARKER_LOGIN
 
 Runner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -301,6 +302,14 @@ async def list_open_prs(
     stale set (the ``≥N`` count floor stays honest when >``limit`` PRs are stale).
     Unlike merged enumeration (GitHub search cannot sort by mergedAt asc), open
     PRs sort by ``updatedAt`` fine — verified live against gh 2.x.
+
+    One exception to "omitted means newer": the repository's inactive-PR workflow
+    labels a PR ``STALE_PR_LABEL``, and that marking moves the PR's ``updatedAt``,
+    so the stalest-first window can omit a PR that is still idle. A second listing
+    (``_list_stale_marked_prs``) fetches every open PR carrying the label, with the
+    time the workflow applied it as ``staleMarkedAt``; its rows replace the first
+    listing's for the same PR. ``limit_hit`` is True when either listing was
+    incomplete, and either listing failing is an error for the whole lane.
     """
     run = runner or _default_runner
     if repo is None:
@@ -333,7 +342,89 @@ async def list_open_prs(
     if not isinstance(raw, list):
         return {"error": "open pr list returned a non-list payload"}
     prs = [pr for pr in raw if isinstance(pr, dict) and isinstance(pr.get("number"), int)]
-    return {"repo": repo, "prs": prs, "limit_hit": len(raw) >= limit}
+    marked = await _list_stale_marked_prs(repo, run)
+    if "error" in marked:
+        return {"error": f"stale-marked listing: {marked['error']}"}
+    by_number = {pr["number"]: pr for pr in prs}
+    by_number.update({pr["number"]: pr for pr in marked["prs"]})
+    return {
+        "repo": repo,
+        "prs": list(by_number.values()),
+        "limit_hit": len(raw) >= limit or marked["limit_hit"],
+    }
+
+
+# Open PRs carrying the inactive-PR label, each with the time the workflow applied
+# it. The label name is a constant, never caller input. One page of 100: a repo
+# with more marked PRs than that reports limit_hit. ``last: 50`` label events per
+# PR: a PR with more than 50 later label events loses its marking time and is aged
+# by updatedAt alone, which under-reads rather than over-reads.
+_STALE_MARKED_QUERY = (
+    """query($owner:String!, $name:String!) {
+  repository(owner:$owner, name:$name) {
+    pullRequests(states:OPEN, labels:["""
+    + json.dumps(STALE_PR_LABEL)
+    + """], first:100) {
+      pageInfo { hasNextPage }
+      nodes {
+        number title url isDraft mergeable updatedAt createdAt
+        author { login __typename }
+        timelineItems(itemTypes:[LABELED_EVENT], last:50) {
+          nodes { ... on LabeledEvent { createdAt label { name } actor { login } } }
+        }
+      }
+    }
+  }
+}"""
+)
+
+
+async def _list_stale_marked_prs(repo: str, run: Runner) -> dict:
+    """``{"prs", "limit_hit"}`` in ``gh pr list`` row shape plus ``staleMarkedAt``
+    (the latest time ``STALE_PR_MARKER_LOGIN`` applied the label, or None when a
+    person or another app applied it), or ``{"error"}``."""
+    data, error = await _queue_graphql(repo, _STALE_MARKED_QUERY, {}, run)
+    if error:
+        return {"error": error}
+    repository = data.get("repository")
+    connection = repository.get("pullRequests") if isinstance(repository, dict) else None
+    nodes = connection.get("nodes") if isinstance(connection, dict) else None
+    page = connection.get("pageInfo") if isinstance(connection, dict) else None
+    if not isinstance(nodes, list) or not isinstance(page, dict):
+        return {"error": "malformed pullRequests connection"}
+    prs = []
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("number"), int):
+            continue
+        author = node.get("author") if isinstance(node.get("author"), dict) else {}
+        timeline = node.get("timelineItems")
+        events = timeline.get("nodes") if isinstance(timeline, dict) else None
+        marked_at = None
+        for event in events if isinstance(events, list) else []:
+            if not isinstance(event, dict):
+                continue
+            label_obj, actor_obj = event.get("label"), event.get("actor")
+            label = label_obj.get("name") if isinstance(label_obj, dict) else None
+            actor = actor_obj.get("login") if isinstance(actor_obj, dict) else None
+            if label == STALE_PR_LABEL and actor == STALE_PR_MARKER_LOGIN:
+                marked_at = event.get("createdAt")
+        prs.append(
+            {
+                "number": node["number"],
+                "title": node.get("title"),
+                "url": node.get("url"),
+                "isDraft": node.get("isDraft"),
+                "mergeable": node.get("mergeable"),
+                "updatedAt": node.get("updatedAt"),
+                "createdAt": node.get("createdAt"),
+                "author": {
+                    "login": author.get("login"),
+                    "is_bot": author.get("__typename") == "Bot",
+                },
+                "staleMarkedAt": marked_at,
+            }
+        )
+    return {"prs": prs, "limit_hit": bool(page.get("hasNextPage"))}
 
 
 _QUEUE_PR_QUERY = """query($owner:String!, $name:String!, $after:String) {
