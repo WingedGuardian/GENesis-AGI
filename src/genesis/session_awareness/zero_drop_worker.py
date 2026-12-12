@@ -206,6 +206,13 @@ _LAST_RUN_SHAPE: dict[str, type | tuple[type, ...]] = {
     "frozen_classes": list,
     "alert": str,
     "blind_alert": str,
+    # #4017: how long each degraded key has persisted, and where the capped
+    # probe loops stopped, so the next sweep resumes instead of re-starving
+    # the same tail. Nested shapes are validated at their use sites
+    # (`_prior_cursor`, `_compute_degraded_since`); this table only pins the
+    # container type, which is all it can pin for a dict-valued field.
+    "degraded_since": dict,
+    "probe_cursors": dict,
 }
 
 # Key under which a shape violation is recorded INTO `degraded`, so the board
@@ -398,6 +405,135 @@ def _worktree_budget_s(cfg: dict) -> float:
     return knob_int(cfg, "min_interval_minutes") * 60 / 4
 
 
+def _prior_cursor(prior: dict, kind: str) -> str | None:
+    """Where a capped probe loop stopped last run, or None to start at the top.
+
+    ``probe_cursors`` is the run record's own dict, read back unvalidated beyond
+    its container (``_LAST_RUN_SHAPE``), so every value is type-checked here:
+    anything that is not a plain string — a hand-edited number, a list — reads
+    as "no cursor", which restarts probing at the first candidate. Restarting
+    is the safe failure: it can re-starve a tail for one run, it can never skip
+    one or crash the sweep on a comparison against a non-string.
+    """
+    cursors = prior.get("probe_cursors")
+    if not isinstance(cursors, dict):
+        return None
+    value = cursors.get(kind)
+    return value if isinstance(value, str) and value else None
+
+
+def _rotate_from(items: list, cursor: str | None, *, key) -> list:
+    """*items* rotated to start AT *cursor*, wrapping at the end.
+
+    The cursor is the first item the previous sweep did NOT reach (see
+    ``next_probe_cursor``), so resuming means starting at it, not after it:
+    "first item whose key is at least the cursor" both lands exactly on a
+    surviving cursor item and, if that item was deleted between sweeps,
+    resumes at its successor instead of restarting. A cursor past the last
+    item wraps to the head, which is what makes a full cycle of
+    probed-but-unfinished loops come back around instead of sticking forever.
+    The candidate lists come from ``for-each-ref`` (refname order) or derive
+    from that order, so a lexicographic comparison is the enumeration order.
+    """
+    if not cursor or len(items) < 2:
+        return list(items)
+    for idx, item in enumerate(items):
+        if isinstance(key(item), str) and key(item) >= cursor:
+            return [*items[idx:], *items[:idx]] if idx else list(items)
+    return list(items)
+
+
+def _compute_degraded_since(prior: dict, degraded: dict, now_iso: str) -> dict:
+    """Per-key persistence: when each currently-degraded key first appeared,
+    and for how many consecutive sweeps.
+
+    #4017 measured 191 sweeps in which *every* recent run was degraded, with
+    ``worktrees`` unreadable in 136 and ``branches_unmeasured`` in 59 — and the
+    run record offered no way to tell a chronic leg from a one-off, so the
+    blindness alarm, correct every time, became noise. This is the record of
+    that distinction: a key present in the prior run's ``degraded`` carries its
+    ``since`` forward and increments its run count; a key that clears drops
+    out; a new key starts at this run.
+
+    The prior record is untrusted input (``read_last_run`` validates field
+    containers, not nested shapes), so an entry that is not exactly
+    ``{since: str, consecutive_runs: int}`` — bool included, since ``True`` is
+    an ``int`` that is not a count — starts fresh at this run rather than
+    being trusted or crashing on. For a record written before this field
+    existed, a still-degraded key inherits the prior ``computed_at`` as its
+    ``since`` (the earliest moment it is known to have persisted) with a run
+    count of 1: an understatement on the upgrade run only, never a crash and
+    never a fresh ``since`` that hides a fault already present.
+    """
+    prior_since = prior.get("degraded_since")
+    prior_since = prior_since if isinstance(prior_since, dict) else {}
+    prior_degraded = prior.get("degraded")
+    prior_degraded = prior_degraded if isinstance(prior_degraded, dict) else {}
+    prior_computed = prior.get("computed_at")
+    out: dict[str, dict] = {}
+    for key in degraded:
+        entry = prior_since.get(key)
+        if (
+            key in prior_degraded
+            and isinstance(entry, dict)
+            and isinstance(entry.get("since"), str)
+            and entry["since"]
+            and isinstance(entry.get("consecutive_runs"), int)
+            and not isinstance(entry.get("consecutive_runs"), bool)
+            and entry["consecutive_runs"] >= 1
+        ):
+            out[key] = {
+                "since": entry["since"],
+                "consecutive_runs": entry["consecutive_runs"] + 1,
+            }
+        elif key in prior_degraded and isinstance(prior_computed, str) and prior_computed:
+            out[key] = {"since": prior_computed, "consecutive_runs": 1}
+        else:
+            out[key] = {"since": now_iso, "consecutive_runs": 1}
+    return out
+
+
+def _persistence_text(degraded: dict, degraded_since: dict | None) -> str:
+    """One bounded sentence for the blindness alert: key, age, run count.
+
+    Only integers derived here reach the text — never the stored ``since``
+    string, which comes back out of a file anything could have written into
+    it. The alert's content hash quantises digits, so an age that ticks up
+    every sweep rewrites the standing row in place instead of minting a new
+    high-priority row per sweep.
+    """
+    if not degraded_since:
+        return ""
+    parts: list[str] = []
+    now = datetime.now(UTC)
+    for key in sorted(degraded):
+        entry = degraded_since.get(key)
+        if not isinstance(entry, dict):
+            continue
+        runs = entry.get("consecutive_runs")
+        if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+            continue
+        since = entry.get("since")
+        age_text = "under an hour"
+        if isinstance(since, str):
+            try:
+                parsed = datetime.fromisoformat(since)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                age_s = (now - parsed).total_seconds()
+                if age_s >= 3600:
+                    age_text = f"{int(age_s // 3600)}h"
+                elif age_s >= 60:
+                    age_text = f"{int(age_s // 60)}m"
+        parts.append(f"{key} for {age_text} over {runs} consecutive run(s)")
+    if not parts:
+        return ""
+    return "Persistence: " + "; ".join(parts) + ". "
+
+
 def _assert_sums(leg: dict, denominator: str, degraded: dict, leg_name: str) -> None:
     """Every item must land in exactly ONE terminal stage. Checked where it is
     PUBLISHED, not only where it is computed.
@@ -431,14 +567,19 @@ def _assert_sums(leg: dict, denominator: str, degraded: dict, leg_name: str) -> 
 
 
 async def _resolve_push_states(
-    repo_path: str, branches: list[dict], heads: dict, budget: int, deadline: float | None = None
+    repo_path: str,
+    branches: list[dict],
+    heads: dict,
+    budget: int,
+    deadline: float | None = None,
+    resume_from: str | None = None,
 ) -> dict:
     """Classify each local branch against the remote ref of the same name.
 
-    Returns ``{"push_states": {branch: PUSH_*}, "local_only": {branch: n}}``.
-    Pure SHA comparison for the common cases, so the git calls below run ONLY
-    for a branch whose tip differs from its remote tip — MEASURED 2026-09-06:
-    6 of 221 refs on this install, at most 2 calls each.
+    Returns ``{"push_states", "local_only", "next_probe_cursor", "probes_used",
+    "probe_elapsed_s"}``. Pure SHA comparison for the common cases, so the git
+    calls below run ONLY for a branch whose tip differs from its remote tip —
+    MEASURED 2026-09-06: 6 of 221 refs on this install, at most 2 calls each.
 
     A differing tip is not yet evidence of stranded work. The local branch may
     simply be BEHIND one that someone else pushed, which is why ancestry is
@@ -454,11 +595,30 @@ async def _resolve_push_states(
     the loop level. A branch past the cap is ``PUSH_UNKNOWN``, which the
     classifier HOLDS: neither reported nor resolved, and counted in
     ``push_unknown`` so the ceiling is visible rather than silent.
+
+    **The cap used to starve the same tail forever (#4017).** Candidates were
+    probed in enumeration order from the top every sweep, so when more than
+    ``budget`` branches differed from their remote tips, the first ``budget``
+    resolved and the identical 1-21 refs past the cap stayed ``push_unknown``
+    in run after run (59 of 191 measured sweeps) — held, degraded, never
+    measured, indistinguishable from slow progress. ``resume_from`` rotates
+    the candidate list to resume where the last sweep stopped (persisted as
+    ``probe_cursors.push`` in the run record), and ``next_probe_cursor`` is
+    the first candidate this run did NOT reach, or None when every candidate
+    was probed and the next sweep may start again at the top. Rotation alone
+    bounds the wait: with a stable candidate set every ref is probed at least
+    once per ``ceil(candidates / budget)`` sweeps, whatever the per-probe cost
+    — which is also why this does not need a budget sized from a measured
+    per-probe cost to eventually resolve. The elapsed time is still published
+    (``probe_elapsed_s``) so that sizing question stays answerable from the
+    record. A candidate probed but unanswerable (missing object) still counts
+    as probed and advances the cursor: resume is about reaching a branch, not
+    about its verdict.
     """
     push_states: dict[str, str] = {}
     local_only: dict[str, int] = {}
     remote_shas = set(heads.values())
-    probes = 0
+    candidates: list[tuple[str, str, str]] = []
     for row in branches:
         branch, tip = row.get("branch"), row.get("tip_sha")
         remote_tip = heads.get(branch)
@@ -477,6 +637,13 @@ async def _resolve_push_states(
         if remote_tip == tip:
             push_states[branch] = PUSH_EXACT
             continue
+        candidates.append((branch, tip, remote_tip))
+
+    rotated = _rotate_from(candidates, resume_from, key=lambda c: c[0])
+    probes = 0
+    next_cursor: str | None = None
+    probe_started = time.monotonic()
+    for idx, (branch, tip, remote_tip) in enumerate(rotated):
         if probes >= budget or (deadline is not None and time.monotonic() > deadline):
             # A probe COUNT is not a wall clock, and the difference is the whole
             # of this guard. Each unit here can run `is_ancestor` plus the two
@@ -489,8 +656,14 @@ async def _resolve_push_states(
             # `lock_busy` silently — no record, no heartbeat — so a sick sweep
             # starves its successors invisibly, which is the failure the
             # worktree budget's own docstring describes.
-            push_states[branch] = PUSH_UNKNOWN
-            continue
+            #
+            # The cursor stops HERE, at the first unreached candidate, so the
+            # next sweep resumes at exactly this branch instead of re-probing
+            # the head of the list and starving this tail again.
+            next_cursor = branch
+            for pending_branch, _tip, _remote in rotated[idx:]:
+                push_states[pending_branch] = PUSH_UNKNOWN
+            break
         probes += 1
         if await is_ancestor(repo_path, tip, remote_tip) is True:
             # Every local commit is reachable from the remote tip: nothing here
@@ -505,7 +678,13 @@ async def _resolve_push_states(
         else:
             push_states[branch] = PUSH_DIVERGED
             local_only[branch] = count
-    return {"push_states": push_states, "local_only": local_only}
+    return {
+        "push_states": push_states,
+        "local_only": local_only,
+        "next_probe_cursor": next_cursor,
+        "probes_used": probes,
+        "probe_elapsed_s": round(time.monotonic() - probe_started, 3),
+    }
 
 
 async def _resolve_merge_ancestry(
@@ -514,6 +693,8 @@ async def _resolve_merge_ancestry(
     index: PrIndex,
     budget: int,
     deadline: float | None = None,
+    resume_from: str | None = None,
+    cursor_out: dict | None = None,
 ) -> dict:
     """Test each local tip against the head SHA its merged/closed PRs recorded.
 
@@ -527,8 +708,17 @@ async def _resolve_merge_ancestry(
     unanswerable and FLAGS — the cap can therefore add findings, never remove
     them, so exceeding it is loud rather than silent. MEASURED 2026-09-06: 4
     pairs needed on this install against a default cap of 40.
+
+    Pairs are probed rotated by ``resume_from`` (the pair key the previous
+    sweep stopped at), for the same starvation reason ``_resolve_push_states``
+    documents: from the top every run, the same tail pairs would stay
+    unconfirmable — and flagged — forever. The first unreached pair key is
+    written to ``cursor_out["next_cursor"]`` when a sink is given, keeping the
+    return shape the classifier consumes unchanged; None there means every
+    pair was probed and the next sweep starts at the top again.
     """
-    ancestry: dict[str, bool | None] = {}
+    pairs: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
     for row in branches:
         tip = row.get("tip_sha")
         if not tip:
@@ -540,15 +730,25 @@ async def _resolve_merge_ancestry(
             if not head or head == tip:
                 continue
             key = f"{tip}..{head}"
-            if key in ancestry:
+            if key in seen:
                 continue
-            if len(ancestry) >= budget or (deadline is not None and time.monotonic() > deadline):
-                # Same wall clock as its sibling above. Pairs past either cap
-                # are simply absent from the map, which the classifier reads as
-                # unanswerable and FLAGS — so the ceiling can add findings,
-                # never remove them.
-                return ancestry
-            ancestry[key] = await is_ancestor(repo_path, tip, head)
+            seen.add(key)
+            pairs.append((key, tip, head))
+
+    ancestry: dict[str, bool | None] = {}
+    next_cursor: str | None = None
+    for key, tip, head in _rotate_from(pairs, resume_from, key=lambda p: p[0]):
+        if len(ancestry) >= budget or (deadline is not None and time.monotonic() > deadline):
+            # Same wall clock as its sibling above. Pairs past either cap are
+            # simply absent from the map, which the classifier reads as
+            # unanswerable and FLAGS — so the ceiling can add findings, never
+            # remove them. The cursor stops at this pair so the next sweep
+            # resumes here rather than re-testing the head of the list.
+            next_cursor = key
+            break
+        ancestry[key] = await is_ancestor(repo_path, tip, head)
+    if cursor_out is not None:
+        cursor_out["next_cursor"] = next_cursor
     return ancestry
 
 
@@ -679,10 +879,17 @@ async def _observe_worktrees(
     pressure, scheduling) on a swapless box.
 
     Returns ``{"observations", "errors", "held", "prunable", "archived",
-    "unvisited", "total"}``. ``archived`` counts registrations PROVEN to be
-    reaper archives (see ``_is_reaper_archive``); those are neither observed
-    nor held, so their findings resolve. The two kinds
-    of "not observed" are kept apart deliberately:
+    "unvisited", "total", "slowest_status_s", "untracked_unchecked"}``.
+    ``slowest_status_s`` is the per-tree status cost #4017 asked to measure on
+    the largest trees (the maximum, published in the run record's worktree
+    meta; a path is deliberately not published beside it — the duration is the
+    measurement, the path is just a path). ``untracked_unchecked`` counts
+    trees reported from the tracked-only fast form because their slow form
+    was skipped or failed: known dirty, untracked detail unknown.
+    ``archived`` counts registrations PROVEN to be reaper archives (see
+    ``_is_reaper_archive``); those are neither observed nor held, so their
+    findings resolve. The two kinds of "not observed" are kept apart
+    deliberately:
 
     - **prunable** — the worktree's directory is gone and only the
       registration survives (MEASURED on git 2.43). That is not a failed read,
@@ -713,6 +920,8 @@ async def _observe_worktrees(
             "prunable": 0,
             "archived": 0,
             "unvisited": 0,
+            "slowest_status_s": 0.0,
+            "untracked_unchecked": 0,
         }
 
     trash = trash_dir if trash_dir is not None else _default_trash_dir()
@@ -722,6 +931,8 @@ async def _observe_worktrees(
     prunable = 0
     archived = 0
     unvisited = 0
+    slowest_status_s = 0.0
+    untracked_unchecked = 0
     deadline = time.monotonic() + budget_s if budget_s else None
     for wt in listing["worktrees"]:
         if _is_reaper_archive(wt, trash):
@@ -762,7 +973,13 @@ async def _observe_worktrees(
             unvisited += 1
             held.add(worktree_identity(wt))
             continue
+        status_started = time.monotonic()
         status = await worktree_status(wt["path"], runner=runner)
+        status_s = time.monotonic() - status_started
+        if status_s > slowest_status_s:
+            slowest_status_s = status_s
+        if status.get("untracked_checked") is False:
+            untracked_unchecked += 1
         if "error" in status:
             errors.append(f"{wt['path']}: {status['error']}")
             held.add(worktree_identity(wt))
@@ -789,7 +1006,12 @@ async def _observe_worktrees(
                 continue  # no usable mtime; other entries still date this worktree
             if newest is None or mtime > newest:
                 newest = mtime
-        observations.append({**wt, "entries": entries, "newest_mtime": newest})
+        observation = {**wt, "entries": entries, "newest_mtime": newest}
+        if status.get("untracked_checked") is False:
+            # Propagated so a reader of the finding details can tell a complete
+            # dirty list from a tracked-only one; the classifier ignores it.
+            observation["untracked_checked"] = False
+        observations.append(observation)
     return {
         "observations": observations,
         "errors": errors,
@@ -797,6 +1019,8 @@ async def _observe_worktrees(
         "prunable": prunable,
         "archived": archived,
         "unvisited": unvisited,
+        "slowest_status_s": round(slowest_status_s, 3),
+        "untracked_unchecked": untracked_unchecked,
         # The REAL denominator. `len(observations)` is not it: four cases
         # `continue` before a worktree is ever appended (archived, prunable,
         # over-budget, unreadable), so a count derived downstream from the observations
@@ -1137,6 +1361,7 @@ async def _maintain_blind_alert(
     frozen: list[str],
     db_path: Path | str | None = None,
     lock_evidence: dict | None = None,
+    degraded_since: dict | None = None,
 ) -> str:
     """Announce a BLIND detector — separately from what it found.
 
@@ -1220,7 +1445,15 @@ async def _maintain_blind_alert(
             "No class was frozen: the affected items are HELD individually and every "
             "other item reconciled normally, so the counts are current but incomplete."
         )
-    content = f"The zero-drop detector is BLIND on: {legs}. {effect} Cause: {causes}"
+    # How long each leg has been blind (#4017): a chronic leg and a one-off
+    # read identically in a bare key set, and an alarm that is always on is
+    # noise. Derived integers only (see `_persistence_text`); the content hash
+    # below quantises digits, so the ticking age rewrites this row in place
+    # rather than minting a new one per sweep.
+    persistence = _bounded(_neutralise(_persistence_text(degraded, degraded_since)), 200)
+    content = (
+        f"The zero-drop detector is BLIND on: {legs}. {effect} {persistence}Cause: {causes}"
+    )
     # Hash the RENDERED content, plus the UNBOUNDED causes. The hash covered
     # only the degradation KEYS while the text carried the CAUSES, so a leg that
     # stayed broken for a NEW reason deduped against the standing alert and the
@@ -1414,20 +1647,30 @@ def _write_failure_record(*, trigger: str, mode: str, exc: BaseException) -> Non
     the caller is about to return.
     """
     try:
-        _atomic_write_json(
-            last_run_path(),
-            {
-                "version": 1,
-                "computed_at": datetime.now(UTC).isoformat(),
-                "trigger": trigger,
-                "mode": mode,
-                "status": "failed",
-                "degraded": {"sweep_failed": f"{type(exc).__name__}: {exc}"[:300]},
-                "coverage": f"FROZEN: {','.join(ALL_CLASSES)}",
-                "frozen_classes": list(ALL_CLASSES),
-                "notes": ["record replaced by a FAILED sweep — nothing was measured"],
-            },
-        )
+        now_iso = datetime.now(UTC).isoformat()
+        failure_degraded = {"sweep_failed": f"{type(exc).__name__}: {exc}"[:300]}
+        # Carry the probe cursors and the persistence clock across the failure
+        # record. Replacing the record is what clears a wedge, but it must not
+        # also reset where the capped probe loops stopped or how long a leg
+        # has been degraded: both are facts about the PREVIOUS runs, not about
+        # this failed one, and losing them re-starves the probe tail and
+        # restarts every chronic leg's clock at every crash.
+        prior = read_last_run()
+        cursors = prior.get("probe_cursors")
+        record = {
+            "version": 1,
+            "computed_at": now_iso,
+            "trigger": trigger,
+            "mode": mode,
+            "status": "failed",
+            "degraded": failure_degraded,
+            "degraded_since": _compute_degraded_since(prior, failure_degraded, now_iso),
+            "probe_cursors": dict(cursors) if isinstance(cursors, dict) else {},
+            "coverage": f"FROZEN: {','.join(ALL_CLASSES)}",
+            "frozen_classes": list(ALL_CLASSES),
+            "notes": ["record replaced by a FAILED sweep — nothing was measured"],
+        }
+        _atomic_write_json(last_run_path(), record)
     except Exception:
         logger.warning("zero_drop could not record its own failure", exc_info=True)
 
@@ -1477,6 +1720,14 @@ async def _run_locked(
     # make impossible.
     stages: dict[str, dict[str, int]] = {}
     notes: list[str] = []
+    # Where the capped probe loops stopped LAST run (#4017). Seeded from the
+    # prior record and carried forward unchanged on any run that never reaches
+    # the probes (a degraded branch leg), so a freeze cannot reset the resume
+    # point and re-starve the same tail.
+    probe_cursors: dict[str, str | None] = {
+        "push": _prior_cursor(prior, "push"),
+        "ancestry": _prior_cursor(prior, "ancestry"),
+    }
 
     # ── Branch legs: for-each-ref + ls-remote + full PR history ──────────────
     resolved_base = await _resolve_base_ref(repo_path)
@@ -1536,19 +1787,25 @@ async def _run_locked(
             remote["heads"],
             knob_int(cfg, "max_ancestry_probes"),
             deadline=branch_deadline,
+            resume_from=probe_cursors["push"],
         )
+        probe_cursors["push"] = pushed.get("next_probe_cursor")
         for row in local["branches"]:
             count = pushed["local_only"].get(row["branch"])
             if count:
                 row["local_only"] = count
         index, _ = index_prs_by_head(prs["prs"], owner=owner)
+        ancestry_cursor: dict = {}
         ancestry = await _resolve_merge_ancestry(
             repo_path,
             local["branches"],
             index,
             knob_int(cfg, "max_ancestry_probes"),
             deadline=branch_deadline,
+            resume_from=probe_cursors["ancestry"],
+            cursor_out=ancestry_cursor,
         )
+        probe_cursors["ancestry"] = ancestry_cursor.get("next_cursor")
         classified = classify_branches(
             local["branches"],
             push_states=pushed["push_states"],
@@ -1575,6 +1832,13 @@ async def _run_locked(
                 "fork_prs_ignored": classified["ignored_forks"],
                 "ancestry_probes": len(ancestry),
                 "held_total": len(branch_held),
+                # The push-probe cost and stopping point, published so the next
+                # budget question is answerable from the record (#4017) instead
+                # of re-measured by parsing 191 summaries by hand.
+                "push_probes": pushed.get("probes_used", 0),
+                "push_probe_elapsed_s": pushed.get("probe_elapsed_s", 0.0),
+                "push_probe_cursor": pushed.get("next_probe_cursor"),
+                "ancestry_probe_cursor": probe_cursors["ancestry"],
             },
         }
         _assert_sums(stages["branches"], "refs_total", degraded, "branches")
@@ -1621,6 +1885,8 @@ async def _run_locked(
                 "archived_skipped": observed.get("archived", 0),
                 "unreadable": len(observed["errors"]),
                 "unvisited_over_budget": observed["unvisited"],
+                "slowest_status_s": observed.get("slowest_status_s", 0.0),
+                "untracked_unchecked": observed.get("untracked_unchecked", 0),
                 "held_total": len(dirty_held),
                 # `worktrees_total` in `terminal` counts what was OBSERVED; this
                 # counts what was REGISTERED. They differ by exactly the four
@@ -1779,9 +2045,20 @@ async def _run_locked(
             if alert_state in ("alert_failed", "resolve_failed"):
                 degraded["alert"] = alert_state
         # Blindness is reported in EVERY running mode: the lever governs egress
-        # about findings, and a broken instrument is not a finding.
+        # about findings, and a broken instrument is not a finding. The
+        # persistence clock is computed against the degraded set as it stands
+        # NOW and passed in, so the alert can say how long each leg has been
+        # blind; it is recomputed below once late keys (a failed blind-alert
+        # write) have joined `degraded`, from the same prior record, so the
+        # two computations agree on every key they share.
+        degraded_since = _compute_degraded_since(prior, degraded, now_iso)
         blind_state = await _maintain_blind_alert(
-            db, degraded=degraded, frozen=frozen, db_path=db_path, lock_evidence=lock_evidence
+            db,
+            degraded=degraded,
+            frozen=frozen,
+            db_path=db_path,
+            lock_evidence=lock_evidence,
+            degraded_since=degraded_since,
         )
         if blind_state in ("alert_failed", "resolve_failed"):
             # The other half of the pair above, and it was missing. A failed
@@ -1809,6 +2086,9 @@ async def _run_locked(
 
     duration_s = round(time.monotonic() - started, 2)
     status = "degraded" if degraded else "ok"
+    # Final persistence clock, over the FINAL degraded set (a failed alert
+    # write may have joined it after the blind alert was maintained).
+    degraded_since = _compute_degraded_since(prior, degraded, now_iso)
     record = {
         "version": 1,
         "run_id": run_id,
@@ -1823,6 +2103,11 @@ async def _run_locked(
         # exactly one terminal stage, so what the run hid can be added up.
         "stages": stages,
         "degraded": degraded,
+        # #4017: since when, and for how many consecutive sweeps, each degraded
+        # key has persisted — the difference between a chronic leg and noise.
+        "degraded_since": degraded_since,
+        # Resume points for the capped probe loops, carried into the next run.
+        "probe_cursors": probe_cursors,
         "notes": notes,
         "applied": applied,
         "counts_by_status": counts,
@@ -1841,5 +2126,15 @@ async def _run_locked(
     _atomic_write_json(last_run_path(), record)
     return {
         "status": status,
-        **{k: record[k] for k in ("open_findings", "coverage", "degraded", "applied")},
+        **{
+            k: record[k]
+            for k in (
+                "open_findings",
+                "coverage",
+                "degraded",
+                "degraded_since",
+                "probe_cursors",
+                "applied",
+            )
+        },
     }

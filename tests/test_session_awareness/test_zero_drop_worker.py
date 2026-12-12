@@ -2277,3 +2277,165 @@ async def test_a_blind_alert_whose_INSERT_loses_the_lock_is_retried(
         assert (await cur.fetchone())[0] == 0, "the failed attempt's pending write was discarded"
     finally:
         await conn.close()
+
+
+# ── #4017: probe rotation, degradation persistence, per-tree status cost ─────
+
+
+async def test_the_push_probe_CURSOR_resumes_where_the_last_sweep_stopped(monkeypatch):
+    """12 candidates, budget 5: without a carried cursor the first 5 resolve
+    every sweep and the same 7 stay push_unknown forever (#4017 measured that
+    shape in 59 of 191 sweeps). With one, three sweeps cover all 12 and wrap."""
+    probed: list[str] = []
+
+    async def _ancestor(root, tip, remote):
+        probed.append(tip)
+        return False
+
+    async def _count(root, remote, tip):
+        return 5
+
+    monkeypatch.setattr(w, "is_ancestor", _ancestor)
+    monkeypatch.setattr(w, "count_unique_work_commits", _count)
+
+    branches = [{"branch": f"b{i:02d}", "tip_sha": f"{i:040x}"} for i in range(12)]
+    heads = {b["branch"]: "f" * 40 for b in branches}
+
+    cursor = None
+    seen: set[str] = set()
+    for _round in range(3):
+        probed.clear()
+        out = await w._resolve_push_states(
+            "/repo", branches, heads, budget=5, resume_from=cursor
+        )
+        assert out["probes_used"] == 5
+        resolved = {b for b, s in out["push_states"].items() if s == "diverged"}
+        assert len(resolved) == 5, out["push_states"]
+        seen |= resolved
+        cursor = out["next_probe_cursor"]
+        assert len(out["push_states"]) == 12, "every branch still gets a state"
+
+    assert seen == {b["branch"] for b in branches}, (
+        f"rotation must reach every candidate within ceil(12/5) sweeps: {sorted(seen)}"
+    )
+    # The third sweep wrapped: it probed the tail and then the head again, so
+    # its cursor points into the head block rather than sticking at the end.
+    assert cursor is not None and cursor < "b05", cursor
+
+
+async def test_the_ancestry_probe_CURSOR_resumes_and_reports_its_stop_point(monkeypatch):
+    """The sibling loop, same starvation: pairs past the cap were absent from
+    the map every sweep, reading as unconfirmable merge coverage forever."""
+    from genesis.session_awareness.zero_drop import PrIndex
+
+    probed: list[str] = []
+
+    async def _ancestor(root, a, b):
+        probed.append(f"{a}..{b}")
+        return True
+
+    monkeypatch.setattr(w, "is_ancestor", _ancestor)
+
+    branches, by_name = [], {}
+    for i in range(6):
+        tip, head = f"{i:040x}", f"{i + 100:040x}"
+        branches.append({"branch": f"b{i:02d}", "tip_sha": tip})
+        by_name[f"b{i:02d}"] = [
+            {"state": "MERGED", "headRefOid": head, "number": i, "url": "u"}
+        ]
+    index = PrIndex(by_name=by_name, by_head_sha={})
+
+    sink: dict = {}
+    first = await w._resolve_merge_ancestry(
+        "/repo", branches, index, budget=4, resume_from=None, cursor_out=sink
+    )
+    assert len(first) == 4 and sink["next_cursor"].startswith(f"{4:040x}..")
+    first_keys = set(first)
+
+    sink2: dict = {}
+    second = await w._resolve_merge_ancestry(
+        "/repo", branches, index, budget=4, resume_from=sink["next_cursor"], cursor_out=sink2
+    )
+    # Resumed at the fifth pair, wrapped to the head: two new pairs plus the
+    # first two again (re-probed in this sweep's own map).
+    assert set(second) - first_keys == {k for k in probed if k not in first_keys}
+    assert len(second) == 4
+    assert sink2["next_cursor"] is not None
+
+
+async def test_a_chronic_degradation_CARRIES_its_since_and_run_count(env, db_path):
+    """#4017's third leg: 136 of 191 sweeps degraded on the same key with no
+    way to tell chronic from one-off. A key degraded in the prior record keeps
+    its `since` and increments its consecutive-run count; a newly degraded key
+    starts at this run."""
+    from datetime import UTC, datetime, timedelta
+
+    since = (datetime.now(UTC) - timedelta(hours=30)).isoformat()
+    path = w.last_run_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "computed_at": since,
+                "degraded": {"worktrees": "1 of 3 worktrees unreadable"},
+                "degraded_since": {
+                    "worktrees": {"since": since, "consecutive_runs": 4},
+                    # A stale entry for a key that has since cleared must drop.
+                    "branches": {"since": since, "consecutive_runs": 9},
+                },
+            }
+        )
+    )
+    env["worktrees"] = {
+        "observations": [],
+        "errors": ["/w/x: status failed (rc=124)"],
+        "held": set(),
+        "prunable": 0,
+        "unvisited": 0,
+        "total": 3,
+    }
+
+    out = await _run(db_path)
+
+    assert out["status"] == "degraded"
+    entry = out["degraded_since"]["worktrees"]
+    assert entry == {"since": since, "consecutive_runs": 5}, out["degraded_since"]
+    assert "branches" not in out["degraded_since"], "a cleared key drops out of the clock"
+
+    record = json.loads(w.last_run_path().read_text())
+    assert record["degraded_since"]["worktrees"]["consecutive_runs"] == 5
+    # The published probe cursor is a real seed for the next sweep, not a
+    # recomputed guess: the branch leg probed everything here, so it wrapped.
+    assert record["probe_cursors"] == {"push": None, "ancestry": None}
+
+
+async def test_the_observer_COUNTS_and_TIMES_untracked_unchecked_trees(monkeypatch):
+    """A tree reported from the fast phase (``untracked_checked: False``) is
+    observed, not held — and counted, so the run record says how much of the
+    dirty list is tracked-only. The slowest status call is the per-tree cost
+    measurement #4017 asked for on the largest trees."""
+    async def _listing(root, runner=None):
+        return {
+            "worktrees": [
+                {"path": "/w/slow", "branch": "feat/slow", "detached": False, "prunable": None},
+                {"path": "/w/fast", "branch": "feat/fast", "detached": False, "prunable": None},
+            ]
+        }
+
+    async def _status(path, runner=None):
+        if path == "/w/slow":
+            return {"entries": [("M ", "f.py")], "untracked_checked": False}
+        return {"entries": []}
+
+    monkeypatch.setattr(w, "list_worktrees", _listing)
+    monkeypatch.setattr(w, "worktree_status", _status)
+
+    out = await w._observe_worktrees("/repo", budget_s=60)
+
+    assert out["untracked_unchecked"] == 1
+    assert out["held"] == set(), "a fast-proven dirty tree is observed, not held"
+    assert isinstance(out["slowest_status_s"], float) and out["slowest_status_s"] >= 0.0
+    slow = next(o for o in out["observations"] if o["path"] == "/w/slow")
+    assert slow["untracked_checked"] is False
+    fast = next(o for o in out["observations"] if o["path"] == "/w/fast")
+    assert "untracked_checked" not in fast, "a complete read carries no incomplete marker"
