@@ -16,9 +16,11 @@ typed entity node — those live in the entity layer (``entity_registry``
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,7 +59,8 @@ _ALIAS_PATH = Path(
 _SEED_ALIASES = """\
 # Entity alias dictionary for surface form normalization.
 # Canonical form on the right, aliases on the left.
-# Dream cycle auto-appends discovered aliases to the 'discovered' section.
+# The 'discovered' section is read like 'aliases'; nothing writes it today.
+# Aliases shape entity keys only; stored memory text is never rewritten.
 aliases:
   "CC": "Claude Code"
   "claude-code": "Claude Code"
@@ -114,25 +117,63 @@ def load_aliases() -> dict[str, str]:
         return _alias_cache or {}
 
 
-def normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
-    """Replace known surface forms with canonical names.
+# An alias counts as a prose word only when nothing identifier-like touches it.
+# Before it: the start, whitespace, an opening bracket or quote (straight or
+# curly), markdown '*', or an en/em dash. After it: the end, whitespace, a
+# closing bracket or quote, '*', a dash or hyphen ('CC-session' and 'cc-4' both
+# expand, so case never splits an entity key), or a run of sentence punctuation
+# ('.', '?!', '...') followed by the end, whitespace or a closer. So paths, file
+# names, flags, URLs, env vars and dotted names ("src/genesis/cc/x.py",
+# "~/.genesis/cc-tmp", "cc.py", "--cc", "?cc=1", "$CC", "cc@host",
+# "cc:quota") keep their literal text. (Owner rulings 2026-12-09.)
+_PROSE_BEFORE = r"(?<![^\s(\[\"'\u201c\u2018*\u2013\u2014<])"
+_PROSE_CLOSERS = "\\s)\\]\"'\u201d\u2019*\u2013\u2014>"
+_PROSE_AFTER = (
+    r"(?=$|[" + _PROSE_CLOSERS + r"\u2010\u2011-]|[.,;:!?\u2026]+(?:$|[" + _PROSE_CLOSERS + r"]))"
+)
 
-    Case-insensitive, whole-word matching. Returns content unchanged if
-    no aliases loaded or no matches found.
+
+@functools.lru_cache(maxsize=8)
+def _alias_patterns(items: tuple[tuple[str, str], ...]) -> tuple[tuple[re.Pattern[str], str], ...]:
+    return tuple(
+        (re.compile(_PROSE_BEFORE + re.escape(alias) + _PROSE_AFTER, re.IGNORECASE), canonical)
+        for alias, canonical in items
+        if alias != canonical
+    )
+
+
+def normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
+    """Replace known surface forms with canonical names, in prose only.
+
+    Case-insensitive. An alias expands only where it stands as a prose word
+    (see ``_PROSE_BEFORE``/``_PROSE_AFTER``): literal identifiers must
+    round-trip, because these keys are matched against what sessions type.
+    A hyphen after the alias counts as prose in any case ("CC-session",
+    "cc-4"), so case never splits an entity key. Used for
+    entity name keys and session keywords; stored memory text is kept as
+    written (``MemoryStore`` no longer calls this).
     """
     if aliases is None:
         aliases = load_aliases()
     if not aliases:
         return content
+    for pattern, canonical in _alias_patterns(tuple(aliases.items())):
+        content = pattern.sub(lambda _m, c=canonical: c, content)
+    return content
 
-    import re
 
+def legacy_normalize_content(content: str, aliases: dict[str, str] | None = None) -> str:
+    """The pre-2026-12 rule (``\\b`` boundaries, which also rewrote paths).
+
+    Kept ONLY so ``MemoryStore`` dedup still finds rows stored in that form,
+    until the stored-text repair restores them; then delete it.
+    """
+    if aliases is None:
+        aliases = load_aliases()
     for alias, canonical in aliases.items():
         if alias == canonical:
             continue
-        # Word-boundary replacement, case-insensitive
-        pattern = re.compile(r"\b" + re.escape(alias) + r"\b", re.IGNORECASE)
-        content = pattern.sub(canonical, content)
+        content = re.sub(r"\b" + re.escape(alias) + r"\b", canonical, content, flags=re.IGNORECASE)
     return content
 
 
