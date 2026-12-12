@@ -66,6 +66,17 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The scheduled extraction runner projects marked peer voice admissions into
+episodic memory. Each admitted receipt supplies one bounded input and a stable
+memory ID. A private SQLite transaction commits the keyword record, its
+server-authored peer attribution, the pending embedding, and receipt completion.
+The existing embedding worker mirrors it to Qdrant. Recall uses SQLite peer
+attribution and preserves `external_untrusted` treatment. The ordinary
+transcript harvester continues to exclude peer transcripts. Relayed observations
+retain their individual attribution outside dream synthesis and ordinary
+content-based deduplication. See the
+[peer conversation reference](../reference/agent-conversations.md).
+
 The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
 One worker thread per process opens the disk cache on first use and owns one
 connection per cache directory. It also handles reads, writes, eviction, and
