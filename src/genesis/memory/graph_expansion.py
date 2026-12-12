@@ -345,6 +345,8 @@ async def hydrate_neighbours(
             "content": payload.get("content"),
             "source_type": payload.get("source_type"),
             "tags": " ".join(map(str, tags)) if isinstance(tags, list) else tags or "",
+            # The stored list itself: joining loses the boundary of a tag with a space.
+            "tag_list": tags if isinstance(tags, list) else None,
             "collection": collection,
             "origin_class": row.get("origin_class"),
             "invalid_at": row.get("invalid_at"),
@@ -472,7 +474,7 @@ async def expand_neighbors(
                 source_pipeline=None,
                 # Same tags as a recall hit, so an observer note reached by a
                 # link is labelled like one found directly.
-                tags=_result_tags({"tags": row.get("tags")}),
+                tags=_result_tags({"tags": row.get("tag_list") or row.get("tags")}),
                 origin_class=row.get("origin_class"),
                 collection=collection,
             ),

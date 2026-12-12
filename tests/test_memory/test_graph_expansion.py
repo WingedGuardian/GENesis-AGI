@@ -624,6 +624,7 @@ async def test_hydrate_neighbours_reads_points_and_metadata(db, real_qdrant):
             "content": "kb text",
             "source_type": "memory",
             "tags": "foo bar",  # the FTS spelling of the payload's tag list
+            "tag_list": ["foo", "bar"],  # and the list, each tag whole
             "collection": "knowledge_base",
             "origin_class": "external_untrusted",
             "invalid_at": None,
@@ -633,6 +634,7 @@ async def test_hydrate_neighbours_reads_points_and_metadata(db, real_qdrant):
             "content": "later",
             "source_type": "memory",
             "tags": "",
+            "tag_list": None,
             "collection": "episodic_memory",
             "origin_class": None,
             "invalid_at": "2099-01-01T00:00:00+00:00",
@@ -1067,3 +1069,17 @@ async def test_a_neighbour_carries_its_stored_tags(db, qdrant):
 
     assert [r.memory_id for r in out] == [point_id("nbr-1")]
     assert "session_note" in out[0].tags
+
+
+async def test_a_neighbour_keeps_each_stored_tag_whole(db, qdrant):
+    """A stored tag with a space is one tag, not two: the joined FTS spelling
+    must not turn ``not session_note`` into an observer label."""
+    await _seed_linked_pair(db, qdrant)
+    qdrant.put(
+        "episodic_memory", point_id("nbr-1"), content="content of nbr-1",
+        source_type="memory", tags=["not session_note"],
+    )
+
+    out = await graph_expansion.expand_neighbors(db, qdrant, [point_id("seed-1")], cap=5)
+
+    assert out[0].tags == ("not session_note",)

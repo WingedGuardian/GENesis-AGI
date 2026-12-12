@@ -313,7 +313,7 @@ Easy-to-forget mechanisms:
   `scripts/hooks/session_observer_hook.py`, one file per session under
   `~/.genesis/sessions/<id>/`): each awareness tick sends sessions' observations,
   oldest session first and never mixing sessions in one model call, in batches of
-  15 up to 50 per tick within a 45 s budget (call site `21_session_observer`). A
+  15 up to 200 per run within a 240 s budget (call site `21_session_observer`). A
   batch counts as sent only when its model call succeeded; every unsent line goes
   to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
   so the hook's 500 KB gate on its own file never counts it), and lines a hook
@@ -321,12 +321,25 @@ Easy-to-forget mechanisms:
   stored with their `source_session_id`, `assertion_provenance=self_inference` and
   class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
   Each note carries an `outcome:` tag (`completed`, `attempted` or `observed`;
-  missing means `observed`) under an evidence rule in the prompt, and a
-  `completed` note that claims a pull request merged or closed keeps that
-  outcome only if its batch ran the merge/close command for that pull request
-  and the forge (`gh pr view`, the command's repo) shows it merged/closed by
-  the batch's end; otherwise it is stored as `observed` and its text marked
-  `[unconfirmed]`. Server-path recall labels these notes
+  missing means `observed`) under an evidence rule in the prompt. The model also
+  lists each pull request the note says was merged or closed as a claim
+  `{pr, repo or null, action: merged|closed}`. A `completed` note keeps that
+  outcome only if every claim is confirmed: the batch ran `gh pr merge` (or
+  `gh pr close`) for that pull request in the claim's repo (null: the configured
+  one), which must be the command's own (its URL/`--repo`/`-R`, else the
+  configured one), read as the shell
+  would run it (comments, heredoc bodies and quoted text are not commands); the
+  command's recorded output does not say it was already merged/closed or failed;
+  and `gh pr view` shows `mergedAt` (a close: `closedAt` and no `mergedAt`)
+  between 720 s before and 120 s after the hook recorded the command (a Bash call
+  runs at most 600 s, plus 120 s clock slack), asked within the run's time
+  budget. A malformed claim list, an unconfirmed claim, an unreachable forge, no
+  budget left, or a sentence saying a pull request was merged, closed, landed or
+  shipped that the claims do not cover (no claims, or a number not among them;
+  "issue #N", "fixes #N", "closes #N" and "resolves #N" are not pull requests):
+  stored as `observed` with its text marked `[unconfirmed]`. A state
+  someone else reached in that window is still credited when the command's
+  output carries no "already" or failure text. Server-path recall labels these notes
   `Memory·observed` (from the `session_note` tag, which `RetrievalResult.tags`
   now carries for keyword-only hits too).
 - `procedure_recall` deliberately uses Jaccard tag-overlap
