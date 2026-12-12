@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import random
+import sys
 from pathlib import Path
 
 _MODULE_PATH = Path(__file__).resolve().parent.parent.parent / "scripts" / "pr_shape.py"
@@ -263,6 +264,68 @@ def test_dot_test_js_is_a_test():
 def test_change_lines_after_completed_hunk_unparseable():
     diff = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+a = 1\n+b = 2\n"
     assert ps.count_diff(diff)["excluded"] == {"x.py": "unparseable"}
+
+
+def test_misplaced_file_headers_after_hunk_unparseable():
+    # A `---`/`+++` header after the file's hunk has completed is malformed:
+    # it must diagnose the original file as unparseable, not replace its
+    # path (and with it the exclusion reason) with the fake one.
+    for header in ("+++ b/tests/test_fake.py", "--- a/tests/test_fake.py"):
+        diff = (
+            "diff --git a/src/x.py b/src/x.py\n"
+            "--- a/src/x.py\n"
+            "+++ b/src/x.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+code\n"
+            f"{header}\n"
+        )
+        result = ps.count_diff(diff)
+        assert result["counted"] == 0, header
+        assert result["excluded"] == {"src/x.py": "unparseable"}, header
+
+
+def test_header_looking_lines_inside_hunk_are_content():
+    # The valid opposite: header-looking lines while the hunk counts still
+    # run are ordinary added/removed content under the original path.
+    added = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+code\n"
+        "+++ b/tests/test_fake.py\n"
+    )
+    result = ps.count_diff(added)
+    assert result["excluded"] == {}
+    assert result["by_file"] == {"src/x.py": 2}
+    removed = (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-code\n"
+        "--- a/tests/test_fake.py\n"
+    )
+    result = ps.count_diff(removed)
+    assert result["excluded"] == {}
+    assert result["by_file"] == {"src/x.py": 2}
+
+
+def test_excessive_hunk_counts_unparseable():
+    # 5,000 digits exceeds Python's default integer-conversion limit (4,300):
+    # both count positions must land on the unparseable path, not raise, and
+    # the interpreter-global limit must be left as found.
+    huge = "9" * 5000
+    limit_before = sys.get_int_max_str_digits()
+    for header in (f"@@ -1,{huge} +1,1 @@", f"@@ -1,1 +1,{huge} @@"):
+        result = ps.count_diff(_diff("x.py", [header, "+a = 1"]))
+        assert result["counted"] == 0, header[:20]
+        assert result["excluded"] == {"x.py": "unparseable"}, header[:20]
+    assert sys.get_int_max_str_digits() == limit_before
+    # Valid opposite: an ordinary one-line hunk still counts.
+    result = ps.count_diff(_diff("x.py", ["@@ -1,1 +1,1 @@", "-a = 1", "+b = 2"]))
+    assert result["counted"] == 2
+    assert result["excluded"] == {}
 
 
 def test_unquote_decodes_c_escapes():
