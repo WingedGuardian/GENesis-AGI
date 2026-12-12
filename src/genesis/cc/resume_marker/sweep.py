@@ -310,7 +310,8 @@ def keeping_times(path: Path, write: Callable[..., Any], *args: Any) -> Any:
     title append that bumps it pushes recently active sessions off that page (#5591).
     The times go back only when everything added since the stat is one custom-title
     line: a write that added nothing, or Claude Code writing alongside us, leaves the
-    mtime as it is. The restore is best effort and never fails the write.
+    mtime as it is, and an append that lands during the restore sets it to now.
+    The restore is best effort and never fails the write.
     Cost: the backup re-encrypts a transcript only when its mtime moves, so a title
     added this way reaches the backup with the session's next real activity."""
     before = path.stat()
@@ -323,6 +324,8 @@ def keeping_times(path: Path, write: Callable[..., Any], *args: Any) -> Any:
             added = handle.read(_MAX_TITLE_LINE + 1)
         if _is_one_title_line(added):
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if path.stat().st_size != before.st_size + len(added):
+                os.utime(path)  # a writer appended after the read; its activity is now
     except OSError:
         logger.warning("resume marker: could not restore the mtime of %s", path.name, exc_info=True)
     return result

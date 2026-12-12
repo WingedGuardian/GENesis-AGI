@@ -279,6 +279,25 @@ def test_a_title_someone_else_added_while_strip_wrote_nothing_keeps_its_mtime(fo
     assert path.stat().st_mtime_ns != OLD_NS
 
 
+def test_an_append_racing_the_restore_keeps_a_current_mtime(folder, monkeypatch):
+    path = write(folder, SID + "28", entries())
+    set_times(path, OLD_NS)
+    resumed = json.dumps({"type": "user", "timestamp": NOW.isoformat()}) + "\n"
+    real_utime = os.utime
+
+    def utime_after_a_resume(target, *args, **kwargs):
+        if kwargs.get("ns") == (OLD_NS, OLD_NS):  # Claude Code lands just before the restore
+            with Path(target).open("a") as handle:
+                handle.write(resumed)
+        real_utime(target, *args, **kwargs)
+
+    monkeypatch.setattr(sweep.os, "utime", utime_after_a_resume)
+    title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "28")
+    sweep.keeping_times(path, sweep.append_line, path, title)
+    assert path.read_text().endswith(resumed)
+    assert path.stat().st_mtime_ns != OLD_NS
+
+
 def test_a_failed_restore_does_not_fail_the_write(folder, monkeypatch):
     path = write(folder, SID + "26", entries())
 
