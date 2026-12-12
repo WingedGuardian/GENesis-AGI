@@ -62,6 +62,18 @@ jobs:
           # failure_summary.py names this artifact in the step summary.
           name: junit-test-report
           path: junit.xml
+      # A run that ends without its report leaves the next weekly run's base
+      # search with nothing to find. Run 46506402622 listed no artifacts even
+      # though "Preserve the test report" succeeded (#5533); the cause is not
+      # known, so flag a missing report instead of guessing at the cause.
+      - name: Verify the test report exists
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ ! -s junit.xml ]]; then
+            echo "Test report missing: no junit.xml to carry into the next weekly run" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "Test report present: junit.xml ($(wc -c < junit.xml) bytes)" >> "$GITHUB_STEP_SUMMARY"
       # A package that fails to import on 3.14 skips rather than fails, so a green run
       # with its tests gone would read as clean. The ceiling is read from ci.yml, which
       # raises it in the commit that adds a skip.

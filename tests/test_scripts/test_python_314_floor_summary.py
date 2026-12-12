@@ -50,3 +50,23 @@ def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, expec
     run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     assert f"Skipped tests: NOT JUDGED ({expected})" in summary.read_text()
+
+
+def test_missing_report_is_flagged(tmp_path):
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Verify the test report exists")
+    assert "!cancelled()" in step["if"]
+    command = ["bash", "-e", "-o", "pipefail", "-c", step["run"]]
+
+    missing_summary = tmp_path / "missing"
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(missing_summary)}
+    run = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "Test report missing" in missing_summary.read_text()
+
+    (tmp_path / "junit.xml").write_text("<testsuite />")
+    present_summary = tmp_path / "present"
+    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(present_summary)}
+    run = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert "Test report present" in present_summary.read_text()
