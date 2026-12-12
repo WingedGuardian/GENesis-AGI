@@ -35,21 +35,37 @@ PROC_VIEW_SEAM = (
 )
 
 
-def full_proc_view_unavailable() -> bool:
-    """True only for a stacked /proc whose view fails the strict check.
-
-    Any other partial view (hidepid, subset) still runs the real guard and fails loudly.
-    """
-    mounts = [line for line in Path("/proc/self/mountinfo").read_text().splitlines()
-              if line.split()[4:5] == ["/proc"]]
-    if len(mounts) < 2:
-        return False
+def _strict_proc_view_fails() -> bool:
     scope = runpy.run_path(str(ROOT / "scripts/lib/code_intel_scope.py"))
     try:
         scope["automatic_owner_boot"](Path("/proc"))
     except scope["OwnerObservationUnavailable"]:
         return True
     return False
+
+
+def full_proc_view_unavailable(mountinfo: str | None = None, strict_fails=_strict_proc_view_fails) -> bool:
+    """True only for a stacked, unrestricted /proc whose view fails the strict check.
+
+    A restricted view (hidepid, subset) on any /proc mount, stacked or not, keeps
+    the real guard and fails loudly; the restriction rule is the guard's own
+    (scripts/lib/code_intel_scope.py automatic_owner_boot).
+    """
+    if mountinfo is None:
+        mountinfo = Path("/proc/self/mountinfo").read_text()
+    mounts = []
+    for line in mountinfo.splitlines():
+        mount, _, filesystem = line.partition(" - ")
+        if mount.split()[4:5] == ["/proc"]:
+            mounts.append(filesystem.split())
+    if len(mounts) < 2:
+        return False
+    for filesystem in mounts:
+        if (len(filesystem) != 3 or filesystem[0] != "proc"
+                or any(option.startswith(("hidepid=", "subset=")) and option not in ("hidepid=0", "hidepid=off")
+                       for option in filesystem[2].split(","))):
+            return False
+    return strict_fails()
 PYTHON = (
     SELF,
     "scripts/lib/code_intel_busy.py",
@@ -159,6 +175,26 @@ def case(tmp_path, monkeypatch, profile="entry", object_format="sha1", *, proc_v
     module.__dict__["_ENTRY_BYTES"] = raw
     exec(compile(raw, str(root / SELF), "exec", dont_inherit=True), module.__dict__)  # noqa: S102 - trusted fixture bytes
     return root, module, module.capture(root, profile, raw)
+
+
+def _proc_mount(options):
+    return f"638 636 0:60 / /proc rw,nosuid,nodev,noexec,relatime shared:464 - proc proc {options}"
+
+
+@pytest.mark.parametrize("options", [
+    ("rw", "rw,hidepid=invisible"), ("rw,hidepid=2", "rw"), ("rw", "rw,subset=pid"),
+])
+def test_restricted_proc_view_never_takes_the_fixture_seam(options):
+    """CodeRabbit on #5540: a stacked /proc that is also restricted keeps the real guard."""
+    stacked = "\n".join(_proc_mount(option) for option in options)
+    assert full_proc_view_unavailable(stacked, strict_fails=lambda: True) is False
+
+
+def test_only_a_stacked_unrestricted_failing_view_takes_the_fixture_seam():
+    stacked = "\n".join([_proc_mount("rw"), _proc_mount("rw,hidepid=0")])
+    assert full_proc_view_unavailable(stacked, strict_fails=lambda: True) is True
+    assert full_proc_view_unavailable(stacked, strict_fails=lambda: False) is False
+    assert full_proc_view_unavailable(_proc_mount("rw"), strict_fails=lambda: True) is False
 
 
 def test_captured_fresh_scope_and_cli_survive_deleted_checkout(
