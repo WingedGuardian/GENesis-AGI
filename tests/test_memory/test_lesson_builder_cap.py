@@ -384,6 +384,69 @@ async def test_two_concurrent_drains_share_the_last_slot(tmp_path, monkeypatch):
         await conn2.close()
 
 
+async def _pending_rebuilds(db):
+    return await dw_crud.query_pending(db, work_type="procedure_rebuild", limit=50)
+
+
+@pytest.mark.asyncio
+async def test_cycle_blocked_by_another_workers_reservation_enqueues_a_rebuild(
+    db, tmp_path, monkeypatch,
+):
+    """Codex P2 on #4965: a whole-session cycle that reads newer messages while
+    another worker holds the last slot must re-queue, or the watermark it
+    already advanced leaves the newer content never judged. Once the holder
+    releases, the drain rebuilds it."""
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7)
+    assert slots == 1 and token  # another worker holds the last slot
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert len(await _pending_rebuilds(db)) == 1
+
+    await ej._release_lesson_cap(db, token)
+    assert await _drain(db, monkeypatch, builder) == []
+    assert builder.calls == [(1, False)]
+    assert await _lessons(db) == 7
+
+
+@pytest.mark.asyncio
+async def test_cycle_at_a_genuinely_exhausted_cap_enqueues_nothing(db, tmp_path, monkeypatch):
+    """No live reservation and no slots: the pre-#4965 skip, with no rebuild
+    queued for a cap that only the rolling window can reopen."""
+    _set_mode(monkeypatch, "live")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    for _ in range(7):
+        await _add_lesson(db)
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
+
+
+@pytest.mark.asyncio
+async def test_shadow_cycle_blocked_by_a_reservation_is_not_queued(
+    db, tmp_path, monkeypatch, out_dir,
+):
+    """Shadow never queues a rebuild (the drain stores, live only), contention
+    included -- the same rule as a failed shadow build."""
+    _set_mode(monkeypatch, "shadow")
+    builder = _Builder(db)
+    _fake_parse(monkeypatch, builder)
+    token, slots = await ej._reserve_lesson_cap(db, CC, 7, shadow=True)
+    assert slots == 7 and token
+    await _seed_session(db, tmp_path)
+    await _cycle(db, tmp_path)
+    await ej._release_lesson_cap(db, token)
+    assert builder.calls == []
+    assert await _pending_rebuilds(db) == []
+
+
 # ── the lever ───────────────────────────────────────────────────────────────
 
 

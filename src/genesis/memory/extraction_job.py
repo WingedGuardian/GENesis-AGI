@@ -219,6 +219,20 @@ async def _reserve_lesson_cap(
     ``_lesson_cap_left`` does. The caller deletes the reservation with
     :func:`_release_lesson_cap` when its builder call ends; stored lessons
     then count against the cap themselves.
+
+    The ``commit()`` below is load-bearing, and it is not free: it publishes
+    the reservation to other connections before the minutes-long builder
+    call, and it commits anything else the caller left pending on this
+    connection. A caller must therefore hold no uncommitted writes it
+    expects to stay uncommitted across the call. That holds at every call
+    site today: the whole-session cycle reaches here only after the
+    watermark, session-index and tool-outcome writes above each self-commit
+    (the deferred ``memory_events`` inserts included, per the note in the
+    builder's ``except`` handler); the rebuild drain reserves before its
+    ``claim_pending`` with only reads before it in that iteration; and the
+    incremental judge commits each part's stored lessons and marker advance
+    before reserving for the next. A future caller with writes in flight
+    must commit or roll them back before reserving.
     """
     if not cc_session_id or cap <= 0:
         return None, 0
@@ -230,8 +244,9 @@ async def _reserve_lesson_cap(
 
         extra = await asyncio.to_thread(shadow_count, cc_session_id, since)
     token = uuid.uuid4().hex
-    # The table arrives with create_all_tables/migration 20261212184531, but a
-    # database created before either must not fail the build it guards.
+    # Belt for pre-migration databases (kept deliberately): the table arrives
+    # with create_all_tables/migration 20261212184531, but a database created
+    # before either must not fail the build it guards.
     await db.execute(_SCHEMA_TABLES["lesson_cap_reservations"])
     await db.execute(
         "DELETE FROM lesson_cap_reservations"
@@ -1006,44 +1021,49 @@ async def run_extraction_cycle(
                 if builder_mode != "off":
                     # Reserve atomically (#4965): a plain count is stale while
                     # another worker's builder is still running on this session.
+                    # Snapshot live reservations first: a holder that releases
+                    # between this read and a failed reserve must still count
+                    # as contention below, not as a genuinely exhausted cap.
+                    contended = (
+                        await _active_reserved_slots(db, cc_session_id, datetime.now(UTC)) > 0
+                    )
                     reservation_token, cap_left = await _reserve_lesson_cap(
                         db, cc_session_id, max_procedures_per_session, shadow=shadow,
                     )
                     if cap_left == 0:
                         # Distinguish temporary reservation contention from a
-                        # genuinely exhausted cap: if another worker currently
-                        # holds a reservation for this session, enqueue a live
-                        # rebuild (the cap will be released when that builder
-                        # finishes). If the cap is truly spent, the rebuild will
-                        # simply find no room and complete quickly, but at least
-                        # the newer transcript content will be reconsidered.
-                        from genesis.db.crud import cc_sessions as sessions_crud
-
-                        reservation_row = await db.execute(
-                            "SELECT token FROM lesson_cap_reservations"
-                            " WHERE cc_session_id = ?"
-                            " AND datetime(expires_at) > datetime(?)",
-                            (cc_session_id, datetime.now(UTC).isoformat()),
+                        # genuinely exhausted cap. The watermark already
+                        # advanced above, so a cycle that merely skips while
+                        # another worker holds the slots loses the newer
+                        # content for good (later cycles with no new messages
+                        # never reach the builder). On contention, enqueue a
+                        # live rebuild so the session is reconsidered once the
+                        # holder releases -- as the incremental path does on
+                        # ``held:cap``. Shadow is never queued: the drain runs
+                        # only live and would store what shadow must not (see
+                        # the ``except`` handler below).
+                        contended = contended or (
+                            await _active_reserved_slots(
+                                db, cc_session_id, datetime.now(UTC),
+                            ) > 0
                         )
-                        has_active_reservation = (
-                            await reservation_row.fetchone()
-                        ) is not None
-                        if has_active_reservation:
-                            # Temporary contention: another worker holds the slot;
-                            # enqueue a live rebuild so the session is reconsidered
-                            # when the reservation is released.
+                        if contended and not shadow:
                             await _enqueue_procedure_rebuild(
                                 db, session_id, cc_session_id,
                                 trigger="candidates" if session_candidates else "score",
                             )
+                        elif contended:
+                            logger.info(
+                                "Procedure builder skipped for %s: another worker "
+                                "holds its remaining cap slots; not queued (shadow)",
+                                session_id,
+                            )
                         else:
-                            # Genuinely exhausted cap: log and skip (no rebuild needed).
                             logger.info(
                                 "Procedure builder skipped for %s: %d lessons already "
                                 "built from it in the last 24h; cap genuinely exhausted",
                                 session_id, max_procedures_per_session,
                             )
-                        cap_left = 0  # ensure builder is not run below
                 if cap_left:
                     try:
                         from genesis.learning.procedural.judge import (
