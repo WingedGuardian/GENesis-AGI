@@ -31,6 +31,7 @@ import uuid
 import httpx
 
 from genesis.channels.base import ChannelAdapter
+from genesis.channels.tts_config import sanitize_for_speech
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,15 @@ class VoiceChannelAdapter(ChannelAdapter):
                 "Voice adapter: no media_player entity (set HA_MEDIA_PLAYER_ENTITY) "
                 "— skipping proactive voice delivery"
             )
+            return ""
+
+        # Final speech-shaping gate for every caller (proactive alerts shaped
+        # in outreach/pipeline.py arrive already rendered; shaping is
+        # idempotent): symbols become spoken words, markdown is stripped,
+        # truncation is marked.
+        text = sanitize_for_speech(text)
+        if not text:
+            logger.warning("Voice adapter: nothing speakable after speech shaping")
             return ""
 
         delivery_id = str(uuid.uuid4())

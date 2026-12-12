@@ -153,12 +153,49 @@ class TestSanitizeForSpeech:
         result = sanitize_for_speech("## Hello World")
         assert result == "Hello World"
 
-    def test_strip_injection_chars(self):
+    def test_symbols_rendered_as_spoken_words_not_deleted(self):
         result = sanitize_for_speech("hello <script> $PATH {bad}")
+        # The symbol characters are gone (rendered), their meaning is not.
         assert "<" not in result
         assert ">" not in result
         assert "$" not in result
         assert "{" not in result
+        assert "less than" in result
+        assert "greater than" in result
+        assert "dollars" in result
+        assert "open brace" in result
+        assert "close brace" in result
+        assert "bad" in result
+
+    def test_dollar_amount_survives_with_meaning(self):
+        assert sanitize_for_speech("$3.15") == "3.15 dollars"
+        assert sanitize_for_speech("It cost $3.15 total.") == "It cost 3.15 dollars total."
+
+    def test_less_than_survives_with_meaning(self):
+        assert sanitize_for_speech("<5s") == "less than 5s"
+        assert sanitize_for_speech("latency <5s") == "latency less than 5s"
+
+    def test_pipe_survives_with_meaning(self):
+        assert sanitize_for_speech("a|b") == "a or b"
+
+    def test_greater_than_and_compound_operators(self):
+        assert sanitize_for_speech("a > b") == "a greater than b"
+        assert sanitize_for_speech("<=5") == "less than or equal to 5"
+        assert sanitize_for_speech(">=5") == "greater than or equal to 5"
+
+    def test_truncation_is_marked(self):
+        settings = SanitizationSettings(max_chars=50)
+        result = sanitize_for_speech("word " * 40, settings)
+        assert len(result) <= 50
+        assert result.endswith("truncated")
+        assert "..." in result
+
+    def test_truncation_marker_is_idempotent(self):
+        # Synthesis paths sanitize twice (delivery helper, then provider);
+        # a marked cut must not be re-marked or grown on the second pass.
+        settings = SanitizationSettings(max_chars=50)
+        once = sanitize_for_speech("word " * 40, settings)
+        assert sanitize_for_speech(once, settings) == once
 
     def test_truncation(self):
         settings = SanitizationSettings(max_chars=10)

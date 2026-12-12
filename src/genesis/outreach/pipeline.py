@@ -1073,13 +1073,23 @@ class OutreachPipeline:
         if channel != "voice" and self._should_voice(request):
             voice = self._channels.get("voice")
             if voice:
+                from genesis.channels.tts_config import sanitize_for_speech
                 from genesis.util.tasks import tracked_task
-                spoken = request.voice_text or formatted.text
-                tracked_task(
-                    voice.send_message("", spoken),
-                    name=f"voice-chime-{outreach_id[:8]}",
-                )
-                logger.info("Voice chime queued for %s", outreach_id)
+                # Same speech rendering as the synthesis path: markdown
+                # stripped, symbols spoken ("$" -> "dollars"), truncation
+                # marked. The delivered text itself stays untouched.
+                spoken = sanitize_for_speech(request.voice_text or formatted.text)
+                if spoken:
+                    tracked_task(
+                        voice.send_message("", spoken),
+                        name=f"voice-chime-{outreach_id[:8]}",
+                    )
+                    logger.info("Voice chime queued for %s", outreach_id)
+                else:
+                    logger.debug(
+                        "Voice chime skipped for %s: nothing speakable after shaping",
+                        outreach_id,
+                    )
 
         logger.info("Outreach %s delivered via %s (delivery_id=%s)", outreach_id, channel, delivery_id)
         return OutreachResult(

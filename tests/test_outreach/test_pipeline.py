@@ -972,6 +972,63 @@ async def test_voice_falls_back_to_full_text_without_voice_text(config, db, mock
     assert voice_channel.send_message.call_args.args[1] == "Task completed: build a thing"
 
 
+@pytest.mark.asyncio
+async def test_voice_applies_speech_rendering_to_proactive_text(config, db, mock_drafter):
+    """The proactive path applies the same speech rendering as synthesis:
+    symbols are spoken ("$" -> "dollars", "<" -> "less than"), markdown is
+    stripped, while the delivered (Telegram) text stays untouched."""
+    from unittest.mock import patch
+
+    pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
+    req = OutreachRequest(
+        category=OutreachCategory.ALERT,
+        topic="Cost alert",
+        context="Cost $3.15, latency <5s, pick a|b **now**",
+        salience_score=0.9,
+        signal_type="task_alert",
+        source_id="task:abc123",
+        verbatim=True,
+    )
+    with patch.object(pipeline, "_in_voice_hours", return_value=True):
+        result = await pipeline.submit(req)
+    await asyncio.sleep(0)
+
+    assert result.message_content == req.context  # delivered text untouched
+    voice_channel.send_message.assert_called_once()
+    spoken = voice_channel.send_message.call_args.args[1]
+    assert "3.15 dollars" in spoken
+    assert "less than 5s" in spoken
+    assert "a or b" in spoken
+    assert "$" not in spoken and "<" not in spoken and "|" not in spoken
+    assert "**" not in spoken
+
+
+@pytest.mark.asyncio
+async def test_voice_proactive_truncation_is_marked(config, db, mock_drafter):
+    """Long proactive text is cut at the speech budget with the cut marked,
+    instead of running raw (unbounded) into the voice channel."""
+    from unittest.mock import patch
+
+    pipeline, voice_channel = _voice_pipeline(config, db, mock_drafter)
+    req = OutreachRequest(
+        category=OutreachCategory.ALERT,
+        topic="Long alert",
+        context="word " * 800,
+        salience_score=0.9,
+        signal_type="task_alert",
+        source_id="task:abc123",
+        verbatim=True,
+    )
+    with patch.object(pipeline, "_in_voice_hours", return_value=True):
+        await pipeline.submit(req)
+    await asyncio.sleep(0)
+
+    voice_channel.send_message.assert_called_once()
+    spoken = voice_channel.send_message.call_args.args[1]
+    assert len(spoken) <= 2000
+    assert spoken.endswith("truncated")
+
+
 # ── send-and-wait waiter ordering (context must attach to a REGISTERED waiter) ──
 #
 # Live failure 2026-07-16: submit_and_wait attached context before any waiter

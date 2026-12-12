@@ -210,18 +210,70 @@ _MD_HR = re.compile(r"^[-*_]{3,}\s*$", re.MULTILINE)
 # from each line start, quadratic on a long run of newlines.
 _MD_LIST_MARKER = re.compile(r"^[ \t]*[-*+]\s+", re.MULTILINE)
 _MD_NUMBERED_LIST = re.compile(r"^[ \t]*\d+\.\s+", re.MULTILINE)
-# Command injection chars (from Miessler's sanitization pattern)
-_INJECTION_CHARS = re.compile(r"[<>{}\[\]|\\;$]")
+# Meaning-bearing symbols are rendered as their spoken words, never deleted:
+# synthesis is a JSON POST over httpx (channels/tts.py), so there is no shell
+# or template layer for these characters to inject into. Deleting them made
+# "$3.15" reach the listener as a bare "3.15" and "<5s" as "5s".
+_SPEAKABLE_SYMBOLS = {
+    "<": "less than",
+    ">": "greater than",
+    "{": "open brace",
+    "}": "close brace",
+    "[": "open bracket",
+    "]": "close bracket",
+    "|": "or",
+    "\\": "backslash",
+    ";": "semicolon",
+    "$": "dollars",
+}
+_SPEAKABLE_SYMBOL_RE = re.compile(r"[<>{}\[\]|\\;$]")
+_DOLLAR_AMOUNT_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
+
+# Truncation marker appended (within budget) when speech is cut, so ending
+# mid-text is announced instead of silent. The bare-ellipsis fallback covers
+# budgets too small for the spoken suffix.
+_TRUNCATED_SUFFIX = " ... truncated"
+_ELLIPSIS_SUFFIX = " ..."
+
+
+def _render_symbols_for_speech(text: str) -> str:
+    """Replace meaning-bearing symbols with their spoken words."""
+    # Compound operators first, so their halves are not read separately.
+    text = text.replace("<=", " less than or equal to ")
+    text = text.replace(">=", " greater than or equal to ")
+    text = text.replace("->", " to ").replace("=>", " to ")
+    # "$3.15" reads as an amount, not "dollars 3.15".
+    text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars", text)
+    return _SPEAKABLE_SYMBOL_RE.sub(
+        lambda m: f" {_SPEAKABLE_SYMBOLS[m.group()]} ", text
+    )
+
+
+def _truncate_for_speech(text: str, max_chars: int) -> str:
+    """Cut to max_chars, marking the cut within the same budget.
+
+    Budgets too small for the spoken suffix fall back to a bare ellipsis,
+    and tiny ones to a plain cut; the result never exceeds max_chars.
+    """
+    if not max_chars or len(text) <= max_chars:
+        return text
+    if max_chars >= len(_TRUNCATED_SUFFIX) + 4:
+        suffix = _TRUNCATED_SUFFIX
+    elif max_chars >= len(_ELLIPSIS_SUFFIX) + 4:
+        suffix = _ELLIPSIS_SUFFIX
+    else:
+        suffix = ""
+    return text[: max_chars - len(suffix)].rstrip() + suffix
 
 
 def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None) -> str:
-    """Strip markdown and dangerous chars, truncate for TTS consumption."""
+    """Strip markdown, render symbols as spoken words, truncate (marked) for TTS."""
     if settings is None:
         settings = SanitizationSettings()
 
     if not settings.strip_markdown:
-        # Still truncate even if markdown stripping is off
-        return text[: settings.max_chars] if settings.max_chars else text
+        # Still truncate (marked) even if markdown stripping is off
+        return _truncate_for_speech(text, settings.max_chars)
 
     # Remove code blocks entirely (not useful as speech)
     result = _MD_CODE_BLOCK.sub("", text)
@@ -235,13 +287,17 @@ def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None)
     result = _MD_HR.sub("", result)
     result = _MD_LIST_MARKER.sub("", result)
     result = _MD_NUMBERED_LIST.sub("", result)
-    # Strip injection chars
-    result = _INJECTION_CHARS.sub("", result)
-    # Collapse whitespace
+    # Render symbols as spoken words ("$" -> "dollars", "<" -> "less than")
+    result = _render_symbols_for_speech(result)
+    # Collapse whitespace (symbol padding can leave runs of spaces)
+    result = re.sub(r"[ \t]{2,}", " ", result)
+    # Space before sentence punctuation (from padded symbol words); the
+    # negative lookahead leaves an ellipsis (" ...") untouched so a marked
+    # truncation survives a second pass unchanged.
+    result = re.sub(r" +([,.!?])(?!\.)", r"\1", result)
     result = re.sub(r"\n{3,}", "\n\n", result)
     result = result.strip()
-    # Truncate
-    if settings.max_chars and len(result) > settings.max_chars:
-        result = result[: settings.max_chars]
+    # Truncate, marking the cut
+    result = _truncate_for_speech(result, settings.max_chars)
 
     return result

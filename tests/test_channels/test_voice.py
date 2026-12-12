@@ -320,6 +320,38 @@ class TestVoiceChannelAdapter:
             assert "tts/speak" in calls[0]
 
     @pytest.mark.asyncio
+    async def test_send_message_shapes_speech_before_speaking(self):
+        """Symbols are rendered as spoken words before HA tts.speak, so a
+        proactive alert never reaches the speaker raw."""
+        adapter = VoiceChannelAdapter(
+            ha_url="http://ha.local:8123",
+            ha_token="test-token",
+            media_player_entity="media_player.test",
+        )
+        payloads = []
+
+        async def mock_post_fn(url, **kwargs):
+            payloads.append((url, kwargs.get("json", {})))
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            resp.json = MagicMock(return_value=[{"entity_id": "tts.piper"}])
+            return resp
+
+        with patch("genesis.channels.voice.adapter.httpx.AsyncClient") as mock_client:
+            mock_client.return_value.__aenter__ = AsyncMock(
+                return_value=MagicMock(post=AsyncMock(side_effect=mock_post_fn)),
+            )
+            mock_client.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            await adapter.send_message(
+                "ch-1", "Cost $3.15, latency <5s, pick a|b", preannounce=False,
+            )
+
+        assert len(payloads) == 1
+        message = payloads[0][1]["message"]
+        assert message == "Cost 3.15 dollars, latency less than 5s, pick a or b"
+
+    @pytest.mark.asyncio
     async def test_send_message_chime_failure_still_speaks(self):
         """When chime fails, TTS still plays."""
         adapter = VoiceChannelAdapter(
