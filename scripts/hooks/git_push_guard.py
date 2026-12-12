@@ -3034,7 +3034,8 @@ def _cr_outside_diff_entries(
             # yields declared == parsed == 0 — a silent clean read, on every
             # PR, forever. That is the vacuous green this whole channel exists
             # to remove, reintroduced one layer up (adversarial audit, #1847).
-            # Reported as a shortfall so the caller BLOCKS as unreadable.
+            # Reported as a shortfall so the caller receives an advisory UNDER-REPORTING notice;
+            # the verdict is preserved (CodeRabbit round 2 of #3827).
             # Prose and fenced mentions cannot reach here: `structural` already
             # requires a real <details> opener adjacent to the tag.
             depth_drift.append(f"outside-diff section at <details> depth {depths[pos]}")
