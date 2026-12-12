@@ -391,3 +391,75 @@ def test_no_list_on_main_means_no_entries(monkeypatch):
 def test_the_list_is_read_from_the_remote_tracking_ref_only():
     """A tag or branch named `origin/main` must not shadow the remote ref."""
     assert lha.ALLOW_REF == "refs/remotes/origin/main"
+
+
+# ── main: malformed results are refused for empty and nonempty lists ──
+
+
+class _MainHarness:
+    """Run ``lha.main`` with a fixed allowlist and a results file on disk."""
+
+    def __init__(self, monkeypatch, tmp_path: Path, entries: list[dict] | None):
+        self.path = tmp_path / "results.json"
+        monkeypatch.setattr(lha, "read_allowlist", lambda: json.dumps({"entries": entries or []}))
+        monkeypatch.setattr(lha, "_resolve_prefixes", lambda results: {})
+        self.argv = ["leak_history_allow.py", str(self.path)]
+
+    def write(self, content: str | bytes) -> None:
+        if isinstance(content, bytes):
+            self.path.write_bytes(content)
+        else:
+            self.path.write_text(content, encoding="utf-8")
+
+    def run(self) -> int:
+        return lha.main(self.argv)
+
+
+_VALID_RESULTS = json.dumps(_results((f"{_C40[:12]}/src/n.py", _finding())))
+
+_MALFORMED_RESULTS = [
+    ("not-json", "{not json"),
+    ("truncated", _VALID_RESULTS[:-3]),
+    ("not-object", json.dumps([{"results": {}}])),
+    ("missing-results", json.dumps({"version": "1.5.0"})),
+    ("results-not-object", json.dumps({"results": []})),
+    ("findings-not-list", json.dumps({"results": {"src/n.py": {}}})),
+    ("finding-not-object", json.dumps({"results": {"src/n.py": ["x"]}})),
+    ("invalid-utf8", b'{"results": {"\xff": []}}'),
+    ("duplicate-top-key", '{"results": {}, "results": {}}'),
+]
+
+
+@pytest.mark.parametrize("entries", [[], [_entry()]], ids=["empty-list", "nonempty-list"])
+@pytest.mark.parametrize(
+    "content", [c for _, c in _MALFORMED_RESULTS], ids=[i for i, _ in _MALFORMED_RESULTS]
+)
+def test_malformed_results_are_refused_consistently(monkeypatch, tmp_path, entries, content):
+    harness = _MainHarness(monkeypatch, tmp_path, entries)
+    harness.write(content)
+    assert harness.run() == 3
+    assert harness.path.read_bytes() == (content.encode() if isinstance(content, str) else content)
+
+
+def test_a_missing_results_file_is_refused(monkeypatch, tmp_path):
+    harness = _MainHarness(monkeypatch, tmp_path, [])
+    assert harness.run() == 3
+    assert not harness.path.exists()
+
+
+@pytest.mark.parametrize(
+    "content", [_VALID_RESULTS, json.dumps({"results": {}})], ids=["findings", "no-match"]
+)
+@pytest.mark.parametrize("entries", [[], [_entry()]], ids=["empty-list", "nonempty-list"])
+def test_valid_results_are_accepted(monkeypatch, tmp_path, entries, content):
+    harness = _MainHarness(monkeypatch, tmp_path, entries)
+    harness.write(content)
+    assert harness.run() == 0
+
+
+def test_an_exact_drop_still_rewrites_the_file(monkeypatch, tmp_path):
+    harness = _MainHarness(monkeypatch, tmp_path, [_entry()])
+    monkeypatch.setattr(lha, "_resolve_prefixes", lambda results: {_C40[:12]: _C40})
+    harness.write(_VALID_RESULTS)
+    assert harness.run() == 0
+    assert json.loads(harness.path.read_text(encoding="utf-8")) == {"results": {}}
