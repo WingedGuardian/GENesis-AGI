@@ -2431,6 +2431,11 @@ the shared banner is not an assertion about all concurrent sessions.
   evidence to use the acceptance watermark. Trial/newer hazards and physical
   obligations remain independent holds. Cutover and automatic readiness remain
   separate gates.
+  Typed native runs take their environment (a fixed list) and resource policy
+  from the installed runner unit's environment, never the calling process, so a
+  grant, its claim and its acceptance compute the same identity from different
+  sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
+  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable

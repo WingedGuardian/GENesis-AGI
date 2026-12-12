@@ -71,6 +71,7 @@ def test_gn_metadata_needs_no_claim_or_cbm_settings_and_executes_nothing(selecti
     selected = namespace["policy"](modules, "gitnexus", "fast", SimpleNamespace(), {})
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(modules["unit"], "systemctl_env", lambda: dict(environment))
+    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(environment))
 
     def forbidden(*args, **kwargs):
         raise AssertionError("GN metadata must not enter queue or CBM lifecycle")
@@ -80,7 +81,7 @@ def test_gn_metadata_needs_no_claim_or_cbm_settings_and_executes_nothing(selecti
     with method(
         snapshot, modules, str(snapshot.root), "gitnexus", "fast", "/unused", selected, unit=future
     ) as value:
-        assert value["provider_options"]["cwd"] == str(cwd)
+        assert value["provider_options"]["cwd"] == "/"  # never the caller's directory (#5497)
         assert value["environment_recipe"]["frozen"]["CODE_INTEL_CHILD_SCOPE_UNIT"] == future
         assert value["source"]["provider_digest"] == value["provider_options"]["node"]["sha256"]
     assert not activity.exists()

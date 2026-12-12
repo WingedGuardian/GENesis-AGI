@@ -58,6 +58,68 @@ def systemctl_env() -> dict[str, str]:
     return systemd.systemctl_env()
 
 
+RUNNER_UNIT = "genesis-code-intel.service"
+
+
+def _environment_list(value, what: str) -> dict[str, str]:
+    if (not isinstance(value, list)
+            or not all(isinstance(item, str) and "=" in item for item in value)):
+        raise ValueError(f"invalid {what} environment")
+    return dict(item.split("=", 1) for item in value)  # later entries win, as in systemd
+
+
+class RunnerEnvironmentUnsupported(ValueError):
+    """The runner unit sets values the bus cannot show; its message is fixed and path-free."""
+
+
+def runner_environment() -> dict[str, str]:
+    """What the user manager gives the installed runner unit, whoever asks (#5497).
+
+    The manager environment overlaid by the unit's merged Environment= (unit
+    file plus drop-ins), then UnsetEnvironment= applied last, as systemd does
+    (a name removes the variable, NAME=value only that exact assignment).
+    EnvironmentFile= and PassEnvironment= contents are not visible on the bus,
+    so a runner unit declaring either refuses rather than fingerprinting without
+    them; the shipped runner unit declares neither.
+    """
+    try:
+        loaded = typed_property(loaded_properties(RUNNER_UNIT, "Unit"), "LoadState", "s")
+        manager = bus_call("/org/freedesktop/systemd1", "org.freedesktop.DBus.Properties", "Get", "ss",
+                           "org.freedesktop.systemd1.Manager", "Environment")
+        service = loaded_properties(RUNNER_UNIT, "Service")
+        unit, unset = service.get("Environment"), service.get("UnsetEnvironment")
+        files, passed = service.get("EnvironmentFiles"), service.get("PassEnvironment")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("code-intel runner unit environment is unreadable") from error
+    if loaded != "loaded":
+        raise ValueError("code-intel runner unit is not loaded")
+    if (not isinstance(files, dict) or files.get("type") != "a(sb)" or not isinstance(files.get("data"), list)
+            or not isinstance(passed, dict) or passed.get("type") != "as"
+            or not isinstance(passed.get("data"), list)):
+        raise ValueError("invalid runner unit environment sources")
+    if files["data"] or passed["data"]:
+        raise RunnerEnvironmentUnsupported(
+            "runner unit EnvironmentFile= or PassEnvironment= is not supported: "
+            "its values are not visible on the bus; use Environment=")
+    data = manager["data"]
+    if (manager["type"] != "v" or not isinstance(data, list) or len(data) != 1
+            or not isinstance(data[0], dict) or data[0].get("type") != "as"):
+        raise ValueError("invalid manager environment")
+    environment = _environment_list(data[0].get("data"), "manager")
+    if not isinstance(unit, dict) or unit.get("type") != "as":
+        raise ValueError("invalid runner unit environment")
+    environment.update(_environment_list(unit.get("data"), "runner unit"))
+    if (not isinstance(unset, dict) or unset.get("type") != "as" or not isinstance(unset.get("data"), list)
+            or not all(isinstance(item, str) and item for item in unset["data"])):
+        raise ValueError("invalid runner unit UnsetEnvironment")
+    for item in unset["data"]:
+        name, assigned, value = item.partition("=")
+        if not assigned or environment.get(name) == value:
+            environment.pop(name, None)
+    if not environment.get("PATH"):
+        raise ValueError("runner unit environment has no PATH")
+    return environment
+
 
 def bus_call(path: str, interface: str, method: str, *args: str, timeout: float = 30) -> dict:
     result = subprocess.run(

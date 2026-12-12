@@ -1061,6 +1061,53 @@ capsules, and diagnostics never print their values. The private owner/monitor
 endpoint below supplies typed provider dispatch; supervised recovery remains
 separate.
 
+#### Native environment and policy source
+
+A typed native indexer (Codebase or GitNexus) runs with, and its source identity
+is computed over, a fixed list of environment values. None comes from the process
+that asks for the run: the timer, `request-retry`, `claim-selected` and
+`accept-retry` run in different processes, so an ambient value such as `TERM`,
+`PWD` or a shell `PATH` would make a grant, its claim and its acceptance
+disagree. The values come from the environment the user manager gives the
+installed `genesis-code-intel.service`: the manager environment overlaid by the
+unit's merged `Environment=` (unit file plus drop-ins), with the unit's
+`UnsetEnvironment=` applied last, as systemd applies it. Contents of an
+`EnvironmentFile=` or `PassEnvironment=` are not visible on the bus, so a runner
+unit that declares either refuses, and the runner log names the cause (set those
+values with `Environment=`); the
+shipped unit uses neither. An unloaded unit or an unreadable bus refuses.
+
+| Key | Value |
+|---|---|
+| `PATH` | the runner unit's; GitNexus prepends the directory of an explicitly selected Node |
+| `HOME` | the runner unit's, else the account's home directory |
+| `XDG_RUNTIME_DIR` | the runner unit's, else `/run/user/<uid>` |
+| `GENESIS_HOME` | the runner unit's, else `HOME/.genesis` |
+| `GITNEXUS_*` | GitNexus only: those the runner unit sets |
+| `CODE_INTEL_CHILD_REQUIRE_WORKLOAD_SLICE`, `_CAP_BYTES`, `_SCOPE_UNIT`, `_RESERVE_BYTES`, `CODE_INTEL_FILE_CACHE_RESERVE_BYTES` | derived from the reservation and policy (any other `CODE_INTEL_CHILD_*` is dropped) |
+| `CBM_CACHE_DIR`, `CBM_RUNTIME_DIR`, `CBM_ALLOWED_ROOT` | the managed settings (Codebase only) |
+| `INVOCATION_ID` | the registered scope, at launch only |
+
+Everything else is dropped, including `TMPDIR`, `LANG`/`LC_*` and API keys. The
+resource policy (`CODE_INTEL_INDEX_*`, `CODE_INTEL_WORKLOAD_SLICE`,
+`CODE_INTEL_*_MEMORY_MAX`, `CODE_INTEL_SIBLING_RESERVE_BYTES`,
+`CODE_INTEL_FILE_CACHE_RESERVE_BYTES`, `CODE_INTEL_WATCHDOG_*`) and
+`CODE_INTEL_INDEX_PERSISTENCE` are read from the same runner-unit environment,
+and from one read of it per decision: a grant, a claim or an owner run reads it
+once, and acceptance takes one read per observation for the policy and inputs
+it compares (its deadline comes from a read taken when it starts), so a drop-in
+edited mid-request is never half applied.
+GitNexus selection resolves from `/`, the runner's working directory, not the
+caller's.
+To change any of them for typed runs, set it on the runner unit (a drop-in under
+`~/.config/systemd/user/genesis-code-intel.service.d/`, then
+`systemctl --user daemon-reload`), not in the calling shell. A grant issued
+before such a change refuses acceptance afterwards, as any other changed input
+does. The Codebase `inherit` route still takes its slice from the calling
+process's control group (#5507), and the calling process's `GENESIS_HOME` still
+selects which queue and lock files it uses; neither enters the native
+environment.
+
 The private reporter role checks the complete runtime source, provider
 pin, effective policy and environment recipe. It consumes a bounded atomic
 startup ACK before entering the worker, then brackets its own identity, its live
@@ -1374,10 +1421,11 @@ The accepted pin remains GitNexus 1.6.12 and Node `^22.18.0 || >=24.11.0`.
 An implicit unknown npm prefix, several distinct installations, a wrapper or an
 unpackaged executable may refuse even when the standalone resolver could run it.
 Use the existing explicit `GITNEXUS_BIN` and `GITNEXUS_NODE_BIN` selections when
-needed; the typed adapter does not rewrite npm configuration or install tools.
+needed, set on the runner unit (see "Native environment and policy source"); the
+typed adapter does not rewrite npm configuration or install tools.
 
 The source identity binds Node's executable digest, the exact package/ESM-entry
-metadata and bytes, caller resolution directory, environment, resource policy
+metadata and bytes, resolution directory (`/`), environment, resource policy
 and exact invocation arguments: ordinary generated work uses `analyze`;
 an explicitly selected recovery uses `analyze --force --no-parse-cache`.
 The adapter compares those arguments with the retained execution origin before
