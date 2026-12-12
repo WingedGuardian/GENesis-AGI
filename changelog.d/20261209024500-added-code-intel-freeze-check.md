@@ -1,0 +1,1 @@
+- Add an operator check that verifies the current code-intelligence freeze owns both indexing locks during supervised queue cutover.

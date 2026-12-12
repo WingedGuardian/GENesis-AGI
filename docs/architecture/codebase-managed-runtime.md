@@ -150,7 +150,12 @@ The database uses rollback journaling plus `synchronous=FULL`: both Python
 runtimes exercised here embed SQLite versions in the documented WAL-reset
 bug range, so WAL is intentionally forbidden until the runtimes receive the
 upstream fix. No indexing occurs while holding a short database transaction.
-The legacy `.queue.lock` remains only as a rolling-upgrade migration boundary.
+The queue publication barrier `.queue.lock` coordinates cooperating
+publishers, legacy import and native-evidence settlement. Supervised strict
+cutover holds it exclusively together with the initialization lock while it
+converts the queue and commits protocol readiness. The freeze continues to
+own the separate indexing locks. Follow the operator checks and recovery
+procedure in the [strict cutover runbook](../reference/codebase-managed.md#supervised-strict-queue-cutover).
 Because an already-running pre-SQLite writer does not honor that lock, migration
 first atomically renames each replaceable legacy path into a unique, recoverable
 claim, then imports it idempotently. A later old-process replacement recreates

@@ -70,7 +70,8 @@ def _cc_canary_stubbed(request, monkeypatch):
     from genesis.guardian import cc_canary
 
     async def _ok(_config, _engine):
-        return "ok", "ok (stubbed by tests/test_guardian/conftest.py)"
+        # (status, reason, binary): no binary resolved, as when cc.path is absent.
+        return "ok", "ok (stubbed by tests/test_guardian/conftest.py)", None
 
     # run_check swallows canary exceptions, so a stub that no longer fits
     # _run_once's contract would fail quietly. Record what each run saved

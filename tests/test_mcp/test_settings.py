@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -108,6 +110,50 @@ async def test_settings_get_missing_file():
 
 
 # ── settings_update ────────────────────────────────────────────────────
+
+
+async def test_settings_update_waits_for_another_process_without_losing_its_edit(config_dir: Path):
+    overlay = config_dir / "tts.local.yaml"
+    writer = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", r"""
+import fcntl, os, sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+lock = directory.parent / f'.{directory.name}-write.lock'
+fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    print('locked', flush=True)
+    sys.stdin.readline()
+    (directory / 'tts.local.yaml').write_text('elevenlabs: {speed: 1.1}\n')
+finally:
+    os.close(fd)
+""", str(config_dir), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert await asyncio.wait_for(writer.stdout.readline(), 5) == b"locked\n"
+        preview = await _impl_settings_update("tts", {"elevenlabs": {"speed": 1.2}}, dry_run=True)
+        assert preview["status"] == "dry_run_ok"
+        pending = asyncio.create_task(_impl_settings_update("tts", {"elevenlabs": {"speed": 1.2}}))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        pending = asyncio.create_task(_impl_settings_update("tts", {"elevenlabs": {"stability": 0.9}}))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        assert not overlay.exists()
+        writer.stdin.close()
+        assert await asyncio.wait_for(writer.wait(), 5) == 0
+        assert (await asyncio.wait_for(pending, 5))["status"] == "applied"
+        assert yaml.safe_load(overlay.read_text()) == {"elevenlabs": {"speed": 1.1, "stability": 0.9}}
+    finally:
+        if writer.returncode is None:
+            writer.kill()
+            await writer.wait()
 
 
 async def test_settings_update_tts(config_dir: Path):

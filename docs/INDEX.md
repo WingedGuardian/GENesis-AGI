@@ -85,28 +85,17 @@ the internals well enough to modify them.
 
 ### V4 — Designed
 
-- [V4 Architecture](architecture/genesis-v4-architecture.md) — Global Workspace
-  Theory as cognitive framework. Meta-prompting, drive adaptation, strategic
-  reflection, expanded outreach, research-driven features, procedural decay.
-
-Individual feature specs in `docs/plans/`:
-- [Meta-Prompting](plans/v4-meta-prompting-spec.md)
-- [Signal & Drive Weight Adaptation](plans/v4-signal-drive-weight-adaptation-spec.md)
-- [Strategic Reflection](plans/v4-strategic-reflection-spec.md)
-- [Expanded Outreach](plans/v4-expanded-outreach-spec.md)
-- [Research-Driven Features](plans/v4-research-driven-features-spec.md)
-- [Procedural Confidence Decay](plans/v4-procedural-confidence-decay-spec.md)
+- [V4 Architecture](architecture/genesis-v4-architecture.md): one coherent mind,
+  measured, on a single install. Global Workspace Theory as the framework: a
+  shared workspace, one propose path, adaptation fed by graded outcomes,
+  calibrated selection, procedural decay, and six measurable markers.
 
 ### V5 — Future
 
-- [V5 Architecture](architecture/genesis-v5-architecture.md) — Self-evolution
-  within guardrails. L5-L7 autonomy progression, hybrid agent protocol,
-  GWT maturation, safety invariants.
-
-Individual specs in `docs/plans/`:
-- [Autonomy Progression (L5-L7)](plans/v5-autonomy-progression-spec.md)
-- [Hybrid Agent Protocol](plans/v5-hybrid-agent-protocol.md)
-- [Post-V5 Horizon](plans/post-v5-horizon.md)
+- [V5 Architecture](architecture/genesis-v5-architecture.md): self-evolution
+  within guardrails. L5-L7 autonomy progression, source-code self-evolution
+  through the existing build and review route, GWT maturation, safety
+  invariants.
 
 ---
 

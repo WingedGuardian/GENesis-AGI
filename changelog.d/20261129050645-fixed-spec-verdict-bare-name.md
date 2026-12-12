@@ -1,1 +1,0 @@
-- The PR-open spec check now reads a review's `Spec check:` verdict when the spec name lacks `.md`, as long as that spec exists in the spec folder. Reviewers left the `.md` off in about half of measured runs, and the gate refused those PRs as unverifiable until the review was run again.

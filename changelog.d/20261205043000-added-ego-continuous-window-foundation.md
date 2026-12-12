@@ -1,1 +1,0 @@
-- Added the configuration and database foundation for continuous Ego windows. Both Egos still run classic cycles by default. The settings editor preserves a newer mode selection when an older form saves unrelated settings.

@@ -1,6 +1,6 @@
 name: Bug Report
 description: Report a bug in Genesis
-labels: ["bug", "needs-triage"]
+labels: ["bug", "kind:defect", "needs-triage"]
 body:
   - type: textarea
     id: description

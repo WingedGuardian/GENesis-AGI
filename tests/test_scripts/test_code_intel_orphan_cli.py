@@ -18,7 +18,7 @@ from tests.test_scripts.test_index_marker_execution import _reservation
 
 
 def setup(tmp_path, monkeypatch, profile):
-    root, source, snapshot = case(tmp_path, monkeypatch, profile)
+    root, source, snapshot = case(tmp_path, monkeypatch, profile, proc_view_seam=True)
     modules = snapshot.assemble()
     queue = modules["queue"]
     queue._prepare()
@@ -161,6 +161,27 @@ def test_captured_sweep_classifies_real_contention(tmp_path, monkeypatch, bounda
             fcntl.flock(owned, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = subprocess.run(command, stdin=capsule, capture_output=True, timeout=30)
         assert result.returncode == 75, result.stderr.decode()
+    assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("endpoint", [
+    ["reconcile-inflight"],
+    ["reconcile-native"],
+    ["list-legs", "--nul"],
+    ["claim-native", "--hash", "0" * 16, "--provider", "cbm", "--nul"],
+    ["should-escalate", "--hash", "0" * 16, "--nul"],
+])
+def test_captured_queue_retains_database_contention_status(tmp_path, monkeypatch, endpoint):
+    _, _, snapshot, modules, _ = setup(tmp_path, monkeypatch, "runner")
+    database = modules["queue"].database_path()
+    before = database.read_bytes()
+    with closing(sqlite3.connect(database)) as holder, snapshot.sealed() as capsule:
+        holder.execute("BEGIN EXCLUSIVE")
+        result = subprocess.run(
+            snapshot.resume_command("queue", *endpoint),
+            stdin=capsule, capture_output=True, timeout=15,
+        )
+    assert result.returncode == 75 and not result.stdout, result.stderr
     assert database.read_bytes() == before
 
 

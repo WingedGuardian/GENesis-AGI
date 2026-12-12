@@ -82,7 +82,10 @@ PUBLISHING_TEST_SHA256 = (
 #: which). A function the arm starts calling later is not covered until this list
 #: is re-traced; a listed name that disappears fails closed (the digest names it).
 #: Sibling modules the guard imports (shell_parse, push_allowlist, ...) were never
-#: pinned, before or after this. Issue #3628.
+#: pinned, before or after this. Issue #3628. #5212 added `_cwd_walk_table`,
+#: `_WalkRaised` and `_cd_target`: the directory walk is now built whole for the
+#: command, so it also runs `_cd_target` on the target and every later segment,
+#: which the old loop stopped before.
 PUBLISHING_GUARD_FUNCTIONS = (
     "_DryRunBlock",
     "_DryRunRef",
@@ -90,11 +93,14 @@ PUBLISHING_GUARD_FUNCTIONS = (
     "_FixEvidence",
     "_InlineReportDetails",
     "_ReworkUnreadable",
+    "_WalkRaised",
     "_WithdrawalAdvisory",
     "_allow",
     "_api_merge_deny",
+    "_cd_target",
     "_check_codex_round_escalation",
     "_current_branch",
+    "_cwd_walk_table",
     "_effective_cwd",
     "_effective_push_remote",
     "_flush_overrides",
@@ -150,7 +156,14 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # plain push, so it returns False) and the carried and found-program refusals, which
 # fire only on launcher segments; the allowances themselves are unchanged. Recomputed
 # over the merge with #5040, whose own re-pin covered its merge-receipt change.
-PUBLISHING_GUARD_DIGEST = "8f47658a2636a56099d2470bf1a252875a2ef2b212315cee15c3fefa9ba51584"
+# Re-pinned for #5234 over its merge with main: the effective-cwd walk runs once per
+# command and its failure is `_WalkRaised`; the allowances are unchanged.
+# Re-pinned for #5315 over its merge with main (#5234's walk and #5470): low-level
+# publishing is refused before push allowances.
+# Re-pinned for #4927 over its merge with main (#5315): the review_findings import
+# block also imports CHECK_RUN_REVIEWS, and a budget comment in
+# _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "6ded88308c934498941a9162e61ad8f49c200a28c09eb2f149f11fc1f971cf5f"
 
 
 def direct_publishing_allowance(request, guard):

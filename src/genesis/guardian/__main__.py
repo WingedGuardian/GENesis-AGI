@@ -440,7 +440,7 @@ async def _provision_status() -> int:
     from genesis.guardian.check import _build_provisioning_adapter
     from genesis.guardian.config import load_config
     from genesis.guardian.provisioning.flow import _vzdump_in_flight_upid
-    from genesis.guardian.provisioning.ledger import ProvisioningLedger
+    from genesis.guardian.provisioning.ledger import LedgerUnavailable, ProvisioningLedger
 
     config = load_config()
     adapter = _build_provisioning_adapter(config)
@@ -455,12 +455,14 @@ async def _provision_status() -> int:
         "age_days": await adapter.newest_backup_age_days(),
         "require_recent_backup": pc.require_recent_backup,
         "backup_max_age_days": pc.backup_max_age_days,
-        "in_flight_upid": _vzdump_in_flight_upid(
-            config, ProvisioningLedger(config.state_dir),
-        ),
     }
+    ledger_status = {}
+    try:
+        backup["in_flight_upid"] = _vzdump_in_flight_upid(config, ProvisioningLedger(config.state_dir))
+    except LedgerUnavailable as exc:
+        ledger_status["ledger_error"] = str(exc)
     return _emit({"ok": cap.detected, "action": "provision-status",
-                  "capacity": dataclasses.asdict(cap), "backup": backup})
+                  "capacity": dataclasses.asdict(cap), "backup": backup, **ledger_status})
 
 
 async def _provision_grow_disk(argv: list[str]) -> int:

@@ -15,6 +15,7 @@ from genesis.learning.skills.effectiveness import SkillEffectivenessAnalyzer
 from genesis.learning.skills.refiner import SkillRefiner
 from genesis.learning.skills.types import ChangeSize, SkillProposal
 from genesis.learning.skills.wiring import load_skill
+from genesis.util.text import clip_sentences
 
 if TYPE_CHECKING:
     import aiosqlite
@@ -22,6 +23,47 @@ if TYPE_CHECKING:
     from genesis.routing.router import Router
 
 logger = logging.getLogger(__name__)
+
+#: Rationale budget in the staged-proposal alert, cut on a sentence boundary.
+_ALERT_RATIONALE_CHARS = 800
+
+
+def _critic_details(critic: dict) -> str:
+    """``score 0.5; catastrophic forgetting, …`` — the parts the critic gave."""
+    parts = []
+    score = critic.get("score")
+    if isinstance(score, (int, float)):
+        parts.append(f"score {score:g}")
+    pathologies = critic.get("pathologies") or []
+    if pathologies:
+        parts.append(", ".join(str(p).replace("_", " ") for p in pathologies))
+    return "; ".join(parts)
+
+
+def _proposal_alert(proposal: SkillProposal, result: dict) -> str:
+    """The verbatim alert for a staged proposal.
+
+    Skill, size and a flagged verdict lead, inside the ``context[:200]`` prefix
+    governance dedups on; the observation id goes last so it does not make
+    every alert unique to that dedup.
+    """
+    critic = result.get("critic")
+    verdict = (critic or {}).get("verdict")
+    details = _critic_details(critic) if critic else ""
+    header = f"Skill '{proposal.skill_name}': {proposal.change_size.value} improvement proposal"
+    if verdict == "flagged":
+        header += " FLAGGED by the critic" + (f" ({details})" if details else "")
+    lines = [
+        header + ".",
+        f"Rationale: {clip_sentences(proposal.rationale, _ALERT_RATIONALE_CHARS)}",
+    ]
+    if critic and verdict != "flagged":
+        lines.append(f"Critic verdict: {verdict}" + (f" ({details})" if details else "") + ".")
+    lines.append(
+        f"Staged for review as observation {result.get('observation_id')}; "
+        "nothing was applied."
+    )
+    return "\n".join(lines)
 
 
 class SkillEvolutionPipeline:
@@ -91,7 +133,7 @@ class SkillEvolutionPipeline:
                 staged += 1
                 # Notify via outreach for MODERATE+ proposals
                 if proposal.change_size != ChangeSize.MINOR:
-                    await self._notify_proposal(proposal)
+                    await self._notify_proposal(proposal, result)
 
         summary = {
             "analyzed": len(reports),
@@ -138,7 +180,7 @@ class SkillEvolutionPipeline:
         )
 
         if result["action"] == "staged" and proposal.change_size != ChangeSize.MINOR:
-            await self._notify_proposal(proposal)
+            await self._notify_proposal(proposal, result)
 
         return result
 
@@ -172,8 +214,8 @@ class SkillEvolutionPipeline:
             )
             return False
 
-    async def _notify_proposal(self, proposal: SkillProposal) -> None:
-        """Send outreach notification for a staged proposal."""
+    async def _notify_proposal(self, proposal: SkillProposal, result: dict) -> None:
+        """Send outreach notification for a staged proposal (``result`` from apply)."""
         if self._outreach_fn is None:
             return
 
@@ -183,10 +225,7 @@ class SkillEvolutionPipeline:
             request = OutreachRequest(
                 category=OutreachCategory.ALERT,
                 topic=f"Skill improvement: {proposal.skill_name}",
-                context=(
-                    f"Skill '{proposal.skill_name}' has a {proposal.change_size.value} "
-                    f"improvement proposal: {proposal.rationale[:200]}"
-                ),
+                context=_proposal_alert(proposal, result),
                 salience_score=0.6,
                 signal_type="skill_proposal",
                 verbatim=True,  # composed proposal summary — never reword

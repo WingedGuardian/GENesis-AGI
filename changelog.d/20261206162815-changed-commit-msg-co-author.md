@@ -1,0 +1,1 @@
+- The commit-message hook now refuses a commit whose message has a `Co-authored-by:` line, because the trailer puts an email address into a message that cannot be rewritten once pushed. Credit a contributor by GitHub handle and PR number in the message text instead.

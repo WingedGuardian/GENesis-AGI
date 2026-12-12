@@ -1,4 +1,4 @@
-"""Provisioning ledger + proposal state (atomic, 0600, never-raise).
+"""Provisioning ledger + proposal state (atomic, 0600).
 
 ``ledger.json`` records every EXECUTED mutation (a PUT/POST was issued) —
 verified or not — so the weekly rate caps count real hypervisor changes,
@@ -11,21 +11,29 @@ sustained pool-crit doesn't re-propose every tick.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
-import stat
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from genesis.util.atomic import atomic_write_text
+
 logger = logging.getLogger(__name__)
+
+
+class LedgerUnavailable(RuntimeError):
+    """An existing ledger cannot be trusted as a record of mutations."""
 
 
 class ProvisioningLedger:
     def __init__(self, state_dir: Path | str) -> None:
         self._dir = Path(state_dir).expanduser() / "provisioning"
         self._ledger = self._dir / "ledger.json"
+        self._lock = self._dir / "ledger.lock"
         self._proposal = self._dir / "proposal_state.json"
 
     # ── io ────────────────────────────────────────────────────────────────
@@ -40,14 +48,56 @@ class ProvisioningLedger:
 
     def _atomic_write(self, path: Path, obj: Any) -> bool:
         try:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(json.dumps(obj, indent=2))
-            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)  # 0600
-            os.replace(tmp, path)
+            atomic_write_text(path, json.dumps(obj, indent=2), encoding="utf-8")
             return True
         except OSError as exc:
             logger.warning("provisioning ledger write failed (%s): %s", path, exc)
+            return False
+
+    def _read_entries(self) -> list[dict[str, Any]]:
+        try:
+            entries = json.loads(self._ledger.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            if self._ledger.is_symlink():
+                raise LedgerUnavailable("provisioning ledger target is missing") from exc
+            return []
+        except (OSError, ValueError) as exc:
+            raise LedgerUnavailable("cannot read the provisioning ledger") from exc
+        if not isinstance(entries, list):
+            raise LedgerUnavailable("provisioning ledger must contain a list of actions")
+        for entry in entries:
+            try:
+                if not isinstance(entry["action"], str) or not entry["action"]:
+                    raise ValueError("missing action")
+                if datetime.fromisoformat(entry["ts"]).utcoffset() is None:
+                    raise ValueError("timestamp has no offset")
+                if "resolved_ts" in entry and datetime.fromisoformat(entry["resolved_ts"]).utcoffset() is None:
+                    raise ValueError("resolution timestamp has no offset")
+                for key in ("ok", "verified"):
+                    if key in entry and not isinstance(entry[key], bool):
+                        raise ValueError(f"invalid {key} flag")
+                for key in ("requested", "upid", "row_id", "outcome"):
+                    if key in entry and not isinstance(entry[key], str):
+                        raise ValueError(f"invalid {key}")
+                if entry["action"] == "grow_vm_disk" and not entry.get("requested"):
+                    raise ValueError("disk grow target is missing")
+                target = entry.get("target_bytes")
+                if target is not None and (type(target) is not int or target <= 0):
+                    raise ValueError("invalid disk size target")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise LedgerUnavailable("provisioning ledger contains an invalid action") from exc
+        return entries
+
+    def _update_entries(self, update: Callable[[list[dict[str, Any]]], bool]) -> bool:
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            # Replacing the JSON must not replace the inode under the lock.
+            with os.fdopen(os.open(self._lock, os.O_CREAT | os.O_RDWR, 0o600), "r+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                entries = self._read_entries()
+                return update(entries) and self._atomic_write(self._ledger, entries)
+        except (OSError, LedgerUnavailable) as exc:
+            logger.warning("provisioning ledger update refused: %s", exc)
             return False
 
     # ── mutations ledger ──────────────────────────────────────────────────
@@ -71,9 +121,6 @@ class ProvisioningLedger:
         its provisional outcome and the id its result is marked by. Returns
         whether the row was written, so a caller can refuse to mutate unledgered.
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
-            entries = []
         entry: dict[str, Any] = {
             "ts": datetime.now(UTC).isoformat(),
             "action": action,
@@ -88,8 +135,11 @@ class ProvisioningLedger:
             entry["outcome"] = outcome
         if row_id:
             entry["row_id"] = row_id
-        entries.append(entry)
-        return self._atomic_write(self._ledger, entries)
+        def append(entries: list[dict[str, Any]]) -> bool:
+            entries.append(entry)
+            return True
+
+        return self._update_entries(append)
 
     def latest_unverified_disk(self, disk: str) -> dict | None:
         """The most recent disk-grow entry for ``disk`` IF it is unverified.
@@ -98,34 +148,33 @@ class ProvisioningLedger:
         none) — i.e. no stacking risk. Used to detect a prior grow that may have
         landed after its verify re-read timed out, before issuing another.
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
-            return None
         prefix = f"{disk} "
-        for e in reversed(entries):
+        for e in reversed(self._read_entries()):
             if (e.get("action") == "grow_vm_disk"
                     and str(e.get("requested", "")).startswith(prefix)):
                 return None if e.get("verified") else e
         return None
 
-    def mark_latest_disk_verified(self, disk: str) -> None:
+    def mark_latest_disk_verified(self, disk: str, *, expected: dict) -> bool:
         """Flip the latest unverified disk-grow entry for ``disk`` to verified.
 
         Clears the stacking latch once we confirm (by a live size re-read) that
         a previously-unverified grow actually landed. Records NO new mutation,
         so it never counts against the rate cap.
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
-            return
         prefix = f"{disk} "
-        for e in reversed(entries):
-            if (e.get("action") == "grow_vm_disk"
-                    and str(e.get("requested", "")).startswith(prefix)):
-                if not e.get("verified"):
+
+        def mark(entries: list[dict[str, Any]]) -> bool:
+            for e in reversed(entries):
+                if (e.get("action") == "grow_vm_disk"
+                        and str(e.get("requested", "")).startswith(prefix)):
+                    if e.get("verified") or e != expected:
+                        return False
                     e["verified"] = True
-                    self._atomic_write(self._ledger, entries)
-                return
+                    return True
+            return False
+
+        return self._update_entries(mark)
 
     def mark_limits_result(self, row_id: str, outcome: str) -> bool:
         """Write a disk-limit set's outcome onto its intent row, matched by id.
@@ -134,17 +183,20 @@ class ProvisioningLedger:
         ``failed`` and ``unverified`` neither (spec A Decided 13). Records NO
         new mutation. Returns True iff the row was found and written.
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list) or not row_id:
+        if not row_id:
             return False
-        for e in reversed(entries):
-            if e.get("action") == "set_disk_limits" and e.get("row_id") == row_id:
-                e["outcome"] = outcome
-                e["ok"] = outcome in ("applied", "pending")
-                e["verified"] = outcome == "applied"
-                e["resolved_ts"] = datetime.now(UTC).isoformat()
-                return self._atomic_write(self._ledger, entries)
-        return False
+
+        def mark(entries: list[dict[str, Any]]) -> bool:
+            for e in reversed(entries):
+                if e.get("action") == "set_disk_limits" and e.get("row_id") == row_id:
+                    e["outcome"] = outcome
+                    e["ok"] = outcome in ("applied", "pending")
+                    e["verified"] = outcome == "applied"
+                    e["resolved_ts"] = datetime.now(UTC).isoformat()
+                    return True
+            return False
+
+        return self._update_entries(mark)
 
     def actions_in_window(self, days: int = 7, action_prefix: str = "") -> int:
         """Count executed mutations within the rolling window.
@@ -153,19 +205,12 @@ class ProvisioningLedger:
         grow budget, "vzdump" for the backup budget) so the classes never
         consume each other's weekly cap. Empty prefix = all entries (legacy).
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
-            return 0
         cutoff = datetime.now(UTC) - timedelta(days=days)
         count = 0
-        for e in entries:
+        for e in self._read_entries():
             if action_prefix and not str(e.get("action", "")).startswith(action_prefix):
                 continue
-            try:
-                ts = datetime.fromisoformat(e["ts"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if ts >= cutoff:
+            if datetime.fromisoformat(e["ts"]) >= cutoff:
                 count += 1
         return count
 
@@ -177,10 +222,7 @@ class ProvisioningLedger:
         than the vzdump wall-bound) and the restart-resume handle (a no-arg
         status verb verifies THIS entry's upid).
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
-            return None
-        for e in reversed(entries):
+        for e in reversed(self._read_entries()):
             if str(e.get("action", "")).startswith("vzdump"):
                 return e
         return None
@@ -193,18 +235,17 @@ class ProvisioningLedger:
         over either way, and the entry keeps counting against the backup cap).
         Records NO new mutation. Returns True iff an entry was updated.
         """
-        entries = self._read_json(self._ledger, [])
-        if not isinstance(entries, list):
+        def mark(entries: list[dict[str, Any]]) -> bool:
+            for e in reversed(entries):
+                if (str(e.get("action", "")).startswith("vzdump")
+                        and e.get("upid") == upid):
+                    e["verified"] = bool(ok)
+                    e["ok"] = bool(ok)
+                    e["resolved_ts"] = datetime.now(UTC).isoformat()
+                    return True
             return False
-        for e in reversed(entries):
-            if (str(e.get("action", "")).startswith("vzdump")
-                    and e.get("upid") == upid):
-                e["verified"] = bool(ok)
-                e["ok"] = bool(ok)
-                e["resolved_ts"] = datetime.now(UTC).isoformat()
-                self._atomic_write(self._ledger, entries)
-                return True
-        return False
+
+        return self._update_entries(mark)
 
     # ── proposal damper ───────────────────────────────────────────────────
     def load_proposal_state(self) -> dict:

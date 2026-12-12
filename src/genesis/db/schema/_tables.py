@@ -4,6 +4,8 @@ All tables live in a single genesis.db with WAL mode.
 Schema is derived from docs/architecture/genesis-v3-autonomous-behavior-design.md.
 """
 
+from genesis.db.relay_voice_schema import RELAY_VOICE_PENDING_INDEX
+
 # ─── Table DDL ────────────────────────────────────────────────────────────────
 
 TABLES = {
@@ -570,7 +572,8 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             outcome_paged_at TEXT,
             -- tool_use_id of the last tool entry the lesson builder has judged
             -- (#4807); NULL = not judged yet, judge from the start.
-            lesson_built_through TEXT
+            lesson_built_through TEXT,
+            relay_voice_projection_state TEXT
         )
     """,
     "inbox_items": """
@@ -1456,7 +1459,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             assertion_provenance  TEXT,
             durability            TEXT,
             expires_at            TEXT,
-            preference_domain     TEXT
+            preference_domain     TEXT,
+            relay_voice_receipt_id TEXT,
+            relay_voice_peer       TEXT
         )
     """,
     "graduation_events": """
@@ -1609,6 +1614,42 @@ CREATE TABLE IF NOT EXISTS peer_grants (
             source         TEXT NOT NULL CHECK (source IN ('hook', 'backfill')),
             captured_at    TEXT NOT NULL,
             UNIQUE (tool_use_id, question_index)
+        )
+    """,
+    # The shadow ruling judge's verdict on each candidate (memory spec 3a):
+    # kind with its probabilities, scope, and a one-sentence restatement.
+    # SHADOW: nothing that reads rulings selects from here yet. One row per
+    # source item; a stage left not_run is retried by the next run, and a
+    # changed judge_version (wording, prompt) re-judges the row.
+    "ruling_verdicts": """
+        CREATE TABLE IF NOT EXISTS ruling_verdicts (
+            source_kind     TEXT NOT NULL
+                CHECK (source_kind IN ('structured', 'extraction', 'agreement')),
+            source_id       TEXT NOT NULL,
+            judge_version   TEXT NOT NULL,
+            source_hash     TEXT NOT NULL,
+            scrub_stamp     TEXT,
+            status          TEXT NOT NULL
+                CHECK (status IN ('done', 'incomplete', 'failed', 'skipped_secret')),
+            stage_jev       TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_jev IN ('done', 'failed', 'not_run')),
+            stage_haiku     TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_haiku IN ('done', 'failed', 'not_run')),
+            stage_anchor    TEXT NOT NULL DEFAULT 'not_run'
+                CHECK (stage_anchor IN ('done', 'failed', 'not_run')),
+            jev_kind        TEXT,
+            kind_probs_json TEXT,
+            kind_confidence REAL,
+            session_only    REAL,
+            scope_json      TEXT,
+            restatement     TEXT,
+            quote           TEXT,
+            quote_verified  INTEGER,
+            jev_model       TEXT,
+            haiku_model     TEXT,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            judged_at       TEXT NOT NULL,
+            PRIMARY KEY (source_kind, source_id)
         )
     """,
     "tool_call_outcomes": """
@@ -2860,6 +2901,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_status ON cc_sessions(status)",
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_user_ch ON cc_sessions(user_id, channel)",
     "CREATE INDEX IF NOT EXISTS idx_cc_sess_activity ON cc_sessions(last_activity_at)",
+    RELAY_VOICE_PENDING_INDEX,
     # memory links
     "CREATE INDEX IF NOT EXISTS idx_memory_links_source ON memory_links(source_id)",
     "CREATE INDEX IF NOT EXISTS idx_memory_links_target ON memory_links(target_id)",

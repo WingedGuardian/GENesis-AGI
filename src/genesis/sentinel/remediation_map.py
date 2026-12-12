@@ -179,6 +179,8 @@ REMEDIATION_PREFIX_MAP: dict[str, frozenset[str]] = {
 # failures still ping the user; others (e.g. job_never_succeeded:, ledger:*) are
 # dashboard/health-only by decision — either way they never wake the firefighter.
 UNMAPPED_BY_DESIGN: dict[str, str] = {
+    "infra:guardian_disk_pressure": "Host-only observation. Guardian and Genesis lack a shared outage approval identity.",
+    "infra:guardian_memory_pressure": "Host-only observation. Container process control cannot resolve this signal.",
     "backup:": (
         "Backup targets are external (remote git repo / S3 / NAS) — both "
         "the target and the credentials live outside the container. "

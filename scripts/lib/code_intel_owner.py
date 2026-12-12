@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import select
 import shlex
 import signal
@@ -20,6 +21,33 @@ def control_environment(reserved, policy, unit):
         CODE_INTEL_CHILD_CAP_BYTES=str(reserved['cap_bytes']), CODE_INTEL_CHILD_SCOPE_UNIT=reserved['unit'],
         CODE_INTEL_CHILD_RESERVE_BYTES=str(policy['sibling_reserve_bytes']),
         CODE_INTEL_FILE_CACHE_RESERVE_BYTES=str(policy['cache_reserve_bytes']))
+    return selected
+
+
+RESERVATION_KEYS = ('CODE_INTEL_CHILD_REQUIRE_WORKLOAD_SLICE', 'CODE_INTEL_CHILD_CAP_BYTES',
+                    'CODE_INTEL_CHILD_SCOPE_UNIT', 'CODE_INTEL_CHILD_RESERVE_BYTES',
+                    'CODE_INTEL_FILE_CACHE_RESERVE_BYTES')
+
+
+def native_base_environment(control, runner, provider):
+    """The fixed list a native indexer runs with and is fingerprinted over (#5497).
+
+    Values come from the runner unit's environment or the uid, never from the
+    caller, so the timer, a grant, its claim and its acceptance agree. Only the
+    keys control_environment derives from the reservation are taken from it.
+    """
+    uid = os.getuid()
+    try:
+        home = runner.get('HOME') or pwd.getpwuid(uid).pw_dir
+        path = runner['PATH']
+    except KeyError as error:
+        raise ValueError('runner environment has no PATH or home directory') from error
+    selected = {key: control[key] for key in RESERVATION_KEYS}
+    if provider == 'gitnexus':
+        selected.update((key, value) for key, value in runner.items() if key.startswith('GITNEXUS_'))
+    selected.update(PATH=path, HOME=home,
+                    XDG_RUNTIME_DIR=runner.get('XDG_RUNTIME_DIR') or f'/run/user/{uid}',
+                    GENESIS_HOME=runner.get('GENESIS_HOME') or home + '/.genesis')
     return selected
 
 

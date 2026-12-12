@@ -1,4 +1,4 @@
-"""Shorten display text without cutting a word in half.
+"""Shorten display text without cutting a word (or a sentence) in half.
 
 For text shown to a reader (an injected context block, a prompt section, a
 dashboard line), where a raw ``text[:n]`` slice leaves fragments such as
@@ -49,6 +49,27 @@ def clip_words(text: str, n: int) -> str:
         # markdown bullet.
         kept = text.lstrip()[:room] or text[:room]
     return kept + ELLIPSIS
+
+
+#: A bare list marker ("1.", "2)", "a.") that only looks like a sentence end.
+_LIST_MARKER = re.compile(r"^\(?(\d{1,3}|[A-Za-z])[.)]$")
+
+
+def clip_sentences(text: str, n: int) -> str:
+    """``text`` shortened to at most ``n`` characters, ending on a whole sentence.
+
+    Unchanged when it already fits. Otherwise it is cut after the last sentence
+    end (``.``, ``!`` or ``?`` followed by whitespace) that fits, skipping ends
+    that are only a bare list marker such as ``1.``. When no sentence end fits,
+    falls back to :func:`clip_words`.
+    """
+    if len(text) <= n:
+        return text
+    for match in reversed(list(_SENTENCE_END.finditer(text, 0, n + 1))):
+        head = text[: match.start()].rstrip()
+        if head and not _LIST_MARKER.match(head.rsplit(None, 1)[-1]):
+            return head
+    return clip_words(text, n)
 
 
 def first_sentence(text: str) -> str:

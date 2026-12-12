@@ -238,9 +238,11 @@ finding or remaining acceptance and its impact, then the `## What happens` and
 `## Expected` sections, then the numbered premise section. Every validator
 client passes `--validation-pr <number> --validation-client <client>` (`codex`
 or `claude-code`, whichever measured the finding). The filer adds the public PR
-attribution and `source:validation` label. Use `needs-genesis-instance` when acceptance
-requires a running install. Read back the exact public body, issue URL, area,
-difficulty and source labels alongside the tracking receipt.
+attribution and makes the source `source:validation`. Every new issue also passes
+`--kind`, `--area` and `--priority` (one each, from `config/issue_labels.yaml`;
+`area:tooling` for hooks, gates, CI and review machinery). Use `needs-genesis-instance` when acceptance
+requires a running install. Read back the exact public body, issue URL, kind,
+area, source, priority and difficulty labels alongside the tracking receipt.
 Public-by-default applies to security-related and install-local
 findings too. Redact sensitive supporting evidence; keep the whole task private
 only under CLAUDE.md's concrete disclosure-harm test. A successful scan is not
@@ -440,7 +442,8 @@ loop's end.
      now, as "Hold every closing verdict" (in "Rules for every validator") says.
 5. **Route.** For each concern, file or reuse its issue through
    `scripts/file_tracker_issue.py`, passing `--validation-pr <N>
-   --validation-client claude-code` (its own exit 4 means indeterminate: reconcile
+   --validation-client claude-code` with `--kind`, `--area` and `--priority`
+   (its own exit 4 means indeterminate: reconcile
    before retrying) and add the receipt to the document's `tracking`. Then, for
    an open verdict, record again until `pr_verification.py` stops exiting 4 and
    run `.venv/bin/python scripts/validator_checkpoint.py checkpoint --repo <repo> --pr <N> --db-path <the record: line's path>`;
@@ -1014,6 +1017,22 @@ too but are NOT in this group; see the warning below before reaching for either.
   coupling to this session, which is what every remaining candidate runs through.
   It is not immunity in general: an OOM kill reaches a systemd unit just as readily.
 
+**Use the launcher:** `scripts/deploy_detached.sh update [--post-merge] [--take-template <x>]...`
+or `scripts/deploy_detached.sh code-only [deploy|restart] [--wait N] [--allow-killing <items>]`,
+run from the main checkout. It does everything below in one command:
+- checks linger, and noninteractive sudo for an update;
+- forwards only the variables actually set;
+- launches the transient unit, with output to `~/tmp/deploy-<mode>-<stamp>.log`;
+- verifies the launch, printing the unit, the log and the poll commands.
+
+When the unit finishes, fails or is stopped, systemd appends one line to the log (not when the user
+manager or the host itself goes down):
+`[deploy-detached] unit=<unit> result=… code=… status=N`. Its payload is a closed list (the two scripts
+and their documented flags), so it refuses anything else. It also refuses when the
+caller is a session genesis-server launched and asks for an update or
+`--allow-killing`, since that restart would end the caller. The hand recipe below is
+the fallback; the reasoning after it is why the launcher checks what it checks.
+
 ```bash
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
 DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
@@ -1071,8 +1090,12 @@ which is how it reached review here.
 Only what you name with `--setenv` crosses over, so a deploy depending on an
 exported variable silently changes behaviour: `SSH_AUTH_SOCK` (`update.sh`'s
 `git fetch` of a private SSH remote fails without the agent) and
-`GENESIS_SYNC_PRIVATE_PATTERNS` (`bootstrap.sh` branches on it) are forwarded above. Naming an unset variable is
-harmless — measured, the unit still starts.
+`GENESIS_SYNC_PRIVATE_PATTERNS` (`bootstrap.sh` branches on it) are forwarded above. Naming an unset variable
+does not leave it unset. The unit still starts, but `--setenv=NAME` with NAME unset hands
+the unit `NAME=` (empty) (MEASURED 2026-12-01, systemd 255). The `GENESIS_HOME` readers
+in `scripts/` that were checked treat empty as unset (`${GENESIS_HOME:-…}`,
+`os.environ.get(…) or …`), so no breakage is known. Empty is still not unset, and the
+launcher forwards only the variables that are set.
 
 **Never apply this to `bootstrap.sh` or `host-setup.sh`.** Both need a channel a
 detached service does not have. `bootstrap.sh` runs under `set -euo pipefail` and
@@ -1093,6 +1116,10 @@ programmatically, quote the
 whole inner script as one unit (`shlex.quote`) rather than interpolating an
 already-quoted command into `bash -c '…'`: MEASURED, the naive form turns
 `--msg 'a b'` into `--msg a` and executes a `$(…)` the user quoted as data.
+Quoting is not enough on its own either: systemd itself expands `$NAME`, `${NAME}`
+and `$$` in a transient unit's arguments before the program sees them (MEASURED
+2026-12-01, systemd 255: `'$HOME'` arrived as the home path). The launcher runs the
+script directly, with no `bash -c`, and admits no `$` in any value.
 
 `--setenv=PATH` is load-bearing: a `--user` unit otherwise gets systemd's default
 PATH, which omits `~/.local/bin`, so bootstrap takes its `uv not found — installing…`
@@ -1175,6 +1202,28 @@ session assumed deploy "happens somehow").
    drift — including on a no-delta run).
 2. Verify the deploy landed: gateway `version` op reports the expected
    `deployed_commit` / CC version; guardian tick healthy in its journal.
+   Then check that the recovery brain can still authenticate:
+   `~/genesis/.venv/bin/python -m genesis.guardian.remote canary-status` prints the
+   CC auth canary's last result plus `fresh:` and `verified:` lines.
+   - `fresh: yes` means the canary ran after every change that can break CC auth:
+     the guardian's own last deploy (`guardian_deployed_at`; not the Genesis
+     deploy, since `update.sh` redeploys the guardian only when guardian paths
+     changed), the `claude` binary the canary itself ran (`cc_binary_changed_at`,
+     the newest change over every symlink hop and its target, so a CC upgrade or
+     a relink, including a symlinked directory in its path, counts) and the
+     synced token file (`cc_token_changed_at`; removing a token that existed at
+     the run makes it `fresh: no`). Not measured: a host `claude login` that
+     changes after a run, when the canary used that login and not the token.
+   - `verified: yes` means fresh AND the run passed. Only that line verifies auth.
+     `fresh: no` means something changed after the last run, so the result is
+     unverified until the canary's next run.
+   - `fresh: unknown` when the guardian deploy time or the binary cannot be read.
+     The binary is the one the canary recorded running (its `cc.path`, resolved
+     through its own PATH), so a result from before the canary recorded one, or a
+     binary that has since vanished, reads as unknown, never as unchanged.
+   - The same command reads `status` and `version`. It calls no write verb,
+     though `version` may refresh the host's cached auth probe.
+   - It exits 1 when the call failed.
 3. State the deploy + verification result explicitly in the wrap-up. If the
    deploy cannot happen this session, record it — never leave deploy as an
    implicit assumption. A purely LOCAL blocker (host unreachable tonight) is a

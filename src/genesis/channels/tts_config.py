@@ -16,6 +16,8 @@ from pathlib import Path
 
 import yaml
 
+from genesis.content.formatter import MD_LINK_URL
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent.parent / "config" / "tts.yaml"
@@ -200,12 +202,14 @@ _MD_BOLD = re.compile(r"\*\*(.+?)\*\*")
 _MD_ITALIC = re.compile(r"\*(.+?)\*")
 _MD_CODE_BLOCK = re.compile(r"```[\s\S]*?```")
 _MD_INLINE_CODE = re.compile(r"`(.+?)`")
-_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_LINK = re.compile(r"\[([^\[\]]+)\]" + MD_LINK_URL)  # linear; see the formatter
 _MD_HEADING = re.compile(r"^#{1,6}\s+", re.MULTILINE)
 _MD_BLOCKQUOTE = re.compile(r"^>\s+", re.MULTILINE)
 _MD_HR = re.compile(r"^[-*_]{3,}\s*$", re.MULTILINE)
-_MD_LIST_MARKER = re.compile(r"^[\s]*[-*+]\s+", re.MULTILINE)
-_MD_NUMBERED_LIST = re.compile(r"^[\s]*\d+\.\s+", re.MULTILINE)
+# [ \t]*, not \s*: a newline-crossing indent rescans every following blank line
+# from each line start, quadratic on a long run of newlines.
+_MD_LIST_MARKER = re.compile(r"^[ \t]*[-*+]\s+", re.MULTILINE)
+_MD_NUMBERED_LIST = re.compile(r"^[ \t]*\d+\.\s+", re.MULTILINE)
 # Command injection chars (from Miessler's sanitization pattern)
 _INJECTION_CHARS = re.compile(r"[<>{}\[\]|\\;$]")
 

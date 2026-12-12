@@ -133,8 +133,9 @@ later restarts the procedure (step 5).
      with nothing to compare against. It cannot move later either: step 3 replaces the CLI, so this
      is the last point at which the old binary is still installed. See §Model-alias drift below for
      the invocation; the post-align half is step 4.
-2. **Deploy current `main` FIRST** — `scripts/update.sh` **detached from the session** (the
-   `systemd-run --user` recipe in the validating-merges skill, "DEPLOYS ARE THE EXCEPTION"; NOT
+2. **Deploy current `main` FIRST** — `scripts/update.sh` **detached from the session**
+   (`scripts/deploy_detached.sh update`, or the hand `systemd-run --user` recipe in the
+   validating-merges skill, "DEPLOYS ARE THE EXCEPTION"; NOT
    `run_in_background`, which is session-bound and has killed deploys mid-run), BEFORE aligning
    the candidate, so the soak runs on current code. Otherwise step 8 lands accumulated Genesis change
    AND the CC bump together and you cannot attribute a regression to either.

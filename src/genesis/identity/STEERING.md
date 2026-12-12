@@ -4,8 +4,9 @@ Rules below are hard constraints on Genesis behavior, set by the user.
 Genesis MUST NOT violate these rules under any circumstances.
 
 When the user gives strong negative feedback ("never do X", "stop doing Y"),
-a new rule is kept in this install's STEERING.local.md, after the rules below.
-No rule is ever dropped from that file.
+Genesis may learn a rule from it, kept in its learned-rules store unless
+learned rules are turned off. Rules the user writes are kept in this install's
+STEERING.local.md, after the rules below. No rule is ever dropped from that file.
 
 ---
 

@@ -2,10 +2,9 @@
 
 CONVERSATION.md and STEERING.md are never written in place: an edit is stored
 as the ``<stem>.local.md`` layer that makes the file resolve to it
-(``identity.paths.layer_for``), under the identity directory's lock, which the
-steering writer also takes. Reads return the resolved text with a version a
-save must send back, so a stale save is refused rather than dropping a rule
-captured while the editor was open.
+(``identity.paths.layer_for``), under the identity directory's lock. Reads
+return the resolved text with a version a save must send back. A stale save
+is refused, preserving edits made while the editor was open.
 
 Both functions return ``(body, status)`` for the route to send as JSON.
 """
@@ -77,7 +76,7 @@ def read_layer(identity_dir: Path, name: str) -> tuple[dict, int]:
         # shipped or local path is refused before the resolver opens it.
         identity_paths.read_regular(identity_dir / name)
         identity_paths.read_regular(local)
-        content = identity_paths.read_identity(name, identity_dir)
+        content = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to read identity file %s: %s", name, exc, exc_info=True)
         return {"name": name, "content": "(failed to read file)"}, 500
@@ -100,7 +99,7 @@ def save_layer(
             # resolver opens it, so the lock is never held across a blocking read.
             existing = identity_paths.read_regular(local)
             default = identity_paths.read_regular(shipped)
-            current = identity_paths.read_identity(name, identity_dir)
+            current = identity_paths.read_identity(name, identity_dir, strict=True)
             if base_version != version(current):
                 return {
                     "error": f"{name} changed since you opened it; reload it and edit again"
@@ -120,7 +119,7 @@ def save_layer(
                     }, 422
                 if layer or existing is not None:
                     identity_paths.write_atomic(local, layer)
-                saved = identity_paths.read_identity(name, identity_dir)
+                saved = identity_paths.read_identity(name, identity_dir, strict=True)
     except Exception as exc:
         logger.error("Failed to save identity layer %s: %s", name, exc, exc_info=True)
         return {"error": "write failed"}, 500

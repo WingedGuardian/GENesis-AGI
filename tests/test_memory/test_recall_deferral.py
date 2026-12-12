@@ -224,6 +224,9 @@ async def test_stats_carries_substage_timings(mock_qdrant, mock_crud, mock_links
     stats: dict = {}
     await retriever.recall("test", limit=5, stats=stats, defer_side_effects=True)
     for key in (
+        "reembed_ms",
+        "vector_queue_ms",
+        "vector_call_ms",
         "vector_ms",
         "event_ms",
         "expand_ms",
@@ -235,6 +238,24 @@ async def test_stats_carries_substage_timings(mock_qdrant, mock_crud, mock_links
     ):
         assert key in stats, f"missing {key} in {stats}"
         assert isinstance(stats[key], float)
+    # Every planned search was submitted, started and finished.
+    assert stats["vector_planned"] >= 1
+    assert (
+        stats["vector_planned"]
+        == stats["vector_submitted"]
+        == stats["vector_started"]
+        == stats["vector_done"]
+    )
+
+    # A-4: the same keys reach the timings the cancel log line and trace carry.
+    from genesis.memory import proactive
+
+    timings: dict = {}
+    proactive._fold_engine_substages(timings, stats)
+    for key in ("reembed", "vector_queue", "vector_call", "vector", "assembly"):
+        assert key in timings, f"{key} lost in the fold: {sorted(timings)}"
+    for key in ("vector_planned", "vector_submitted", "vector_started", "vector_done"):
+        assert timings[key] == stats[key]
 
     # Drain the deferred task so it doesn't outlive the test.
     for _ in range(20):

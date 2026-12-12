@@ -172,7 +172,17 @@ with `"cut": true` is the one that counts. A run Claude Code kills anyway leaves
 The server response carries `timings_ms` with a per-stage breakdown —
 `embed`, `recall`, and (since ac27b693) the recall sub-stages `vector`,
 `event`, `expand`, `fts`, `expired`, `activation`, `breadcrumbs`, `assembly`,
-plus `rerank`, `enrich`, `procedure`, `total`. The read-stage timers
+plus `rerank`, `enrich`, `procedure`, `total`. Further keys say where a
+cancelled request was: `reembed` (the second query embed); `vector_queue` and
+`vector_call` (time waiting for, and inside, the vector store call, written from
+the worker thread) with the counts `vector_planned`, `vector_submitted`,
+`vector_started` and `vector_done` (started above done means it was inside the
+call); `graph` split into `graph_links`, `graph_hydrate` and `graph_pairs`, with
+`graph_emit` when the metric write ran inline and `graph_emit_deferred` or
+`graph_emit_inline`; and `psi_cpu_ms`, `psi_io_ms`, `psi_io_full_ms`,
+`psi_mem_ms` (the container's stall time during the request, null when the
+pressure files cannot be read) plus `proc_cpu_ms` (CPU the whole server process
+used meanwhile). A missing key means that stage never started (the `graph*` keys are also absent when graph expansion is off). The read-stage timers
 (`event`/`fts`/`expired`/`activation`/`breadcrumbs`) decompose the `recall`
 bucket so what used to be an unaccounted residual — read-lock contention on the
 shared connection — is now attributable to a stage. When a call exceeds the
@@ -187,7 +197,8 @@ does the least work needed to build the response and defers the rest:
 
 - **Write-backs and eval emits are deferred.** The `retrieved_count` bumps, the
   J-9 `recall_fired` + diagnostics events, the entity-lane shadow probe, the
-  injection-gate immunity emit, and the procedure `surfaced_count` bump all run
+  injection-gate immunity emit, graph expansion's metric row, and the procedure
+  `surfaced_count` bump all run
   on background tasks AFTER the response returns — they never affect what is
   injected. A fixed in-flight backstop makes recall fall back to running them
   inline (rather than piling up) if they ever drain slower than prompts arrive.

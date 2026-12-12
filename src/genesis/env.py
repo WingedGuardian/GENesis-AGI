@@ -905,6 +905,16 @@ def embed_local_first() -> bool:
     return False
 
 
+def embedding_cache_size_bytes() -> int:
+    """Disk space target for the shared embedding cache."""
+    default = 1_000_000_000
+    value = _local_section("memory").get("embedding_cache_size_bytes", default)
+    if type(value) is int and 0 < value < 2**63:
+        return value
+    logger.warning("Invalid memory.embedding_cache_size_bytes; using 1 GB")
+    return default
+
+
 def build_lane_enabled() -> bool:
     """Check if the autonomous capability-build lane is active.
 

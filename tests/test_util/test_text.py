@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from genesis.util.text import ELLIPSIS, clip_words, first_sentence
+from genesis.util.text import ELLIPSIS, clip_sentences, clip_words, first_sentence
 
 
 def test_text_that_fits_is_returned_unchanged():
@@ -113,3 +113,26 @@ def test_a_hard_cut_skips_leading_whitespace():
 )
 def test_first_sentence(text, expected):
     assert first_sentence(text) == expected
+
+
+def test_clip_sentences_fits_unchanged():
+    text = "One sentence. Another one."
+    assert clip_sentences(text, len(text)) == text
+
+
+def test_clip_sentences_cuts_at_last_sentence_end():
+    text = "First one here. Second one here. Third one here."
+    assert clip_sentences(text, 40) == "First one here. Second one here."
+
+
+def test_clip_sentences_skips_list_markers():
+    text = "Do three things: 1. drop the guard, 2. keep the owner. Then rest now."
+    # The cut must not end on a bare "1." or "2." list marker.
+    assert clip_sentences(text, 60) == "Do three things: 1. drop the guard, 2. keep the owner."
+    assert clip_sentences("Steps a) x. b. y z", 12) == clip_words("Steps a) x. b. y z", 12)
+
+
+def test_clip_sentences_falls_back_to_words():
+    text = "One very long first sentence without any end in sight. Short."
+    assert clip_sentences(text, 30) == clip_words(text, 30)
+    assert clip_sentences(text, 30).endswith(ELLIPSIS)

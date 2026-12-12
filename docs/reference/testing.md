@@ -167,7 +167,10 @@ that fails and then passes does not fail the run, but it is never silent:
   missing (seen once in 16 runs, cause not established); this check keeps such
   a run red.
 - The "Account for retried tests" step lists every retried test, and every
-  test with no outcome, in the run summary.
+  test with no outcome, in the run summary. Test execution, accounting and
+  artifact upload use `runtime/rerun-ledger.json` from successful storage
+  preparation, or `$RUNNER_TEMP/rerun-ledger.json` if preparation did not
+  succeed or its ledger output is empty.
 - On a main push, the `flaky-report` job files each retried test as a `flaky`
   issue titled `Flaky test: <node id>`, or comments on the open one. A
   dispatch runs it as a dry run. Set the repository variable
@@ -497,6 +500,9 @@ It also reports reads of the real credential files (the deployed `secrets.env`,
   box lock file, `/dev`, and `__pycache__` / `.pytest_cache` directories.
 - Each write is classed by where it lands (the deployed checkout, this checkout,
   `~/.genesis`, `~/.claude`, elsewhere in the home) and attributed to the test.
+  The audit resolves `~/.genesis` and `~/.claude` at startup, including when a
+  symlink places the directory outside the home. Test-owned roots still take
+  precedence.
 - The run summary counts tests per class under "audit observations";
   `GENESIS_LIVE_WRITES_REPORT=<file>` writes one escaped tab-separated line per
   (test, class, operation, path), on every run.
@@ -564,7 +570,10 @@ full-suite census is empty.
 Ordinary CI keeps its existing runtime dependency ranges. The shared-only
 protocol and shared CLI suites require the exact versions admitted by
 `genesis.mcp.shared_http._settings.require_qualified_stack`; an unsupported
-ordinary environment explicitly skips those six modules before SDK imports.
+ordinary environment explicitly skips the eleven SDK-specific modules before
+SDK imports. The caller-path policy, read-location API and ordinary preparation
+tests remain ordinary tests; policy and preparation also run in the qualified
+protocol selection.
 Pure configuration and missing/later-version refusal tests remain ordinary
 tests in `tests/test_mcp/test_shared_http_settings.py`.
 
@@ -576,8 +585,8 @@ qualification refusal becomes a collection error in this job. No production
 version, feature, credential or rollout gate changes.
 
 The protocol step names admission, policy, actual HTTP, shared CLI, explicit
-forwarder and forwarder HTTP-error modules, plus the SDK-independent credential
-reader tests. The CLI checks start all four real factories with disposable local
+forwarder and forwarder HTTP-error modules, the caller-path suites, ordinary
+health/memory preparation, and SDK-independent credential reader tests. The CLI checks start all four real factories with disposable local
 dependencies, exercise catalog/authentication/read calls over TCP, and observe
 SDK shutdown and registered-owner drainage before resource closure on SIGTERM.
 They also exercise path/abstract readiness datagrams after bind and cleanup on
@@ -589,9 +598,48 @@ typed IDs, cancellation, EOF under initialization/output pressure, long/large
 replies, legacy callbacks, busy neighbors, malformed JSON/SSE and no replay
 after a recorded effect. HTTP-error tests enumerate redirect/status/content-type
 and typed-business-error branches through the actual SDK with in-memory HTTP.
+Caller-path sessions compare actual ingestion/document/resume/golden-set/replay/
+task wrappers against ordinary caller-cwd oracles, keeping file loaders, plan
+guards, owned SQLite and original manifest identities. External execution uses
+explicit synthetic provider, CC and PageIndex boundaries. They exercise both
+protocol eras, colliding server files, old cache units, bad/misbound metadata
+and valid unhinted absolute inputs. Both HTTP routes retain auth/authority,
+envelope/body, catalog and shared session-cap/cleanup tests. A missing-route
+fixture models an older backend's route table at startup and after rollback;
+this does not certify an installed older release. Actual wrappers additionally
+refuse lost scope before orchestrator/runtime construction. Resume checks cover
+disappearing files, an absolute-looking literal that becomes a file, and
+non-regular input. The task cases cover required fields and failed home
+expansion in both protocol eras. Ordinary API tests
+cover cache states, copied originals, batch spelling/symlinks, tree keys/HOME
+guards and real PDF extraction with pool shutdown. The file-origin cases
+exercise atomic claim publication, orphan artifacts, legacy refusal and
+re-ingestion through the same key. The shared ingestion fixture also verifies
+that refusing an unverified legacy key preserves its saved data and stops
+before distillation. The local reconciliation command is launched from an
+isolated HOME for preview, apply and idempotent retry. Both shared protocol
+eras verify legacy cache reuse and explicit indexing after a confirmed claim.
+Ordinary batch tests cover re-distillation of changed content and cache reuse
+for unchanged content.
+The ingestion fixtures verify the actual PageIndex wrapper stages eligible
+documents and removes the copy after submission. The shared fixture exercises
+this through stdio and HTTP in both protocol eras. The worker checks cover
+refusal, copy failures, SDK failure and cancellation while submission settles.
+Ordinary preparation checks enter the actual health/memory lifespans through
+the public in-memory transport, compare complete catalogs, preserve integer and
+string handler IDs, and read seeded SQLite data. They cover both protocol eras,
+external/validator discovery and direct-call refusal, degraded/missing DB and
+memory read-pool success/fallback/closure. The ordinary launchers remain runtime
+consumers of these preparations and retain their separate stdio regression suite.
+For local pre-change comparison, `GENESIS_ORDINARY_BOOTSTRAP_ORACLE` selects a
+retained launcher script only inside the disposable capsule; the candidate copy
+is restored after each completed child. Without it, CI compares the current
+bootstrap and direct prepared consumer against the independent names/data checks.
+`GENESIS_ORDINARY_PREPARATION_EVIDENCE_DIR` optionally preserves synthetic child
+receipts outside pytest's successful-temp-directory cleanup.
 They neither contact a native client/provider nor activate routing.
 Its fresh JUnit report must pass `scripts/check_skip_ceiling.py` with zero skips
-and a floor of 262 cases. Installation, collection, test or report-check failure
+and a floor of 403 cases. Installation, collection, test or report-check failure
 fails the job; missing or filtered workflow runs do not qualify a PR. Closing
 checks its actual head/base result. Ordinary skip-budget changes require observed
 skip identities; this workflow does not raise that budget automatically.

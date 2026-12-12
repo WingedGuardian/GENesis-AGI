@@ -122,7 +122,11 @@ def prepare(payload: object) -> list[tuple[list[str], dict, float]]:
     return [call("secrets_env_access_guard", payload)]
 
 
-def child_result(code: int, stdout: bytes, stderr: bytes) -> str:
+class ApprovalRequired(Refused):
+    """A completed guard asked for the owner's approval."""
+
+
+def child_result(code: int, stdout: bytes, stderr: bytes, event_name: str = "PreToolUse") -> str:
     if code == 2:
         raise Refused(stderr.decode(errors="replace").strip() or "Guard denied the action")
     if code:
@@ -139,7 +143,7 @@ def child_result(code: int, stdout: bytes, stderr: bytes) -> str:
         specific = result.get("hookSpecificOutput")
         if (not isinstance(specific, dict) or not specific
                 or set(specific) - {"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext"}
-                or specific.get("hookEventName", "PreToolUse") != "PreToolUse"):
+                or specific.get("hookEventName", "PreToolUse") != event_name):
             raise ValueError("Unexpected guard output")
         decision = specific.get("permissionDecision")
         reason = specific.get("permissionDecisionReason", "")
@@ -147,7 +151,8 @@ def child_result(code: int, stdout: bytes, stderr: bytes) -> str:
         if not isinstance(reason, str) or not isinstance(context, str):
             raise ValueError("Malformed guard explanation")
         if decision in {"ask", "deny"}:
-            raise Refused((reason or "Guard requires approval") + "; stop and raise this with the owner")
+            refusal = ApprovalRequired if decision == "ask" else Refused
+            raise refusal((reason or "Guard requires approval") + "; stop and raise this with the owner")
         if "permissionDecision" in specific and decision != "allow":
             raise ValueError("Unknown guard decision")
         notes.extend((reason, context))

@@ -56,6 +56,66 @@ def _hits():
     return {(label, op, Path(path).name) for _node, label, op, path in audit._S.hits}
 
 
+def test_install_classes_symlinked_roots_outside_the_home(tmp_path):
+    repo = Path(__file__).resolve().parent.parent
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from tests import _live_fence, _live_writes as audit
+
+root = Path(sys.argv[1]).resolve()
+home, temporary = root / 'home', root / 'temp'
+genesis, claude = root / 'genesis-data', root / 'claude-data'
+allowed = claude / 'test-owned'
+for directory in (home, temporary, genesis, claude, allowed):
+    directory.mkdir()
+(home / '.genesis').symlink_to(genesis, target_is_directory=True)
+(home / '.claude').symlink_to(claude, target_is_directory=True)
+(home / 'genesis').symlink_to(claude / 'checkout', target_is_directory=True)
+(claude / 'checkout').mkdir()
+(genesis / 'cc_oauth_token.env').write_bytes(b'owned')
+(claude / '.credentials.json').write_bytes(b'owned')
+_live_fence._S.installed = True
+_live_fence._S.real_home = str(home)
+audit.install(SimpleNamespace(option=SimpleNamespace(basetemp=str(allowed))))
+assert audit._S.installed
+
+names = ['.genesis/value', '.claude/value', 'genesis/deployed', 'plain']
+for name in names:
+    (home / name).write_bytes(b'owned')
+(allowed / 'ignored').write_bytes(b'owned')
+(temporary / 'ignored').write_bytes(b'owned')
+assert (home / '.genesis/cc_oauth_token.env').read_bytes() == b'owned'
+assert (home / '.claude/.credentials.json').read_bytes() == b'owned'
+(home / '.genesis').unlink()
+(home / '.claude').unlink()
+
+expected = {
+    ('~/.genesis', str(genesis / 'value')),
+    ('~/.claude', str(claude / 'value')),
+    ('the deployed checkout (~/genesis)', str(claude / 'checkout/deployed')),
+    ('elsewhere in the home', str(home / 'plain')),
+    ('credential file read', str(genesis / 'cc_oauth_token.env')),
+    ('credential file read', str(claude / '.credentials.json')),
+    ('~/.genesis', str(home / '.genesis')),
+    ('~/.claude', str(home / '.claude')),
+}
+observed = {(label, path) for _, label, _, path in audit._S.hits}
+assert observed == expected, (observed, expected)
+assert audit._S.faults == 0
+""", str(tmp_path)],
+        cwd=repo,
+        env={**os.environ, "TMPDIR": str(tmp_path / "temp"), "PYTHONPATH": os.pathsep.join((str(repo), str(repo / "src")))},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
 @pytest.mark.parametrize("operation", ["remove", "rename", "mkdir", "rmdir", "rmtree", "link", "symlink"])
 def test_name_operations_resolve_symlink_parent_before_dotdot(home, operation):
     live = home / ".genesis"

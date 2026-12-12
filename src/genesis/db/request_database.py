@@ -11,13 +11,14 @@ import asyncio
 import logging
 import math
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import anyio
+from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
 
 from genesis.db.connection import (
     DEFAULT_CHECKOUT_TIMEOUT_S,
@@ -102,7 +103,7 @@ class _Cursor:
                 yield row
 
 
-async def _settle(task: asyncio.Task) -> Any:
+async def settle_resource_task(task: asyncio.Task) -> Any:
     """Finish owned cleanup despite level cancellation and repeated cancel()."""
     interrupted = None
     with anyio.CancelScope(shield=True):
@@ -253,7 +254,7 @@ class RequestDatabase:
             self._unclosed.add(lease)
             logger.error("Database or physical resource closure could not be confirmed")
 
-    async def run_in_thread(self, fn, /, *args, **kwargs) -> Any:
+    async def run_in_thread(self, fn, /, *args, settle_on_submit_error: bool = False, **kwargs) -> Any:
         """Keep a live unit and its admission until synchronous work terminates.
 
         Uses the loop's existing executor. Lease budgets bound DB connections,
@@ -269,9 +270,14 @@ class RequestDatabase:
                 # run_in_executor can raise after enqueue. No proxy is not
                 # proof that a non-idempotent operation did not start.
                 self._closing = True
+                if settle_on_submit_error:
+                    try:
+                        return await settle_resource_task(self._worker(work.result()))
+                    except UnconfirmedWork:
+                        pass  # the wrapper was disarmed before it could start
                 raise DatabaseScopeError("Physical work submission is unconfirmed") from exc
             try:
-                return await _settle(self._worker(work.result()))
+                return await settle_resource_task(self._worker(work.result()))
             except UnconfirmedWork as exc:
                 self._closing = True
                 raise DatabaseScopeError("Physical resource work is unconfirmed") from exc
@@ -328,7 +334,7 @@ class RequestDatabase:
             try:
                 if opening is not None:
                     cleanup = self._worker(self._finish_unit(opening, lease, success))
-                    await _settle(cleanup)
+                    await settle_resource_task(cleanup)
             finally:
                 if lease.admission is not None:
                     self._release_lease(lease)
@@ -518,8 +524,30 @@ def spawn_database_task(db, coroutine, **task_options) -> asyncio.Task:
     return tracked_task(coroutine, **task_options)
 
 
-async def run_resource_thread(db, fn, /, *args, **kwargs) -> Any:
-    """Retain facade ownership; preserve ordinary legacy thread cancellation."""
-    if isinstance(db, RequestDatabase):
-        return await db.run_in_thread(fn, *args, **kwargs)
-    return await asyncio.to_thread(fn, *args, **kwargs)
+async def run_resource_thread(db, fn, /, *args, settle_on_cancel: bool = False, **kwargs) -> Any:
+    """Retain facade ownership or explicitly settle lock-owned work before returning."""
+    if not settle_on_cancel:
+        if isinstance(db, RequestDatabase):
+            return await db.run_in_thread(fn, *args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    await checkpoint()
+    task = asyncio.current_task()
+    cancellations = task.cancelling()
+    try:
+        if isinstance(db, RequestDatabase):
+            result = await db.run_in_thread(fn, *args, settle_on_submit_error=True, **kwargs)
+        else:
+            work = PhysicalWork(fn, args, kwargs)
+            # If submission raises after enqueue, the physical record waits
+            # for running work or disarms the unstarted wrapper.
+            with suppress(Exception):
+                work.submit()
+            result = await settle_resource_task(asyncio.create_task(work.result()))
+    except Exception as exc:
+        if task.cancelling() > cancellations:
+            raise asyncio.CancelledError from exc
+        await checkpoint_if_cancelled()
+        raise
+    await checkpoint_if_cancelled()
+    return result

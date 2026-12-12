@@ -54,9 +54,10 @@ and `python -m genesis restore --database-only`; the staged replacement is
 validated before atomic installation. A healthy replacement inode makes the old
 quarantine stale and permits service restart, while the failed original remains
 preserved as the pre-restore forensic copy.
-When the live database is currently quarantined, database-only recovery may
-replace it even if the damaged file has a newer mtime; the newer-destination
-guard remains in force for non-quarantined databases.
+Database-only recovery may replace a currently quarantined database. A normal
+restore keeps an existing healthy database and existing memory, eval, and local
+config overlay files when it checks those destinations. Use `--force` to replace
+them. Checkout and download timestamps do not establish the age of their data.
 If restore cannot determine that quarantine state (for example, the integrity
 checker cannot start), it aborts instead of treating the database as healthy.
 

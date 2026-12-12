@@ -332,6 +332,10 @@ class TestWiredHooksFenceGuardrail:
             f"fence — add them to _HOOK_SURFACE_FILES in git_push_guard.py: {outside}"
         )
 
+    def test_ordinary_codex_hook_and_its_configuration_are_gate_surface(self):
+        assert _mod._is_hook_surface_path(".codex/config.toml")
+        assert _mod._is_hook_surface_path("scripts/codex_shared_guards.py")
+
 
 class TestRound1P2Regressions:
     """Codex round-1 P2s: record validation, row-count cap, config fence."""

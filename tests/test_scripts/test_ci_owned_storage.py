@@ -18,8 +18,19 @@ SELECT = re.compile(
 )
 
 
-def _selection(value, outputs, outcome):
+LEDGER_FALLBACK = "${{ runner.temp }}/rerun-ledger.json"
+LEDGER_SELECTION = (
+    "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger "
+    "|| format('{0}/rerun-ledger.json', runner.temp) }}"
+)
+
+
+def _selection(value, outputs, outcome, runner_temp=None):
     """Resolve only our asserted fixed expression, not the Actions language."""
+    if value in (LEDGER_SELECTION, LEDGER_FALLBACK):
+        if value == LEDGER_SELECTION and outcome == "success" and outputs.get("rerun_ledger"):
+            return outputs["rerun_ledger"]
+        return str(Path(runner_temp) / "rerun-ledger.json")
     match = SELECT.fullmatch(value)
     if match:
         key, fallback = match.groups()
@@ -37,8 +48,8 @@ def _outputs(path):
     return dict(line.split("=", 1) for line in path.read_text().splitlines())
 
 
-def _run_consumer(step, outputs, env, summary):
-    selected = {key: _selection(value, outputs, "success") for key, value in step.get("env", {}).items()}
+def _run_consumer(step, outputs, env, summary, outcome="success"):
+    selected = {key: _selection(value, outputs, outcome, env["RUNNER_TEMP"]) for key, value in step.get("env", {}).items()}
     child_env = {**env, **selected, "GITHUB_STEP_SUMMARY": str(summary),
                  "PATH": str(Path(sys.executable).parent) + os.pathsep + env["PATH"]}
     return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]],
@@ -71,14 +82,15 @@ def test_prepared_storage_paths_are_siblings_and_audit_upload_excludes_runtime(t
     assert _outputs(env_file)["GENESIS_LIVE_WRITES_REPORT"] == str(audit / "rows.tsv")
     assert Path(outputs["active_file"]).parent == runtime
     assert Path(outputs["hypothesis_directory"]).parent == runtime
+    assert Path(outputs["rerun_ledger"]) == runtime / "rerun-ledger.json"
     assert audit.is_dir() and runtime.is_dir() and list(audit.iterdir()) == list(runtime.iterdir()) == []
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "skipped", "cancelled"])
 @pytest.mark.parametrize("value", ["", "/owned complete/path", "/truncated"])
-def test_failed_or_partial_storage_handoff_uses_consistent_fallbacks(outcome, value):
+def test_failed_or_partial_storage_handoff_uses_consistent_fallbacks(tmp_path, outcome, value):
     tests, summary, artifact, dormancy = _consumers()
-    outputs = {key: value for key in ("hypothesis_directory", "junit_report", "active_file")}
+    outputs = {key: value for key in ("hypothesis_directory", "junit_report", "active_file", "rerun_ledger")}
     expected = value if outcome == "success" and value else "junit.xml"
     for step in (tests, summary, dormancy):
         expression = step["env"].get("GENESIS_JUNIT_REPORT", "junit.xml")
@@ -88,16 +100,22 @@ def test_failed_or_partial_storage_handoff_uses_consistent_fallbacks(outcome, va
     for step in (tests, summary):
         assert _selection(step["env"]["GENESIS_ACTIVE_TEST_FILE"], outputs, outcome) == (value if outcome == "success" and value else "active-test.txt")
     assert _selection(tests["env"]["HYPOTHESIS_STORAGE_DIRECTORY"], outputs, outcome) == (value if outcome == "success" and value else "")
+    expression = tests["env"]["GENESIS_RERUN_LEDGER"]
+    assert expression == LEDGER_SELECTION
+    fallback = str(tmp_path / "rerun-ledger.json")
+    assert _selection(expression, outputs, outcome, tmp_path) == (value if outcome == "success" and value else fallback)
 
 
-def _native(tmp_path, workers, *, result="pass"):
+def _native(tmp_path, workers, *, result="pass", prepare_outcome="success"):
     prepared = tmp_path / "preparation with spaces"
     prepared.mkdir()
     run, _, output_file = _prepare(prepared)
     assert run.returncode == 0, run.stderr
     outputs = _outputs(output_file)
     step = _consumers()[0]
-    selected = {key: _selection(value, outputs, "success") for key, value in step["env"].items()}
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    selected = {key: _selection(value, outputs, prepare_outcome, runner_temp) for key, value in step["env"].items()}
     checkout = tmp_path / "checkout with spaces"
     checkout.mkdir()
     temporary = tmp_path / "temporary"
@@ -107,13 +125,13 @@ def _native(tmp_path, workers, *, result="pass"):
     report = Path(outputs["directory"]) / "rows.tsv"
     env = {**os.environ, **selected, "GENESIS_LIVE_WRITES_REPORT": str(report),
            "GENESIS_LIVE_WRITES_RUN_ID": "owned-storage-native", "GENESIS_PYTEST_LOCK": "0",
-           "GENESIS_BIG_TMP": str(temporary), "TMPDIR": str(prepared), "CI": "1",
+           "GENESIS_BIG_TMP": str(temporary), "TMPDIR": str(prepared), "RUNNER_TEMP": str(runner_temp), "CI": "1",
            "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "src"))),
            "PYTHONDONTWRITEBYTECODE": "1", "OWNED_SENTINEL": str(sentinel), "OWNED_RESULT": result,
            "OWNED_BRANCH": str(ROOT)}
     # A new, explicitly owned marker belongs to this independent child. It must
     # not inherit the outer run's marker ownership or redirected HOME token.
-    for key in ("GENESIS_ACTIVE_TEST_OWNER", "GENESIS_TEST_PRIVATE_HOME", "GENESIS_TEST_HOME_BEFORE",
+    for key in ("GENESIS_ACTIVE_TEST_OWNER", "GENESIS_RERUN_LEDGER_OWNER", "GENESIS_TEST_PRIVATE_HOME", "GENESIS_TEST_HOME_BEFORE",
                 "PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT", "PYTEST_XDIST_TESTRUNUID"):
         env.pop(key, None)
     if "HYPOTHESIS_STORAGE_DIRECTORY" not in selected:
@@ -154,6 +172,11 @@ def test_owned_property(value):
     database.save(b"owned-key", b"owned-value")
     assert b"owned-value" in list(database.fetch(b"owned-key"))
     assert value + 0 == value
+attempts = 0
+def test_owned_retry():
+    global attempts
+    attempts += 1
+    assert attempts == 2
 def test_owned_result():
     if os.environ["OWNED_RESULT"] == "crash":
         os._exit(7)
@@ -161,7 +184,7 @@ def test_owned_result():
 ''')
     junit = selected.get("GENESIS_JUNIT_REPORT", "junit.xml")
     command = [sys.executable, "-m", "pytest", "test_owned.py", "-q", "-c", "pytest.ini",
-               "-p", "timeout", "-o", "timeout=60", "--junit-xml=" + junit,
+               "-p", "timeout", "-o", "timeout=60", "--force-reruns=1", "--junit-xml=" + junit,
                "--basetemp=" + str(temporary / "pytest")]
     if workers:
         command += ["-n", str(workers), "--dist=loadfile", "--max-worker-restart=0"]
@@ -189,7 +212,21 @@ def test_real_pytest_storage_and_diagnostic_consumers(tmp_path, workers, result)
     assert set(receipt["expected_workers"]) == set(receipt["merged_workers"]) == set(receipt["workers"])
     assert receipt["unreported"] == []
     assert any(row[3] == str(sentinel) for row in rows), "real seeded observations were lost"
-    assert not any(".hypothesis" in row[3] or row[3].endswith(("/junit.xml", "/active-test.txt")) for row in rows), rows
+    assert not any(".hypothesis" in row[3] or row[3].endswith(("/junit.xml", "/active-test.txt", "/rerun-ledger.json")) for row in rows), rows
+    retry_ledger = Path(outputs["junit_report"]).with_name("rerun-ledger.json")
+    ledger = json.loads(retry_ledger.read_bytes())
+    assert ledger["collected"] == ledger["with_outcome"] == 3 and ledger["missing"] == 0
+    assert ledger["rerun_passed"] == ["test_owned.py::test_owned_retry"]
+    assert ledger["rerun_failed"] == (["test_owned.py::test_owned_result"] if result == "failure" else [])
+    _, steps = _steps()
+    retry_summary = next(step for step in steps if step.get("name") == "Account for retried tests")
+    retry_upload = next(step for step in steps if step.get("name") == "Preserve the retry ledger")
+    uploaded_path = _selection(retry_upload["with"]["path"], outputs, "success", env["RUNNER_TEMP"])
+    assert Path(uploaded_path) == retry_ledger
+    summary_file = tmp_path / "retry-summary"
+    accounting = _run_consumer(retry_summary, outputs, env, summary_file)
+    assert accounting.returncode == 0, accounting.stdout + accounting.stderr
+    assert "test_owned.py::test_owned_retry" in summary_file.read_text()
     _, summary_step, artifact, dormancy = _consumers()
     summary_file = tmp_path / "summary"
     summary = _run_consumer(summary_step, outputs, env, summary_file)
@@ -210,6 +247,24 @@ def test_real_crash_keeps_relocated_marker_for_missing_report_summary(tmp_path):
     summary = _run_consumer(_consumers()[1], outputs, env, summary_file)
     assert summary.returncode == 0, summary.stderr
     assert "test_owned_result" in summary_file.read_text(), summary_file.read_text()
+
+
+def test_failed_preparation_keeps_the_real_retry_accounting_path(tmp_path):
+    child, outputs, _, env, _ = _native(tmp_path, 0, prepare_outcome="failure")
+    assert child.returncode == 0, child.stdout + child.stderr
+    ledger = Path(env["RUNNER_TEMP"]) / "rerun-ledger.json"
+    assert not Path(outputs["rerun_ledger"]).exists(), "failed prep must not select its output"
+    _, steps = _steps()
+    account = next(step for step in steps if step.get("name") == "Account for retried tests")
+    upload = next(step for step in steps if step.get("name") == "Preserve the retry ledger")
+    assert _selection(upload["with"]["path"], outputs, "failure", env["RUNNER_TEMP"]) == str(ledger)
+    summary_file = tmp_path / "retry-summary"
+    run = _run_consumer(account, outputs, env, summary_file, outcome="failure")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "test_owned.py::test_owned_retry" in summary_file.read_text()
+    ledger.unlink()
+    run = _run_consumer(account, outputs, env, tmp_path / "missing-summary", outcome="failure")
+    assert run.returncode == 1 and b"No retry ledger" in run.stdout, run.stdout + run.stderr
 
 
 def test_real_partial_output_failure_cannot_select_a_truncated_path(tmp_path):

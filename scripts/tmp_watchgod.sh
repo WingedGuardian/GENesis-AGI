@@ -162,7 +162,8 @@ _WG_TUNABLES="CC_TMP_DIR DOWNLOADS_DIR WATCHGOD_ACT WATCH_EXTRA_PATHS RESERVE_MA
     POLL_INTERVAL FAST_POLL_INTERVAL
     PRESSURE_RETRIGGER_S DG_ATTRIBUTION_PATHS
     DG_YELLOW_PCT DG_ORANGE_PCT DG_RED_PCT DG_RED_MIN_MB
-    DG_ETA_YELLOW_MIN DG_ETA_ORANGE_MIN DG_ETA_RED_MIN DG_META_RED_PCT DG_UNALLOC_RED_MB
+    DG_ETA_YELLOW_MIN DG_ETA_ORANGE_MIN DG_ETA_RED_MIN DG_ETA_ORANGE_HOLD_S
+    DG_META_RED_PCT DG_UNALLOC_RED_MB
     CC_SWEEP_INTERVAL_S CC_SWEEP_AGE_MIN CC_SWEEP_PRESSURE_AGE_MIN OOM_CONTAINED_SLICES
     DG_RUNAWAY_PCT DG_RUNAWAY_RATE_PCT DG_RUNAWAY_MIN_MB"
 declare -A _WG_BASE=()
@@ -199,6 +200,7 @@ load_config() {
     local kv k d min
     for kv in DG_YELLOW_PCT:15:0 DG_ORANGE_PCT:8:0 DG_RED_PCT:3:0 DG_RED_MIN_MB:3072:0 \
               DG_ETA_YELLOW_MIN:360:0 DG_ETA_ORANGE_MIN:60:0 DG_ETA_RED_MIN:10:0 \
+              DG_ETA_ORANGE_HOLD_S:90:0 \
               DG_META_RED_PCT:80:0 DG_UNALLOC_RED_MB:1024:0 RESERVE_MAX_MB:2048:0 \
               PRESSURE_RETRIGGER_S:600:0 CC_SWEEP_INTERVAL_S:3600:0 \
               CC_SWEEP_AGE_MIN:10080:1440 CC_SWEEP_PRESSURE_AGE_MIN:2880:1440 \
@@ -793,7 +795,7 @@ NEXT_POLL=$POLL_INTERVAL
 
 check_disks() {
     local now io_now writers dt p dev m free total quota unalloc meta fstype
-    local used binding rate eta floor etat tier fast=0
+    local used binding rate eta floor etat raw_tier tier fast=0
     now="$(date +%s)"
     io_now="$(dg_io_snapshot)"
     dt=$(( now - _IO_PREV_T ))
@@ -861,7 +863,7 @@ check_disks() {
     # Keys hold no "_", so the key is everything between the first two.
     local ef ek
     if (( ${#order[@]} )); then
-        for ef in "$DG_STATE_DIR"/episode_* "$DG_STATE_DIR"/rate_*; do
+        for ef in "$DG_STATE_DIR"/episode_* "$DG_STATE_DIR"/rate_* "$DG_STATE_DIR"/etahold_*; do
             [[ -e "$ef" ]] || continue
             ek="${ef##*/}"; ek="${ek#*_}"; ek="${ek%%_*}"
             [[ -n "${meas_of[$ek]:-}" ]] && continue
@@ -889,7 +891,10 @@ check_disks() {
         eta="$(dg_eta_min "$free" "$rate")"
         floor="$(dg_floor_tier "$free" "$total" "$unalloc" "$meta")"
         etat="$(dg_eta_tier "$eta")"
-        tier="$(dg_tier "$floor" "$etat")"
+        raw_tier="$(dg_tier "$floor" "$etat")"
+        # Pages and levers wait out a short ETA-only ORANGE; the runaway
+        # response below (RW_TIER) does not, since a runaway is what it is for.
+        tier="$(dg_eta_orange_hold "$key" "$floor" "$raw_tier" "$now")"
         [[ "$tier" == orange || "$tier" == red || "$etat" != green ]] && fast=1
 
         tier_of[$key]="$tier"; free_of[$key]="$free"; total_of[$key]="$total"
@@ -899,7 +904,7 @@ check_disks() {
         fi
         # Canonical root: /proc names a held file by its resolved path.
         rw_domains+="${key} ${key%%[qm]*} ${total} $(wg_canon "$p")"$'\n'
-        RW_TIER[$key]="$tier"
+        RW_TIER[$key]="$raw_tier"
 
         [[ -n "$DISK_JSON" ]] && DISK_JSON+=", "
         DISK_JSON+="$(_wg_json_str "$p"): {\"tier\": \"$tier\", \"floor_tier\": \"$floor\", \"free_mb\": $free, \"total_mb\": $total, \"used_pct\": $(( total > 0 ? used * 100 / total : 0 )), \"eta_min\": $([[ "$eta" == - ]] && echo null || echo "$eta"), \"rate_mb_per_min\": $rate, \"quota\": $([[ $quota == 1 ]] && echo true || echo false), \"unalloc_mb\": $([[ "$unalloc" == - ]] && echo null || echo "$unalloc"), \"meta_pct\": $([[ "$meta" == - ]] && echo null || echo "$meta"), \"fstype\": $(_wg_json_str "$fstype")}"

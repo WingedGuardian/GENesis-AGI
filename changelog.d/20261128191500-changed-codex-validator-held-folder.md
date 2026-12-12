@@ -1,1 +1,0 @@
-- The Codex validator now saves held closing verdicts in the same `~/.genesis/output/pr-verifications/awaiting-review/` folder as the Claude Code validator, and keeps its scratch files under `~/.genesis/output/validator-runs/` instead of `~/tmp/validator`, which disk hygiene pruned after a week. Re-qualify the Codex validator before its next launch.

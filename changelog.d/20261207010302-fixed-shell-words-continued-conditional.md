@@ -1,0 +1,1 @@
+- The shared shell word reader no longer names a word inside a `[[ … ]]` conditional as a command when a line continuation follows or splits the `[[`, so a command-specific exemption cannot fire on conditional data.

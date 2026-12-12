@@ -29,6 +29,9 @@ from pathlib import Path
 TITLE = "Gate defect corpus: the weekly run found a test owed"
 #: Applied at creation: premise-gate never runs on an issue this workflow opens.
 LABEL = "premises-missing"
+#: One label per required axis (config/issue_labels.yaml), for the same reason;
+#: tests/test_scripts/test_gate_corpus_issue.py pins these to the file.
+AXIS_LABELS = ("kind:gap", "area:tooling", "source:ci", "priority:normal")
 _MARKER = "<!-- gate-corpus-findings:"
 #: The public can open an issue with this title or post this marker, so only what the
 #: workflow's own token wrote counts. `gh` names that account differently by endpoint.
@@ -88,12 +91,16 @@ _LABEL_ARGS = [
 
 
 def _ensure_label(repo: str, gh: Runner) -> None:
-    """Create LABEL where it does not exist yet (a fork, a fresh clone), as
-    premise_gate.apply does. gh refuses when it already exists, the usual case,
-    so that refusal is ignored: a label that really is missing makes the create
-    that follows fail, and that failure turns the job red."""
+    """Create LABEL and the axis labels where they do not exist yet (a fork, a
+    fresh clone), as premise_gate.apply does. gh refuses when one already exists,
+    the usual case, so that refusal is ignored: a label that really is missing
+    makes the create that follows fail, and that failure turns the job red."""
     with contextlib.suppress(subprocess.SubprocessError):
         gh(["label", "create", LABEL, "--repo", repo, *_LABEL_ARGS])
+    for name in AXIS_LABELS:
+        with contextlib.suppress(subprocess.SubprocessError):
+            gh(["label", "create", name, "--repo", repo, "--color", "ededed",
+                "--description", "Required issue label; see config/issue_labels.yaml"])
 
 
 def file_findings(path: Path, repo: str, run_url: str, gh: Runner = _gh) -> str:
@@ -111,7 +118,8 @@ def file_findings(path: Path, repo: str, run_url: str, gh: Runner = _gh) -> str:
         # The label comes with the create: an issues event this workflow's token
         # causes starts no other workflow run, so premise-gate never sees it.
         _ensure_label(repo, gh)
-        gh(["issue", "create", "--repo", repo, "--title", TITLE, "--body", body, "--label", LABEL])
+        labels = [arg for name in (LABEL, *AXIS_LABELS) for arg in ("--label", name)]
+        gh(["issue", "create", "--repo", repo, "--title", TITLE, "--body", body, *labels])
         return "opened an issue"
     number = issue["number"]
     if _already_said(repo, number, body, gh):

@@ -29,6 +29,7 @@ _REAL_SERVER_MODULES = (
     "genesis.mcp.outreach_mcp",
     "genesis.mcp.recon_mcp",
     "genesis.mcp.discord_bot_mcp",
+    "genesis.mcp.ego_recall",
 )
 
 

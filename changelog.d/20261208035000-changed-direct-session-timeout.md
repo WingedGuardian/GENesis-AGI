@@ -1,0 +1,1 @@
+- **Direct background sessions get two hours by default.** `direct_session_run` now defaults to a 120-minute limit and accepts up to 240 minutes (was 15 and 60). A content session was cut at the old default while still working. A caller can still ask for less.

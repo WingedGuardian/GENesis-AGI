@@ -1,0 +1,1 @@
+- A session can now read the Guardian's Claude Code auth canary without the host shell: `python -m genesis.guardian.remote canary-status` prints its last result and whether it ran after the latest Guardian deploy, Claude Code upgrade and token change. The same command reads `status` and `version`. Needs the Guardian redeployed for the new gateway verb.

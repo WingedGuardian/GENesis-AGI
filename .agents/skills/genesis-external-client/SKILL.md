@@ -82,8 +82,8 @@ session continuity, or background delivery into this conversation, explain that
 it is not available to Codex yet (the session-lifecycle phase). Do not add
 lifecycle hooks or work around the boundary.
 
-The project also wires a local Codex CLI shell action guard for review budgets.
-It denies actions requiring fresh approval and requests user handoff, without
-registering a Genesis session or persisting approval receipts. See
-`docs/reference/codex-review-stop.md` for activation, tested failures, scope and
-integration limits; this is not universal client enforcement.
+The project wires local Codex hooks for review budgets and shared Genesis
+guards on shell actions and patch targets. A guard requiring fresh approval
+stops the action and returns control to the owner. See
+`docs/reference/codex-review-stop.md` for activation, supported versions and
+scope.

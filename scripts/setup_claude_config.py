@@ -44,7 +44,7 @@ def find_genesis_root() -> Path:
 #   40 MCP processes on one install).
 # tests/test_scripts/test_setup_claude_config.py checks each entry is still in
 # the template and still named by a dispatch profile.
-INTERACTIVE_EXCLUDED_SERVERS = frozenset({"discord-bot"})
+INTERACTIVE_EXCLUDED_SERVERS = frozenset({"discord-bot", "genesis-ego"})
 
 
 def render_mcp_text(template: str, genesis_root: Path) -> str:

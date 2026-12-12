@@ -2165,7 +2165,7 @@ class CCInvoker:
                 claude_path,
             )
 
-    async def _cc_version(self, invocation=None) -> tuple[int, int, int] | None:
+    async def _cc_version(self, invocation=None, *, binary_path: str | None = None) -> tuple[int, int, int] | None:
         """The version of the CC binary this invoker runs, or None if unreadable.
 
         Keyed by the resolved file's (path, inode, mtime), so an update that
@@ -2186,7 +2186,7 @@ class CCInvoker:
             from genesis.cc.peer_helpers import version
 
             return await version(self, invocation)
-        resolved = shutil.which(self._claude_path)
+        resolved = binary_path or shutil.which(self._claude_path)
         if not resolved:
             self._warn_version_once(self._claude_path, "binary not found")
             return None
@@ -2600,20 +2600,7 @@ class CCInvoker:
                 str(inv.model),
                 str(inv.effort),
             )
-        system_prompt = inv.system_prompt
-        if system_prompt and inv.skip_permissions and self._protected_paths:
-            protection_context = self._protected_paths.format_for_prompt()
-            if protection_context:
-                system_prompt = system_prompt + "\n\n" + protection_context
-        append = inv.append_system_prompt
-        if inv.report_status:
-            # After the protected-paths block, so which sessions get that block
-            # is unchanged. With no caller prompt the contract is APPENDED:
-            # --system-prompt would replace Claude Code's default prompt.
-            if system_prompt:
-                system_prompt = system_prompt + "\n\n" + final_status.CONTRACT
-            else:
-                system_prompt, append = final_status.CONTRACT, True
+        system_prompt, append = self._invocation_system_prompt(inv)
         if system_prompt:
             flag = "--append-system-prompt" if append else "--system-prompt"
             args += [flag, system_prompt]
@@ -2633,35 +2620,7 @@ class CCInvoker:
             if inv.peer_segment.tools:
                 args += ["--allowedTools", ",".join(inv.peer_segment.tools)]
             return args  # Never prepare owner hooks/settings or protected context.
-        # Register the dispatch hooks (span capture, Bash allowlist enforcement,
-        # the main-checkout guard) for this session. Dispatched sessions run with
-        # a cwd outside any git repo, so CC never loads the repo's
-        # .claude/settings.json; --settings injects just these hooks and CC merges
-        # them with the user's settings. The first two no-op unless their env var
-        # is set; the guard is always on. See cc_span_settings_path.
-        # The same file pins the session's credential and confinement env at the
-        # settings level, which outranks user and project settings: see
-        # _settings_env_pins.
-        # The async run paths compute the pins in a worker thread (the seal
-        # preparation behind them can block on a lock) and pass them in.
-        pins = (
-            settings_pins
-            if settings_pins is not None
-            else _settings_env_pins(tuple(inv.bash_allowlist))
-        )
-        span_settings = None if probing_provider() else cc_span_settings_path(pins)
-        if span_settings:
-            args += ["--settings", span_settings]
-        else:
-            # No settings FILE (launcher absent, ~/.genesis unwritable): the hooks
-            # cannot be registered, but the env pins still must not be lost — a
-            # session launched without them lets a user or project settings file
-            # restore a credential. Pass them inline (`--settings` takes JSON as
-            # well as a path; the precedence probe used exactly this form). A
-            # Bash-restricted profile is still refused just below, because its
-            # guard is one of the hooks that could not be registered.
-            args += ["--settings", json.dumps({"env": dict(sorted(pins.items()))})]
-        self._refuse_unenforceable_allowlist(inv, span_settings)
+        args += ["--settings", self._invocation_settings(inv, settings_pins)]
         if inv.skip_permissions:
             args.append("--dangerously-skip-permissions")
         if inv.allowed_tools:
@@ -2685,6 +2644,45 @@ class CCInvoker:
     # CC's Bash sandbox root — persistent disk; tmp_watchgod sweeps what ended
     # sessions leave behind.
     _CC_SANDBOX_TMPDIR = Path.home() / ".genesis" / "cc-tmp"
+
+    def _invocation_system_prompt(self, inv: CCInvocation) -> tuple[str | None, bool]:
+        system_prompt = inv.system_prompt
+        if system_prompt and inv.skip_permissions and self._protected_paths:
+            protection_context = self._protected_paths.format_for_prompt()
+            if protection_context:
+                system_prompt = system_prompt + "\n\n" + protection_context
+        append = inv.append_system_prompt
+        if inv.report_status:
+            # After the protected-paths block, so which sessions get that block
+            # is unchanged. With no caller prompt the contract is APPENDED:
+            # --system-prompt would replace Claude Code's default prompt.
+            if system_prompt:
+                system_prompt = system_prompt + "\n\n" + final_status.CONTRACT
+            else:
+                system_prompt, append = final_status.CONTRACT, True
+        return system_prompt, append
+
+    def _invocation_settings(self, inv: CCInvocation, settings_pins: dict[str, str] | None) -> str:
+        # Register the dispatch hooks (span capture, Bash allowlist enforcement,
+        # the main-checkout guard) for this session. Dispatched sessions run with
+        # a cwd outside any git repo, so CC never loads the repo's
+        # .claude/settings.json; --settings injects just these hooks and CC merges
+        # them with the user's settings. The first two no-op unless their env var
+        # is set; the guard is always on. See cc_span_settings_path.
+        # The same file pins the session's credential and confinement env at the
+        # settings level, which outranks user and project settings: see
+        # _settings_env_pins.
+        # The async run paths compute the pins in a worker thread (the seal
+        # preparation behind them can block on a lock) and pass them in.
+        pins = (
+            settings_pins
+            if settings_pins is not None
+            else _settings_env_pins(tuple(inv.bash_allowlist))
+        )
+        span_settings = None if probing_provider() else cc_span_settings_path(pins)
+        self._refuse_unenforceable_allowlist(inv, span_settings)
+        # Preserve the environment pins when the hook file is unavailable.
+        return span_settings or json.dumps({"env": dict(sorted(pins.items()))})
 
     def _build_env(self, inv: CCInvocation | None = None) -> dict[str, str]:
         if inv is not None and inv.peer_segment is not None:
