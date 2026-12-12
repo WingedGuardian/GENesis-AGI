@@ -24,7 +24,7 @@ import json
 import re
 import subprocess
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 _GH_TIMEOUT_S = 180
@@ -280,10 +280,7 @@ def _measure_one_pr(
                               "won't fix", "clipped", "duplicate"]
             ):
                 has_refutation = True
-        if has_refutation:
-            floor_classification = "refuted"
-        else:
-            floor_classification = "real_defect_fixed"
+        floor_classification = "refuted" if has_refutation else "real_defect_fixed"
 
     open_to_first = None if first_review_secs is None else round(first_review_secs, 1)
     open_to_last_fix = None if last_comment_secs >= open_to_merge_secs else round(last_comment_secs, 1)
@@ -345,7 +342,7 @@ def main() -> None:
             prs = json.loads(out)
         except json.JSONDecodeError as exc:
             print(f"pr_rounds_measurement: pr list returned invalid JSON: {exc}", file=sys.stderr)
-            raise SystemExit(2)
+            raise SystemExit(2) from exc
 
         if not prs:
             report = {
@@ -500,7 +497,7 @@ def main() -> None:
             lines += [
                 f"  total PRs: {prs_measured}",
                 "",
-                "findings by severity (across {prs_measured} PRs):".format(prs_measured=prs_measured),
+                f"findings by severity (across {prs_measured} PRs):",
             ]
             for sev, count in report["findings_by_severity"].items():
                 lines.append(f"  {sev}: {count}")
