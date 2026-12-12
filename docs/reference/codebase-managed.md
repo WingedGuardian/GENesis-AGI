@@ -729,16 +729,31 @@ queue holds a rollback journal, capture first opens the live queue through the
 queue's own connection, as the indexer's next open would. SQLite rolls back a
 hot journal and discards one beside an empty database. One commit that rewrites
 the unchanged schema version removes a cold journal left by a crash before its
-first sync, as the queue's next write would. The capture
+first sync, as the queue's next write would. Before SQLite opens the live
+queue, capture holds the queue's initialization lock and refuses a database or
+journal that is not an ordinary single-link file on the queue's mount, or a
+database without a rollback-journal header, so replay refuses a link to a file
+outside the queue that exists when capture runs. SQLite reopens the files by
+path, so a link or a path swapped in after those checks is not caught; capture
+relies on the queue being quiesced for that. The capture
 then copies a queue with no journal and reports `replayed_journal`. Capture
-refuses, without copying, a live journal with a short segment or a failed page
-checksum, a queue that fails SQLite integrity after replay, and a journal that
-survives replay. The header-only cold journal beside a zero-byte database of an
+refuses, without copying, a live journal with a short segment, a failed page
+checksum or a page record outside the database's original size, a queue that
+fails SQLite integrity after replay, and a journal that survives replay. That
+journal check is a best-effort alarm, not a proof: the bytes cannot show a cut
+at a segment boundary, a segment whose count reads zero, a wrong page number
+within range, or a journal zeroed after its pages were written. The
+header-only cold journal beside a zero-byte database of an
 interrupted initialization is kept as is. Restore checks a clean SQLite copy
-read-only and refuses any other journal in a bundle. Verification also requires each
-table's primary keys and unique indexes for its schema version, because the
-cutover and queue writes target them. A successful rehearsal returns the
-schema version and leaves `restore-verified` next to `index-requests`. A failure
+read-only and refuses any other journal in a bundle, so a certified bundle never
+holds a hot journal. Certification then runs the production `strict-cutover` and
+`automatic-ready` commands on a second throwaway copy, removed afterwards, and
+writes `restore-verified` only when both exit 0. So `restore-verified` means
+the production commands accept the copy, not that every key and constraint is
+present: strict cutover currently accepts a queue whose `provider_state` lost
+its key (#5555). A successful rehearsal returns
+the schema version and the cutover state and leaves `restore-verified` next to
+`index-requests`. A failure
 keeps the available copy for diagnosis. Keep the bundle intact and treat both
 locations as private queue data. Production replacement requires its own
 recovery decision.

@@ -26,8 +26,9 @@ def run(*args):
 
 
 def files(root):
+    # The queue's own initialization lock is not queue data; capture takes it.
     return {path.name: (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
-            for path in root.iterdir()}
+            for path in root.iterdir() if path.name != ".queue-db-init.lock"}
 
 
 def make_clean_queue(directory):
@@ -113,13 +114,16 @@ def damage_journal(journal, how):
         del data[300:]
     elif how == "magic":
         data[0] ^= 0xFF
+    elif how == "page-range":
+        # The checksum covers the page body only, so this record still verifies.
+        data[512:516] = (int.from_bytes(data[16:20], "big") + 1).to_bytes(4, "big")
     else:
         page = int.from_bytes(data[24:28], "big")
         data[512 + 4 + page - 200] ^= 0xFF
     journal.write_bytes(bytes(data))
 
 
-@pytest.mark.parametrize("how", ["truncated", "header-cut", "magic", "checksum"])
+@pytest.mark.parametrize("how", ["truncated", "header-cut", "magic", "checksum", "page-range"])
 def test_capture_refuses_damaged_live_journal_without_replaying_it(tmp_path, how):
     source, bundle = tmp_path / "source", tmp_path / "bundle"
     source.mkdir()
@@ -131,6 +135,20 @@ def test_capture_refuses_damaged_live_journal_without_replaying_it(tmp_path, how
     assert "live queue rollback journal is damaged" in capture.stderr
     assert not bundle.exists()
     assert files(source) == original
+
+
+def test_capture_refuses_a_hard_linked_database_before_replay(tmp_path):
+    source, bundle = tmp_path / "source", tmp_path / "bundle"
+    source.mkdir()
+    make_hot_queue(source)
+    outside = tmp_path / "outside.sqlite3"
+    outside.hardlink_to(source / DB)
+    before = (outside.read_bytes(), (source / JOURNAL).read_bytes())
+    capture = run("capture", str(source), str(bundle))
+    assert capture.returncode == 2, capture.stdout
+    assert "single-link" in capture.stderr
+    assert (outside.read_bytes(), (source / JOURNAL).read_bytes()) == before
+    assert not bundle.exists()
 
 
 def test_capture_to_an_existing_bundle_leaves_the_live_journal_alone(tmp_path):
@@ -209,7 +227,11 @@ def test_restores_clean_queue_and_preserves_raw_artifacts(tmp_path):
     snapshot = files(bundle / "index-requests")
     assert snapshot == original
     restore = run("restore", str(bundle), str(destination))
-    assert restore.returncode == 0, restore.stderr
+    # The fixture execution spool is not JSON, so production cutover refuses
+    # to certify; the rehearsal still keeps every raw artifact for diagnosis.
+    assert restore.returncode == 2, restore.stdout
+    assert "production strict-cutover refused the restored queue" in restore.stderr
+    assert sorted(path.name for path in destination.iterdir()) == ["index-requests"]
     copy = destination / "index-requests"
     with sqlite3.connect(copy / DB) as db:
         assert db.execute("SELECT attempts FROM pending").fetchone() == (0,)
@@ -298,6 +320,10 @@ def test_rehearsal_feeds_actual_queue_cli(queue, tmp_path, version):  # noqa: F8
     restore = run("restore", str(bundle), str(destination))
     assert restore.returncode == 0, restore.stderr
     assert json.loads(restore.stdout)["schema_version"] == version
+    # Certified by the production commands on a second copy, which is gone.
+    assert json.loads(restore.stdout)["strict_cutover"] in ("converted", "already_converted")
+    assert sorted(path.name for path in destination.iterdir()) == ["index-requests", "restore-verified"]
+    assert files(destination / "index-requests") == files(bundle / "index-requests")
 
     def marker(*argv):
         return subprocess.run(
@@ -378,27 +404,20 @@ def strip_constraints(database, table):
         db.execute(f"DROP TABLE {table}_keyed")
 
 
-# queue_meta backs the cutover's ON CONFLICT(key) upsert, repo_state backs an
-# INSERT OR IGNORE that would silently duplicate rows, and provider_state is a
-# schema-5 conflict target that only the runtime's column check covered.
-@pytest.mark.parametrize("table", ["queue_meta", "repo_state", "provider_state"])
-def test_refuses_schema_without_required_uniqueness(queue, tmp_path, table):  # noqa: F811
-    if table == "provider_state":
-        db, _ = _old_database(queue, tmp_path, 2)
-        db.close()
-        queue.strict_cutover()
-        source = queue.marker_dir()
-    else:
-        source = tmp_path / "source"
-        source.mkdir()
-        make_clean_queue(source)
+# queue_meta backs the cutover's ON CONFLICT(key) upsert and repo_state an
+# upsert that production strict cutover runs on the throwaway copy.
+@pytest.mark.parametrize("table", ["queue_meta", "repo_state"])
+def test_refuses_schema_without_required_uniqueness(tmp_path, table):
+    source = tmp_path / "source"
+    source.mkdir()
+    make_clean_queue(source)
     strip_constraints(source / DB, table)
     bundle, destination = tmp_path / "bundle", tmp_path / "scratch"
     capture = run("capture", str(source), str(bundle))
     assert capture.returncode == 0, capture.stderr
     restore = run("restore", str(bundle), str(destination))
     assert restore.returncode == 2, restore.stdout
-    assert f"lacks required queue uniqueness: {table}" in restore.stderr
+    assert "production strict-cutover refused the restored queue" in restore.stderr
     assert not (destination / "restore-verified").exists()
 
 
@@ -417,8 +436,37 @@ def test_refuses_an_unrelated_database_with_a_queue_version(tmp_path, missing_co
     assert capture.returncode == 0, capture.stderr
     restore = run("restore", str(bundle), str(destination))
     assert restore.returncode == 2
-    assert "required queue columns" in restore.stderr
+    assert "production strict-cutover refused the restored queue" in restore.stderr
     assert not (destination / "restore-verified").exists()
+
+
+def reject_receipt_digest(queue, tmp_path):  # noqa: F811
+    db, _ = _old_database(queue, tmp_path, 1)
+    db.execute("UPDATE legacy_imports SET content_sha256='bad'")
+    db.close()
+
+
+def require_extra_meta_column(queue, tmp_path):  # noqa: F811
+    db, _ = _old_database(queue, tmp_path, 2)
+    db.execute("DROP TABLE queue_meta")
+    db.execute("CREATE TABLE queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, extra TEXT NOT NULL)")
+    db.close()
+
+
+# Both pass integrity, foreign key, column and key checks; strict cutover rejects both.
+@pytest.mark.parametrize("damage", [reject_receipt_digest, require_extra_meta_column],
+                         ids=["v1-receipt-digest", "meta-not-null-column"])
+def test_never_certifies_a_queue_strict_cutover_rejects(queue, tmp_path, damage):  # noqa: F811
+    damage(queue, tmp_path)
+    bundle, destination = (tmp_path / name for name in ("bundle", "scratch"))
+    original = files(queue.marker_dir())
+    capture = run("capture", str(queue.marker_dir()), str(bundle))
+    assert capture.returncode == 0, capture.stderr
+    restore = run("restore", str(bundle), str(destination))
+    assert restore.returncode == 2, restore.stdout
+    assert "production strict-cutover refused the restored queue" in restore.stderr
+    assert not (destination / "restore-verified").exists()
+    assert files(destination / "index-requests") == files(bundle / "index-requests") == original
 
 
 def test_replays_retained_spool_without_duplicating_its_receipt(queue, tmp_path, monkeypatch):  # noqa: F811

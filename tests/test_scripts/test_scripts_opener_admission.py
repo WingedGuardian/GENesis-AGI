@@ -196,7 +196,7 @@ def _queue_import_reader(rel, node, chain) -> bool:
 
 
 def _queue_restore_fixture(rel, node, chain) -> bool:
-    """Allow only the descriptor-anchored disposable queue and schema fixture."""
+    """Allow only the descriptor-anchored disposable queue."""
     if rel != "index_queue_restore.py" or not chain:
         return False
     expressions = {
@@ -204,13 +204,12 @@ def _queue_restore_fixture(rel, node, chain) -> bool:
             'sqlite3.connect(Path(f"/proc/self/fd/{directory}/{DB}").as_uri()'
             ' + "?mode=ro", uri=True, timeout=5)'
         ),
-        "verify_legacy_schema": 'sqlite3.connect(":memory:")',
     }
     expected = expressions.get(chain[0].name)
     return expected is not None and ast.dump(node) == ast.dump(ast.parse(expected, mode="eval").body)
 
 
-@pytest.mark.parametrize("function", ["verify_database", "verify_legacy_schema"])
+@pytest.mark.parametrize("function", ["verify_database"])
 def test_queue_restore_exception_cannot_exempt_another_opener(tmp_path, monkeypatch, function):
     file = "index_queue_restore.py"
     tree = ast.parse((_SCRIPTS / file).read_text())

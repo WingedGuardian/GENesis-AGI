@@ -1,1 +1,1 @@
-- Add a disposable restore rehearsal for the indexing queue. Capture lets SQLite replay a live rollback journal first and refuses a damaged one.
+- Add a disposable restore rehearsal for the indexing queue. Capture checks the live queue's files under its initialization lock, then lets SQLite replay a live rollback journal; a best-effort check refuses a visibly damaged journal, and a certified bundle never holds a hot journal. Restore certifies only when the production strict cutover and readiness commands succeed on a throwaway copy.

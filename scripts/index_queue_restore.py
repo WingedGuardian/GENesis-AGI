@@ -2,15 +2,19 @@
 """Capture a quiesced code-intel queue and rehearse recovery in a new directory."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager
+import time
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 if __package__:
@@ -23,9 +27,12 @@ DB = "queue.sqlite3"
 JOURNAL = DB + "-journal"
 MANIFEST = "manifest"
 VERIFIED = "restore-verified"
+CUTOVER_CHECK = "cutover-check"
+INIT_LOCK = ".queue-db-init.lock"
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 JOURNAL_MAGIC = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"
+PENDING_BYTE = 0x40000000
 
 
 def identity(fd):
@@ -88,6 +95,26 @@ def open_owned(parent, name):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or mount_id(fd) != mount_id(parent):
             raise ValueError(f"owned artifact is not an ordinary single-link file: {name!r}")
         yield stream, info
+
+
+@contextmanager
+def initialization_lock(directory):
+    """Hold the queue's own initialization lock, as index_marker._initialization_lock does."""
+    fd = os.open(INIT_LOCK, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o666, dir_fd=directory)
+    try:
+        deadline = time.monotonic() + queue.OUTCOME_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise queue._legacy.QueueBusy("index-request database initialization busy") from exc
+                time.sleep(0.01)
+        yield
+    finally:
+        os.close(fd)
 
 
 def owned(name):
@@ -252,12 +279,18 @@ def hot_journal(directory, empty):
 def journal_damage(directory):
     """Name damage that SQLite would replay silently, or return None.
 
-    SQLite ends playback without an error at a missing or mismatched page
-    record, restoring only part of the transaction. Under synchronous=FULL each
-    segment is fsynced before the pages it covers are written, so a live
-    journal is not expected to be torn. A cut exactly at a segment boundary
-    still looks complete, and a journal emptied or zeroed after its pages were
-    written reads as cold.
+    A best-effort alarm, not a proof of a complete rollback. SQLite ends
+    playback without an error at a missing or mismatched page record, and skips
+    a record naming a page past the database's original size, restoring only
+    part of the transaction. Under synchronous=FULL each segment is fsynced
+    before the pages it covers are written, so a live journal is not expected
+    to be torn. Checked: the header, each segment's declared record count
+    against the bytes present, each record's checksum, and each page number
+    against the original size and the pending-byte page. Not detectable from
+    the bytes: a cut exactly at a segment boundary, a segment whose count reads
+    zero (SQLite treats that as no pages to roll back), a page number that is
+    in range but wrong (the checksum covers only the page body), and a journal
+    emptied or zeroed after its pages were written, which reads as cold.
     """
     with open_owned(directory, JOURNAL) as (stream, info):
         verify_artifact_shape(JOURNAL, stream, info.st_size)
@@ -272,6 +305,7 @@ def journal_damage(directory):
         return "invalid journal header"
     if len(data) < sector:
         return "journal header sector is truncated"
+    original, pending = int.from_bytes(data[16:20], "big"), PENDING_BYTE // page + 1
     offset = 0
     while offset + sector <= len(data) and data[offset:offset + 8] == JOURNAL_MAGIC:
         count, seed = (int.from_bytes(data[offset + field:offset + field + 4], "big") for field in (8, 12))
@@ -281,11 +315,13 @@ def journal_damage(directory):
         if offset + count * (page + 8) > len(data):
             return "a segment declares more page records than the journal holds"
         for _ in range(count):
+            number = int.from_bytes(data[offset:offset + 4], "big")
             body = data[offset + 4:offset + 4 + page]
             checksum = (seed + sum(body[index] for index in range(page - 200, 0, -200))) & 0xFFFFFFFF
-            if not int.from_bytes(data[offset:offset + 4], "big") or checksum != int.from_bytes(
-                    data[offset + 4 + page:offset + 8 + page], "big"):
+            if not number or checksum != int.from_bytes(data[offset + 4 + page:offset + 8 + page], "big"):
                 return "a page record fails its checksum"
+            if number > original or number == pending:
+                return "a page record names a page outside the original database"
             offset += page + 8
         offset = -(-offset // sector) * sector
     return None
@@ -299,11 +335,29 @@ def replay_live_journal(directory):
     refuses. A cold journal from a crash before its first sync survives an
     open; the queue's next write commit removes it, so commit one unchanged
     header write here.
+
+    Under the queue's initialization lock, the queue's own ownership checks
+    run before SQLite opens anything: each file is an ordinary single-link
+    file on the queue's mount (as transfer requires) and a non-empty database
+    has a rollback-journal header (as rollback_queue_present requires). So
+    replay refuses a link to a file outside the queue that exists when
+    capture runs. SQLite reopens the files by path, so a link or a path
+    swapped in after these checks is not caught; capture relies on the queue
+    being quiesced for that. Then the database opens as _connect_existing
+    opens it.
     """
-    damage = journal_damage(directory)
-    if damage:
-        raise ValueError(f"live queue rollback journal is damaged ({damage}); "
-                         "SQLite would replay it partially, so nothing was captured")
+    with initialization_lock(directory):
+        for name in (DB, JOURNAL):
+            with open_owned(directory, name) as (stream, info):
+                verify_artifact_shape(name, stream, info.st_size)
+        damage = journal_damage(directory)
+        if damage:
+            raise ValueError(f"live queue rollback journal is damaged ({damage}); "
+                             "SQLite would replay it partially, so nothing was captured")
+        settle_live_journal(directory)
+
+
+def settle_live_journal(directory):
     with closing(queue._configured_connection(
         Path(f"/proc/self/fd/{directory}/{DB}").as_uri() + "?mode=rw", queue.OUTCOME_LOCK_WAIT_S, uri=True,
     )) as db:
@@ -344,58 +398,38 @@ def verify_database(directory, artifacts):
             raise ValueError("restored queue failed SQLite integrity check")
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("restored queue failed SQLite foreign key check")
-        version = queue._recovery.cutover_status(db, queue._native)["schema_version"]
-        verify_legacy_schema(db, version)
-    return version
+        return queue._recovery.cutover_status(db, queue._native)["schema_version"]
 
 
-def table_unique_keys(db, table):
-    """Column sets an ON CONFLICT target or INSERT OR IGNORE can rely on."""
-    primary = frozenset(name for name, in db.execute(
-        "SELECT name FROM pragma_table_info(?) WHERE pk > 0", (table,)))
-    keys = {(primary, 0)} if primary else set()
-    for index, unique, partial in db.execute(
-            'SELECT name, "unique", partial FROM pragma_index_list(?)', (table,)):
-        if unique:
-            columns = frozenset(name for name, in db.execute("SELECT name FROM pragma_index_info(?)", (index,)))
-            keys.add((columns, partial))
-    return keys
+def run_production(home, command):
+    result = subprocess.run([sys.executable, queue.__file__, command], capture_output=True, text=True,
+                            env=dict(os.environ, GENESIS_HOME=str(home)))
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}").splitlines()[-1]
+        raise ValueError(f"production {command} refused the restored queue: {detail}")
+    return result.stdout
 
 
-def verify_legacy_schema(db, version):
-    """Compare with the queue's actual table definitions for this version.
+def verify_cutover(rehearsal, copied, artifacts, home):
+    """Run the production strict cutover and readiness check on a second throwaway copy.
 
-    Older versions need every required column. Every version needs the
-    uniqueness its upserts name, because matching column names do not prove
-    that strict cutover or later queue writes can use the restored copy.
+    The rehearsal stays byte-preserved. A schema or data check rebuilt here
+    would miss whatever the production path rejects, so certification is the
+    production commands' own exit status.
     """
-    with closing(sqlite3.connect(":memory:")) as expected:
-        if version >= 4:
-            queue._write_current_schema(expected)
-            if version == queue._recovery.SCHEMA_VERSION:
-                expected.commit()
-                expected.execute("BEGIN")
-                queue._recovery.upgrade(expected, queue._legs, queue._native)
-                expected.commit()
-        else:
-            expected.executescript(queue._SCHEMA)
-            if version == 1:
-                expected.execute("CREATE TABLE legacy_imports (path TEXT, content_sha256 TEXT, "
-                                 "source_mtime_ns INTEGER, imported_at REAL)")
-            elif version >= 2:
-                expected.execute(queue._legacy._RECEIPTS)
-            if version == 3:
-                queue._legs.upgrade(expected)
-        actual_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table, in expected.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-            fields = "SELECT name FROM pragma_table_info(?)"
-            required = set(expected.execute(fields, (table,)))
-            if table not in actual_tables or (
-                version < queue._recovery.SCHEMA_VERSION and not required <= set(db.execute(fields, (table,)))
-            ):
-                raise ValueError(f"restored database lacks required queue columns: {table}")
-            if not table_unique_keys(expected, table) <= table_unique_keys(db, table):
-                raise ValueError(f"restored database lacks required queue uniqueness: {table}")
+    try:
+        with (
+            directory_at(rehearsal, CUTOVER_CHECK, create=True) as check,
+            directory_at(check, QUEUE, create=True) as target,
+        ):
+            for name in sorted(artifacts):
+                transfer(copied, target, name)
+        state = json.loads(run_production(home, "strict-cutover"))["state"]
+        run_production(home, "automatic-ready")
+        return state
+    finally:
+        with suppress(FileNotFoundError):
+            shutil.rmtree(CUTOVER_CHECK, dir_fd=rehearsal)
 
 
 def restore(bundle, destination):
@@ -413,7 +447,8 @@ def restore(bundle, destination):
                     if transfer(saved, copied, name) != expected:
                         raise ValueError(f"bundle artifact does not match manifest: {name!r}")
                 version = verify_database(copied, artifacts)
-            result = {"restored_artifacts": len(artifacts), "schema_version": version}
+                cutover = verify_cutover(rehearsal, copied, artifacts, destination / CUTOVER_CHECK)
+            result = {"restored_artifacts": len(artifacts), "schema_version": version, "strict_cutover": cutover}
             write_record(rehearsal, VERIFIED, result)
     return result
 
