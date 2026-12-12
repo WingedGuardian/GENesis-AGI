@@ -630,6 +630,12 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     if _mentions_mcp(exc):
         return False
 
+    # Explicitly reject all CCMCPError instances — the _mentions_mcp
+    # substring check can miss cases where "mcp" does not appear in the
+    # message text (e.g. CCMCPError("API error: insufficient balance")).
+    if isinstance(exc, CCMCPError):
+        return False
+
     # Reject rate_limit_event with no following result — this is not a
     # peer capacity refusal.
     raw_event = getattr(exc, "raw_event", None)
@@ -649,20 +655,29 @@ def _is_provider_refusal(exc: BaseException) -> bool:
 
     # Closed allowlist of account-capacity signals.  Only these explicit
     # signals cause the peer to be recorded as quota‑blocked.
+    # "insufficient_quota" is included here because the global classifier
+    # deliberately does not surface these phrases (see
+    # test_a_drained_account_is_evidence_when_the_classifier_can_see_it).
     blob = str(exc).lower()
     allowlist = (
         "insufficient balance",
         "insufficient credit",
         "insufficient funds",
+        "insufficient_quota",
     )
     if any(p in blob for p in allowlist):
         return True
 
-    # CCRateLimitError for a genuine peer rate limit (not MCP‑carried,
-    # not a tool's own ceiling) is a refusal — but only when it does not
-    # match the MCP or context-size patterns already rejected above.
+    # CCQuotaExhaustedError for genuine peer quota exhaustion — accepted
+    # when the context‑size check above did not reject it (i.e. the error
+    # does not carry "context length", "request size", "token limit", or
+    # "max tokens" in its raw_text).
+    if isinstance(exc, CCQuotaExhaustedError):
+        return True
+
+    # CCRateLimitError is a genuine peer rate limit refusal.
     if isinstance(exc, CCRateLimitError):
-        return False
+        return True
 
     # Any other exception type is not a provider refusal.
     return False
