@@ -45,6 +45,38 @@ CODEX_LOGIN = "chatgpt-codex-connector[bot]"
 #: sits in repository secrets could likewise be driven by a PR's own workflow; if
 #: such an App is ever installed, its login must be added here.
 WORKFLOW_BOTS = frozenset({"github-actions[bot]"})
+
+
+@dataclass(frozen=True)
+class CheckRunReview:
+    """A reviewer whose finished review shows as a GitHub check run at the head.
+
+    A check run carries the App identity GitHub assigns (``app.id``, ``app.slug``),
+    which no PR author can set, and one conclusion per outcome. So "this exact head
+    was reviewed" reads from one field instead of from whichever comment shape the
+    reviewer used this time (#4927)."""
+
+    login: str
+    check_name: str
+    app_id: int
+    app_slug: str
+
+
+#: MEASURED 2026-12-08 for #4927. CodeRabbit posts one check run named
+#: ``CodeRabbit`` per review attempt, from App 347564 (``coderabbitai``), with one
+#: meaning per conclusion: ``success`` "Finished" is a finished review, findings or
+#: none; ``neutral`` is "Review rate limited"; ``skipped`` is path filters, a
+#: paused review or a base branch with reviews off. Over the heads of the 40 most
+#: recently updated PRs: 21 success, 10 neutral, 8 skipped, 1 with no run. Over a
+#: second, wider sample of the 60 most recently updated PRs, every one of the 32 heads with a
+#: success also had a CodeRabbit review object or summary range at that exact head.
+#: Only ``success`` counts: the findings themselves are still scored by the
+#: inline and body scanners.
+CHECK_RUN_REVIEWS = (
+    CheckRunReview(
+        login="coderabbitai[bot]", check_name="CodeRabbit", app_id=347564, app_slug="coderabbitai"
+    ),
+)
 #: The parsers the merge gate's scanners implement, by the name a format binds to.
 PARSERS = frozenset({"codex-badge", "coderabbit-header", "devin-marker", "codeql"})
 # A GitHub APP's REST login: its lowercase slug plus the `[bot]` suffix. REQUIRED,

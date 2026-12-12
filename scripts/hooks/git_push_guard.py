@@ -125,6 +125,7 @@ import types
 import unicodedata
 from collections.abc import Callable
 from typing import Literal, NamedTuple
+from urllib.parse import quote as _url_quote
 from urllib.parse import urlsplit
 
 # Self-locate so `from hook_input import …` resolves both when CC runs this as a
@@ -197,6 +198,9 @@ except Exception:  # noqa: BLE001 — skew falls back to ASKING.
 _REVIEW_FINDINGS_ERROR: str | None = None
 try:
     from review_findings import (  # noqa: E402
+        CHECK_RUN_REVIEWS as _CHECK_RUN_REVIEWS,
+    )
+    from review_findings import (
         CR_SEVERITIES as _CR_SEVERITIES,
     )
     from review_findings import (
@@ -249,6 +253,7 @@ except Exception as _findings_exc:  # noqa: BLE001 — degrade the merge gate on
     )
     _INLINE_P1_RE = _INLINE_P2_RE = _INLINE_P3_RE = None  # type: ignore[assignment]
     _CR_SEVERITIES = frozenset()  # type: ignore[assignment]
+    _CHECK_RUN_REVIEWS = ()  # type: ignore[assignment]
 
     def _cr_header_fields(line, *, skip_partial=False):  # type: ignore[no-redef]
         raise RuntimeError(_REVIEW_FINDINGS_ERROR)
@@ -10024,7 +10029,10 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
         return ""
     found = _substitute_reviewers_at_head(pr_num, head.strip().lower(), repo=repo)
     if not (found and found[0]):
-        return ""
+        # Said here too: --check-pr is what a session reads first, and a silent
+        # row reads as "nobody reviewed", the road to an override (#4927).
+        trouble = _check_run_trouble() if found is not None else ""
+        return f" — substitute not ruled out: {trouble}" if trouble else ""
     return (
         f" — substitute available: "
         f"{' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
@@ -10055,10 +10063,13 @@ def _substitute_reviewers_at_head(
         return None
     at_head: list[str] = []
     elsewhere: list[tuple[str, str]] = []
+    dismissed_at_head: set[str] = set()
     for r in records:
         login = r["login"]
         if not is_substitute_candidate(login, r["type"]):
             continue
+        if r["state"] == "DISMISSED" and r["commit_id"] == head:
+            dismissed_at_head.add(login)
         if r["state"] in ("DISMISSED", "PENDING"):
             continue
         # A review record with an EMPTY body is, on this repo, the wrapper
@@ -10078,7 +10089,185 @@ def _substitute_reviewers_at_head(
                 at_head.append(login)
         elif r["commit_id"] and (login, r["commit_id"]) not in elsewhere:
             elsewhere.append((login, r["commit_id"]))
+    # A clean review leaves no review object (#4927: CodeRabbit on #4903, #4848,
+    # #4634), so a reviewer whose finished review is a check run counts by that.
+    # A reviewer the review objects already counted needs no read: it could not
+    # change the answer and would spend shared merge budget. A reviewer whose
+    # review at this head was dismissed is not revived by its check run: the run
+    # cannot say which review it records, so a dismissal at the head blocks it
+    # (a clean re-review of the same head is then refused too, the safe side).
+    pending = [
+        login
+        for login in _check_run_logins()
+        if login not in at_head and login not in dismissed_at_head
+    ]
+    for login in _check_run_reviewers_at_head(head, pr_num, repo=repo, logins=pending):
+        if login not in at_head and is_substitute_candidate(login, "Bot"):
+            at_head.append(login)
     return at_head, elsewhere
+
+
+#: Reviewers whose check-run read failed in the last check-run lookup, so a
+#: refusal can say "unreadable" instead of "did not review". The hook is a
+#: single-shot process; each lookup clears this on entry.
+_CHECK_RUN_UNREADABLE: list[str] = []
+#: Reviewers with a finished run at the head whose ``details_url`` names no PR
+#: this gate can read: not counted, but said, since it means the vendor's URL
+#: format moved under the binding rather than that no review happened.
+_CHECK_RUN_UNBOUND: list[str] = []
+#: Finished runs at the head whose link names another repository (a rename or a
+#: transfer): not counted, and said as what they are.
+_CHECK_RUN_OTHER_REPO: list[str] = []
+
+
+def _check_run_trouble() -> str:
+    """Why the last check-run lookup may have missed a review, or ``""``."""
+    parts = []
+    if _CHECK_RUN_UNREADABLE:
+        parts.append(
+            f"the check-run read for {', '.join(_CHECK_RUN_UNREADABLE)} was unreadable "
+            f"(failed, timed out, or more runs than one page), so a review there is not "
+            f"ruled out: retry, and if it recurs ask the owner rather than override"
+        )
+    if _CHECK_RUN_UNBOUND:
+        parts.append(
+            f"a finished check run by {', '.join(_CHECK_RUN_UNBOUND)} is at this head but "
+            f"its details_url names no pull request this gate can read, or the run's own "
+            f"url names no repository (has the URL format changed?), so it was not counted"
+        )
+    if _CHECK_RUN_OTHER_REPO:
+        parts.append(
+            f"a finished check run at this head belongs to another repository: "
+            f"{', '.join(dict.fromkeys(_CHECK_RUN_OTHER_REPO))}, so it was not counted"
+        )
+    return "; ".join(parts)
+
+
+def _check_run_logins() -> list[str]:
+    return [sig.login for sig in _CHECK_RUN_REVIEWS]
+
+
+def _check_run_link(run: dict) -> tuple[str, str] | None:
+    """``(owner/repo, PR number)`` a check run's ``details_url`` names
+    (``.../<owner>/<repo>/pull/<N>``, query dropped), or None when it names none."""
+    try:
+        path = urlsplit(str(run.get("details_url") or "")).path
+    except ValueError:  # a malformed link (an unmatched bracket) names nothing
+        return None
+    match = re.search(r"/([^/]+/[^/]+)/pull/(\d+)/?$", path)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _check_run_repo(run: dict) -> str | None:
+    """The ``owner/repo`` a check run was read from, from its own API ``url``
+    (``.../repos/<owner>/<repo>/check-runs/<id>``, set by GitHub), or None."""
+    try:
+        path = urlsplit(str(run.get("url") or "")).path
+    except ValueError:
+        return None
+    match = re.search(r"/repos/([^/]+/[^/]+)/check-runs/\d+/?$", path)
+    return match.group(1) if match else None
+
+
+def _check_run_reviewers_at_head(
+    head: str, pr_num: str, repo: str | None = None, *, logins: list[str] | None = None
+) -> list[str]:
+    """Logins in ``CHECK_RUN_REVIEWS`` with a finished review of PR ``pr_num`` at
+    exactly ``head``.
+
+    A run counts only when GitHub's own App identity matches (``app.id`` and
+    ``app.slug``), its ``head_sha`` is the head, it completed with ``success``
+    (rate limited ``neutral`` and filtered ``skipped`` runs never count), and its
+    ``details_url`` names this PR. A check run belongs to a commit, so without
+    that last test a review made under another PR with the same head (against
+    another base) would count here. A read that fails, or a full page that may
+    hide more runs, counts nothing and is noted in ``_CHECK_RUN_UNREADABLE``.
+    One gh call per reviewer asked about, clamped by ``_gh_timeout``.
+    Test seam: ``_TEST_GH_CHECK_RUNS``, a JSON object ``{"check_runs": [...]}``
+    (``"null"`` reads as a failed call)."""
+    _CHECK_RUN_UNREADABLE.clear()
+    _CHECK_RUN_UNBOUND.clear()
+    _CHECK_RUN_OTHER_REPO.clear()
+    found: list[str] = []
+    for sig in _CHECK_RUN_REVIEWS:
+        if logins is not None and sig.login not in logins:
+            continue
+        runs = _check_runs_named(head, sig.check_name, repo=repo)
+        if runs is None:
+            _CHECK_RUN_UNREADABLE.append(sig.login)
+            continue
+        unbound = False
+        for run in runs:
+            app = run.get("app")
+            if not (
+                isinstance(app, dict)
+                and app.get("id") == sig.app_id
+                and app.get("slug") == sig.app_slug
+                and run.get("name") == sig.check_name
+                and run.get("head_sha") == head
+                and run.get("status") == "completed"
+                and run.get("conclusion") == "success"
+            ):
+                continue
+            link = _check_run_link(run)
+            # The repository the link must name: the one asked about, or, on a
+            # bare merge (no --repo), the one GitHub says this run lives in. So
+            # every caller gets the same comparison and no extra gh call.
+            own = repo or _check_run_repo(run)
+            if link is None or own is None:
+                unbound = True
+                continue
+            # GitHub compares owner/repo case-blind; links carry the display case.
+            if link[0].lower() != own.lower():
+                # The login only: the link text is vendor-set, and this list reaches
+                # the --check-pr row, which carries validated logins and nothing else.
+                _CHECK_RUN_OTHER_REPO.append(sig.login)
+                continue
+            if link[1] == str(pr_num):
+                found.append(sig.login)
+                break
+        else:
+            if unbound:
+                _CHECK_RUN_UNBOUND.append(sig.login)
+    return found
+
+
+_CHECK_RUNS_PAGE = 100
+
+
+def _check_runs_named(head: str, name: str, repo: str | None = None) -> list[dict] | None:
+    """The check runs named ``name`` on commit ``head``, or None when unreadable."""
+    raw = os.environ.get("_TEST_GH_CHECK_RUNS")
+    if raw is None:
+        try:
+            result = subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{repo or ':owner/:repo'}/commits/{head}/check-runs"
+                    f"?check_name={_url_quote(name)}&filter=all&per_page={_CHECK_RUNS_PAGE}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_gh_timeout(8),
+            )
+            if result.returncode != 0:
+                return None
+            raw = result.stdout
+        except Exception:
+            return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+        return None
+    runs = data["check_runs"]
+    # A full page may have hidden the run that counts, or the one that does not.
+    total = data.get("total_count")
+    if not isinstance(total, int) or len(runs) >= _CHECK_RUNS_PAGE or total > len(runs):
+        return None
+    return [r for r in runs if isinstance(r, dict)]
 
 
 def _check_codex_reviewed_head(
@@ -10158,13 +10347,15 @@ def _check_codex_reviewed_head(
         )
         or "none"
     )
+    trouble = _check_run_trouble()
+    unread = f" Also: {trouble}." if trouble else ""
     return (
         True,
         msg
         + (
             f"\n'# substitute-review' found no other reviewer's review at head "
             f"{head[:12]} (substitute reviews on other commits: {seen}). A substitute "
-            f"must have reviewed the EXACT head being merged."
+            f"must have reviewed the EXACT head being merged.{unread}"
         ),
         None,
     )
@@ -19112,7 +19303,8 @@ def _run_merge_and_push_gates() -> int:
                 # freshness 6+8 + delta 8 = 62s absolute worst; the FORCE
                 # branch swaps freshness+delta for its hook-surface evidence
                 # reads, files 8 + head 6 = strictly less; a `# substitute-review`
-                # merge whose core freshness blocked adds head 6 + reviews 8,
+                # merge whose core freshness blocked adds head 6 + reviews 8 +
+                # one check-run read 8 per CHECK_RUN_REVIEWS entry (#4927),
                 # each clamped by `_gh_timeout` to what is left, so an overrun
                 # still fail-closes rather than running past the wall) each reach
                 # their own block/allow decision at or inside the budget, and
