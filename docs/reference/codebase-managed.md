@@ -1073,7 +1073,8 @@ installed `genesis-code-intel.service`: the manager environment overlaid by the
 unit's merged `Environment=` (unit file plus drop-ins), with the unit's
 `UnsetEnvironment=` applied last, as systemd applies it. Contents of an
 `EnvironmentFile=` or `PassEnvironment=` are not visible on the bus, so a runner
-unit that declares either refuses (set those values with `Environment=`); the
+unit that declares either refuses, and the runner log names the cause (set those
+values with `Environment=`); the
 shipped unit uses neither. An unloaded unit or an unreadable bus refuses.
 
 | Key | Value |

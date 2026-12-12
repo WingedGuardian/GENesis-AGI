@@ -318,5 +318,8 @@ def main(snapshot, modules, raw_context, run_mode, settings_path):
     except (RepositoryBusy, SettlementBusy):
         return queue.BUSY_STATUS
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-        print('code-intel: initial owner failed: ' + type(error).__name__, file=sys.stderr)
+        detail = type(error).__name__
+        if isinstance(error, modules['unit'].RunnerEnvironmentUnsupported):
+            detail += ': ' + str(error)  # fixed and path-free, so the runner log names the cause
+        print('code-intel: initial owner failed: ' + detail, file=sys.stderr)
         return 76

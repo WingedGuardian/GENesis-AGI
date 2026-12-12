@@ -68,6 +68,10 @@ def _environment_list(value, what: str) -> dict[str, str]:
     return dict(item.split("=", 1) for item in value)  # later entries win, as in systemd
 
 
+class RunnerEnvironmentUnsupported(ValueError):
+    """The runner unit sets values the bus cannot show; its message is fixed and path-free."""
+
+
 def runner_environment() -> dict[str, str]:
     """What the user manager gives the installed runner unit, whoever asks (#5497).
 
@@ -94,8 +98,9 @@ def runner_environment() -> dict[str, str]:
             or not isinstance(passed.get("data"), list)):
         raise ValueError("invalid runner unit environment sources")
     if files["data"] or passed["data"]:
-        raise ValueError("runner unit EnvironmentFile= or PassEnvironment= is not supported: "
-                         "its values are not visible on the bus; use Environment=")
+        raise RunnerEnvironmentUnsupported(
+            "runner unit EnvironmentFile= or PassEnvironment= is not supported: "
+            "its values are not visible on the bus; use Environment=")
     data = manager["data"]
     if (manager["type"] != "v" or not isinstance(data, list) or len(data) != 1
             or not isinstance(data[0], dict) or data[0].get("type") != "as"):

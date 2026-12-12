@@ -84,7 +84,7 @@ def test_sources_invisible_on_the_bus_refuse_instead_of_drifting(monkeypatch, un
     bus(monkeypatch, unit, manager={"type": "as", "data": ["PATH=/manager/bin"]},
         service={"type": "as", "data": []}, files={"type": "a(sb)", "data": files},
         passed={"type": "as", "data": passed})
-    with pytest.raises(ValueError, match="not supported"):
+    with pytest.raises(unit.RunnerEnvironmentUnsupported, match="not supported"):
         unit.runner_environment()
 
 

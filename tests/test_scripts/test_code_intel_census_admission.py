@@ -74,3 +74,32 @@ def test_global_absence_is_required_under_locks_before_any_runtime_reservation(
         else ["lock", "global", "metadata", "unlock"]
     )
     assert not (tmp_path / "state/index-requests").exists()
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_owner_names_an_unsupported_runner_unit_in_its_log_line(tmp_path, monkeypatch, capsys, unsupported):
+    """A unit with EnvironmentFile=/PassEnvironment= stops the tick with its reason, not only a class."""
+    _, _, snapshot = case(tmp_path, monkeypatch, "runner")
+    modules = dict(snapshot.assemble())
+    context = runtime(snapshot, modules)["context"]
+    main = runpy.run_path(
+        str(Path(__file__).resolve().parents[2] / "scripts/lib/code_intel_owner_admission.py")
+    )["main"]
+    unit = modules["unit"]
+
+    def refused():
+        if unsupported:
+            raise unit.RunnerEnvironmentUnsupported("runner unit EnvironmentFile= or PassEnvironment= "
+                                                    "is not supported: its values are not visible on the bus; "
+                                                    "use Environment=")
+        raise ValueError("/private/path/that/must/not/be/logged")
+
+    monkeypatch.setattr(unit, "runner_environment", refused)
+    assert main(snapshot, modules, json.dumps(context), "fast", "/unused/settings") == 76
+    err = capsys.readouterr().err
+    if unsupported:
+        assert err == ("code-intel: initial owner failed: RunnerEnvironmentUnsupported: runner unit "
+                       "EnvironmentFile= or PassEnvironment= is not supported: its values are not visible "
+                       "on the bus; use Environment=\n")
+    else:
+        assert err == "code-intel: initial owner failed: ValueError\n"
