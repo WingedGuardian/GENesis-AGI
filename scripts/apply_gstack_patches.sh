@@ -159,6 +159,9 @@ if [[ -f "$PATCHES_DIR/descriptions.sh" ]]; then
         log_err "Description trims failed"
         inc_failed
     fi
+else
+    echo ""
+    echo "Patch $PATCHES_DIR/descriptions.sh documented in README is missing"
 fi
 
 # --- Record state ---

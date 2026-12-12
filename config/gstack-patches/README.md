@@ -24,7 +24,6 @@ locally.
 | Script | What It Does |
 |--------|-------------|
 | `safety-frontmatter.patch` | Adds `disable-model-invocation: true` to ship and land-and-deploy SKILL.md files. |
-| `descriptions.patch` | Trims verbose skill descriptions to save ~3k chars of context budget. |
 
 ## Baseline
 
