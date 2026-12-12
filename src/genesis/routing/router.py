@@ -279,10 +279,23 @@ class Router:
                 span.set_attr("attempts", result.attempts)
                 span.set_attr("fallback_used", result.fallback_used)
             elif result.attempts == 0:
-                # Deliberately not run (degradation shed / unknown site / empty
-                # chain) — NOT a failure. Keep status 'ok'; record why.
-                span.set_attr("not_run", True)
-                span.set_attr("reason", result.error)
+                # Distinguish intentional non-execution (unknown site,
+                # degradation shed, empty chain after filtering) from
+                # failed logical exhaustion (all providers were in the
+                # chain but all were skipped without any attempt, e.g.
+                # missing API key, open breaker, budget spent). The
+                # latter must surface as an error, not be silenced as
+                # not_run.
+                if result.failed_providers:
+                    span.set_status_error(
+                        result.error or "all providers exhausted"
+                    )
+                    span.set_attr("attempts", result.attempts)
+                else:
+                    # Intentional non-execution: keep status 'ok';
+                    # record why the call was not run.
+                    span.set_attr("not_run", True)
+                    span.set_attr("reason", result.error)
             else:
                 # A real attempt that exhausted every provider in the chain.
                 span.set_status_error(result.error or "all providers exhausted")
