@@ -115,6 +115,52 @@ def test_grant_policy_comes_from_the_runner_unit_not_the_caller(selection, tmp_p
     assert not activity.exists()
 
 
+def test_grant_and_claim_build_inputs_from_their_policy_read(selection, tmp_path, monkeypatch):
+    """CodeRabbit on #5538: one runner read per decision feeds policy and inputs."""
+    supervisor, request, _, activity, modules = configured(selection, tmp_path, monkeypatch, 5)
+    source = modules["unit"].runner_environment
+    reads, used = [], []
+
+    def read():
+        reads.append(source())  # a distinct object per read
+        return reads[-1]
+
+    admission = modules["owner_admission"]
+    prepare, policy = admission.prepared_inputs, admission.policy
+
+    def recorded_policy(*args):
+        used.append(("policy", args[-1]))
+        return policy(*args)
+
+    @contextmanager
+    def recorded_inputs(*args, **kwargs):
+        used.append(("inputs", kwargs.get("runner")))
+        with prepare(*args, **kwargs) as inputs:
+            yield inputs
+
+    monkeypatch.setattr(modules["unit"], "runner_environment", read)
+    monkeypatch.setattr(admission, "policy", recorded_policy)
+    monkeypatch.setattr(admission, "prepared_inputs", recorded_inputs)
+    grant = supervisor.request_retry(request)
+    assert len(reads) == 1 and used and all(runner is reads[0] for _, runner in used)
+
+    class Owner:
+        def __init__(self, *args):
+            pass
+
+        def run(self, bound):
+            return None
+
+    monkeypatch.setattr(modules["owner"], "PhysicalOwner", Owner)
+    reads.clear()
+    used.clear()
+    supervisor.claim_selected(dict(repo_path=request["repo_path"], provider="gitnexus",
+                                   nonce=grant["nonce"], managed_config="/unused"))
+    assert len(reads) == 1 and {kind for kind, _ in used} == {"policy", "inputs"}
+    assert all(runner is reads[0] for _, runner in used)
+    assert not activity.exists()
+
+
 def cbm_configuration(supervisor, request, modules, monkeypatch, *, enabled=True, sentinel=False):
     """Existing accepted-config/lease fixture shared by metadata and selected cases."""
     queue, managed, root = modules["queue"], modules["managed"], supervisor.snapshot.root

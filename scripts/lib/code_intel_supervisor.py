@@ -114,6 +114,7 @@ class Supervisor:
                 data["managed_config"],
                 policy,
                 unit=unit,
+                runner=environment,
                 recovery=True,
             ) as inputs:
                 if data["provider"] == "cbm":
@@ -132,7 +133,8 @@ class Supervisor:
                         old_unit = queue._native.expected_unit(prior["trial"])
                         with admission.prepared_inputs(
                             snapshot, modules, repo, prior["provider"], prior["run_mode"],
-                            data["managed_config"], old_policy, unit=old_unit, recovery=True,
+                            data["managed_config"], old_policy, unit=old_unit, runner=environment,
+                            recovery=True,
                         ) as old:
                             prior_source = dict(nonce=prior["nonce"], source=old["source"])
                     except (OSError, ValueError):
@@ -217,7 +219,8 @@ class Supervisor:
             manager.require_slice_capacity(policy["slice"], capacity)
             unit = native.expected_unit(dict(hash=h, provider=data["provider"], claim_id=data["nonce"]))
             with admission.prepared_inputs(snapshot, modules, repo, data["provider"], grant["run_mode"],
-                                           data["managed_config"], policy, unit=unit, recovery=True) as inputs:
+                                           data["managed_config"], policy, unit=unit, runner=environment,
+                                           recovery=True) as inputs:
                 if data["provider"] == "cbm":
                     config = modules["managed"].runtime_config(modules["unit"].config_path(data["managed_config"]))
                     modules["managed"].require_enabled(config)
@@ -266,15 +269,16 @@ class Supervisor:
             if row["launch_reservation"] is None:
                 raise ValueError("acceptance trial has no retained reservation")
             reserved = native.reservation(json.loads(row["launch_reservation"]), grant["trial"])
+            environment = modules["unit"].runner_environment()  # never the caller's (#5497)
             manager = modules["scope"].ScopeManager(
                 modules["unit"].bus_call, modules["unit"].typed_property,
-                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], modules["unit"].runner_environment()))
+                deadline=time.monotonic() + admission.wall_seconds(modules, grant["run_mode"], environment))
 
-            def current_policy():  # the runner unit's, never the caller's (#5497)
-                return admission.policy(modules, data["provider"], grant["run_mode"], manager, modules["unit"].runner_environment())
+            def current_policy(runner):  # the observation's own runner read (#5497)
+                return admission.policy(modules, data["provider"], grant["run_mode"], manager, runner)
 
             with admission.prepared_inputs(snapshot, modules, repo, data["provider"], grant["run_mode"],
-                    data["managed_config"], current_policy(), unit=reserved["unit"], recovery=True,
+                    data["managed_config"], current_policy(environment), unit=reserved["unit"], recovery=True,
                     with_observer=True, observe_policy=current_policy) as inputs:
                 def observe():
                     value = inputs["observe"]()

@@ -51,7 +51,10 @@ def test_global_absence_is_required_under_locks_before_any_runtime_reservation(
                 monkeypatch.setattr(modules["queue"]._recovery, "owner_identity",
                     lambda: {**owner, "start_ticks": owner["start_ticks"] + 1})
 
-    def reserve(*args, actual_owner):
+    runner_reads = []
+
+    def reserve(*args, actual_owner, runner):
+        assert runner is runner_reads[-1]  # the same read the policy came from
         assert actual_owner == modules["queue"]._recovery.owner_identity()
         calls.append("metadata")
         raise ValueError("controlled stop before metadata or reservation")
@@ -60,8 +63,8 @@ def test_global_absence_is_required_under_locks_before_any_runtime_reservation(
     monkeypatch.setitem(namespace, "reserve_runtime", reserve)
     modules["scope"] = SimpleNamespace(ScopeManager=Manager)
     # Policy comes from the runner unit, never the caller (#5497).
-    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: dict(
-        PATH="/usr/bin:/bin", CODE_INTEL_WORKLOAD_SLICE="1", CODE_INTEL_INDEX_DISABLE="0"))
+    monkeypatch.setattr(modules["unit"], "runner_environment", lambda: runner_reads.append(dict(
+        PATH="/usr/bin:/bin", CODE_INTEL_WORKLOAD_SLICE="1", CODE_INTEL_INDEX_DISABLE="0")) or runner_reads[-1])
     monkeypatch.setenv("CODE_INTEL_WORKLOAD_SLICE", "0")  # ignored caller value
     assert (
         namespace["main"](snapshot, modules, json.dumps(context), "fast", "/unused/settings") == 76

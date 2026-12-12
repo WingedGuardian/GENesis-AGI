@@ -1089,7 +1089,11 @@ Everything else is dropped, including `TMPDIR`, `LANG`/`LC_*` and API keys. The
 resource policy (`CODE_INTEL_INDEX_*`, `CODE_INTEL_WORKLOAD_SLICE`,
 `CODE_INTEL_*_MEMORY_MAX`, `CODE_INTEL_SIBLING_RESERVE_BYTES`,
 `CODE_INTEL_FILE_CACHE_RESERVE_BYTES`, `CODE_INTEL_WATCHDOG_*`) and
-`CODE_INTEL_INDEX_PERSISTENCE` are read from the same runner-unit environment.
+`CODE_INTEL_INDEX_PERSISTENCE` are read from the same runner-unit environment,
+and from one read of it per decision: a grant, a claim or an owner run reads it
+once, and acceptance takes one read per observation for the policy and inputs
+it compares (its deadline comes from a read taken when it starts), so a drop-in
+edited mid-request is never half applied.
 GitNexus selection resolves from `/`, the runner's working directory, not the
 caller's.
 To change any of them for typed runs, set it on the runner unit (a drop-in under
