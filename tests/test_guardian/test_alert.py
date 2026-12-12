@@ -579,14 +579,46 @@ class TestTelegramGateButtons:
 
         kw, _calls = self._poll(channel, [_tap(42, "guardian:APPROVE")], gate_message_id=(42, 100))
         assert kw == "APPROVE"
+        stale_tap = _tap(55, "guardian:APPROVE")
+        stale_tap["update_id"] = 10  # a different update than the consumed tap above
         kw, calls = self._poll(
-            channel, [_tap(55, "guardian:APPROVE")], stale_message_ids=(55,),
+            channel, [stale_tap], stale_message_ids=(55,),
         )
         assert kw == STALE_SENTINEL
         assert (
             "answerCallbackQuery",
             {"callback_query_id": "q1", "text": "No longer active"},
         ) in calls
+
+    def test_a_consumed_tap_replayed_at_the_next_gate_is_not_stale(
+        self, channel,
+    ) -> None:
+        """#5348: no offset is sent, so Gate 1's accepted tap replays during
+        Gate 2's wait, when Gate 1's prompt is stale. It was consumed as
+        Gate 1's answer, so it must not be reported stale (or answered)."""
+        kw, _ = self._poll(channel, [_tap(100, "guardian:APPROVE")])
+        assert kw == "APPROVE"
+        kw, calls = self._poll(
+            channel, [_tap(100, "guardian:APPROVE")],
+            gate_message_id=200, stale_message_ids=(100,),
+        )
+        assert kw is None
+        assert [m for m, _ in calls] == ["getUpdates"]
+
+    def test_a_consumed_typed_reply_replayed_at_the_next_gate_is_not_stale(
+        self, channel,
+    ) -> None:
+        """Same for a typed APPROVE: consumed at Gate 1, its replay at
+        Gate 2 (Gate 1 now stale) is silently passed over, not reported."""
+        reply = {"update_id": 8, "message": {
+            "text": "approve", "chat": {"id": 12345},
+            "reply_to_message": {"message_id": 100}}}
+        kw, _ = self._poll(channel, [reply])
+        assert kw == "APPROVE"
+        kw, _ = self._poll(
+            channel, [reply], gate_message_id=200, stale_message_ids=(100,),
+        )
+        assert kw is None
 
     def test_a_typed_reply_still_answers_the_gate(self, channel) -> None:
         reply = {"update_id": 8, "message": {

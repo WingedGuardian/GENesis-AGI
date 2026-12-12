@@ -17,6 +17,7 @@ from genesis.guardian.check import (
     _build_provisioning_adapter,
     _check_storage_pool_and_alert,
     _execute_recovery_with_approval,
+    _gate_to_wait,
     _handle_cc_resolved,
     _handle_confirmed_dead,
     _handle_healthy,
@@ -917,6 +918,49 @@ class TestGuardianAlertOnce:
         recovery_engine.execute.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_a_leftover_gate2_prompt_is_retired_and_the_episode_reopens(
+        self, config: GuardianConfig,
+    ) -> None:
+        """#5348: a run killed during Gate 2 leaves Gate 1 answered/gone and a
+        Gate 2 prompt open with down_alert_sent set. The next run must not
+        stay quiet behind live Gate 2 buttons nothing reads: it retires that
+        prompt (buttons off, owner told) and starts afresh from Gate 1."""
+        sm = ConfirmationStateMachine(config)
+        sm._state.current_state = GuardianState.CONFIRMED_DEAD
+        sm._state.down_alert_sent = True
+        sm._state.first_failure_at = _now_iso()
+        sm.record_open_gate(_GATE2_LABEL, 55)
+
+        channel = MagicMock()
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(return_value=77)
+        channel.close_gate = AsyncMock()
+        dispatcher = MagicMock()
+        dispatcher.send = AsyncMock()
+        diagnosis_engine = MagicMock()
+        diagnosis_engine.diagnose = AsyncMock(return_value=_proposed_diagnosis())
+        recovery_engine = MagicMock()
+        recovery_engine.execute = AsyncMock()
+        approve_flow = AsyncMock()
+
+        with (
+            patch("genesis.guardian.check._find_telegram_channel", return_value=channel),
+            patch("genesis.guardian.check.collect_diagnostics", AsyncMock(return_value={})),
+            patch("genesis.guardian.check.write_diagnosis_result"),
+            patch("genesis.guardian.check._execute_recovery_with_approval", approve_flow),
+        ):
+            await _handle_confirmed_dead(
+                config, sm, dispatcher, diagnosis_engine, recovery_engine,
+            )
+
+        diagnosis_engine.diagnose.assert_awaited_once()  # fresh diagnosis, not quiet
+        approve_flow.assert_awaited_once()  # ...into a fresh Gate 1 flow
+        channel.close_gate.assert_awaited_once_with(55)  # leftover buttons off
+        texts = [c.args[0] for c in channel.send_text.await_args_list]
+        assert any("no longer active" in t and _GATE2_LABEL in t for t in texts)
+        assert sm.state.open_gates == {}
+
+    @pytest.mark.asyncio
     async def test_handle_confirmed_dead_proceeds_and_marks_flag_when_clear(
         self, config: GuardianConfig
     ) -> None:
@@ -1814,6 +1858,55 @@ class TestTwoGateApproval:
         assert any("no longer active" in t and _GATE2_LABEL in t for t in texts)
         assert sm.state.open_gates == {}  # DENY concluded the flow
         recovery_engine.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_gate2_is_never_reused_even_when_asked_directly(
+        self, config: GuardianConfig,
+    ) -> None:
+        """#5348: _gate_to_wait(reuse=False) — Gate 2's shape — retires a
+        leftover Gate 2 prompt (buttons off, owner told) and sends this
+        run's own, so an approval can never name an earlier diagnosis's
+        action."""
+        sm = self._sm(config)
+        sm.record_open_gate(_GATE2_LABEL, 55)
+        channel = MagicMock()
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(return_value=77)
+        channel.close_gate = AsyncMock()
+
+        msg_id = await _gate_to_wait(
+            sm, channel, _GATE2_LABEL, "fresh Gate 2 text", reuse=False,
+        )
+
+        assert msg_id == 77
+        channel.send_gate.assert_awaited_once_with("fresh Gate 2 text")
+        channel.close_gate.assert_awaited_once_with(55)
+        texts = [c.args[0] for c in channel.send_text.await_args_list]
+        assert any("no longer active" in t for t in texts)
+        assert sm.open_gate(_GATE2_LABEL) == 77
+
+    @pytest.mark.asyncio
+    async def test_a_gate_prompt_that_cannot_be_persisted_is_closed_not_waited_on(
+        self, config: GuardianConfig,
+    ) -> None:
+        """#5348: the checkpoint after sending a gate prompt fails, so the
+        prompt is closed and reported inactive and no wait starts on it —
+        the caller takes its delivery-retry path instead."""
+        sm = self._sm(config)
+        channel = MagicMock()
+        channel.send_text = AsyncMock(return_value=1)
+        channel.send_gate = AsyncMock(return_value=10)
+        channel.close_gate = AsyncMock()
+
+        with patch.object(sm, "persist", return_value=False):
+            msg_id = await _gate_to_wait(sm, channel, _GATE1_LABEL, "Gate 1 text")
+
+        assert msg_id is None
+        channel.close_gate.assert_awaited_once_with(10)
+        texts = [c.args[0] for c in channel.send_text.await_args_list]
+        assert any("no longer active" in t for t in texts)
+        assert sm.state.open_gates == {}
+        assert sm.state.stale_gate_ids == [10]  # a reply to it is answered stale
 
     @pytest.mark.asyncio
     async def test_a_stale_reply_during_gate2_is_answered_and_the_wait_goes_on(

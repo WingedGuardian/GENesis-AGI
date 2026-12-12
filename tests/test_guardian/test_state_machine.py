@@ -309,6 +309,36 @@ class TestStatePersistence:
         assert bad.open_gates == {} and bad.stale_gate_ids == []
         assert StateData.from_dict({}).open_gates == {}
 
+    def test_open_gate_expiry_round_trip_and_remaining(
+        self, sm: ConfirmationStateMachine,
+    ) -> None:
+        """A windowed (frozen-lock) gate's expiry persists with its prompt
+        and reads back as the time left when a later run re-attaches;
+        finishing/retiring/clearing drops it with the prompt, and a corrupt
+        record reads as no expiry (unprovable, so the caller retires it)."""
+        expires = (datetime.now(UTC) + timedelta(seconds=3000)).isoformat()
+        sm.record_open_gate("frozen-lock gate", 42, expires_at=expires)
+        again = StateData.from_dict(json.loads(json.dumps(sm.state.to_dict())))
+        assert again.open_gate_expires_at == {"frozen-lock gate": expires}
+        remaining = sm.open_gate_remaining_s("frozen-lock gate")
+        assert remaining is not None and 0 < remaining <= 3000
+        assert sm.open_gate_remaining_s("Gate 1 (investigate)") is None
+
+        sm.finish_open_gate("frozen-lock gate", 42)
+        assert sm.state.open_gate_expires_at == {}
+        sm.record_open_gate("frozen-lock gate", 42, expires_at=expires)
+        sm.retire_open_gate("frozen-lock gate")
+        assert sm.state.open_gate_expires_at == {}
+        sm.record_open_gate("frozen-lock gate", 42, expires_at=expires)
+        sm.clear_gates()
+        assert sm.state.open_gate_expires_at == {}
+
+        bad = StateData.from_dict({
+            "open_gates": {"frozen-lock gate": 42},
+            "open_gate_expires_at": {"frozen-lock gate": 42, "": "x", 9: "y"},
+        })
+        assert bad.open_gate_expires_at == {}
+
     def test_load_restores_state(self, config: GuardianConfig, state_dir: Path) -> None:
         state_file = state_dir / "state.json"
         state_file.write_text(json.dumps({

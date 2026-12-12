@@ -138,8 +138,11 @@ class TelegramAlertChannel(AlertChannel):
         # (alert/sent_log.py). None = not recorded (e.g. a container-side use).
         self._sent_log_path = sent_log_path
         self._sent_log_skip_warned = False
-        # Update ids already reported as stale answers (#5348), so one replayed
-        # stale reply is answered once, not on every poll of a long wait.
+        # Update ids already reported as stale answers, or already consumed
+        # as an active gate's answer (#5348), so one replayed update is
+        # answered at most once: with no offset every poll replays it, and a
+        # Gate 1 answer replayed during Gate 2's wait must not read as a
+        # stale reply to the now-closed Gate 1 prompt.
         self._stale_seen: set[int] = set()
         # A tap counts only from the configured chat (message ids are per
         # chat). Decided once here so the poll never parses the config: a
@@ -410,6 +413,16 @@ class TelegramAlertChannel(AlertChannel):
                 daemon=True,
             ).start()
 
+    def _remember_update(self, update: dict) -> None:
+        """Record an update id as dealt with (stale-reported or consumed as
+        an active answer), without advancing the shared bot offset."""
+        update_id = update.get("update_id")
+        if not isinstance(update_id, int) or isinstance(update_id, bool):
+            return
+        if len(self._stale_seen) >= 1000:  # bound a very long wait's memory
+            self._stale_seen.clear()
+        self._stale_seen.add(update_id)
+
     def _first_stale(self, update: dict) -> bool:
         """True once per update id for a stale answer (#5348). An update
         without an integer id cannot be deduped and is reported each poll."""
@@ -418,9 +431,7 @@ class TelegramAlertChannel(AlertChannel):
             return True
         if update_id in self._stale_seen:
             return False
-        if len(self._stale_seen) >= 1000:  # bound a very long wait's memory
-            self._stale_seen.clear()
-        self._stale_seen.add(update_id)
+        self._remember_update(update)
         return True
 
     def _poll_for_keyword_sync(
@@ -502,6 +513,10 @@ class TelegramAlertChannel(AlertChannel):
                 tap = self._gate_tap(update, gate_ids, keywords)
                 if tap is not None:
                     keyword, query_id = tap
+                    # Consumed as this gate's answer: remember the update so
+                    # its replay during a later gate's wait (its prompt now
+                    # stale) is not reported as a stale reply (#5348).
+                    self._remember_update(update)
                     # Off the answer path: the acknowledgement is cosmetic
                     # and can take up to the socket timeout, which must
                     # never turn a tap made before a deadline into a late one.
@@ -530,6 +545,7 @@ class TelegramAlertChannel(AlertChannel):
                     continue
                 replied_to = reply_to.get("message_id")
                 if replied_to in gate_ids:
+                    self._remember_update(update)  # consumed, see the tap path
                     return candidate
                 if replied_to in stale_ids and self._first_stale(update):
                     return STALE_SENTINEL

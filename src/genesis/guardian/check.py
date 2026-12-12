@@ -1857,13 +1857,29 @@ async def _handle_confirmed_dead(
     # on that same prompt instead of staying quiet until an auto-reset sends
     # a new one whose earlier replies would be missed.
     reattach = sm.open_gate(_GATE1_LABEL) is not None
+    # A Gate 2 prompt a killed run left open, its Gate 1 already answered and
+    # gone (#5348): never re-used (its approval named an earlier diagnosis's
+    # action), and not a reason to stay quiet either — retire it (buttons
+    # off, owner told) and fall through to a fresh diagnosis from Gate 1
+    # below. Off the update.lock wait: that flow owns its ticks via
+    # _wait_tick (which retires open prompts itself when the wait reopens).
+    gate2_orphan = (
+        not waiting and not reattach and sm.open_gate(_GATE2_LABEL) is not None
+    )
+    if gate2_orphan:
+        await _retire_open_gates(
+            sm, _find_telegram_channel(dispatcher), only_label=_GATE2_LABEL,
+        )
     # Snapshot before the wait tick: it can clear the flag itself (a frozen
     # gate that recovered, a reopen), and this tick then ends either way.
     down_at_entry = sm.state.down_alert_sent
     waiting_tick = False
     if waiting and not reattach:
         waiting_tick = await _wait_tick(config, sm, dispatcher, recovery_engine)
-    if down_at_entry and not after_action and not reattach and not waiting_tick:
+    if (
+        down_at_entry and not after_action and not reattach and not waiting_tick
+        and not gate2_orphan
+    ):
         logger.info(
             "Down alert already sent this episode — staying quiet until recovery "
             "(no re-diagnosis/re-alert)",
@@ -2264,11 +2280,30 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
         else " No Telegram channel can read an approval reply; the Guardian keeps waiting."
     )
     # A frozen prompt a killed run left open is waited on again (#5348): no
-    # new prompt is sent, so a reply to the earlier message is honoured.
+    # new prompt is sent, so a reply to the earlier message is honoured —
+    # but only for the REST of the window that prompt stated (~1 h from when
+    # it was sent, recorded with it), never a fresh window from this run:
+    # an APPROVE to an expired prompt takes the late/no-action path, not a
+    # restart. No recorded expiry means the window cannot be proven, so the
+    # prompt is retired the same way.
     gate = sm.open_gate(_FROZEN_LABEL)
+    deadline_s = _FROZEN_GATE_WAIT_S
     if gate is not None and channel is not None:
+        remaining = sm.open_gate_remaining_s(_FROZEN_LABEL)
+        if remaining is None or remaining <= 0:
+            await _retire_open_gates(
+                sm, channel, only_label=_FROZEN_LABEL,
+                text=(
+                    "Your earlier frozen-lock approval prompt's window has "
+                    "closed, so it is no longer active and a reply to it is "
+                    "not acted on; the Guardian keeps waiting and asks again "
+                    "in 2 h."
+                ),
+            )
+            return False
         await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
         await channel.send_text(_REATTACHED_GATE_TEXT)
+        deadline_s = remaining
     else:
         if gate is not None:  # open, but no channel left to wait on it
             await _retire_open_gates(sm, channel)
@@ -2277,11 +2312,29 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
         )
         if channel is None or gate is None:
             return False
-        sm.record_open_gate(_FROZEN_LABEL, gate)
-        sm.persist()
+        expires_at = (
+            datetime.now(UTC) + timedelta(seconds=_FROZEN_GATE_WAIT_S)
+        ).isoformat()
+        sm.record_open_gate(_FROZEN_LABEL, gate, expires_at=expires_at)
+        if not sm.persist():
+            # Undurable prompt: close it and report it inactive rather than
+            # waiting on buttons a kill would orphan, and take the
+            # delivery-retry path (a gate attempt, retried after
+            # _GATE_RETRY_S) instead of stamping this wait's gate as sent.
+            await channel.close_gate(gate)
+            sm.finish_open_gate(_FROZEN_LABEL, gate)
+            sm.state.frozen_gate_sent = False
+            sm.stamp_gate_attempt()
+            sm.persist()
+            await channel.send_text(
+                "That frozen-lock approval prompt is no longer active: it "
+                "could not be recorded, so nothing is waiting on it. The "
+                "Guardian keeps waiting and tries again."
+            )
+            return False
         await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
     kw = await _wait_for_gate_keyword(
-        config, sm, dispatcher, channel, gate, _FROZEN_LABEL, deadline_s=_FROZEN_GATE_WAIT_S,
+        config, sm, dispatcher, channel, gate, _FROZEN_LABEL, deadline_s=deadline_s,
     )
     if kw is None:  # no reply in time: the wait goes on, its next gate in 2 h
         return False
@@ -2411,13 +2464,22 @@ _REATTACHED_GATE_TEXT = (
 )
 
 
-async def _retire_open_gates(sm, channel, keep_label: str | None = None) -> None:
-    """Still-open prompts other than ``keep_label`` are no longer active
-    (#5348): buttons off, the owner told in one message, ids remembered as
-    stale so a typed reply to one is answered too. With no channel the
-    records are still cleared (nothing can be closed or said)."""
+async def _retire_open_gates(
+    sm, channel, keep_label: str | None = None, only_label: str | None = None,
+    text: str | None = None,
+) -> None:
+    """Still-open prompts are no longer active (#5348): buttons off, the
+    owner told in one message, ids remembered as stale so a typed reply to
+    one is answered too. Retires every open gate except ``keep_label``, or
+    only ``only_label`` when given (one gate's prompt alone is being taken
+    out of circulation, e.g. an expired frozen gate or a leftover Gate 2).
+    ``text`` replaces the generic telling when the reason matters (an
+    elapsed window reads differently from a superseded prompt). With no
+    channel the records are still cleared (nothing can be closed or said)."""
     retired: list[tuple[str, int]] = []
     for label in list(sm.state.open_gates):
+        if only_label is not None and label != only_label:
+            continue
         if label == keep_label:
             continue
         msg_id = sm.retire_open_gate(label)
@@ -2430,29 +2492,53 @@ async def _retire_open_gates(sm, channel, keep_label: str | None = None) -> None
         return
     for _label, msg_id in retired:
         await channel.close_gate(msg_id)
-    names = ", ".join(label for label, _msg_id in retired)
-    await channel.send_text(
-        f"An earlier Guardian approval prompt ({names}) is no longer active. "
-        "Please answer the latest prompt instead."
-    )
+    if text is None:
+        names = ", ".join(label for label, _msg_id in retired)
+        text = (
+            f"An earlier Guardian approval prompt ({names}) is no longer active. "
+            "Please answer the latest prompt instead."
+        )
+    await channel.send_text(text)
 
 
-async def _gate_to_wait(sm, channel, label: str, text: str) -> int | None:
+async def _gate_to_wait(
+    sm, channel, label: str, text: str, reuse: bool = True,
+) -> int | None:
     """The gate prompt to wait on for ``label`` (#5348): a still-open prompt
     a killed run left is re-used (no new prompt, its buttons still live, and
     the owner told it is the one being waited on); otherwise ``text`` is sent
     and recorded+persisted before the wait, and any other label's open prompt
-    is retired as no longer active. None when the send failed."""
+    is retired as no longer active.
+
+    ``reuse=False`` (Gate 2): a leftover prompt is NEVER waited on — retired
+    (buttons off, owner told) before the fresh ``text`` goes out, because an
+    approval must match the exact action this run will execute and a fresh
+    diagnosis can propose a different one than the earlier prompt described.
+
+    None when the send failed, or when the sent prompt could not be
+    persisted: waiting on a prompt a kill would lose from disk leaves live
+    buttons nothing reads, so it is closed and reported inactive instead and
+    the caller takes its delivery-retry path."""
     existing = sm.open_gate(label)
-    if existing is not None:
+    if existing is not None and reuse:
         await _retire_open_gates(sm, channel, keep_label=label)
         await channel.send_text(_REATTACHED_GATE_TEXT)
         return existing
+    if existing is not None:
+        await _retire_open_gates(sm, channel, only_label=label)
     msg_id = await channel.send_gate(text)
     if msg_id is None:
         return None
     sm.record_open_gate(label, msg_id)
-    sm.persist()
+    if not sm.persist():
+        await channel.close_gate(msg_id)
+        sm.finish_open_gate(label, msg_id)
+        await channel.send_text(
+            "That Guardian approval prompt is no longer active: it could not "
+            "be recorded, so nothing is waiting on it. The Guardian will ask "
+            "again."
+        )
+        return None
     await _retire_open_gates(sm, channel, keep_label=label)
     return msg_id
 
@@ -2846,8 +2932,12 @@ async def _execute_recovery_with_approval(
     gate2_text = _gate2_text(
         diagnosis, diagnosis.recommended_action == RecoveryAction.SNAPSHOT_ROLLBACK,
     )
-    # As Gate 1 (#5348): a still-open Gate 2 prompt is waited on again.
-    gate2_msg_id = await _gate_to_wait(sm, telegram_channel, _GATE2_LABEL, gate2_text)
+    # Never Gate 1-like (#5348): Gate 2 is never re-used — a leftover prompt
+    # is retired and this diagnosis's own Gate 2 goes out fresh, so the
+    # approval always names the exact action that will run.
+    gate2_msg_id = await _gate_to_wait(
+        sm, telegram_channel, _GATE2_LABEL, gate2_text, reuse=False,
+    )
     if gate2_msg_id is None:
         logger.error("Failed to send Gate 2 prompt — no recovery executed")
         await dispatcher.send(Alert(
