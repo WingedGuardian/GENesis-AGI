@@ -86,25 +86,46 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           ceiling="$(sed -n 's/.*check_skip_ceiling\.py "\$GENESIS_JUNIT_REPORT" --ceiling \([0-9][0-9]*\).*/\1/p' .github/workflows/ci.yml)"
-          [ -n "$ceiling" ] || { echo "could not read the skip ceiling from ci.yml"; exit 1; }
+          if [[ -z "$ceiling" ]]; then
+            echo "could not read the skip ceiling from ci.yml"
+            echo "verdict=refused" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          # check_skip_ceiling.py exits 1 when the report was judged and over
+          # the ceiling, 2 when it refused to measure; a step outcome alone
+          # cannot tell those apart, so record the verdict for the summary
+          # step below while still failing this step with the same code.
+          set +e
           python scripts/check_skip_ceiling.py junit.xml --ceiling "$ceiling"
+          rc=$?
+          set -e
+          if [[ $rc -eq 1 ]]; then
+            echo "verdict=exceeded" >> "$GITHUB_OUTPUT"
+          elif [[ $rc -ne 0 ]]; then
+            echo "verdict=refused" >> "$GITHUB_OUTPUT"
+          fi
+          exit $rc
       # The dormancy guard above is this job's skip judge (it has no base
       # search or floor compare; that is #5025/#5419, not merged here), and it
       # writes no summary of its own. If it does not succeed -- skipped, or
       # failed before it could judge the report (ceiling unreadable, report
       # missing or invalid) -- the weekly job's known red tests (#5004) are
       # the only signal, so say plainly that the skip axis was not judged
-      # (#5533).
+      # (#5533). A judged ceiling violation is the opposite case: the guard
+      # records verdict=exceeded and this step reports that, not NOT JUDGED.
       - name: Report an unjudged skip floor
         if: ${{ !cancelled() && steps.dormancy_guard.outcome != 'success' }}
         env:
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
           GUARD_OUTCOME: ${{ steps.dormancy_guard.outcome }}
+          GUARD_VERDICT: ${{ steps.dormancy_guard.outputs.verdict }}
         run: |
-          reason="the skip ceiling check did not succeed"
-          if [[ -z "${TESTS_OUTCOME:-}" ]]; then reason="the tests did not run"
-          elif [[ "$TESTS_OUTCOME" != success && "$TESTS_OUTCOME" != failure ]]; then reason="the tests were $TESTS_OUTCOME"
-          elif [[ "${GUARD_OUTCOME:-}" == "skipped" ]]; then reason="the skip ceiling check was skipped"; fi
-          if [[ "${GUARD_OUTCOME:-}" != "failure" ]]; then
+          if [[ "${GUARD_VERDICT:-}" == "exceeded" ]]; then
+            echo "Skipped tests: ceiling exceeded (the skip ceiling check judged the report and it exceeded the ceiling)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            reason="the skip ceiling check did not succeed"
+            if [[ -z "${TESTS_OUTCOME:-}" ]]; then reason="the tests did not run"
+            elif [[ "$TESTS_OUTCOME" != success && "$TESTS_OUTCOME" != failure ]]; then reason="the tests were $TESTS_OUTCOME"
+            elif [[ "${GUARD_OUTCOME:-}" == "skipped" ]]; then reason="the skip ceiling check was skipped"; fi
             echo "Skipped tests: NOT JUDGED ($reason)" >> "$GITHUB_STEP_SUMMARY"
           fi

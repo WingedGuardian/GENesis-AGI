@@ -46,22 +46,79 @@ def test_summary_step_is_guarded_by_the_floor_outcome():
 
 
 @pytest.mark.parametrize(
-    ("tests", "guard", "expected"),
+    ("tests", "guard", "verdict", "expected"),
     [
-        ("", "", "the tests did not run"),
-        ("success", "failure", "the skip ceiling check did not succeed"),
-        ("failure", "failure", "the skip ceiling check did not succeed"),
-        ("failure", "skipped", "the skip ceiling check was skipped"),
-        ("skipped", "skipped", "the tests were skipped"),
+        ("", "", "", "Skipped tests: NOT JUDGED (the tests did not run)"),
+        ("success", "failure", "refused", "Skipped tests: NOT JUDGED (the skip ceiling check did not succeed)"),
+        ("failure", "failure", "refused", "Skipped tests: NOT JUDGED (the skip ceiling check did not succeed)"),
+        ("failure", "skipped", "", "Skipped tests: NOT JUDGED (the skip ceiling check was skipped)"),
+        ("skipped", "skipped", "", "Skipped tests: NOT JUDGED (the tests were skipped)"),
+        (
+            "success",
+            "failure",
+            "exceeded",
+            "Skipped tests: ceiling exceeded (the skip ceiling check judged the report "
+            "and it exceeded the ceiling)",
+        ),
+        (
+            "failure",
+            "failure",
+            "exceeded",
+            "Skipped tests: ceiling exceeded (the skip ceiling check judged the report "
+            "and it exceeded the ceiling)",
+        ),
     ],
 )
-def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, expected):
+def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, verdict, expected):
     step = _step()
     summary = tmp_path / "summary"
-    env = {**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "TESTS_OUTCOME": tests, "GUARD_OUTCOME": guard}
+    env = {
+        **os.environ,
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "TESTS_OUTCOME": tests,
+        "GUARD_OUTCOME": guard,
+        "GUARD_VERDICT": verdict,
+    }
     run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
-    assert f"Skipped tests: NOT JUDGED ({expected})" in summary.read_text()
+    text = summary.read_text()
+    assert expected in text
+    if verdict == "exceeded":
+        # A judged ceiling violation must not be mislabeled as unjudged.
+        assert "NOT JUDGED" not in text
+
+
+@pytest.mark.parametrize(
+    ("checker_rc", "expected_rc", "expected_output"),
+    [
+        (0, 0, ""),
+        (1, 1, "verdict=exceeded"),
+        (2, 2, "verdict=refused"),
+    ],
+)
+def test_dormancy_guard_records_its_verdict(tmp_path, checker_rc, expected_rc, expected_output):
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Suite dormancy guard")
+    # The guard reads its ceiling from this relative path and calls
+    # scripts/check_skip_ceiling.py via `python`; stub both in a scratch tree
+    # so the verdict mapping (checker exit -> GITHUB_OUTPUT) runs for real.
+    ci = tmp_path / ".github/workflows/ci.yml"
+    ci.parent.mkdir(parents=True)
+    ci.write_text('run: python scripts/check_skip_ceiling.py "$GENESIS_JUNIT_REPORT" --ceiling 756\n')
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    fake_python = stub / "python"
+    fake_python.write_text(f"#!/bin/sh\nexit {checker_rc}\n")
+    fake_python.chmod(0o755)
+    output = tmp_path / "github_output"
+    env = {
+        **os.environ,
+        "PATH": f"{stub}:{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(output),
+    }
+    run = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert run.returncode == expected_rc, run.stderr
+    assert (output.read_text().strip() if output.exists() else "") == expected_output
 
 
 def test_dormancy_guard_ceiling_is_read_from_ci_yml():
