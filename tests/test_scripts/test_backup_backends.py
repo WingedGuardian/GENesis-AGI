@@ -11,6 +11,7 @@ All snippets source the lib under ``set -euo pipefail`` so the lib's own safety
 (case-dispatch, ``|| true`` on list pipes, no competing EXIT trap) is exercised.
 """
 
+import errno
 import os
 import signal
 import stat
@@ -152,6 +153,140 @@ def test_local_unavailable_when_root_missing(tmp_path):
     assert "AVAIL=no" in proc.stdout
 
 
+def test_local_exclusive_publication_keeps_existing_entries_and_checks_types(tmp_path):
+    root = tmp_path / "offsite"
+    outside = tmp_path / "outside"
+    source = tmp_path / "source file"
+    destination = tmp_path / "downloaded file"
+    root.mkdir()
+    outside.mkdir()
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    source.write_bytes(b"verified ciphertext")
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "local",
+        "GENESIS_BACKUP_LOCAL_PATH": str(root),
+        "SOURCE": str(source),
+        "DESTINATION": str(destination),
+        "SCRATCH": str(tmp_path),
+    }
+    proc = _run_bash(textwrap.dedent("""
+        expect_rc() {
+            local expected="$1" actual=0
+            shift
+            "$@" || actual=$?
+            [ "$actual" -eq "$expected" ]
+        }
+        backend_init
+        expect_rc 3 backend_probe_directory Genesis
+        expect_rc 1 backend_probe_directory ./Genesis
+        expect_rc 1 backend_probe_directory Genesis/../outside
+        expect_rc 1 backend_probe_directory linked/missing
+        expect_rc 1 backend_mkdir_exclusive linked/new
+        expect_rc 1 backend_mkdir_exclusive missing/new
+        backend_mkdir_exclusive Genesis
+        backend_mkdir_exclusive Genesis/host
+        expect_rc 1 backend_mkdir_exclusive Genesis/host
+        backend_probe_directory Genesis/host
+        backend_check_atomic_new Genesis/host
+        expect_rc 1 backend_check_atomic_new Genesis/missing
+        backend_verify_empty_directory Genesis/host
+        expect_rc 3 backend_get_probe Genesis/host/item "$DESTINATION"
+        backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH"
+        backend_get_probe Genesis/host/item "$DESTINATION"
+        expect_rc 1 backend_probe_directory Genesis/host/item
+        expect_rc 1 backend_verify_empty_directory Genesis/host
+        expect_rc 1 backend_get_probe Genesis/host "$DESTINATION"
+        printf 'new bytes' >"$SOURCE"
+        expect_rc 1 backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH"
+        expect_rc 1 backend_put_atomic_new "$SOURCE" Genesis/host "$SCRATCH"
+    """), env)
+    assert proc.returncode == 0, proc.stderr
+    assert destination.read_bytes() == b"verified ciphertext"
+    assert (root / "Genesis/host/item").read_bytes() == b"verified ciphertext"
+    assert sorted(p.name for p in (root / "Genesis/host").iterdir()) == ["item"]
+    assert not list(outside.iterdir())
+
+
+# A mounted destination (vfat, exfat, some FUSE or CIFS shares) can accept
+# ordinary writes and refuse hard links. The stub `ln` and the site hook make
+# both link paths fail with EPERM; the hook can also refuse RENAME_NOREPLACE.
+_NO_LINK_SITE = """\
+import ctypes
+import errno
+import os
+
+
+def _no_link(*args, **kwargs):
+    code = int(os.environ.get("FIXTURE_LINK_ERRNO", errno.EPERM))
+    raise OSError(code, "fixture destination has no hard links")
+
+
+os.link = _no_link
+if os.environ.get("FIXTURE_NO_RENAME_NOREPLACE"):
+    class _Unsupported:
+        argtypes = None
+        restype = None
+
+        def __call__(self, *args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+    class _Library:
+        def __init__(self, *args, **kwargs):
+            self.renameat2 = _Unsupported()
+
+    ctypes.CDLL = _Library
+"""
+
+
+def _without_hard_links(directory: Path, *, rename_noreplace: bool, link_errno: int = errno.EPERM) -> dict:
+    directory.mkdir()
+    _make_stub(directory / "ln", '#!/usr/bin/env bash\necho "ln: Operation not permitted" >&2\nexit 1\n')
+    (directory / "sitecustomize.py").write_text(_NO_LINK_SITE)
+    env = {
+        "PATH": f"{directory}:{os.environ['PATH']}",
+        "PYTHONPATH": str(directory),
+        "FIXTURE_LINK_ERRNO": str(link_errno),
+    }
+    if not rename_noreplace:
+        env["FIXTURE_NO_RENAME_NOREPLACE"] = "1"
+    return env
+
+
+# A share may report a refused hard link as EPERM, EACCES or EIO; each must
+# still reach the no-replace rename.
+@pytest.mark.parametrize("link_errno", [errno.EPERM, errno.EACCES, errno.EIO])
+@pytest.mark.parametrize("rename_noreplace", [True, False])
+def test_local_create_only_publication_without_hard_links(tmp_path, rename_noreplace, link_errno):
+    root = tmp_path / "offsite"
+    parent = root / "Genesis/host"
+    parent.mkdir(parents=True)
+    source = tmp_path / "source file"
+    source.write_bytes(b"verified ciphertext")
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "local",
+        "GENESIS_BACKUP_LOCAL_PATH": str(root),
+        "SOURCE": str(source),
+        "SCRATCH": str(tmp_path),
+        **_without_hard_links(tmp_path / "no-links", rename_noreplace=rename_noreplace, link_errno=link_errno),
+    }
+    proc = _run_bash(textwrap.dedent("""
+        backend_init
+        rc=0; backend_check_atomic_new Genesis/host || rc=$?; echo "CHECK=$rc"
+        rc=0; backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH" || rc=$?; echo "PUT=$rc"
+        printf 'new bytes' >"$SOURCE"
+        rc=0; backend_put_atomic_new "$SOURCE" Genesis/host/item "$SCRATCH" || rc=$?; echo "AGAIN=$rc"
+    """), env)
+    assert proc.returncode == 0, proc.stderr
+    if rename_noreplace:
+        assert proc.stdout.split() == ["CHECK=0", "PUT=0", "AGAIN=1"]
+        assert sorted(p.name for p in parent.iterdir()) == ["item"]
+        assert (parent / "item").read_bytes() == b"verified ciphertext"
+    else:
+        assert proc.stdout.split() == ["CHECK=4", "PUT=1", "AGAIN=1"]
+        assert list(parent.iterdir()) == []
+
+
 # ── none backend (public default) ────────────────────────────────────
 
 def test_none_backend_unavailable_and_safe(tmp_path):
@@ -217,6 +352,246 @@ _SMB_STUB = textwrap.dedent("""\
     esac
     exit 0
 """)
+
+
+_SMB_DOTS = (
+    "  .                                   D        0  Sat Dec  5 11:08:15 2026\n"
+    "  ..                                  D        0  Sat Dec  5 11:08:15 2026\n"
+)
+_SMB_VOLUME = "\n\t\t65211 blocks of size 4096. 12345 blocks available"
+
+
+@pytest.mark.parametrize(
+    ("operation", "response", "client_status", "expected"),
+    [
+        ("probe_directory", r"Current directory is \\nas\share\Genesis\host", 0, 0),
+        ("probe_directory", r"Current directory is \\nas\share\Genesis", 0, 1),
+        ("probe_directory", r"cd \Genesis\host: NT_STATUS_OBJECT_NAME_NOT_FOUND", 0, 3),
+        ("probe_directory", r"cd \Genesis\host: NT_STATUS_ACCESS_DENIED", 1, 1),
+        ("probe_directory", r"cd \Genesis\other: NT_STATUS_OBJECT_NAME_NOT_FOUND", 1, 1),
+        ("mkdir_exclusive", "", 0, 0),
+        ("mkdir_exclusive", r"NT_STATUS_OBJECT_NAME_COLLISION making remote directory \Genesis\host", 0, 1),
+        ("verify_empty_directory", _SMB_DOTS + _SMB_VOLUME, 0, 0),
+        ("verify_empty_directory", _SMB_VOLUME, 0, 0),
+        ("verify_empty_directory", _SMB_DOTS, 0, 1),
+        ("verify_empty_directory", _SMB_DOTS + _SMB_VOLUME + "\nunrecognized detail", 0, 1),
+        (
+            "verify_empty_directory",
+            _SMB_DOTS + "  old transcript backup  A  8  Sat Dec  5 11:08:15 2026\n" + _SMB_VOLUME,
+            0,
+            1,
+        ),
+        ("get_probe", r"NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file \Genesis\host", 0, 3),
+        ("get_probe", r"cd \Genesis: NT_STATUS_OBJECT_PATH_NOT_FOUND", 1, 3),
+        ("get_probe", r"NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file \Genesis\other", 0, 1),
+        ("get_probe", r"NT_STATUS_ACCESS_DENIED opening remote file \Genesis\host", 0, 1),
+        ("get_probe", "", 0, 1),
+    ],
+)
+def test_smb_verified_operations_require_exact_diagnostics(
+    tmp_path, operation, response, client_status, expected,
+):
+    destination = tmp_path / "prior"
+    destination.write_bytes(b"keep prior bytes")
+    _make_stub(tmp_path / "smbclient", textwrap.dedent("""\
+        #!/usr/bin/env bash
+        [ "$LC_ALL" = C ] || exit 2
+        [ -z "$SMB_RESPONSE" ] || printf '%s\\n' "$SMB_RESPONSE"
+        exit "$SMB_STATUS"
+    """))
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "smb",
+        "GENESIS_BACKUP_NAS": "//nas/share",
+        "SMB_RESPONSE": response,
+        "SMB_STATUS": str(client_status),
+        "DESTINATION": str(destination),
+    }
+    proc = _run_bash(textwrap.dedent(f"""
+        backend_init
+        trap backend_cleanup EXIT
+        backend_{operation} Genesis/host{(' "$DESTINATION"' if operation == 'get_probe' else '')}
+    """), env, extra_path=tmp_path)
+    assert proc.returncode == expected, proc.stderr
+    assert destination.read_bytes() == b"keep prior bytes"
+
+
+_SMB_ATOMIC_STUB = textwrap.dedent(r"""
+    #!/usr/bin/env python3
+    import os
+    import shlex
+    import sys
+    from pathlib import Path
+
+    args = sys.argv
+    parent = args[args.index("-D") + 1]
+    command = args[args.index("-c") + 1]
+    op, *names = shlex.split(command)
+    root = Path(os.environ["SMB_ROOT"])
+    share = root / parent
+    mode = os.environ["SMB_MODE"]
+    with Path(os.environ["SMB_LOG"]).open("a") as log:
+        log.write(f"{parent}\t{command}\n")
+    assert parent == "Genesis/host"
+    if op == "get":
+        source = share / names[0]
+        if source.exists():
+            Path(names[1]).write_bytes(source.read_bytes())
+        elif mode == "stage-collision" or (mode == "probe-exists" and names[0].endswith("-probe-a")):
+            source.write_bytes(b"existing stage")
+            Path(names[1]).write_bytes(source.read_bytes())
+        else:
+            remote = "\\" + str(source.relative_to(root)).replace("/", "\\")
+            print(f"NT_STATUS_OBJECT_NAME_NOT_FOUND opening remote file {remote}")
+    elif op == "put":
+        if mode == "put-denied":
+            print(f"NT_STATUS_ACCESS_DENIED opening remote file \\Genesis\\host\\{names[1]}")
+            sys.exit(1)
+        data = Path(names[0]).read_bytes()
+        (share / names[1]).write_bytes(data if mode != "corrupt" else b"x" * len(data))
+    elif op == "rename":
+        assert len(names) == 2
+        source, target = (share / name for name in names)
+        if mode == "rename-denied":
+            print(f"NT_STATUS_ACCESS_DENIED renaming files \\Genesis\\host\\{names[0]} -> \\Genesis\\host\\{names[1]} ")
+        elif target.exists() and mode != "replace":
+            # smbclient 4.x: "%s renaming files %s -> %s \\n".
+            print(f"NT_STATUS_OBJECT_NAME_COLLISION renaming files \\Genesis\\host\\{names[0]} -> \\Genesis\\host\\{names[1]} ")
+            if mode == "collision-alters-target":
+                target.write_bytes(b"altered by the server")
+            if mode == "collision-exit-2":
+                sys.exit(2)
+        else:
+            source.rename(target)
+            if mode == "uncertain-rename":
+                print("NT_STATUS_CONNECTION_DISCONNECTED renaming files")
+    elif op == "del":
+        if mode == "del-fails":
+            print(f"NT_STATUS_ACCESS_DENIED deleting remote file \\Genesis\\host\\{names[0]}")
+        elif (share / names[0]).is_file():
+            (share / names[0]).unlink()
+        else:
+            print(f"NT_STATUS_NO_SUCH_FILE listing \\Genesis\\host\\{names[0]}")
+    else:
+        sys.exit(2)
+""").lstrip()
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "operations", "final"),
+    [
+        ("new", 0, ["get", "put", "get", "rename"], b"verified"),
+        ("stage-collision", 1, ["get"], None),
+        ("corrupt", 1, ["get", "put", "get", "del"], None),
+        ("final-collision", 1, ["get", "put", "get", "rename", "del"], b"existing"),
+        ("uncertain-rename", 1, ["get", "put", "get", "rename", "del"], b"verified"),
+    ],
+)
+def test_smb_atomic_new_preserves_existing_and_uncertain_targets(
+    tmp_path, mode, expected, operations, final,
+):
+    source = tmp_path / "source file"
+    root = tmp_path / "offsite"
+    parent = root / "Genesis/host"
+    target = parent / "record.gpg"
+    log = tmp_path / "smb.log"
+    source.write_bytes(b"verified")
+    parent.mkdir(parents=True)
+    if mode == "final-collision":
+        target.write_bytes(b"existing")
+    _make_stub(tmp_path / "smbclient", _SMB_ATOMIC_STUB)
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "smb",
+        "GENESIS_BACKUP_NAS": "//nas/share",
+        "SOURCE": str(source),
+        "SCRATCH": str(tmp_path),
+        "SMB_ROOT": str(root),
+        "SMB_LOG": str(log),
+        "SMB_MODE": mode,
+    }
+    proc = _run_bash(textwrap.dedent("""
+        backend_init
+        trap backend_cleanup EXIT
+        backend_put_atomic_new "$SOURCE" Genesis/host/record.gpg "$SCRATCH"
+    """), env, extra_path=tmp_path)
+    assert proc.returncode == expected, proc.stderr
+    assert [line.split()[1] for line in log.read_text().splitlines()] == operations
+    assert (target.read_bytes() if target.exists() else None) == final
+    stages = list(parent.glob(".partial-*"))
+    if mode == "stage-collision":
+        assert [stage.read_bytes() for stage in stages] == [b"existing stage"]
+    else:
+        assert not stages
+
+
+# The SMB capability check asks the server: two fresh probe files, a rename of
+# one onto the other without -f, then both read back. Only the collision
+# diagnostic with both files intact counts as refusal. `left` is the probe
+# files the share still holds (by content prefix); `diagnostic` the stderr line
+# a result of 1 explains itself with (None: no probe line at all).
+_CHECKED = ["get", "get", "put", "put", "rename", "get"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected", "operations", "left", "diagnostic"),
+    [
+        ("refuse", 0, [*_CHECKED, "get", "del", "del"], [], None),
+        ("replace", 4, [*_CHECKED, "del", "del"], [], None),
+        ("put-denied", 1, ["get", "get", "put", "del", "del"], [],
+         "backend: smb rename probe: not reached, a probe upload to Genesis/host failed"),
+        ("rename-denied", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 0): NT_STATUS_ACCESS_DENIED renaming files \\Genesis\\host\\.partial-"),
+        # A refusal is proved, but the probe files could not be removed.
+        ("del-fails", 1, [*_CHECKED, "get", "del", "del"],
+         [b"create-only probe A ", b"create-only probe B "],
+         "backend: smb rename probe: could not confirm the deletion of Genesis/host/.partial-"),
+        # Something already holds a probe name: nothing is written over it.
+        ("probe-exists", 1, ["get"], [b"existing stage"], None),
+        ("collision-exit-2", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 2): NT_STATUS_OBJECT_NAME_COLLISION renaming files "),
+        ("collision-alters-target", 1, [*_CHECKED, "del", "del"], [],
+         "backend: smb rename probe (exit 0): NT_STATUS_OBJECT_NAME_COLLISION renaming files "),
+    ],
+)
+def test_smb_check_atomic_new_proves_refusal_on_the_server(
+    tmp_path, mode, expected, operations, left, diagnostic,
+):
+    root = tmp_path / "offsite"
+    parent = root / "Genesis/host"
+    scratch = tmp_path / "scratch"
+    log = tmp_path / "smb.log"
+    parent.mkdir(parents=True)
+    scratch.mkdir()
+    (parent / "record.gpg").write_bytes(b"existing")
+    _make_stub(tmp_path / "smbclient", _SMB_ATOMIC_STUB)
+    env = {
+        "GENESIS_BACKUP_TIER2_BACKEND": "smb",
+        "GENESIS_BACKUP_NAS": "//nas/share",
+        "SCRATCH": str(scratch),
+        "SMB_ROOT": str(root),
+        "SMB_LOG": str(log),
+        "SMB_MODE": mode,
+    }
+    proc = _run_bash(textwrap.dedent("""
+        backend_init
+        trap backend_cleanup EXIT
+        rc=0; backend_check_atomic_new Genesis/host "$SCRATCH" || rc=$?; echo "CHECK=$rc"
+        rc=0; backend_check_atomic_new Genesis/host || rc=$?; echo "UNSCRATCHED=$rc"
+    """), env, extra_path=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == [f"CHECK={expected}", "UNSCRATCHED=1"]
+    assert [line.split()[1] for line in log.read_text().splitlines()] == operations
+    probes = sorted(parent.glob(".partial-*-probe-*"))
+    assert sorted(p.name for p in parent.iterdir()) == sorted(["record.gpg", *(p.name for p in probes)])
+    assert len(probes) == len(left)
+    for probe, prefix in zip(probes, left, strict=True):
+        assert probe.read_bytes().startswith(prefix)
+    assert (parent / "record.gpg").read_bytes() == b"existing"
+    assert list(scratch.iterdir()) == []
+    probe_lines = [line for line in proc.stderr.splitlines() if line.startswith("backend: smb rename probe")]
+    if diagnostic is None:
+        assert probe_lines == []
+    else:
+        assert any(line.startswith(diagnostic) for line in probe_lines), proc.stderr
 
 
 def test_smb_command_shapes_and_list_parsing(tmp_path):
