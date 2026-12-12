@@ -66,6 +66,17 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The scheduled extraction runner projects marked peer voice admissions into
+episodic memory. Each admitted receipt supplies one bounded input and a stable
+memory ID. A private SQLite transaction commits the keyword record, its
+server-authored peer attribution, the pending embedding, and receipt completion.
+The existing embedding worker mirrors it to Qdrant. Recall uses SQLite peer
+attribution and preserves `external_untrusted` treatment. The ordinary
+transcript harvester continues to exclude peer transcripts. Relayed observations
+retain their individual attribution outside dream synthesis and ordinary
+content-based deduplication. See the
+[peer conversation reference](../reference/agent-conversations.md).
+
 The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
 One worker thread per process opens the disk cache on first use and owns one
 connection per cache directory. It also handles reads, writes, eviction, and
@@ -335,7 +346,15 @@ Easy-to-forget mechanisms:
   EXTRACTED/INFERRED/AMBIGUOUS provenance, `merge_entity` tombstone-with-
   redirect), `memory/entity_registry.py` (string→ID resolution tiering; fuzzy
   matches queue `entity_adjudication`), `memory/entity_seed.py` (curated spine
-  incl. the repo-split rule). **Adjudication drainer**
+  incl. the repo-split rule). **Aliases** (`~/.genesis/config/entity_aliases.yaml`,
+  `entity_resolution.normalize_content`) shape entity name keys and session
+  keywords only, and expand an alias only where it stands as a prose word, so
+  paths and identifiers (`src/genesis/cc/x.py`, `~/.genesis/cc-tmp`, `--cc`, `cc:x`) keep their text;
+  stored memory text is kept as written (`MemoryStore` no longer rewrites it; until
+  the stored-text repair, dedup also checks the old rewritten form). Editing the
+  alias file re-keys nothing: existing `norm_name`s keep the old key until a
+  re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
   digit-guard rules out numeric-suffix pairs, then a two-model LLM judgment
@@ -2423,6 +2442,11 @@ the shared banner is not an assertion about all concurrent sessions.
   evidence to use the acceptance watermark. Trial/newer hazards and physical
   obligations remain independent holds. Cutover and automatic readiness remain
   separate gates.
+  Typed native runs take their environment (a fixed list) and resource policy
+  from the installed runner unit's environment, never the calling process, so a
+  grant, its claim and its acceptance compute the same identity from different
+  sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
+  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -2502,7 +2526,10 @@ the shared banner is not an assertion about all concurrent sessions.
   OOM observations survive the handoff; either hierarchical or local sampled
   kills refuse startup. The existing private output carries framed control
   data, with provider output routed to logging. Watchdog/CPU/IO policy binds
-  the same source identity. The private initial-owner endpoint takes the
+  the same source identity. On Incus, the timer gates on container cgroup PSI
+  and the scoped watchdog uses local I/O and memory stalls with a verified CPU
+  quota and spare core. Unproved bounds retain the local CPU stall check.
+  The private initial-owner endpoint takes the
   canonical locks, reserves its actual self once, owns scoped reporter and
   monitor children, and sends ACK only after fresh child checks. Its sole
   private cancellation-pipe writer retires the monitor through EOF. Required

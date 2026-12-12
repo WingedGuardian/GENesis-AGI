@@ -510,6 +510,10 @@ def _review_budget_answer(state: dict, connections: tuple[str, ...]) -> dict:
     return {"data": {"repository": {"pullRequest": pull}}}
 
 
+#: The one check-run read the guard makes: CodeRabbit's run on a commit.
+_CHECK_RUNS_KEY = re.compile(r"commits/[0-9a-f]{40}/check-runs\?check_name=CodeRabbit&filter=all")
+
+
 def _api(args: list[str], state: dict) -> tuple[int, str, str]:
     pos, opts = _opts(args, {"-X", "-f", "-F", "--jq"})
     _allow_only(opts, {"-X", "-f", "-F", "--jq", "--paginate"})
@@ -551,6 +555,18 @@ def _api(args: list[str], state: dict) -> tuple[int, str, str]:
         # read: any other selection of this path is a read no record answers.
         view = state["pr_view"]
         state["api"][key] = {"head": {"sha": view["headRefOid"]}, "body": view["body"]}
+    if (
+        key not in state["api"]
+        and _CHECK_RUNS_KEY.fullmatch(key)
+        and per_page == 100
+        and page == 1
+        and "--jq" not in opts
+        and "--paginate" not in opts
+    ):
+        # The substitute lookup's check-run read (#4927): a recording that states
+        # no check run at the head has none, the honest default. A fixture that
+        # records one answers this exact key instead.
+        state["api"][key] = {"total_count": 0, "check_runs": []}
     if key not in state["api"]:
         raise _Unrouted(f"api {key!r}")
     value = state["api"][key]

@@ -4,7 +4,9 @@
 `genesis-workload.slice` for its CBM and GitNexus batch scopes. The default is
 `0`; other nonempty values refuse. Installer and bootstrap render the dormant
 user slice with memory accounting and `ManagedOOMMemoryPressure=auto`. They do
-not enable a new OOM monitor or set the routing option.
+not enable a new OOM monitor or set the routing option. Typed (queued) runs
+read it from the installed runner unit's environment, not the calling shell
+(docs/reference/codebase-managed.md, "Native environment and policy source").
 
 The scope probe and batch launch use the same slice. Each actual batch verifies
 its kernel cgroup membership and exact generated scope name before executing

@@ -706,6 +706,50 @@ _POOL_OBJECT = re.compile(r"([0-9]+)-([a-f0-9]{64})\.gpg\Z")
 _CAPTURE_NAME = re.compile(r"(?:v2-[a-f0-9]{64}\.tar|[A-Za-z0-9._-]+\.jsonl)\.gpg\Z")
 _POOL_PARTIAL = re.compile(r"\.partial-([0-9]+)-[0-9]+-[0-9]+-[0-9]+\Z")
 _POOL_GENERATION = re.compile(r"[a-f0-9]{32}")
+_POOL_HOST = re.compile(r"Genesis/[A-Za-z0-9][A-Za-z0-9._-]*")
+_POOL_BACKEND_ID = re.compile(r"[a-f0-9]{64}")
+
+
+def pool_authority_record(kind, host, backend_id, generation):
+    if (
+        kind not in ("locator", "generation")
+        or not _POOL_HOST.fullmatch(host or "")
+        or not _POOL_BACKEND_ID.fullmatch(backend_id or "")
+        or not _POOL_GENERATION.fullmatch(generation or "")
+    ):
+        raise ValueError("invalid transcript pool authority binding")
+    return {
+        "version": 1,
+        "kind": kind,
+        "host": host,
+        "backend_id": backend_id,
+        "generation": generation,
+    }
+
+
+def pool_write_authority(target, kind, host, backend_id, generation, scratch, password):
+    record = pool_authority_record(kind, host, backend_id, generation)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-authority-") as temp:
+        plain = Path(temp) / "authority.json"
+        plain.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        crypt(plain, target, password)
+
+
+def pool_read_authority(source, kind, host, backend_id, generation, scratch, password):
+    if kind == "generation" and generation is None:
+        raise ValueError("a generation record requires the expected generation id")
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="transcript-authority-") as temp:
+        plain = Path(temp) / "authority.json"
+        crypt(source, plain, password, decrypt=True)
+        data = plain.read_text(encoding="utf-8")
+    record = json.loads(data)
+    if not isinstance(record, dict) or not isinstance(record.get("generation"), str):
+        raise ValueError("invalid transcript pool authority")
+    expected_generation = record["generation"] if generation is None else generation
+    expected = pool_authority_record(kind, host, backend_id, expected_generation)
+    if data != json.dumps(expected, sort_keys=True, separators=(",", ":")):
+        raise ValueError("mismatched transcript pool authority")
+    return expected["generation"]
 
 
 def pool_marker_generation(marker: bytes) -> str | None:
@@ -870,6 +914,8 @@ def main():
             "pool-verify",
             "pool-gc",
             "pool-missing",
+            "pool-write-authority",
+            "pool-read-authority",
         ),
     )
     parser.add_argument("source")
@@ -879,6 +925,9 @@ def main():
     parser.add_argument("--project")
     parser.add_argument("--snapshot")
     parser.add_argument("--generation")
+    parser.add_argument("--host")
+    parser.add_argument("--backend-id")
+    parser.add_argument("--record-kind", choices=("locator", "generation"))
     parser.add_argument("--object-id")
     parser.add_argument("--size", type=int)
     parser.add_argument("--selected", type=Path)
@@ -912,6 +961,16 @@ def main():
             print(generation)
         return 0
     password = sys.stdin.buffer.read()
+    if args.operation in ("pool-write-authority", "pool-read-authority"):
+        authority_args = (
+            Path(args.source), args.record_kind, args.host, args.backend_id, args.generation,
+            args.scratch, password,
+        )
+        if args.operation == "pool-write-authority":
+            pool_write_authority(*authority_args)
+        else:
+            print(pool_read_authority(*authority_args))
+        return 0
     if args.operation in ("pool-manifest", "pool-read"):
         if args.operation == "pool-manifest":
             rows = pool_manifest(

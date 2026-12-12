@@ -199,18 +199,15 @@ single-label host such as `localhost`, or an IPv4 address, matches only itself.
 An IPv6 address is refused (anything containing `:` is), so its cookies
 cannot be cleared this way.
 
-**Logins are kept on purpose.** The profiles exist so an agent-owned account
-Genesis has signed in to stays signed in for the next task. Never clear a
-site's cookies as cleanup after a task. Use `browser_clear_domain` only when
-the user asks for it or the login has to be replaced: the wrong account is
-signed in, or the site's login has expired or been revoked. Signing in again
-with `reference_lookup` credentials needs no clear. When no user is present (a
-background session), do not clear: stop and report that the login is wrong,
-expired or revoked, as the Hand-off rule does. For an agent-owned account the credentials
-still go to `reference_store` when the account is created; the profile holds
-the live session. Keeping a login changes nothing else here: the Accounts rule
-below still limits these profiles to agent-owned accounts, and a live session
-is never standing consent past the Safety gates.
+**Keep logins in the profile.** A login made in Genesis's browser profile is
+kept on purpose, so the next task on that site works without asking the user
+to sign in again. Do not clear a domain's cookies after a task as a cleanup
+step, and do not plan a `browser_clear_domain` just because a task is done.
+`browser_clear_domain` is a targeted repair: use it only when the user asks,
+or when the stored login has to be replaced because it is the wrong account,
+has expired, or has been revoked. The account credentials themselves still go
+to the References store as usual (`reference_store`); the profile keeps the
+live session.
 
 **Profile copies.** A different browser build upgrades a profile the first
 time it opens it, and the older build may then refuse it. So before the first
