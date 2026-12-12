@@ -608,6 +608,44 @@ def test_rerank_degradation_is_reported_alongside_no_embedding():
     assert P._degraded_reasons({"rerank_executed": True}, [0.1], True, None) == []
 
 
+def test_degraded_reasons_zero_hit_prevents_rerank_not_executed():
+    """zero_hit in trace should prevent rerank_not_executed from being added."""
+    reasons = P._degraded_reasons(
+        {}, None, True, {"embedding_available": False, "zero_hit": True}
+    )
+    assert reasons == ["no_embedding"]
+    # A rerank-specific reason still replaces the generic one.
+    reasons = P._degraded_reasons(
+        {"rerank_timed_out": True}, None, True, {"embedding_available": False, "zero_hit": True}
+    )
+    assert reasons == ["no_embedding", "rerank_timed_out"]
+
+
+def test_degraded_reasons_no_zero_hit_adds_rerank_not_executed():
+    """Without zero_hit, rerank_not_executed should be added when rerank requested but not executed."""
+    reasons = P._degraded_reasons(
+        {}, None, True, {"embedding_available": False}
+    )
+    assert reasons == ["no_embedding", "rerank_not_executed"]
+    # A rerank-specific reason still replaces the generic one.
+    reasons = P._degraded_reasons(
+        {"rerank_timed_out": True}, None, True, {"embedding_available": False}
+    )
+    assert reasons == ["no_embedding", "rerank_timed_out"]
+
+
+def test_degraded_reasons_serialized_degraded_flag():
+    """Serialized trace degraded flag should follow _degraded_reasons result."""
+    from genesis.memory import recall_trace as RT
+    from tests.test_memory.test_recall_trace import _sink
+
+    s = _sink()
+    s["degraded_reasons"] = ["no_embedding", "rerank_not_executed"]
+    rec = RT.build_record(s)
+    assert rec["degraded"] is True and rec["degraded_reasons"] == ["no_embedding", "rerank_not_executed"]
+    assert RT.build_record(_sink())["degraded"] is False
+
+
 async def test_errored_recall_trace_carries_degraded_reasons():
     """The error path records degraded_reasons like the ok/cancel paths."""
     written = []
