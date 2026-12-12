@@ -195,6 +195,34 @@ def _queue_import_reader(rel, node, chain) -> bool:
     )
 
 
+def _queue_restore_fixture(rel, node, chain) -> bool:
+    """Allow only the descriptor-anchored disposable queue."""
+    if rel != "index_queue_restore.py" or not chain:
+        return False
+    expressions = {
+        "verify_database": (
+            'sqlite3.connect(Path(f"/proc/self/fd/{directory}/{DB}").as_uri()'
+            ' + "?mode=ro", uri=True, timeout=5)'
+        ),
+    }
+    expected = expressions.get(chain[0].name)
+    return expected is not None and ast.dump(node) == ast.dump(ast.parse(expected, mode="eval").body)
+
+
+@pytest.mark.parametrize("function", ["verify_database"])
+def test_queue_restore_exception_cannot_exempt_another_opener(tmp_path, monkeypatch, function):
+    file = "index_queue_restore.py"
+    tree = ast.parse((_SCRIPTS / file).read_text())
+    assert all(_queue_restore_fixture(file, *call) for call in _connect_calls(tree))
+    target = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == function)
+    target.body.append(ast.parse('sqlite3.connect("genesis.db")').body[0])
+    (tmp_path / file).write_text(ast.unparse(tree))
+    monkeypatch.setitem(globals(), "_SCRIPTS", tmp_path)
+    monkeypatch.setitem(globals(), "_ALLOWLIST", {})
+    with pytest.raises(AssertionError, match="raw sqlite3.connect without"):
+        test_every_scripts_opener_consults_the_admission_fence()
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -282,7 +310,11 @@ def test_every_scripts_opener_consults_the_admission_fence():
                             "use the unaliased module name"
                         )
         for node, chain in _connect_calls(tree):
-            if _provider_config_reader(rel, node, chain) or _queue_import_reader(rel, node, chain):
+            if (
+                _provider_config_reader(rel, node, chain)
+                or _queue_import_reader(rel, node, chain)
+                or _queue_restore_fixture(rel, node, chain)
+            ):
                 continue
             if rel in _ALLOWLIST:
                 seen_allowlisted.add(rel)

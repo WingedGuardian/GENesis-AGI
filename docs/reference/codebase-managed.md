@@ -707,6 +707,57 @@ reply, keep the timer stopped and the freeze held. Inspect the read-only readine
 and import status before retrying. Replay uses retained identities. Preserve the
 backup and do not overwrite a queue that accepted newer writes.
 
+#### Queue backup and restore rehearsal
+
+Keep the runner, index writers and enqueue producers quiescent for the entire
+capture. This includes scheduled jobs, hooks and manual enqueues. The freeze
+alone does not stop enqueue producers. Use a private storage parent and new
+absolute paths for the bundle and rehearsal directory.
+
+```bash
+python3 scripts/index_queue_restore.py capture "${GENESIS_HOME:-$HOME/.genesis}/index-requests" "$bundle"
+python3 scripts/index_queue_restore.py restore "$bundle" "$scratch"
+```
+
+Capture from the intact queue directory before moving any sidecar. The
+manifest records the exact filenames, nanosecond timestamps and digests of
+the database and its rollback journal when present. Use the same bundle for
+restore so any sidecar removed after capture is detected.
+A matching digest cannot prove that a copied journal held every rollback
+segment, and SQLite integrity passes after a partial replay. So when the live
+queue holds a rollback journal, capture first opens the live queue through the
+queue's own connection, as the indexer's next open would. SQLite rolls back a
+hot journal and discards one beside an empty database. One commit that rewrites
+the unchanged schema version removes a cold journal left by a crash before its
+first sync, as the queue's next write would. Before SQLite opens the live
+queue, capture holds the queue's initialization lock and refuses a database or
+journal that is not an ordinary single-link file on the queue's mount, or a
+database without a rollback-journal header, so replay refuses a link to a file
+outside the queue that exists when capture runs. SQLite reopens the files by
+path, so a link or a path swapped in after those checks is not caught; capture
+relies on the queue being quiesced for that. The capture
+then copies a queue with no journal and reports `replayed_journal`. Capture
+refuses, without copying, a live journal with a short segment, a failed page
+checksum or a page record outside the database's original size, a queue that
+fails SQLite integrity after replay, and a journal that survives replay. That
+journal check is a best-effort alarm, not a proof: the bytes cannot show a cut
+at a segment boundary, a segment whose count reads zero, a wrong page number
+within range, or a journal zeroed after its pages were written. The
+header-only cold journal beside a zero-byte database of an
+interrupted initialization is kept as is. Restore checks a clean SQLite copy
+read-only and refuses any other journal in a bundle, so a certified bundle never
+holds a hot journal. Certification then runs the production `strict-cutover` and
+`automatic-ready` commands on a second throwaway copy, removed afterwards, and
+writes `restore-verified` only when both exit 0. So `restore-verified` means
+the production commands accept the copy, not that every key and constraint is
+present: strict cutover currently accepts a queue whose `provider_state` lost
+its key (#5555). A successful rehearsal returns
+the schema version and the cutover state and leaves `restore-verified` next to
+`index-requests`. A failure
+keeps the available copy for diagnosis. Keep the bundle intact and treat both
+locations as private queue data. Production replacement requires its own
+recovery decision.
+
 `automatic-ready` checks the required queue columns on the same read-only
 snapshot as the completion record. It exits 0 for validated completion,
 10 for an incomplete protocol, 75 for queue contention, and 2 for an
@@ -1410,7 +1461,9 @@ first-tick timeout.
 Permission-denial fixtures first verify the specific denied role with effective
 IDs. If privilege defeats that premise, only that case skips with its role in
 the reason; ordinary refusal assertions and writable positive controls still
-run. The hot-journal positive case performs real SQLite recovery. Copy-source
+run. The restore tests use a real interrupted initialization, replay real hot
+and cold journals before capture, refuse damaged live journals unread, and
+confirm a bundle holding a hot journal is never certified. Copy-source
 configuration retains its mode-bit contract independently of effective execute
 access, so its positive case also runs when privilege permits execution.
 
