@@ -660,6 +660,7 @@ def _read_only_queue():
     if not _legacy.rollback_queue_present(path):
         return None
     db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=OUTCOME_LOCK_WAIT_S)
+    db.row_factory = sqlite3.Row  # the queue's readers address columns by name, as with _connect
     db.execute("PRAGMA query_only=ON")
     return db
 
@@ -668,7 +669,9 @@ def deferred_seconds(h: str, provider: str) -> int:
     """Seconds since this request's first still-unresolved typed attempt (#5498).
 
     Counts from the control closure of the oldest ``pending`` execution after the
-    last ``consumed``/``failed`` one, so time spent waiting for an idle host is
+    last one that ended a request (``consumed``, ``failed``, or a budget-exhausted
+    attempt recorded ``pending`` because a newer request already waits), so the
+    clock belongs to the current request and time spent waiting for an idle host is
     not counted. 0 when no attempt is unresolved, when there is no queue, or on
     a schema older than the typed one (no typed attempts exist there). Read-only:
     never creates or converts the queue.
@@ -681,7 +684,8 @@ def deferred_seconds(h: str, provider: str) -> int:
             return 0
         last = db.execute(
             "SELECT coalesce(max(execution_seq), 0) FROM executions WHERE hash=? AND provider=? "
-            "AND typed_applied_state IN ('consumed','failed')", (h, provider)).fetchone()[0]
+            "AND (typed_applied_state IN ('consumed','failed') OR disposition='budget-exhausted')",
+            (h, provider)).fetchone()[0]  # a budget-exhausted attempt ended its request
         row = db.execute(
             "SELECT control_closure FROM executions WHERE hash=? AND provider=? AND execution_seq>? "
             "AND typed_applied_state='pending' AND control_closure IS NOT NULL "

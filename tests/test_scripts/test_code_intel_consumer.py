@@ -314,6 +314,25 @@ def test_deferral_age_never_creates_or_converts_the_queue(queue):
     before, data = state(), path.read_bytes()
     assert queue.deferred_seconds("4408aa696643ed00", "cbm") == 0
     assert state() == before and path.read_bytes() == data  # not converted, no sidecar left
+    db = queue._read_only_queue()
+    try:  # rows address columns by name, as every queue reader expects (provider_state, executions)
+        assert db.execute("SELECT 7 AS seven").fetchone()["seven"] == 7
+    finally:
+        db.close()
+
+
+def test_deferral_clock_resets_after_a_budget_exhausted_request(consumer):
+    """Codex on #5542: a replacement request never inherits an exhausted request's clock."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0
+    with sqlite3.connect(q.database_path()) as db:  # the old request ended on its last attempt, 3 h ago
+        db.execute("UPDATE executions SET disposition='budget-exhausted', control_closure=json_set("
+                   "control_closure,'$.recorded_at',json_extract(control_closure,'$.recorded_at')-10800)")
+    assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0  # the replacement's first refusal
+    assert 0 <= q.deferred_seconds(consumer.hash, "gitnexus") < 600
+    assert _alerts(consumer) == []
 
 
 @pytest.mark.parametrize("seconds", ["7199", "7200"])
