@@ -81,6 +81,10 @@ async def main(args: argparse.Namespace) -> None:
     async with aiosqlite.connect(str(db_path)) as db:
         db.row_factory = aiosqlite.Row
 
+        from genesis.db.schema import create_all_tables
+
+        await create_all_tables(db)
+
         sessions = await _find_extractable_sessions(db)
 
         if args.days:
