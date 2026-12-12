@@ -12,6 +12,11 @@ What these pin:
   * a reader, a small file, and a file on an unwatched filesystem page nothing;
   * one page per file per mode, and observe mode still sends it;
   * a file under cc-tmp names its Claude Code session;
+  * a page names each writer's scrubbed, bounded command line, captured at
+    page time, and the session found through the writer's ancestry when the
+    file's path holds none;
+  * when the named writers exit and the file is gone or has stopped
+    growing, one follow-up closes the page;
   * detection changes nothing: no signal, no file touched.
 """
 
@@ -148,7 +153,10 @@ def test_a_writer_holding_a_large_share_of_its_filesystem_pages(box):
     assert page["title"] == f"Runaway file on {box['data']}: out.log"
     assert str(f) in page["body"]
     assert "pid 4242 grep" in page["body"] and "pid 4241 bash" in page["body"]
-    assert "needle" not in page["body"], "arguments never reach a page (they can carry credentials)"
+    # The command line is captured at page time (scrubbed and bounded; the
+    # scrubbing itself is pinned by the tests below), because the writer
+    # may be gone by the time anyone reads the page.
+    assert "cmd: grep -r needle /home" in page["body"]
     assert "30% of" in page["body"]
     assert page["dedupe_key"].startswith("watchgod:runaway:")
 
@@ -362,6 +370,130 @@ def test_a_cc_tmp_file_names_its_session(box):
     assert "Claude Code session: sess-abc123" in pages[0]["body"]
 
 
+def _bare_proc(box, pid: int, comm: str, ppid: int, st: int, cmdline: str) -> None:
+    """A fake process that holds nothing: an ancestor in a writer's chain."""
+    d = box["proc"] / str(pid)
+    (d / "fd").mkdir(parents=True, exist_ok=True)
+    (d / "fdinfo").mkdir(exist_ok=True)
+    (d / "comm").write_text(comm + "\n")
+    (d / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
+    (d / "cmdline").write_bytes(cmdline.replace(" ", "\0").encode() + b"\0")
+    _stat(box, pid, comm, ppid, st)
+
+
+def _pip_writer(box, f: Path, *, claude_cmdline: str = "claude --session-id sess-ancestry-1") -> None:
+    """claude (100) -> bash (200) -> python (201, holds the file): a package
+    installer under a Claude Code session, its file carrying no session."""
+    _bare_proc(box, 100, "claude", 1, 500, claude_cmdline)
+    _bare_proc(box, 200, "bash", 100, 2000, "bash -c pip install bigwheel")
+    _holder(box, 201, f, comm="python", ppid=200, cmdline="python -m pip install bigwheel")
+    _stat(box, 201, "python", 200, 2010)
+
+
+def test_a_writer_under_the_temp_root_names_its_command_and_ancestry_session(box):
+    """Issue #5355: a wheel in a pip-unpack directory carries no session in
+    its path. The page names the writer's command line and the session
+    found by walking its ancestry to its claude process."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _pip_writer(box, f)
+    _check(box, _domain(box, 200))
+    pages = _pages(box)
+    assert len(pages) == 1
+    assert "cmd: python -m pip install bigwheel" in pages[0]["body"]
+    assert "Claude Code session: sess-ancestry-1" in pages[0]["body"]
+
+
+def test_the_ancestry_session_comes_from_the_registry_when_the_command_line_names_none(box):
+    """A claude started without --session-id (or continued into another
+    conversation) is named by its session registry entry, whose procStart
+    must agree with the claude process read through the walk."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _pip_writer(box, f, claude_cmdline="claude")
+    reg = box["home"] / ".claude" / "sessions"
+    reg.mkdir(parents=True)
+    (reg / "100.json").write_text(
+        json.dumps({"pid": 100, "sessionId": "sess-registry-1", "procStart": "500"})
+    )
+    _check(box, _domain(box, 200))
+    pages = _pages(box)
+    assert len(pages) == 1
+    assert "Claude Code session: sess-registry-1" in pages[0]["body"]
+
+
+def test_a_writers_command_line_is_scrubbed_and_bounded_on_the_page(box):
+    """A page leaves the machine: a credential in the command line (a flag
+    value, a URL password) is redacted, and a long line is bounded."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _holder(
+        box,
+        201,
+        f,
+        comm="python",
+        ppid=200,
+        cmdline=(
+            "python -m pip install --token supersecretvalue1234567890abcdef "
+            "https://user:hunter2pass@example.com/big.whl " + "x" * 400
+        ),
+    )
+    _check(box, _domain(box, 200))
+    pages = _pages(box)
+    assert len(pages) == 1
+    body = pages[0]["body"]
+    assert "supersecretvalue" not in body
+    assert "hunter2pass" not in body
+    assert "[REDACTED]" in body
+    assert "python -m pip install" in body
+    assert len(body) < 2000
+
+
+def test_a_writer_that_exits_after_the_page_closes_it_when_the_file_is_gone(box):
+    """Issue #5355: the writer exits about a minute after its page. The next
+    poll, with the writer gone and the file gone, sends one follow-up saying
+    so, instead of leaving the reader told to stop a dead process."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _holder(box, 201, f, comm="python", ppid=200, cmdline="python -m pip install bigwheel")
+    _stat(box, 201, "python", 200, 2010)
+    dom = _domain(box, 200)
+    _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        rm -f '{f}'; rm -rf '{box["proc"]}/201'
+        wg_runaway_check '{dom}'
+        """,
+    )
+    pages = _pages(box)
+    assert len(pages) == 2, [p["title"] for p in pages]
+    assert pages[0]["title"].startswith("Runaway file on")
+    follow = pages[1]
+    assert follow["title"].startswith("Runaway file writer exited:")
+    assert "the writer exited at " in follow["body"]
+    assert "the file is gone" in follow["body"]
+    assert follow["dedupe_key"] != pages[0]["dedupe_key"]
+    assert follow["dedupe_key"].endswith(":writer-exited")
+
+
+def test_a_writer_that_exits_after_the_page_closes_it_when_the_file_stopped_growing(box):
+    """The file stays behind when its writer exits: once the writer is
+    established gone the follow-up says the file has stopped growing."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _holder(box, 201, f, comm="python", ppid=200, cmdline="python -m pip install bigwheel")
+    _stat(box, 201, "python", 200, 2010)
+    dom = _domain(box, 200)
+    _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        rm -rf '{box["proc"]}/201'
+        wg_runaway_check '{dom}'
+        """,
+    )
+    pages = _pages(box)
+    assert len(pages) == 2, [p["title"] for p in pages]
+    assert "the writer exited at " in pages[1]["body"]
+    assert "has stopped growing" in pages[1]["body"]
+
+
 def test_detection_changes_nothing(box):
     f = _file(box, "out.log", 60)
     _holder(box, 5, f)
@@ -411,15 +543,19 @@ def test_growth_is_judged_per_poll_interval_not_per_poll(box):
 
 
 def test_a_multiline_command_line_cannot_make_the_page_undeliverable(box):
-    """A Claude Code Bash call's command line can span thousands of lines; cut
-    per line kept them all, and the oversized body could not be queued."""
+    """A Claude Code Bash call's command line can span thousands of lines. The
+    page shows it collapsed to one bounded line (the writer may be gone by
+    the time it is read), never thousands of lines: the oversized body could
+    not be queued."""
     f = _file(box, "out.log", 60)
     _holder(box, 5, f)
     (box["proc"] / "5" / "cmdline").write_bytes(b"bash\0-c\0" + b"echo line\n" * 3000 + b"\0")
     _check(box, _domain(box, 200))
     pages = _pages(box)
     assert len(pages) == 1
-    assert "echo line" not in pages[0]["body"]
+    assert "bash -c echo line echo line" in pages[0]["body"]
+    assert pages[0]["body"].count("echo line") < 20, "the shown command line is length-bounded"
+    assert "..." in pages[0]["body"], "the bound is visible, not a silent cut"
     assert len(pages[0]["body"]) < 2000
 
 

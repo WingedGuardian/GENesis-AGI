@@ -49,14 +49,38 @@ whose parent is that claude (the process itself at depth 1), and ancestry
 every "pid:starttime" from the process up to root, comma-separated. state and
 threads are the process's own (stat fields 3 and 20), and comm its name made
 safe for a page. Fields that do not apply are "-".
+
+pageinfo: stdin has one process per line, "<pid> <starttime>" ("-" for the
+start time: whatever process holds the pid now), like chain. For each, print
+
+    pid TAB starttime TAB cmdline TAB claude_pid TAB claude_start TAB session
+
+with the writer's command line read through its own handle, made safe for a
+page (controls become "?", whitespace runs collapse to one space), scrubbed
+of credential shapes and length-bounded, and the nearest `claude` ancestor
+found by walking the writer's parents (bound the same way as chain: a parent
+counts only if the child still has it after the parent's record was read),
+with the session that claude holds: its session-registry entry
+``<config dir>/sessions/<pid>.json`` when its ``procStart`` agrees with the
+claude process read, else the ``--session-id`` its own command line names.
+Fields that do not apply are "-" (pid/start/claude ids) or empty (the rest).
+A process whose start time does not match, or that has exited, prints only
+its pid: its command line and ancestry belong to whatever holds the pid now,
+never to the writer that was paged. The walk also works through the
+comm/status fallback (a process whose stat record cannot be read): the
+identity the fallback gives is what is walked.
 """
 
 from __future__ import annotations
 
 import errno
+import importlib.util
+import json
 import os
+import re
 import sys
 import unicodedata
+from pathlib import Path
 
 
 def _gone(exc: OSError) -> bool:
@@ -287,6 +311,233 @@ def holders(root: str, lines: list[str], *, writers_only: bool = True) -> list[s
     return out
 
 
+# ── pageinfo: the writer's command line and owning session, at page time ──
+#
+# A page that fires once must identify the writer while it still exists: the
+# command line (scrubbed, bounded) and the Claude Code session found through
+# process ancestry, because the file's path often carries no session at all
+# (a package manager's scratch directory under the temp root). Reading either
+# later, when a human asks, is reading a process that may already be gone.
+# The command line can carry a credential and a page leaves the machine, so
+# it is redacted like every other excerpt the guardian records: argv-level
+# redaction of secret-looking flags and assignments first, then the shared
+# secret scrubber when it is present next to this file, then the same
+# control-character sanitising as a process name, then a length bound. If
+# the scrubber cannot be loaded, a local fallback redacts the common shapes
+# rather than showing the raw line.
+
+CMDLINE_MAX = 160
+_REDACTED = "[REDACTED]"
+_SECRET_FLAG = re.compile(
+    r"^(?:--?)(password|passwd|passphrase|passcode|pwd|token|api[-_]?key|apikey|"
+    r"secret|client[-_]?secret|access[-_]?token|refresh[-_]?token|auth[-_]?token|"
+    r"authorization|credential|credentials|private[-_]?key|session[-_]?token)$",
+    re.IGNORECASE,
+)
+_ENV_HINT = re.compile(
+    r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|AUTH|CRED|PRIVATE)", re.IGNORECASE
+)
+_USERINFO = re.compile(r"^([^/@\s:]+):([^/@\s]+)@")
+_SCRUB_FN = None
+_SCRUB_TRIED = False
+
+
+def _load_scrub():
+    global _SCRUB_FN, _SCRUB_TRIED
+    if _SCRUB_TRIED:
+        return _SCRUB_FN
+    _SCRUB_TRIED = True
+    try:
+        path = Path(__file__).resolve().parent.parent / "hooks" / "secret_scrub.py"
+        spec = importlib.util.spec_from_file_location("_wg_secret_scrub", path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SCRUB_FN = mod.scrub
+    except Exception:  # noqa: BLE001 - the fallback below still redacts
+        _SCRUB_FN = None
+    return _SCRUB_FN
+
+
+def _fallback_scrub(text: str) -> str:
+    # The shapes a command line actually carries: labelled values (=, :, or a
+    # following word for the long flags, which the argv pass has already
+    # handled), bearer tokens, URL userinfo and known key prefixes.
+    text = re.sub(
+        r"(?i)\b(password|passwd|passphrase|pwd|token|api[-_]?key|secret|"
+        r"authorization)\s*(?:is\s+|[:=]\s*)\S+",
+        lambda m: m.group(0).split(m.group(1))[0] + m.group(1) + "=" + _REDACTED,
+        text,
+    )
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\g<1>" + _REDACTED, text)
+    text = re.sub(r"(://[^:/@\s]*:)[^@/ \t]+@", r"\g<1>" + _REDACTED + "@", text)
+    text = re.sub(r"\b(?:sk|gh[pousr]|glpat|AKIA|AIza|xox[bpas]|hf_)[-_A-Za-z0-9]{16,}\b", _REDACTED, text)
+    return text
+
+
+def _scrubbed_cmdline(argv: list[str]) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if _USERINFO.match(tok):
+            m = _USERINFO.match(tok)
+            tok = f"{m.group(1)}:{_REDACTED}@{tok[m.end():]}"
+            out.append(tok)
+            i += 1
+            continue
+        flag, eq, val = tok.partition("=")
+        if eq and _SECRET_FLAG.match(flag):
+            out.append(f"{flag}={_REDACTED}")
+            i += 1
+            continue
+        if eq and re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", flag) and _ENV_HINT.search(flag):
+            out.append(f"{flag}={_REDACTED}")
+            i += 1
+            continue
+        if _SECRET_FLAG.match(tok):
+            out.append(tok)
+            if i + 1 < len(argv):
+                out.append(_REDACTED)
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok in ("-u", "--user") and i + 1 < len(argv) and ":" in argv[i + 1]:
+            user = argv[i + 1].split(":", 1)[0]
+            out.extend((tok, f"{user}:{_REDACTED}"))
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    text = " ".join(out)
+    text = re.sub(r"\s+", " ", text).strip()
+    scrub = _load_scrub()
+    try:
+        text = scrub(text) if scrub is not None else _fallback_scrub(text)
+    except Exception:  # noqa: BLE001 - never show the raw line on a scrub failure
+        return _REDACTED
+    # Page-safe: collapse whitespace again (a scrubbed value may have held
+    # some), then the name sanitiser's character classes, per character.
+    text = re.sub(r"\s+", " ", text).strip()
+    text = "".join(
+        "?" if (unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp") or ch == "\ufffd") else ch
+        for ch in text
+    )
+    if len(text) > CMDLINE_MAX:
+        text = text[: CMDLINE_MAX - 3] + "..."
+    return text
+
+
+def _cmdline(dfd: int) -> list[str]:
+    try:
+        raw = _read("cmdline", dfd)
+    except OSError:
+        return []
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\0")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+def _registry_session(pid: str, start: str) -> str:
+    """The session the registry entry for claude pid says it holds, or "".
+
+    The entry is Claude Code's own claim for that pid (``sessions/<pid>.json``
+    under ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``); it is believed only when
+    its ``procStart`` agrees with the claude process actually read (or either
+    is unknown), so a recycled pid never inherits a dead session's id."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    try:
+        data = (Path(base) / "sessions" / f"{pid}.json").read_bytes()
+        if len(data) > 65536:
+            return ""
+        obj = json.loads(data)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    entry_pid = obj.get("pid")
+    if isinstance(entry_pid, int) and entry_pid != int(pid):
+        return ""
+    proc_start = obj.get("procStart")
+    if isinstance(proc_start, str) and start.isdigit() and proc_start != start:
+        return ""
+    sid = obj.get("sessionId")
+    return sid if isinstance(sid, str) and sid and "\t" not in sid and "\n" not in sid else ""
+
+
+def _claude_session(pid: str, start: str, dfd: int) -> str:
+    sid = _registry_session(pid, start)
+    if sid:
+        return sid
+    argv = _cmdline(dfd)
+    for j, tok in enumerate(argv):
+        for flag in ("--session-id", "--resume", "-r"):
+            if tok == flag and j + 1 < len(argv) and argv[j + 1]:
+                return argv[j + 1]
+            if tok.startswith(flag + "=") and tok[len(flag) + 1:]:
+                return tok[len(flag) + 1:]
+    return ""
+
+
+def _pageinfo_one(root: str, pid: str, want: str) -> str:
+    try:
+        dfd = os.open(f"{root}/{pid}", os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return f"{pid}\t{want if want.isdigit() else '-'}\t\t-\t-\t"
+    # cur_dfd is the one handle open at any moment: the writer's, then each
+    # ancestor's in turn. It is closed exactly once, in the finally.
+    cur_dfd = dfd
+    try:
+        ident = _stat_fields(dfd)
+        if ident is None or (want != "-" and ident[0] != want):
+            # Gone, or another process now holds the pid: nothing read here
+            # describes the writer that was paged.
+            return f"{pid}\t{want if want.isdigit() else '-'}\t\t-\t-\t"
+        start, _state, comm, ppid = ident
+        cmd = _scrubbed_cmdline(_cmdline(dfd))
+        claude_pid, claude_start, session = "-", "-", ""
+        cur_pid, cur_start, cur_comm, cur_ppid = pid, start, comm, ppid
+        for _depth in range(65):
+            if cur_comm == "claude":
+                claude_pid, claude_start = cur_pid, cur_start
+                session = _claude_session(cur_pid, cur_start, cur_dfd)
+                break
+            if not cur_ppid.isdigit() or int(cur_ppid) <= 1:
+                break
+            try:
+                pdfd = os.open(f"{root}/{cur_ppid}", os.O_RDONLY | os.O_DIRECTORY)
+            except OSError:
+                break
+            parent = _stat_fields(pdfd)
+            again = _stat_fields(cur_dfd)
+            if parent is None or again is None or again[3] != cur_ppid:
+                os.close(pdfd)
+                break
+            os.close(cur_dfd)
+            cur_dfd = pdfd
+            cur_pid, cur_start, cur_comm, cur_ppid = (
+                cur_ppid,
+                parent[0],
+                parent[2],
+                parent[3],
+            )
+        return "\t".join((pid, start, cmd, claude_pid, claude_start, session))
+    finally:
+        os.close(cur_dfd)
+
+
+def pageinfo(root: str, lines: list[str]) -> list[str]:
+    out = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not (parts[1].isdigit() or parts[1] == "-"):
+            continue
+        out.append(_pageinfo_one(root, parts[0], parts[1]))
+    return out
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[2] == "safe":
         sys.stdout.write(_safe(sys.stdin.buffer.read()) + "\n")
@@ -295,9 +546,10 @@ def main(argv: list[str]) -> int:
         "holders": holders,
         "openers": lambda root, lines: holders(root, lines, writers_only=False),
         "chain": chain,
+        "pageinfo": pageinfo,
     }
     if len(argv) != 3 or argv[2] not in verbs:
-        print("usage: wg_proc.py <proc root> holders|openers|chain|safe", file=sys.stderr)
+        print("usage: wg_proc.py <proc root> holders|openers|chain|pageinfo|safe", file=sys.stderr)
         return 2
     lines = sys.stdin.read().splitlines()
     for row in verbs[argv[2]](argv[1], lines):

@@ -9,6 +9,10 @@ Versioning follows Genesis release stages (v3.0a → v3.0b → v3.1 → v4.0a…
 
 ## [Unreleased]
 
+### Added
+
+- Runaway-file pages now name each writer's command line (scrubbed of credential shapes and length-bounded, captured at page time) and the Claude Code session found through the writer's process ancestry, falling back to the session in the file's path. When the named writers exit and the file is gone or has stopped growing, a follow-up page closes the runaway page.
+
 ## [v3.0b21] - 2026-12-06
 
 ### Added
