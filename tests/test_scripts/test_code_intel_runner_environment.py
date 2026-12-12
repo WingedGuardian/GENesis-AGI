@@ -22,11 +22,14 @@ def unit(monkeypatch):
     return module
 
 
-def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None):
+def bus(monkeypatch, unit, *, manager, service, load_state="loaded", unset=None, files=None, passed=None):
     unset = {"type": "as", "data": []} if unset is None else unset
+    files = {"type": "a(sb)", "data": []} if files is None else files
+    passed = {"type": "as", "data": []} if passed is None else passed
     properties = dict(
         Unit={"LoadState": {"type": "s", "data": load_state}},
-        Service={"Environment": service, "UnsetEnvironment": unset},
+        Service={"Environment": service, "UnsetEnvironment": unset,
+                 "EnvironmentFiles": files, "PassEnvironment": passed},
     )
     monkeypatch.setattr(
         unit,
@@ -73,13 +76,26 @@ def test_unset_environment_applies_last_like_systemd(monkeypatch, unit):
 
 
 @pytest.mark.parametrize(
+    "files,passed",
+    [([["/etc/genesis/runner.env", False]], []), ([], ["CODE_INTEL_INDEX_DISABLE"])],
+)
+def test_sources_invisible_on_the_bus_refuse_instead_of_drifting(monkeypatch, unit, files, passed):
+    """Premise check on #5538: EnvironmentFile=/PassEnvironment= values are not on the bus."""
+    bus(monkeypatch, unit, manager={"type": "as", "data": ["PATH=/manager/bin"]},
+        service={"type": "as", "data": []}, files={"type": "a(sb)", "data": files},
+        passed={"type": "as", "data": passed})
+    with pytest.raises(ValueError, match="not supported"):
+        unit.runner_environment()
+
+
+@pytest.mark.parametrize(
     "case", ["not-found", "manager-type", "manager-item", "service-type", "no-path",
-             "unset-missing", "unset-item"]
+             "unset-missing", "unset-item", "files-type", "passed-missing"]
 )
 def test_unreadable_or_malformed_runner_environment_refuses(monkeypatch, unit, case):
     manager = {"type": "as", "data": ["PATH=/manager/bin"]}
     service = {"type": "as", "data": []}
-    unset = None
+    unset = files = passed = None
     load_state = "loaded"
     if case == "not-found":
         load_state = "not-found"
@@ -93,9 +109,14 @@ def test_unreadable_or_malformed_runner_environment_refuses(monkeypatch, unit, c
         unset = {"type": "s", "data": ""}
     elif case == "unset-item":
         unset = {"type": "as", "data": [""]}
+    elif case == "files-type":
+        files = {"type": "as", "data": []}
+    elif case == "passed-missing":
+        passed = {"type": "s", "data": ""}
     else:
         manager = {"type": "as", "data": ["HOME=/home/owner"]}
-    bus(monkeypatch, unit, manager=manager, service=service, load_state=load_state, unset=unset)
+    bus(monkeypatch, unit, manager=manager, service=service, load_state=load_state, unset=unset,
+        files=files, passed=passed)
     with pytest.raises(ValueError):
         unit.runner_environment()
 

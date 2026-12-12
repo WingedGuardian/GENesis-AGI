@@ -74,8 +74,9 @@ def runner_environment() -> dict[str, str]:
     The manager environment overlaid by the unit's merged Environment= (unit
     file plus drop-ins), then UnsetEnvironment= applied last, as systemd does
     (a name removes the variable, NAME=value only that exact assignment).
-    EnvironmentFile= and PassEnvironment= contents are not visible on the bus;
-    the shipped runner unit declares neither.
+    EnvironmentFile= and PassEnvironment= contents are not visible on the bus,
+    so a runner unit declaring either refuses rather than fingerprinting without
+    them; the shipped runner unit declares neither.
     """
     try:
         loaded = typed_property(loaded_properties(RUNNER_UNIT, "Unit"), "LoadState", "s")
@@ -83,10 +84,18 @@ def runner_environment() -> dict[str, str]:
                            "org.freedesktop.systemd1.Manager", "Environment")
         service = loaded_properties(RUNNER_UNIT, "Service")
         unit, unset = service.get("Environment"), service.get("UnsetEnvironment")
+        files, passed = service.get("EnvironmentFiles"), service.get("PassEnvironment")
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("code-intel runner unit environment is unreadable") from error
     if loaded != "loaded":
         raise ValueError("code-intel runner unit is not loaded")
+    if (not isinstance(files, dict) or files.get("type") != "a(sb)" or not isinstance(files.get("data"), list)
+            or not isinstance(passed, dict) or passed.get("type") != "as"
+            or not isinstance(passed.get("data"), list)):
+        raise ValueError("invalid runner unit environment sources")
+    if files["data"] or passed["data"]:
+        raise ValueError("runner unit EnvironmentFile= or PassEnvironment= is not supported: "
+                         "its values are not visible on the bus; use Environment=")
     data = manager["data"]
     if (manager["type"] != "v" or not isinstance(data, list) or len(data) != 1
             or not isinstance(data[0], dict) or data[0].get("type") != "as"):
