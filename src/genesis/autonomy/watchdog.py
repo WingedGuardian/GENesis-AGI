@@ -694,7 +694,37 @@ class WatchdogChecker:
         does not."""
         unit = _unit_state(self._target_service)
         if unit is None:
-            return "activating" if self._last_active_state == "activating" else None
+            state = self._load_state()
+            if self._last_active_state != "activating":
+                if "unverified_activating_since" in state:
+                    state.pop("unverified_activating_since", None)
+                    self._save_state(state)
+                return None
+            now = time.time()
+            since = state.get("unverified_activating_since")
+            if not isinstance(since, (int, float)):
+                state["unverified_activating_since"] = now
+                if not self._save_state(state):
+                    logger.warning(
+                        "Detailed state unavailable for %s and activating bound could not be persisted — "
+                        "falling through to normal recovery",
+                        self._target_service,
+                    )
+                    return None
+                since = now
+            if now - since < _STARTING_BOUND_S:
+                return "activating"
+            logger.warning(
+                "Detailed state unavailable for %s beyond %ss activating bound — "
+                "falling through to normal recovery",
+                self._target_service,
+                _STARTING_BOUND_S,
+            )
+            return None
+        state = self._load_state()
+        if "unverified_activating_since" in state:
+            state.pop("unverified_activating_since", None)
+            self._save_state(state)
         if unit.get("ActiveState") != "activating":
             return None
         if unit.get("SubState") not in _START_STEPS or unit.get("NRestarts") != "0":

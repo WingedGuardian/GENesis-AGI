@@ -2098,3 +2098,33 @@ class TestWatchdogRunnerActivatingTimeout:
         assert verbs == ["restart"]
         state = json.loads((tmp_path / "watchdog_state.json").read_text())
         assert state["consecutive_failures"] == 1
+
+    def test_activating_with_expired_unverified_bound_falls_through_to_recovery(
+        self, tmp_path, monkeypatch
+    ):
+        from genesis.autonomy.watchdog import (
+            _STARTING_BOUND_S,
+            WatchdogAction,
+            WatchdogChecker,
+        )
+
+        state_file = tmp_path / "watchdog_state.json"
+        state_file.write_text(
+            json.dumps({"unverified_activating_since": time.time() - _STARTING_BOUND_S - 5}),
+            encoding="utf-8",
+        )
+        checker = WatchdogChecker(
+            status_path=tmp_path / "status.json",
+            state_path=state_file,
+        )
+        monkeypatch.setattr(
+            checker,
+            "_is_bridge_active",
+            lambda: setattr(checker, "_last_active_state", "activating") or False,
+        )
+        monkeypatch.setattr("genesis.autonomy.watchdog._unit_state", lambda _svc: None)
+
+        action = checker.check()
+        assert action == WatchdogAction.RESTART
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state["consecutive_failures"] == 1
