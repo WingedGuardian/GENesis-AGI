@@ -20,7 +20,7 @@ from pathlib import Path
 
 import duckdb
 
-from genesis.transcript_analytics import history, store
+from genesis.transcript_analytics import history, spill, store
 from genesis.transcript_analytics.extract import TABLES
 
 VIEWS_VERSION = "24"
@@ -171,17 +171,53 @@ def derived_current(data, *, selection=None):
         return False
 
 
+class _RunSpill(tempfile.TemporaryDirectory):
+    """A connection's spill directory. When the connection made its own run
+    (no launcher handed one), cleanup also removes that run folder while its
+    lock is still held, then releases the lock."""
+
+    _own_run: tuple[Path, int] | None = None
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        finally:
+            own, self._own_run = self._own_run, None
+            if own is not None:
+                try:
+                    with contextlib.suppress(OSError):
+                        spill.remove_held(own[0])
+                finally:
+                    os.close(own[1])
+
+
 def _spill_directory():
-    root = Path(os.environ.get("TA_DUCKDB_TMP", Path.home() / "tmp/transcript-analytics/duckdb")).absolute()
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
-        raise ValueError("DuckDB temporary root is not an owned directory")
-    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-        raise ValueError("DuckDB temporary root is writable without the sticky bit")
-    # Each connection gets an atomically created 0700 child, independently of
-    # umask and any permissive pre-existing root on trusted local storage.
-    temporary = tempfile.TemporaryDirectory(prefix="private-", dir=root)
+    """The connection's private spill directory, inside a run folder.
+
+    Inside a capped run the launcher hands its run folder (spill.SPILL_ENV) and
+    owns its removal; it is validated, never created. Without one (tests,
+    ad-hoc use) the connection creates a lock-guarded run of its own, removed by
+    its cleanup, or by a later ingest's sweep once the lock is free."""
+    base = spill.root()
+    handed = os.environ.get(spill.SPILL_ENV)
+    if handed:
+        run_dir, lock_fd = spill.handed_run(base, handed), None
+    else:
+        run_dir, lock_fd = spill.new_run(spill.namespace(base), os.urandom(16).hex())
+    try:
+        # Each connection gets an atomically created 0700 child, independently
+        # of umask and any permissive pre-existing root.
+        temporary = _RunSpill(prefix="private-", dir=run_dir)
+    except BaseException:
+        if lock_fd is not None:
+            try:
+                with contextlib.suppress(OSError):
+                    spill.remove_held(run_dir)
+            finally:
+                os.close(lock_fd)
+        raise
+    if lock_fd is not None:
+        temporary._own_run = (run_dir, lock_fd)
     child = Path(temporary.name).lstat()
     if not stat.S_ISDIR(child.st_mode) or child.st_uid != os.getuid() or child.st_mode & 0o077:
         temporary.cleanup()
@@ -192,7 +228,11 @@ def _spill_directory():
 def _configured(memory_limit, threads):
     """A DuckDB connection with the resource settings and its own private spill."""
     temporary = _spill_directory()
-    con = duckdb.connect()
+    try:
+        con = duckdb.connect()
+    except BaseException:
+        temporary.cleanup()
+        raise
     weakref.finalize(con, temporary.cleanup)
     try:
         con.execute("SET memory_limit = ?", [memory_limit])

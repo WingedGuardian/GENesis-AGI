@@ -104,8 +104,18 @@ historical facts. `run_query(..., manifest_path=...)` records the same captured
 coverage alongside result denominators, the query views version and scrubbed query labels. Missing
 historical identity is unresolved, not attributed to a current executor.
 
-Each connection uses its own 0700 spill directory under `TA_DUCKDB_TMP` or
-`~/tmp/transcript-analytics/duckdb`; an unowned or symlinked root is rejected.
+DuckDB spills under `TA_DUCKDB_TMP` or `~/tmp/transcript-analytics/duckdb`; an
+unowned or symlinked root is rejected. Each capped run gets
+`ta-runs/run-<token>` under that root (`<token>` matches its scope's unit name),
+created with a lock that the launcher and the run's scope share, and each
+connection a 0700 `private-*` directory inside it. The launcher removes the run
+folder after the run exits, however it exits, including a kill by its memory or
+time cap. If the launcher itself was killed, the next ingest removes any `run-*`
+whose lock is free: at most 25 per ingest, paced, and never one whose processes
+are still alive. With the default root only, an ingest also removes `private-*`
+folders that older versions left directly under it, once they are 2 hours old.
+Nothing else under an overridden `TA_DUCKDB_TMP` is ever touched, so a shared
+root's other folders, including any left there by older versions, stay put.
 The independent storage tests require no query/reconciliation modules.
 
 ## Disposable snapshots
