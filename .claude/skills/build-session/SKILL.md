@@ -458,7 +458,12 @@ on the Change block, but the delivery read records whether it is there
   before running it, and print `genesis.__file__` when in doubt.
 - So runtime code (`src/genesis/**`) is verified by tests, or by the options
   `.claude/skills/genesis-development/references/worktrees.md` lists for runtime checks, never by a live run,
-  until there is a supported way to run a branch in the live runtime.
+  until there is a supported way to run a branch in the live runtime. For a
+  runtime candidate that needs end-to-end verification, the design is a
+  short-lived clone of the container (measure host copy/start cost first, run
+  and verify in the clone, discard it); it is blocked on host capacity, and the
+  local `live` integration branch remains the path until that exists
+  (`docs/reference/runtime-candidate-clone.md`, #4786).
 - Say in the PR which copy ran and what it touched.
 
 **Only a run you can undo qualifies.** A script that deletes, prunes,
