@@ -1189,6 +1189,30 @@ class Repair:
                 if len(reports) == 8:
                     break
         if not reports:
+            # No readable REPAIR.json found. Check if there are repair folders
+            # (with -live-move-repair suffix) that were created but have no
+            # REPAIR.json (e.g., due to ENOSPC during initial write). Count them
+            # as attempts only if there are no other reports to compare against,
+            # to avoid counting lock-retirement folders or other report-less
+            # directories that legitimately leave no report.
+            repair_names = [n for n in os.listdir(self.backups) if n.endswith(SUFFIX)]
+            if repair_names:
+                has_existing_reports = any(
+                    self._report(os.path.join(self.backups, n, "REPAIR.json")) is not None
+                    for n in repair_names
+                )
+                if not has_existing_reports:
+                    # All repair folders lack REPAIR.json. This could be due to
+                    # initial write failures. Count them as attempts to prevent
+                    # folder-per-start loops.
+                    attempts = min(len(repair_names), 2)
+                    if attempts >= 2:
+                        self._say(
+                            "two failed repair attempts detected (no reports); refusing healing"
+                        )
+                        return True
+                    # attempts < 2: allow one retry, then refuse
+                    return False
             return False
         name, report = reports[0]
         state_sha = hashlib.sha256(raw).hexdigest()
