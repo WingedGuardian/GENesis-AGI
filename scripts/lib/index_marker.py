@@ -674,6 +674,21 @@ def deferred_seconds(h: str, provider: str) -> int:
     return int(min(_legs.INTEGER_MAX, max(0, time.time() - since)))
 
 
+def provider_held(h: str, provider: str) -> bool:
+    """Whether a recorded safety hold refuses this provider's claim (#5543).
+
+    The claim's own provider predicate, so it agrees with the refusal; on the
+    current schema it is what ``status-recovery`` reports as
+    ``recorded_provider_hold``. Control obligations, which the queue reconciles
+    itself, are not a hold. Never mutates the queue.
+    """
+    db = _connect()
+    try:
+        return bool(_native._provider_blocked(db, h, provider))
+    finally:
+        db.close()
+
+
 def _spool_native_event(event):
     context = event["context"]
     return _write_durable_event(
