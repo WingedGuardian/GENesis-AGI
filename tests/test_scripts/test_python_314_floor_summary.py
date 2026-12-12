@@ -64,6 +64,21 @@ def test_summary_names_why_the_floor_did_not_judge(tmp_path, tests, guard, expec
     assert f"Skipped tests: NOT JUDGED ({expected})" in summary.read_text()
 
 
+def test_dormancy_guard_ceiling_is_read_from_ci_yml():
+    ci = ROOT / ".github/workflows/ci.yml"
+    ceiling = subprocess.run(
+        ["bash", "-c",
+         "sed -n 's/.*check_skip_ceiling\\.py \"\\$GENESIS_JUNIT_REPORT\" --ceiling \\([0-9][0-9]*\\).*/\\1/p' "
+         + str(ci)],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    # The main suite's check_skip_ceiling.py call (the one using
+    # $GENESIS_JUNIT_REPORT, distinct from the scrapling call) must yield a
+    # ceiling, otherwise the dormancy guard always refuses to measure.
+    assert ceiling, "dormancy guard could not read the skip ceiling from ci.yml"
+    assert ceiling.isdigit(), ceiling
+
+
 def test_preserve_step_fails_when_the_report_is_missing():
     steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-python-314"]["steps"]
     step = next(s for s in steps if s.get("name") == "Preserve the test report")
