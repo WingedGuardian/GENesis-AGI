@@ -817,3 +817,104 @@ async def test_a_file_that_is_not_utf8_is_left_whole_and_others_go_on(sessions_r
 
     assert raw.read_bytes() == b"\xff\xfe not utf-8\n"  # back where the hook writes
     assert result.observations_sent == 3
+
+
+@pytest.mark.asyncio
+async def test_loading_and_settling_run_off_the_event_loop(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    dispatched = []
+    real_to_thread = mod.asyncio.to_thread
+
+    async def spy(fn, *a, **k):
+        dispatched.append(fn)
+        return await real_to_thread(fn, *a, **k)
+
+    monkeypatch.setattr(mod.asyncio, "to_thread", spy)
+
+    await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert mod._load_sessions in dispatched and mod._settle_all in dispatched
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_backlog_is_not_rewritten(sessions_root, monkeypatch):
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+    backlog = f.with_name(mod.BACKLOG_NAME)
+    before = backlog.stat().st_ino
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert result.observations_kept == 3
+    assert backlog.stat().st_ino == before  # same file: nothing sent, nothing rewritten
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_left_beside_its_backlog_is_not_read_twice(sessions_root, monkeypatch):
+    """A run that died after writing the backlog and before removing the
+    renamed hook file leaves both; the shared lines are taken once."""
+    import genesis.memory.session_observer as mod
+
+    d = sessions_root / "sid-a"
+    d.mkdir()
+    active = d / "tool_observations.jsonl"
+    (d / "tool_observations.jsonl.processing").write_text(
+        "\n".join(_obs(i) for i in range(3)) + "\n"
+    )
+    (d / mod.BACKLOG_NAME).write_text("\n".join(_obs(i) for i in (1, 2)) + "\n")
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [active])
+    monkeypatch.setattr(mod, "_recover_stale_processing_files", lambda: None)
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router())
+
+    assert result.observations_read == 3
+    assert result.observations_sent == 3
+    assert _kept(active) == []
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_stranded_snapshot_is_not_replaced_by_the_next_rename(
+    sessions_root, monkeypatch
+):
+    """A run killed mid-tick leaves its renamed file, stamped fresh, so stale
+    recovery skips it; the next run must not rename the new hook file over it."""
+    import genesis.memory.session_observer as mod
+
+    f = _session_file(sessions_root, "sid-a", 2, start=10)  # the hook's new file
+    f.with_name("tool_observations.jsonl.processing").write_text(
+        "\n".join(_obs(i) for i in range(3)) + "\n"
+    )
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(success=False))
+
+    assert result.observations_sent == 0
+    assert _kept(f) == [_obs(i) for i in (0, 1, 2, 10, 11)]
+    assert not f.with_name("tool_observations.jsonl.processing").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_undecodable_stale_snapshot_does_not_stop_other_sessions(sessions_root):
+    """Stale recovery appends a stranded file into a recreated hook file as
+    bytes: one that is not UTF-8 is moved whole and the run goes on."""
+    import os
+    import time
+
+    bad = _session_file(sessions_root, "sid-a", 1)
+    stranded = bad.with_name("tool_observations.jsonl.processing")
+    stranded.write_bytes(b"\xff\xfe not utf-8\n")
+    old = time.time() - 2 * 3600
+    os.utime(stranded, (old, old))
+    _session_file(sessions_root, "sid-b", 3)
+
+    result = await process_pending_observations(store=AsyncMock(), router=_router(notes=0))
+
+    assert result.observations_sent == 3  # sid-b went through
+    assert b"\xff\xfe not utf-8\n" in bad.read_bytes()  # moved whole, not lost
+    assert not stranded.exists()

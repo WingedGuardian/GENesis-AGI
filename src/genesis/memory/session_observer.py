@@ -268,6 +268,13 @@ async def process_pending_observations(
         if not obs_file.exists():
             backlog_only.append(obs_file)  # nothing new; its backlog still waits
             continue
+        # A .processing file here was stranded by a run that died within the
+        # stale-file age: fold its lines into the backlog first, or the rename
+        # below replaces it. If that fails, both files wait for a later run.
+        if processing_path.exists() and not await asyncio.to_thread(
+            _fold_stranded, processing_path
+        ):
+            continue
         try:
             age[processing_path] = obs_file.stat().st_mtime
             os.rename(obs_file, processing_path)
@@ -301,12 +308,10 @@ async def process_pending_observations(
         # A session with only a backlog waits longest: it goes first.
         candidates = [(o.with_suffix(".jsonl.processing"), 0.0) for o in backlog_only]
         candidates += [(proc, age.get(proc, 0.0)) for _orig, proc in processing_files]
-        for processing_path, _age in sorted(candidates, key=lambda c: c[1]):
-            session = _load_session(processing_path)
-            if session is None:
-                continue  # unreadable now: its files are left as they are
-            result.observations_read += len(session.lines)
-            sessions.append(session)
+        ordered = [proc for proc, _age in sorted(candidates, key=lambda c: c[1])]
+        # File reads stay off the event loop: a backlog can be large after an outage.
+        sessions.extend(await asyncio.to_thread(_load_sessions, ordered))
+        result.observations_read = sum(len(s.lines) for s in sessions)
 
         for session in sessions:
             lines = session.lines
@@ -342,21 +347,12 @@ async def process_pending_observations(
             ):
                 break  # two sessions failed: the provider is down; or out of budget
     finally:
-        # Settle every session read, also on cancellation. Anything still not
-        # settled (an unreadable file) goes back where the hook writes.
-        for session in sessions:
-            try:
-                kept = _settle(session, sent_upto.get(session.processing_path, 0))
-            except (OSError, ValueError):
-                logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
-                continue
-            result.observations_kept += kept
-            if kept >= BACKLOG_WARN_LINES:
-                logger.warning(
-                    "Session observer backlog: %d lines kept for session %s",
-                    kept, session.processing_path.parent.name,
-                )
-        _restore_processing_files(processing_files)
+        # Settle every session read, also on cancellation, off the event loop
+        # (file lock, fsync, unlink). Shielded: a cancel arriving now lets the
+        # settlement finish in its thread instead of leaving files half-moved.
+        result.observations_kept += await asyncio.shield(
+            asyncio.to_thread(_settle_all, sessions, dict(sent_upto), processing_files)
+        )
 
     result.files_processed = len(sessions)
     result.elapsed_s = time.monotonic() - start
@@ -378,13 +374,62 @@ class _Session:
     snapshot: int  # lines read from the renamed hook file (late appends follow them)
 
 
+def _load_sessions(paths: list[Path]) -> list[_Session]:
+    """Load each session's waiting lines; one that cannot be read now is
+    skipped and its files are left as they are."""
+    return [s for s in map(_load_session, paths) if s is not None]
+
+
+def _settle_all(
+    sessions: list[_Session],
+    sent_upto: dict[Path, int],
+    processing_files: list[tuple[Path, Path]],
+) -> int:
+    """Settle every session read, then put back anything still not settled
+    (an unreadable file) where the hook writes. Returns the lines kept."""
+    total = 0
+    try:
+        for session in sessions:
+            try:
+                kept = _settle(session, sent_upto.get(session.processing_path, 0))
+            except (OSError, ValueError):
+                logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
+                continue
+            total += kept
+            if kept >= BACKLOG_WARN_LINES:
+                logger.warning(
+                    "Session observer backlog: %d lines kept for session %s",
+                    kept, session.processing_path.parent.name,
+                )
+    finally:
+        _restore_processing_files(processing_files)
+    return total
+
+
+def _fold_stranded(processing_path: Path) -> bool:
+    """Move a stranded ``.processing`` file's lines into the session's backlog,
+    nothing marked sent; True when the file is gone afterwards."""
+    session = _load_session(processing_path)
+    if session is None:
+        return False
+    try:
+        _settle(session, 0)
+    except (OSError, ValueError):
+        logger.warning("Failed to fold stranded %s", processing_path, exc_info=True)
+        return False
+    return not processing_path.exists()
+
+
 def _load_session(processing_path: Path) -> _Session | None:
     backlog = processing_path.with_name(BACKLOG_NAME)
     waiting = _read_lines(backlog) if backlog.exists() else []
     fresh = _read_lines(processing_path) if processing_path.exists() else []
     if waiting is None or fresh is None:
         return None
-    lines = sorted(waiting + fresh, key=_line_ts)
+    # A line already in the backlog is not taken again: a run that died after
+    # writing the backlog and before removing the hook's renamed file left both.
+    seen = set(waiting)
+    lines = sorted(waiting + [line for line in fresh if line not in seen], key=_line_ts)
     return _Session(processing_path, _session_id(processing_path, lines), lines, len(fresh))
 
 
@@ -404,7 +449,8 @@ def _settle(session: _Session, sent: int) -> int:
     backlog = session.processing_path.with_name(BACKLOG_NAME)
     path = session.processing_path
     if not path.exists():
-        _write_backlog(backlog, rest, atomic_write_text)
+        if sent or session.snapshot:  # else nothing sent, nothing new: the file is already this
+            _write_backlog(backlog, rest, atomic_write_text)
         return len(rest)
     with open(path, encoding="utf-8", errors="replace") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -567,12 +613,14 @@ def _restore_processing_files(processing_files: list[tuple[Path, Path]]) -> None
                 if original.exists():
                     # Original was recreated by hook — append our unprocessed
                     # data to the new file.
-                    with open(original, "a") as dst, open(processing_path) as src:
+                    # Bytes, not text: an undecodable file is moved whole and
+                    # can never abort the run for every other session.
+                    with open(original, "ab") as dst, open(processing_path, "rb") as src:
                         dst.write(src.read())
                     processing_path.unlink(missing_ok=True)
                 else:
                     os.rename(processing_path, original)
-            except OSError:
+            except (OSError, ValueError):
                 logger.warning("Failed to restore %s", processing_path, exc_info=True)
 
 
