@@ -1197,18 +1197,39 @@ class Repair:
             # directories that legitimately leave no report.
             repair_names = [n for n in os.listdir(self.backups) if n.endswith(SUFFIX)]
             if repair_names:
+                # Exclude lock-only backups (folders with git/ subdir from
+                # _retire_locks but no REPAIR.json) from failed-attempt counting.
+                non_lock_names = []
+                for n in repair_names:
+                    backup_path = os.path.join(self.backups, n)
+                    git_dir = os.path.join(backup_path, "git")
+                    if os.path.isdir(git_dir):
+                        continue
+                    non_lock_names.append(n)
                 has_existing_reports = any(
                     self._report(os.path.join(self.backups, n, "REPAIR.json")) is not None
-                    for n in repair_names
+                    for n in non_lock_names
                 )
                 if not has_existing_reports:
-                    # All repair folders lack REPAIR.json. This could be due to
-                    # initial write failures. Count them as attempts to prevent
+                    if not non_lock_names:
+                        # All remaining folders are lock-only from _retire_locks;
+                        # do not count them as failed repair attempts.
+                        return False
+                    # All non-lock repair folders lack REPAIR.json. This could be due
+                    # to initial write failures. Count them as attempts to prevent
                     # folder-per-start loops.
-                    attempts = min(len(repair_names), 2)
+                    attempts = min(len(non_lock_names), 2)
                     if attempts >= 2:
                         self._say(
                             "two failed repair attempts detected (no reports); refusing healing"
+                        )
+                        key = f"live_move_repair:two_failed_attempts:{os.path.basename(self.state_path)}"
+                        _queue(
+                            "critical",
+                            "two failed repair attempts",
+                            "two failed repair attempts detected (no reports); refusing healing",
+                            key,
+                            os.path.join(self.backups, non_lock_names[0]),
                         )
                         return True
                     # attempts < 2: allow one retry, then refuse
