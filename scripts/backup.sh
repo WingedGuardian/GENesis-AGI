@@ -1389,6 +1389,252 @@ elif [ -d "$_USER_CONFIG_SRC" ]; then
     fi
 fi
 
+# --- 6h. User-level Claude Code config (encrypted — install-local instructions,
+#       skills, hookify rules, hooks and personas; overlaid on repo-tracked files) ---
+# This section backs up user-level state that cannot be rebuilt from the repo:
+#   .claude/CLAUDE.md — global instructions for the install
+#   .claude/skills/ — skills authored on this install (not symlinks into repo
+#     or git checkouts). Non-repo skills are those outside $GENESIS_DIR/.claude/skills
+#     that are not git checkouts; the section skips repo-tracked skills.
+#   .claude/hookify/*.local.md — per-hook local rules
+#   .claude/hooks/ — hook dispatcher and helper scripts
+#   .claude/personas/ — persona configurations
+# All payloads are GPG-encrypted using the same passphrase as the rest of the backup.
+_CLAUDE_SRC="$HOME/.claude"
+_CLAUDE_COUNT=0
+mkdir -p claude_backup
+# Purge any pre-encryption plaintext files so they don't persist alongside .gpg.
+find claude_backup -type f ! -name '*.gpg' -delete 2>/dev/null || true
+# Collect all candidate files (excluding those inside the repo's .claude directory).
+# Repo-tracked skills under $GENESIS_DIR/.claude/skills are excluded; only install-local
+# skills (neither symlinks into repo nor git checkouts) are captured.
+_candidate_files=()
+# CLAUDE.md
+[ -f "$_CLAUDE_SRC/CLAUDE.md" ] && _candidate_files+=("$_CLAUDE_SRC/CLAUDE.md")
+# skills/ — only non-repo, non-symlink directories
+if [ -d "$_CLAUDE_SRC/skills" ]; then
+    while IFS= read -r -d '' sdir; do
+        # Skip if it's a symlink into the repo
+        [ -L "$sdir" ] && continue
+        # Skip if it's a git checkout of the repo
+        git -C "$GENESIS_DIR" -C "$sdir" rev-parse --git-dir 2>/dev/null | grep -qx "$GENESIS_DIR" && continue
+        # It's an install-local skill directory
+        while IFS= read -r -d '' sf; do
+            [ -f "$sf" ] || continue
+            _candidate_files+=("$sf")
+        done < <(find "$sdir" -maxdepth 1 -type f -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/skills" -maxdepth 1 -type d -print0 2>/dev/null)
+fi
+# hookify/*.local.md
+if [ -d "$_CLAUDE_SRC/hookify" ]; then
+    while IFS= read -r -d '' hfile; do
+        [ -f "$hfile" ] || continue
+        # Only .local.md files
+        case "$hfile" in
+            *.local.md) _candidate_files+=("$hfile") ;;
+        esac
+    done < <(find "$_CLAUDE_SRC/hookify" -maxdepth 1 -type f -name '*.local.md' -print0 2>/dev/null)
+fi
+# hooks/
+if [ -d "$_CLAUDE_SRC/hooks" ]; then
+    while IFS= read -r -d '' hfile; do
+        [ -f "$hfile" ] || continue
+        _candidate_files+=("$hfile")
+    done < <(find "$_CLAUDE_SRC/hooks" -maxdepth 1 -type f -print0 2>/dev/null)
+fi
+# personas/
+if [ -d "$_CLAUDE_SRC/personas" ]; then
+    while IFS= read -r -d '' pdir; do
+        [ -d "$pdir" ] || continue
+        while IFS= read -r -d '' pfile; do
+            [ -f "$pfile" ] || continue
+            _candidate_files+=("$pfile")
+        done < <(find "$pdir" -maxdepth 1 -type f -print0 2>/dev/null)
+    done < <(find "$_CLAUDE_SRC/personas" -maxdepth 1 -type d -print0 2>/dev/null)
+fi
+if [ ${#_candidate_files[@]} -gt 0 ]; then
+    if ! $_ENCRYPT_READY; then
+        log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping Claude Code config (refusing plaintext)"
+    else
+        _claude_list_ok=true
+        _claude_proven=()  # copies shown this run to open with the current passphrase
+        _claude_list="$(mktemp -p "$GENESIS_BIG_TMP" claude-list.XXXXXX)" || _claude_list_ok=false
+        if $_claude_list_ok; then
+            printf '%s\0' "${_candidate_files[@]}" >"$_claude_list" || _claude_list_ok=false
+        fi
+        if ! $_claude_list_ok; then
+            log "WARNING: could not list Claude Code config files — copies left as they are"
+        else
+            _claude_listed=$(tr -cd '\0' <"$_claude_list" | wc -c)
+            _claude_read=0
+            while IFS= read -r -d '' src; do
+                _claude_read=$((_claude_read + 1))
+                name="$(basename "$src")"
+                dst="claude_backup/${name}.gpg"
+                # Skip re-encryption when the encrypted copy is newer than the source.
+                if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+                    continue
+                fi
+                if encrypt_file "$src" "$dst" stamp; then
+                    _claude_proven+=("$name.gpg")
+                else
+                    log "WARNING: failed to encrypt Claude config $name — this snapshot lacks its current copy"
+                fi
+            done <"$_claude_list"
+            if [ "$_claude_read" -ne "$_claude_listed" ]; then
+                log "WARNING: read $_claude_read of $_claude_listed Claude Code config names — the rest keep their last copies"
+            fi
+            # As other sections: a kept copy not re-made above must still open, or it is a gap.
+            if [ "$_claude_read" -eq "$_claude_listed" ]; then
+                # Sweep kept copies that cannot be verified with the current passphrase
+                _claude_sweep_ok=true
+                _claude_sweep_list="$(mktemp -p "$GENESIS_BIG_TMP" claude-sweep.XXXXXX)" || _claude_sweep_ok=false
+                if $_claude_sweep_ok; then
+                    while IFS= read -r -d '' c; do
+                        _cn="${c##*/}"
+                        _seen=false
+                        for _p in "${_claude_proven[@]+"${_claude_proven[@]}"}"; do [ "$_p" = "$_cn" ] && _seen=true; done
+                        $_seen && continue
+                        _rc=0
+                        _copy_opens "$c" || _rc=$?
+                        [ "$_rc" -eq 0 ] && continue
+                        if [ "$_rc" -eq 1 ] && ! $_SQL_ESCROW_DRIFT && _set_aside_unopenable "$c"; then
+                            log "WARNING: claude_backup/${_cn%.gpg}: kept copy was made under another passphrase and no source re-made it this run; set aside in claude_backup/unopenable/"
+                        else
+                            log "WARNING: claude_backup/${_cn%.gpg}: kept copy could not be verified; left in place"
+                        fi
+                    done < <(find claude_backup -maxdepth 1 -type f -name '*.gpg' -print0 2>/dev/null)
+                fi
+                [ -n "${_claude_sweep_list:-}" ] && rm -f -- "$_claude_sweep_list"
+            fi
+        fi
+        [ -n "${_claude_list:-}" ] && rm -f -- "$_claude_list"
+        _CLAUDE_COUNT=$(find claude_backup -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
+        log "Claude Code config: $_CLAUDE_COUNT files (encrypted)"
+    fi
+else
+    log "WARNING: no Claude Code config candidate files found at $_CLAUDE_SRC"
+fi
+# --- 6i. Browser automation profiles (encrypted — logged-in sessions;
+#       the protected-paths guard already treats these as must-keep data) ---
+# Profiles directory for browser automation (Camoufox/Chromium). These hold
+# logged-in session state that cannot be rebuilt from the repo.
+_BROWSER_SRC="$HOME/.genesis/browser-profiles"
+_BROWSER_COUNT=0
+mkdir -p browser_profiles
+find browser_profiles -type f ! -name '*.gpg' -delete 2>/dev/null || true
+if [ -d "$_BROWSER_SRC" ]; then
+    if ! $_ENCRYPT_READY; then
+        log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping browser profiles (refusing plaintext)"
+    else
+        _browser_list_ok=true
+        _browser_proven=()
+        _browser_list="$(mktemp -p "$GENESIS_BIG_TMP" browser-list.XXXXXX)" || _browser_list_ok=false
+        if $_browser_list_ok; then
+            find "$_BROWSER_SRC" -type f -print0 >"$_browser_list" || _browser_list_ok=false
+        fi
+        if ! $_browser_list_ok; then
+            log "WARNING: could not list browser profiles — copies left as they are"
+        else
+            _browser_listed=$(tr -cd '\0' <"$_browser_list" | wc -c)
+            _browser_read=0
+            while IFS= read -r -d '' src; do
+                _browser_read=$((_browser_read + 1))
+                name="$(basename "$src")"
+                dst="browser_profiles/${name}.gpg"
+                if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+                    continue
+                fi
+                if encrypt_file "$src" "$dst" stamp; then
+                    _browser_proven+=("$name.gpg")
+                else
+                    log "WARNING: failed to encrypt browser profile $name"
+                fi
+            done <"$_browser_list"
+            if [ "$_browser_read" -ne "$_browser_listed" ]; then
+                log "WARNING: read $_browser_read of $_browser_listed browser profile names"
+            fi
+        fi
+        [ -n "${_browser_list:-}" ] && rm -f -- "$_browser_list"
+        _BROWSER_COUNT=$(find browser_profiles -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
+        log "Browser profiles: $_BROWSER_COUNT files (encrypted)"
+    fi
+else
+    log "WARNING: browser profiles directory not found at $_BROWSER_SRC"
+fi
+# --- 6j. Codex CLI home (encrypted — sessions, memories, config) ---
+# The Codex CLI home directory holds sessions, per-user memories and config that
+# is specific to this install and cannot be regenerated from the repo.
+_CODEX_SRC="$HOME/.codex"
+_CODEX_COUNT=0
+mkdir -p codex_home
+find codex_home -type f ! -name '*.gpg' -delete 2>/dev/null || true
+if [ -d "$_CODEX_SRC" ]; then
+    if ! $_ENCRYPT_READY; then
+        log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping Codex CLI home (refusing plaintext)"
+    else
+        _codex_list_ok=true
+        _codex_proven=()
+        _codex_list="$(mktemp -p "$GENESIS_BIG_TMP" codex-list.XXXXXX)" || _codex_list_ok=false
+        if $_codex_list_ok; then
+            find "$_CODEX_SRC" -type f -print0 >"$_codex_list" || _codex_list_ok=false
+        fi
+        if ! $_codex_list_ok; then
+            log "WARNING: could not list Codex CLI home — copies left as they are"
+        else
+            _codex_listed=$(tr -cd '\0' <"$_codex_list" | wc -c)
+            _codex_read=0
+            while IFS= read -r -d '' src; do
+                _codex_read=$((_codex_read + 1))
+                name="$(basename "$src")"
+                dst="codex_home/${name}.gpg"
+                if [ -f "$dst" ] && [ "$dst" -nt "$src" ]; then
+                    continue
+                fi
+                if encrypt_file "$src" "$dst" stamp; then
+                    _codex_proven+=("$name.gpg")
+                else
+                    log "WARNING: failed to encrypt Codex entry $name"
+                fi
+            done <"$_codex_list"
+            if [ "$_codex_read" -ne "$_codex_listed" ]; then
+                log "WARNING: read $_codex_read of $_codex_listed Codex CLI home entries"
+            fi
+        fi
+        [ -n "${_codex_list:-}" ] && rm -f -- "$_codex_list"
+        _CODEX_COUNT=$(find codex_home -maxdepth 1 -type f -name '*.gpg' 2>/dev/null | wc -l)
+        log "Codex CLI home: $_CODEX_COUNT files (encrypted)"
+    fi
+else
+    log "WARNING: Codex CLI home not found at $_CODEX_SRC"
+fi
+# --- 6k. Claude Code prompt history (encrypted — history.jsonl can contain
+#       pasted secret values, so it is encrypted like the other secrets) ---
+# ~/.claude/history.jsonl stores the prompt/response history for the install.
+# This can contain pasted secret values and is therefore encrypted alongside
+# the rest of the Claude Code config.
+_HISTORY_SRC="$HOME/.claude/history.jsonl"
+_HISTORY_COUNT=0
+if [ -f "$_HISTORY_SRC" ]; then
+    if ! $_ENCRYPT_READY; then
+        log "WARNING: GENESIS_BACKUP_PASSPHRASE not set — skipping prompt history (refusing plaintext)"
+    else
+        history_dst="claude_backup/history.jsonl.gpg"
+        if [ -f "$history_dst" ] && [ "$history_dst" -nt "$_HISTORY_SRC" ]; then
+            # skip re-encryption
+            :
+        else
+            if encrypt_file "$_HISTORY_SRC" "$history_dst" stamp; then
+                _HISTORY_COUNT=1
+                log "Prompt history: 1 file (encrypted)"
+            else
+                log "WARNING: failed to encrypt prompt history"
+            fi
+        fi
+    fi
+else
+    log "WARNING: prompt history not found at $_HISTORY_SRC"
+fi
 # --- 6f. Opt-in extra directories (encrypted, Tier 2 / off-site only) ---
 # GENESIS_BACKUP_EXTRA_DIRS lists ':'-separated directories UNDER $HOME (a leading
 # `~/` is expanded) that this install wants kept — install-local data no other
@@ -1926,7 +2172,12 @@ if $_ENCRYPT_READY; then
         "$HOME/.claude/settings.json:claude_settings.json" \
         "$HOME/.genesis/guardian_remote.yaml:guardian_remote.yaml" \
         "$HOME/.genesis/config/genesis.yaml:genesis.yaml" \
-        "$HOME/.genesis/release-fingerprints.txt:release-fingerprints.txt"; do
+        "$HOME/.genesis/release-fingerprints.txt:release-fingerprints.txt" \
+        "$HOME/.genesis/boundary_key:boundary_key" \
+        "$HOME/cc_oauth_token.env:cc_oauth_token.env" \
+        "$HOME/flask_secret_key:flask_secret_key" \
+        "$HOME/internal_api_token:internal_api_token" \
+        "$HOME/vnc_passwd:vnc_passwd"; do
         _srcf="${_spec%%:*}"; _dstn="${_spec##*:}"
         [ -f "$_srcf" ] || continue
         if encrypt_file "$_srcf" "creds/${_dstn}.gpg"; then
