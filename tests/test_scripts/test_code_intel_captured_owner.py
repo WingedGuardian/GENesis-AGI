@@ -36,7 +36,7 @@ def _stock_adapter(root, marker, payload, *, variant, failed):
     worker = root / 'scripts/lib/code_intel_cbm_worker.py'
     actual = Path(__file__).resolve().parents[2] / 'scripts/lib/code_intel_cbm_worker.py'
     worker.write_text(actual.read_text() + '\nRELEASES = MappingProxyType({**RELEASES, '
-        + repr(build) + ': MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})\n')
+        + repr(build) + ': MappingProxyType(dict(version="fixture", worker="fixture-stock-worker", index_policy=None))})\n')
     managed = root / 'scripts/codebase_managed.py'
     managed.write_text(managed.read_text() + '''
 def ready(config,*,environment=None): pass
@@ -86,7 +86,8 @@ def cleanup_observation(registration,digest,proof,*,owned_wait):
         admission.write_text(admission.read_text() + '\ndef assess(*args,**kwargs): pass\n')
         worker = root / 'scripts/lib/code_intel_cbm_worker.py'
         worker.write_text(worker.read_text() + '\nBUILD = ' + repr(build)
-                          + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})'
+                          + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType('
+                          'dict(version="fixture", worker="fixture-stock-worker", index_policy=None))})'
                           + '\n_PROGRAM = Path(' + repr(str(program)) + ')'
                           + '\n_ENTRY = Path(' + repr(str(marker)) + ')'
                           + '\n_RC = ' + repr(3 if native_failure else 0)
