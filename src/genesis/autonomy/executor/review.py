@@ -719,7 +719,7 @@ class TaskReviewer:
             text = match.group(1).strip()
         try:
             data = json.loads(text, object_pairs_hook=unique_object)
-        except (ValueError, TypeError):
+        except (RecursionError, ValueError, TypeError):
             return "invalid"
         if isinstance(data, dict) and data.get("verdict") in ("pass", "fail"):
             return data["verdict"]

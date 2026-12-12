@@ -1875,3 +1875,55 @@ async def test_review_error_blocks_without_fixup_and_resumes_completed_steps(
     assert await engine.execute("t-001") is True
     assert mock_invoker.run.await_count == before
     assert mock_decomposer.decompose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_capacity_review_feedback_blocks_and_resumes_completed_steps(
+    db, plan_file, mock_invoker, mock_decomposer, mock_subprocess,
+):
+    """Real reviewer+engine path: decoder-capacity review response becomes a
+    resumable verification blocker (no repair/delivery), not a failed task."""
+    await _seed_task(db, plan_path=plan_file)
+
+    capacity = '{"verdict":"pass","extra":' + ("[" * 20000) + "0" + ("]" * 20000) + "}"
+    reviewer = TaskReviewer(router=AsyncMock())
+    reviewer._llm_review = AsyncMock(side_effect=[capacity, capacity])
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
+
+    seen = []
+
+    async def notified(request):
+        task = await task_states.get_by_id(db, "t-001")
+        if task["current_phase"] == "blocked":
+            seen.append(json.loads(task["blockers"]))
+
+    outreach = AsyncMock()
+    outreach.submit.side_effect = notified
+    engine = _make_engine(db, mock_invoker, mock_decomposer, reviewer,
+                          outreach_pipeline=outreach)
+
+    with patch("genesis.autonomy.executor.engine._dispatch.create_fixup_step") as fixup:
+        assert await engine.execute("t-001") is False
+        fixup.assert_not_called()
+
+    # Repeated unreadable capacity feedback => resumable verification blocker.
+    assert reviewer._llm_review.await_count == 2
+    assert reviewer._tool_capable_review.await_count == 1
+    assert seen
+    assert seen[-1]["resume_phase"] == "verifying"
+    assert "invalid or unavailable after retry" in seen[-1]["description"]
+
+    task = await task_states.get_by_id(db, "t-001")
+    assert task["current_phase"] == "blocked"
+
+    steps = await task_steps.get_steps_for_task(db, "t-001")
+    assert len(steps) == 3
+    assert all(s["status"] == "completed" for s in steps)
+
+    # Resume from completed steps: no step re-execution, no re-decompose.
+    before = mock_invoker.run.await_count
+    reviewer._llm_review = AsyncMock(return_value='{"verdict":"pass"}')
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
+    assert await engine.execute("t-001") is True
+    assert mock_invoker.run.await_count == before
+    assert mock_decomposer.decompose.await_count == 1

@@ -1027,6 +1027,32 @@ def test_unreadable_feedback_never_passes(feedback):
     assert reviewer._assess_feedback(feedback, None) is False
 
 
+def _capacity_feedback(depth: int = 20000, verdict: str = "pass") -> str:
+    return '{"verdict":"' + verdict + '","extra":' + ("[" * depth) + "0" + ("]" * depth) + "}"
+
+
+class TestDecoderCapacityFeedback:
+    def test_capacity_response_is_invalid_verdict_not_exception(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        assert reviewer._feedback_verdict(_capacity_feedback()) == "invalid"
+
+    def test_capacity_response_never_passes_assessment(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        assert reviewer._assess_feedback(_capacity_feedback(verdict="pass"), None) is False
+
+    def test_readable_nested_response_control_passes(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        nested = '{"verdict":"pass","extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+        assert reviewer._feedback_verdict(nested) == "pass"
+        assert reviewer._assess_feedback(nested, None) is True
+
+    def test_readable_nested_fail_control_fails(self):
+        reviewer = TaskReviewer(router=AsyncMock())
+        nested = '{"verdict":"fail","extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+        assert reviewer._feedback_verdict(nested) == "fail"
+        assert reviewer._assess_feedback(nested, None) is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leg", ["fresh", "adversarial"])
 @pytest.mark.parametrize("retry", ['{"verdict":"pass"}', '{"verdict":"fail"}', "invalid", None])
@@ -1084,3 +1110,63 @@ async def test_codex_reviews_only_final_agent_message(monkeypatch, final):
     with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
         result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
     assert result == final
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_retried_and_recovers(leg):
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), good] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), good] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert reviewer._llm_review.await_count == (2 if leg == "fresh" else 1)
+    assert reviewer._tool_capable_review.await_count == (2 if leg == "adversarial" else 1)
+    assert result.passed is True
+    assert result.review_error is None
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_repeated_blocks_without_delivery(leg):
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), _capacity_feedback()] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), _capacity_feedback()] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is False
+    assert result.review_error
+    assert "invalid or unavailable after retry" in result.review_error
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["fresh", "adversarial"])
+async def test_capacity_feedback_retry_unavailable_blocks(leg):
+    reviewer = TaskReviewer(router=AsyncMock())
+    good = '{"verdict":"pass"}'
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), None] if leg == "fresh" else [good])
+    reviewer._tool_capable_review = AsyncMock(side_effect=[_capacity_feedback(), None] if leg == "adversarial" else [good])
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is False
+    assert result.review_error
+    assert result.skipped_reason is None
+
+
+@pytest.mark.asyncio
+async def test_capacity_feedback_does_not_repeat_other_leg():
+    reviewer = TaskReviewer(router=AsyncMock())
+    reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), '{"verdict":"pass"}'])
+    reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
+
+    result = await reviewer.verify_deliverable("one\ntwo\nthree", "requirements")
+
+    assert result.passed is True
+    assert reviewer._llm_review.await_count == 2
+    assert reviewer._tool_capable_review.await_count == 1
