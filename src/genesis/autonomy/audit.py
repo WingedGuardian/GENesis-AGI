@@ -20,6 +20,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+class TranscriptReadError(Exception):
+    """Raised when a transcript cannot be read or decoded."""
+
+
 def _transcript_readable(path: str) -> bool:
     """Is there actually a transcript to inspect?
 
@@ -129,7 +133,17 @@ class PostExecutionAuditor:
         # Parse transcript for file paths
         files_touched: list[str] = []
         if transcript_path:
-            files_touched = self._parse_transcript(transcript_path)
+            try:
+                files_touched = self._parse_transcript(transcript_path)
+            except TranscriptReadError:
+                await self._record_correction("unauditable_session")
+                await self._emit_event(
+                    "autonomy.audit.unauditable",
+                    session_id=session_id,
+                    caller_context=caller_context,
+                    transcript_path=transcript_path,
+                )
+                return AuditResult(success=False)
 
         # Cross-reference against protected paths
         violations = self._check_protected_paths(files_touched)
@@ -217,8 +231,12 @@ class PostExecutionAuditor:
                         fp = block.get("input", {}).get("file_path", "")
                         if fp:
                             files.append(fp)
-        except Exception:
-            logger.error("Failed to parse transcript: %s", path, exc_info=True)
+        except UnicodeDecodeError:
+            logger.error("Failed to decode transcript: %s", path, exc_info=True)
+            raise TranscriptReadError(path)
+        except OSError:
+            logger.error("Failed to open transcript: %s", path, exc_info=True)
+            raise TranscriptReadError(path)
 
         return files
 
