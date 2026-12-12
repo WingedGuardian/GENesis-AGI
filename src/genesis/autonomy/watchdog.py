@@ -712,7 +712,8 @@ class WatchdogChecker:
                     )
                     return None
                 since = now
-            if now - since < _STARTING_BOUND_S:
+            elapsed = now - since
+            if math.isfinite(elapsed) and 0 <= elapsed < _STARTING_BOUND_S:
                 return "activating"
             logger.warning(
                 "Detailed state unavailable for %s beyond %ss activating bound — "

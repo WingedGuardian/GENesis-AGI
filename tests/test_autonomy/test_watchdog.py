@@ -2108,15 +2108,9 @@ class TestWatchdogRunnerActivatingTimeout:
             WatchdogChecker,
         )
 
-        state_file = tmp_path / "watchdog_state.json"
-        state_file.write_text(
-            json.dumps({"unverified_activating_since": time.time() - _STARTING_BOUND_S - 5}),
-            encoding="utf-8",
-        )
-        checker = WatchdogChecker(
-            status_path=tmp_path / "status.json",
-            state_path=state_file,
-        )
+        checker = _make_checker(tmp_path, tmp_path / "status.json")
+        checker._save_state({"unverified_activating_since": time.time() - _STARTING_BOUND_S - 5})
+        monkeypatch.setattr(WatchdogChecker, "_unit_starting", _REAL_UNIT_STARTING)
         monkeypatch.setattr(
             checker,
             "_is_bridge_active",
@@ -2126,5 +2120,5 @@ class TestWatchdogRunnerActivatingTimeout:
 
         action = checker.check()
         assert action == WatchdogAction.RESTART
-        state = json.loads(state_file.read_text(encoding="utf-8"))
+        state = checker._load_state()
         assert state["consecutive_failures"] == 1
