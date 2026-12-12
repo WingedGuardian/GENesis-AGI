@@ -2050,8 +2050,10 @@ _FROZEN_LABEL = "frozen-lock gate"
 _GATE_RETRY_S = 600.0
 #: An APPROVE that met a backoff is kept for the next ticks, never waited out
 #: inside this one: the reply can come at _FROZEN_GATE_WAIT_S, and the
-#: post-approval path's own exec timeouts take most of what TimeoutStartSec
-#: leaves. Kept longer than this, it expires and the gate asks again.
+#: post-approval path's own exec timeouts bound each step it runs. (This is
+#: the kept approval's own bound, not a unit budget: the unit's
+#: TimeoutStartSec is infinity since #5348, so nothing here is sized to fit
+#: it.) Kept longer than this, it expires and the gate asks again.
 _KEPT_APPROVAL_MAX_S = live_drop.WAIT_REALERT_S
 
 
@@ -2288,6 +2290,7 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
     # prompt is retired the same way.
     gate = sm.open_gate(_FROZEN_LABEL)
     deadline_s = _FROZEN_GATE_WAIT_S
+    deadline_at: float | None = None  # absolute (loop monotonic), re-attach only
     if gate is not None and channel is not None:
         remaining = sm.open_gate_remaining_s(_FROZEN_LABEL)
         if remaining is None or remaining <= 0:
@@ -2301,9 +2304,24 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
                 ),
             )
             return False
+        # Fix the absolute end BEFORE the awaited Telegram calls below: it is
+        # the prompt's own expiry, not "remaining from whenever those calls
+        # finish" — a slow send must eat the window, never extend it.
+        deadline_at = asyncio.get_running_loop().time() + remaining
         await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
         await channel.send_text(_REATTACHED_GATE_TEXT)
-        deadline_s = remaining
+        if asyncio.get_running_loop().time() >= deadline_at:
+            await _retire_open_gates(
+                sm, channel, only_label=_FROZEN_LABEL,
+                text=(
+                    "Your earlier frozen-lock approval prompt's window has "
+                    "closed, so it is no longer active and a reply to it is "
+                    "not acted on; the Guardian keeps waiting and asks again "
+                    "in 2 h."
+                ),
+            )
+            return False
+        deadline_s = deadline_at - asyncio.get_running_loop().time()
     else:
         if gate is not None:  # open, but no channel left to wait on it
             await _retire_open_gates(sm, channel)
@@ -2335,6 +2353,7 @@ async def _frozen_gate(config, sm, dispatcher, recovery_engine, status, hours, h
         await _retire_open_gates(sm, channel, keep_label=_FROZEN_LABEL)
     kw = await _wait_for_gate_keyword(
         config, sm, dispatcher, channel, gate, _FROZEN_LABEL, deadline_s=deadline_s,
+        deadline_at=deadline_at,
     )
     if kw is None:  # no reply in time: the wait goes on, its next gate in 2 h
         return False
@@ -2422,8 +2441,10 @@ def _escalated_if_spent(sm: ConfirmationStateMachine, diagnosis: object) -> obje
 
 #: The longest backoff a deferred approved action is waited out for inside the
 #: tick (#5007). With the default budgets the waits that occur are 100 s and
-#: 300 s (main ladder) and 30-240 s (IO_TRIAGE); the cap keeps a raised
-#: max_escalations inside the unit's TimeoutStartSec. Longer is reported as not run.
+#: 300 s (main ladder) and 30-240 s (IO_TRIAGE); the cap is this wait's own
+#: bound (not sized to the unit, whose TimeoutStartSec is infinity since
+#: #5348), so a raised max_escalations cannot make one tick wait it out.
+#: Longer is reported as not run.
 _DEFERRED_WAIT_MAX_S = 900.0
 
 
@@ -2559,6 +2580,7 @@ async def _wait_for_gate_keyword(
     gate_msg_id: int | Iterable[int],
     gate_label: str,
     deadline_s: float | None = None,
+    deadline_at: float | None = None,
 ) -> str | None:
     """Block until the user taps Approve/Deny on the gate message (or replies
     APPROVE/DENY to it), then remove its buttons.
@@ -2580,6 +2602,7 @@ async def _wait_for_gate_keyword(
     try:
         return await _gate_wait_loop(
             config, sm, dispatcher, telegram_channel, gate_ids, gate_label, deadline_s,
+            deadline_at,
         )
     finally:
         # The buttons go once the wait ends, however it ends (an answer, the
@@ -2600,17 +2623,24 @@ async def _gate_wait_loop(
     gate_ids: tuple[int, ...],
     gate_label: str,
     deadline_s: float | None,
+    deadline_at: float | None = None,
 ) -> str | None:
     keywords = frozenset({"APPROVE", "DENY"})
     stale_ids = sm.stale_gate_ids(excluding=gate_ids)
-    end = asyncio.get_running_loop().time() + (deadline_s or 0.0)
+    # An absolute deadline (the frozen gate re-attached to a killed run's
+    # prompt, #5348) wins over a duration: it was fixed at the prompt's own
+    # expiry, so time spent in awaits before this loop eats the window
+    # instead of re-arming it from whenever the loop starts.
+    has_deadline = deadline_s is not None or deadline_at is not None
+    loop = asyncio.get_running_loop()
+    end = deadline_at if deadline_at is not None else loop.time() + (deadline_s or 0.0)
     consecutive_conflicts = 0
     waited_s = 0.0
     last_liveness_log = 0.0
 
     while True:
         # A deadline (the frozen gate) holds on every path, 409s included.
-        if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+        if has_deadline and loop.time() >= end:
             return None
         # 1. Self-cancel on genuine recovery (no fixed timeout — only health
         #    recovery ends the wait, per spec).
@@ -2659,7 +2689,7 @@ async def _gate_wait_loop(
 
         if kw in ("APPROVE", "DENY"):
             # A reply read after the deadline, from a poll begun before it.
-            if deadline_s is not None and asyncio.get_running_loop().time() >= end:
+            if has_deadline and loop.time() >= end:
                 return "__LATE__"
             return kw
 

@@ -1402,6 +1402,38 @@ async def test_a_frozen_prompt_whose_window_elapsed_is_retired_not_waited_on():
     assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
 
 
+async def test_a_frozen_prompt_expiring_during_reattach_is_not_waited_on():
+    """#5348: the remaining window is read BEFORE the re-attach sends, and a
+    slow Telegram call there must eat the window, not extend it: with the
+    expiry passing while the re-attached notice is being sent, the prompt is
+    retired (window closed) instead of waited on with a fresh deadline
+    computed after the sends — a late APPROVE to it must not restart."""
+    config = _armed()
+    sm = _waiting_sm(config, 0.1)
+    sm.state.frozen_gate_sent = True
+    sm.record_open_gate(
+        "frozen-lock gate", 42,
+        expires_at=(datetime.now(UTC) + timedelta(seconds=0.5)).isoformat(),
+    )
+    channel = _frozen_channel("APPROVE")
+    channel.send_gate = AsyncMock(return_value=7)
+    sent: list[str] = []
+    real_sleep = asyncio.sleep  # _tick patches asyncio.sleep; keep the real one
+
+    async def slow_send_text(text, *args, **kwargs):
+        sent.append(text)
+        await real_sleep(1.0)  # the window expires during this send
+        return 1
+
+    channel.send_text = AsyncMock(side_effect=slow_send_text)
+    dispatcher, _, _ = await _tick(config, sm, LockContainer(lock=(1,)), channel=channel)
+    channel.poll_for_keyword.assert_not_awaited()  # never waited on past expiry
+    channel.send_gate.assert_not_awaited()
+    channel.close_gate.assert_awaited_once_with(42)  # buttons off
+    assert any("window has closed" in t for t in sent)
+    assert sm.state.open_gates == {} and sm.state.waiting_on_update_lock is True
+
+
 async def test_a_frozen_prompt_that_cannot_be_persisted_is_closed_not_waited_on():
     """#5348: the checkpoint after sending the frozen prompt fails, so the
     prompt is closed and reported inactive instead of waited on (a kill
