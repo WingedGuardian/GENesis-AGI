@@ -433,7 +433,14 @@ def _load_effective(
     """
     base_raw = _yaml_load(_expand_env_vars(path.read_text()))
     local_path = _local_path_for(path)
-    if not local_path.is_file():
+    try:
+        if not local_path.is_file():
+            return _parse(base_raw, check_api_keys=check_api_keys), base_raw
+    except OSError as exc:
+        # Stat failure (e.g. permission denied on a symlinked overlay). Report
+        # through the existing refusal boundary and fall back to the base config,
+        # preserving the supported absent-file behaviour.
+        _report_overlay_rejected(local_path, exc, [_OVERLAY_REFUSED])
         return _parse(base_raw, check_api_keys=check_api_keys), base_raw
     local_raw: object = _UNREADABLE
     try:
