@@ -628,6 +628,126 @@ def _has_recursive_flag(verb: str, args: list[str]) -> bool:
     return False
 
 
+def _is_transcript_tree_grep(command: str) -> bool:
+    """Whether *command* is a recursive grep over a transcript tree.
+
+    Uses ``shell_parse`` to parse the command and only fires when a command
+    named ``grep``/``egrep``/``fgrep`` is actually recursive and has an operand
+    under a transcript tree (~/.claude/projects/, ~/.genesis/sessions/,
+    ~/.genesis/background-sessions/).  Heredoc bodies and quoted strings are
+    treated as data, not commands.
+
+    Returns True only when the parsed command is a recursive grep with a
+    transcript-tree operand.  Returns False for commands where the mention of
+    ``grep`` and a path appears inside a heredoc, ``python3 -c`` string, or
+    other quoted data.
+    """
+    from shell_parse import analyze_checked
+
+    segments, blind = analyze_checked(command)
+    if blind or not segments:
+        # Unparseable: conservatively allow (do not block)
+        return False
+
+    TRANSCRIPT_TREE_DIRS = frozenset({
+        ".claude/projects",
+        ".genesis/sessions",
+        ".genesis/background-sessions",
+    })
+
+    home = os.path.expanduser("~")
+
+    # Track the base directory as we walk segments (cd can change it)
+    base = home
+
+    for seg in segments:
+        argv = list(seg.argv or [])
+        if not argv:
+            continue
+        exe = seg.exe or argv[0]
+        verb = os.path.basename(exe)
+
+        if verb == "cd":
+            # Update base directory from cd segment
+            cd_args = argv[1:]
+            for a in cd_args:
+                if not a.startswith("-"):
+                    # Resolve ~ in the cd argument before joining with base
+                    expanded = os.path.expanduser(a)
+                    # Resolve relative to current base
+                    new_base = os.path.normpath(
+                        os.path.join(base, expanded)
+                    )
+                    base = new_base
+                    break
+            continue
+
+        if verb not in ("grep", "egrep", "fgrep"):
+            continue
+
+        args = argv[1:]
+        recursive = _has_recursive_flag(verb, args)
+        if not recursive:
+            continue
+
+        # Check positionals (operands) for transcript tree paths
+        positionals, patterns, pattern_files = _split_args(verb, args)
+
+        # Check positionals
+        for operand in positionals:
+            # Resolve operand relative to the accumulated base directory
+            abs_operand = os.path.normpath(
+                os.path.join(base, os.path.expanduser(os.path.expandvars(operand)))
+            )
+            # Check if the absolute operand is under a transcript tree dir
+            rel_operand = os.path.relpath(abs_operand, home) if abs_operand.startswith(home + os.sep) else None
+            if rel_operand:
+                # rel_operand like ".claude/projects/something"
+                for ttd in TRANSCRIPT_TREE_DIRS:
+                    if rel_operand.startswith(ttd + os.sep) or rel_operand == ttd:
+                        return True
+            else:
+                # Absolute path not under home - check directly
+                for ttd in TRANSCRIPT_TREE_DIRS:
+                    if abs_operand.startswith(os.sep + ttd + os.sep) or abs_operand == os.sep + ttd:
+                        return True
+
+        # Check pattern files (from -f/--file)
+        for pf in pattern_files:
+            abs_pf = os.path.normpath(
+                os.path.join(base, os.path.expanduser(os.path.expandvars(pf)))
+            )
+            rel_pf = os.path.relpath(abs_pf, home) if abs_pf.startswith(home + os.sep) else None
+            if rel_pf:
+                for ttd in TRANSCRIPT_TREE_DIRS:
+                    if rel_pf.startswith(ttd + os.sep) or rel_pf == ttd:
+                        return True
+            else:
+                for ttd in TRANSCRIPT_TREE_DIRS:
+                    if abs_pf.startswith(os.sep + ttd + os.sep) or abs_pf == os.sep + ttd:
+                        return True
+
+        # Check patterns for transcript tree paths (rare but possible)
+        for pattern in patterns:
+            if any(ttp in pattern for ttp in TRANSCRIPT_TREE_DIRS):
+                # Pattern contains a transcript tree dir name substring
+                # Verify by expanding and checking
+                abs_pattern = os.path.normpath(
+                    os.path.join(base, os.path.expanduser(os.path.expandvars(pattern)))
+                )
+                rel_p = os.path.relpath(abs_pattern, home) if abs_pattern.startswith(home + os.sep) else None
+                if rel_p:
+                    for ttd in TRANSCRIPT_TREE_DIRS:
+                        if rel_p.startswith(ttd + os.sep) or rel_p == ttd:
+                            return True
+                else:
+                    for ttd in TRANSCRIPT_TREE_DIRS:
+                        if abs_pattern.startswith(os.sep + ttd + os.sep) or abs_pattern == os.sep + ttd:
+                            return True
+
+    return False
+
+
 def _split_args(verb: str, args: list[str]) -> tuple[list[str], list[str], list[str]]:
     """(path operands, pattern values, pattern-file values) of one command.
 
