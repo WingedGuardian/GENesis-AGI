@@ -109,9 +109,10 @@ async def test_get_all_known_lone_superseded_row_leaves_file_unknown(db):
 
 @pytest.mark.asyncio
 async def test_superseded_row_at_retry_cap_is_not_handled_batch_content(db):
-    """Behaviour change: a parked row at the retry cap that gets superseded was
-    counted as 'handled' while supersession wrote 'failed', so its never-evaluated
-    items were dropped from later deltas. It is no longer handled."""
+    """Superseded rows are never handled, regardless of retry count: their
+snapshot was replaced before evaluation, and their content is excluded from
+handled batch content (error_message begins with
+``approval_invalidated:``, written by ``supersede_parked_rows``)."""
     await inbox_items.create(
         db,
         id="p1",
