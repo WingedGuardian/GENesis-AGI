@@ -165,7 +165,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
 # Re-pinned for #5028 (2026-12-12): the merge arm gains the `# cli-review=` stand-in
 # and imports trailing_sigil_value; the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "4f7404c6c1af4785b6dc365501490c376387c0d079414ce97ef99a668cb037b4"
+# Re-pinned for #5676 round 2: the evidence-file key lookup goes through a table that
+# refuses look-alike keys; the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "7ac00a78111aac9a75c238898672c2710f2059b3df17910bbce53ae73bb52161"
 
 
 def direct_publishing_allowance(request, guard):

@@ -192,16 +192,19 @@
 
    The file lives in the override evidence directory
    (`GENESIS_OVERRIDE_REVIEW_EVIDENCE_DIR`) as `<repo_slug>__<pr>__<head40>.txt`, the
-   repo slug being `owner_repo` (`local` on a merge with no `--repo`); the sigil's
-   value must equal that name. The gate opens it once without following a symlink
+   repo slug being `owner_repo` of the repo the merge targets (with no `--repo`, the
+   working directory's; `--check-pr` resolves it the same way); the sigil's value must
+   equal that name. The gate opens it once without following a symlink
    and checks: a regular file owned by the session's user, 200 to 65536 bytes,
    strict UTF-8, and each of these lines exactly once (a second line starting with
-   the same key counts). After NFKC normalization, dropping invisible format
-   characters and casefolding, the substring "verdict" may occur only once in the
+   the same key counts, and a line starting with a key spelled with non-ASCII
+   look-alike letters, such as `VERDİCT:`, is refused). After NFKD normalization, dropping invisible format
+   characters and combining marks, and casefolding, the substring "verdict" may occur only once in the
    whole file, on its line, so a second verdict is refused when bolded, bulleted,
-   numbered, plural, joined with an underscore, in full-width letters or split by
-   an invisible character. Look-alike letters from other scripts, and a contrary
-   conclusion that never says "verdict", are not caught:
+   numbered, plural, joined with an underscore, in full-width letters, with a dotted
+   or dotless i, or split by a format character such as a zero-width space.
+   Look-alike letters from other scripts, other filler characters inside the word,
+   and a contrary conclusion that never says "verdict", are not caught:
 
        Head: <40 lowercase hex, the live head>
        Reviewer: <[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}>

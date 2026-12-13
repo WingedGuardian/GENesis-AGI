@@ -509,7 +509,7 @@ def test_with_no_substitute_and_a_bad_file_both_failures_are_named(monkeypatch, 
 # ── --check-pr ──────────────────────────────────────────────────────────────
 
 
-def _report(monkeypatch, capsys) -> str:
+def _report(monkeypatch, capsys, repo: str | None = "o/r") -> str:
     monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
     monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "")
     monkeypatch.setenv("_TEST_GH_CODEX_COMMENTS", "")
@@ -530,7 +530,7 @@ def _report(monkeypatch, capsys) -> str:
         "_check_inline_review_findings",
         lambda n, repo=None, force=False, uncounted_out=None, head=None: (False, ""),
     )
-    _mod.check_pr_report("5", repo="o/r")
+    _mod.check_pr_report("5", repo=repo)
     out = capsys.readouterr().out
     return next(ln for ln in out.splitlines() if ln.startswith("codex-at-head"))
 
@@ -554,6 +554,55 @@ def test_check_pr_names_why_a_present_file_is_unusable(monkeypatch, capsys):
     row = _report(monkeypatch, capsys)
     assert row.startswith("codex-at-head  : BLOCK")
     assert row.endswith(" — cli review file not usable: the evidence file's Head is not the PR's head " + HEAD[:12])
+
+
+def test_check_pr_without_repo_finds_the_file_the_merge_names(monkeypatch, capsys):
+    """Round 2 (#5676, Codex): the documented `--check-pr <N>` has no `--repo`; it
+    must look up the name the merge arm requires, from the working directory's repo."""
+    monkeypatch.setenv("_TEST_GH_DERIVED_REPO", "o/r")
+    _write_evidence()
+    row = _report(monkeypatch, capsys, repo=None)
+    assert row.endswith(" — cli review file present for Kimi K3")
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["REVİEWER: Kimi", "ſcope: x", "VERDİCT: NOT MERGE-SAFE", "verdıct: x"],
+)
+def test_a_unicode_header_alias_is_refused_with_a_reason(header):
+    """Round 2 (#5676, Codex): Unicode IGNORECASE matched `REVİEWER:` and `ſcope:`
+    while no ASCII key lowered to them, so the canonical lookup raised StopIteration.
+    Refused, not ignored: ignored, a second `VERDİCT:` line (casefolds to no
+    "verdict") would pass the verdict count (the round-2 premise check)."""
+    _write_evidence(_report_text(extra=header))
+    evidence, why = _mod._cli_review_evidence("5", HEAD, repo="o/r")
+    assert evidence is None
+    assert "spelled with non-ASCII letters" in why
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["> VERDİCT: NOT MERGE-SAFE", "**VERDİCT: NOT MERGE-SAFE**", "x verdıct: NOT"],
+)
+def test_a_look_alike_verdict_mid_line_is_counted(line):
+    """Round 2 (#5676, the fix's adversarial pass): a dotted or dotless i that does
+    not start its line still counts as a second verdict mention."""
+    _write_evidence(_report_text(extra=line))
+    evidence, why = _mod._cli_review_evidence("5", HEAD, repo="o/r")
+    assert evidence is None and "mentions a verdict 2 times" in why
+
+
+def test_check_pr_says_when_the_repo_cannot_be_resolved(monkeypatch, capsys):
+    monkeypatch.setenv("_TEST_GH_DERIVED_REPO", "")
+    _write_evidence(name=f"local__5__{HEAD}.txt")
+    row = _report(monkeypatch, capsys, repo=None)
+    assert row.endswith(" — cli review file not checked: the working directory's repo could not be resolved")
+
+
+def test_a_plain_header_alias_in_ascii_case_is_still_a_key():
+    _write_evidence(_report_text(extra="reviewer: Someone Else"))
+    evidence, why = _mod._cli_review_evidence("5", HEAD, repo="o/r")
+    assert evidence is None and "has 2 'Reviewer:' lines" in why
 
 
 def test_a_commit_message_with_a_unicode_line_break_keeps_its_record(monkeypatch):

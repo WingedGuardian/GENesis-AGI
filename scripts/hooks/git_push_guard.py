@@ -8955,19 +8955,27 @@ _CLI_REVIEW_LINES = {
 #: Any line that starts like one of them counts toward "exactly once", so a
 # second, contrary line (`VERDICT: NOT MERGE-SAFE`) is caught, not skipped.
 _CLI_REVIEW_KEY_RE = re.compile(r"\s*(head|reviewer|scope|verdict)\s*:", re.IGNORECASE)
+#: Unicode IGNORECASE also matches look-alike keys (`REVİEWER:`, `ſcope:`, `VERDİCT:`)
+# that no ASCII name lowers to. Such a line is refused, never ignored: ignored, a
+# second `VERDİCT:` line would slip past the verdict count too (#5676 round 2).
+_CLI_REVIEW_CANON = {k.lower(): k for k in _CLI_REVIEW_LINES}
 #: The verdict is the one line whose duplicate matters, and a contrary one can be
 # spelled in more ways than any prefix list covers (`**Final verdict:**`, `1. VERDICT`,
-# `VERDICTS:`, `final_verdict:`, full-width letters, an invisible character inside
-# the word). So the text is normalized (NFKC, format characters dropped, casefolded)
-# and the bare substring "verdict" may occur once: on the required line. Look-alike
-# letters from other scripts, and a contrary conclusion that never says "verdict",
-# are not caught: the file is session-written, an anti-autopilot floor, not proof.
+# `VERDICTS:`, `final_verdict:`, full-width letters, a format character such as a
+# zero-width space inside the word). So the text is normalized (NFKD, format
+# characters and combining marks dropped, casefolded) and the bare substring
+# "verdict" may occur once: on the required line. Look-alike letters from other
+# scripts, other filler characters inside the word, and a contrary conclusion that
+# never says "verdict", are not caught: the file is session-written, an anti-autopilot floor, not proof.
 # A duplicate Head, Reviewer or Scope needs no such rule, because the counted one
 # must still name the live head.
 def _cli_review_verdict_mentions(text: str) -> int:
-    norm = unicodedata.normalize("NFKC", text)
-    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").casefold()
-    return norm.count("verdict")
+    # NFKD splits `İ` into `I` plus a combining dot; dropping marks (Mn) with the
+    # format characters and folding the dotless `ı` makes `VERDİCT` and `verdıct`
+    # count too, wherever they sit on a line (#5676 round 2).
+    norm = unicodedata.normalize("NFKD", text)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) not in ("Cf", "Mn"))
+    return norm.casefold().replace("ı", "i").count("verdict")
 
 
 def _cli_review_file_name(pr_num: str, head: str, repo: str | None) -> str:
@@ -9049,7 +9057,12 @@ def _cli_review_evidence(
         line = line.rstrip()
         key = _CLI_REVIEW_KEY_RE.match(line)
         if key:
-            canon = next(k for k in _CLI_REVIEW_LINES if k.lower() == key.group(1).lower())
+            canon = _CLI_REVIEW_CANON.get(key.group(1).lower())
+            if canon is None:
+                return None, (
+                    f"the evidence file has a header line {key.group(1)!a} spelled with "
+                    f"non-ASCII letters; write the required lines in plain ASCII"
+                )
             found[canon].append(line)
     values: dict[str, re.Match] = {}
     for key, pattern in _CLI_REVIEW_LINES.items():
@@ -9133,7 +9146,12 @@ def _cli_review_available_note(pr_num: str, repo: str | None = None) -> str:
     ``""`` when there is none, the reviewer when it is valid, and the first failing
     check when it is present but unusable, so "could not check" never reads as "no
     file". The same validator as the merge gate; the reviewer name it prints passed
-    the file's closed grammar, and every reason is composed by the gate."""
+    the file's closed grammar, and every reason is composed by the gate. Without
+    ``--repo`` the file is named for the working directory's repo, resolved once here,
+    as the merge arm derives it (#5676 round 2)."""
+    repo = repo or _derive_repo_from_cwd(os.getcwd())
+    if not repo:
+        return " — cli review file not checked: the working directory's repo could not be resolved"
     head = _pr_head_sha(pr_num, repo=repo)
     head = (head or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{40}", head):
