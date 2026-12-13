@@ -23,8 +23,9 @@ the same of the whole scan.)
 Usage: leak_history_allow.py <detect-secrets-results.json>
   Rewrites the results file in place without the allowlisted findings, and
   prints each one it drops. Exit 0 on success. Exit 3 when the list on
-  origin/main is malformed or origin/main cannot be read: an unreadable list is
-  never an empty one, so the caller fails closed.
+  origin/main is malformed or origin/main cannot be read, or when the results
+  file cannot be read, is not valid JSON, or does not have detect-secrets'
+  shape: an unreadable input is never an empty one, so the caller fails closed.
 """
 
 from __future__ import annotations
@@ -61,6 +62,10 @@ _HEX_PREFIX = re.compile(rf"[0-9a-f]{{{_COMMIT_PREFIX}}}")
 
 class AllowlistError(Exception):
     """The list exists but cannot be trusted; the caller fails closed."""
+
+
+class ResultsError(Exception):
+    """The results file exists but cannot be trusted; the caller fails closed."""
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:
@@ -131,6 +136,40 @@ def parse_allowlist(text: str) -> list[dict]:
 
 def _key(entry: dict) -> tuple[str, str, str, str]:
     return (entry["commit"], entry["path"], entry["type"], entry["sha1"])
+
+
+def read_results(path: str) -> dict:
+    """Load detect-secrets' results object, refusing anything it could not have written.
+
+    A missing file, invalid JSON, or a shape other than ``{"results": {<file>:
+    [<finding>, ...]}}`` with object findings is an operational input failure:
+    raising here keeps it distinct from a finding (the scan's exit 1) and from
+    successful filtering (exit 0), and the file is never rewritten.
+    """
+
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+        # json.loads keeps the LAST of a repeated key, so a duplicated "results"
+        # could hide findings behind an empty one; any repeat rejects the file.
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ResultsError(f"{path} repeats a key in one object")
+        return dict(pairs)
+
+    try:
+        with open(path, encoding="utf-8") as fh:
+            results = json.load(fh, object_pairs_hook=_no_duplicate_keys)
+    except OSError as exc:
+        raise ResultsError(f"cannot read {path}: {exc.strerror or exc}") from None
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ResultsError(f"{path} is not valid JSON: {exc}") from None
+    if not isinstance(results, dict) or not isinstance(results.get("results"), dict):
+        raise ResultsError(f'{path} must be an object with a "results" object')
+    for filename, findings in results["results"].items():
+        if not isinstance(filename, str) or not isinstance(findings, list):
+            raise ResultsError(f'{path}: "results" must map filenames to lists of findings')
+        if not all(isinstance(finding, dict) for finding in findings):
+            raise ResultsError(f"{path}: every finding under {filename!r} must be an object")
+    return results
 
 
 def _resolve_prefixes(results: dict) -> dict[str, str]:
@@ -205,10 +244,15 @@ def main(argv: list[str]) -> int:
     except AllowlistError as exc:
         print(f"::error::history allowlist: {exc}. Failing closed.")
         return 3
+    # Read and validate the results before the empty-list shortcut: a malformed
+    # results file is refused whether or not there is anything to drop.
+    try:
+        results = read_results(argv[1])
+    except ResultsError as exc:
+        print(f"::error::history results: {exc}. Failing closed.")
+        return 3
     if not entries:
         return 0
-    with open(argv[1], encoding="utf-8") as fh:
-        results = json.load(fh)
     prefix_to_commit = _resolve_prefixes(results)
     dropped = apply(results, entries, prefix_to_commit)
     with open(argv[1], "w", encoding="utf-8") as fh:
