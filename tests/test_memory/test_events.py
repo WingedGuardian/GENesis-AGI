@@ -359,6 +359,38 @@ class TestMemoryEventsCRUD:
         assert set(ids) == {"m1", "m2"}
 
     @pytest.mark.asyncio
+    async def test_filter_memory_ids_in_range_checks_given_ids(self, memory_db):
+        from genesis.db.crud import memory_events
+
+        await memory_events.insert(
+            memory_db, memory_id="in-edge", subject="user",
+            verb="deployed", event_date="2026-05-01",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="out", subject="user",
+            verb="merged", event_date="2026-06-03",
+        )
+        # One in-range event is enough, even with an out-of-range sibling.
+        await memory_events.insert(
+            memory_db, memory_id="mixed", subject="user",
+            verb="tested", event_date="2026-07-02",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="mixed", subject="user",
+            verb="tested", event_date="2026-05-02",
+        )
+
+        ids = await memory_events.filter_memory_ids_in_range(
+            memory_db,
+            ["in-edge", "out", "mixed", "in-edge", "no-event"],
+            "2026-05-01", "2026-05-03",
+        )
+        assert ids == {"in-edge", "mixed"}
+        assert await memory_events.filter_memory_ids_in_range(
+            memory_db, [], "2026-05-01", "2026-05-03",
+        ) == set()
+
+    @pytest.mark.asyncio
     async def test_empty_range_returns_empty(self, memory_db):
         from genesis.db.crud import memory_events
 

@@ -1627,24 +1627,84 @@ async def test_memory_recall_time_range_gates_to_in_window_results(db):
     mock_retriever.recall = AsyncMock(return_value=[off_window, in_window])
     mock_retriever._embeddings = MagicMock()
 
+    await memory_events.insert(
+        db, memory_id="in", subject="user", verb="seen",
+        event_date="2026-05-03",
+    )
+    await memory_events.insert(
+        db, memory_id="off", subject="user", verb="seen",
+        event_date="2026-06-01",
+    )
+
     old = (mod._store, mod._db, mod._retriever, mod._qdrant)
     try:
         mod._store = MagicMock()
         mod._db = db
         mod._retriever = mock_retriever
         mod._qdrant = MagicMock()
-        with patch.object(
-            memory_events,
-            "get_memory_ids_in_range",
-            new_callable=AsyncMock,
-            return_value=["in"],
-        ):
-            tools = await _get_tools()
-            results = await tools["memory_recall"].fn(
-                query="q", time_range="2026-05-01/2026-05-05",
-                source="both", limit=10, compact=True,
-            )
+        tools = await _get_tools()
+        results = await tools["memory_recall"].fn(
+            query="q", time_range="2026-05-01/2026-05-05",
+            source="both", limit=10, compact=True,
+        )
         assert [r["memory_id"] for r in results] == ["in"]
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
+async def test_memory_recall_time_range_gate_keeps_in_range_hit_beyond_boost_cap(db):
+    """#4047 / PR #5614 review: the gate must not reuse the capped boost pool.
+
+    With ``limit=2`` the boost pool holds only the 3*2=6 newest in-range
+    ids. A top-ranked hybrid hit on the oldest in-range date is therefore
+    absent from that pool, but it is still in range and must survive the
+    gate — membership is checked for the retrieved ids themselves.
+    """
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    # Seven in-range events: the capped pool (newest 6) excludes "old-in".
+    await memory_events.insert(
+        db, memory_id="old-in", subject="user", verb="seen",
+        event_date="2026-05-01",
+    )
+    for day in range(2, 8):
+        await memory_events.insert(
+            db, memory_id=f"newer-{day}", subject="user", verb="seen",
+            event_date=f"2026-05-0{day}",
+        )
+    await memory_events.insert(
+        db, memory_id="off", subject="user", verb="seen",
+        event_date="2026-06-01",
+    )
+
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = AsyncMock(
+        return_value=[_res("off", 0.9), _res("old-in", 0.8)]
+    )
+    mock_retriever._embeddings = MagicMock()
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        tools = await _get_tools()
+        results = await tools["memory_recall"].fn(
+            query="q", time_range="2026-05-01/2026-05-31",
+            source="both", limit=2, compact=True,
+        )
+        assert [r["memory_id"] for r in results] == ["old-in"]
     finally:
         mod._store, mod._db, mod._retriever, mod._qdrant = old
 

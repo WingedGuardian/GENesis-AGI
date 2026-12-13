@@ -175,10 +175,12 @@ async def memory_recall(
 
     # Explicit time_range: query event calendar and merge IDs into results
     event_boost_ids: set[str] = set()
+    time_range_bounds: tuple[str, str] | None = None
     if time_range:
         try:
             parts = time_range.split("/", 1)
             if len(parts) == 2:
+                time_range_bounds = (parts[0], parts[1])
                 from genesis.db.crud import memory_events
 
                 event_boost_ids = set(
@@ -313,8 +315,32 @@ async def memory_recall(
     # Hard-gate: when time_range is specified, filter results to only include
     # memories that fall within the range. This prevents off-window high-score
     # memories from outranking the correct in-window result (issue #4047).
-    if time_range and event_boost_ids:
-        results = [r for r in results if r.memory_id in event_boost_ids]
+    #
+    # Membership is checked for the retrieved ids themselves, NOT against
+    # ``event_boost_ids``: that set is the boost candidate pool capped at
+    # ``limit * 3`` (newest first), so using it as the exclusion list would
+    # discard a valid in-range hybrid hit whenever more than ``3 * limit``
+    # event-linked memories fall in the range (PR #5614 review).
+    if time_range_bounds and event_boost_ids:
+        try:
+            from genesis.db.crud import memory_events
+
+            in_range_ids = boosted_ids | await memory_events.filter_memory_ids_in_range(
+                memory_mod._db,
+                [r.memory_id for r in results],
+                time_range_bounds[0],
+                time_range_bounds[1],
+            )
+            results = [r for r in results if r.memory_id in in_range_ids]
+        except Exception:
+            # Degraded mode only: fall back to the capped pool rather than
+            # dropping the gate entirely, so an off-window hit cannot win
+            # just because the membership lookup failed.
+            logger.warning(
+                "time_range membership check failed; falling back to capped boost pool",
+                exc_info=True,
+            )
+            results = [r for r in results if r.memory_id in event_boost_ids]
 
     # KB noise control: when searching both collections, apply a score floor
     # to knowledge_base results to suppress low-relevance bulk intelligence.

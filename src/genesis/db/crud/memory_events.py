@@ -153,3 +153,34 @@ async def get_memory_ids_in_range(
         (start, end, limit),
     )
     return [row[0] for row in await cursor.fetchall()]
+
+
+async def filter_memory_ids_in_range(
+    db: aiosqlite.Connection,
+    memory_ids: list[str] | set[str],
+    start: str,
+    end: str,
+) -> set[str]:
+    """Return the subset of ``memory_ids`` with an event in ``[start, end]``.
+
+    Unlike :func:`get_memory_ids_in_range`, this is not a capped candidate
+    pool ordered by recency: it checks membership for exactly the ids the
+    caller already retrieved, so an in-range id is never dropped merely
+    because more than the pool limit of other in-range events exist.
+    """
+    unique_ids = list(dict.fromkeys(memory_ids))
+    if not unique_ids:
+        return set()
+    in_range: set[str] = set()
+    # Chunk IN lists: SQLite caps bound variables (999 on older builds, and
+    # runaway lists are wasteful anyway); retrieved result sets are small.
+    for offset in range(0, len(unique_ids), 500):
+        chunk = unique_ids[offset : offset + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        cursor = await db.execute(
+            "SELECT DISTINCT memory_id FROM memory_events "  # noqa: S608
+            f"WHERE event_date >= ? AND event_date <= ? AND memory_id IN ({placeholders})",
+            (start, end, *chunk),
+        )
+        in_range.update(row[0] for row in await cursor.fetchall())
+    return in_range
