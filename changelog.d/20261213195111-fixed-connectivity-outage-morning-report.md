@@ -1,0 +1,1 @@
+- Personal-device connectivity-outage observations no longer lead the morning report as urgent outages: `connectivity_outage` is an internal observation type excluded by the morning report, dashboard and outreach scheduler, with its own 3-day TTL so writes no longer log an unknown-type warning. Fixes #2325.
