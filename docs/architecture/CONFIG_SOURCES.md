@@ -284,9 +284,10 @@ names, so an overlay of a read-only file is editable (#2446).
   in `secrets.env` (the file `genesis.env.secrets_path()` resolves and systemd units load
   via `EnvironmentFile=`) or the unit environment; nothing in `src/` or `scripts/` loads
   a repo-root `.env`. Install-time entries
-  (`VENV_PATH`, `AZ_ROOT`) are read from the shell running `install.sh` / `bootstrap.sh`
-  while service templates are rendered, and neither script reads `secrets.env` first, so
-  export them before running the installer.
+  (`VENV_PATH`, `AZ_ROOT`) are read from the shell running the installer while service
+  templates are rendered, and neither script reads `secrets.env` first, so export them
+  before running it. `install.sh` honours both; `bootstrap.sh` always uses
+  `$GENESIS_ROOT/.venv` and honours only `AZ_ROOT`.
 - **Identity** — `src/genesis/identity/*.md`. Tracked prompts, plus gitignored per-install
   files: `USER.md` (user-edited, seeded from `USER.md.example`) and runtime-generated
   `USER_KNOWLEDGE.md` and `TRIAGE_CALIBRATION.md`. `IdentityLoader` caches each
