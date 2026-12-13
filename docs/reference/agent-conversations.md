@@ -50,6 +50,26 @@ on the next request; no new admission or disclosure is allowed. Accepted work is
 Genesis-owned and can be canceled explicitly; revocation does not replay it or
 introduce new per-tool leases. See restore/epoch cautions in the registry guide.
 
+### What a peer turn can reach
+
+The owner's enrolment of a same-owner peer (registration plus its grants) is
+the explicit approval that roots the background sessions that peer's messages
+start. Revoking the peer withdraws it on the next request.
+
+A peer turn runs as a managed session, and every managed session is denied
+these tools:
+`campaign_create`, `campaign_update`, `campaign_resume`, `campaign_trigger`,
+`task_control`, `experiment_run`, `evo_run`, `reflex_signal_resolve`,
+`cognitive_modification_rollback`, `pr_verification_close`, `ego_goal_create`,
+`ego_goal_update`, `ego_goal_progress`, `ego_focus_reset`, `skill_replay_run`,
+`zero_drop_ack` and `document_delete` (`_NO_PEER_TURN_CONTROL` in
+`cc/direct_session.py`). `ego_decision` is denied too, unless the peer holds
+`owner_relay`. A relaying peer can then record a ruling the owner made through
+it. Owner and ego dispatches keep all of these. These denies come on top of the
+profile's own list, which already removes Bash, `task_submit` and
+`direct_session_run` from every background session. A cross-owner peer's
+contained turn runs with no tools at all.
+
 ### Owner relay (optional, per peer)
 
 A same-owner agent that the owner talks to directly can relay the owner's own
