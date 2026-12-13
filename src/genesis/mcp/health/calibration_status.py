@@ -8,23 +8,29 @@ carry the escalation phrasing instead (design §3.4/§4.3; consumers must treat
 unknown calibration as "escalate to the user", not as a number).
 
 WS-2 P3 secondary falsifier: stated confidence share from ``ledger_predictions``.
-If fewer than 20% of rows in the four-week window carry ``provenance = 'stated'``,
-a standing observation is raised — advisory only, no behaviour change.
+If fewer than 20% of rows in the four-week window carry ``provenance = 'stated'``
+AND the ledger itself holds at least four weeks of data, a standing observation
+is raised — advisory only, no behaviour change.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
-from genesis.mcp.health import mcp
 from genesis.db.crud import observations as obs_crud
+from genesis.db.timeutil import canonical_iso
+from genesis.mcp.health import mcp
 
 logger = logging.getLogger(__name__)
 
 # Confidence-vs-reality gap on ok cells that flags a domain as miscalibrated.
 _GAP_FLOOR = 0.15
 _TOP_N = 5
+
+# WS-2 P3 secondary falsifier: stated-confidence share floor and its window.
+_STATED_SHARE_FLOOR = 0.2
+_STATED_WINDOW_DAYS = 28
 
 
 def _readable(cell: dict) -> str:
@@ -62,6 +68,33 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
 
     db = _service._db
     from genesis.db.crud import calibration_cells as cc_crud
+    from genesis.db.crud import ledger_predictions as lp_crud
+
+    now = datetime.now(UTC)
+
+    # ── WS-2 P3 secondary falsifier: stated confidence share ──────────────
+    # Computed BEFORE the cell check: the ledger summary is global (it does
+    # not depend on the domain or on resolved cells), so a domain with no
+    # cells must still report it and still raise the standing observation.
+    window = await lp_crud.stated_share_window(
+        db, window_days=_STATED_WINDOW_DAYS, now=now
+    )
+    total_pred = window["total"]
+    stated_pred = window["stated"]
+    stated_share = stated_pred / total_pred if total_pred else None
+    stated_fields = {
+        "stated_share": stated_share,
+        "stated_numerator": stated_pred,
+        "stated_denominator": total_pred,
+        "stated_window_days": _STATED_WINDOW_DAYS,
+        "stated_window_mature": window["mature"],
+    }
+    if (
+        stated_share is not None
+        and stated_share < _STATED_SHARE_FLOOR
+        and window["mature"]
+    ):
+        await _raise_stated_share_observation(db, now, total_pred, stated_pred, stated_share)
 
     cells = await cc_crud.list_cells(db, domain=domain or None)
     if not cells:
@@ -75,6 +108,7 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
                 "tool_call_outcomes — expected until predictions cross their "
                 "deadlines and get graded."
             ),
+            **stated_fields,
         }
 
     # Miscalibration ranking: ok cells only (thin/unknown are never ranked —
@@ -115,33 +149,12 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
     for c in cells:
         status_counts[c["status"]] += 1
 
-    # ── WS-2 P3 secondary falsifier: stated confidence share ───────────────────
-    from genesis.db.timeutil import canonical_iso
-
-    now = datetime.now(UTC)
-    four_weeks_ago = canonical_iso((now - timedelta(days=28)).isoformat())
-    cursor = await db.execute(
-        "SELECT "
-        "  COUNT(*) AS total, "
-        "  SUM(CASE WHEN provenance = 'stated' THEN 1 ELSE 0 END) AS stated "
-        "FROM ledger_predictions "
-        "WHERE created_at >= ?",
-        (four_weeks_ago,),
-    )
-    row = await cursor.fetchone()
-    total_pred = row[0] if row else 0
-    stated_pred = row[1] if row else 0
-    stated_share = stated_pred / total_pred if total_pred else None
-
     # Carry the raw numbers into the result surface
     result: dict = {
         "status": "ok",
         "cell_count": len(cells),
         "status_counts": status_counts,
-        "stated_share": stated_share,
-        "stated_numerator": stated_pred,
-        "stated_denominator": total_pred,
-        "stated_window_days": 28,
+        **stated_fields,
         "computed_at": cells[0]["computed_at"],
         "cells": cells,
         "cells_readable": [_readable(c) for c in cells],
@@ -154,25 +167,6 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
             "stated lane's shrunk estimates on ok cells only."
         ),
     }
-    if stated_share is not None and stated_share < 0.2 and total_pred > 0:
-        obs_id = f"stated_share_low_{total_pred}_{stated_pred}"
-        await obs_crud.create(
-            db,
-            id=obs_id,
-            source="calibration_status",
-            type="standing_falsifier",
-            content=(
-                f"Stated confidence share under 20% in four-week window: "
-                f"{stated_pred} of {total_pred} ledger_predictions rows "
-                f"provenance='stated' ({stated_share:.1%}) — "
-                f"cognition-originated confidence premise may have failed. "
-                f"Advisory only; no behaviour change."
-            ),
-            priority="medium",
-            created_at=canonical_iso(now.isoformat()),
-            category="calibration_status",
-        )
-
     if include_history:
         if not domain:
             result["history"] = []
@@ -180,6 +174,41 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
         else:
             result["history"] = await cc_crud.list_history(db, domain=domain)
     return result
+
+
+async def _raise_stated_share_observation(
+    db, now: datetime, total: int, stated: int, share: float
+) -> None:
+    """Raise the stated-share falsifier as an idempotent standing observation.
+
+    The id is derived from the counts, so a later status read with the same
+    evidence must UPDATE that row, not INSERT it again: ``observations.id`` is
+    a primary key and ``obs_crud.create`` is a plain INSERT, so the second
+    read would raise ``IntegrityError`` and lose the whole report. ``upsert``
+    is the idempotent form, and it never clears ``resolved``, so an advisory
+    the owner acknowledged is not re-raised for the same evidence.
+
+    Advisory only: a failed write is logged and must never break the read.
+    """
+    try:
+        await obs_crud.upsert(
+            db,
+            id=f"stated_share_low_{total}_{stated}",
+            source="calibration_status",
+            type="standing_falsifier",
+            content=(
+                f"Stated confidence share under {_STATED_SHARE_FLOOR:.0%} in "
+                f"{_STATED_WINDOW_DAYS}-day window: {stated} of {total} "
+                f"ledger_predictions rows provenance='stated' ({share:.1%}) — "
+                f"cognition-originated confidence premise may have failed. "
+                f"Advisory only; no behaviour change."
+            ),
+            priority="medium",
+            created_at=canonical_iso(now.isoformat()),
+            category="calibration_status",
+        )
+    except Exception:  # noqa: BLE001 — advisory write, never breaks the status read
+        logger.debug("stated-share observation write failed", exc_info=True)
 
 
 # Default evidence window — mirrors AutonomyManager._earnback_window_days

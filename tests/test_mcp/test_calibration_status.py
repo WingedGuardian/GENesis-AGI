@@ -184,6 +184,109 @@ async def test_tool_lane_cells_render_observed_base_rate(db):
     assert "base rate 90%" in line and "observed only" in line
 
 
+# ── WS-2 P3 secondary falsifier: stated confidence share ───────────────────
+#
+# The share is aged against the REAL clock (calibration_status injects no now=),
+# so ledger rows are stamped relative to real now via _ago(), never the frozen
+# NOW the cells use.
+
+
+async def _seed_prediction(db, pid, *, provenance="policy_prior", days_ago=0):
+    await db.execute(
+        "INSERT INTO ledger_predictions (id, created_at, action_class, subject_ref_type,"
+        " subject_ref_id, domain, metric, confidence, deadline_at, provenance, predictor)"
+        " VALUES (?, ?, 'outreach_send', 'outreach', ?, 'outreach.general',"
+        " 'reply_received', 0.5, ?, ?, 'test')",
+        (pid, _ago(days_ago), pid, _ago(-1), provenance),
+    )
+    await db.commit()
+
+
+async def _observation(db, obs_id):
+    cur = await db.execute("SELECT * FROM observations WHERE id = ?", (obs_id,))
+    return await cur.fetchone()
+
+
+@pytest.mark.asyncio
+async def test_stated_share_fields_reported(db):
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    await _seed_prediction(db, "p1", provenance="stated")
+    await _seed_prediction(db, "p2")
+    await _seed_prediction(db, "p3")
+    await _seed_prediction(db, "p4")
+    result = await _run(db)
+    assert result["stated_denominator"] == 4
+    assert result["stated_numerator"] == 1
+    assert result["stated_share"] == 0.25
+    assert result["stated_window_days"] == 28
+
+
+@pytest.mark.asyncio
+async def test_stated_numerator_is_zero_not_none_for_empty_window(db):
+    """SUM over an empty window is NULL in SQLite; the surface must report 0."""
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    result = await _run(db)
+    assert result["stated_denominator"] == 0
+    assert result["stated_numerator"] == 0
+    assert result["stated_share"] is None  # no denominator → no share, by design
+
+
+@pytest.mark.asyncio
+async def test_stated_share_fields_reported_without_cells(db):
+    """The ledger summary is global: a domain with no cells still reports it."""
+    await _seed_prediction(db, "p1")
+    result = await _run(db)
+    assert result["status"] == "no_data"
+    assert "No calibration cells" in result["message"]
+    assert result["stated_denominator"] == 1
+    assert result["stated_numerator"] == 0
+    assert result["stated_share"] == 0.0
+    assert result["stated_window_days"] == 28
+
+
+@pytest.mark.asyncio
+async def test_stated_share_observation_requires_four_weeks_of_data(db):
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    # A single prediction from today: 0% share, but the ledger is not four
+    # weeks old, so this is collection, not a tripped falsifier.
+    await _seed_prediction(db, "p1")
+    result = await _run(db)
+    assert result["stated_share"] == 0.0
+    assert result["stated_window_mature"] is False
+    assert await _observation(db, "stated_share_low_1_0") is None
+
+    # One row older than the window proves the ledger has four weeks of data.
+    # It does not count in the window itself, so the counts are unchanged.
+    await _seed_prediction(db, "p-old", days_ago=29)
+    result = await _run(db)
+    assert result["stated_window_mature"] is True
+    assert result["stated_denominator"] == 1
+    row = await _observation(db, "stated_share_low_1_0")
+    assert row is not None
+    assert row["resolved"] == 0
+    assert row["type"] == "standing_falsifier"
+
+
+@pytest.mark.asyncio
+async def test_stated_share_observation_is_idempotent_and_stays_resolved(db):
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    await _seed_prediction(db, "p-old", days_ago=29)
+    await _seed_prediction(db, "p1")
+    await _run(db)
+    # A second read with the same counts must not raise IntegrityError.
+    await _run(db)
+    cur = await db.execute(
+        "SELECT COUNT(*) FROM observations WHERE id = 'stated_share_low_1_0'"
+    )
+    assert (await cur.fetchone())[0] == 1
+    # An acknowledged advisory is not re-raised for the same evidence.
+    await db.execute("UPDATE observations SET resolved = 1 WHERE id = 'stated_share_low_1_0'")
+    await db.commit()
+    await _run(db)
+    row = await _observation(db, "stated_share_low_1_0")
+    assert row["resolved"] == 1
+
+
 # ── WS-2 P4: earn-back evidence stream ──────────────────────────────────────
 
 

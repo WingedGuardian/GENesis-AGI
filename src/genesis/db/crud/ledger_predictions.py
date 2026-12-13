@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import aiosqlite
 
@@ -204,6 +204,42 @@ async def resolver_share_counts(db: aiosqlite.Connection) -> dict[str, int]:
     )
     mechanical, llm_fallback, graded = await cursor.fetchone()
     return {"mechanical": mechanical, "llm_fallback": llm_fallback, "graded": graded}
+
+
+async def stated_share_window(
+    db: aiosqlite.Connection, *, window_days: int = 28, now: datetime | None = None
+) -> dict:
+    """Stated-confidence counts over a trailing window (WS-2 P3 secondary falsifier).
+
+    One statement returns the window counts AND the ledger's earliest row, so a
+    caller can tell a real four-week sample from a window that merely spans four
+    weeks on the calendar: the window filter alone cannot prove the ledger has
+    been collecting that long. ``mature`` is True once the earliest prediction
+    is at least ``window_days`` old (equivalently, the ledger's data spans the
+    whole window).
+
+    ``total``/``stated`` are COALESCEd because ``SUM`` over an empty window
+    returns NULL, not 0. The share itself stays the caller's business: it is
+    None when the denominator is zero.
+    """
+    now = now or datetime.now(UTC)
+    cutoff = canonical_iso((now - timedelta(days=window_days)).isoformat())
+    cursor = await db.execute(
+        "SELECT "
+        "  COALESCE(SUM(created_at >= ?), 0), "
+        "  COALESCE(SUM(created_at >= ? AND provenance = 'stated'), 0), "
+        "  MIN(created_at) "
+        "FROM ledger_predictions",
+        (cutoff, cutoff),
+    )
+    total, stated, oldest = await cursor.fetchone()
+    return {
+        "total": total,
+        "stated": stated,
+        "oldest": oldest,
+        "mature": oldest is not None and oldest <= cutoff,
+        "window_days": window_days,
+    }
 
 
 async def resolve(

@@ -211,3 +211,43 @@ async def test_resolve_validation(db):
         await lp.resolve(db, row["id"], status="resolved", outcome_value=2, resolver="mechanical")
     # row untouched by all rejected calls
     assert (await lp.get_by_id(db, row["id"]))["status"] == "open"
+
+
+# ── stated_share_window (WS-2 P3 secondary falsifier) ──────────────────────
+
+
+async def test_stated_share_window_empty_is_zero_not_null(db):
+    """SUM over an empty window is NULL in SQLite; the helper must return 0."""
+    window = await lp.stated_share_window(db, now=NOW)
+    assert window == {
+        "total": 0,
+        "stated": 0,
+        "oldest": None,
+        "mature": False,
+        "window_days": 28,
+    }
+
+
+async def test_stated_share_window_counts_only_the_window(db):
+    old = NOW - timedelta(days=30)
+    await _mk(
+        db,
+        subject_ref_id="old",
+        provenance="stated",
+        now=old,
+        deadline_at=(old + timedelta(hours=12)).isoformat(),
+    )
+    await _mk(db, subject_ref_id="recent-stated", provenance="stated", now=NOW - timedelta(days=1))
+    await _mk(db, subject_ref_id="recent-prior", provenance="policy_prior", now=NOW)
+    window = await lp.stated_share_window(db, now=NOW)
+    assert window["total"] == 2
+    assert window["stated"] == 1
+    assert window["mature"] is True  # the oldest row predates the window
+
+
+async def test_stated_share_window_immature_when_ledger_is_young(db):
+    await _mk(db, provenance="stated", now=NOW - timedelta(days=3))
+    window = await lp.stated_share_window(db, now=NOW)
+    assert window["total"] == 1
+    assert window["stated"] == 1
+    assert window["mature"] is False

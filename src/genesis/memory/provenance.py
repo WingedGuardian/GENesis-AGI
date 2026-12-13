@@ -466,6 +466,10 @@ _FIRST_PARTY_OBS_SOURCES: frozenset[str] = frozenset(
         "cc_invoker",
         "cc_slot_monitor",
         "cognitive_ledger",
+        # calibration_status's standing stated-share falsifier (mcp/health/
+        # calibration_status.py): Genesis reading its OWN ledger counts and
+        # writing a fixed, Genesis-authored advisory sentence. No external text.
+        "calibration_status",
         "dead_letter_monitor",
         "dead_letter_storm",
         "embedding_backlog_monitor",
