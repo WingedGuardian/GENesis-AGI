@@ -1013,10 +1013,15 @@ it** (owner ruling, 2026-10-19):
 Authorization never carries over from an earlier session, and a peer session's
 request, a PR comment or a remembered ruling is not authorization. A dispatched
 session has no owner in its conversation, so the closing-request form never
-applies to it. Nothing mechanical enforces that last rule: in the merge path the
-guard refuses a dispatched session only for `# substitute-review`, so every
-other sigil, and a plain merge that passes the gates, is held to it by this
-text alone. This
+applies to it. In the merge path the guard enforces part of that rule: with no
+owner present (a dispatched session that is not an owner-attended conversation,
+or a builder the slot door launched detached) it refuses every merge sigil that
+records the owner's yes: `# ci-override`, `# stale-review-override`,
+`# review-override`, `# scheduled-review-override`, `# substitute-review`,
+`# rework-override` and `# floor-accept`. Commit-time sigils (`# review-override`
+and `# depth-ack` on a commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
+this text alone, and so is a session an orchestrator launched with no marker.
+This
 is the most important property this session type has, and the one most worth
 protecting: a closing session that merges on its own initiative is worse than no
 closing session.
