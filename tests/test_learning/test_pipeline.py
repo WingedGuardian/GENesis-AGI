@@ -341,12 +341,9 @@ class TestOwnerCorrections:
 
         local = loader_mod._DEFAULT_DIR / "STEERING.local.md"
         before = local.read_bytes() if local.exists() else None
-        writes = MagicMock()
-        monkeypatch.setattr(loader_mod.IdentityLoader, "add_steering_rule", writes)
         monkeypatch.setattr("genesis.learning.pipeline.extract_procedure", AsyncMock())
         pipeline = self._build(db, outcome=OutcomeClass.APPROACH_FAILURE)
         await pipeline(FakeCCOutput(), "never do that again", channel)
-        writes.assert_not_called()
         assert (local.read_bytes() if local.exists() else None) == before
         cursor = await db.execute("SELECT raw_user_text FROM behavioral_corrections")
         rows = [r[0] for r in await cursor.fetchall()]

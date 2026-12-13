@@ -12,43 +12,46 @@ from genesis.perception.confidence import ConfidenceGatesConfig
 @pytest.fixture
 def owned_store(db, monkeypatch):
     monkeypatch.setattr(entity_resolution, "load_aliases", lambda: {"CC": "Claude Code", "équipe": "Team"})
-    normalize = Mock(wraps=entity_resolution.normalize_content)
-    monkeypatch.setattr(entity_resolution, "normalize_content", normalize)
+    legacy = Mock(wraps=entity_resolution.legacy_normalize_content)
+    monkeypatch.setattr(entity_resolution, "legacy_normalize_content", legacy)
     monkeypatch.setattr("genesis.perception.confidence.load_config", ConfidenceGatesConfig)
     embeddings = MagicMock()
     embeddings.embed = AsyncMock(side_effect=AssertionError("unexpected embedding"))
-    return MemoryStore(embedding_provider=embeddings, qdrant_client=MagicMock(), db=db), normalize
+    return MemoryStore(embedding_provider=embeddings, qdrant_client=MagicMock(), db=db), legacy
 
 
-@pytest.mark.parametrize("text,canonical", [("CC helps", "Claude Code helps"), ("cc helps", "Claude Code helps"), ("ÉQUIPE 東京", "Team 東京"), ("unchanged", "unchanged")])
-async def test_actual_store_normalizes_once_before_repeated_lookup(db, owned_store, text, canonical):
-    store, normalize = owned_store
+@pytest.mark.parametrize(
+    "text", ["CC helps", "cc helps", "ÉQUIPE 東京", "unchanged", "see src/genesis/cc/x.py and ~/.genesis/cc-tmp"]
+)
+async def test_actual_store_keeps_the_text_as_written(db, owned_store, text):
+    store, _ = owned_store
     first, created = await store.store_reporting_creation(text, "synthetic", force_fts5_only=True)
     assert created is True
     second, created = await store.store_reporting_creation(text, "synthetic", force_fts5_only=True)
     assert (second, created) == (first, False)
-    assert normalize.call_count == 2
     rows = await db.execute_fetchall("SELECT content FROM memory_fts")
-    assert [row[0] for row in rows] == [canonical]
+    assert [row[0] for row in rows] == [text]  # byte for byte: no alias rewrite
     assert await store.store(text, "synthetic", force_fts5_only=True) == first
     store._embeddings.embed.assert_not_awaited()
 
 
-async def test_normalized_match_precedes_legacy_raw_fallback(db, owned_store):
-    store, normalize = owned_store
+async def test_raw_match_precedes_the_legacy_normalised_form(db, owned_store):
+    store, legacy = owned_store
+    # a row stored by the old rule is still found
+    await memory.create(db, memory_id="legacy", content="Claude Code helps")
+    assert await store.store_reporting_creation("CC helps", "synthetic") == ("legacy", False)
+    # an exact row wins over it
     await memory.create(db, memory_id="raw", content="CC helps")
     assert await store.store_reporting_creation("CC helps", "synthetic") == ("raw", False)
-    await memory.create(db, memory_id="canonical", content="Claude Code helps")
-    assert await store.store_reporting_creation("CC helps", "synthetic") == ("canonical", False)
-    assert normalize.call_count == 2
+    assert legacy.call_count == 2
 
 
-async def test_failed_normalization_preserves_raw_dedup(db, owned_store):
-    store, normalize = owned_store
-    normalize.side_effect = RuntimeError("owned alias failure")
+async def test_failed_legacy_normalisation_preserves_raw_dedup(db, owned_store):
+    store, legacy = owned_store
+    legacy.side_effect = RuntimeError("owned alias failure")
     await memory.create(db, memory_id="raw", content="CC helps")
     assert await store.store_reporting_creation("CC helps", "synthetic") == ("raw", False)
-    normalize.assert_called_once_with("CC helps")
+    legacy.assert_called_once_with("CC helps")
 
 
 @pytest.mark.parametrize("scope", [None, "worker", ""])

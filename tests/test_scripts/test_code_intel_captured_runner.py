@@ -17,8 +17,8 @@ def test_runner_dispatches_entry_with_original_lock(tmp_path, monkeypatch, start
     if startup == "captured_deleted":
         for name in snapshot.buffers:
             (snapshot.root/name).unlink()
-    env = dict(os.environ, CODE_INTEL_RUNNER_IDLE_LOAD="999999",
-               CODE_INTEL_RUNNER_IDLE_IOWAIT="999999", CODE_INTEL_RUNNER_IDLE_CLAUDE_CPU="999999")
+    env = dict(os.environ, CODE_INTEL_FAKE_LOADAVG="0", CODE_INTEL_FAKE_IOWAIT="0",
+               CODE_INTEL_FAKE_CLAUDE_CPU="0")
     if startup == "captured_deleted":
         with snapshot.sealed() as fd:
             result = subprocess.run(snapshot.resume_command("shell", "runner"), stdin=fd, env=env,

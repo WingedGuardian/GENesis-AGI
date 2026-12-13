@@ -181,10 +181,12 @@ refuses to traverse. The agent's machine must resolve the configured host name
 (on a tailnet, enable the tailnet's DNS on that machine).
 
 Each `genesis_ask` runs a full Genesis background session on the owner's shared
-model limits, and at most two peer turns run at once. The client defaults to
-the read-only `observe` profile; pass `profile: "interact"` only when Genesis
-must act (send a message, file a report, browse), since `interact` runs on the
-largest model. Genesis starts each turn with no knowledge of the calling
+model limits, and at most two peer turns run at once. The client sends a
+`profile` only when the caller passes one, so Genesis's own default applies: a
+same-owner agent gets `interact` (it can act: send a message, file a report,
+browse; it runs on the largest model) when the autonomy level allows it, else
+`observe`; a cross-owner agent gets `observe`. Pass `profile: "observe"` to keep a
+question read-only. Genesis starts each turn with no knowledge of the calling
 session, so the caller writes a self-contained brief. A completed task whose reply looked like
 a credential comes back with `replyError: disclosure_refused` and no text; the
 client says so rather than returning an empty answer.
@@ -371,6 +373,17 @@ inReplyTo are refused before construction. The runner
 rechecks its existing breaker and ceiling before hooks or execution. Native
 profile/roster model selection still applies; interact currently pins Opus before
 normal roster handling, so a requested tier is not a guaranteed provider/model.
+
+An enrolled same-owner voice integration with `owner_relay=allow` may set the
+send request's top-level `metadata.voiceProvenance` to `"owner_live_voice"`.
+Send one nonblank text part of at most 4,096 UTF-8 bytes, containing the live
+utterance. A marked send from a peer without the grant returns 403. Exact
+message retries use the existing receipt while the grant remains active.
+Scheduled memory extraction records the accepted input as **owner via peer**
+with the enrolled peer's via tag and external-untrusted treatment. The label
+expresses the authenticated relay's speaker claim. A spoken ruling requires
+direct owner confirmation through an existing owner channel. Enable sender
+emission only after verifying the receiver on the deployed version.
 
 Managed turns now perform provider readiness selection before executing the
 task: a home-provider rate/quota refusal can select a configured roster backup.

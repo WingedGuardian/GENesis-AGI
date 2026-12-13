@@ -22,8 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def bound(queue, scope, evidence, tmp_path, monkeypatch):
-    def prepare(*, error=False, frozen_environment=False, path_fault=None, full_policy=False, variant=""):
-        _fake_worker(tmp_path, monkeypatch, error=error, variant=variant)
+    def prepare(*, error=False, frozen_environment=False, path_fault=None, full_policy=False, variant="",
+                index_policy=None):
+        _fake_worker(tmp_path, monkeypatch, error=error, variant=variant, index_policy=index_policy)
         managed = worker.load_managed()
         config = managed["runtime_config"](tmp_path / "settings")
         observation = tmp_path / "native-environment-observation.json"
