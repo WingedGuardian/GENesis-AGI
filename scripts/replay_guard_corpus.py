@@ -436,6 +436,36 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
         # permission repair; tightening the mode marks nothing complete.
         if _CACHE.exists():
             _harden(_CACHE)
+            # `_harden` warns on failure but cannot be the last word here:
+            # a cache owned by another user at 0644 makes `chmod` fail, and
+            # returning normally would leave that readable file in place
+            # while the run presents as a rebuild. Verify the ACTUAL mode;
+            # if it is still loose, remove the retained cache (regenerable
+            # by construction, unlike the transcripts it is derived from), and if
+            # even that fails, fail closed rather than finish normally.
+            try:
+                loose = bool(_CACHE.stat().st_mode & 0o077)
+            except FileNotFoundError:
+                loose = False
+            except OSError:
+                loose = True
+            if loose:
+                try:
+                    _CACHE.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"incomplete rebuild left {_CACHE} readable beyond 0600 "
+                        f"and it could not be removed ({exc}); refusing to "
+                        "finish as a normal rebuild with it in place"
+                    ) from exc
+                else:
+                    print(
+                        f"WARNING: removed {_CACHE}: it remained readable "
+                        "beyond 0600 after a failed tightening",
+                        file=sys.stderr,
+                    )
         return cmds
     _CACHE.parent.mkdir(parents=True, exist_ok=True)
     # Create it 0600 BEFORE writing, not after: the corpus is verbatim command
@@ -503,16 +533,26 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
     return cmds
 
 
-def _harden(path: Path) -> None:
-    """Tighten an existing cache written before the 0600 default."""
+def _harden(path: Path) -> bool:
+    """Tighten an existing cache written before the 0600 default.
+
+    Returns whether the path is now held to at most `0600` (or is gone).
+    Callers that retain the file past this point — the incomplete-rebuild
+    return in particular — must not treat a failed repair as success: the
+    cache holds verbatim commands, possibly secrets.
+    """
     try:
         if path.stat().st_mode & 0o077:
             path.chmod(0o600)
             print(f"tightened {path} to 0600 (it held real commands)", file=sys.stderr)
+        return True
+    except FileNotFoundError:
+        return True
     except OSError as exc:
         # NOT silent. Swallowing this means reading and replaying from a
         # world-readable file full of real commands while saying nothing.
         print(f"WARNING: could not tighten {path} ({exc})", file=sys.stderr)
+        return False
 
 
 def _cache_provenance() -> str | None:
@@ -2034,8 +2074,11 @@ def main() -> int:
                 f"-> {_CACHE}",
                 file=sys.stderr,
             )
-        else:
-            print(f"corpus rebuilt: {len(rows)} rows -> {_CACHE}", file=sys.stderr)
+            # Nonzero, like every other refusal in this function: with no
+            # previous cache this run published nothing, and a status-only
+            # caller must not read exit 0 as "the cache was rebuilt".
+            return 2
+        print(f"corpus rebuilt: {len(rows)} rows -> {_CACHE}", file=sys.stderr)
         return 0
     if not args.guard and not args.all:
         ap.error("pass --guard <name>, --all, --list, or --rebuild")

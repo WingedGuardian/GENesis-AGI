@@ -998,6 +998,29 @@ def test_rebuild_alone_is_a_reachable_path(rgc, monkeypatch, capsys, cache):
     assert "corpus rebuilt" in capsys.readouterr().err
 
 
+def test_rebuild_alone_with_an_incomplete_walk_exits_nonzero(rgc, monkeypatch, tmp_path, capsys):
+    """`--rebuild` alone must not report success when it published nothing.
+
+    With no previous cache, an incomplete walk leaves no cache at all, so a
+    status-only caller reading exit 0 was told a rebuild happened when none
+    did. Exit 2 matches this function's other refusals; a complete rebuild
+    still exits 0 (`test_rebuild_alone_is_a_reachable_path`).
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+    monkeypatch.setattr(sys, "argv", ["replay_guard_corpus.py", "--rebuild"])
+
+    assert rgc.main() == 2, "--rebuild alone reported success for an incomplete walk"
+
+    assert not cache_path.exists(), "an incomplete walk published a cache"
+    assert "corpus rebuild incomplete" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -1226,6 +1249,71 @@ def test_a_partial_rebuild_tightens_a_retained_legacy_cache(rgc, monkeypatch, tm
         f"{_mode(cache_path):04o}; it holds verbatim commands including secrets"
     )
     assert "tightened" in capsys.readouterr().err
+
+
+def test_a_partial_rebuild_that_cannot_tighten_removes_the_retained_cache(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """A failed tightening must not leave the retained cache readable.
+
+    The other-user spelling of the retained-cache case: `chmod` raises, so
+    `_harden` can only warn. Returning normally then would present as a
+    rebuild while a 0644 file of verbatim commands stays in place. The
+    cache is regenerable, so the incomplete branch removes it instead.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    cache_path.write_text('["echo stale", "/tmp"]\n')
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    def _denied(self, mode, **kw):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", _denied)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert getattr(rows, "incomplete", None) is True
+    assert not cache_path.exists(), (
+        "partial rebuild left a cache that could not be tightened to 0600 "
+        "in place, still readable beyond 0600"
+    )
+    err = capsys.readouterr().err
+    assert "could not tighten" in err and "removed" in err
+
+
+def test_a_partial_rebuild_raises_when_a_loose_cache_cannot_be_removed(rgc, monkeypatch, tmp_path):
+    """If the loose retained cache cannot be removed either, fail closed.
+
+    Removing is the repair for a failed tightening; when that also fails the
+    run must not finish as a normal rebuild with the readable file in place.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    cache_path.write_text('["echo stale", "/tmp"]\n')
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    def _denied_chmod(self, mode, **kw):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    def _denied_unlink(self, missing_ok=False):
+        raise PermissionError(errno.EACCES, "Operation not permitted", str(self))
+
+    monkeypatch.setattr(Path, "chmod", _denied_chmod)
+    monkeypatch.setattr(Path, "unlink", _denied_unlink)
+
+    with pytest.raises(RuntimeError, match="readable beyond 0600"):
+        rgc.load_corpus(rebuild=True)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
