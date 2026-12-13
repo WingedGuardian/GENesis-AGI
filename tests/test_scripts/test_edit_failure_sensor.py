@@ -120,7 +120,7 @@ def _tool_result(tid, is_error=_MISSING, text="String to replace not found in fi
         "type": "user",
         "isSidechain": sidechain,
         "sessionId": "s1",  # see _tool_use — camelCase is the transcript's own field
-        "timestamp": "2026-09-02T22:00:00+00:00",
+        "timestamp": "2026-12-01T22:00:00+00:00",  # within 90-day snippet retention window
         "message": {"content": [result]},
     }
     if failure:
@@ -379,7 +379,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": "2026-12-01T22:00:00+00:00",
             "message": {
                 "content": [
                     {"type": "tool_result", "tool_use_id": "toolu_soft", "content": text}
@@ -417,7 +417,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": "2026-12-01T22:00:00+00:00",
             "message": {
                 "content": [
                     {
@@ -443,7 +443,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-09-02T22:00:00+00:00",
+            "timestamp": "2026-12-01T22:00:00+00:00",
             "message": {
                 "content": [
                     {
