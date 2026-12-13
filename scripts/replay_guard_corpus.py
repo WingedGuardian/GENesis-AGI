@@ -420,7 +420,7 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
         # attached, because this is the branch that decides what later runs
         # will read as complete. Returning the rows keeps the current run
         # usable as a disclosed partial measurement; leaving any previous
-        # cache untouched keeps the last complete one intact.
+        # cache's CONTENTS untouched keeps the last complete one intact.
         print(
             f"WARNING: corpus build is incomplete "
             f"({_skip_summary(cmds.skipped_files, cmds.skipped_dirs)}) — "
@@ -428,6 +428,14 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
             "no cache is marked complete for this build",
             file=sys.stderr,
         )
+        # Harden any retained cache before returning. `--rebuild` skipped the
+        # load-path `_harden` above, and this return keeps the previous cache,
+        # so without this a legacy 0644 cache — verbatim commands, possibly
+        # secrets — stays world-readable merely because a transcript could
+        # not be opened. Preserving its contents must not bypass the existing
+        # permission repair; tightening the mode marks nothing complete.
+        if _CACHE.exists():
+            _harden(_CACHE)
         return cmds
     _CACHE.parent.mkdir(parents=True, exist_ok=True)
     # Create it 0600 BEFORE writing, not after: the corpus is verbatim command

@@ -1195,6 +1195,39 @@ def test_a_transcript_that_cannot_be_opened_counts_as_skipped(rgc, monkeypatch, 
     assert "1 unreadable file" in err and "incomplete" in err
 
 
+def test_a_partial_rebuild_tightens_a_retained_legacy_cache(rgc, monkeypatch, tmp_path, capsys):
+    """Retaining the old cache must not retain its world-readable mode.
+
+    `--rebuild` skips the load path where `_harden` runs, and the incomplete
+    return keeps the previous cache intact — contents included. A legacy
+    cache at 0644 holding verbatim commands (possibly secrets) must still be
+    tightened to 0600 on that return, without the partial rows being
+    published over it. The dangling symlink is the root-proof spelling of
+    the unreadable transcript that makes the walk incomplete.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    retained = '["echo stale", "/tmp"]\n'
+    cache_path.write_text(retained)
+    cache_path.chmod(0o644)
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "incomplete", None) is True
+    assert cache_path.read_text() == retained, "the partial walk overwrote the retained cache"
+    assert _mode(cache_path) == 0o600, (
+        "partial rebuild left the retained cache at "
+        f"{_mode(cache_path):04o}; it holds verbatim commands including secrets"
+    )
+    assert "tightened" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
 def test_an_unreadable_subdirectory_is_reported_and_not_published(
     rgc, monkeypatch, tmp_path, capsys
