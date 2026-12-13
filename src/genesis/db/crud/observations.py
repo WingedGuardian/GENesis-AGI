@@ -297,6 +297,9 @@ _TTL_BY_TYPE: dict[str, timedelta] = {
 }
 _TTL_PREFIX: list[tuple[str, timedelta]] = [
     ("triage_depth_", timedelta(days=30)),
+    # Original interactions persisted for the triage-calibration replay
+    # (7-day replay window); DB-only, never embedded/recalled.
+    ("triage_replay", timedelta(days=30)),
 ]
 
 

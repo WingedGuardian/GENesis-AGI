@@ -264,7 +264,9 @@ class TestObservationOriginStamping:
         )
         text = "resp\n## Learnings\n- one\n- two"
         await pipeline(FakeCCOutput(text=text), "q", "terminal")
-        assert self._origins(ow, "retrospective") == ["first_party"]
+        # The triage_replay record (calibration replay input) and the depth>=3
+        # observation both characterize the analyzed session: first_party.
+        assert self._origins(ow, "retrospective") == ["first_party", "first_party"]
         assert self._origins(ow, "cc_debrief") == ["first_party", "first_party"]
 
     @pytest.mark.asyncio
@@ -280,7 +282,10 @@ class TestObservationOriginStamping:
         )
         text = "resp\n## Learnings\n- one"
         await pipeline(FakeCCOutput(text=text), "q", "inbox")
-        assert self._origins(ow, "retrospective") == ["external_untrusted"]
+        assert self._origins(ow, "retrospective") == [
+            "external_untrusted",
+            "external_untrusted",
+        ]
         assert self._origins(ow, "cc_debrief") == ["external_untrusted"]
 
     @pytest.mark.asyncio

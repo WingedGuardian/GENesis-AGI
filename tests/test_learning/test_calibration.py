@@ -23,11 +23,23 @@ def _make_router(
     content: str, success: bool = True, provider_used: str | None = None
 ) -> MagicMock:
     router = MagicMock()
-    router.route_call = AsyncMock(
-        return_value=FakeRoutingResult(
+
+    async def _route(site: str, _messages: list, **_kwargs):
+        # The calibrator replays inputs through TriageClassifier
+        # (29_retrospective_triage) once an existing calibration is present;
+        # answer those with a parseable classification, not the calibration
+        # payload, or every replay measurement is a parse failure.
+        if site == "29_retrospective_triage" and success:
+            return FakeRoutingResult(
+                success=True,
+                content='{"depth": 1, "rationale": "r"}',
+                provider_used=provider_used,
+            )
+        return FakeRoutingResult(
             success=success, content=content, provider_used=provider_used
         )
-    )
+
+    router.route_call = AsyncMock(side_effect=_route)
     return router
 
 
@@ -639,3 +651,202 @@ class TestTriageCalibrationReplay:
         cal = TriageCalibrator(router=router, db=db, calibration_path=Path("/tmp/x.md"))
 
         assert await cal._replay_flip_rate("OLD-MARK", "NEW-MARK") is None
+
+
+class TestCalibrationStateLocation:
+    """Default calibration state must live outside the deployable source tree."""
+
+    def test_default_state_path_outside_source_tree(self) -> None:
+        from genesis.learning.triage.calibration import _DEFAULT_CALIBRATION_PATH
+
+        cal = TriageCalibrator(router=MagicMock(), db=MagicMock())
+
+        assert cal._state_path().name == "triage_calibration_state.json"
+        assert _DEFAULT_CALIBRATION_PATH.parent not in cal._state_path().parents
+
+    def test_explicit_calibration_path_keeps_adjacent_sidecar(
+        self, tmp_path: Path
+    ) -> None:
+        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
+        cal = TriageCalibrator(
+            router=MagicMock(), db=MagicMock(), calibration_path=cal_path
+        )
+
+        assert cal._state_path() == tmp_path / "TRIAGE_CALIBRATION.md.state.json"
+
+
+class TestCalibrationRoundTrip:
+    """Rendered examples must survive a render -> parse round-trip unchanged."""
+
+    def test_pipes_and_newlines_round_trip(self) -> None:
+        from datetime import UTC, datetime
+
+        from genesis.learning.triage.calibration import TriageCalibrator
+
+        examples = [
+            {"scenario": "choices 0 | 1 | 2\nsecond line", "depth": 4,
+             "rationale": "pipes | and \\ backslash\nand newline"},
+            {"scenario": "b", "depth": 1, "rationale": "simple"},
+            {"scenario": "c", "depth": 2, "rationale": "moderate"},
+            {"scenario": "d", "depth": 3, "rationale": "complex"},
+            {"scenario": "e", "depth": 0, "rationale": "trivial"},
+        ]
+        rules = CalibrationRules(
+            examples=examples,
+            rules=["rule"],
+            generated_at=datetime.now(UTC),
+            source_model="test",
+        )
+        cal = TriageCalibrator(
+            router=MagicMock(), db=MagicMock(), calibration_path=Path("/tmp/x.md")
+        )
+
+        parsed = cal._parse_calibration_examples(cal._render_calibration(rules))
+
+        assert parsed == examples
+
+
+class TestCalibrationBootstrapAndFailures:
+    """Labelled-baseline bootstrap, parse-failure exclusion, replay pagination."""
+
+    @pytest.mark.asyncio
+    async def test_first_labelled_run_scores_current_before_replacing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
+        cal_path.write_text(OLD_CALIBRATION)
+        router = _make_router(VALID_LLM_OUTPUT)
+        db = _make_db_with_observations([
+            {"content": "triage depth=2", "created_at": "2026-03-09T00:00:00"},
+        ])
+        event_bus = AsyncMock()
+        cal = TriageCalibrator(
+            router=router, db=db, calibration_path=cal_path, event_bus=event_bus,
+        )
+        scored_texts: list[str] = []
+
+        async def _flip(_old: str, _new: str) -> float:
+            return 0.0
+
+        async def _cases() -> list[tuple[str, int]]:
+            return [("some input", 2)]
+
+        async def _score(text: str, _cases_arg: list[tuple[str, int]]) -> float:
+            scored_texts.append(text)
+            # The CURRENT calibration is perfect; the candidate scores 0.
+            return 1.0 if text == OLD_CALIBRATION else 0.0
+
+        monkeypatch.setattr(cal, "_replay_flip_rate", _flip)
+        monkeypatch.setattr(cal, "_query_labelled_cases", _cases)
+        monkeypatch.setattr(cal, "_score_labelled_cases", _score)
+
+        result = await cal.run_daily_calibration()
+
+        assert result is None
+        assert cal_path.read_text() == OLD_CALIBRATION
+        assert OLD_CALIBRATION in scored_texts
+        kwargs = event_bus.emit.call_args.kwargs
+        assert kwargs["event_type"] == "calibration.rejected"
+        assert kwargs["best_score"] == 1.0
+        assert cal._best_score() == 1.0
+
+    @pytest.mark.asyncio
+    async def test_parse_failures_excluded_from_replay(self) -> None:
+        async def _route_call(site: str, _messages: list[dict]):
+            if site == "29_retrospective_triage":
+                return FakeRoutingResult(content="not json at all")
+            return FakeRoutingResult(content=NEW_MARKED_OUTPUT)
+
+        router = MagicMock()
+        router.route_call = _route_call
+        db = _make_db_with_observations([
+            {"content": "first input", "created_at": "2026-03-09T00:00:00"},
+        ])
+        cal = TriageCalibrator(router=router, db=db, calibration_path=Path("/tmp/x.md"))
+
+        # Both calibrations "answer" QUICK_NOTE via the parse fallback: that
+        # is no comparable measurement, not a stable 0.0 flip rate.
+        assert await cal._replay_flip_rate("OLD-MARK", "NEW-MARK") is None
+
+    @pytest.mark.asyncio
+    async def test_parse_failures_excluded_from_labelled_scoring(self) -> None:
+        responses = iter([
+            '{"depth": 2, "rationale": "ok"}',
+            "not json",
+        ])
+
+        async def _route_call(_site: str, _messages: list[dict]):
+            return FakeRoutingResult(content=next(responses))
+
+        router = MagicMock()
+        router.route_call = _route_call
+        cal = TriageCalibrator(router=router, db=MagicMock(), calibration_path=Path("/tmp/x.md"))
+
+        # The parse failure must not be scored (it would wrongly count the
+        # depth-1 fallback as correct); only the valid case is scored.
+        assert await cal._score_labelled_cases("X", [("a", 2), ("b", 1)]) == 1.0
+
+    @pytest.mark.asyncio
+    async def test_all_parse_failures_score_none_not_perfect(self) -> None:
+        async def _route_call(_site: str, _messages: list[dict]):
+            return FakeRoutingResult(content="not json")
+
+        router = MagicMock()
+        router.route_call = _route_call
+        cal = TriageCalibrator(router=router, db=MagicMock(), calibration_path=Path("/tmp/x.md"))
+
+        assert await cal._score_labelled_cases("X", [("a", 1), ("b", 1)]) is None
+
+    @pytest.mark.asyncio
+    async def test_labelled_limit_applies_after_filtering(self) -> None:
+        import json
+
+        def _cursor(rows: list[tuple[str]]):
+            cursor = AsyncMock()
+            cursor.fetchall = AsyncMock(return_value=rows)
+            return cursor
+
+        unlabelled = [(json.dumps({"cycle_id": "c1"}),)] * 50
+        valid = [(json.dumps({"triage_input": "corrected", "expected_depth": 2}),)]
+        db = AsyncMock()
+        db.execute = AsyncMock(side_effect=[_cursor(unlabelled), _cursor(valid)])
+        cal = TriageCalibrator(router=MagicMock(), db=db, calibration_path=Path("/tmp/x.md"))
+
+        # A full first page of unlabelled metadata rows must not crowd the
+        # valid correction out of the labelled budget.
+        assert await cal._query_labelled_cases() == [("corrected", 2)]
+
+    @pytest.mark.asyncio
+    async def test_replay_uses_original_interaction_not_rationale(self) -> None:
+        import json
+
+        prompts: list[str] = []
+
+        async def _route_call(site: str, messages: list[dict]):
+            if site == "30_triage_calibration":
+                return FakeRoutingResult(content=NEW_MARKED_OUTPUT)
+            prompt = messages[0]["content"]
+            prompts.append(prompt)
+            depth = 1 if "OLD-MARK" in prompt else 3
+            return FakeRoutingResult(content=f'{{"depth": {depth}, "rationale": "r"}}')
+
+        router = MagicMock()
+        router.route_call = _route_call
+        original = json.dumps({
+            "session_id": "s1",
+            "channel": "terminal",
+            "user_text": "ORIGINAL-USER-TEXT",
+            "response_text": "ORIGINAL-RESPONSE-TEXT",
+            "tool_calls": ["Bash"],
+        })
+        db = _make_db_with_observations([
+            {"content": original, "created_at": "2026-03-09T00:00:00"},
+        ])
+        cal = TriageCalibrator(router=router, db=db, calibration_path=Path("/tmp/x.md"))
+
+        flip_rate = await cal._replay_flip_rate("OLD-MARK", "NEW-MARK")
+
+        assert flip_rate == 1.0
+        assert prompts
+        assert all("ORIGINAL-USER-TEXT" in prompt for prompt in prompts)
+        assert all("ORIGINAL-RESPONSE-TEXT" in prompt for prompt in prompts)

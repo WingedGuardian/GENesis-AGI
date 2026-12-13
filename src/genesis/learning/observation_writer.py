@@ -21,6 +21,7 @@ _SKIP_EMBED_TYPES: frozenset[str] = frozenset({
     "build_state",           # snapshot metadata, never retrieved
     "project_context",       # snapshot metadata, never retrieved
     "version_current",       # written via raw SQL in cc_version.py; listed for completeness
+    "triage_replay",         # DB-only replay input for triage calibration; never recalled
 })
 
 # Map ObservationWriter `source` values to a subsystem tag. Subsystem-only:

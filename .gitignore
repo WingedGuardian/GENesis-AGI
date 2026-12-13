@@ -59,6 +59,9 @@ scripts/cc_cli_output/
 config/.generated/
 # Auto-generated identity files (runtime-regenerated, seeds in .example)
 src/genesis/identity/TRIAGE_CALIBRATION.md
+# Legacy calibration sidecar (state now lives in ~/.genesis/); ignored so a
+# pre-move install's leftover file cannot block the deploy/restart guard.
+src/genesis/identity/TRIAGE_CALIBRATION.md.state.json
 src/genesis/identity/USER_KNOWLEDGE.md
 src/genesis/identity/EGO_NOTEPAD.md
 # User-edited identity profile (per-install, seeded from USER.md.example) — never public

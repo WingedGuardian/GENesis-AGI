@@ -3,8 +3,10 @@
 A regeneration is never applied blind: each candidate is measured before it can
 replace the current file.
 
-- Label-free check: the last week of triage inputs is replayed through the old
-  and the new calibration and the depth-flip rate is logged.
+- Label-free check: the last week of original interactions (persisted by the
+  pipeline as ``triage_replay`` observations for every classified depth) is
+  replayed through the old and the new calibration and the depth-flip rate is
+  logged.
 - Labelled check: user corrections / outcome rows that carry an expected depth
   score the candidate; it is accepted only within a noise band of best-so-far.
 - Change cap: at most a few examples may change per run, so one bad generation
@@ -24,7 +26,7 @@ from pathlib import Path
 
 from genesis.learning.cognitive_ledger import record_file_modification
 from genesis.learning.events import LEARNING_EVENTS
-from genesis.learning.triage.classifier import TriageClassifier
+from genesis.learning.triage.classifier import PARSE_FAILURE_RATIONALE, TriageClassifier
 from genesis.learning.types import CalibrationRules, InteractionSummary
 from genesis.observability.types import Severity, Subsystem
 from genesis.util.atomic import atomic_write_text
@@ -32,6 +34,12 @@ from genesis.util.atomic import atomic_write_text
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CALIBRATION_PATH = Path(__file__).resolve().parents[2] / "identity" / "TRIAGE_CALIBRATION.md"
+
+# Calibration state (best labelled score, last decision) lives OUTSIDE the
+# deployable source tree, like the circuit-breaker / sentinel state files:
+# an untracked ``*.state.json`` under ``src/`` would trip the deploy/restart
+# guard ("Nothing was deployed") and block every later code-only deploy.
+_DEFAULT_STATE_PATH = Path.home() / ".genesis" / "triage_calibration_state.json"
 
 _CALIBRATION_PROMPT = """\
 You are reviewing recent triage classification decisions to improve calibration.
@@ -111,9 +119,19 @@ _MIN_NOISE_BAND = 0.10
 # moves more than a quarter of last week's decisions is rejected.
 _MAX_FLIP_RATE_WITHOUT_LABELS = 0.25
 
-# The classifier's own failure rationale. A router failure returns the fallback
-# depth for both calibrations, which must not be counted as "no flip".
+# The classifier's own failure rationales. A router failure — and likewise a
+# successful router call whose content failed to parse into a valid depth —
+# returns the fallback depth for both calibrations, which must not be counted
+# as "no flip" (replay) or as a correct QUICK_NOTE (labelled scoring).
 _ROUTER_FAILURE_RATIONALE = "router call failed"
+_CLASSIFIER_FAILURE_RATIONALES = frozenset(
+    {_ROUTER_FAILURE_RATIONALE, PARSE_FAILURE_RATIONALE}
+)
+
+# Observation type the pipeline persists for every classified interaction so
+# the label-free replay measures the original interactions, not the
+# classifier's own explanations (written only for depth >= FULL_ANALYSIS).
+_REPLAY_OBSERVATION_TYPE = "triage_replay"
 
 
 class TriageCalibrator:
@@ -126,12 +144,23 @@ class TriageCalibrator:
         memory_store=None,
         calibration_path: Path | None = None,
         event_bus=None,
+        state_path: Path | None = None,
     ):
         self._router = router
         self._db = db
         self._memory_store = memory_store
         self._calibration_path = calibration_path or _DEFAULT_CALIBRATION_PATH
         self._event_bus = event_bus
+        # State location: an explicit state_path wins; the default calibration
+        # (inside the deployable tree) keeps its state outside that tree; an
+        # explicitly supplied calibration path keeps the historical adjacent
+        # sidecar, so callers/tests that own the location keep owning it.
+        if state_path is not None:
+            self._resolved_state_path = state_path
+        elif calibration_path is None:
+            self._resolved_state_path = _DEFAULT_STATE_PATH
+        else:
+            self._resolved_state_path = self._adjacent_sidecar_path()
 
     async def run_daily_calibration(self) -> CalibrationRules | None:
         """Run daily calibration cycle. Returns CalibrationRules or None on failure.
@@ -239,6 +268,20 @@ class TriageCalibrator:
             else None
         )
         best_score = self._best_score()
+        if best_score is None and labelled_cases and current_calibration.strip():
+            # First labelled run against an existing calibration: the sidecar
+            # has no best score yet, so score the CURRENT file on these labels
+            # to establish the baseline. Accepting any scored candidate here
+            # would let a complete regression replace a perfect calibration
+            # while "initializing" the baseline.
+            best_score = await self._score_labelled_cases(
+                current_calibration, labelled_cases
+            )
+            logger.info(
+                "Triage calibration: bootstrapped labelled baseline from current "
+                "calibration: %s",
+                "n/a" if best_score is None else f"{best_score:.2f}",
+            )
         accept, reason = self._decide(
             flip_rate=flip_rate,
             new_score=new_score,
@@ -263,6 +306,7 @@ class TriageCalibrator:
                 flip_rate=flip_rate,
                 new_score=new_score,
                 n_labelled=len(labelled_cases),
+                baseline_score=best_score,
             )
             if self._event_bus:
                 await self._event_bus.emit(
@@ -287,6 +331,7 @@ class TriageCalibrator:
             flip_rate=flip_rate,
             new_score=new_score,
             n_labelled=len(labelled_cases),
+            baseline_score=best_score,
         )
 
         if self._event_bus:
@@ -322,13 +367,11 @@ class TriageCalibrator:
         classifier = TriageClassifier(self._router)
         flips = 0
         compared = 0
-        for index, text in enumerate(inputs):
-            summary = self._replay_summary(index, text)
+        for summary in inputs:
             old_result = await classifier.classify(summary, calibration_text=old_text)
             new_result = await classifier.classify(summary, calibration_text=new_text)
-            if (
-                old_result.rationale == _ROUTER_FAILURE_RATIONALE
-                or new_result.rationale == _ROUTER_FAILURE_RATIONALE
+            if self._is_classifier_failure(old_result) or self._is_classifier_failure(
+                new_result
             ):
                 continue
             compared += 1
@@ -356,7 +399,7 @@ class TriageCalibrator:
         for index, (text, expected) in enumerate(cases):
             summary = self._replay_summary(index, text)
             result = await classifier.classify(summary, calibration_text=calibration_text)
-            if result.rationale == _ROUTER_FAILURE_RATIONALE:
+            if self._is_classifier_failure(result):
                 continue
             scored += 1
             correct += int(result.depth == expected)
@@ -377,8 +420,14 @@ class TriageCalibrator:
         if first_write:
             return True, "first calibration write"
         if new_score is not None:
+            if best_score is None:
+                # No stored best and the current file could not be scored
+                # (e.g. every baseline classification failed): there is no
+                # baseline to be "within band" of, so fail closed and keep
+                # the current calibration.
+                return False, "no labelled baseline for current calibration"
             band = self._noise_band(new_score, n_labelled)
-            if best_score is not None and new_score < best_score - band:
+            if new_score < best_score - band:
                 return (
                     False,
                     f"labelled score {new_score:.2f} below best {best_score:.2f} "
@@ -394,6 +443,17 @@ class TriageCalibrator:
                 )
             return True, f"flip rate {flip_rate:.2f} with no labelled cases"
         return False, "no measurements available"
+
+    @staticmethod
+    def _is_classifier_failure(result) -> bool:
+        """True when the classifier never produced a real classification.
+
+        Covers both failure rationales: the router call failed outright, and
+        the router answered with content that did not parse into a valid
+        depth (the QUICK_NOTE parse-failure fallback). Either way the depth
+        is the fallback, not a measurement.
+        """
+        return result.rationale in _CLASSIFIER_FAILURE_RATIONALES
 
     @staticmethod
     def _noise_band(score: float, n_cases: int) -> float:
@@ -476,12 +536,73 @@ class TriageCalibrator:
         return merged
 
     @staticmethod
+    def _escape_cell(text) -> str:
+        """Escape a table cell so pipes/newlines in content survive the round-trip.
+
+        Backslash is escaped first, then the cell delimiter and line breaks;
+        ``_split_table_row`` reverses exactly these sequences. A newline left
+        raw would end the row (and the reader's table scan), and a raw pipe
+        would shift the depth cell.
+        """
+        return (
+            str(text)
+            .replace("\\", "\\\\")
+            .replace("|", "\\|")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
+
+    @staticmethod
+    def _split_table_row(line: str) -> list[str]:
+        """Split one rendered table row on UNESCAPED pipes and unescape each cell.
+
+        Only the writer's own escape sequences (``\\\\``, ``\\|``, ``\\n``,
+        ``\\r``) are decoded; any other backslash sequence is kept verbatim so
+        legacy rows whose content contains literal backslashes (file paths)
+        still read back unchanged under the legacy fallback in
+        ``_parse_calibration_examples``.
+        """
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|"):
+            stripped = stripped[:-1]
+        cells: list[str] = []
+        current: list[str] = []
+        index = 0
+        while index < len(stripped):
+            char = stripped[index]
+            if char == "\\" and index + 1 < len(stripped):
+                nxt = stripped[index + 1]
+                if nxt == "n":
+                    current.append("\n")
+                elif nxt == "r":
+                    current.append("\r")
+                elif nxt in ("|", "\\"):
+                    current.append(nxt)
+                else:
+                    current.append(char)
+                    current.append(nxt)
+                index += 2
+                continue
+            if char == "|":
+                cells.append("".join(current).strip())
+                current = []
+            else:
+                current.append(char)
+            index += 1
+        cells.append("".join(current).strip())
+        return cells
+
+    @staticmethod
     def _parse_calibration_examples(text: str) -> list[dict]:
         """Read the few-shot table back out of a rendered calibration file.
 
-        The writer emits ``| # | Scenario | Depth | Rationale |`` rows. The depth
-        cell is located by value rather than position so a scenario or rationale
-        containing a pipe does not shift the parse.
+        The writer emits ``| # | Scenario | Depth | Rationale |`` rows with
+        cell content escaped (``_escape_cell``), so rows written by the current
+        writer always have exactly four cells and the depth cell is selected
+        by POSITION. Rows from files rendered before escaping (more than four
+        cells, pipes left raw) fall back to locating the depth cell by value.
         """
         examples: list[dict] = []
         in_table = False
@@ -494,8 +615,17 @@ class TriageCalibrator:
                 continue
             if not stripped.startswith("|"):
                 break
-            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            cells = TriageCalibrator._split_table_row(stripped)
             if len(cells) < 3 or not cells[0].isdigit():
+                continue
+            if len(cells) == 4:
+                if not cells[2].isdigit() or int(cells[2]) not in _REQUIRED_DEPTHS:
+                    continue
+                examples.append({
+                    "scenario": cells[1],
+                    "depth": int(cells[2]),
+                    "rationale": cells[3],
+                })
                 continue
             depth_index = next(
                 (i for i in range(1, len(cells)) if cells[i].isdigit() and int(cells[i]) in _REQUIRED_DEPTHS),
@@ -512,15 +642,28 @@ class TriageCalibrator:
 
     # ── persistence ──────────────────────────────────────────────────────────
 
-    def _state_path(self) -> Path:
+    def _adjacent_sidecar_path(self) -> Path:
         return self._calibration_path.with_name(self._calibration_path.name + ".state.json")
 
+    def _state_path(self) -> Path:
+        return self._resolved_state_path
+
     def _load_state(self) -> dict:
-        try:
-            state = json.loads(self._state_path().read_text())
-        except (OSError, ValueError):
-            return {}
-        return state if isinstance(state, dict) else {}
+        # The resolved path wins; the adjacent sidecar is only a migration
+        # fallback for state written by versions that stored it next to the
+        # calibration file inside the deployable tree.
+        candidates = [self._resolved_state_path]
+        legacy = self._adjacent_sidecar_path()
+        if legacy != self._resolved_state_path:
+            candidates.append(legacy)
+        for candidate in candidates:
+            try:
+                state = json.loads(candidate.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(state, dict):
+                return state
+        return {}
 
     def _save_state(self, state: dict) -> None:
         path = self._state_path()
@@ -546,6 +689,7 @@ class TriageCalibrator:
         flip_rate: float | None,
         new_score: float | None,
         n_labelled: int,
+        baseline_score: float | None = None,
     ) -> None:
         state = self._load_state()
         state.update({
@@ -556,13 +700,22 @@ class TriageCalibrator:
             "last_labelled_score": new_score,
             "last_labelled_cases": n_labelled,
         })
-        best = state.get("best_score")
-        if accept and new_score is not None and (
-            not isinstance(best, (int, float))
-            or isinstance(best, bool)
-            or new_score > best
+        # The best score must describe a file that was actually on disk: on
+        # accept it is the max of the stored best, this run's freshly scored
+        # baseline for the pre-existing file (which may not be stored yet),
+        # and the accepted candidate's score.
+        stored = state.get("best_score")
+        candidates = [
+            float(value)
+            for value in (stored, baseline_score)
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        ]
+        if accept and new_score is not None:
+            state["best_score"] = max([*candidates, new_score])
+        elif candidates and baseline_score is not None and not (
+            isinstance(stored, (int, float)) and not isinstance(stored, bool)
         ):
-            state["best_score"] = new_score
+            state["best_score"] = max(candidates)
         self._save_state(state)
 
     # ── queries ──────────────────────────────────────────────────────────────
@@ -572,29 +725,77 @@ class TriageCalibrator:
         cursor = await self._db.execute(
             "SELECT content, created_at FROM observations "
             "WHERE source = 'retrospective' AND type LIKE '%triage%' "
+            "AND type != ? "
             "AND created_at >= datetime('now', '-24 hours') "
-            "ORDER BY created_at DESC LIMIT 50"
+            "ORDER BY created_at DESC LIMIT 50",
+            (_REPLAY_OBSERVATION_TYPE,),
         )
         rows = await cursor.fetchall()
         return [{"content": row[0], "created_at": row[1]} for row in rows]
 
-    async def _query_replay_inputs(self) -> list[str]:
-        """Last week's triage observation texts, newest first.
+    async def _query_replay_inputs(self) -> list[InteractionSummary]:
+        """Last week's ORIGINAL interactions, newest first, as summaries.
 
-        These are the stored triage inputs: the pipeline keeps the observation
-        (outcome + rationale) rather than the raw interaction, so the replay is
-        bounded by what the database actually retains.
+        The pipeline persists one ``triage_replay`` observation per classified
+        interaction (every depth, not only depth >= FULL_ANALYSIS) carrying
+        the original user text / assistant response / tool calls. Replaying
+        those measures the candidate on real inputs at every depth; replaying
+        the depth>=3 ``Outcome:/rationale`` observations instead would present
+        the classifier's own explanation as a user request and never exercise
+        low-depth decisions.
         """
         cutoff = (datetime.now(UTC) - timedelta(days=_REPLAY_DAYS)).isoformat()
         cursor = await self._db.execute(
             "SELECT content FROM observations "
-            "WHERE source = 'retrospective' AND type LIKE '%triage%' "
+            "WHERE source = 'retrospective' AND type = ? "
             "AND created_at >= ? "
             "ORDER BY created_at DESC LIMIT ?",
-            (cutoff, _REPLAY_LIMIT),
+            (_REPLAY_OBSERVATION_TYPE, cutoff, _REPLAY_LIMIT),
         )
         rows = await cursor.fetchall()
-        return [row[0] for row in rows if row[0]]
+        return [
+            self._replay_summary_from_content(index, row[0])
+            for index, row in enumerate(rows)
+            if row[0]
+        ]
+
+    @classmethod
+    def _replay_summary_from_content(cls, index: int, content: str) -> InteractionSummary:
+        """Rebuild the interaction summary persisted by the pipeline.
+
+        Content is JSON (``user_text`` / ``response_text`` / ``session_id`` /
+        ``channel`` / ``tool_calls``). Anything that is not that shape is
+        treated as a bare user text rather than dropped, so a hand-written
+        or legacy row still replays as an input.
+        """
+        user_text = content
+        response_text = ""
+        session_id = f"calibration-replay-{index}"
+        channel = "calibration_replay"
+        tool_calls: list[str] = []
+        try:
+            data = json.loads(content)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("user_text"), str):
+            user_text = data["user_text"]
+            if isinstance(data.get("response_text"), str):
+                response_text = data["response_text"]
+            if isinstance(data.get("session_id"), str) and data["session_id"]:
+                session_id = data["session_id"]
+            if isinstance(data.get("channel"), str) and data["channel"]:
+                channel = data["channel"]
+            if isinstance(data.get("tool_calls"), list):
+                tool_calls = [str(tool) for tool in data["tool_calls"]]
+        return InteractionSummary(
+            session_id=session_id,
+            user_text=user_text,
+            response_text=response_text,
+            tool_calls=tool_calls,
+            token_count=0,
+            channel=channel,
+            timestamp=datetime.now(UTC),
+        )
 
     async def _query_labelled_cases(self) -> list[tuple[str, int]]:
         """Labelled triage cases from the outcome bus as (input, expected depth).
@@ -604,43 +805,63 @@ class TriageCalibrator:
         than guessed at.
         """
         cutoff = (datetime.now(UTC) - timedelta(days=_LABELLED_LOOKBACK_DAYS)).isoformat()
-        cursor = await self._db.execute(
-            "SELECT metadata FROM outcome_events "
-            "WHERE signal_type IN (?, ?) AND metadata IS NOT NULL "
-            "AND occurred_at >= ? "
-            "ORDER BY occurred_at DESC LIMIT ?",
-            (*_LABELLED_SIGNAL_TYPES, cutoff, _LABELLED_LIMIT),
-        )
-        rows = await cursor.fetchall()
-
         cases: list[tuple[str, int]] = []
-        for row in rows:
-            try:
-                metadata = json.loads(row[0])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(metadata, dict):
-                continue
-            # Explicit keys only: generic "depth"/"text" metadata on an outcome
-            # row would label the wrong thing.
-            text = metadata.get("triage_input") or metadata.get("input")
-            expected = next(
-                (
-                    metadata[key]
-                    for key in ("expected_depth", "corrected_depth")
-                    if metadata.get(key) is not None
-                ),
-                None,
+        offset = 0
+        # Paginate and filter in Python: the limit is a budget of USABLE
+        # labelled cases, applied after filtering. A SQL LIMIT here would let
+        # unlabelled metadata rows (e.g. the ego harvester's cycle_id-only
+        # execution outcomes) crowd a valid correction out of the window
+        # before Python ever sees it.
+        while len(cases) < _LABELLED_LIMIT:
+            cursor = await self._db.execute(
+                "SELECT metadata FROM outcome_events "
+                "WHERE signal_type IN (?, ?) AND metadata IS NOT NULL "
+                "AND occurred_at >= ? "
+                "ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*_LABELLED_SIGNAL_TYPES, cutoff, _LABELLED_LIMIT, offset),
             )
-            if not isinstance(text, str) or not text.strip():
-                continue
-            try:
-                depth = int(expected)
-            except (TypeError, ValueError):
-                continue
-            if depth in _REQUIRED_DEPTHS:
-                cases.append((text, depth))
-        return cases
+            rows = await cursor.fetchall()
+            if not rows:
+                break
+            for row in rows:
+                case = self._labelled_case_from_metadata(row[0])
+                if case is not None:
+                    cases.append(case)
+                    if len(cases) >= _LABELLED_LIMIT:
+                        break
+            if len(rows) < _LABELLED_LIMIT:
+                break
+            offset += len(rows)
+        return cases[:_LABELLED_LIMIT]
+
+    @staticmethod
+    def _labelled_case_from_metadata(raw_metadata) -> tuple[str, int] | None:
+        try:
+            metadata = json.loads(raw_metadata)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(metadata, dict):
+            return None
+        # Explicit keys only: generic "depth"/"text" metadata on an outcome
+        # row would label the wrong thing.
+        text = metadata.get("triage_input") or metadata.get("input")
+        expected = next(
+            (
+                metadata[key]
+                for key in ("expected_depth", "corrected_depth")
+                if metadata.get(key) is not None
+            ),
+            None,
+        )
+        if not isinstance(text, str) or not text.strip():
+            return None
+        try:
+            depth = int(expected)
+        except (TypeError, ValueError):
+            return None
+        if depth not in _REQUIRED_DEPTHS:
+            return None
+        return (text, depth)
 
     @staticmethod
     def _replay_summary(index: int, text: str) -> InteractionSummary:
@@ -739,7 +960,9 @@ class TriageCalibrator:
         ]
         for i, ex in enumerate(rules.examples, 1):
             lines.append(
-                f"| {i} | {ex.get('scenario', '')} | {ex.get('depth', '?')} | {ex.get('rationale', '')} |"
+                f"| {i} | {TriageCalibrator._escape_cell(ex.get('scenario', ''))} "
+                f"| {ex.get('depth', '?')} "
+                f"| {TriageCalibrator._escape_cell(ex.get('rationale', ''))} |"
             )
 
         lines.extend([
