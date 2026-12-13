@@ -35,7 +35,6 @@ async def run_terminal(
         print("GenesisRuntime bootstrap failed — check logs")
         return
 
-    loop = None
     try:
         assembler = SystemPromptAssembler()
 
@@ -92,8 +91,6 @@ async def run_terminal(
             # Newline after streaming output, then formatted final
             print(f"\nGenesis: {response}\n")
     finally:
-        if loop is not None:
-            await loop._session_mgr.aclose()
         await runtime.shutdown()
 
 

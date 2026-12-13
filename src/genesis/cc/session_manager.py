@@ -659,7 +659,7 @@ class SessionManager:
             self._schedule_pending_bookmark()
 
     async def aclose(self) -> None:
-        """Stop pending-bookmark background work (terminal shutdown hook).
+        """Stop pending-bookmark background work (public shutdown hook).
 
         The closed flag is set FIRST, before any task is cancelled, so a
         completion callback cannot start replacement work while shutdown
