@@ -188,6 +188,7 @@ class RecoveryAction(StrEnum):
     RESTART_CONTAINER = "RESTART_CONTAINER"
     SNAPSHOT_ROLLBACK = "SNAPSHOT_ROLLBACK"
     ESCALATE = "ESCALATE"
+    VENV_REBUILD = "VENV_REBUILD"
 
 
 @dataclass(frozen=True)

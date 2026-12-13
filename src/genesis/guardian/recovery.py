@@ -577,6 +577,8 @@ class RecoveryEngine:
             return await self._restart_container(container)
         elif action == RecoveryAction.SNAPSHOT_ROLLBACK:
             return await self._snapshot_rollback()
+        elif action == RecoveryAction.VENV_REBUILD:
+            return await self._venv_rebuild(container)
         else:
             return False, f"Unknown action: {action}"
 
@@ -1075,6 +1077,34 @@ class RecoveryEngine:
         if not ok:
             return False, f"Failed to restore snapshot {healthy}"
         return True, f"Restored snapshot {healthy}"
+
+    async def _venv_rebuild(self, container: str) -> tuple[bool, str]:
+        """Rebuild the Python venv inside the container.
+
+        Deletes the existing .venv if broken (no python/pip) and recreates it.
+        Runs inside the container as the ubuntu user, outside the dependent
+        process (the host Guardian), so it is safe to uninstall the runtime
+        being rebuilt.
+        """
+        cname = self._config.container_name
+        venv_cmd = (
+            f'if [[ ! -d "$HOME/genesis/.venv" ]] || '
+            f'[[ ! -x "$HOME/genesis/.venv/bin/python" ]] || '
+            f'[[ ! -x "$HOME/genesis/.venv/bin/pip" ]]; then\n'
+            f'    [[ -d "$HOME/genesis/.venv" ]] && '
+            f'rm -rf "$HOME/genesis/.venv";\n'
+            f'    echo "  Creating venv (using $PYTHON_BIN)..."\n'
+            f'    "$PYTHON_BIN" -m venv "$HOME/genesis/.venv"\n'
+            f'fi'
+        )
+        rc, _, stderr = await _run_subprocess(
+            "incus", "exec", cname, "--",
+            "su", "-", "ubuntu", "-c", venv_cmd,
+            timeout=120.0,
+        )
+        if rc != 0:
+            return False, f"Venv rebuild failed (exit {rc}): {stderr}"
+        return True, "Python venv rebuilt"
 
     async def _escalate(self, diagnosis: DiagnosisResult) -> RecoveryResult:
         """Send escalation alert — no automated recovery."""
