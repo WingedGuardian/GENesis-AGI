@@ -277,6 +277,15 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._tasks_ready: bool | None = None
         self._infra_profile_scheduled: bool | None = None
         self._guardian_heartbeat_fresh: bool | None = None
+        # Deliberate-disable markers checked by _INIT_DISABLED_CHECKS. Each
+        # stays None unless its init step returned early because the feature
+        # is switched off in config (or, for guardian_monitoring, not
+        # configured at all) — a deliberate off records "disabled", not
+        # "degraded", so the deploy manifest comparison does not report a
+        # regression on an upgrade where nothing changed.
+        self._ego_disabled: bool | None = None
+        self._reflex_disabled: bool | None = None
+        self._guardian_monitoring_disabled: bool | None = None
         self._ego_session: object | None = None  # User ego (primary)
         self._ego_cadence_manager: object | None = None  # User ego cadence
         self._ego_proposal_workflow: object | None = None
@@ -822,9 +831,16 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
     # early because an optional dependency was absent. With an entry, those
     # cases record "degraded" instead. The attribute must be initialised to
     # None in __init__ (or be a completion marker in the block above).
+    #
+    # A step whose init returns early because its feature is deliberately
+    # off MUST instead set its ``_INIT_DISABLED_CHECKS`` marker: the runner
+    # then records "disabled", which the deploy manifest comparison ranks
+    # equal to "ok" (scripts/lib/manifest_delta.py), so a default-disabled
+    # feature (e.g. reflex, shipped ``ingest_enabled: false``) does not read
+    # as a regression on the upgrade that first records it.
     _INIT_CHECKS: dict[str, str | None] = {
         "cred_integrity_startup": "_cred_integrity_startup_ok",
-        "secrets": "_secrets_loaded",
+        "secrets": "_secrets_loaded",  # pragma: allowlist secret
         "db": "_db",
         "tool_registry": "_tool_registry_ready",
         "observability": "_event_bus",
@@ -861,6 +877,29 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         "board": "_board_reconciler",
     }
 
+    # Steps whose init can return early because the feature is deliberately
+    # off: step name -> marker attribute the init sets (True) only on that
+    # deliberate-disable path, never on a failure/skip path. When the
+    # success attribute is still None but the marker is set, the runner
+    # records "disabled" instead of "degraded".
+    _INIT_DISABLED_CHECKS: dict[str, str] = {
+        "ego": "_ego_disabled",
+        "reflex": "_reflex_disabled",
+        "guardian_monitoring": "_guardian_monitoring_disabled",
+    }
+
+    def _record_init_outcome(self, name: str) -> None:
+        """Record "ok" / "disabled" / "degraded" for a step that did not raise."""
+        attr = self._INIT_CHECKS.get(name)
+        if attr is None or getattr(self, attr, None) is not None:
+            self._bootstrap_manifest[name] = "ok"
+            return
+        disabled_attr = self._INIT_DISABLED_CHECKS.get(name)
+        if disabled_attr and getattr(self, disabled_attr, None) is True:
+            self._bootstrap_manifest[name] = "disabled"
+            return
+        self._bootstrap_manifest[name] = "degraded"
+
     def _run_init_step(self, name: str, func) -> None:
         try:
             func()
@@ -868,11 +907,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             self._bootstrap_manifest[name] = f"failed: {exc}"
             logger.exception("Bootstrap step %s failed", name)
             return
-        attr = self._INIT_CHECKS.get(name)
-        if attr and getattr(self, attr, None) is None:
-            self._bootstrap_manifest[name] = "degraded"
-        else:
-            self._bootstrap_manifest[name] = "ok"
+        self._record_init_outcome(name)
 
     async def _run_init_step_async(self, name: str, func) -> None:
         try:
@@ -881,8 +916,4 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
             self._bootstrap_manifest[name] = f"failed: {exc}"
             logger.exception("Bootstrap step %s failed", name)
             return
-        attr = self._INIT_CHECKS.get(name)
-        if attr and getattr(self, attr, None) is None:
-            self._bootstrap_manifest[name] = "degraded"
-        else:
-            self._bootstrap_manifest[name] = "ok"
+        self._record_init_outcome(name)

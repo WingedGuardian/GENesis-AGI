@@ -102,6 +102,9 @@ async def init(rt: GenesisRuntime) -> None:
 
         config = load_ego_config()
         if not config.enabled:
+            # Deliberate off: disable marker -> manifest records "disabled",
+            # not "degraded" (see _INIT_DISABLED_CHECKS in runtime/_core.py).
+            rt._ego_disabled = True
             logger.info("Ego disabled by config — skipping")
             return
 

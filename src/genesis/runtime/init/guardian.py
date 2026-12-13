@@ -22,6 +22,9 @@ async def init_guardian_monitoring(rt) -> None:
     """Set up Guardian bidirectional monitoring if config is available."""
     config_path = Path.home() / ".genesis" / "guardian_remote.yaml"
     if not config_path.exists():
+        # Not configured at all (optional infrastructure): deliberate-off
+        # marker -> manifest records "disabled", not "degraded".
+        rt._guardian_monitoring_disabled = True
         logger.info(
             "Guardian remote config not found (%s) — bidirectional monitoring disabled",
             config_path,
@@ -39,6 +42,11 @@ async def init_guardian_monitoring(rt) -> None:
     ssh_key = config.get("ssh_key", "")
 
     if not host_ip or not host_user:
+        # Config present but empty of endpoints: monitoring stays off by
+        # configuration, same deliberate-off marker as the missing file.
+        # (A file that exists but cannot be read falls through above with
+        # no marker and records "degraded".)
+        rt._guardian_monitoring_disabled = True
         logger.warning(
             "Guardian remote config incomplete (host_ip=%r, host_user=%r) "
             "— bidirectional monitoring disabled",

@@ -70,6 +70,8 @@ class TestInitChecksCoverage:
         for step, attr in GenesisRuntime._INIT_CHECKS.items():
             if attr:
                 assert getattr(rt, attr, None) is None, (step, attr)
+        for step, attr in GenesisRuntime._INIT_DISABLED_CHECKS.items():
+            assert getattr(rt, attr, None) is None, (step, attr)
 
 
 class TestWireMarkers:
@@ -196,3 +198,116 @@ async def test_async_noop_records_degraded_for_newly_checked_steps():
         assert rt._bootstrap_manifest[name] == "degraded", name
     # asyncio import kept for parity with callers that await the helper.
     assert asyncio.iscoroutinefunction(_noop)
+
+
+class TestDeliberateDisableRecording:
+    """A step deliberately off in config records "disabled", not "degraded".
+
+    Review on this PR (PRRT_kwDORtO6ds7DcvDx): reflex ships
+    ``ingest_enabled: false``, so recording "degraded" made the deploy
+    manifest comparison (scripts/lib/manifest_delta.py, where "disabled"
+    ranks equal to "ok") report a regression on a healthy restart after
+    the upgrade that first records it.
+    """
+
+    @pytest.mark.asyncio
+    async def test_disabled_marker_records_disabled_async(self):
+        rt = GenesisRuntime()
+        rt._reflex_disabled = True
+
+        async def _noop() -> None:
+            return None
+
+        await rt._run_init_step_async("reflex", _noop)
+        assert rt._bootstrap_manifest["reflex"] == "disabled"
+
+    def test_disabled_marker_records_disabled_sync(self):
+        rt = GenesisRuntime()
+        rt._ego_disabled = True
+        rt._run_init_step("ego", lambda: None)
+        assert rt._bootstrap_manifest["ego"] == "disabled"
+
+    @pytest.mark.asyncio
+    async def test_success_attr_wins_over_disabled_marker(self):
+        rt = GenesisRuntime()
+        rt._reflex_ingestor = object()
+        rt._reflex_disabled = True
+
+        async def _noop() -> None:
+            return None
+
+        await rt._run_init_step_async("reflex", _noop)
+        assert rt._bootstrap_manifest["reflex"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_raising_step_records_failed_despite_marker(self):
+        rt = GenesisRuntime()
+        rt._reflex_disabled = True
+
+        async def _boom() -> None:
+            raise RuntimeError("boom")
+
+        await rt._run_init_step_async("reflex", _boom)
+        assert rt._bootstrap_manifest["reflex"] == "failed: boom"
+
+    @pytest.mark.asyncio
+    async def test_reflex_ingest_off_records_disabled_through_runner(self):
+        from genesis.reflex.config import ReflexConfig
+        from genesis.runtime.init import reflex as reflex_init
+
+        rt = GenesisRuntime()
+        rt._db = MagicMock()
+        rt._event_bus = MagicMock()
+        with patch(
+            "genesis.reflex.config.load_reflex_config",
+            return_value=ReflexConfig(ingest_enabled=False),
+        ):
+            await rt._run_init_step_async("reflex", lambda: reflex_init.init(rt))
+        assert rt._reflex_disabled is True
+        assert rt._reflex_ingestor is None
+        assert rt._bootstrap_manifest["reflex"] == "disabled"
+
+    @pytest.mark.asyncio
+    async def test_reflex_missing_prereq_stays_degraded(self):
+        from genesis.reflex.config import ReflexConfig
+        from genesis.runtime.init import reflex as reflex_init
+
+        rt = GenesisRuntime()  # _db/_event_bus still None
+        with patch(
+            "genesis.reflex.config.load_reflex_config",
+            return_value=ReflexConfig(ingest_enabled=True),
+        ):
+            await rt._run_init_step_async("reflex", lambda: reflex_init.init(rt))
+        assert rt._reflex_disabled is None
+        assert rt._bootstrap_manifest["reflex"] == "degraded"
+
+    @pytest.mark.asyncio
+    async def test_ego_config_off_records_disabled_through_runner(self):
+        from types import SimpleNamespace
+
+        from genesis.runtime.init import ego as ego_init
+
+        rt = GenesisRuntime()
+        rt._db = MagicMock()
+        rt._router = MagicMock()
+        rt._cc_invoker = MagicMock()
+        rt._session_manager = MagicMock()
+        with patch(
+            "genesis.ego.config.load_ego_config",
+            return_value=SimpleNamespace(enabled=False),
+        ):
+            await rt._run_init_step_async("ego", lambda: ego_init.init(rt))
+        assert rt._ego_disabled is True
+        assert rt._bootstrap_manifest["ego"] == "disabled"
+
+    @pytest.mark.asyncio
+    async def test_guardian_monitoring_unconfigured_records_disabled(self, tmp_path):
+        from genesis.runtime.init.guardian import init_guardian_monitoring
+
+        rt = GenesisRuntime()
+        with patch("genesis.runtime.init.guardian.Path.home", return_value=tmp_path):
+            await rt._run_init_step_async(
+                "guardian_monitoring", lambda: init_guardian_monitoring(rt)
+            )
+        assert rt._guardian_monitoring_disabled is True
+        assert rt._bootstrap_manifest["guardian_monitoring"] == "disabled"
