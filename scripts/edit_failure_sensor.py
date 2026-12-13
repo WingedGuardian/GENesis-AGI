@@ -44,10 +44,10 @@ from pathlib import Path
 # retention constants and scrubber that the transcript writer uses.
 _GENESIS_SRC = str(Path(__file__).resolve().parent.parent / "src" / "genesis")
 if _GENESIS_SRC not in sys.path:
-    sys.path.insert(0, _GENESIS_SRC)
+    sys.path.insert(0, _GENESIS_SRC)  # noqa: E402
 
-from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS
-from transcript_analytics.scrub import scrub_text
+from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS  # noqa: E402
+from transcript_analytics.scrub import scrub_text  # noqa: E402
 
 # GENESIS_DB_PATH override exists for tests/verification only; production
 # hooks rely on the default. Keep this script stdlib-only (no genesis imports).
