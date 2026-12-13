@@ -51,6 +51,7 @@ def _bash(script: str, *args: str, env: dict | None = None) -> subprocess.Comple
         ("timezone: Etc/UTC\ntimezone_chosen: true\n", "Etc/UTC"),
         ('timezone_chosen: true\ntimezone: "UTC"\n', "UTC"),  # order-independent
         ('timezone: "UTC"\ntimezone_chosen: true # set from the dashboard\n', "UTC"),
+        ("timezone: UTC\ntimezone_chosen: true#pending\n", ""),  # no whitespace before #: YAML string, not a bool
         ("timezone: UTC\ntimezone_chosen: True\n", "UTC"),  # YAML boolean spellings
         ("timezone: UTC\ntimezone_chosen: yes\n", "UTC"),  # PyYAML reads this as True too
         ("timezone: UTC\ntimezone_chosen: true\r\n", "UTC"),  # CRLF

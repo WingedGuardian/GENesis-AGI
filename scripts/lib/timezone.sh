@@ -20,7 +20,7 @@ genesis_config_timezone() {
     [ -f "$cfg" ] || return 0
     line="$(grep -m1 -E '^timezone:' "$cfg" 2>/dev/null)" || return 0
     value="${line#timezone:}"
-    value="${value%%#*}"                    # drop a trailing comment
+    value="${value%%[[:space:]]#*}"          # drop a trailing comment (only after whitespace)
     value="$(printf '%s' "$value" | tr -d "\"'[:space:]")"
     case "$value" in
         "") return 0 ;;
@@ -37,7 +37,7 @@ genesis_config_timezone() {
             # does not qualify.
             chosen_line="$(grep -m1 -E '^timezone_chosen:' "$cfg" 2>/dev/null)" || return 0
             chosen="${chosen_line#timezone_chosen:}"
-            chosen="${chosen%%#*}"          # drop a trailing comment
+            chosen="${chosen%%[[:space:]]#*}"  # drop a trailing comment (only after whitespace)
             chosen="$(printf '%s' "$chosen" | tr -d '[:space:]')"
             case "$chosen" in
                 true|True|TRUE|yes|Yes|YES|on|On|ON) ;;
