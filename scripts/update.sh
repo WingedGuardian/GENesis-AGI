@@ -62,18 +62,6 @@
 set -Eeuo pipefail  # -E: the ERR trap is inherited by functions AND subshells
                     # (see _on_err's BASH_SUBSHELL guard for the subshell case)
 
-# ── CPU feature probe ──────────────────────────────────────────────
-# Prebuilt release binaries (e.g. OfficeCLI, Node-related tools) may require
-# x86-64-v3 (AVX2). This function is defined here for use across the Genesis
-# install/update family of scripts. SIGILL is never the error message.
-check_avx2() {
-    if ! grep -qw avx2 /proc/cpuinfo; then
-        echo "ERROR: needs AVX2 (x86-64-v3); this CPU lacks it" >&2
-        return 1
-    fi
-    return 0
-}
-
 # Resolve HOME when unset: stripped-env/systemd/sandbox invocations can leave
 # HOME unset, which under `set -u` aborts at the first ${HOME} use (here: the
 # copy-to-temp guard below, before any backup/update work). Fall back to the

@@ -24,6 +24,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP = REPO_ROOT / "scripts" / "bootstrap.sh"
+HOST_SETUP = REPO_ROOT / "scripts" / "host-setup.sh"
 UPDATE = REPO_ROOT / "scripts" / "update.sh"
 INSTALL = REPO_ROOT / "scripts" / "install.sh"
 CBM_INSTALLER = REPO_ROOT / "scripts" / "lib" / "cbm_installer.sh"
@@ -441,14 +442,83 @@ def test_officecli_guard_is_checksum_based_not_presence_or_version_only():
     """The idempotency guard trusts the on-disk binary ONLY if its hash matches
     the committed pin — which re-verifies an existing binary (anti-tamper) AND
     re-downloads on a pin bump (the new hash won't match the old binary). NOT a
-    presence-only `-x` skip and NOT a spoofable `--version` check."""
+    presence-only `-x` skip and NOT a spoofable `--version` check AS THE GUARD.
+
+    #4730 adds `--version` only as a post-verify smoke test: it runs after the
+    checksum has already gated trust, and a failure refuses the binary rather
+    than reporting it installed. Trust still comes from the hash alone."""
     code = _code(BOOTSTRAP)
     assert "_ocli_verify()" in code
     assert "if _ocli_verify; then" in code  # skip only when the hash matches
-    # anti-tamper: the guard re-hashes; it does NOT trust a bare --version string.
-    assert '"$OCLI_BIN" --version' not in code
     # verify runs both on the existing binary AND the freshly-downloaded one.
     assert code.count("_ocli_verify") >= 3
+    # The smoke test exists, is guarded, and comes AFTER the checksum gate —
+    # it can only refuse a verified binary, never trust an unverified one.
+    assert 'if ! "$OCLI_BIN" --version >/dev/null 2>&1; then' in code
+    assert code.index('"$OCLI_BIN" --version') > code.index("if _ocli_verify; then")
+    # Smoke failure is non-fatal for this optional binary (the section's
+    # contract: download failure warns and falls back): warn, refuse, and do
+    # not fall through to the "installed at" line.
+    smoke = code[code.index('"$OCLI_BIN" --version') :][:600]
+    assert "WARNING: OfficeCLI --version check failed" in smoke
+    assert 'rm -f "$OCLI_BIN"' in smoke
+    assert 'echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"' in smoke
+    assert "exit 1" not in smoke.split('echo "  OfficeCLI: installed at')[0]
+
+
+def _check_avx2_source(script: Path) -> str:
+    lines = script.read_text().splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith("check_avx2() {"))
+    end = next(i for i, ln in enumerate(lines[start:], start) if ln == "}")
+    return "\n".join(lines[start : end + 1])
+
+
+def test_avx2_probe_is_x86_only_and_not_dead_in_update(tmp_path):
+    """#4730: AVX2/x86-64-v3 is an x86_64 requirement. On ARM, /proc/cpuinfo
+    has no avx2 flag, so an unguarded probe fails every ARM install — the
+    probe must short-circuit off x86_64 before grepping. update.sh defines
+    no copy: it delegates binary installs to bootstrap.sh post-merge, so a
+    definition there was dead code."""
+    for script in (BOOTSTRAP, HOST_SETUP):
+        code = _code(script)
+        assert "check_avx2() {" in code
+        assert 'check_avx2' in code.split("check_avx2() {", 1)[1]  # actually called
+        assert '[ "$(uname -m)" = "x86_64" ] || return 0' in code
+    assert "check_avx2" not in _code(UPDATE)
+
+    # Functional: run the shipped probe with uname/grep stubbed.
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "uname").write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_ARCH"\n')
+    (stub / "grep").write_text('#!/bin/sh\nexit "$FAKE_GREP_RC"\n')
+    for name in ("uname", "grep"):
+        (stub / name).chmod(0o755)
+
+    def run_probe(arch: str, grep_rc: str) -> subprocess.CompletedProcess:
+        script_text = (
+            "set -euo pipefail\n"
+            + _check_avx2_source(BOOTSTRAP)
+            + '\nif check_avx2; then echo PROBE-OK; else echo PROBE-FAIL; fi\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", script_text],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={
+                **os.environ,
+                "PATH": f"{stub}:/usr/bin:/bin",
+                "FAKE_ARCH": arch,
+                "FAKE_GREP_RC": grep_rc,
+            },
+        )
+
+    assert "PROBE-OK" in run_probe("x86_64", "0").stdout
+    lacking = run_probe("x86_64", "1")
+    assert "PROBE-FAIL" in lacking.stdout
+    assert "needs AVX2 (x86-64-v3); this CPU lacks it" in lacking.stderr
+    # ARM: no avx2 flag exists to find, yet the probe must not refuse.
+    assert "PROBE-OK" in run_probe("aarch64", "1").stdout
 
 
 def test_officecli_curl_primary_gh_fallback():

@@ -14,7 +14,10 @@ set -euo pipefail
 # Probe before install so the operator sees a clear message rather than a
 # silent SIGILL.  SIGILL is never the error message.
 check_avx2() {
-    if ! grep -qw avx2 /proc/cpuinfo; then
+    # AVX2 is an x86_64 requirement only: ARM /proc/cpuinfo has no avx2 flag
+    # and its prebuilt binaries do not need it, so probe x86_64 alone.
+    [ "$(uname -m)" = "x86_64" ] || return 0
+    if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
         echo "ERROR: needs AVX2 (x86-64-v3); this CPU lacks it" >&2
         return 1
     fi
@@ -1019,12 +1022,12 @@ OCLI_SHA256_x64="6a29c598a789b57c92c03e560907d3f131a4bd0a068785b1d338a86fc31a58a
 OCLI_SHA256_arm64="c50298e4698fcd1b15fe1a0f096405ad260b5c84d4440882582d0bba1e57bd49"  # pragma: allowlist secret  (public release checksum, not a secret)
 if [[ -z "$OCLI_ARCH" ]]; then
     echo "  OfficeCLI: unsupported arch $(uname -m) — skipping (deliverable-builder uses pandoc/CSV)"
+elif ! check_avx2; then
+    # Optional binary: a CPU that cannot run it skips like an unsupported
+    # arch (above), never aborts the whole bootstrap for it. SIGILL is
+    # never the error message — the requirement is named here (#4730).
+    echo "  OfficeCLI: skipping — needs AVX2 (x86-64-v3); this CPU lacks it (deliverable-builder uses pandoc/CSV)"
 else
-    # Probe CPU capability before fetching prebuilt binary
-    if ! check_avx2; then
-        echo "  OfficeCLI: aborted — needs AVX2 (x86-64-v3); this CPU lacks it" >&2
-        exit 1
-    fi
     OCLI_BIN="$OCLI_DIR/officecli-linux-$OCLI_ARCH"
     _ocli_sha_var="OCLI_SHA256_$OCLI_ARCH"; OCLI_SHA256="${!_ocli_sha_var}"
     # Trust the on-disk binary ONLY if it matches the committed literal hash.
@@ -1060,11 +1063,15 @@ else
         fi
     fi
     if [[ -x "$OCLI_BIN" ]]; then
+        # Post-verify smoke test (#4730): a checksum-matching binary that
+        # cannot execute (e.g. SIGILL) must not be reported as installed.
+        # Optional binary, so refuse it and fall back — never exit 1 here.
         if ! "$OCLI_BIN" --version >/dev/null 2>&1; then
-            echo "  OfficeCLI: --version check failed — binary may be corrupted or incompatible" >&2
-            exit 1
+            echo "  WARNING: OfficeCLI --version check failed — binary may be corrupted or incompatible (deliverable-builder uses pandoc/CSV)" >&2
+            rm -f "$OCLI_BIN"
+        else
+            echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
         fi
-        echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
     fi
 fi
 echo
