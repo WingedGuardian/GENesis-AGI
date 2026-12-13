@@ -61,6 +61,9 @@ jobs:
     # so a hand fix clears labels-missing (rule 4 in scripts/premise_gate.py). A
     # create carrying four labels fires each event; the concurrency group below
     # keeps one run and one pending, and runners are free on a public repository.
+    # Also a hold or invitation label ADDED (rule 5: no help wanted / good first
+    # issue / first-timers-only beside blocked, needs-architecture-session or parked;
+    # the full label job runs, as for a bug or axis relabel).
     if: >-
       contains(fromJSON('["opened", "edited", "reopened"]'), github.event.action)
       || ((github.event.action == 'labeled' || github.event.action == 'unlabeled')
@@ -69,6 +72,13 @@ jobs:
       || startsWith(github.event.label.name, 'area:')
       || startsWith(github.event.label.name, 'source:')
       || startsWith(github.event.label.name, 'priority:')))
+      || (github.event.action == 'labeled'
+      && (github.event.label.name == 'blocked'
+      || github.event.label.name == 'needs-architecture-session'
+      || github.event.label.name == 'parked'
+      || github.event.label.name == 'help wanted'
+      || github.event.label.name == 'good first issue'
+      || github.event.label.name == 'first-timers-only'))
     concurrency:
       group: premise-gate-label-${{ github.event.issue.number }}
       cancel-in-progress: false
