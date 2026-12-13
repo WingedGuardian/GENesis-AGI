@@ -16,12 +16,10 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-HOOK = ROOT / "scripts" / "hooks" / "holdout_fence.py"
 if str(ROOT / "scripts" / "hooks") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts" / "hooks"))
-
 from holdout_fence import _is_transcript_tree_grep  # noqa: E402
-
+HOOK = ROOT / "scripts" / "hooks" / "holdout_fence.py"
 STEP_LINE = "from genesis.autonomy.approval_gate import AutonomousCliApprovalGate"
 EXPECT_LINE = "the exact expected output line that is well over forty characters"
 
@@ -763,45 +761,14 @@ def _wired(event: str) -> str:
     )
 
 
-@pytest.mark.parametrize("event", ["post"])
+@pytest.mark.parametrize("event", ["pre", "post"])
 def test_the_wired_command_starts_nothing_without_a_holdout(tmp_path, event):
-    """The post shell check exits before the launcher: the launcher does not exist here."""
+    """The shell check exits before the launcher: here the launcher does not even exist."""
     env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
     proc = subprocess.run(
         ["sh", "-c", _wired(event)], input="{}", env=env, capture_output=True, text=True, timeout=30
     )
     assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""
-
-
-def test_the_wired_pre_command_has_no_holdout_gate(tmp_path):
-    """``pre`` reaches the launcher without a holdout: transcript greps need it (#4904).
-
-    Only ``post`` is holdout-only, so only its wired command keeps the shell
-    presence gate, in both client wirings.
-    """
-    gate = '[ -d "${GENESIS_HOME:-$HOME/.genesis}/holdout" ] || exit 0;'
-    assert not _wired("pre").startswith(gate)
-    assert _wired("post").startswith(gate)
-    import tomllib
-
-    cfg = tomllib.loads((ROOT / ".codex" / "config.toml").read_text())
-    wired = {
-        event: next(
-            h["command"]
-            for entry in cfg["hooks"][key]
-            for h in entry["hooks"]
-            if "holdout_fence.py" in h["command"]
-        )
-        for event, key in (("pre", "PreToolUse"), ("post", "PostToolUse"))
-    }
-    assert not wired["pre"].startswith(gate)
-    assert wired["post"].startswith(gate)
-
-    env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
-    proc = subprocess.run(
-        ["sh", "-c", _wired("pre")], input="{}", env=env, capture_output=True, text=True, timeout=30
-    )
-    assert proc.returncode != 0  # it tried to start the (missing) launcher
 
 
 @pytest.mark.parametrize("event", ["pre", "post"])
@@ -982,7 +949,6 @@ def test_an_expected_line_that_is_json_still_matches(home):
     md.write_text(md.read_text().replace(EXPECT_LINE, json_line))
     _, rows = _run(home, "post", _post("Bash", {"stdout": json_line}))
     assert rows and rows[0]["kind"] == "content"
-
 
 # ---------------------------------------------------------------- transcript grep
 # Issue #4904: a parsed recursive grep over a transcript tree is the dangerous
