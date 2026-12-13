@@ -246,3 +246,104 @@ class TestAnUnauditableSessionFailsClosed:
             "is dead and every incomplete stream now fails"
         )
         assert "/tmp/harmless.txt" in result.files_touched
+
+    @pytest.mark.asyncio
+    async def test_invalid_encoding_transcript_is_unauditable(self, tmp_path) -> None:
+        """A regular transcript file that cannot be DECODED was not inspected:
+        `is_file()` passing must not convert it into a clean pass (#4168)."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_bytes(b"\xff\xfe invalid utf-8\n")
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is False
+        auditor._autonomy_manager.record_correction.assert_awaited_once()
+        auditor._autonomy_manager.record_success.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_transcript_open_failure_is_unauditable(self, tmp_path, monkeypatch) -> None:
+        """An OSError when OPENING a regular transcript is likewise a failed
+        inspection, not an empty file list (#4168)."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text(
+            json.dumps({
+                "type": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Write",
+                     "input": {"file_path": "/tmp/never-seen.txt"}},
+                ]},
+            })
+        )
+
+        def _failing_open(self, *args, **kwargs):
+            raise OSError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "open", _failing_open)
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is False
+        auditor._autonomy_manager.record_correction.assert_awaited_once()
+        auditor._autonomy_manager.record_success.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_malformed_json_shapes_are_skipped_not_fatal(self, tmp_path) -> None:
+        """Successfully READ lines with non-entry JSON shapes (a scalar, a
+        list, a non-dict message/input) are skipped per line — only read/
+        decode failures are unauditable (#4168)."""
+        transcript = tmp_path / "transcript.jsonl"
+        valid = json.dumps({
+            "type": "assistant",
+            "message": {"content": [
+                {"type": "tool_use", "name": "Write",
+                 "input": {"file_path": "/tmp/harmless.txt"}},
+                {"type": "tool_use", "name": "Write", "input": "not-a-dict"},
+                {"type": "tool_use", "name": "Write", "input": {"file_path": 42}},
+            ]},
+        })
+        transcript.write_text("\n".join([
+            "123",
+            '"a-string"',
+            '["a-list"]',
+            '{"type": "assistant", "message": "not-a-dict"}',
+            valid,
+        ]))
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is True
+        assert result.files_touched == ["/tmp/harmless.txt"]
+
+    @pytest.mark.asyncio
+    async def test_empty_readable_transcript_is_inspected_clean(self, tmp_path) -> None:
+        """Policy for read/decode success with no entries (stated per #4168):
+        an EMPTY transcript was successfully inspected and contains no
+        Write/Edit entries, so it audits like a readable transcript with no
+        file-modifying tools — unlike a transcript that could not be read."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text("")
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is True
+        assert result.files_touched == []

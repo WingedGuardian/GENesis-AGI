@@ -197,10 +197,21 @@ class PostExecutionAuditor:
                     except json.JSONDecodeError:
                         continue
 
-                    if entry.get("type") != "assistant":
+                    # A successfully READ line whose JSON shape is not an
+                    # assistant entry is malformed evidence, not a read
+                    # failure: skip it (as a JSONDecodeError line is skipped)
+                    # rather than crash now that only read/decode failures
+                    # raise TranscriptReadError below. An empty or wholly
+                    # unparseable transcript therefore reads as "inspected,
+                    # no Write/Edit entries found" — distinct from a
+                    # transcript that could not be read at all.
+                    if not isinstance(entry, dict) or entry.get("type") != "assistant":
                         continue
 
-                    content = entry.get("message", {}).get("content", [])
+                    message = entry.get("message", {})
+                    if not isinstance(message, dict):
+                        continue
+                    content = message.get("content", [])
                     if not isinstance(content, list):
                         continue
 
@@ -228,8 +239,11 @@ class PostExecutionAuditor:
                         # a mechanism that bounds the SUBCOMMAND, not the binary.
                         if block.get("name") not in ("Write", "Edit"):
                             continue
-                        fp = block.get("input", {}).get("file_path", "")
-                        if fp:
+                        tool_input = block.get("input", {})
+                        if not isinstance(tool_input, dict):
+                            continue
+                        fp = tool_input.get("file_path", "")
+                        if isinstance(fp, str) and fp:
                             files.append(fp)
         except UnicodeDecodeError as err:
             logger.error("Failed to decode transcript: %s", path, exc_info=True)
