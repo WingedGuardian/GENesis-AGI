@@ -227,10 +227,23 @@ _SPEAKABLE_SYMBOLS = {
     "$": "dollars",
 }
 _SPEAKABLE_SYMBOL_RE = re.compile(r"[<>{}\[\]|\\;$]")
+# A sign glued to a rendered symbol ("-[1, 2]") would otherwise come out as
+# "- open bracket ..." and a second sanitize pass (the proactive path
+# sanitizes before the adapter does) would read "- " as a list marker and
+# delete the sign. Speak the sign with the symbol so the output is safe to
+# reprocess.
+_SIGN_BEFORE_SYMBOL_RE = re.compile(r"([-+*]+)([<>{}\[\]|\\;$])")
+_SIGN_WORDS = {"-": "minus", "+": "plus", "*": "asterisk"}
 # Thousands grouping requires exactly three digits after each comma, so a
 # sentence comma after an integer amount ("$5, tax $1") is not swallowed
-# into the amount (which spoke as "5, dollars").
-_DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)")
+# into the amount (which spoke as "5, dollars"). The magnitude suffix is
+# part of the amount ("$100k", "$2.5M", "$5 million"): placing "dollars"
+# after it keeps the scale the listener needs.
+_DOLLAR_AMOUNT_RE = re.compile(
+    r"\$(\d+(?:,\d{3})*(?:\.\d+)?"
+    r"(?:[kKmMbBtT](?![A-Za-z])|[ \t]*(?:thousand|million|billion|trillion)\b)?)",
+    re.IGNORECASE,
+)
 
 # Truncation marker appended (within budget) when speech is cut, so ending
 # mid-text is announced instead of silent. The bare-ellipsis fallback covers
@@ -250,9 +263,15 @@ def _render_symbols_for_speech(text: str) -> str:
     # caller's whitespace collapse and space-before-punctuation pass
     # absorb it everywhere else.
     text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars ", text)
-    return _SPEAKABLE_SYMBOL_RE.sub(
-        lambda m: f" {_SPEAKABLE_SYMBOLS[m.group()]} ", text
+    # Speak a sign attached to a symbol ("-[1, 2]" -> "minus open bracket"),
+    # so the rendered text cannot be mistaken for a list item on a second pass.
+    text = _SIGN_BEFORE_SYMBOL_RE.sub(
+        lambda m: (
+            f" {' '.join(_SIGN_WORDS[c] for c in m.group(1))} {_SPEAKABLE_SYMBOLS[m.group(2)]} "
+        ),
+        text,
     )
+    return _SPEAKABLE_SYMBOL_RE.sub(lambda m: f" {_SPEAKABLE_SYMBOLS[m.group()]} ", text)
 
 
 def _truncate_for_speech(text: str, max_chars: int) -> str:

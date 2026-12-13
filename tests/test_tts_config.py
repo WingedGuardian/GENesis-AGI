@@ -180,6 +180,23 @@ class TestSanitizeForSpeech:
     def test_adjacent_dollar_amounts_do_not_fuse(self):
         assert sanitize_for_speech("$5$6") == "5 dollars 6 dollars"
 
+    def test_dollar_amount_magnitude_stays_with_amount(self):
+        # "dollars" goes after the magnitude, never between number and scale.
+        assert sanitize_for_speech("$100k") == "100k dollars"
+        assert sanitize_for_speech("$2.5M") == "2.5M dollars"
+        assert sanitize_for_speech("$5 million") == "5 million dollars"
+        assert sanitize_for_speech("raised $2.5M total") == "raised 2.5M dollars total"
+
+    def test_unary_sign_survives_double_sanitization(self):
+        # The proactive path sanitizes before the adapter sanitizes again;
+        # the rendered sign must not become a list marker on the second pass.
+        once = sanitize_for_speech("-[1, 2]")
+        assert once == "minus open bracket 1, 2 close bracket"
+        assert sanitize_for_speech(once) == once
+        assert sanitize_for_speech("+[1]") == "plus open bracket 1 close bracket"
+        # A real markdown list item is still stripped.
+        assert sanitize_for_speech("- [1, 2]") == "open bracket 1, 2 close bracket"
+
     def test_less_than_survives_with_meaning(self):
         assert sanitize_for_speech("<5s") == "less than 5s"
         assert sanitize_for_speech("latency <5s") == "latency less than 5s"
