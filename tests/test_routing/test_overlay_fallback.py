@@ -33,6 +33,7 @@ this design and says so.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import textwrap
@@ -43,6 +44,7 @@ import yaml
 
 import genesis.routing.config as C
 from genesis.routing.config import load_config, update_call_site_in_yaml
+from tests.conftest import require_access_denied
 
 _BASE = textwrap.dedent(
     """
@@ -1525,6 +1527,93 @@ def test_an_undecodable_overlay_is_refused_too(tmp_path, recorded):
     with pytest.raises(UnicodeDecodeError):
         load_config(cfg, check_api_keys=False)
     assert len(recorded) == 1
+
+
+def test_a_stat_failure_on_the_overlay_refuses_and_reports(tmp_path, recorded, caplog):
+    """Existence inspection can fail too (a symlinked overlay under a directory
+    with no search permission). Nothing in the file can be read, so the base
+    would lift every restriction it makes: the refusal is reported through the
+    same boundary as an unreadable overlay and the load stays refused. An ABSENT
+    overlay is not this case: `stat()` raises FileNotFoundError for it, the
+    loader maps that to "absent", and the base loads. This is the real-stat
+    path (no injected error), so it also pins the Python 3.14 behaviour where
+    `Path.is_file()` would have answered False for the permission error."""
+    cfg = _write(tmp_path, None)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "overlay.yaml").write_text("providers:\n  paid-a:\n    enabled: false\n")
+    (tmp_path / "model_routing.local.yaml").symlink_to(hidden / "overlay.yaml")
+    hidden.chmod(0)
+    try:
+        require_access_denied(hidden)
+        with (
+            caplog.at_level(logging.ERROR, logger="genesis.routing.config"),
+            pytest.raises(PermissionError),
+        ):
+            load_config(cfg, check_api_keys=False)
+    finally:
+        hidden.chmod(0o755)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and "load was REFUSED" in errors[0].getMessage()
+    assert len(recorded) == 1
+    assert recorded[0]["source"] == "routing"
+    assert recorded[0]["priority"] == "high"
+
+
+def test_a_stat_error_is_reported_once_until_the_cause_changes(
+    tmp_path, recorded, caplog, monkeypatch
+):
+    """A controlled stat EIO takes the same path: one ERROR line and one
+    observation per poll series, not one per poll, while every load refuses.
+
+    Patches `Path.stat` (the loader's inspection now goes through it on every
+    Python version; patching `Path.is_file` would miss the 3.14 path, where
+    `is_file` suppresses the error). The reporter's own `stat()` for the file
+    mtime fails the same way and falls back to 0.0, so while the cause is
+    unchanged the report identity is unchanged and it is not repeated; a
+    changed cause is a new report. The mtime-keyed "edited file reports
+    again" case is covered by `test_the_refusal_is_reported_once_per_file_version`,
+    where the file can still be statted."""
+    cfg = _write(tmp_path, "providers: {}\n")
+    local = tmp_path / "model_routing.local.yaml"
+    real_stat = Path.stat
+    cause = {"message": "Input/output error"}
+
+    def eio(self, *args, **kwargs):
+        if self == local:
+            raise OSError(errno.EIO, cause["message"], str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", eio)
+    with caplog.at_level(logging.ERROR, logger="genesis.routing.config"):
+        for _ in range(3):
+            with pytest.raises(OSError) as excinfo:
+                load_config(cfg, check_api_keys=False)
+            assert excinfo.value.errno == errno.EIO
+    assert len(recorded) == 1
+    assert len([r for r in caplog.records if "load was REFUSED" in r.getMessage()]) == 1
+
+    cause["message"] = "Input/output error (changed)"
+    with pytest.raises(OSError):
+        load_config(cfg, check_api_keys=False)
+    assert len(recorded) == 2, "a changed stat failure was not reported again"
+
+
+def test_a_broken_symlink_or_directory_overlay_is_absent(tmp_path, recorded):
+    """Absence stays absence under the stat-based check: `stat()` raising
+    FileNotFoundError (a broken symlink) and a non-regular entry (a directory
+    where the overlay file would be) both load the base, with no refusal —
+    the same answers `Path.is_file()` gave for them on every version."""
+    cfg = _write(tmp_path, None)
+    local = tmp_path / "model_routing.local.yaml"
+    local.symlink_to(tmp_path / "missing-target")
+    assert "paid-a" in load_config(cfg, check_api_keys=False).providers
+
+    local.unlink()
+    local.mkdir()
+    assert "paid-a" in load_config(cfg, check_api_keys=False).providers
+    assert recorded == []
 
 
 def test_a_parse_valid_but_invalid_overlay_still_falls_back(tmp_path, recorded):
