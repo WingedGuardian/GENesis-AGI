@@ -33,6 +33,7 @@ this design and says so.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import textwrap
@@ -1525,6 +1526,62 @@ def test_an_undecodable_overlay_is_refused_too(tmp_path, recorded):
     with pytest.raises(UnicodeDecodeError):
         load_config(cfg, check_api_keys=False)
     assert len(recorded) == 1
+
+
+def test_a_stat_failure_on_the_overlay_refuses_and_reports(tmp_path, recorded, caplog):
+    """Existence inspection can fail too (a symlinked overlay under a directory
+    with no search permission). Nothing in the file can be read, so the base
+    would lift every restriction it makes: the refusal is reported through the
+    same boundary as an unreadable overlay and the load stays refused. An ABSENT
+    overlay is not this case: `is_file()` answers False and the base loads."""
+    cfg = _write(tmp_path, None)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "overlay.yaml").write_text("providers:\n  paid-a:\n    enabled: false\n")
+    (tmp_path / "model_routing.local.yaml").symlink_to(hidden / "overlay.yaml")
+    hidden.chmod(0)
+    try:
+        with (
+            caplog.at_level(logging.ERROR, logger="genesis.routing.config"),
+            pytest.raises(PermissionError),
+        ):
+            load_config(cfg, check_api_keys=False)
+    finally:
+        hidden.chmod(0o755)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and "load was REFUSED" in errors[0].getMessage()
+    assert len(recorded) == 1
+    assert recorded[0]["source"] == "routing"
+    assert recorded[0]["priority"] == "high"
+
+
+def test_a_stat_error_is_reported_once_per_file_version(tmp_path, recorded, caplog, monkeypatch):
+    """A controlled stat EIO takes the same path: one ERROR line and one
+    observation per file version, not one per poll, while every load refuses."""
+    cfg = _write(tmp_path, "providers: {}\n")
+    local = tmp_path / "model_routing.local.yaml"
+    real_is_file = Path.is_file
+
+    def eio(self):
+        if self == local:
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", eio)
+    with caplog.at_level(logging.ERROR, logger="genesis.routing.config"):
+        for _ in range(3):
+            with pytest.raises(OSError) as excinfo:
+                load_config(cfg, check_api_keys=False)
+            assert excinfo.value.errno == errno.EIO
+    assert len(recorded) == 1
+    assert len([r for r in caplog.records if "load was REFUSED" in r.getMessage()]) == 1
+
+    stat = local.stat()
+    os.utime(local, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    with pytest.raises(OSError):
+        load_config(cfg, check_api_keys=False)
+    assert len(recorded) == 2, "an edited overlay was not reported again"
 
 
 def test_a_parse_valid_but_invalid_overlay_still_falls_back(tmp_path, recorded):
