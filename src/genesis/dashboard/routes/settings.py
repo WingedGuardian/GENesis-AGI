@@ -13,9 +13,8 @@ from genesis.mcp.health.settings import (
     _DOMAIN_VALIDATORS,
     _deep_merge,
     _load_yaml,
-    _load_yaml_local,
     _load_yaml_merged,
-    _local_filename,
+    _local_overlay_path,
     _prepare_ego_settings_write,
     _settings_write_lock,
     gate_disable_error,
@@ -222,18 +221,30 @@ async def settings_update(domain_name: str):
             # each other's changes.  The mutate function deep-merges the changes
             # on top of whatever config is currently on disk; if another process
             # wrote in the meantime, the CAS will retry (up to max_retries).
-            local_file = _local_filename(domain.config_filename)
+            # The mutate result is captured so the response below merges exactly
+            # what was published — for ego that preserves the one validated
+            # snapshot _prepare_ego_settings_write read (re-reading the overlay
+            # would consume a second snapshot).
+            written_local: dict = {}
+
+            def _merge_overlay(current: dict) -> dict:
+                merged_local = (
+                    ego_overlay if ego_overlay is not None
+                    else _deep_merge(current, changes)
+                )
+                written_local.clear()
+                written_local.update(merged_local)
+                return merged_local
+
             atomic_cas_yaml_write(
-                local_file,
-                mutate=lambda current: _deep_merge(current, changes)
-                if ego_overlay is None
-                else ego_overlay,
+                _local_overlay_path(domain.config_filename),
+                mutate=_merge_overlay,
                 provenance="user via dashboard PUT",
                 max_retries=3,
             )
             # Return the full merged view
             base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
-            merged = _deep_merge(base, new_local)
+            merged = _deep_merge(base, written_local)
         logger.info("Settings domain '%s' updated via dashboard (local overlay)", domain_name)
         if (
             domain_name == "autonomous_cli_policy"

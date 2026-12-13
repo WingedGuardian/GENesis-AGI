@@ -18,14 +18,10 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import json
-import logging
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
-
-logger = logging.getLogger(__name__)
 
 _PROVENANCE_HISTORY_MAX = 5
 

@@ -225,10 +225,8 @@ async def update_surplus_config():
     """Update surplus config via local overlay."""
     from genesis._config_overlay import ConfigWriteLockError
     from genesis.mcp.health.settings import (
-        _atomic_yaml_write,
-        _load_yaml_local,
         _load_yaml_merged,
-        _local_filename,
+        _local_overlay_path,
         _settings_write_lock,
         _validate_surplus,
     )
@@ -243,15 +241,15 @@ async def update_surplus_config():
 
     try:
         async with _settings_write_lock():
-            # Merge into local overlay — NEVER write to the base config
-            local = _load_yaml_local("surplus.yaml")
-            # _deep_merge is PURE — discarding its return wrote the UNMERGED overlay
-            # back for months (pre-existing bug surfaced by the 2026-08-18 review).
-            local = _deep_merge(local, data)
+            # Merge into local overlay — NEVER write to the base config.
+            # _deep_merge is PURE, so the mutate below (not a discarded local
+            # merge) is what lands the submitted data on the on-disk overlay.
             # Write via CAS compare-and-swap to protect against concurrent writers
-            # clobbering each other's changes; retry on conflict.
+            # clobbering each other's changes; retry on conflict. The path must
+            # be the user-config overlay — a bare basename would write into the
+            # server's cwd, which no loader reads.
             atomic_cas_yaml_write(
-                _local_filename("surplus.yaml"),
+                _local_overlay_path("surplus.yaml"),
                 mutate=lambda current: _deep_merge(current, data),
                 provenance="user via dashboard surplus PUT",
                 max_retries=3,

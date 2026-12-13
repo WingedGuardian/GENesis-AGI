@@ -783,6 +783,16 @@ def _local_filename(filename: str) -> str:
     return f"{stem}.local.yaml"
 
 
+def _local_overlay_path(filename: str) -> Path:
+    """Absolute path of the active .local.yaml overlay in the user config dir.
+
+    Writers must pass THIS to a generic atomic/CAS writer — never the bare
+    ``_local_filename()`` basename, which resolves against the process cwd
+    (the repo root under the server unit) where no loader ever reads.
+    """
+    return _USER_CONFIG_DIR / _local_filename(filename)
+
+
 def _load_yaml_local(filename: str) -> dict:
     """Read the .local.yaml overlay for a config file. Returns {} if none.
 
