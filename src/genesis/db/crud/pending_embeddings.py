@@ -26,6 +26,7 @@ async def create(
     extraction_timestamp: str | None = None,
     source_pipeline: str | None = None,
     source_subsystem: str | None = None,
+    commit: bool = True,
 ) -> str:
     await db.execute(
         """INSERT INTO pending_embeddings
@@ -53,7 +54,8 @@ async def create(
             source_subsystem,
         ),
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     return id
 
 
@@ -265,13 +267,14 @@ async def reset_failed_to_pending(
     return cursor.rowcount
 
 
-async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str) -> int:
+async def delete_by_memory(db: aiosqlite.Connection, *, memory_id: str, _commit: bool = True) -> int:
     """Delete all pending embeddings for a memory. Returns count deleted."""
     cursor = await db.execute(
         "DELETE FROM pending_embeddings WHERE memory_id = ?",
         (memory_id,),
     )
-    await db.commit()
+    if _commit:
+        await db.commit()
     return cursor.rowcount
 
 

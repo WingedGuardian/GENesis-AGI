@@ -35,6 +35,9 @@
           },
           {
             "context": "collected-floor"
+          },
+          {
+            "context": "skip-floor"
           }
         ]
       }

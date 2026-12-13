@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import stat
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from genesis.guardian.provisioning.ledger import ProvisioningLedger
 
@@ -42,12 +45,82 @@ def test_atomic_write_is_0600(tmp_path):
     assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
 
 
-def test_corrupt_ledger_returns_zero(tmp_path):
+@pytest.mark.parametrize("invalid", ["{ not json", "{}", "[null]", '[{"action":"grow_vm_disk"}]'])
+def test_invalid_ledger_is_preserved(tmp_path, invalid):
     led = ProvisioningLedger(tmp_path)
     f = tmp_path / "provisioning" / "ledger.json"
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text("{ not json")
-    assert led.actions_in_window() == 0  # never raises
+    f.write_text(invalid)
+    with pytest.raises(RuntimeError, match="provisioning ledger"):
+        led.actions_in_window()
+    assert not led.record_action("grow_vm_disk", "scsi0 +10G", True, True)
+    assert f.read_text() == invalid
+
+
+@pytest.mark.parametrize("invalid", [
+    {"verified": "false"}, {"target_bytes": "123"}, {"resolved_ts": "unknown"}, {"upid": []},
+])
+def test_invalid_action_fields_cannot_clear_a_protection(tmp_path, invalid):
+    led = ProvisioningLedger(tmp_path)
+    assert led.record_action("grow_vm_disk", "scsi0 +10G", False, False)
+    path = tmp_path / "provisioning" / "ledger.json"
+    entries = json.loads(path.read_text())
+    entries[0].update(invalid)
+    original = json.dumps(entries)
+    path.write_text(original)
+    with pytest.raises(RuntimeError, match="provisioning ledger"):
+        led.actions_in_window()
+    assert path.read_text() == original
+
+
+def test_disk_verification_cannot_mark_a_newer_grow(tmp_path):
+    led = ProvisioningLedger(tmp_path)
+    assert led.record_action("grow_vm_disk", "scsi0 +10G", False, False, target_bytes=10)
+    observed = led.latest_unverified_disk("scsi0")
+    assert led.record_action("grow_vm_disk", "scsi0 +10G", False, False, target_bytes=20)
+    assert not led.mark_latest_disk_verified("scsi0", expected=observed)
+    assert led.latest_unverified_disk("scsi0")["target_bytes"] == 20
+
+
+def _append_in_process(path, started, entered, release):
+    class PausingLedger(ProvisioningLedger):
+        def _atomic_write(self, path, obj):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("test did not release the writer")
+            return super()._atomic_write(path, obj)
+
+    started.set()
+    assert PausingLedger(path).record_action("grow_vm_disk", "scsi0 +10G", True, True)
+
+
+def test_independent_processes_serialize_ledger_updates(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    first_started, first_entered, release_first = (ctx.Event() for _ in range(3))
+    second_started, second_entered, release_second = (ctx.Event() for _ in range(3))
+    release_second.set()
+    first = ctx.Process(
+        target=_append_in_process, args=(tmp_path, first_started, first_entered, release_first),
+    )
+    second = ctx.Process(
+        target=_append_in_process, args=(tmp_path, second_started, second_entered, release_second),
+    )
+    first.start()
+    try:
+        assert first_entered.wait(10)
+        second.start()
+        assert second_started.wait(10)
+        second_entered.wait(1)
+    finally:
+        release_first.set()
+        for child in (first, second):
+            if child.pid is not None:
+                child.join(10)
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+    assert first.exitcode == second.exitcode == 0
+    assert ProvisioningLedger(tmp_path).actions_in_window() == 2
 
 
 def test_proposal_damper(tmp_path):
@@ -98,7 +171,8 @@ def test_mark_latest_disk_verified_clears_latch(tmp_path):
     led = ProvisioningLedger(tmp_path)
     led.record_action("grow_vm_disk", "scsi1 +32G", ok=False, verified=False,
                       target_bytes=64 * _GIB)
-    led.mark_latest_disk_verified("scsi1")
+    observed = led.latest_unverified_disk("scsi1")
+    assert observed is not None and led.mark_latest_disk_verified("scsi1", expected=observed)
     assert led.latest_unverified_disk("scsi1") is None
     # does NOT add a new mutation (rate cap unchanged)
     assert led.actions_in_window() == 1

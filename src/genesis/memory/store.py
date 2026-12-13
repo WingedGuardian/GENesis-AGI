@@ -16,7 +16,7 @@ from genesis.db.crud._id_resolve import NOT_FOUND as _NOT_FOUND
 from genesis.db.crud._id_resolve import PASSTHROUGH as _PASSTHROUGH
 from genesis.db.crud._id_resolve import normalize_id
 from genesis.db.request_database import run_resource_thread
-from genesis.memory._locks import memory_id_lock
+from genesis.memory._locks import memory_id_lock, write_memory_ids
 from genesis.memory.classification import classify_memory
 from genesis.memory.embeddings import EmbeddingProvider, EmbeddingUnavailableError
 from genesis.memory.linker import MemoryLinker
@@ -404,25 +404,28 @@ class MemoryStore:
             await self._resolve_supersede_target(supersedes)
             if supersedes and supersedes.strip() else None
         )
-        raw_content = content
-        # Surface form normalization: expand known aliases before embedding
-        try:
-            from genesis.memory.entity_resolution import normalize_content
+        # Stored as written: no alias rewrite (it turned "cc" inside paths and
+        # identifiers into "Claude Code"). Aliases shape entity keys only.
+        # Dedup: the text as written first; then the form the old rule stored,
+        # so content already held in that form is not stored twice.
+        legacy_content = content
+        if dedup:
+            try:
+                from genesis.memory.entity_resolution import legacy_normalize_content
 
-            content = normalize_content(content)
-        except Exception:
-            pass  # best-effort — never block a store on normalization failure
+                legacy_content = legacy_normalize_content(content)
+            except Exception:
+                legacy_content = content  # best-effort: raw dedup still runs
 
-        # Dedup normalized identity first; retain legacy raw-text compatibility.
         existing = None
         try:
             if dedup:
                 existing = await memory_crud.find_exact_duplicate(
                     self._db, content=content, source_subsystem=source_subsystem,
                 )
-            if dedup and existing is None and content != raw_content:
+            if dedup and existing is None and legacy_content != content:
                 existing = await memory_crud.find_exact_duplicate(
-                    self._db, content=raw_content, source_subsystem=source_subsystem,
+                    self._db, content=legacy_content, source_subsystem=source_subsystem,
                 )
         except Exception:
             # Dedup check is best-effort — never block a store on lookup failure
@@ -774,10 +777,13 @@ class MemoryStore:
                 # Preserve preconditions, sorted locks and exact-pair repair.
                 await self.supersede(old_id, new_id)
             else:
-                await self._mark_superseded(
-                    old_id, new_id, timestamp or datetime.now(UTC).isoformat(),
-                    strict=True,
-                )
+                async def publish():
+                    await self._validate_supersede_pair(old_id, new_id)
+                    await self._mark_superseded(
+                        old_id, new_id, timestamp or datetime.now(UTC).isoformat(),
+                        strict=True,
+                    )
+                await write_memory_ids(self._db, publish, old_id, new_id, commit=False)
         except Exception as exc:
             if existing and isinstance(exc, SupersedeUnresolved):
                 raise
@@ -849,19 +855,10 @@ class MemoryStore:
             ):
                 raise
             new_id = existing["superseded_by"]
-        # Self-check BEFORE the locks: sorted() of an equal pair would acquire
-        # the same asyncio lock twice and deadlock. _validate_supersede_pair
-        # re-checks harmlessly (reads only).
         if old_id == new_id:
             raise SupersedeUnresolved(old_id, "self_supersede", new_id)
-        # Both ids, in sorted order — a total acquisition order cannot cycle,
-        # which is the one sanctioned relaxation of _locks.py's
-        # one-lock-per-holder invariant (see that module's docstring). Holding
-        # both through validate + mark closes the validate→mark window: a
-        # delete or supersession of new_id can no longer commit in between and
-        # leave this supersession pointing at a missing/deprecated successor.
-        first, second = sorted((old_id, new_id))
-        async with memory_id_lock(first), memory_id_lock(second):
+        # Hold both through validation and publication so the successor stays eligible.
+        async def publish():
             # REPAIR PATH. If this exact supersession already committed in
             # SQLite, this call is a RETRY after a mirror failure, and
             # re-validating the successor would strand the very mirror the
@@ -925,6 +922,8 @@ class MemoryStore:
                 await self._validate_supersede_pair(old_id, new_id)
                 stamp = timestamp or datetime.now(UTC).isoformat()
             await self._mark_superseded(old_id, new_id, stamp, strict=True)
+
+        await write_memory_ids(self._db, publish, old_id, new_id, commit=False)
 
     async def _validate_supersede_pair(self, old_id: str, new_id: str) -> None:
         """Reject a pair that cannot express a correction. Reads only.
@@ -1096,6 +1095,7 @@ class MemoryStore:
                         self._db,
                         update_payload,
                         self._qdrant,
+                        settle_on_cancel=True,
                         collection=coll,
                         point_id=old_id,
                         payload={"deprecated": True, "merged_into": new_id},

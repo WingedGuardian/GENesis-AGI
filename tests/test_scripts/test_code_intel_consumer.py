@@ -8,6 +8,7 @@ faults; owner source/registration/intent, manager/kernel and waits are synthetic
 import fcntl
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -282,6 +283,106 @@ def test_complete_matching_unclaimed_ack_is_a_predicate(consumer):
     result = _fault(consumer, "claim-native", _wire("1", "unclaimed", consumer.hash, "gitnexus"), 1)
     assert result.returncode == 0 and not consumer.events(), result.stderr
     assert len(q.list_markers()) == 1 and _history(consumer) == []
+    # A held provider is no longer skipped silently (#5498).
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert ("native request not claimable (held, in flight, or no longer pending): "
+            + consumer.repo + " (tools=gitnexus) - see status-recovery") in log
+
+
+def _alerts(consumer):
+    return [json.loads(path.read_text())
+            for path in (consumer.directory / ".genesis/alerts/queue").glob("*.json")]
+
+
+def test_deferral_age_never_creates_or_converts_the_queue(queue):
+    """CodeRabbit on #5542: the read-only verb answers 0 without creating or converting state."""
+    path = queue.database_path()
+    home = Path(os.environ["GENESIS_HOME"])
+
+    def state():
+        return sorted(str(p.relative_to(home)) for p in home.rglob("*")) if home.exists() else []
+
+    assert not path.exists()
+    before = state()
+    assert queue.deferred_seconds("4408aa696643ed00", "cbm") == 0
+    assert state() == before  # no queue, lock file or directory created
+    queue._connect().close()  # an older (untyped) schema, as the creating connector leaves it
+    with sqlite3.connect(path) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+    assert version != queue._recovery.SCHEMA_VERSION
+    before, data = state(), path.read_bytes()
+    assert queue.deferred_seconds("4408aa696643ed00", "cbm") == 0
+    assert state() == before and path.read_bytes() == data  # not converted, no sidecar left
+    db = queue._read_only_queue()
+    try:  # rows address columns by name, as every queue reader expects (provider_state, executions)
+        assert db.execute("SELECT 7 AS seven").fetchone()["seven"] == 7
+    finally:
+        db.close()
+
+
+def test_deferral_clock_resets_after_a_budget_exhausted_request(consumer):
+    """Codex on #5542: a replacement request never inherits an exhausted request's clock."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0
+    with sqlite3.connect(q.database_path()) as db:  # the old request ended on its last attempt, 3 h ago
+        db.execute("UPDATE executions SET disposition='budget-exhausted', control_closure=json_set("
+                   "control_closure,'$.recorded_at',json_extract(control_closure,'$.recorded_at')-10800)")
+    assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0  # the replacement's first refusal
+    assert 0 <= q.deferred_seconds(consumer.hash, "gitnexus") < 600
+    assert _alerts(consumer) == []
+
+
+@pytest.mark.parametrize("seconds", ["7199", "7200"])
+def test_attempts_pending_for_two_hours_queue_one_alert(consumer, seconds):
+    """#5498: attempts that keep ending pending for 2 h alert once per request."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    output = consumer.directory / "wire-fault.bin"
+    output.write_bytes(_wire("1", "deferral-age", consumer.hash, "gitnexus", seconds))
+    result = consumer.run(TEST_FAULT_COMMAND="deferral-age", TEST_WIRE_PATH=str(output),
+                          TEST_FAULT_STATUS="0", TEST_FAULT_AFTER_REAL="0", TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[0]["typed_applied_state"] == "pending"
+    alerts = _alerts(consumer)
+    if seconds == "7199":
+        assert alerts == []
+        return
+    assert [(a["source"], a["title"], a["dedupe_key"]) for a in alerts] == [
+        ("code_intel", "Code-intel indexing deferred",
+         "code-intel-deferred:" + consumer.hash + ":gitnexus")]
+    assert consumer.repo in alerts[0]["body"] and "for 2 h" in alerts[0]["body"]
+
+
+def test_deferral_clock_starts_at_the_first_unresolved_attempt(consumer):
+    """An old request's first refusal does not alert; the clock resets on success."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    with sqlite3.connect(q.database_path()) as db:  # waited 3 h for an idle host
+        db.execute("UPDATE pending SET requested_at=requested_at-10800")
+    result = consumer.run(TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[0]["typed_applied_state"] == "pending"
+    assert 0 <= q.deferred_seconds(consumer.hash, "gitnexus") < 600
+    assert _alerts(consumer) == []
+    with sqlite3.connect(q.database_path()) as db:  # that attempt was 2 h ago
+        db.execute("UPDATE executions SET control_closure=json_set(control_closure,'$.recorded_at',"
+                   "json_extract(control_closure,'$.recorded_at')-7300)")
+    assert q.deferred_seconds(consumer.hash, "gitnexus") >= 7200
+    # The real deferral-age verb, its framing and the runner's parse, end to end.
+    result = consumer.run(TEST_GITNEXUS_RC="1")
+    assert result.returncode == 0, result.stderr
+    assert [row["typed_applied_state"] for row in _history(consumer)] == ["pending", "pending"]
+    alerts = _alerts(consumer)
+    assert [a["dedupe_key"] for a in alerts] == ["code-intel-deferred:" + consumer.hash + ":gitnexus"]
+    assert "for 2 h" in alerts[0]["body"]
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "deferral age unavailable" not in log
+    result = consumer.run()
+    assert result.returncode == 0, result.stderr
+    assert _history(consumer)[-1]["typed_applied_state"] == "consumed"
+    assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
 
 
 @pytest.mark.parametrize(
@@ -431,6 +532,34 @@ def test_actual_consumer_idle_gate_defers_before_claim(consumer, extra):
     result = consumer.run(**extra)
     assert result.returncode == 0 and not consumer.events(), result.stderr
     assert _history(consumer) == [] and q.list_markers()[0]["attempts"] == 0
+
+
+@pytest.mark.parametrize(
+    ("cpu", "io", "memory", "launch"),
+    [("0.00", "0.00", "0.00", True), ("20.50", "0.00", "0.00", False),
+     ("0.00", "20.50", "0.00", False), ("0.00", "0.00", "20.50", False),
+     ("0.00", None, "0.00", False)],
+)
+def test_captured_runner_uses_local_incus_pressure_before_claim(consumer, cpu, io, memory, launch):
+    root = consumer.directory / "synthetic cgroup"
+    root.mkdir()
+    for name, value in (("cpu", cpu), ("io", io), ("memory", memory)):
+        if value is not None:
+            (root / f"{name}.pressure").write_text(
+                f"some avg10={value} avg60=0.00 avg300=0.00 total=0\n"
+                f"full avg10={value} avg60=0.00 avg300=0.00 total=0\n"
+            )
+    pressure = consumer.runner.parent / "lib/proc_pressure.sh"
+    with pressure.open("a") as handle:
+        handle.write("\npressure_source() { printf incus; }\n"
+                     f"_pressure_cgroup_root() {{ printf %s {shlex.quote(str(root))}; }}\n")
+    queue = consumer.queue
+    queue.write_marker(consumer.repo, "gitnexus", "fast")
+    result = consumer.run(CODE_INTEL_FAKE_LOADAVG="99", CODE_INTEL_FAKE_IOWAIT="99")
+    assert result.returncode == 0, result.stderr
+    assert bool(consumer.events()) is launch
+    if not launch:
+        assert _history(consumer) == [] and queue.list_markers()[0]["attempts"] == 0
 
 
 @pytest.mark.parametrize("load,expected", [("3", 1), ("7", 0)])

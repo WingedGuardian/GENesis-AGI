@@ -35,6 +35,10 @@ async def create_all_tables(db: aiosqlite.Connection) -> None:
     # Schema migrations BEFORE indexes — migrations add columns that indexes may reference
     await _migrate_add_columns(db)
 
+    from genesis.db.relay_voice_schema import add_relay_voice_columns
+
+    await add_relay_voice_columns(db)
+
     from genesis.db.ego_windows_schema import install_ego_window_schema
 
     await install_ego_window_schema(db)

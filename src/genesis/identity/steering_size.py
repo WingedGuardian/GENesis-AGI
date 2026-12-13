@@ -7,7 +7,7 @@ shipped file plus the install's local layer) and raises an
 ``infrastructure_alert`` once the text passes 80% of the room, then again at
 each further 1,000 characters, resolving it when the text shrinks back below
 80%. A level check rather than a check at each write, so every way steering
-grows is covered: captured rules, dashboard saves, hand edits, a deploy that
+grows is covered: dashboard saves, hand edits, a deploy that
 grows the shipped file, and an install already past a step when this ships.
 """
 
@@ -108,7 +108,7 @@ async def check_steering_size(db, identity_dir: Path | None = None) -> None:
         identity_dir = identity_dir or Path(__file__).parent
         now = datetime.now(UTC)
         try:
-            text = read_identity(_NAME, identity_dir)
+            text = read_identity(_NAME, identity_dir, strict=True)
         except (OSError, UnicodeDecodeError, ValueError):
             # Unreadable says nothing about its size: neither alert nor resolve.
             # The session-start hook reports an unreadable identity file itself.

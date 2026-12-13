@@ -3784,3 +3784,50 @@ class TestScheduledRowsLineSeparators:
     def test_a_record_that_does_not_parse_makes_the_read_unreadable(self, monkeypatch, bad):
         monkeypatch.setenv("_TEST_GH_SCHEDULED_COMMENTS", _scheduled_marker(HEAD) + "\n" + bad)
         assert _mod._scheduled_review_rows("1") is None
+
+
+class TestCodexSignalGraphqlFlags:
+    """#5552: explicit owner/name must go via ``-f`` so all-digit logins are not coerced
+    to Int, while the ``{owner}/{repo}`` fallback keeps ``-F`` for gh placeholder substitution."""
+
+    def test_explicit_repo_sends_owner_and_name_with_f_and_number_with_F(self, monkeypatch):
+        monkeypatch.delenv("_TEST_GH_CODEX_SIGNAL", raising=False)
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=_signal(_clean_node(HEAD[:10])), stderr="")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+        result = _mod._codex_signal_evidence("42", repo="12345/my-repo")
+        assert result is not None
+        assert seen == [
+            [
+                "gh", "api", "graphql",
+                "-f", f"query={_mod._CODEX_SIGNAL_QUERY}",
+                "-f", "owner=12345",
+                "-f", "name=my-repo",
+                "-F", "number=42",
+            ]
+        ]
+
+    def test_missing_repo_keeps_F_for_gh_placeholder_substitution(self, monkeypatch):
+        monkeypatch.delenv("_TEST_GH_CODEX_SIGNAL", raising=False)
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=_signal(_clean_node(HEAD[:10])), stderr="")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+        result = _mod._codex_signal_evidence("42")
+        assert result is not None
+        assert seen == [
+            [
+                "gh", "api", "graphql",
+                "-f", f"query={_mod._CODEX_SIGNAL_QUERY}",
+                "-F", "owner={owner}",
+                "-F", "name={repo}",
+                "-F", "number=42",
+            ]
+        ]

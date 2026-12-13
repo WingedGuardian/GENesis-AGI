@@ -64,6 +64,7 @@ def make_handlers_v2(
     autonomous_cli_gate: object | None = None,
     proposal_workflow: object | None = None,
     payment_approvals: object | None = None,
+    owner_id: int | None = None,
 ):
     """Return V2 handler callbacks."""
     draft_streaming_enabled = os.environ.get(
@@ -85,6 +86,7 @@ def make_handlers_v2(
         autonomous_cli_gate=autonomous_cli_gate,
         proposal_workflow=proposal_workflow,
         payment_approvals=payment_approvals,
+        owner_id=owner_id,
     )
 
     def _wrap(cmd_fn):

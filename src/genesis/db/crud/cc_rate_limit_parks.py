@@ -7,8 +7,9 @@ re-runs the work; the retry's outcome resolves THIS row — ``resumed`` on succe
 or ``relimit`` (attempts+1, fresh reset, backoff) on a re-limit. Marking a park
 terminal at dispatch would sever that lineage (attempts never accumulate, the
 ``needs_user`` escalation becomes unreachable) — so the row stays ``resuming``
-between dispatch and outcome, reclaimed by ``recover_stale_resuming`` if the
-process dies mid-flight.
+between dispatch and outcome, settled by ``recover_stale_resuming`` if the
+process dies mid-flight: back to ``parked`` when its retry never started, or to
+``needs_user`` when the retry started and was cut off (it may have acted).
 
 Mirrors ``direct_session_queue`` (single-statement claim via UPDATE…RETURNING).
 """
@@ -71,6 +72,31 @@ _DISPATCHED_BY_TIME = """(
                            7200) + 1800)
            OR (q.status = 'dispatched' AND s.status = 'completed'
                AND (julianday('now') - julianday(s.completed_at)) * 86400.0 < 1800))"""
+
+
+# A retry that started and then died without finishing: a restart cut it off.
+# Its session is 'expired' (swept after a hard kill), 'failed' with the cancel
+# error the runner records on a graceful stop, or still 'active' (a hard kill
+# the sweep has not reached; callers combine this with NOT live). It may already
+# have acted, so its park is not re-run on its own (owner ruling 2026-12-09). A
+# retry that re-limited or failed for another reason is not cut off. Only the
+# park's newest retry counts: an older one from an earlier cycle says nothing
+# about the run now in question.
+_RESUME_CONTEXT = """CASE WHEN json_valid({q}.payload_json)
+               THEN json_extract({q}.payload_json, '$.caller_context') END
+          = 'rate_limit_resume:' || {park}"""
+_CUT_OFF_RETRY = """
+    SELECT 1 FROM direct_session_queue q
+    JOIN cc_sessions s ON s.id = q.session_id
+    WHERE q.id = (SELECT q2.id FROM direct_session_queue q2
+                  WHERE """ + _RESUME_CONTEXT.format(q="q2", park="{park}") + """
+                  ORDER BY q2.created_at DESC, q2.rowid DESC LIMIT 1)
+      AND q.status = 'dispatched'
+      AND (s.status IN ('active', 'expired')
+           OR (s.status = 'failed'
+               AND CASE WHEN json_valid(s.metadata)
+                        THEN json_extract(s.metadata, '$.error') END
+                   LIKE 'CancelledError%'))"""
 
 
 def _live_retry(park: str, live_session_ids) -> tuple[str, tuple]:
@@ -286,8 +312,13 @@ async def recover_stale_resuming(
     max_age_s: int = 7200,
     live_session_ids=None,
 ) -> int:
-    """Reclaim parks stuck in 'resuming' longer than max_age_s (retry lost to a
-    crash/restart between claim and outcome) back to 'parked' for another try.
+    """Settle parks stuck in 'resuming' longer than max_age_s (retry lost to a
+    crash/restart between claim and outcome). Returns how many were settled.
+
+    A park whose retry started and was cut off (_CUT_OFF_RETRY) goes to
+    'needs_user': the retry may have acted, so the owner decides whether it runs
+    again. Any other goes back to 'parked' for another try. One statement picks
+    the destination, so the cut-off check and the live check see one state.
 
     A park whose retry is still live (see _live_retry) is never reclaimed,
     however old its claim: a retry can run up to 4 h, and reclaiming it would
@@ -298,9 +329,15 @@ async def recover_stale_resuming(
     live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
     cutoff = (datetime.now(UTC) - timedelta(seconds=max_age_s)).isoformat()
     now = _now()
+    # One statement chooses the destination: with two, a retry leaving the
+    # runner's live set between them would skip the first and be re-parked by
+    # the second.
     cursor = await db.execute(
         """UPDATE cc_rate_limit_parks
-           SET status = 'parked', claimed_at = NULL, updated_at = ?
+           SET status = CASE WHEN EXISTS ("""
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + """) THEN 'needs_user' ELSE 'parked' END,
+               claimed_at = NULL, updated_at = ?
            WHERE status = 'resuming'
              AND (claimed_at IS NULL OR claimed_at < ?)
              AND NOT """
@@ -309,6 +346,61 @@ async def recover_stale_resuming(
     )
     await db.commit()
     return cursor.rowcount
+
+
+async def list_cut_off_needs_user(
+    db: aiosqlite.Connection, *, limit: int = 50, live_session_ids=None
+) -> list[dict]:
+    """needs_user parks whose retry was cut off, oldest first. Each is closed
+    once its alert is delivered, so older parks that ran out of attempts never
+    crowd one out of an alert.
+
+    A park whose retry is still live is not cut off: relimit sets needs_user from
+    inside a retry that ran out of attempts, before its session is marked failed.
+    """
+    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
+    cursor = await db.execute(
+        "SELECT * FROM cc_rate_limit_parks WHERE status = 'needs_user' AND EXISTS ("
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + ") AND NOT "
+        + live_sql
+        + " ORDER BY created_at LIMIT ?",
+        (*live_params, limit),
+    )
+    return [dict(r) for r in await cursor.fetchall()]
+
+
+async def close_alerted_cut_off(
+    db: aiosqlite.Connection, park_id: str, *, live_session_ids=None
+) -> bool:
+    """Close a cut-off park once its owner alert is delivered (owner ruling
+    2026-12-09: alert once). It stays readable (terminal rows are pruned after
+    45 days) so its request can be run again on request.
+
+    The cut-off condition is checked again in this statement, with no live
+    retry: a retry that re-limited while the alert was sent is no longer cut
+    off, and its park keeps its own repeating alert."""
+    live_sql, live_params = _live_retry("cc_rate_limit_parks.id", live_session_ids)
+    cursor = await db.execute(
+        """UPDATE cc_rate_limit_parks
+           SET status = 'cancelled', updated_at = ?
+           WHERE id = ? AND status = 'needs_user' AND EXISTS ("""
+        + _CUT_OFF_RETRY.format(park="cc_rate_limit_parks.id")
+        + ") AND NOT "
+        + live_sql,
+        (_now(), park_id, *live_params),
+    )
+    await db.commit()
+    return cursor.rowcount == 1
+
+
+async def was_cut_off(db: aiosqlite.Connection, park_id: str) -> bool:
+    """Did a retry of *park_id* start and then die without finishing?"""
+    cursor = await db.execute(
+        "SELECT EXISTS (" + _CUT_OFF_RETRY.format(park="?") + ")", (park_id,)
+    )
+    row = await cursor.fetchone()
+    return bool(row and row[0])
 
 
 async def has_live_retry(db: aiosqlite.Connection, park_id: str, live_session_ids=None) -> bool:
