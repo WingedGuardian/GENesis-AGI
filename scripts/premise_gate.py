@@ -66,6 +66,20 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    label file skips this rule (the log says so) and leaves the other labels to
    the rules above. Not covered: an issue a workflow opens with its own token,
    which starts no run at all, so those filers pass their labels themselves.
+5. **No invitation while waiting.** An invitation label (``INVITE_LABELS``:
+   ``help wanted``, ``good first issue``, ``first-timers-only``) never stays beside
+   a hold label (``HOLD_LABELS``: ``blocked``, ``proposal``,
+   ``needs-architecture-session``, ``parked``): the gate removes the invitation
+   (owner ruling 2026-12-12, after a contributor took a blocked issue). It runs at
+   the end of the label job, judging the labels as the run leaves them, so a
+   ``proposal`` it adds counts at once. Adding a hold label (other than
+   ``proposal``) or an invitation runs the whole label job, like a ``bug`` or axis
+   relabel, so a pending open-time run a concurrency cancel drops is not lost.
+   Names compare without case, as GitHub's do. It only removes: restoring the
+   invitation once the hold clears is a maintainer's call. The invitation is
+   also the difficulty label filing requires (``file_tracker_issue.py``), so the
+   issue's timeline is where the restorer reads which one it carried. Nothing is
+   removed when the current labels could not be read (``STALE``).
 
 ``python3 scripts/premise_gate.py check <issue>`` is the read-only check a
 session runs BEFORE applying ``devin-ready`` (exit 0 ready, 1 answers missing or
@@ -163,6 +177,16 @@ _LABEL_DEFS[LABELS_FLAG] = (
 )
 DEVIN_LABEL = "devin-ready"
 BUG_LABEL = "bug"
+#: Labels that invite outside contributors to take an issue.
+INVITE_LABELS = ("help wanted", "good first issue", "first-timers-only")
+#: An issue carrying one of these is waiting (on a prerequisite, an owner decision,
+#: an architecture session, or deliberately parked), so it invites nobody (rule 5).
+HOLD_LABELS = ("blocked", PROPOSAL_LABEL, "needs-architecture-session", "parked")
+#: Hold labels whose ADD runs the whole label job (rule 5 included). ``proposal``
+#: is not one: a hand-set
+#: ``proposal`` decides nothing and the label job does not run on it (owner ruling
+#: 2026-11-15); the gate's own ``proposal`` add is judged in the same run instead.
+HOLD_EVENT_LABELS = ("blocked", "needs-architecture-session", "parked")
 #: A bug report answers whether the bug is REAL, not how to build a change (owner
 #: ruling 2026-10-28): each answer closes a way a false report happens.
 VERIFICATION_TITLE = re.compile(r"verification\b", re.IGNORECASE)
@@ -349,10 +373,13 @@ def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:
     label added or removed by hand decides nothing (and stays until the next
     edit; the label job does not run on that event, by owner ruling)."""
     proposal = _plan_gate.is_proposal(premise_answers(strip_quoted(issue.get("body") or "")))
-    if proposal and PROPOSAL_LABEL not in labels:
+    # Matched without case, as GitHub matches label names, so a repository whose
+    # label is spelled `Proposal` re-syncs it too (rule 5 reads it the same way).
+    held = sorted(n for n in labels if n.casefold() == PROPOSAL_LABEL)
+    if proposal and not held:
         plan.add.append(PROPOSAL_LABEL)
-    elif not proposal and PROPOSAL_LABEL in labels:
-        plan.remove.append(PROPOSAL_LABEL)
+    elif not proposal and held:
+        plan.remove.extend(held)
 
 
 #: Each required section's title rule: the name at the start of the heading,
@@ -659,6 +686,32 @@ def owed_message(issue: dict) -> str:
     )
 
 
+def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
+    """Rule 5: an issue that is waiting invites no outside contributor. Judged on
+    the labels as this run leaves them (``labels`` plus ``plan.add`` minus
+    ``plan.remove``), because a label added with the workflow's token starts no
+    new run: a ``proposal`` added here must count now. Only removes; restoring an
+    invitation once the hold clears is a maintainer's call. Nothing is removed
+    when the current labels could not be read (``STALE``): the hold may have
+    been cleared since the snapshot, removing a hold starts no run, and a wrong
+    removal is never undone."""
+    if issue.get(STALE):
+        print(
+            "premise_gate: rule 5 skipped: the issue's current labels could not be read",
+            file=sys.stderr,
+        )
+        return
+    after = (labels | set(plan.add)) - set(plan.remove)
+    folded = {name.casefold() for name in after}  # GitHub label names ignore case
+    if any(h in folded for h in HOLD_LABELS):
+        plan.remove.extend(n for n in sorted(after) if n.casefold() in INVITE_LABELS)
+
+
+def _rule5_label(name: str | None) -> bool:
+    """A label whose ADD re-runs the label job for rule 5 (not ``proposal``)."""
+    return bool(name) and name.casefold() in (*HOLD_EVENT_LABELS, *INVITE_LABELS)
+
+
 def decide(event: dict) -> Plan:
     """The label and comment changes for one ``issues`` event payload."""
     action = event.get("action") or ""
@@ -689,9 +742,9 @@ def decide(event: dict) -> Plan:
         # could land a stale flag the label job never re-checks.
         return plan
 
-    relabelled = action in ("labeled", "unlabeled") and (
-        changed == BUG_LABEL or _axis_label(changed)
-    )
+    relabelled = (
+        action in ("labeled", "unlabeled") and (changed == BUG_LABEL or _axis_label(changed))
+    ) or (action == "labeled" and _rule5_label(changed))
     if action not in ("opened", "edited", "reopened") and not relabelled:
         return plan
     _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
@@ -699,6 +752,7 @@ def decide(event: dict) -> Plan:
     _sync_summary_label(plan, issue, labels)
     _sync_sections_label(plan, issue, labels)
     _sync_labels_flag(plan, issue, labels)
+    _sync_invitation(plan, issue, labels)
     return plan
 
 
