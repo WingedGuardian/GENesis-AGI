@@ -429,8 +429,11 @@ def test_result_token_not_running(tmp_path):
 
 
 def test_result_token_already_isolated(tmp_path):
+    # When device is already attached and it's an LVM ext4 volume, the
+    # fixed-inode warning must be reported even in the idempotency path
+    # (issue #2681).
     rc, res, _ = _result(_sandbox(tmp_path, INCUS_DEVICE_ATTACHED=1))
-    assert rc == 0 and res == "already-isolated"
+    assert rc == 0 and res == "lvm-ext4-fixed-inodes"
 
 
 def test_result_token_live_cc_reports_reason_and_count(tmp_path):

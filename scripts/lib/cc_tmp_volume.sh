@@ -162,6 +162,26 @@ cc_tmp_volume_apply() {
     if incus config device get "$c" "$dev" source >/dev/null 2>&1; then
         _cctmpvol_result="already-isolated"
         echo "  cc-tmp already on a dedicated volume (device '$dev' on '$c')."
+
+        # Perform read-only filesystem classification on the already-attached path
+        # (issue #2681: report ext4 fixed-inode warning without detaching/recreating)
+        local vol="$(_cctmpvol_volume_name "$c")"
+        local pool="$(_cctmpvol_pool "$c")"
+        if [[ -n "$pool" ]]; then
+            local driver
+            driver="$(incus storage show "$pool" 2>/dev/null | awk -F': *' '/^driver:/ {print $2; exit}')"
+            if [[ "$driver" == "lvm" ]]; then
+                local vol_fs
+                vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)" || vol_fs=""
+                [[ -n "$vol_fs" ]] || vol_fs="ext4"
+                if [[ "$vol_fs" == "ext4" ]]; then
+                    _cctmpvol_result="lvm-ext4-fixed-inodes"
+                    echo "  + existing LVM volume '$pool/$vol' is ext4 (fixed inode table) — not"
+                    echo "    recreated; conversion belongs to the migration tooling (#2611)."
+                fi
+            fi
+        fi
+
         return 0
     fi
 
