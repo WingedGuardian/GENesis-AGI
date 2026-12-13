@@ -240,6 +240,23 @@ async def test_stated_numerator_is_zero_not_none_for_empty_window(db):
 
 
 @pytest.mark.asyncio
+async def test_stated_share_empty_window_on_mature_ledger_raises_no_observation(db):
+    """Aged-out window: share is None (no denominator), so no falsifier fires.
+
+    The only prediction is the 29-day maturity anchor itself, outside the
+    window — the ledger is mature but the window holds no rows.
+    """
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    await _seed_prediction(db, "p-old", days_ago=29)
+    result = await _run(db)
+    assert result["stated_denominator"] == 0
+    assert result["stated_numerator"] == 0
+    assert result["stated_share"] is None
+    assert result["stated_window_mature"] is True
+    assert await _stated_share_observations(db, 0, 0) == []
+
+
+@pytest.mark.asyncio
 async def test_stated_share_fields_reported_without_cells(db):
     """The ledger summary is global: a domain with no cells still reports it."""
     await _seed_prediction(db, "p1")

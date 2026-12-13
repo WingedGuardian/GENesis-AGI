@@ -230,6 +230,30 @@ async def test_stated_share_window_empty_is_zero_not_null(db):
     }
 
 
+async def test_stated_share_window_empty_window_on_mature_ledger(db):
+    """An aged-out window on an old ledger: 0/0 counts, still mature.
+
+    The window rows are gone but the earliest row predates the cutoff, so the
+    single-statement snapshot must still report ``oldest`` (carried by the
+    LEFT JOIN sentinel row) and ``mature`` — losing either would read a
+    collected ledger as a young one.
+    """
+    old = NOW - timedelta(days=30)
+    old_row = await _mk(
+        db,
+        subject_ref_id="old",
+        provenance="stated",
+        now=old,
+        deadline_at=(old + timedelta(hours=12)).isoformat(),
+    )
+    window = await lp.stated_share_window(db, now=NOW)
+    assert window["total"] == 0
+    assert window["stated"] == 0
+    assert window["oldest"] == old_row["created_at"]
+    assert window["mature"] is True
+    assert window["cohort_fingerprint"] == hashlib.sha256(b"").hexdigest()
+
+
 async def test_stated_share_window_counts_only_the_window(db):
     old = NOW - timedelta(days=30)
     await _mk(

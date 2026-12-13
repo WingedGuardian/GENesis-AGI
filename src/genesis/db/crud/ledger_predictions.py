@@ -212,7 +212,8 @@ async def stated_share_window(
 ) -> dict:
     """Stated-confidence counts over a trailing window (WS-2 P3 secondary falsifier).
 
-    One statement returns the window counts AND the ledger's earliest row, so a
+    One statement returns the window rows AND the ledger's earliest row (via a
+    ``MIN(created_at)`` bounds subquery the window LEFT JOINs against), so a
     caller can tell a real four-week sample from a window that merely spans four
     weeks on the calendar: the window filter alone cannot prove the ledger has
     been collecting that long. ``mature`` is True once the earliest prediction
@@ -220,11 +221,12 @@ async def stated_share_window(
     whole window).
 
     ``total``/``stated`` are counted from the SAME fetched window rows as the
-    fingerprint below, so the counts and the fingerprint always describe one
-    row set even if a prediction lands mid-read; an empty window naturally
-    yields 0/0 here (a SQL ``SUM`` over no rows would return NULL). The share
-    itself stays the caller's business: it is None when the denominator is
-    zero.
+    fingerprint below, and ``oldest`` rides that same statement, so counts,
+    fingerprint and maturity always describe one snapshot even if a prediction
+    lands mid-read; an empty window yields 0/0 here (the LEFT JOIN's single
+    NULL-id sentinel row carries ``oldest``; a SQL ``SUM`` over no rows would
+    return NULL). The share itself stays the caller's business: it is None when
+    the denominator is zero.
 
     ``cohort_fingerprint`` is a SHA-256 over the ordered ``(id, provenance)``
     pairs of the rows IN the window. Counts alone cannot identify evidence: a
@@ -237,17 +239,21 @@ async def stated_share_window(
     """
     now = now or datetime.now(UTC)
     cutoff = canonical_iso((now - timedelta(days=window_days)).isoformat())
-    cursor = await db.execute("SELECT MIN(created_at) FROM ledger_predictions")
-    (oldest,) = await cursor.fetchone()
-    cohort_cursor = await db.execute(
-        "SELECT id, provenance FROM ledger_predictions "
-        "WHERE created_at >= ? ORDER BY created_at, id",
+    cursor = await db.execute(
+        "SELECT l.id, l.provenance, b.oldest FROM "
+        "(SELECT MIN(created_at) AS oldest FROM ledger_predictions) b "
+        "LEFT JOIN ledger_predictions l ON l.created_at >= ? "
+        "ORDER BY l.created_at, l.id",
         (cutoff,),
     )
     total = 0
     stated = 0
+    oldest = None
     cohort_hash = hashlib.sha256()
-    for pid, provenance in await cohort_cursor.fetchall():
+    for pid, provenance, row_oldest in await cursor.fetchall():
+        oldest = row_oldest
+        if pid is None:  # empty window: the LEFT JOIN sentinel row carries only `oldest`
+            continue
         cohort_hash.update(f"{pid}\x00{provenance}\n".encode())
         total += 1
         if provenance == "stated":
