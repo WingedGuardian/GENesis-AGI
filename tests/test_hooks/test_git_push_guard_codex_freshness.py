@@ -560,7 +560,7 @@ class TestSmartDeltaFreshness:
         block, msg, verified = _mod._check_codex_reviewed_head("5")
         assert block is True and verified is None
         assert "SUBSTANTIAL" in msg
-        assert "stale-review-override" in msg
+        assert "the owner's stale-review override" in msg
 
     def test_stale_unclassifiable_delta_blocks(self, monkeypatch):
         # Triviality is an exception granted only on positive evidence — an
@@ -576,7 +576,7 @@ class TestSmartDeltaFreshness:
         monkeypatch.setenv("_TEST_GH_COMPARE", _compare_json("identical"))
         block, msg, _ = _mod._check_codex_reviewed_head("5")
         assert block is True  # absent is not narrowed by smart-delta
-        assert "stale-review-override" in msg
+        assert "the owner's stale-review override" in msg
 
 
 class TestContributionFetchLivePath:
@@ -1534,7 +1534,7 @@ class TestCleanCommentFreshness:
         # The block explains itself, and names the route that does work.
         assert f"clean comment naming commit {HEAD[:10]} was read but not accepted" in msg
         assert "does not resolve uniquely to the head" in msg
-        assert "# substitute-review" in msg
+        assert "substitute-review approval" in msg
 
     def test_stale_review_object_and_clean_comment_at_head_still_blocks(self, monkeypatch):
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
@@ -2082,7 +2082,7 @@ class TestScheduledGateBlockMessageBranchesOnCause:
         assert f"head={HEAD}" in msg, "the full 40-hex head must be quoted verbatim"
         assert "genesis-scheduled-review" in msg
         assert "kind=" in msg
-        assert "# scheduled-review-override" in msg
+        assert "scheduled-review override" in msg
         assert "leaks" in msg
 
 
@@ -3534,7 +3534,7 @@ class TestCleanSignalAtHead:
         assert block is True
         assert f"summary naming commit {HEAD[:7]} was read but not accepted" in msg
         assert reason in msg
-        assert "cannot clear this block" in msg and "# substitute-review" in msg
+        assert "cannot clear this block" in msg and "substitute-review approval" in msg
 
     def test_a_signal_for_an_older_commit_is_explained_but_not_permanent(self, monkeypatch):
         self._setup(monkeypatch, _summary_node(STALE[:7]))
