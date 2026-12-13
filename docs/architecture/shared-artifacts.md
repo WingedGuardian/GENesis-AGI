@@ -50,6 +50,7 @@ readers:
   - src/genesis/onboarding/floor.py
   - scripts/guardian-gateway.sh
   - scripts/cc-slot.sh
+  - scripts/backup.sh
 allowlist:
   - src/genesis/guardian/credential_bridge.py
 ```
@@ -75,5 +76,8 @@ allowlist:
   the session survives without a re-login prompt. Default `conditional` (inject
   only when the login is dead); `always` overrides a live login (loses Remote
   Control / connectors); `off` disables. Lever `GENESIS_CC_SLOT_OAUTH`.
+- `scripts/backup.sh` — reads `~/.genesis/cc_oauth_token.env` (§8) to encrypt it
+  into the backup's `creds/` payload, so a rebuild can restore it; it never
+  injects the token anywhere.
 - `guardian/credential_bridge.py` (allowlist) — the loader/propagator home
   (`load_cc_oauth_token`, `_CC_TOKEN_SOURCE`), not a business consumer.
