@@ -232,7 +232,7 @@ _SPEAKABLE_SYMBOL_RE = re.compile(r"[<>{}\[\]|\\;$]")
 # sanitizes before the adapter does) would read "- " as a list marker and
 # delete the sign. Speak the sign with the symbol so the output is safe to
 # reprocess.
-_SIGN_BEFORE_SYMBOL_RE = re.compile(r"([-+*]+)([<>{}\[\]|\\;$])")
+_SIGN_RUN_RE = re.compile(r"[-+*]+")
 _SIGN_WORDS = {"-": "minus", "+": "plus", "*": "asterisk"}
 # Thousands grouping requires exactly three digits after each comma, so a
 # sentence comma after an integer amount ("$5, tax $1") is not swallowed
@@ -265,9 +265,13 @@ def _render_symbols_for_speech(text: str) -> str:
     text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars ", text)
     # Speak a sign attached to a symbol ("-[1, 2]" -> "minus open bracket"),
     # so the rendered text cannot be mistaken for a list item on a second pass.
-    text = _SIGN_BEFORE_SYMBOL_RE.sub(
+    # The symbol itself is rendered by the pass below; the caller collapses
+    # the padding spaces. A bare sign ("5 - 3", "- item") is left alone.
+    text = _SIGN_RUN_RE.sub(
         lambda m: (
-            f" {' '.join(_SIGN_WORDS[c] for c in m.group(1))} {_SPEAKABLE_SYMBOLS[m.group(2)]} "
+            " " + " ".join(_SIGN_WORDS[c] for c in m.group()) + " "
+            if m.end() < len(text) and text[m.end()] in _SPEAKABLE_SYMBOLS
+            else m.group()
         ),
         text,
     )
