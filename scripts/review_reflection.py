@@ -33,7 +33,7 @@ hole; a closed grammar has none of those to handle::
 No-defect dispositions use ``c<ID> no-defect reply=<ID>`` for inline findings
 or ``r<reviewID>:<count> no-defect comment=<ID>`` / ``i<ID> no-defect comment=<ID>``.
 The cited maintainer reply must answer that inline finding on this PR; a cited
-issue comment must start with ``No-defect: <full-key>`` followed by a nonempty
+issue comment must start with ``No-defect: <full-key>`` (after at most one exact ``(aside)`` line) followed by a nonempty
 rationale. A review-body key covers its entire counted group, not one ordinal.
 Citations must predate the reflection (including edits). ``Decision: acknowledge``
 is allowed only for nonempty all-no-defect reflections. Offline validation checks
@@ -1191,8 +1191,17 @@ def validated_dispositions(
             if record.get("in_reply_to_id") != int(key[1:]):
                 continue
         else:
-            first, separator, rationale = body.partition("\n")
-            if first.removesuffix("\r") != f"No-defect: {key}" or not separator or not rationale.strip():
+            lines = body.split("\n")
+            # A Devin-built PR needs one exact "(aside)" line first, or the comment starts a paid session.
+            if lines[0].removesuffix("\r") == "(aside)":
+                lines = lines[1:]
+                if lines and not lines[0].strip():
+                    lines = lines[1:]
+            if (
+                not lines
+                or lines[0].removesuffix("\r") != f"No-defect: {key}"
+                or not "\n".join(lines[1:]).strip()
+            ):
                 continue
         made = _parse_when(made_at)
         stamps = [_parse_when(record.get(name)) for name in ("created_at", "updated_at")]
