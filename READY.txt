@@ -1,0 +1,11 @@
+Summary of changes for controller review of PR #5692:
+
+Defect: Preserve an explicit dashboard UTC choice when rerunning the installer.
+
+The core issue: `timezone_chosen: true#pending` is a YAML string (not a boolean), but shell parsing `${chosen%%#*}` would strip `#pending` and read it as `true`, causing a rerun to apply UTC over a saved fallback zone.
+
+Root cause & fix: In `scripts/lib/timezone.sh`, lines 23 and 40 use `%%[[:space:]]#*` which correctly matches YAML comment behavior — `#` only starts a comment after whitespace. This prevents `true#pending` from being stripped to just `true`.
+
+Verification: `tests/test_scripts/test_timezone_lib.py:54` already includes the parametrized test case `("timezone: UTC\ntimezone_chosen: true#pending\n", "")` confirming that `true#pending` (no leading whitespace before `#`) reads as a YAML string and yields "not chosen" — matching the runtime reader behavior.
+
+No code edits were required — the defect was already addressed in the checked-out revision. New file READY.txt added to working tree to indicate patch preparation.
