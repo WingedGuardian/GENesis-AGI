@@ -780,6 +780,35 @@ class UserEgoContextBuilder:
         except (ValueError, TypeError):
             return None
 
+    @staticmethod
+    def _parse_ts(iso_timestamp: str | None) -> datetime | None:
+        """Parse a stored timestamp, assuming UTC when it carries no zone."""
+        if not iso_timestamp:
+            return None
+        try:
+            dt = datetime.fromisoformat(iso_timestamp)
+        except (ValueError, TypeError):
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
+
+    @classmethod
+    def _escalation_age(cls, iso_timestamp: str | None) -> str:
+        """Hour-granular age for an escalation ('16h ago').
+
+        The escalation window is 48h, so a day-granular label ('today') would
+        hide exactly the ordering this section has to expose: a claim from 16
+        hours ago against its correction from one hour ago.
+        """
+        dt = cls._parse_ts(iso_timestamp)
+        if dt is None:
+            return "?"
+        hours = int((datetime.now(UTC) - dt).total_seconds() // 3600)
+        if hours < 1:
+            return "<1h ago"
+        if hours < 48:
+            return f"{hours}h ago"
+        return f"{hours // 24}d ago"
+
     # Pure-infrastructure keywords — escalations containing these are
     # filtered from the user ego's view.  The genesis ego handles infra;
     # the user ego only sees user-impacting escalations.
@@ -808,6 +837,13 @@ class UserEgoContextBuilder:
         are filtered out — the genesis ego owns those.  The user ego only sees
         escalations with potential user impact (outreach failures, dispatch
         issues, etc.).
+
+        Escalations carry no supersession link, so an older, confidently-worded
+        one can outrank a newer, hedged one that corrects it purely by priority
+        ordering.  The fix here is the cheapest of the issue's options: surface
+        every escalation with its age and flag a newer one from the same source
+        as possibly superseding an older one, so the reader sees the conflict
+        instead of only the winner.
         """
         lines = ["## Genesis Ego Escalations\n"]
 
@@ -835,16 +871,13 @@ class UserEgoContextBuilder:
             lines.append("*Could not query escalations.*\n")
             return "\n".join(lines)
 
-        # Filter out pure infrastructure escalations — the genesis ego
-        # handles those.  Keep escalations with user-facing impact.
-        # (id is r[0] now, so content is r[2].)
-        rows = [
-            r for r in rows if not any(kw in r[2].lower() for kw in self._INFRA_ESCALATION_KEYWORDS)
-        ]
-
-        # Read-receipt (non-fatal): these escalations were pulled into the user
-        # ego's context this cycle; already-seen ones demote below unread next
-        # cycle. r[0] is the observation id.
+        # Read-receipt (non-fatal) for EVERY row the query pulled, recorded
+        # before the infra filter below. A filtered row used to keep
+        # retrieved_count at 0, so `(retrieved_count > 0)` sorted it
+        # unread-first forever: it was selected, hidden, and selected again,
+        # permanently holding one of the LIMIT slots against rows the user
+        # actually needs to see. The row was read this cycle even when its
+        # text is not shown; the receipt says so. r[0] is the observation id.
         if receipt_ids is not None:
             receipt_ids.extend(row[0] for row in rows)
         else:
@@ -855,9 +888,39 @@ class UserEgoContextBuilder:
             except Exception:
                 logger.debug("Failed to record escalation read-receipts", exc_info=True)
 
+        # Filter out pure infrastructure escalations — the genesis ego
+        # handles those.  Keep escalations with user-facing impact.
+        # (id is r[0] now, so content is r[2].)
+        rows = [
+            r for r in rows if not any(kw in r[2].lower() for kw in self._INFRA_ESCALATION_KEYWORDS)
+        ]
+
         if not rows:
             lines.append("*No escalations from Genesis ego.*\n")
             return "\n".join(lines)
+
+        # Supersession marks. The rows are listed in priority-first order, so
+        # an older, higher-priority escalation can be shown above a newer one
+        # from the same source that corrects it. "Newer" is a fact about
+        # created_at, not about where priority sorting put a row: a row is
+        # flagged when a NEWER same-source escalation is listed anywhere,
+        # because the reader may otherwise read the older claim as current.
+        # This is a marker, not a resolution: without a contradiction signal
+        # (which the writer cannot currently set) both stay visible.
+        newest_by_source: dict[str, datetime] = {}
+        for _id, source, _content, _priority, created_at in rows:
+            ts = self._parse_ts(created_at)
+            if ts is None:
+                continue
+            if source not in newest_by_source or ts > newest_by_source[source]:
+                newest_by_source[source] = ts
+
+        def supersession_note(source: str, created_at: str | None) -> str:
+            ts = self._parse_ts(created_at)
+            newest = newest_by_source.get(source)
+            if ts is None or newest is None or ts >= newest:
+                return ""
+            return " · possibly superseded: a newer escalation from this source is listed"
 
         if depth == "light":
             crit = sum(1 for r in rows if r[3] == "critical")
@@ -870,11 +933,14 @@ class UserEgoContextBuilder:
             return f"## Genesis Ego Escalations\n{', '.join(parts)}.\n"
 
         lines.append(f"**{len(rows)} escalations** needing your attention:\n")
-        for _id, _source, content, priority, created_at in rows:
-            age = self._days_ago(created_at) or "?"
+        for _id, source, content, priority, created_at in rows:
+            age = self._escalation_age(created_at)
             short = content[:300] + "..." if len(content) > 300 else content
             short = short.replace("\n", " ")
-            lines.append(f"- [{age}] [{priority}] {short}")
+            lines.append(
+                f"- [{age}] [{priority}] [{source}] {short}"
+                f"{supersession_note(source, created_at)}"
+            )
 
         lines.append(
             "\nThese are issues the Genesis ego couldn't resolve alone. "
