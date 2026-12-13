@@ -22,8 +22,8 @@ def _pr(body="", *, number=1, author="Owner", comments=None, reviews=None, files
     }
 
 
-def _review(login, state="COMMENTED"):
-    return {"author": {"login": login}, "state": state}
+def _review(login, state="COMMENTED", **extra):
+    return {"author": {"login": login}, "state": state, **extra}
 
 
 # --- spec_or_plan_reference ---------------------------------------------------
@@ -77,6 +77,19 @@ def test_single_run_summary_is_not_failing_then_passing():
     assert row["evidence"]["failing_then_passing_test"]["pass_after"] is False
 
 
+def test_zero_count_runs_are_not_red_green_evidence():
+    for body in ["Before: 0 failed\nAfter: 10 passed",
+                 "Before: 1 failed\nAfter: 0 passed, 1 failed",
+                 "0 failed before the fix; 10 passed after the fix"]:
+        row = mod.detect(_pr(body))
+        assert row["artifacts"]["failing_then_passing_test"] is False, body
+    zero = mod.detect(_pr("Before: 0 failed; After: 10 passed"))
+    assert zero["evidence"]["failing_then_passing_test"]["fail_before"] is False
+    # The valid counted case still counts on both sides.
+    valid = mod.detect(_pr("Before: 1 failed\nAfter: 10 passed"))
+    assert valid["artifacts"]["failing_then_passing_test"] is True
+
+
 # --- red_cause ----------------------------------------------------------------
 
 def test_red_cause_strict_but_root_cause_is_evidence_only():
@@ -121,6 +134,28 @@ def test_independent_review_is_case_insensitive_on_author():
 def test_missing_review_author_never_counts():
     pr = _pr(reviews=[{"author": None, "state": "APPROVED"}, {"state": "APPROVED"}])
     assert mod.detect(pr)["artifacts"]["independent_review"] is False
+
+
+def test_reply_only_blank_commented_review_does_not_count():
+    # A blank COMMENTED record with no top-level comment is a thread reply.
+    reply = _pr(reviews=[_review("alice", body="", top_level=[])])
+    assert mod.detect(reply)["artifacts"]["independent_review"] is False
+    # Dismissed review followed by that reviewer's reply still does not count.
+    dismissed_then_reply = _pr(reviews=[_review("alice", "DISMISSED", body="no"),
+                                        _review("alice", body="", top_level=[])])
+    assert mod.detect(dismissed_then_reply)["artifacts"]["independent_review"] is False
+    # A blank body present with no top-level information is treated the same.
+    blank = _pr(reviews=[_review("alice", body="")])
+    assert mod.detect(blank)["artifacts"]["independent_review"] is False
+
+
+def test_inline_only_and_empty_approval_still_count():
+    inline = _pr(reviews=[_review("alice", body="", top_level=["inline"])])
+    assert mod.detect(inline)["artifacts"]["independent_review"] is True
+    approved = _pr(reviews=[_review("alice", "APPROVED", body="", top_level=[])])
+    assert mod.detect(approved)["artifacts"]["independent_review"] is True
+    with_body = _pr(reviews=[_review("alice", body="looks good")])
+    assert mod.detect(with_body)["artifacts"]["independent_review"] is True
 
 
 # --- verification_line --------------------------------------------------------
@@ -194,13 +229,17 @@ def test_summarize_empty_window_has_none_rates_not_division_errors():
 
 # --- fetch_prs: selection by merge time, stable pagination --------------------
 
-def _fake_gh(pool):
-    """Stand-in for mod._sh over `gh search prs` + `gh pr view`."""
+def _fake_gh(pool, *, created_at=None, calls=None):
+    """Stand-in for mod._sh over `gh search prs` + `gh pr view` + repo view."""
     import json as _json
     from datetime import datetime as _dt
 
     def fake(*args):
+        if args[1] == "repo":
+            return _json.dumps({"createdAt": created_at or "2020-01-01T00:00:00Z"})
         if args[1] == "search":
+            if calls is not None:
+                calls.append(args)
             assert args[args.index("--sort") + 1] == "created"
             assert args[args.index("--order") + 1] == "desc"
             limit = int(args[args.index("--limit") + 1])
@@ -208,10 +247,16 @@ def _fake_gh(pool):
             start_s, end_s = ranged[len("merged:"):].split("..")
             start = _dt.fromisoformat(start_s.replace("Z", "+00:00"))
             end = _dt.fromisoformat(end_s.replace("Z", "+00:00"))
-            cursor = next((a[len("created:<"):] for a in args if a.startswith("created:<")), None)
+            cursor, inclusive = None, False
+            for a in args:
+                if a.startswith("created:<="):
+                    cursor, inclusive = a[len("created:<="):], True
+                elif a.startswith("created:<"):
+                    cursor = a[len("created:<"):]
             rows = [p for p in pool
                     if start <= _dt.fromisoformat(p["closedAt"].replace("Z", "+00:00")) <= end
-                    and (cursor is None or p["createdAt"] < cursor)]
+                    and (cursor is None or p["createdAt"] < cursor
+                         or (inclusive and p["createdAt"] == cursor))]
             rows.sort(key=lambda p: p["createdAt"], reverse=True)
             return _json.dumps(rows[:limit])
         if args[1] == "pr":  # gh pr view <n> ...
@@ -225,8 +270,8 @@ def _fake_gh(pool):
 
 
 def test_fetch_selects_by_merge_time_not_creation_time(monkeypatch):
-    from datetime import datetime, timedelta, timezone
-    today = datetime.now(timezone.utc)
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
     def iso(dt):
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     pool = [
@@ -243,8 +288,8 @@ def test_fetch_selects_by_merge_time_not_creation_time(monkeypatch):
 
 
 def test_fetch_paginates_window_without_discarding(monkeypatch):
-    from datetime import datetime, timedelta, timezone
-    today = datetime.now(timezone.utc)
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
     def iso(dt):
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     # 60 PRs merged this week with distinct creation seconds > one batch.
@@ -255,3 +300,73 @@ def test_fetch_paginates_window_without_discarding(monkeypatch):
     monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
     got = mod.fetch_prs("o/r", "main", 60)
     assert sorted(p["number"] for p in got) == list(range(1, 61))
+
+
+def test_fetch_preserves_prs_sharing_pagination_cursor_timestamp(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    tied_created = iso(today - timedelta(days=2))
+    # 49 newer-created PRs fill the first batch with one of two PRs tied at
+    # the boundary timestamp; the tied PR omitted from batch 1 (number 51)
+    # merged most recently and must win the limit-1 sample.
+    pool = [{"number": i, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(today - timedelta(hours=i)),
+             "closedAt": iso(today - timedelta(minutes=i, hours=1))}
+            for i in range(1, 50)]
+    pool += [
+        {"number": 50, "title": "tied-a", "body": "", "author": {"login": "o"},
+         "createdAt": tied_created, "closedAt": iso(today - timedelta(days=1))},
+        {"number": 51, "title": "tied-b", "body": "", "author": {"login": "o"},
+         "createdAt": tied_created, "closedAt": iso(today)},
+    ]
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
+    got = mod.fetch_prs("o/r", "main", 1)
+    assert [p["number"] for p in got] == [51]
+
+
+def test_fetch_stops_at_repository_creation(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pool = [{"number": i + 1, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(today - timedelta(days=i)),
+             "closedAt": iso(today - timedelta(days=i))}
+            for i in (0, 1)]
+    calls = []
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool, created_at=iso(today - timedelta(days=21)), calls=calls))
+    got = mod.fetch_prs("o/r", "main", 10)
+    assert sorted(p["number"] for p in got) == [1, 2]
+    # Weekly windows back to the repo creation date (~4), not hundreds.
+    assert len(calls) <= 5
+
+
+@pytest.mark.parametrize("top,expected", [([], False), (["c1"], True)])
+def test_fetch_attaches_top_level_to_blank_commented_review(monkeypatch, top, expected):
+    import json as _json
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pool = [{"number": 1, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(today - timedelta(days=1)), "closedAt": iso(today)}]
+
+    def fake(*args):
+        if args[1] == "repo":
+            return _json.dumps({"createdAt": iso(today - timedelta(days=30))})
+        if args[1] == "search":
+            return _json.dumps([] if any(a.startswith("created:<=") for a in args) else pool)
+        if args[1] == "api":  # gh api graphql: review top-level comments
+            nodes = [{"id": "PRR_1", "comments": {"nodes": [{"id": c, "replyTo": None} for c in top]}}]
+            return _json.dumps({"data": {"repository": {"pullRequest": {"reviews": {"nodes": nodes}}}}})
+        if args[1] == "pr":
+            return _json.dumps({**pool[0], "mergedAt": pool[0]["closedAt"], "files": [{"path": "src/a.py"}],
+                                "comments": [], "reviews": [{"id": "PRR_1", "author": {"login": "alice"},
+                                                             "state": "COMMENTED", "body": ""}]})
+        raise AssertionError(args)
+
+    monkeypatch.setattr(mod, "_sh", fake)
+    got = mod.fetch_prs("o/r", "main", 1)
+    assert mod.detect(got[0])["artifacts"]["independent_review"] is expected

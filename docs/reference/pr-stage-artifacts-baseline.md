@@ -41,11 +41,43 @@ Evidence sub-counts (a PR can carry several):
 - verification_line: explicit result line (for example `N passed`) 129,
   testing/verification heading with a result in its section 183.
 
+## Detector rules
+
+Selection is the `--limit` most recently merged PRs into `--base`
+(default 200 into `main`), chosen by merge time: merged-date windows are
+fetched completely walking backward (bounded below by the repository
+creation date), then sorted by merge time and sliced. Every count is
+reported with its denominator; the failing-then-passing test is also
+reported over code-changing PRs only, because a docs-only PR has no test
+that could go red before a fix.
+
+Detectors are explicit text/structure rules over the PR title, body,
+author comments, reviews, and changed-file paths:
+
+- `spec_or_plan_reference`: an issue/PR reference (`Fixes #N`, `(#N)`, …),
+  a `Premise checks` or spec/plan heading, or a spec/plan/design document
+  path or link.
+- `failing_then_passing_test`: an explicit assert-changed / red-green /
+  failing-then-passing phrase, or both a fail-before phrase and a
+  pass-after phrase in author-authored text. Counted evidence requires a
+  positive count (`Before: 1 failed` / `After: 10 passed`); a run recorded
+  as `0 failed` or `0 passed` is not evidence for either side.
+- `red_cause`: a strict `red_cause`/`red cause` label, or a `cause:` label
+  tied to a failure. A broader `root cause` count is reported as evidence
+  only, never as the primary count.
+- `independent_review`: at least one non-dismissed review by a login other
+  than the PR author (case-insensitive). Human and bot reviewers are
+  sub-counted; the author reviewing their own PR, dismissed reviews, and
+  blank thread-reply records (a `COMMENTED` record with no top-level
+  review comment, checked via the review's top-level comments) never
+  count, while inline-only reviews and empty approvals do.
+- `verification_line`: a testing/verification heading whose section
+  records a result, or an explicit result line (`N passed`,
+  `pytest … passed`, `verification:`).
+
 ## How to read it
 
-- Detectors are conservative text/structure rules over the PR title, body,
-  author comments, reviews, and changed paths (see the script docstring
-  for the exact rules). They count recorded evidence in the PR, not a
+- They count recorded evidence in the PR, not a
   re-run of the suite on the base commit, so assert-changed is a lower
   bound: loose phrasings that record only one side are missed.
 - `gh` returns at most 100 file paths per PR, which bounds the
