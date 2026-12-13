@@ -413,6 +413,32 @@ class TestPaidProviderProfilePricing:
         assert p.cost_per_mtok_out == 1.50
         assert p.free_tier.get("available") is False
 
+    def test_mistral_medium_profile_fallback_rate(self):
+        """Verify mistral-medium profile fallback rate arithmetic on owned inputs.
+
+        The delegate uses profile rates only on a pricing miss (table-miss).
+        Configured-free calls bypass both the litellm pricing table and the
+        profile fallback. This test checks the declared fallback rates are
+        internally consistent with deterministic token counts — no vendor bill
+        is inferred, only arithmetic against the shipped configuration.
+
+        The current profile retains declared 1.50/7.50 per million fallback rates;
+        1000 input / 2000 output tokens at those rates produces 0.0165.
+        """
+        registry = ModelProfileRegistry(_repo_config_dir() / "model_profiles.yaml")
+        registry.load()
+        mm = registry.get("mistral-medium")
+        assert mm is not None
+        in_tok, out_tok = 1000, 2000
+        cost = (
+            (in_tok / 1_000_000) * mm.cost_per_mtok_in
+            + (out_tok / 1_000_000) * mm.cost_per_mtok_out
+        )
+        assert cost == 0.0165, (
+            f"Expected 0.0165 for {in_tok} in / {out_tok} out at "
+            f"1.50/7.50 MTok, got {cost}"
+        )
+
 
 def test_shipped_claude_profiles_use_the_openrouter_catalogue_id():
     """recon/model_intelligence.py keys its pricing-drift check on api_id against
