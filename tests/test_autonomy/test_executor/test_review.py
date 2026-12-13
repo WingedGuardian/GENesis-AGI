@@ -1194,3 +1194,45 @@ async def test_capacity_feedback_does_not_repeat_other_leg(monkeypatch):
     assert result.passed is True
     assert reviewer._llm_review.await_count == 2
     assert reviewer._tool_capable_review.await_count == 1
+
+
+def test_capacity_pre_mortem_response_returns_none(monkeypatch):
+    # Same decoder-capacity class as _feedback_verdict: an unreadable
+    # pre-mortem response takes the existing proceed-without path (None),
+    # it does not escape as an exception. A readable nested response
+    # still parses, so a blanket refusal cannot pass this test.
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    capacity = '{"confidence":0.5,"extra":"' + _CAPACITY_MARKER + '"}'
+    assert reviewer._parse_pre_mortem(capacity) is None
+
+
+def test_readable_nested_pre_mortem_response_still_parses():
+    reviewer = TaskReviewer(router=AsyncMock())
+    nested = '{"confidence":1,"extra":' + ("[" * 50) + "0" + ("]" * 50) + "}"
+    result = reviewer._parse_pre_mortem(nested)
+    assert result is not None and result.confidence == 1
+
+
+def test_capacity_plan_review_response_passes_through(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    reviewer = TaskReviewer(router=AsyncMock())
+    capacity = '{"passed":false,"extra":"' + _CAPACITY_MARKER + '"}'
+    result = reviewer._parse_plan_review(capacity)
+    assert result.passed is True
+
+
+@pytest.mark.asyncio
+async def test_capacity_codex_jsonl_line_is_skipped(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
+    monkeypatch.setattr("genesis.util.codex_cli.shutil.which", lambda name: "/usr/bin/codex")
+    capacity_line = (
+        b'{"type":"item.completed","item":{"type":"agent_message",'
+        b'"text":"' + _CAPACITY_MARKER.encode() + b'"}}\n'
+    )
+    payload = capacity_line + _codex_jsonl_output('{"verdict":"pass"}')
+    proc = AsyncMock(returncode=0)
+    proc.communicate = AsyncMock(return_value=(payload, b""))
+    with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
+        result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
+    assert result == '{"verdict":"pass"}'

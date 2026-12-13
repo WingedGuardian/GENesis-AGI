@@ -308,7 +308,7 @@ class TaskReviewer:
             text = m.group(1).strip()
         try:
             data = json.loads(text)
-        except json.JSONDecodeError:
+        except (RecursionError, json.JSONDecodeError):
             logger.warning(
                 "Pre-mortem response not valid JSON: %.200s", raw,
             )
@@ -579,7 +579,7 @@ class TaskReviewer:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (RecursionError, json.JSONDecodeError):
                 continue
             if isinstance(obj, dict) and obj.get("type") == "item.completed":
                 item = obj.get("item")
@@ -900,7 +900,9 @@ class TaskReviewer:
         if match:
             text = match.group(1).strip()
 
-        with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+        with contextlib.suppress(
+            RecursionError, json.JSONDecodeError, ValueError, TypeError,
+        ):
             data = json.loads(text)
             if isinstance(data, dict):
                 return ReviewResult(
