@@ -88,7 +88,12 @@ def test_all_providers_summary():
     assert names == {"mistral", "ollama"}
 
 
-async def _db_with_activity(rows):
+def _space_stamp(dt):
+    """SQLite datetime('now') rendering — the schema-default format."""
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+async def _db_with_activity(rows, *, stamp=lambda dt: dt.isoformat()):
     """In-memory activity_log; rows are (provider, latency_ms, success,
     cache_hit, age) with age a timedelta before now."""
     db = await aiosqlite.connect(":memory:")
@@ -101,7 +106,7 @@ async def _db_with_activity(rows):
     await db.executemany(
         "INSERT INTO activity_log VALUES (?, ?, ?, ?, NULL, ?)",
         [
-            (provider, latency, int(success), int(cache_hit), (now - age).isoformat())
+            (provider, latency, int(success), int(cache_hit), stamp(now - age))
             for provider, latency, success, cache_hit, age in rows
         ],
     )
@@ -132,6 +137,69 @@ async def test_db_fallback_local_call_does_not_hide_stored_providers():
     # The two-hour-old row is outside the one-hour tracker window.
     assert "owned.old" not in by_provider
     assert all(r["window_hours"] == 1 for r in rows)
+
+
+async def test_db_fallback_includes_space_format_timestamps():
+    """Rows stamped by the schema default datetime('now') ('YYYY-MM-DD
+    HH:MM:SS', e.g. proactive_memory_hook inserts omitting created_at)
+    must count inside the one-hour window: ' ' sorts before the ISO
+    cutoff's 'T', so a lexical compare dropped them same-day."""
+    tracker = ProviderActivityTracker()
+    db = await _db_with_activity(
+        [
+            ("proactive_memory", 42, True, False, timedelta(minutes=5)),
+            ("proactive_memory", 999, True, False, timedelta(hours=2)),
+        ],
+        stamp=_space_stamp,
+    )
+    try:
+        tracker.set_db(db)
+        rows = await tracker.summary_with_db_fallback()
+    finally:
+        await db.close()
+    (row,) = rows
+    assert row["provider"] == "proactive_memory"
+    assert row["calls"] == 1
+    assert row["avg_latency_ms"] == 42.0
+
+
+async def test_warm_from_db_includes_space_format_timestamps():
+    tracker = ProviderActivityTracker()
+    db = await _db_with_activity(
+        [
+            ("proactive_memory", 42, True, False, timedelta(minutes=5)),
+            ("proactive_memory", 999, True, False, timedelta(hours=2)),
+        ],
+        stamp=_space_stamp,
+    )
+    try:
+        tracker.set_db(db)
+        await tracker.warm_from_db()
+    finally:
+        await db.close()
+    assert tracker.summary("proactive_memory")["calls"] == 1
+
+
+async def test_reap_keeps_space_format_rows_inside_retention():
+    """A 23-hour-old space-format row is inside the 24h retention span
+    and must survive the reap; a 25-hour-old one must not."""
+    tracker = ProviderActivityTracker()
+    db = await _db_with_activity(
+        [
+            ("proactive_memory", 42, True, False, timedelta(hours=23)),
+            ("proactive_memory", 999, True, False, timedelta(hours=25)),
+        ],
+        stamp=_space_stamp,
+    )
+    try:
+        tracker.set_db(db)
+        deleted = await tracker.reap_old_records()
+        cursor = await db.execute("SELECT COUNT(*) FROM activity_log")
+        (remaining,) = await cursor.fetchone()
+    finally:
+        await db.close()
+    assert deleted == 1
+    assert remaining == 1
 
 
 async def test_db_fallback_unions_same_provider_without_double_counting():

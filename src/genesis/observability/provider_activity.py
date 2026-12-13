@@ -159,10 +159,16 @@ class ProviderActivityTracker:
             return
         try:
             cutoff = (datetime.now(UTC) - timedelta(seconds=self._window)).isoformat()
+            # julianday() on both operands: rows written without an explicit
+            # created_at carry the schema default datetime('now')
+            # ('YYYY-MM-DD HH:MM:SS'), while this tracker writes ISO-8601
+            # ('...T...+00:00'); ' ' sorts before 'T', so a lexical compare
+            # would drop same-day space-format rows regardless of time.
             cursor = await self._db.execute(
                 "SELECT provider, latency_ms, success, cache_hit, created_at "
                 "FROM activity_log "
-                "WHERE created_at >= ? ORDER BY created_at ASC",
+                "WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY julianday(created_at) ASC",
                 (cutoff,),
             )
             rows = await cursor.fetchall()
@@ -174,6 +180,9 @@ class ProviderActivityTracker:
                 # records get evicted sooner (instead of all surviving the full window).
                 try:
                     created_at = datetime.fromisoformat(created_at_str)
+                    if created_at.tzinfo is None:
+                        # Schema-default rows (datetime('now')) are naive UTC.
+                        created_at = created_at.replace(tzinfo=UTC)
                     age_s = (now_wall - created_at).total_seconds()
                     mono_ts = now_mono - max(0, age_s)
                 except (ValueError, TypeError):
@@ -197,8 +206,12 @@ class ProviderActivityTracker:
             return 0
         try:
             cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+            # julianday() both sides — see warm_from_db: a lexical compare
+            # deletes space-format rows from the cutoff calendar day even
+            # when they are still inside the 24-hour retention span.
             cursor = await self._db.execute(
-                "DELETE FROM activity_log WHERE created_at < ?", (cutoff,),
+                "DELETE FROM activity_log WHERE julianday(created_at) < julianday(?)",
+                (cutoff,),
             )
             await self._db.commit()
             return cursor.rowcount
@@ -279,10 +292,14 @@ class ProviderActivityTracker:
 
         try:
             cutoff = (datetime.now(UTC) - timedelta(seconds=window_seconds)).isoformat()
+            # julianday() both sides — see warm_from_db: space-format rows
+            # (schema default datetime('now'), e.g. proactive_memory_hook
+            # inserts that omit created_at) must not sort below the ISO
+            # cutoff on the same calendar day.
             cursor = await self._db.execute(
                 "SELECT provider, latency_ms, success, cache_hit "
-                "FROM activity_log WHERE created_at >= ? "
-                "ORDER BY provider, created_at",
+                "FROM activity_log WHERE julianday(created_at) >= julianday(?) "
+                "ORDER BY provider, julianday(created_at)",
                 (cutoff,),
             )
             db_rows = await cursor.fetchall()
