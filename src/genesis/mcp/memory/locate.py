@@ -49,7 +49,7 @@ _CODE_EXTS = frozenset({
 
 # Directory names whose entire subtree is skipped (build/dep/churn/binary noise).
 # "worktrees" prunes standard worktree subdirectories; linked worktrees anywhere are
-# also dynamically pruned via git worktree list --porcelain in `_walk`.
+# also dynamically pruned via git worktree list --porcelain -z in `_walk`.
 _PRUNE_DIRS = frozenset({
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
     ".ruff_cache", ".mypy_cache", ".cache", "dist", "build", ".next", ".turbo",
@@ -147,32 +147,62 @@ def _display(p: Path) -> str:
     return "~" + s[len(home):] if s.startswith(home) else s
 
 
+def _run_worktree_list(repo_root: Path, *, zipped: bool) -> bytes | None:
+    """Stdout of `git worktree list --porcelain`, optionally `-z`, or None on error."""
+    args = ["git", "worktree", "list", "--porcelain"]
+    if zipped:
+        args.append("-z")
+    try:
+        result = subprocess.run(
+            args, capture_output=True, cwd=str(repo_root), timeout=10,
+            env=scrubbed_git_env(),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _worktree_list_paths(stdout: bytes) -> list[Path]:
+    """Linked-worktree paths from `git worktree list --porcelain` output.
+
+    The first entry is the main worktree and is skipped. With `-z` each field is
+    NUL-terminated and each record ends with an extra NUL (a double NUL), so a
+    path holding a newline stays one field; the plain format puts that newline
+    inside the `worktree <path>` line, and a line parser would truncate the path
+    at it (recording `nl/feat<newline>next` as `nl/feat`). Output without any
+    NUL can only be the plain format, so the parser is chosen on that.
+    """
+    if b"\0" in stdout:
+        raw: list[bytes] = []
+        for record in stdout.split(b"\0\0"):
+            for field in record.split(b"\0"):
+                if field.startswith(b"worktree "):
+                    raw.append(field[len(b"worktree "):])
+                    break
+    else:
+        raw = [
+            line[len(b"worktree "):]
+            for line in stdout.splitlines()
+            if line.startswith(b"worktree ")
+        ]
+    return [Path(os.fsdecode(path_bytes)) for path_bytes in raw[1:]]
+
+
 def _list_worktrees(repo_root: Path) -> list[Path]:
     """Worktree paths (excluding the main worktree) via git porcelain.
 
     Catches worktrees at every location (siblings, nested under the repo, /tmp).
-    Returns [] on any error (not a git repo, git absent, timeout).
+    Parses `--porcelain -z` (git 2.36+) so a newline in a worktree path cannot
+    split it; a git that rejects `-z` falls back to the plain line format,
+    which truncates such a path but works for every other path. Returns [] on
+    any error (not a git repo, git absent, timeout).
     """
-    try:
-        result = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            capture_output=True, cwd=str(repo_root), timeout=10,
-            env=scrubbed_git_env(),
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    stdout = _run_worktree_list(repo_root, zipped=True)
+    if stdout is None:
+        stdout = _run_worktree_list(repo_root, zipped=False)
+    if stdout is None:
         return []
-    if result.returncode != 0:
-        return []
-    paths: list[Path] = []
-    is_first = True
-    for line_bytes in result.stdout.splitlines():
-        if line_bytes.startswith(b"worktree "):
-            path_bytes = line_bytes[len(b"worktree "):]
-            if is_first:
-                is_first = False  # first entry is the main worktree — skip
-            else:
-                paths.append(Path(os.fsdecode(path_bytes)))
-    return paths
+    return _worktree_list_paths(stdout)
 
 
 def _resolve_roots(scope: str) -> list[tuple[str, Path]]:
