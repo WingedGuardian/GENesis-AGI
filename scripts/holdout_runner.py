@@ -527,24 +527,21 @@ def _mask_steps(text: str, steps: str | None) -> str:
     under test can read it and print it; this line is then shown to validators
     where the fence does not scan. An output line is masked when it holds a
     whole step line of ``STEP_LINE_MIN`` characters or more, whitespace
-    collapsed. The mask now also recognises escaped (JSON, repr), encoded,
-    wrapped or partial copies by normalising both the step pieces and the
-    output line (removing backslashes, quotes and collapsing whitespace) before
-    matching.
+    collapsed. The mask matches verbatim whole-line echoes of the script;
+    escaped (JSON, repr), encoded, wrapped or partial copies pass through
+    unmasked and the script stays readable.
     """
     pieces = [" ".join(ln.split()) for ln in (steps or "").splitlines()]
     pieces = [p for p in pieces if len(p) >= STEP_LINE_MIN]
     if not pieces:
         return text
-    norm_pieces = [_strip_special_chars(p) for p in pieces]
     lines = []
     for line in text.split("\n"):
         flat = " ".join(line.split())
         if len(flat) < STEP_LINE_MIN:
             lines.append(line)
             continue
-        norm_flat = _strip_special_chars(flat)
-        echoed = any(np in norm_flat for np in norm_pieces)
+        echoed = any(p in flat for p in pieces)
         lines.append(MASKED_STEP_LINE if echoed else line)
     return "\n".join(lines)
 
