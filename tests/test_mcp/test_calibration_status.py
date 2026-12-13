@@ -202,11 +202,6 @@ async def _seed_prediction(db, pid, *, provenance="policy_prior", days_ago=0):
     await db.commit()
 
 
-async def _observation(db, obs_id):
-    cur = await db.execute("SELECT * FROM observations WHERE id = ?", (obs_id,))
-    return await cur.fetchone()
-
-
 async def _stated_share_observations(db, total, stated):
     """All stated-share advisories for one ``(total, stated)`` count pair.
 

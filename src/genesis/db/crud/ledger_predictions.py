@@ -219,9 +219,12 @@ async def stated_share_window(
     is at least ``window_days`` old (equivalently, the ledger's data spans the
     whole window).
 
-    ``total``/``stated`` are COALESCEd because ``SUM`` over an empty window
-    returns NULL, not 0. The share itself stays the caller's business: it is
-    None when the denominator is zero.
+    ``total``/``stated`` are counted from the SAME fetched window rows as the
+    fingerprint below, so the counts and the fingerprint always describe one
+    row set even if a prediction lands mid-read; an empty window naturally
+    yields 0/0 here (a SQL ``SUM`` over no rows would return NULL). The share
+    itself stays the caller's business: it is None when the denominator is
+    zero.
 
     ``cohort_fingerprint`` is a SHA-256 over the ordered ``(id, provenance)``
     pairs of the rows IN the window. Counts alone cannot identify evidence: a
@@ -234,23 +237,21 @@ async def stated_share_window(
     """
     now = now or datetime.now(UTC)
     cutoff = canonical_iso((now - timedelta(days=window_days)).isoformat())
-    cursor = await db.execute(
-        "SELECT "
-        "  COALESCE(SUM(created_at >= ?), 0), "
-        "  COALESCE(SUM(created_at >= ? AND provenance = 'stated'), 0), "
-        "  MIN(created_at) "
-        "FROM ledger_predictions",
-        (cutoff, cutoff),
-    )
-    total, stated, oldest = await cursor.fetchone()
+    cursor = await db.execute("SELECT MIN(created_at) FROM ledger_predictions")
+    (oldest,) = await cursor.fetchone()
     cohort_cursor = await db.execute(
         "SELECT id, provenance FROM ledger_predictions "
         "WHERE created_at >= ? ORDER BY created_at, id",
         (cutoff,),
     )
+    total = 0
+    stated = 0
     cohort_hash = hashlib.sha256()
     for pid, provenance in await cohort_cursor.fetchall():
         cohort_hash.update(f"{pid}\x00{provenance}\n".encode())
+        total += 1
+        if provenance == "stated":
+            stated += 1
     return {
         "total": total,
         "stated": stated,
