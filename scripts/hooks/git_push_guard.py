@@ -8565,6 +8565,7 @@ _HOOK_SURFACE_FILES = (
             "scripts/surface_handoffs.py",
             "scripts/surface_open_prs.py",
             "scripts/surface_pr_updates.py",
+            "scripts/surface_archived_worktrees.py",
             # Hook-owned DECISION CONFIGURATION (Codex P2, round 1): these files
             # determine what the wired hooks enforce, and the ordinary
             # substantiality classifier treats YAML as docs/config (review-trivial)

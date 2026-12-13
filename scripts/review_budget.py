@@ -155,6 +155,7 @@ HOOK_SURFACE_FILES = frozenset(
         "scripts/surface_handoffs.py",
         "scripts/surface_open_prs.py",
         "scripts/surface_pr_updates.py",
+        "scripts/surface_archived_worktrees.py",
         "config/protected_paths.yaml",
         "config/repo_topology.yaml",
         "config/external_review.yaml",
