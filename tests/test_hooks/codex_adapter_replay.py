@@ -163,7 +163,9 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for #4927 over its merge with main (#5315): the review_findings import
 # block also imports CHECK_RUN_REVIEWS, and a budget comment in
 # _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "6ded88308c934498941a9162e61ad8f49c200a28c09eb2f149f11fc1f971cf5f"
+# Re-pinned for #5028 (2026-12-12): the merge arm gains the `# cli-review=` stand-in
+# and imports trailing_sigil_value; the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "4f7404c6c1af4785b6dc365501490c376387c0d079414ce97ef99a668cb037b4"
 
 
 def direct_publishing_allowance(request, guard):
