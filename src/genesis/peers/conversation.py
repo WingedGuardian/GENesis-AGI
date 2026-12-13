@@ -104,14 +104,15 @@ def head(text, size=PEER_RECEIPT_TEXT_BYTES):
     return raw[: size - len(suffix.encode())].decode("utf-8", errors="ignore") + suffix
 
 
-def reply_hint(message_id, sent, history):
+def reply_hint(message_id, sent, shown):
     """One system-prompt line for a reply to a message this install sent (spec AM-5).
 
     The answer can otherwise read as a fresh request. The history names each of
-    our messages by id, so the line can point at it; the text is quoted, as
-    earlier text and not as instructions, only when the history no longer shows it.
+    our messages by id, so the line can point at it when ``shown`` (the ids of our
+    messages the rendered history actually holds) includes it; otherwise the text
+    is quoted, as earlier text and not as instructions.
     """
-    if f"Genesis asked peer (message {message_id}): " in history:
+    if message_id in shown:
         where = " (shown by its id in the conversation above)"
     else:
         asked = json.loads(sent)["parts"][0]["text"]
@@ -361,11 +362,11 @@ class ConversationService:
                     ).fetchone()
                     if prior:
                         raise ConversationRefusal("state_conflict", 409, reason="reply_already_received")
-                history = await self._history(
+                history, shown = await self._history(
                     db, identity, context_id, bool(incoming.message.get("contextId"))
                 )
                 answers = (
-                    reply_hint(options["inReplyTo"], reply["message"], history)
+                    reply_hint(options["inReplyTo"], reply["message"], shown)
                     if reply and not shared
                     else ""
                 )
@@ -666,9 +667,22 @@ class ConversationService:
                 )
             )
         events.sort(reverse=True)
+        kept = list(reversed(events[:8]))
         pieces = ["[Earlier turns omitted]"] if len(events) > 8 else []
-        pieces.extend(event[2] for event in reversed(events[:8]))
-        return head("Bounded recent conversation:\n" + "\n\n".join(pieces), 64 * 1024)
+        pieces.extend(event[2] for event in kept)
+        text = "Bounded recent conversation:\n" + "\n\n".join(pieces)
+        rendered = head(text, 64 * 1024)
+        # Our own messages whose whole entry survived the window and the byte cap.
+        # The reply hint trusts these ids, never a label that a peer's text can carry.
+        ours = {row["message_id"] for row in outgoing}
+        shown = set()
+        end = len(text) - len("\n\n".join(event[2] for event in kept))
+        for _, key, piece in kept:
+            end += len(piece)
+            if key in ours and rendered.startswith(text[:end]):
+                shown.add(key)
+            end += 2
+        return rendered, frozenset(shown)
 
     async def get(self, identity, sid):
         uuid_id(sid)
