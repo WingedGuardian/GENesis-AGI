@@ -1,1 +1,1 @@
-- Cancelling the read of the Claude Code binary's version no longer leaves later version lookups for the same binary waiting forever: the cancelled lookup releases its waiters, and one of them retries the read.
+- Concurrent version reads now share one lookup: a single subprocess handles all concurrent callers for one binary, with event-driven waiters that loop into cache / ownership re-acquisition on failure or cancellation.

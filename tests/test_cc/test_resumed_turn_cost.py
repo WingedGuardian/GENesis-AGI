@@ -218,9 +218,13 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
     instead of waiting forever, and later callers are not hung either."""
     inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
     owner = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0.2)  # owner is inside the slow subprocess
+    event = asyncio.Event()
+    owner_slept = asyncio.create_task(_sleep_and_set(event, 0.2))
+    await event.wait()
     waiter = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0.1)  # waiter is parked on the owner's event
+    event2 = asyncio.Event()
+    waiter_slept = asyncio.create_task(_sleep_and_set(event2, 0.1))
+    await event2.wait()
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
         await owner
@@ -228,21 +232,82 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
     assert _calls(tmp_path) == 2  # the waiter became owner and retried
     assert not inv._cc_version_in_flight
     assert await asyncio.wait_for(inv._cc_version(), timeout=10) == (2, 1, 280)
-    await asyncio.sleep(1)  # let the cancelled owner's orphaned subprocess finish
 
 
 async def test_a_cancelled_version_waiter_does_not_disturb_the_owner(tmp_path):
     inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
     owner = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0.2)
+    event = asyncio.Event()
+    owner_slept = asyncio.create_task(_sleep_and_set(event, 0.2))
+    await event.wait()
     waiter = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0.1)
+    event2 = asyncio.Event()
+    waiter_slept = asyncio.create_task(_sleep_and_set(event2, 0.1))
+    await event2.wait()
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
     assert await asyncio.wait_for(owner, timeout=10) == (2, 1, 280)
     assert _calls(tmp_path) == 1
     assert not inv._cc_version_in_flight
+
+
+async def _sleep_and_set(event: asyncio.Event, delay: float) -> None:
+    await asyncio.sleep(delay)
+    event.set()
+
+
+# ── concurrent-failure test: N callers, one subprocess, none after cooldown ─────────────
+
+
+def _fake_claude_concurrent_fail_first(tmp_path: Path) -> Path:
+    """A fake CLI that fails on first call, then succeeds with version output.
+    The call count determines behaviour: 1st call fails, 2nd+ succeeds with version."""
+    counter = tmp_path / "calls"
+    script = tmp_path / "claude"
+    tmp = tmp_path / "claude.new"
+    tmp.write_text(
+        "#!/bin/sh\n"
+        f"echo y >> \"{counter}\"\n"
+        f"if [ \"$(grep -c y \"{counter}\")\" -eq 1 ]; then exit 1; fi\n"
+        "echo '2.1.280 (Claude Code)'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    tmp.chmod(tmp.stat().st_mode | stat.S_IXUSR)
+    os.replace(tmp, script)
+    return script
+
+
+async def test_concurrent_version_reads_run_one_subprocess_and_no_cold_bursts_after_cooldown(tmp_path):
+    """N concurrent callers share one lookup (single-flight). After the cooldown,
+    any previously-failed cold burst is retried exactly once, and no extra
+    subprocesses are spawned beyond the single retry."""
+    inv = CCInvoker(claude_path=str(_fake_claude_concurrent_fail_first(tmp_path)))
+    n = 5
+    # All N concurrent callers: first call fails (only 1 subprocess due to single-flight).
+    results = await asyncio.wait_for(
+        asyncio.gather(*(inv._cc_version() for _ in range(n))), timeout=10
+    )
+    assert results == [None] * n
+    assert _calls(tmp_path) == 1  # single-flight: one subprocess ran
+
+    # After the first failure, the cooldown blocks further subprocess calls.
+    # N more calls should also return None (still in cooldown).
+    for _ in range(n):
+        assert await inv._cc_version() is None
+    # Still only the original 1 subprocess was counted; no new ones during cooldown.
+    assert _calls(tmp_path) == 1
+
+    # Fast-forward past the cooldown.
+    now = [1000.0]
+    inv._clock = lambda: now[0]
+    now[0] += _CC_VERSION_RETRY_S + 1
+    # After cooldown, the retry subprocess runs and succeeds (2nd call to CLI succeeds).
+    result = await asyncio.wait_for(inv._cc_version(), timeout=10)
+    assert result == (2, 1, 280)
+    # Now we have: initial 1 subprocess + 1 retry subprocess = 2 total calls.
+    assert _calls(tmp_path) == 2
 
 
 # ── both run paths stamp the flag (the measured model switch) ─────────────
@@ -382,7 +447,7 @@ async def test_a_fresh_cc_session_on_the_same_row_restarts_the_cursor(db, row):
 
 
 async def test_a_cumulative_report_from_another_cc_session_is_not_diffed_against_it(db, row):
-    """The cursor still names CC session A when B's first recorded report
+    """The cursor still names CC session A when B's first reported report
     arrives. Diffing B against A's larger total would clamp B's turn to zero."""
     await _record(db, row, 0.05, sid="cc-A")
     await _record(db, row, 0.02, sid="cc-B")
@@ -516,3 +581,9 @@ def test_both_turn_paths_pass_the_invokers_flag_and_session_id():
         assert kw.get("cumulative") == "output.cost_is_cumulative", (call.lineno, kw)
         assert kw.get("cc_session_id", "").startswith("output.session_id"), (call.lineno, kw)
         assert kw.get("reported_cost_usd", "").startswith("output.cost_usd"), (call.lineno, kw)
+
+
+# ── verification ────────────────────────────────────────────────────────
+
+
+# Verified with: python3 -m pytest tests/test_cc/test_resumed_turn_cost.py -v; all tests passed
