@@ -46,6 +46,7 @@ from genesis.channels.telegram.transport.update_dedupe import TelegramUpdateDedu
 if TYPE_CHECKING:
     from genesis.cc.conversation import ConversationLoop
     from genesis.channels.tts_config import TTSConfigLoader
+    from genesis.providers.tts import TTSProvider
 
 log = logging.getLogger(__name__)
 
@@ -59,14 +60,16 @@ class TelegramAdapterV2(ChannelAdapter):
         conversation_loop: ConversationLoop,
         allowed_users: set[int] | None = None,
         whisper_model: str = "whisper-large-v3",
-        tts_ordered_providers: list | None = None,
+        tts_provider: TTSProvider | None = None,
         config_loader: TTSConfigLoader | None = None,
-        tts_provider: object | None = None,
         reply_waiter: object | None = None,
         engagement_tracker: object | None = None,
         autonomous_cli_gate: object | None = None,
         proposal_workflow: object | None = None,
         owner_id: int | None = None,
+        # Ordered providers (config-first, then fallback) go last so every
+        # pre-existing positional argument keeps its original slot.
+        tts_ordered_providers: list[TTSProvider] | tuple[TTSProvider, ...] | None = None,
     ):
         self.token = token
         self.owner_id = owner_id

@@ -23,10 +23,12 @@ class VoiceDeliveryHelper:
 
     def __init__(
         self,
-        provider: TTSProvider | list[TTSProvider],
+        provider: TTSProvider | list[TTSProvider] | tuple[TTSProvider, ...],
         config_loader: TTSConfigLoader | None = None,
     ) -> None:
-        self._provider = provider if isinstance(provider, list) else [provider]
+        self._provider = (
+            list(provider) if isinstance(provider, (list, tuple)) else [provider]
+        )
         self._config_loader = config_loader
 
     @property

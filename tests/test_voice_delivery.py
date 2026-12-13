@@ -139,6 +139,22 @@ class TestSynthesizeAndDeliver:
         )
 
     @pytest.mark.asyncio
+    async def test_tuple_of_providers_falls_through_to_next(self):
+        """An ordered tuple is a provider sequence, not a single provider."""
+        failing = MagicMock()
+        failing.synthesize = AsyncMock(side_effect=RuntimeError("API down"))
+        working = MagicMock()
+        working.synthesize = AsyncMock(return_value=b"second-audio")
+        adapter = MagicMock()
+        adapter.send_voice = AsyncMock(return_value="msg-1")
+
+        helper = VoiceDeliveryHelper((failing, working))
+        result = await helper.synthesize_and_deliver(adapter, "123", "hello")
+
+        assert result is True
+        working.synthesize.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_all_providers_failing_returns_false(self):
         failing = MagicMock()
         failing.synthesize = AsyncMock(side_effect=RuntimeError("API down"))

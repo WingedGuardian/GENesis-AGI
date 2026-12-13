@@ -529,6 +529,18 @@ class TestTelegramAdapterTTS:
         assert adapter._voice_helper.available is True
         assert adapter.tts_ordered_providers == [provider]
 
+    def test_adapter_tts_provider_positional_binds_tts_provider(self):
+        """The 5th positional slot was tts_provider before tts_ordered_providers
+        existed; it must still bind there (ordered providers are keyword-only
+        in practice, appended last), not land in the ordered list."""
+        from genesis.channels.telegram.adapter_v2 import TelegramAdapterV2
+
+        provider = _mock_tts_provider()
+        adapter = TelegramAdapterV2("t", AsyncMock(), set(), "whisper-large-v3", provider)
+        assert adapter.tts_provider is provider
+        assert adapter.tts_ordered_providers == [provider]
+        assert adapter._voice_helper is not None
+
     def test_adapter_ordered_providers_come_before_legacy_tts_provider(self):
         from genesis.channels.telegram.adapter_v2 import TelegramAdapterV2
 

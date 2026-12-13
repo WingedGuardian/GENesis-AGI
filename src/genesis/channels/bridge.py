@@ -117,9 +117,9 @@ def create_telegram_adapter(
     config: dict,
     conversation_loop: "ConversationLoop",
     runtime: "GenesisRuntime",
-    tts_ordered_providers: list | None = None,
-    config_loader: object | None = None,
     tts_provider: object | None = None,
+    config_loader: object | None = None,
+    tts_ordered_providers: list | None = None,
     reply_waiter: object | None = None,
 ):
     """Single factory for the Telegram adapter.
@@ -145,9 +145,9 @@ def create_telegram_adapter(
         # The owner is the first allowlist id as written (as payments/approval.py).
         owner_id=(config.get("allowed_users_ordered") or (None,))[0],
         whisper_model=config["whisper_model"],
-        tts_ordered_providers=tts_ordered_providers,
-        config_loader=config_loader,
         tts_provider=tts_provider,
+        config_loader=config_loader,
+        tts_ordered_providers=tts_ordered_providers,
         reply_waiter=reply_waiter,
         engagement_tracker=runtime.engagement_tracker,
         autonomous_cli_gate=autonomous_cli_gate,
