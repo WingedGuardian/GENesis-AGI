@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import sqlite3
+import uuid
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent.parent / "scripts"
@@ -91,8 +92,8 @@ def _seed_escalation(db_file: Path, ledger_id: str, follow_up_id: str) -> None:
     conn.close()
 
 
-def _block(db_file: Path) -> str:
-    return _ctx._charter_emission_block(SID, "compact", db_path=db_file)
+def _block(db_file: Path, source: str = "compact") -> str:
+    return _ctx._charter_emission_block(SID, source, db_path=db_file)
 
 
 # ── open rows render in full ────────────────────────────────────────────
@@ -337,3 +338,181 @@ def test_hook_dedup_formula_matches_package_formula():
 
     ledger_id = "a" * 32
     assert _ctx._escalation_dedup_key(ledger_id) == escalation_dedup_key(ledger_id)
+
+
+# ── post-compaction type-skill reload line (#5635) ──────────────────────
+
+_TYPE_CASES = [
+    ("Spec: shape the change", "spec", "spec-session"),
+    ("Build: implement the item", "build", "build-session"),
+    ("Closing: drive the open PRs", "closing", "closing-session"),
+    ("Validating: verify the merges", "validating", "validating-merges"),
+]
+
+
+def test_each_type_word_names_its_skills_after_compaction(tmp_path, monkeypatch):
+    """The mission's first word names the type and BOTH skills to reload.
+
+    One advisory line, no pasted skill text: the session loads the named
+    skills itself if their full text is not in the post-compaction window.
+    """
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    for mission, type_word, skill in _TYPE_CASES:
+        db = _make_db(tmp_path / type_word)
+        _seed_charter(db, mission=mission)
+        block = _block(db)
+        assert f"Session type: {type_word}." in block, mission
+        assert "`genesis-development`" in block, mission
+        assert f"`{skill}`" in block, mission
+        assert "if not in this window" in block, mission
+        for _, _, other_skill in _TYPE_CASES:
+            if other_skill != skill:
+                assert f"`{other_skill}`" not in block, (mission, other_skill)
+
+
+def test_resume_also_names_the_type_skills(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Spec: shape the change")
+    block = _block(db, source="resume")
+    assert "Session type: spec." in block
+    assert "`spec-session`" in block
+
+
+def test_startup_names_no_type_skill_and_clear_emits_nothing(tmp_path, monkeypatch):
+    """Startup runs the router itself; clear re-asserts nothing at all."""
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Spec: shape the change")
+    startup = _block(db, source="startup")
+    assert startup  # the charter still renders...
+    assert "Session type:" not in startup  # ...without the reload line
+    assert _block(db, source="clear") == ""
+
+
+def test_no_type_word_names_the_router(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="audit which patches are redundant")
+    block = _block(db)
+    assert "Session type: unknown." in block
+    assert "`genesis-development` router" in block
+    for _, _, skill in _TYPE_CASES:
+        assert f"`{skill}`" not in block
+
+
+def test_builder_key_without_a_type_word_reads_as_build(tmp_path, monkeypatch):
+    """A board builder slot with no type word (or no mission) is a build."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "slot-key")
+    db = _make_db(tmp_path / "untyped")
+    _seed_charter(db, mission="audit which patches are redundant")
+    block = _block(db)
+    assert "Session type: build." in block
+    assert "`build-session`" in block
+
+    db = _make_db(tmp_path / "nomission")
+    _seed_charter(db, mission=None)
+    block = _block(db)
+    assert "Session type: build." in block
+    assert "`build-session`" in block
+
+
+def test_builder_key_does_not_override_a_named_type(tmp_path, monkeypatch):
+    """The mission's own type word wins; the builder key is only a fallback."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "slot-key")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Spec: shape the change")
+    block = _block(db)
+    assert "Session type: spec." in block
+    assert "`spec-session`" in block
+    assert "`build-session`" not in block
+
+
+def test_first_word_parsing_is_exact_about_the_type(monkeypatch):
+    """`Spec:foo` and `SPEC:` are spec; `Specification:` is not a type word."""
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    assert "Session type: spec." in _ctx._session_type_skill_line("spec:shaping")
+    assert "Session type: spec." in _ctx._session_type_skill_line("SPEC: shaping")
+    assert "Session type: unknown." in _ctx._session_type_skill_line("Specification: x")
+    assert "Session type: unknown." in _ctx._session_type_skill_line("")
+
+
+def test_blank_builder_key_is_no_builder_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "  ")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="audit which patches are redundant")
+    block = _block(db)
+    assert "Session type: unknown." in block
+    assert "`build-session`" not in block
+
+
+def _skill_header() -> str:
+    """Production header: the longest skill line (validating) on the heading."""
+    line = _ctx._session_type_skill_line("Validating: verify the merges")
+    return f"## Session Charter (persists across compaction)\n\n{line}"
+
+
+def _production_footer(sid: str) -> str:
+    return (
+        f"_Compactions: 99 · ledger: {_ctx._LEDGER_FETCH_MAX} open / 999 closed"
+        f" · {_ctx._LEDGER_OVERFLOW_NOTE}"
+        f" · full charter: ~/.genesis/sessions/{sid}/charter.md_"
+    )
+
+
+def _shrunk(rows):
+    sid = str(uuid.uuid4())
+    return _ctx._shrink_charter_block(
+        _skill_header(),
+        "**Ledger (open) — close via session_ledger_update:**",
+        rows,
+        {},
+        _production_footer(sid),
+        sid,
+    )
+
+
+def test_every_shrink_tier_keeps_the_skill_line_inside_the_ceiling():
+    """The line rides the header, so no tier can drop it beside the mission.
+
+    Tier 2 (rows whole), tier 3 (id first, text trimmed) and tier 4 (bare
+    ids, no ceiling check of its own) each still carry the line, and tier 4
+    — the floor the ceiling is measured against — stays under it with the
+    longest line and a full ledger.
+    """
+    line_probe = "Session type: validating."
+    assert "`validating-merges`" in _skill_header()
+
+    tier2 = _shrunk([{"id": f"{i:032x}", "text": "t" * 300, "status": "open"} for i in range(10)])
+    assert line_probe in tier2
+    assert "t" * 300 in tier2  # rows whole at tier 2
+    assert _ctx.utf16_len(tier2) <= _ctx._CHARTER_BLOCK_MAX
+
+    tier3 = _shrunk([{"id": f"{i:032x}", "text": "x" * 900, "status": "open"} for i in range(30)])
+    assert line_probe in tier3
+    assert "x" * 900 not in tier3  # text trimmed at tier 3, ids kept
+    assert "…" in tier3
+    assert _ctx.utf16_len(tier3) <= _ctx._CHARTER_BLOCK_MAX
+
+    rows = [{"id": f"{i:032x}", "text": "t" * 300, "status": "open"} for i in range(200)]
+    tier4 = _shrunk(rows)
+    assert line_probe in tier4
+    assert "ids only" in tier4
+    for row in rows:
+        assert row["id"] in tier4
+    assert _ctx.utf16_len(tier4) <= _ctx._CHARTER_BLOCK_MAX, _ctx.utf16_len(tier4)
+
+
+def test_pathological_charter_keeps_skill_line_and_every_id(tmp_path, monkeypatch):
+    """Integration: a full-ledger charter degrades to tier 4, line intact."""
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Validating: verify the merges", origin="o" * 1200)
+    ids = _seed_rows(db, [f"row {i} " + ("x" * 900) for i in range(_ctx._LEDGER_FETCH_MAX)])
+    block = _block(db)
+    assert "Session type: validating." in block
+    assert "`genesis-development`" in block
+    assert "`validating-merges`" in block
+    for row_id in ids:
+        assert row_id in block, f"degrade dropped open row id {row_id[:8]}"
+    assert _ctx.utf16_len(block) <= _ctx._CHARTER_BLOCK_MAX, _ctx.utf16_len(block)

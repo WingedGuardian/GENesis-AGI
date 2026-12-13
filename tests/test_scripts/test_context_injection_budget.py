@@ -441,13 +441,19 @@ def test_charter_ceiling_stays_above_the_degrade_floor():
 
     PRODUCTION SHAPE, not a convenient one. The first version passed
     `footer="_footer_"` (8 chars) and `session_id="sid"` (3) while production
-    interpolates a 36-char UUID into BOTH the note and the footer, and the
-    worst case — tier 4 is only reached with a full ledger, which is also when
-    the overflow note is set — makes the footer ~191. That understated the
-    floor by 245 chars and left the real margin at 81, not the 326 the source
-    comment claimed. The sibling test 40 lines up already carried this exact
-    lesson in its own comment ("a short fixture path understated this by ~25
-    chars"); it was not carried across.
+    interpolates a 36-char UUID into the footer, and the worst case — tier 4
+    is only reached with a full ledger, which is also when the overflow note
+    is set — makes the footer ~177. That understated the floor by 245 chars
+    and left the real margin at 81, not the 326 the source comment claimed.
+    The sibling test 40 lines up already carried this exact lesson in its
+    own comment ("a short fixture path understated this by ~25 chars"); it
+    was not carried across.
+
+    The header carries the longest post-compaction skill line (#5635), built
+    by the real helper rather than hand-copied, and the degraded note no
+    longer repeats the charter.md path the footer carries — that reclaim
+    funds the line inside the unchanged ceiling. Re-measured margin 72
+    (2026-12-13); the >= 50 assertion below is what keeps it honest.
     """
     sid = str(uuid.uuid4())
     rows = [{"id": f"{i:032x}", "text": "t" * 300, "status": "open"} for i in range(200)]
@@ -457,9 +463,11 @@ def test_charter_ceiling_stays_above_the_degrade_floor():
         f" · {_ctx._LEDGER_OVERFLOW_NOTE}"
         f" · full charter: ~/.genesis/sessions/{sid}/charter.md_"
     )
+    skill_line = _ctx._session_type_skill_line("Validating: verify the merges")
+    header = f"## Session Charter (persists across compaction)\n\n{skill_line}"
     floor = len(
         _ctx._shrink_charter_block(
-            "## Session Charter (persists across compaction)",
+            header,
             "**Ledger (open) — close via session_ledger_update:**",
             rows,
             {},

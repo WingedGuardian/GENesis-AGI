@@ -2109,19 +2109,27 @@ _ORIGIN_CAP = 1_200
 # Squeezed between two MEASURED constraints, both pinned by
 # test_charter_part_overhead_fits_the_budget:
 #
-#   FLOOR   the tier-4 degrade (bare ids for a full ledger) is 7,174 chars at
-#           _LEDGER_FETCH_MAX rows. Below that the chokepoint would cut ids —
-#           undoing the exact thing _shrink_charter_block exists to protect.
-#   CEILING the part's fixed overhead is 2,098 chars (session-config 660 worst
-#           case + onboarding pointer 607 + recovery header 200 + mis-wire
-#           alert 487 + dividers + audit reserve) against a 9,800 budget.
+#   FLOOR   the tier-4 degrade (bare ids for a full ledger) is 7,428 chars at
+#           _LEDGER_FETCH_MAX rows, production shape (see below). Below that
+#           the chokepoint would cut ids — undoing the exact thing
+#           _shrink_charter_block exists to protect.
+#   CEILING the part's fixed overhead is 2,269 chars (session-config 661 worst
+#           case + onboarding 608 + recovery header 228 + mis-wire alert 489
+#           + dividers 24 + audit reserve 259; MEASURED 2026-12-13, total
+#           9,769 of the 9,800 budget) — only 31 chars of headroom, so the
+#           ceiling cannot simply grow to fund a new line.
 #
-# 7,500 sits **81** chars above the tier-4 floor — MEASURED 2026-08-31 at
-# production shape (36-char session id in both the note and the footer, the
-# overflow note set, since tier 4 is only reached with a full ledger). It is
-# NOT the ~326 an earlier version of this comment claimed: that number came
-# from a test fixture passing `footer="_footer_"` and `session_id="sid"`, which
-# understated the footer by 245 chars.
+# 7,500 sits **72** chars above the tier-4 floor — MEASURED 2026-12-13 at
+# production shape (36-char session id in the footer, the overflow note set,
+# since tier 4 is only reached with a full ledger, and the header carrying
+# the longest post-compaction skill line, `validating` at 133 chars — the
+# line rides the header so every shrink tier keeps it, #5635). The line was
+# funded inside the tier-4 degrade, not by raising the ceiling: the degraded
+# note dropped its charter.md path (the footer carries it through every
+# tier), and the tier-4 ledger header and the overflow note were trimmed.
+# It is NOT the ~326 an earlier version of this comment claimed: that number
+# came from a test fixture passing `footer="_footer_"` and
+# `session_id="sid"`, which understated the footer by 245 chars.
 #
 # So this comment has now been wrong TWICE in the same way — a number derived
 # from a convenient fixture and then written down as if measured from
@@ -2129,23 +2137,26 @@ _ORIGIN_CAP = 1_200
 # test_charter_ceiling_stays_above_the_degrade_floor, which reports the real
 # figure on failure. Do not re-derive it here; read it from the test.
 #
-# 81 chars is TIGHT. One more sentence in _LEDGER_OVERFLOW_NOTE or the footer
-# breaches it, and the failure mode is the chokepoint cutting into ledger row
-# ids — undoing the exact thing the tier-4 degrade exists for. Grow the ceiling
-# (and re-check the part arithmetic pin) before growing either string.
+# 72 chars is TIGHT. One more sentence in _LEDGER_OVERFLOW_NOTE, the footer,
+# the header line or a skill line breaches it, and the failure mode is the
+# chokepoint cutting into ledger row ids — undoing the exact thing the
+# tier-4 degrade exists for. Grow the ceiling (and re-check the part
+# arithmetic pin — there are only 31 chars of headroom) before growing any
+# string the tier-4 floor charges for.
 _CHARTER_BLOCK_MAX = 7_500
 
-#: Cap on the session id where it is RENDERED (the footer and the tier-4 note).
-#: 64 is comfortably above the 36-char UUID the harness actually sends, and far
-#: enough below the tier-4 margin that the ladder's "un-cuttable" claim does not
-#: rest on an unvalidated external input. Never applied to a lookup.
+#: Cap on the session id where it is RENDERED (the footer; the tier-4 note no
+#: longer repeats the charter.md path). 64 is comfortably above the 36-char
+#: UUID the harness actually sends — at a 64-char id the tier-4 floor is
+#: 7,456, still under the ceiling — so the ladder's "un-cuttable" claim does
+#: not rest on an unvalidated external input. Never applied to a lookup.
 _SESSION_ID_DISPLAY_CAP = 64
 
 #: Sanity bound on the ledger read. Not a display cap — every open row renders,
 #: and a 201st is ANNOUNCED rather than dropped (a silent cut here would be the
 #: same defect as the old LIMIT 6, just further out).
 _LEDGER_FETCH_MAX = 200
-_LEDGER_OVERFLOW_NOTE = f"MORE than {_LEDGER_FETCH_MAX} open rows — the rest are not listed above"
+_LEDGER_OVERFLOW_NOTE = f"MORE than {_LEDGER_FETCH_MAX} open rows — rest not listed"
 
 
 def _row_one_line(text: object) -> str:
@@ -2220,10 +2231,10 @@ def _shrink_charter_block(
     The footer (carrying the charter.md path) survives every tier, so the full
     text is always one Read away.
     """
-    note = (
-        "_Origin and mission omitted for length \u2014 full charter at"
-        f" ~/.genesis/sessions/{session_id}/charter.md_"
-    )
+    # No charter.md path here: the footer carries it and survives every tier,
+    # so repeating it in the note only spent tier-4's thin margin (the
+    # post-compaction skill line now rides the header through every tier).
+    note = "_Origin/mission omitted_"
 
     def _assemble(rows: list[str], ledger_line: str) -> str:
         return "\n".join([header, "", note, "", ledger_line, *rows, "", footer])
@@ -2243,7 +2254,7 @@ def _shrink_charter_block(
     ids = [str(item.get("id", "")) for item in ledger]
     return _assemble(
         [f"- {i}" for i in ids],
-        f"**Ledger (open) \u2014 {len(ids)} rows, ids only for length:**",
+        f"**Ledger (open) \u2014 {len(ids)} rows, ids only:**",
     )
 
 
@@ -2412,6 +2423,49 @@ def _load_charter_file(session_id: str, sessions_dir: Path | None) -> dict | Non
         return None
 
 
+#: Mission first word -> (type word as written in the line, its type skill).
+#: The session writes its type as the mission's first word (`Spec:`, `Build:`,
+#: `Closing:`, `Validating:`) per genesis-development, "Which session are you?".
+_TYPE_SKILLS = {
+    "spec": ("spec", "spec-session"),
+    "build": ("build", "build-session"),
+    "closing": ("closing", "closing-session"),
+    "validating": ("validating", "validating-merges"),
+}
+
+
+def _session_type_skill_line(mission: str) -> str:
+    """One advisory line naming the skills a post-compaction/resume session loads.
+
+    After a compaction the session's type rules survive only if the client
+    re-attaches the type skill whole, which it may cut short or miss entirely
+    for a skill reached by file read (#5635). This names the load without
+    pasting skill text into the capped injection and without blocking any
+    tool call: the session loads the named skills itself.
+
+    The type is the mission's first word. With no type word a board builder
+    slot (``GENESIS_BUILDER_KEY`` set, as ``builder_guard`` reads it) reads as
+    build; anything else names the router in ``genesis-development``, which
+    is also where a new (``startup``) session gets its type — callers emit
+    this line only on ``compact``/``resume``.
+    """
+    words = mission.split()
+    key = words[0].split(":", 1)[0].lower() if words else ""
+    typed = _TYPE_SKILLS.get(key)
+    if typed is None and os.environ.get("GENESIS_BUILDER_KEY", "").strip():
+        typed = _TYPE_SKILLS["build"]
+    if typed is None:
+        return (
+            "Session type: unknown. Load the `genesis-development` router "
+            "if not in this window, before the next edit or decision."
+        )
+    type_word, skill = typed
+    return (
+        f"Session type: {type_word}. Load `genesis-development` and "
+        f"`{skill}` if not in this window, before the next edit or decision."
+    )
+
+
 def _charter_emission_block(
     session_id: str,
     source: str,
@@ -2425,7 +2479,9 @@ def _charter_emission_block(
     back to the legacy charter.json. Emitted on startup/resume/compact so a
     chartered session gets its origin AND its open ledger back in EVERY
     window — but NOT on clear: /clear is an explicit fresh start, and
-    re-asserting the old origin would fight the user.
+    re-asserting the old origin would fight the user. On compact/resume the
+    header also carries one advisory line naming the type skills to reload
+    (#5635; see `_session_type_skill_line`).
 
     Returns "" when there is no charter or nothing is readable (fail-open —
     charter is advisory). An id that is unsafe as a PATH COMPONENT still gets its
@@ -2434,13 +2490,17 @@ def _charter_emission_block(
     if not session_id or source == "clear":
         return ""
     # Bound the id BEFORE it reaches any rendered string. It is an external input
-    # (the harness supplies it) and it lands in two budget-critical places: the
-    # footer, and the tier-4 note in `_shrink_charter_block` — the one tier with
-    # no ceiling check, which returns unconditionally on the argument that bare
-    # ids always fit. MEASURED: with a 36-char UUID the tier-4 floor is 7,419
-    # against the 7,500 ceiling (margin 81); with a 200-char id it is 7,747 —
-    # 247 OVER, which then eats the charter part's own margin and lets the writer
-    # cut into the ledger ids that the tier ladder exists to protect. Reachability
+    # (the harness supplies it) and it lands in the footer — the one
+    # budget-critical place tier 4 of `_shrink_charter_block` still renders it
+    # (the tier-4 note dropped its duplicate charter.md path), and tier 4 has
+    # no ceiling check: it returns unconditionally on the argument that bare
+    # ids always fit. MEASURED 2026-12-13, longest skill line in the header:
+    # with a 36-char UUID the tier-4 floor is 7,428 against the 7,500 ceiling
+    # (margin 72); clamped to the 64-char display cap it is 7,456 (margin
+    # 44) — still under, whereas an unbounded 200-char id rendered twice (the
+    # old note shape) measured 7,747, OVER the ceiling, which then eats the
+    # charter part's own margin and lets the writer cut into the ledger ids
+    # that the tier ladder exists to protect. Reachability
     # is low (CC sends a UUID), but "un-cuttable by construction" cannot rest on
     # an unvalidated input. The clamp is applied AFTER the lookups below, so a
     # long id still resolves to its real charter — this bounds what is RENDERED,
@@ -2463,14 +2523,22 @@ def _charter_emission_block(
         origin = origin[:_ORIGIN_CAP] + " …[truncated — full text in charter.md]"
     origin_quoted = "\n".join(f"> {line}" for line in origin.splitlines())
 
+    mission = str(charter.get("mission") or "").strip()
+    # Rides the HEADER, not a line beside the mission: `_shrink_charter_block`
+    # drops origin/mission under length pressure but assembles every tier from
+    # this header and the footer, so a line here survives every tier (#5635).
+    # Only compact/resume: a startup session runs the router itself, and
+    # `clear` returned above.
+    header = "## Session Charter (persists across compaction)"
+    if source in ("compact", "resume"):
+        header = f"{header}\n\n{_session_type_skill_line(mission)}"
     lines = [
-        "## Session Charter (persists across compaction)",
+        header,
         "",
         f"**Origin — the prompt this session was born from"
         f" ({charter.get('origin_ts') or 'time unknown'}):**",
         origin_quoted,
     ]
-    mission = str(charter.get("mission") or "").strip()
     compactions = charter.get("compaction_count", 0) or 0
     if mission:
         # Cap mirrors MAX_MISSION_CHARS in db/crud/session_charters.py — the
