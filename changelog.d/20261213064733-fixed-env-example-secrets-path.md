@@ -1,0 +1,1 @@
+- `env.example` no longer tells operators to put deployment settings in a repo-root `.env`, which nothing loads. Its header now points at `secrets.env` (loaded via systemd `EnvironmentFile=`), and the install-time `VENV_PATH` and `AZ_ROOT` entries note that installers read them from the shell environment.

@@ -280,9 +280,10 @@ names, so an overlay of a read-only file is editable (#2446).
 - **`~/.genesis/resource-budget.env`** — optional `KEY=VALUE` file for the resource-budget
   levers (`GENESIS_RB_*`), read by `genesis.hostmetrics`; the process environment wins over
   it. Details: `docs/reference/resource-budget.md`.
-- **`env.example`** — a template of deployment/topology env vars. Its header suggests
-  "`.env` at the repo root", but nothing in `src/` or `scripts/` loads a repo-root `.env`.
-  Runtime entries belong in `secrets.env` or the unit environment. Install-time entries
+- **`env.example`** — a template of deployment/topology env vars. Runtime entries belong
+  in `secrets.env` (the file `genesis.env.secrets_path()` resolves and systemd units load
+  via `EnvironmentFile=`) or the unit environment; nothing in `src/` or `scripts/` loads
+  a repo-root `.env`. Install-time entries
   (`VENV_PATH`, `AZ_ROOT`) are read from the shell running `install.sh` / `bootstrap.sh`
   while service templates are rendered, and neither script reads `secrets.env` first, so
   export them before running the installer.
