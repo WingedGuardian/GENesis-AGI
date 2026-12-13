@@ -1,0 +1,1 @@
+- Background sessions that Genesis starts without a prompt of their own now carry your steering rules (and, once the `learned_rules` setting is `live`, the rules learned from your corrections) after their identity text. Other background jobs, such as inbox and sentinel, do not yet.
