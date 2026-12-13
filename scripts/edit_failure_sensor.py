@@ -37,8 +37,17 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+# Genesis source must be on the path so this hook can use the same
+# retention constants and scrubber that the transcript writer uses.
+_GENESIS_SRC = str(Path(__file__).resolve().parent.parent / "src" / "genesis")
+if _GENESIS_SRC not in sys.path:
+    sys.path.insert(0, _GENESIS_SRC)
+
+from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS
+from transcript_analytics.scrub import scrub_text
 
 # GENESIS_DB_PATH override exists for tests/verification only; production
 # hooks rely on the default. Keep this script stdlib-only (no genesis imports).
@@ -392,14 +401,54 @@ def _scan_transcript_outcomes(data: dict) -> None:
         if tid not in edits:
             continue  # not an Edit/Write call (or its tool_use was excluded/sidechain)
         tool_name, file_path = edits[tid]
+
+        # Skip calls whose timestamp is past the row horizon (180 days),
+        # matching the prune behaviour in db/crud/tool_call_outcomes.py.
         ts = rec.get("timestamp")
+        if isinstance(ts, str) and ts.strip():
+            try:
+                parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                row_cut = datetime.now(UTC) - timedelta(days=ROW_RETENTION_DAYS)
+                if parsed < row_cut:
+                    continue  # past the horizon: do not resurrect
+            except ValueError:
+                pass  # unparseable stamp: still insert (fail-open)
+        else:
+            ts = _now_iso()
+
+        # Compute snippet horizon (90 days) matching the transcript writer.
+        if isinstance(ts, str) and ts.strip():
+            try:
+                parsed_ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                text_cut = datetime.now(UTC) - timedelta(days=SNIPPET_RETENTION_DAYS)
+                snippet_eligible = parsed_ts >= text_cut
+            except ValueError:
+                snippet_eligible = True  # unparseable: allow (fail-open)
+        else:
+            snippet_eligible = True
+
+        # Pass stored text through scrub_text, as the transcript writer does,
+        # then cap at 200 chars. Text past the snippet horizon (90 days) will
+        # be withheld (snippet set to None).
+        # scrub_text returns (scrubbed_text, failed_flag); unpack explicitly.
+        error_text = _error_text(item, rec)
+        if is_err and not snippet_eligible:
+            # Past the snippet horizon: store no text, matching the transcript
+            # writer's behaviour of withholding failure text past 90 days.
+            error_snippet = None
+        elif is_err:
+            scrubbed, _failed = scrub_text(error_text)
+            error_snippet = scrubbed[:200] if scrubbed else None
+        else:
+            error_snippet = None
+
         rows.append(
             (
                 _session_id(rec, data),
                 tool_name,
                 file_path,
                 0 if is_err else 1,
-                _error_text(item, rec)[:200] if is_err else None,
+                error_snippet,
                 ts if isinstance(ts, str) else _now_iso(),
                 tid,
             )
