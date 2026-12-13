@@ -2492,7 +2492,10 @@ def _charter_emission_block(
     window — but NOT on clear: /clear is an explicit fresh start, and
     re-asserting the old origin would fight the user. On compact/resume the
     header also carries one advisory line naming the type skills to reload
-    (#5635; see `_session_type_skill_line`).
+    (#5635; see `_session_type_skill_line`). A stub charter (origin NULL
+    until the first compaction) still gets that reminder on compact/resume
+    when a mission was saved ahead of it — resume needs no prior compaction
+    — while the rest of the block stays suppressed.
 
     Returns "" when there is no charter or nothing is readable (fail-open —
     charter is advisory). An id that is unsafe as a PATH COMPONENT still gets its
@@ -2527,14 +2530,32 @@ def _charter_emission_block(
     if charter is None:
         return ""
     session_id = session_id[:_SESSION_ID_DISPLAY_CAP]
+    mission = str(charter.get("mission") or "").strip()
     origin = str(charter.get("origin_prompt") or "").strip()
     if not origin:
+        # Stub charter: origin is NULL until the first PreCompact fills it,
+        # but a mission saved before that first compaction (the charter
+        # update tool upserts the stub) already names the session type, and
+        # resume needs no prior compaction. Emit ONLY the compact/resume
+        # skill reminder (plus the mission it was derived from) — the rest
+        # of the block stays blank-origin-suppressed, so a mission-less
+        # stub still emits nothing. A builder key counts as saved evidence
+        # the same way `_session_type_skill_line` reads it.
+        if source in ("compact", "resume") and (
+            mission or os.environ.get("GENESIS_BUILDER_KEY", "").strip()
+        ):
+            lines = [
+                "## Session Charter (persists across compaction)",
+                "",
+                _session_type_skill_line(mission),
+            ]
+            if mission:
+                lines += ["", f"**Mission:** {mission[:_MISSION_CAP]}"]
+            return "\n".join(lines)
         return ""
     if len(origin) > _ORIGIN_CAP:
         origin = origin[:_ORIGIN_CAP] + " …[truncated — full text in charter.md]"
     origin_quoted = "\n".join(f"> {line}" for line in origin.splitlines())
-
-    mission = str(charter.get("mission") or "").strip()
     # Rides the HEADER, not a line beside the mission: `_shrink_charter_block`
     # drops origin/mission under length pressure but assembles every tier from
     # this header and the footer, so a line here survives every tier (#5635).

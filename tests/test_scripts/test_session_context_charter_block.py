@@ -379,6 +379,53 @@ def test_resume_also_names_the_type_skills(tmp_path, monkeypatch):
     assert "`spec-session`" in block
 
 
+def test_resume_with_typed_mission_and_null_origin_names_the_type_skills(tmp_path, monkeypatch):
+    """A stub charter (origin NULL until the first compaction) still reminds.
+
+    `session_charter_update` upserts the stub and can save a typed mission
+    BEFORE PreCompact records the origin the renderer used to require, and
+    resume needs no prior compaction: a build session that saves its mission,
+    exits un-compacted and resumes must get the reload line. The rest of the
+    block stays blank-origin-suppressed — no Origin section is fabricated.
+    """
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build: implement the item", compaction_count=0, origin=None)
+    for source in ("resume", "compact"):
+        block = _block(db, source=source)
+        assert "Session type: build." in block, source
+        assert "`genesis-development`" in block, source
+        assert "`build-session`" in block, source
+        assert "if not in this window" in block, source
+        assert "**Mission:** Build: implement the item" in block, source
+        assert "**Origin" not in block, source
+
+
+def test_null_origin_stub_without_a_mission_still_emits_nothing(tmp_path, monkeypatch):
+    """Blank-origin behavior is preserved when there is no mission to derive
+    a reminder from (and startup never gets the reminder at all)."""
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None, compaction_count=0, origin=None)
+    assert _block(db, source="resume") == ""
+    assert _block(db, source="compact") == ""
+
+    db = _make_db(tmp_path / "typed")
+    _seed_charter(db, mission="Build: implement the item", compaction_count=0, origin=None)
+    assert _block(db, source="startup") == ""
+
+
+def test_builder_key_with_null_origin_and_no_mission_names_build_on_resume(tmp_path, monkeypatch):
+    """The builder key is development evidence on its own, stub or not."""
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "slot-key")
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission=None, compaction_count=0, origin=None)
+    block = _block(db, source="resume")
+    assert "Session type: build." in block
+    assert "`build-session`" in block
+    assert "**Origin" not in block
+
+
 def test_startup_names_no_type_skill_and_clear_emits_nothing(tmp_path, monkeypatch):
     """Startup runs the router itself; clear re-asserts nothing at all."""
     monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
