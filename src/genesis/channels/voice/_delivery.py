@@ -54,13 +54,16 @@ class VoiceDeliveryHelper:
             text, config.sanitization if config else None
         )
 
-        # Step 1: synthesize with fallback across providers
+        # Step 1: synthesize with fallback across providers. A provider that
+        # raises OR returns empty audio is a failed provider: an empty result is
+        # as undeliverable as an exception, so the next provider gets a turn.
         audio = None
         last_error: str | None = None
         for provider in self._provider:
+            if provider is None:
+                continue
             try:
                 audio = await provider.synthesize(sanitized)
-                break
             except Exception as exc:
                 last_error = str(exc)
                 logger.error(
@@ -68,12 +71,17 @@ class VoiceDeliveryHelper:
                     provider.__class__.__name__,
                     exc_info=True,
                 )
+                continue
+            if audio:
+                break
+            last_error = "empty audio"
+            logger.warning(
+                "TTS provider %s returned empty audio (%d chars input), trying next provider",
+                provider.__class__.__name__,
+                len(sanitized),
+            )
         if not audio:
             logger.error("TTS synthesis failed across all providers: %s", last_error)
-            return False
-
-        if not audio:
-            logger.warning("TTS synthesis returned empty audio (%d chars input)", len(sanitized))
             return False
 
         # Step 2: deliver (adapter handles channel-specific timeout semantics)
