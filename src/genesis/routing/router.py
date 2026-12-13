@@ -286,7 +286,7 @@ class Router:
                 # missing API key, open breaker, budget spent). The
                 # latter must surface as an error, not be silenced as
                 # not_run.
-                if result.failed_providers:
+                if result.failed_providers or deadline_exceeded:
                     span.set_status_error(
                         result.error or "all providers exhausted"
                     )
@@ -383,10 +383,12 @@ class Router:
             else None
         )
 
+        deadline_exceeded = False
         for provider_name in chain:
             # Out of aggregate budget — stop walking the chain. The primary
             # provider always gets a shot; later providers are gated.
             if deadline is not None and time.monotonic() >= deadline:
+                deadline_exceeded = True
                 break
             provider_cfg = config.providers[provider_name]
 
