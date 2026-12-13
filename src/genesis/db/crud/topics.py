@@ -17,7 +17,9 @@ bumps nothing, so an idempotent writer re-run (the configuration reconciler on
 every start) leaves the version still. The bump is an upsert, so a database built
 only by ``create_all_tables`` (no migration row) works.
 
-Batching: every write takes ``_commit`` (default True). A caller composing many
+Batching: every write takes ``_commit`` (default True). With True, the call
+commits on every path it returns or raises through (found, inserted, refused),
+so whatever the connection had pending is committed too. A caller composing many
 writes passes False and commits once; nothing here commits for it.
 
 Transactions: these inserts make no read-then-write rank decision. A later writer
@@ -38,6 +40,7 @@ Schema authority: migration 20261213172626_topic_store.
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -77,6 +80,30 @@ def _found(row: tuple | None, what: str, key: object) -> str | int:
     return row[0]
 
 
+async def _end_noop(db: aiosqlite.Connection, commit: bool) -> None:
+    """End the transaction an insert opened without writing, when this call owns the commit.
+
+    The driver's legacy transaction handling (which no Genesis connection turns
+    off) issues ``BEGIN`` before any INSERT, so an ignored ``ON CONFLICT DO
+    NOTHING`` insert, or one refused by a constraint, still leaves a write
+    transaction open; a path that only returned or raised would keep the
+    database's write lock until some later, unrelated commit. Commit, not
+    rollback: this call wrote nothing, and on a shared connection a rollback
+    would discard other writers' pending work.
+    """
+    if commit:
+        await db.commit()
+
+
+async def _insert(db: aiosqlite.Connection, commit: bool, sql: str, params: tuple):
+    """Run one INSERT; on a constraint refusal, end the transaction it opened, then re-raise."""
+    try:
+        return await db.execute(sql, params)
+    except sqlite3.IntegrityError:
+        await _end_noop(db, commit)
+        raise
+
+
 def _check(value: str, allowed: frozenset[str], what: str) -> None:
     if value not in allowed:
         raise ValueError(f"unknown {what} {value!r}; expected one of {sorted(allowed)}")
@@ -107,7 +134,9 @@ async def add_topic(
     if not display_name.strip():
         raise ValueError("a topic needs a display name")
     topic_id = uuid.uuid4().hex
-    cursor = await db.execute(
+    cursor = await _insert(
+        db,
+        _commit,
         "INSERT INTO topics (id, display_name, kind, config_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         (topic_id, display_name, kind, config_ref, _now()),
@@ -118,6 +147,7 @@ async def add_topic(
                 "SELECT id FROM topics WHERE config_ref = ? AND retired_at IS NULL", (config_ref,)
             )
         ).fetchone()
+        await _end_noop(db, _commit)
         return Written(_found(row, "topic", config_ref), False)
     await bump_version(db, _commit=_commit)
     return Written(topic_id, True)
@@ -140,7 +170,9 @@ async def add_name(
     norm = normalize(name)
     if not norm:
         raise ValueError(f"name {name!r} is empty once normalised")
-    cursor = await db.execute(
+    cursor = await _insert(
+        db,
+        _commit,
         "INSERT INTO topic_names (name, topic_id, source_class, generic, generic_set_by, "
         "created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         (norm, topic_id, source_class, int(generic), generic_set_by, _now()),
@@ -152,6 +184,7 @@ async def add_name(
                 (norm, topic_id),
             )
         ).fetchone()
+        await _end_noop(db, _commit)
         return Written(_found(row, "sense", norm), False)
     await bump_version(db, _commit=_commit)
     return Written(cursor.lastrowid, True)
@@ -180,7 +213,9 @@ async def add_member(
     ).fetchone()
     if row is not None and row[1] == topic_id:
         return Written(row[0], False)
-    cursor = await db.execute(
+    cursor = await _insert(
+        db,
+        _commit,
         "INSERT INTO topic_members (topic_id, entity_id, status, verdict_id, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
         (topic_id, entity_id, status, verdict_id, _now()),
@@ -206,7 +241,9 @@ async def add_line(
     _check(source_class, SOURCE_CLASSES, "source class")
     if not text.strip():
         raise ValueError("a topic line needs text")
-    cursor = await db.execute(
+    cursor = await _insert(
+        db,
+        _commit,
         "INSERT INTO topic_lines (topic_id, kind, text, source_class, cited_memory_ids, quote, "
         "verdict_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (

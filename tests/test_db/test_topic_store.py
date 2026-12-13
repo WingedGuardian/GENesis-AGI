@@ -221,9 +221,65 @@ async def test_each_write_call_bumps_the_version_once_and_a_get_none(mdb):
     assert await topics.bump_version(mdb) == 5
 
 
+async def test_a_found_row_leaves_no_transaction_open(mdb):
+    """A no-op ``INSERT ... ON CONFLICT DO NOTHING`` still opens a write transaction;
+    with the default ``_commit`` a found call must end it, or the writer lock is held."""
+    made = await topics.add_topic(mdb, display_name="x", kind="named", config_ref="model:x")
+    await topics.add_name(mdb, topic_id=made.id, name="x", source_class="config")
+    assert not mdb.in_transaction
+    found_topic = await topics.add_topic(mdb, display_name="x", kind="named", config_ref="model:x")
+    assert not found_topic.created
+    assert not mdb.in_transaction
+    found_name = await topics.add_name(mdb, topic_id=made.id, name="x", source_class="config")
+    assert not found_name.created
+    assert not mdb.in_transaction
+    found_member_first = await topics.add_member(
+        mdb, topic_id=made.id, entity_id="e1", status="member"
+    )
+    found_member = await topics.add_member(mdb, topic_id=made.id, entity_id="e1", status="member")
+    assert found_member_first.created and not found_member.created
+    assert not mdb.in_transaction
+
+
+async def test_a_refused_insert_leaves_no_transaction_open(mdb):
+    """A constraint refusal raises, and with the default ``_commit`` the transaction
+    the driver opened for the INSERT is ended, not left holding the write lock."""
+    await mdb.execute("PRAGMA foreign_keys = ON")
+    a = (await topics.add_topic(mdb, display_name="A", kind="named")).id
+    b = (await topics.add_topic(mdb, display_name="B", kind="named")).id
+    await topics.add_member(mdb, topic_id=a, entity_id="e1", status="member")
+    with pytest.raises(sqlite3.IntegrityError):
+        await topics.add_member(mdb, topic_id=b, entity_id="e1", status="member")
+    assert not mdb.in_transaction
+    missing = "0" * 32
+    refused = [
+        topics.add_name(mdb, topic_id=missing, name="x", source_class="inferred"),
+        topics.add_member(mdb, topic_id=missing, entity_id="e2", status="member"),
+        topics.add_line(mdb, topic_id=missing, kind="what", text="t", source_class="inferred"),
+    ]
+    for call in refused:
+        with pytest.raises(sqlite3.IntegrityError):
+            await call
+        assert not mdb.in_transaction
+
+
 async def test_uncommitted_writes_batch_under_the_callers_commit(mdb):
-    topic_id = (await topics.add_topic(mdb, display_name="X", kind="named", _commit=False)).id
+    topic_id = (
+        await topics.add_topic(
+            mdb, display_name="X", kind="named", config_ref="model:x", _commit=False
+        )
+    ).id
     await topics.add_name(mdb, topic_id=topic_id, name="x", source_class="inferred", _commit=False)
+    await topics.add_member(mdb, topic_id=topic_id, entity_id="e1", status="member", _commit=False)
+    # A found call and a refused call inside the caller's batch must not end it.
+    found = await topics.add_topic(
+        mdb, display_name="X", kind="named", config_ref="model:x", _commit=False
+    )
+    assert not found.created
+    assert mdb.in_transaction
+    other = (await topics.add_topic(mdb, display_name="Y", kind="named", _commit=False)).id
+    with pytest.raises(sqlite3.IntegrityError):
+        await topics.add_member(mdb, topic_id=other, entity_id="e1", status="member", _commit=False)
     assert mdb.in_transaction
     await mdb.rollback()
     assert await _version(mdb) == 0
