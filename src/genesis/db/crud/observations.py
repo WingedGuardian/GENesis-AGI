@@ -121,8 +121,8 @@ INTERNAL_OBS_TYPES: frozenset[str] = frozenset(
         "user_reply",
         "no_reply",
         "not_delivered",
-        # Runtime-minted operational observations — personal-device connectivity
-        # and similar infrastructure alerts must NOT surface to the user via the
+        # A runtime-minted connectivity observation (and similar
+        # infrastructure alerts) must NOT surface to the user via the
         # generic observation surfacers (morning report, dashboard, scheduler),
         # as they are internal status signals, not user-facing outages.
         "connectivity_outage",
@@ -153,7 +153,7 @@ _TTL_BY_TYPE: dict[str, timedelta] = {
     "no_reply": timedelta(days=3),
     "not_delivered": timedelta(days=3),
     "infrastructure_alert": timedelta(days=3),
-    # Personal-device connectivity outage (#2325) — transient, self-resolving
+    # A runtime-minted connectivity observation (#2325) — transient, self-resolving
     # and re-fireable runtime condition; same 3d tier as infrastructure_alert.
     # Registered explicitly so writes do not log "Unknown observation type".
     "connectivity_outage": timedelta(days=3),

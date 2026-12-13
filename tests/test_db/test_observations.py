@@ -383,7 +383,7 @@ def test_process_reaper_would_kill_ttl_registered(caplog):
 
 
 def test_connectivity_outage_internal_and_ttl_registered(caplog):
-    """#2325: a runtime-minted `connectivity_outage` row must neither surface
+    """#2325: a runtime-minted connectivity observation must neither surface
     via the generic observation surfacers (morning report, dashboard,
     scheduler) nor log the recurring 'Unknown observation type' warning on
     every write — so it needs BOTH registrations, like
