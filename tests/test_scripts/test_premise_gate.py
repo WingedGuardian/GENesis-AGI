@@ -1118,6 +1118,12 @@ def test_rule5_a_stale_hand_set_proposal_does_not_remove_the_invitation() -> Non
     assert "proposal" in plan.remove and "help wanted" not in plan.remove
 
 
+def test_rule5_a_stale_proposal_in_another_case_does_not_remove_the_invitation() -> None:
+    plan = gate.decide(_event("opened", _COMPLETE, labels=["Proposal", "help wanted"]))
+    assert "Proposal" in plan.remove and "help wanted" not in plan.remove
+    assert "proposal" not in plan.add
+
+
 def test_rule5_first_timers_only_is_an_invitation_too() -> None:
     plan = gate.decide(_event("opened", _COMPLETE, labels=["first-timers-only", "blocked"]))
     assert "first-timers-only" in plan.remove

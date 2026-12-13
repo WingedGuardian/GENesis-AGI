@@ -370,10 +370,13 @@ def _sync_proposal_label(plan: Plan, issue: dict, labels: set[str]) -> None:
     label added or removed by hand decides nothing (and stays until the next
     edit; the label job does not run on that event, by owner ruling)."""
     proposal = _plan_gate.is_proposal(premise_answers(strip_quoted(issue.get("body") or "")))
-    if proposal and PROPOSAL_LABEL not in labels:
+    # Matched without case, as GitHub matches label names, so a repository whose
+    # label is spelled `Proposal` re-syncs it too (rule 5 reads it the same way).
+    held = sorted(n for n in labels if n.casefold() == PROPOSAL_LABEL)
+    if proposal and not held:
         plan.add.append(PROPOSAL_LABEL)
-    elif not proposal and PROPOSAL_LABEL in labels:
-        plan.remove.append(PROPOSAL_LABEL)
+    elif not proposal and held:
+        plan.remove.extend(held)
 
 
 #: Each required section's title rule: the name at the start of the heading,
