@@ -1084,9 +1084,10 @@ class RecoveryEngine:
 
         The interpreter is resolved in the container's login shell (the
         bootstrap's PYTHON_BIN is assigned in its own process and is not
-        exported there), and a replacement venv is built beside the old one
-        and swapped in only once it works: a failed rebuild never leaves the
-        install with no venv. A venv whose entry points are executable but
+        exported there), and a replacement venv is built beside the old one,
+        verified to run, swapped in, and verified again before the old one
+        is discarded — a failed rebuild never leaves the install with no
+        venv. A venv whose entry points are executable but
         whose interpreter does not run counts as broken, and a missing pip is
         repaired in place instead of costing the installed packages.
         Runs inside the container as the ubuntu user, outside the dependent
@@ -1107,7 +1108,7 @@ class RecoveryEngine:
             '        exit 0\n'
             '    fi\n'
             '    echo "  pip is missing; repairing it in place"\n'
-            '    if "$venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1; then\n'
+            '    if "$venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 && [ -x "$venv/bin/pip" ]; then\n'
             '        echo "  Venv pip repaired"\n'
             '        exit 0\n'
             '    fi\n'
@@ -1120,12 +1121,23 @@ class RecoveryEngine:
             '    echo "Could not create a replacement venv; keeping $venv" >&2\n'
             '    exit 1\n'
             'fi\n'
+            'if ! "$tmp/bin/python" -c "" >/dev/null 2>&1 || [ ! -x "$tmp/bin/pip" ]; then\n'
+            '    rm -rf "$tmp"\n'
+            '    echo "The replacement venv does not run (or has no pip); keeping $venv" >&2\n'
+            '    exit 1\n'
+            'fi\n'
             'rm -rf "${venv}.old"\n'
             'if [ -d "$venv" ]; then mv "$venv" "${venv}.old"; fi\n'
             'if ! mv "$tmp" "$venv"; then\n'
             '    rm -rf "$tmp"\n'
             '    if [ -d "${venv}.old" ]; then mv "${venv}.old" "$venv"; fi\n'
             '    echo "Could not swap in the replacement venv" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'if ! "$venv/bin/python" -c "" >/dev/null 2>&1 || [ ! -x "$venv/bin/pip" ]; then\n'
+            '    rm -rf "$venv"\n'
+            '    if [ -d "${venv}.old" ]; then mv "${venv}.old" "$venv"; fi\n'
+            '    echo "The rebuilt venv does not run (or has no pip); restored the previous $venv" >&2\n'
             '    exit 1\n'
             'fi\n'
             'rm -rf "${venv}.old"\n'

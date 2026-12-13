@@ -697,10 +697,24 @@ class TestRecoveryVenvRebuild:
     @classmethod
     def _python(
         cls, bin_dir: Path, *, alive: bool = True, venv_rc: int = 0,
-        ensurepip_rc: int = 0,
+        ensurepip_rc: int = 0, built_python_runs: bool = True,
+        built_pip: bool = True,
     ) -> Path:
         """An outside interpreter: `-c` says whether it runs, `-m venv` builds
-        a venv whose python is this same stub, `-m ensurepip` adds its pip."""
+        a venv whose python is this same stub, `-m ensurepip` adds its pip.
+        `built_python_runs`/`built_pip` say what `-m venv` produces instead:
+        a venv whose interpreter does not run, or with no pip, exercises the
+        verification that must keep the old venv."""
+        built_python = (
+            'cp "$0" "$3/bin/python"'
+            if built_python_runs
+            else "printf '#!/bin/bash\\nexit 1\\n' > \"$3/bin/python\"; chmod +x \"$3/bin/python\""
+        )
+        built_pip_line = (
+            "printf '#!/bin/bash\\nexit 0\\n' > \"$3/bin/pip\"; chmod +x \"$3/bin/pip\""
+            if built_pip
+            else ":"
+        )
         return cls._stub(bin_dir / "python3.12", f"""\
 case "$1" in
 -c) exit {0 if alive else 1} ;;
@@ -708,9 +722,8 @@ case "$1" in
     case "$2" in
     venv)
         mkdir -p "$3/bin"
-        cp "$0" "$3/bin/python"
-        printf '#!/bin/bash\\nexit 0\\n' > "$3/bin/pip"
-        chmod +x "$3/bin/pip"
+        {built_python}
+        {built_pip_line}
         exit {venv_rc} ;;
     ensurepip)
         v="$(dirname "$(dirname "$0")")"
@@ -722,16 +735,25 @@ esac
 exit 0""")
 
     @staticmethod
-    def _venv(home: Path, *, python_runs: bool = True, pip: bool = True) -> Path:
+    def _venv(
+        home: Path, *, python_runs: bool = True, pip: bool = True,
+        ensurepip_creates_pip: bool = True,
+    ) -> Path:
         """An existing venv with a marker standing in for installed packages."""
         venv = home / "genesis" / ".venv"
         (venv / "bin").mkdir(parents=True)
         python = venv / "bin" / "python"
-        python.write_text(f"""#!/bin/bash
-if [ "$1" = -m ] && [ "$2" = ensurepip ]; then
-    v="$(dirname "$(dirname "$0")")"
+        ensurepip_line = (
+            """v="$(dirname "$(dirname "$0")")"
     printf '#!/bin/bash\\nexit 0\\n' > "$v/bin/pip"
     chmod +x "$v/bin/pip"
+"""
+            if ensurepip_creates_pip
+            else ":"
+        )
+        python.write_text(f"""#!/bin/bash
+if [ "$1" = -m ] && [ "$2" = ensurepip ]; then
+    {ensurepip_line}
 fi
 exit {0 if python_runs else 1}
 """)
@@ -818,3 +840,42 @@ exit {0 if python_runs else 1}
         ok, detail = await self._rebuild(engine, home, str(empty))
         assert not ok and "No usable Python" in detail, detail
         assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_that_does_not_run_keeps_the_old_venv(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", built_python_runs=False)
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "does not run" in detail, detail
+        assert marker.exists()  # creation "succeeded" but the venv is dead: old kept
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+        assert not list((home / "genesis").glob(".venv.rebuild.*"))
+        assert not (home / "genesis" / ".venv.old").exists()
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_without_pip_keeps_the_old_venv(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", built_pip=False)
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "does not run" in detail, detail
+        assert marker.exists()
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+        assert not (home / "genesis" / ".venv.old").exists()
+
+    @pytest.mark.asyncio
+    async def test_ensurepip_success_without_pip_falls_through_to_rebuild(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, pip=False, ensurepip_creates_pip=False)
+        self._python(tmp_path / "bin")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "rebuilt" in detail, detail  # not a claimed in-place repair
+        assert not marker.exists()  # the old venv was replaced, not kept
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
