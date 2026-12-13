@@ -218,6 +218,10 @@ async def init(rt: GenesisRuntime) -> None:
         except Exception:
             logger.exception("Failed to initialize build lane")
 
+        # Completion marker for _INIT_CHECKS: set only at the end of the
+        # success path, so a failure swallowed by the excepts below records
+        # "degraded" rather than "ok" (issue #1782).
+        rt._tasks_ready = True
         logger.info("Task executor subsystem initialized")
 
     except ImportError:

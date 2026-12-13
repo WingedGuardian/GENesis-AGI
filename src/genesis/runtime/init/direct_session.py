@@ -316,6 +316,10 @@ async def init(rt: GenesisRuntime) -> None:
             name="direct-session-resend",
         )
 
+        # Completion marker for _INIT_CHECKS: set only here, at the end of
+        # the success path, so a failure swallowed below (e.g. MCP tools
+        # wiring) records "degraded" rather than "ok" (issue #1782).
+        rt._direct_session_ready = True
         logger.info("Direct session spawner initialized (with queue poll loop)")
 
     except Exception:

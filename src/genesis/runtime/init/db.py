@@ -84,3 +84,4 @@ async def init_tool_registry(rt: GenesisRuntime) -> None:
     from genesis.util.tool_bootstrap import bootstrap_tool_registry
 
     await bootstrap_tool_registry(rt._db)
+    rt._tool_registry_ready = True

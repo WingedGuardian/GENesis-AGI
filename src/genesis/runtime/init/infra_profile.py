@@ -45,6 +45,7 @@ async def init_infra_profile(rt) -> None:
             logger.error("infra_profile boot refresh failed", exc_info=True)
 
     tracked_task(_delayed_refresh(), name="infra-profile-boot-refresh")
+    rt._infra_profile_scheduled = True
     logger.info(
         "infra_profile boot refresh scheduled (+%ds)",
         int(_BOOT_DELAY_SECONDS),
