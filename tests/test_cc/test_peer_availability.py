@@ -1005,6 +1005,87 @@ def test_a_genuine_peer_refusal_is_still_recorded():
     assert PA.read_peer("peer-x").reason == PA.QUOTA
 
 
+# ── reject-by-default allowlist (#4733): the three known non-refusals ────────
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        # Classifier-shaped: phrase in raw_text (the combined stream text).
+        CCQuotaExhaustedError("usage limit reached", raw_text="prompt exceeds context length"),
+        CCQuotaExhaustedError("usage limit reached", raw_text="request size exceeded"),
+        # Single-arg raises carry the phrase only in the message (raw_text=None).
+        CCQuotaExhaustedError("prompt too long: exceeds context length"),
+        CCQuotaExhaustedError("request size too large"),
+    ],
+)
+def test_context_length_or_request_size_quota_shape_is_not_a_peer_refusal(exc):
+    """A request-specific size refusal says nothing about the peer's account.
+
+    Typed CCQuotaExhaustedError, so the old type check recorded the peer as
+    quota-blocked for a prompt that would fail identically on every peer.
+    """
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+    assert PA.read_peer("peer-x") is None
+
+
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        ({"status": "rejected", "isUsingOverage": False}, True),
+        ({"status": "rejected", "isUsingOverage": True}, False),
+        ({"status": "allowed"}, False),
+        ({"status": "unknown"}, False),
+        ({}, False),
+    ],
+)
+def test_rate_limit_event_is_decided_by_the_canonical_rejection(info, expected):
+    """Decided by provider_readiness.rate_limit_rejected, as the invoker decides.
+
+    A genuine stream refusal carries status=rejected and IS evidence about
+    the peer; an informational event — including a bare rate_limit_event
+    with no following result — is not. Real payloads never carry a "result"
+    key, so testing for one rejected the genuine case too.
+    """
+    exc = CCRateLimitError(
+        "CC rate limited (stream event)",
+        raw_event={"type": "rate_limit_event", "rate_limit_info": info},
+    )
+    assert PA.is_provider_refusal(exc) is expected
+    assert PA.note_failure("peer-x", exc) is expected
+    assert (PA.read_peer("peer-x") is not None) is expected
+
+
+def test_bare_rate_limit_event_with_no_following_result_is_not_a_refusal():
+    exc = CCRateLimitError("x", raw_event={"type": "rate_limit_event"})
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+    assert PA.read_peer("peer-x") is None
+
+
+def test_mcp_error_type_without_mcp_text_is_not_a_peer_refusal():
+    """The MCP substring check misses this shape; the type must still exclude it."""
+    exc = CCMCPError("API error: insufficient balance")
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+    assert PA.read_peer("peer-x") is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        CCProcessError("a brand-new failure mode nobody has classified yet"),
+        ValueError("unexpected shape"),
+    ],
+)
+def test_unknown_error_shape_is_not_a_peer_refusal(exc):
+    """Reject by default: an unrecognised shape is never assumed to be capacity."""
+    assert PA.is_provider_refusal(exc) is False
+    assert PA.note_failure("peer-x", exc) is False
+    assert PA.read_peer("peer-x") is None
+
+
 def test_an_unreadable_state_file_is_reported_not_silently_empty(tmp_path, caplog):
     """A file that exists but cannot be read must not look like no file at all.
 

@@ -640,31 +640,19 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     if isinstance(exc, CCMCPError):
         return False
 
-    # Reject rate_limit_event with no following result — this is not a
-    # peer capacity refusal.
+    # A rate_limit_event the canonical predicate does not call rejected
+    # (informational/allowed state, or a bare event with no following
+    # result) is not a peer capacity refusal. Use provider_readiness's
+    # predicate — the same one the invoker raises on — not a "result"-key
+    # test: real rate_limit_event payloads never carry one, so that test
+    # rejected genuine stream refusals (status=rejected) as well.
     raw_event = getattr(exc, "raw_event", None)
-    if (
-        isinstance(raw_event, dict)
-        and raw_event.get("type") == "rate_limit_event"
-        and "result" not in raw_event
-    ):
-        return False
+    if isinstance(raw_event, dict) and raw_event.get("type") == "rate_limit_event":
+        from genesis.cc.provider_readiness import rate_limit_rejected
 
-    # CCQuotaExhaustedError for context-length or request-size is not a
-    # peer account-capacity refusal.
-    if isinstance(exc, CCQuotaExhaustedError):
-        raw_text = (exc.raw_text or "").lower()
-        context_size_signals = {
-            "context length", "request size", "token limit", "max tokens",
-        }
-        if any(s in raw_text for s in context_size_signals):
+        if not rate_limit_rejected(raw_event):
             return False
 
-    # Closed allowlist of account-capacity signals.  Only these explicit
-    # signals cause the peer to be recorded as quota‑blocked.
-    # "insufficient_quota" is included here because the global classifier
-    # deliberately does not surface these phrases (see
-    # test_a_drained_account_is_evidence_when_the_classifier_can_see_it).
     # str() is guarded: a hostile __str__ must not turn this observation helper
     # into an outage amplifier (see is_provider_refusal's docstring), and a type
     # that is a refusal on its own still is when its text cannot be read.
@@ -672,6 +660,27 @@ def _is_provider_refusal(exc: BaseException) -> bool:
         blob = str(exc).lower()
     except Exception:
         blob = ""
+
+    # CCQuotaExhaustedError for context-length or request-size is not a
+    # peer account-capacity refusal. Check the message as well as raw_text:
+    # a single-arg raise carries the phrase only in str(exc), and checking
+    # raw_text alone let those through as genuine quota refusals.
+    if isinstance(exc, CCQuotaExhaustedError):
+        raw_text = getattr(exc, "raw_text", None)
+        haystacks = [blob]
+        if isinstance(raw_text, str):
+            haystacks.append(raw_text.lower())
+        context_size_signals = (
+            "context length", "request size", "token limit", "max tokens",
+        )
+        if any(s in h for h in haystacks for s in context_size_signals):
+            return False
+
+    # Closed allowlist of account-capacity signals.  Only these explicit
+    # signals cause the peer to be recorded as quota‑blocked.
+    # "insufficient_quota" is included here because the global classifier
+    # deliberately does not surface these phrases (see
+    # test_a_drained_account_is_evidence_when_the_classifier_can_see_it).
     if any(p in blob for p in _BALANCE_REFUSALS):
         return True
 
