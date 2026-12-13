@@ -161,7 +161,7 @@ if [[ -f "$PATCHES_DIR/descriptions.sh" ]]; then
     fi
 else
     echo ""
-    echo "Patch $PATCHES_DIR/descriptions.sh documented in README is missing"
+    log_warn "Patch $PATCHES_DIR/descriptions.sh is missing"
 fi
 
 # --- Record state ---
