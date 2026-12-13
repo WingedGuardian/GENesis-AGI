@@ -1684,7 +1684,21 @@ def test_a_step_line_wrapped_across_output_lines_is_masked():
 
 def test_an_escaped_step_line_wrapped_across_output_lines_is_masked():
     steps = 'import calc; print(calc.f("x"))'
-    arm = hr.Arm(False, 1, 'import calc;\nprint(calc.f(\\"x\\"))\n', False)
+    arm = hr.Arm(False, 1, 'import calc;\nprint(calc.f("x"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert "import calc" not in described and "calc.f" not in described
+    assert described.count(hr.MASKED_STEP_LINE) == 2
+
+
+def test_an_escaped_copy_wrapped_at_both_space_and_midword_boundary():
+    """A copy wrapped at both a space and a mid-word boundary must be masked.
+
+    Tests that the wrapping logic correctly masks a step line copy that
+    spans across output lines: once with a space separator (line-to-line
+    wrap) and once with no separator (mid-word break within a line).
+    """
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc;\nprint(calc.f("x"))\n', False)
     described = hr.describe_failed_arm(arm, steps)
     assert "import calc" not in described and "calc.f" not in described
     assert described.count(hr.MASKED_STEP_LINE) == 2

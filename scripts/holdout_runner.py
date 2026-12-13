@@ -131,7 +131,7 @@ GIT_STOP_GRACE_S = 10
 # Observed output from a failing arm is shown so the failure can be acted on.
 # It is bounded, and the omission is stated, never silent.
 OBSERVED_CHARS = 400
-STEP_LINE_MIN = 6
+STEP_LINE_MIN = 7
 MASKED_STEP_LINE = "[a line of this scenario's steps]"
 
 # Port 9 (discard) on loopback: a Qdrant client gets a refused connection
@@ -155,7 +155,7 @@ _INHERITED_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM", "USER", "LOGNAME",
 # GitHub's closing keywords only. "Part of #N" and "implements #N" do not link:
 # under a split, every PR but the last is part of the issue and cannot deliver
 # its intent, and charging each would open a false fail-intent per PR.
-_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[:\s]+#(\d+)\b")
+_CLOSING_REF = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?)[:\s]+#(\d+)\b")
 
 
 class RunnerError(Exception):
