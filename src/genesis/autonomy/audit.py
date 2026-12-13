@@ -231,12 +231,12 @@ class PostExecutionAuditor:
                         fp = block.get("input", {}).get("file_path", "")
                         if fp:
                             files.append(fp)
-        except UnicodeDecodeError:
+        except UnicodeDecodeError as err:
             logger.error("Failed to decode transcript: %s", path, exc_info=True)
-            raise TranscriptReadError(path)
-        except OSError:
+            raise TranscriptReadError(path) from err
+        except OSError as err:
             logger.error("Failed to open transcript: %s", path, exc_info=True)
-            raise TranscriptReadError(path)
+            raise TranscriptReadError(path) from err
 
         return files
 
