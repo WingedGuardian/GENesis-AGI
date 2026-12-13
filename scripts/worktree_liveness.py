@@ -13,13 +13,13 @@ create (merge, commit, push, bulk updates included).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -54,8 +54,8 @@ def _db_connect_ro(db_path: Path):
 
     Returns the connection or None on any failure."""
     try:
-        from urllib.request import pathname2url
         import sqlite3
+        from urllib.request import pathname2url
 
         db_uri = f"file:{pathname2url(str(db_path))}?mode=ro"
         conn = sqlite3.connect(db_uri, uri=True, timeout=10)
@@ -149,10 +149,8 @@ def get_newest_genesis_trailer(worktree_path: str):
 
         return None, False
     finally:
-        try:
+        with contextlib.suppress(Exception):
             conn.close()
-        except Exception:
-            pass
 
 
 def find_recent_files_for_worktree(worktree_path: str):
@@ -197,10 +195,8 @@ def find_recent_files_for_worktree(worktree_path: str):
                         is_live = _heartbeat_within_10min(conn, session_id)
                     results.append((entry, is_live))
                 finally:
-                    try:
+                    with contextlib.suppress(Exception):
                         conn.close()
-                    except Exception:
-                        pass
                 break  # one match per session dir is enough
 
     return results
@@ -248,10 +244,7 @@ def read_worktree_lock(worktree_path: str):
             raw = gitfile.read_bytes()
             if raw.startswith(b"gitdir: "):
                 target = os.fsdecode(raw[8:].rstrip(b"\r\n"))
-                if Path(target).is_absolute():
-                    gitdir = Path(target)
-                else:
-                    gitdir = path / Path(target)
+                gitdir = Path(target) if Path(target).is_absolute() else path / Path(target)
                 if gitdir.is_dir():
                     locked_file = gitdir / "locked"
                     if locked_file.exists():

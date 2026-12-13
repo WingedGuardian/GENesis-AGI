@@ -9,10 +9,9 @@ read.
 from __future__ import annotations
 
 import json
-import os
-import re
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -63,7 +62,7 @@ def bare_worktree(tmp_path: Path) -> Path:
 
     # Create a linked worktree structure: .git is a file pointing to .git/worktrees/main
     # This mimics a linked worktree's .git file format.
-    git_dir_file = repo_dir / ".git"
+    repo_dir / ".git"
     worktrees_dir = repo_dir / ".git" / "worktrees"
     worktrees_dir.mkdir(parents=True, exist_ok=True)
     admin_file = worktrees_dir / "main"
@@ -105,8 +104,8 @@ def _mock_db_with_heartbeat(db_path: Path, session_id: str, staleness_minutes: i
     finds it 'live' (staleness < 10 min).  A negative staleness means the heartbeat
     is *fresh* relative to 'now'."""
     import sqlite3
+    from datetime import datetime, timedelta
     from urllib.request import pathname2url
-    from datetime import timedelta, timezone, datetime
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if not db_path.exists():
@@ -121,7 +120,7 @@ def _mock_db_with_heartbeat(db_path: Path, session_id: str, staleness_minutes: i
             "CREATE TABLE IF NOT EXISTS session_heartbeats "
             "(cc_session_id TEXT, updated_at TEXT)"
         )
-        utc_now = datetime.now(timezone.utc)
+        utc_now = datetime.now(UTC)
         stale = utc_now - timedelta(minutes=staleness_minutes)
         conn.execute(
             "INSERT OR REPLACE INTO session_heartbeats (cc_session_id, updated_at) VALUES (?, ?)",
@@ -162,7 +161,7 @@ def test_genesis_trailer_live_heartbeat_exit_nonzero(
 
     # First, ensure there IS an origin/main..HEAD with a trailer.
     # We'll set up the repo so git log returns a trailer.
-    repo = Path(wc) / ".git"
+    Path(wc) / ".git"
     # We need to make `git log origin/main..HEAD` produce output.
     # Since there's no real origin, let's just mock the subprocess.
 
@@ -231,7 +230,7 @@ def test_genesis_trailer_live_heartbeat_exit_nonzero(
 
     # Write a commit with a Genesis-Session trailer using git interpret-trailers
     subprocess.run(
-        ["bash", "-c", f"printf 'feat: add nothing\\n\\nGenesis-Session: aaaaaaaa\\n' >> feature/foo/commit_msg.txt"],
+        ["bash", "-c", "printf 'feat: add nothing\\n\\nGenesis-Session: aaaaaaaa\\n' >> feature/foo/commit_msg.txt"],
         cwd=bare_worktree,
         capture_output=True,
         timeout=30,
@@ -422,7 +421,6 @@ def test_origin_main_range_avoids_merge(bare_worktree: Path, tmp_path: Path, mon
 # Clean-up after tests that modify the DB
 def teardown_module(module):
     """Clean up any DB artifacts created by the tests."""
-    import shutil
-    db_path = Path.home() / "genesis" / "data" / "genesis.db"
+    Path.home() / "genesis" / "data" / "genesis.db"
     # We don't want to delete the real DB, just noting
     pass
