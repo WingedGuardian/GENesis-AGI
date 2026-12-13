@@ -2050,8 +2050,9 @@ _FROZEN_GATE_WAIT_S = 3000.0
 #: Gate 1 / Gate 2 waits have no deadline: they end only on the owner's reply
 #: or on Genesis recovering (#5348). The unit must therefore not cap the run:
 #: config/genesis-guardian.service sets TimeoutStartSec=infinity (pinned
-#: against this constant by test_guardian_gate_timeout). Shortening this wait
-#: to fit a unit timeout would instead end an unanswered outage unrecovered.
+#: against this constant by test_the_unit_allows_the_unbounded_gate_wait).
+#: Shortening this wait to fit a unit timeout would instead end an unanswered
+#: outage unrecovered.
 _GATE_WAIT_DEADLINE_S: float | None = None
 #: Labels of the approval gates, as recorded in the state machine's open
 #: gates: a later run re-attaches to its own label's still-open prompt.
