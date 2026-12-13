@@ -309,6 +309,97 @@ class TestLoadStepResources:
         assert f"full skill dir: {skill_dir}" in result
 
 
+@pytest.fixture
+def skill_library_catalog(tmp_path: Path, monkeypatch):
+    """Point GENESIS_HOME at tmp_path and seed the catalog index."""
+    from genesis.autonomy.executor import resources as R
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    entries: list[dict] = []
+
+    def seed(name: str, path: Path) -> None:
+        entries.append({"name": name, "description": name, "tier": 2, "path": str(path)})
+        monkeypatch.setattr(
+            R, "_skill_catalog_cache", {"tier1": [], "tier2": list(entries)},
+        )
+        monkeypatch.setattr(
+            R, "_skill_name_index", {e["name"].lower(): e for e in entries},
+        )
+
+    return seed
+
+
+class TestFindSkillPathFromLibrary:
+    """The skill library holds ABSOLUTE catalog paths (scripts/generate_skill_catalog.py)."""
+
+    def test_absolute_library_path_is_accepted(
+        self, tmp_path: Path, skill_library_catalog,
+    ) -> None:
+        from genesis.autonomy.executor import resources as R
+
+        skill_dir = tmp_path / "skill-library" / "lib-skill"
+        skill_dir.mkdir(parents=True)
+        skill_library_catalog("lib-skill", skill_dir)
+
+        assert R._find_skill_path("lib-skill") == skill_dir.resolve()
+
+    def test_library_path_through_symlinked_home_is_accepted(
+        self, tmp_path: Path, skill_library_catalog, monkeypatch,
+    ) -> None:
+        from genesis.autonomy.executor import resources as R
+
+        real = tmp_path / "real"
+        skill_dir = real / "skill-library" / "linked-skill"
+        skill_dir.mkdir(parents=True)
+        link = tmp_path / "link"
+        link.symlink_to(real)
+        monkeypatch.setenv("GENESIS_HOME", str(link))
+        skill_library_catalog("linked-skill", skill_dir)
+
+        assert R._find_skill_path("linked-skill") == skill_dir.resolve()
+
+    def test_absolute_path_outside_library_is_refused(
+        self, tmp_path: Path, skill_library_catalog,
+    ) -> None:
+        from genesis.autonomy.executor import resources as R
+
+        outside = tmp_path / "skill-library-evil" / "evil"
+        outside.mkdir(parents=True)
+        skill_library_catalog("evil", outside)
+        (tmp_path / "skill-library").mkdir()
+
+        assert R._find_skill_path("evil") is None
+
+    async def test_skill_library_skill_is_injected(
+        self, tmp_path: Path, skill_library_catalog,
+    ) -> None:
+        skill_dir = tmp_path / "skill-library" / "lib-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("# Library Skill\nFrom the library.")
+        skill_library_catalog("lib-skill", skill_dir)
+
+        result = await load_step_resources(None, {"skills": ["lib-skill"]})
+
+        assert result is not None
+        assert "Library Skill" in result
+        assert "From the library." in result
+
+    async def test_missing_skill_warns(
+        self, tmp_path: Path, skill_library_catalog, caplog,
+    ) -> None:
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        skill_library_catalog("not-there", outside)
+        (tmp_path / "skill-library").mkdir()
+
+        with caplog.at_level("WARNING", logger="genesis.autonomy.executor.resources"):
+            assert await load_step_resources(None, {"skills": ["not-there"]}) is None
+
+        assert any(
+            r.levelname == "WARNING" and "not-there" in r.getMessage() for r in caplog.records
+        )
+
+
 class TestRepoRoot:
     """Regression: _REPO_ROOT must be the repo root, not src/.
 

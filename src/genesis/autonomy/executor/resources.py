@@ -338,8 +338,11 @@ def _find_skill_path(name: str) -> Path | None:
     # Guard against path traversal via poisoned catalog
     if full.is_relative_to(repo_root) and full.is_dir():
         return full
-    # For absolute catalog paths, accept when under genesis_home / skill-library
-    genesis_skill_lib = genesis_home() / "skill-library"
+    # For absolute catalog paths, accept when under genesis_home / skill-library.
+    # Resolve the library too: GENESIS_HOME (or ~/.genesis) can be a symlink, and
+    # `full` is already resolved, so an unresolved library would refuse a path
+    # that really is inside it.
+    genesis_skill_lib = (genesis_home() / "skill-library").resolve()
     if full.is_relative_to(genesis_skill_lib) and full.is_dir():
         return full
     return None
