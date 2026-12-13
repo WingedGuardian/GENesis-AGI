@@ -1759,6 +1759,7 @@ def _zombie_file(tmp_path: Path) -> Path:
 # ── T-W: systemd's own start is never cut short (#3492 D2a-2, F3) ────────────
 
 _REAL_UNIT_STARTING = WatchdogChecker._unit_starting
+_REAL_IS_BRIDGE_ACTIVE = WatchdogChecker._is_bridge_active
 
 
 def _show(active: str, sub: str, age_s: float, restarts: int = 0) -> MagicMock:
@@ -1814,6 +1815,61 @@ class TestUnitStarting:
         restart.assert_called_once()
         assert action is WatchdogAction.RESTART
 
+    def test_activating_with_show_timeout_is_left_to_systemd(self, tmp_path, fresh_status):
+        """When is-active reports activating and systemctl show times out,
+        keep the in-progress start undisturbed and record no failure."""
+        from genesis.autonomy import watchdog as wd
+
+        checker = _make_checker(tmp_path, fresh_status)
+
+        def run(argv, **kw):
+            if "is-active" in argv:
+                return MagicMock(returncode=3, stdout="activating\n", stderr="")
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+
+        with (
+            patch.object(WatchdogChecker, "_is_bridge_active", _REAL_IS_BRIDGE_ACTIVE),
+            patch.object(WatchdogChecker, "_unit_starting", _REAL_UNIT_STARTING),
+            patch.object(checker, "_bridge_exited_unconfigured", return_value=False),
+            patch.object(wd.subprocess, "run", side_effect=run),
+            patch.object(checker, "_restart_if_allowed") as restart,
+        ):
+            action = checker.check()
+
+        assert action is WatchdogAction.SKIP
+        restart.assert_not_called()
+        state = tmp_path / "watchdog_state.json"
+        assert not state.exists() or json.loads(state.read_text())["consecutive_failures"] == 0
+
+    @pytest.mark.parametrize("active_state", ["inactive", "failed"])
+    def test_non_activating_with_show_timeout_falls_through(
+        self, tmp_path, fresh_status, active_state
+    ):
+        """When is-active reports inactive/failed and systemctl show times out,
+        check() still falls through to _restart_if_allowed."""
+        from genesis.autonomy import watchdog as wd
+
+        checker = _make_checker(tmp_path, fresh_status)
+
+        def run(argv, **kw):
+            if "is-active" in argv:
+                return MagicMock(returncode=3, stdout=f"{active_state}\n", stderr="")
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+
+        with (
+            patch.object(WatchdogChecker, "_is_bridge_active", _REAL_IS_BRIDGE_ACTIVE),
+            patch.object(WatchdogChecker, "_unit_starting", _REAL_UNIT_STARTING),
+            patch.object(checker, "_bridge_exited_unconfigured", return_value=False),
+            patch.object(wd.subprocess, "run", side_effect=run),
+            patch.object(
+                checker, "_restart_if_allowed", return_value=WatchdogAction.RESTART
+            ) as restart,
+        ):
+            action = checker.check()
+
+        restart.assert_called_once()
+        assert action is WatchdogAction.RESTART
+
 
 class TestRestartVerb:
     @pytest.mark.parametrize(
@@ -1846,6 +1902,38 @@ class TestRestartVerb:
         ):
             assert wd.restart_bridge("genesis-server.service") == 0
         acts = [c[2] for c in calls if "show" not in c]
+        assert acts == [verb], calls
+
+    @pytest.mark.parametrize(
+        ("active", "verb"),
+        [
+            ("activating", "start"),
+            ("inactive", "start"),
+            ("failed", "start"),
+            ("active", "restart"),
+        ],
+    )
+    def test_show_timeout_falls_back_to_is_active_for_verb(self, active, verb):
+        """When systemctl show times out, restart_bridge falls back to is-active
+        so an activating/inactive/failed unit is started, never restarted."""
+        from genesis.autonomy import watchdog as wd
+
+        calls: list[list[str]] = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if "show" in argv:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+            if "is-active" in argv:
+                return MagicMock(returncode=0 if active == "active" else 3, stdout=f"{active}\n", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with (
+            patch.object(wd.subprocess, "run", side_effect=run),
+            patch.object(wd, "_wait_until_active", return_value=True),
+        ):
+            assert wd.restart_bridge("genesis-server.service") == 0
+        acts = [c[2] for c in calls if c[2] not in ("show", "is-active")]
         assert acts == [verb], calls
 
 
@@ -1920,3 +2008,117 @@ def test_tw4_a_real_start_step_is_never_sigtermed(tmp_path, monkeypatch):
     control = case("control", lambda u: subprocess.run(
         ["systemctl", "--user", "restart", u], capture_output=True, env=env, timeout=30))
     assert control == "TERM\n", "the control must see the SIGTERM, or the probe proves nothing"
+
+
+class TestWatchdogRunnerActivatingTimeout:
+    """End-to-end watchdog_runner.main() regression tests for #5078."""
+
+    def _run_main(self, tmp_path: Path, status: Path, run_fn):
+        from genesis.autonomy import watchdog as wd
+        from genesis.autonomy import watchdog_runner
+
+        checker = _make_checker(tmp_path, status, config_validation=False)
+        with (
+            patch.object(wd.WatchdogChecker, "from_yaml", return_value=checker),
+            patch.object(wd.WatchdogChecker, "_is_bridge_active", _REAL_IS_BRIDGE_ACTIVE),
+            patch.object(wd.WatchdogChecker, "_unit_starting", _REAL_UNIT_STARTING),
+            patch.object(wd.subprocess, "run", side_effect=run_fn),
+            patch.object(wd, "_wait_until_active", return_value=True),
+        ):
+            return watchdog_runner.main()
+
+    def test_activating_with_both_show_timeouts_never_restarts(self, tmp_path, fresh_status):
+        calls: list[list[str]] = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if "is-active" in argv:
+                return MagicMock(returncode=3, stdout="activating\n", stderr="")
+            if "show" in argv:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        rc = self._run_main(tmp_path, fresh_status, run)
+        assert rc == 0
+        verbs = [c[2] for c in calls if c[2] not in ("is-active", "show")]
+        assert verbs == []
+        state = tmp_path / "watchdog_state.json"
+        assert not state.exists() or json.loads(state.read_text())["consecutive_failures"] == 0
+
+    def test_activating_with_nrestarts_1_records_failure_and_starts(self, tmp_path, fresh_status):
+        calls: list[list[str]] = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if "is-active" in argv:
+                return MagicMock(returncode=3, stdout="activating\n", stderr="")
+            if "show" in argv:
+                return _show("activating", "start-pre", 5, restarts=1)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        rc = self._run_main(tmp_path, fresh_status, run)
+        assert rc == 0
+        verbs = [c[2] for c in calls if c[2] not in ("is-active", "show")]
+        assert verbs == ["start"]
+        state = json.loads((tmp_path / "watchdog_state.json").read_text())
+        assert state["consecutive_failures"] == 1
+
+    def test_inactive_with_show_timeout_records_failure_and_starts(self, tmp_path, fresh_status):
+        calls: list[list[str]] = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if "is-active" in argv:
+                return MagicMock(returncode=3, stdout="inactive\n", stderr="")
+            if "show" in argv:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        rc = self._run_main(tmp_path, fresh_status, run)
+        assert rc == 0
+        verbs = [c[2] for c in calls if c[2] not in ("is-active", "show")]
+        assert verbs == ["start"]
+        state = json.loads((tmp_path / "watchdog_state.json").read_text())
+        assert state["consecutive_failures"] == 1
+
+    def test_active_stale_status_records_failure_and_restarts(self, tmp_path, stale_status):
+        calls: list[list[str]] = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if "is-active" in argv:
+                return MagicMock(returncode=0, stdout="active\n", stderr="")
+            if "show" in argv:
+                return _show("active", "running", 400, restarts=0)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        rc = self._run_main(tmp_path, stale_status, run)
+        assert rc == 0
+        verbs = [c[2] for c in calls if c[2] not in ("is-active", "show")]
+        assert verbs == ["restart"]
+        state = json.loads((tmp_path / "watchdog_state.json").read_text())
+        assert state["consecutive_failures"] == 1
+
+    def test_activating_with_expired_unverified_bound_falls_through_to_recovery(
+        self, tmp_path, monkeypatch
+    ):
+        from genesis.autonomy.watchdog import (
+            _STARTING_BOUND_S,
+            WatchdogAction,
+            WatchdogChecker,
+        )
+
+        checker = _make_checker(tmp_path, tmp_path / "status.json")
+        checker._save_state({"unverified_activating_since": time.time() - _STARTING_BOUND_S - 5})
+        monkeypatch.setattr(WatchdogChecker, "_unit_starting", _REAL_UNIT_STARTING)
+        monkeypatch.setattr(
+            checker,
+            "_is_bridge_active",
+            lambda: setattr(checker, "_last_active_state", "activating") or False,
+        )
+        monkeypatch.setattr("genesis.autonomy.watchdog._unit_state", lambda _svc: None)
+
+        action = checker.check()
+        assert action == WatchdogAction.RESTART
+        state = checker._load_state()
+        assert state["consecutive_failures"] == 1
