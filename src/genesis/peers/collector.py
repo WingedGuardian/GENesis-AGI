@@ -86,6 +86,11 @@ def _once(*key) -> bool:
     return True
 
 
+def _wire(body) -> bytes:
+    """The request body as sent: one serialization, measured and posted (httpx's own settings)."""
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
 def _utf8_size(text: str) -> int:
     """Encoded size; a lone surrogate (unstorable, unparseable) counts as too large."""
     try:
@@ -126,6 +131,7 @@ class Collector:
         self.now = _now()
         self.problems: list[str] = []
         self._channel: str | None = None
+        self._failed_peers: set[str] = set()
 
     # ── database ─────────────────────────────────────────────────────────
 
@@ -348,6 +354,21 @@ class Collector:
         state, action = row["state"], row["owner_action"]
         if action == "drop" and state in ("limited", "reply_pending", "reply_held"):
             await self._finish(row, "failed", "dropped")
+        elif state == "reply_pending" and await self._old_epoch(row):
+            # AM-9: a reply from before a restore or re-registration is not sent by
+            # itself; the owner reads it and releases (sends) or drops it.
+            await self._update(
+                row,
+                state="reply_held",
+                detail="epoch_rotated",
+                alert=(
+                    f"epoch_reply:{row['peer_id']}:{row['remote_message_id']}",
+                    f"Peer {row['peer_id']}: a reply to {row['remote_message_id']} dates from before "
+                    "the peer was re-registered and is held, not sent. Read it with `python -m "
+                    f"genesis peers collected show {row['peer_id']} --message "
+                    f"{row['remote_message_id']}`, then `release` to send it or `drop` it.",
+                ),
+            )
         elif state == "admitted":
             await self._settle(row)
         elif state == "limited" and (action == "release" or row["detail"] == "daily"):
@@ -358,6 +379,10 @@ class Collector:
             logger.warning(
                 "Collected message in an unknown state skipped (peer=%s)", row["peer_id"]
             )
+
+    async def _old_epoch(self, row: dict) -> bool:
+        peer = await self._one("SELECT epoch FROM peers WHERE peer_id=?", (row["peer_id"],))
+        return peer is not None and peer["epoch"] != row["epoch"]
 
     async def _settle(self, row: dict) -> None:
         """A local turn that ended becomes a reply, a retry, or a hold."""
@@ -483,6 +508,24 @@ class Collector:
             admitted_at=self.now.isoformat(),
         )
 
+    async def _older_held(self, row: dict) -> bool:
+        """An older kept message in the same remote context (an owner release overrides)."""
+        return bool(
+            await self._one(
+                "SELECT 1 FROM peer_collected WHERE peer_id=? AND epoch=? AND remote_context_id=? "
+                "AND state='limited' AND rowid<(SELECT rowid FROM peer_collected WHERE peer_id=? "
+                "AND epoch=? AND remote_message_id=?)",
+                (
+                    row["peer_id"],
+                    row["epoch"],
+                    row["remote_context_id"],
+                    row["peer_id"],
+                    row["epoch"],
+                    row["remote_message_id"],
+                ),
+            )
+        )
+
     async def _readmit(self, row: dict, *, released: bool) -> None:
         """Run a kept (`limited`) message: an owner release, or a daily-limited one on a later day."""
         peer = await self._peer(row["peer_id"])
@@ -509,6 +552,8 @@ class Collector:
             # The original receipt names the cut-off session; a re-run needs a fresh id.
             message_id = _id("release", row["peer_id"], f"{message_id}:{row['local_session_id']}")
             attempt = 2
+        if not released and await self._older_held(row):
+            return  # an older message in this conversation is still held: it runs first
         if (
             not released
             and not await self._admitted_before(peer, message_id)
@@ -616,7 +661,11 @@ class Collector:
         chunks, size = [], 0
         try:
             async with asyncio.timeout(TIMEOUT_S):  # total, not per phase
-                async with client.stream(method, path, json=body, params=params) as response:
+                content = None if body is None else _wire(body)
+                headers = None if body is None else {"Content-Type": "application/json"}
+                async with client.stream(
+                    method, path, content=content, headers=headers, params=params
+                ) as response:
                     status = response.status_code
                     async for chunk in response.aiter_bytes():
                         size += len(chunk)
@@ -662,6 +711,8 @@ class Collector:
             if outcome != "ok":
                 return
             await self._collect(client, peer)
+        if peer["peer_id"] not in self._failed_peers:
+            _poll_failures.pop(peer["peer_id"], None)  # a whole clean pass ends the streak
 
     async def _denied(self, peer: dict, status: int, where: str) -> None:
         self.problems.append(f"{where}_{status}")
@@ -693,7 +744,6 @@ class Collector:
             if status != 200 or not isinstance(data, dict):
                 self._poll_failed(peer, f"poll_{status}")
                 return
-            _poll_failures.pop(peer["peer_id"], None)
             items = data.get("messages")
             for item in (items if isinstance(items, list) else [])[:PAGE_SIZE]:
                 try:
@@ -718,6 +768,7 @@ class Collector:
 
     def _poll_failed(self, peer: dict, problem: str) -> None:
         """A blip is not a failure: the tick reports it from the third in a row."""
+        self._failed_peers.add(peer["peer_id"])
         count = _poll_failures.get(peer["peer_id"], 0) + 1
         _poll_failures[peer["peer_id"]] = count
         if count >= POLL_FAILURES:
@@ -869,10 +920,11 @@ class Collector:
         """Post every pending reply for this remote: "ok", "denied" (401/403, already
         reported) or "silent" (no answer; the rest of the remote waits a tick)."""
         rows = await self._all(
-            "SELECT * FROM peer_collected WHERE peer_id=? AND (state='reply_pending' OR "
+            "SELECT * FROM peer_collected WHERE peer_id=? AND (epoch=? OR (state='reply_held' AND "
+            "owner_action='release')) AND (state='reply_pending' OR "
             "(state='reply_held' AND (owner_action='release' OR detail='too_large'))) "
             "ORDER BY collected_at, rowid",
-            (peer["peer_id"],),
+            (peer["peer_id"], peer["epoch"]),
         )
         for row in rows:
             if row["owner_action"] == "drop":
@@ -901,7 +953,7 @@ class Collector:
             return message_id, {"message": message, "configuration": {"returnImmediately": True}}
         kind, text = "reply", row["out_text"]
         if form == "notice":
-            size = len(json.dumps(self._request(row, "reply")[1]).encode())
+            size = len(_wire(self._request(row, "reply")[1]))
             kind, text = "reply-notice", TOO_LARGE.format(mid=mid, kib=-(-size // 1024))
         message_id = _id(kind, row["peer_id"], mid)
         message = {
@@ -925,7 +977,7 @@ class Collector:
         else:
             form = "fresh" if row["detail"] == "fresh" else "reply"
         _, body = self._request(row, form)
-        size = len(json.dumps(body).encode())
+        size = len(_wire(body))
         if form != "notice" and size > MAX_BODY:
             await self._update(
                 row,

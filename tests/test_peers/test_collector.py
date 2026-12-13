@@ -55,6 +55,7 @@ class Remote:
         self.outbox_status = 200
         self.ack_status = 200
         self.fail = None  # an exception raised for every request
+        self.ack_fail = None  # an exception raised for ACKs only
 
     def queue(self, text="What is the status?", context=None, mid=None):
         message = {
@@ -95,6 +96,8 @@ class Remote:
                 headers={"content-type": "application/json"},
             )
         if path.startswith("/outbox/") and path.endswith(":ack"):
+            if self.ack_fail:
+                raise self.ack_fail
             if self.ack_status != 200:
                 return httpx.Response(self.ack_status, json={})
             mid = path.removeprefix("/outbox/").removesuffix(":ack")
@@ -1286,3 +1289,94 @@ async def test_a_kept_row_from_before_a_re_registration_is_closed_not_stuck(a, l
     kept = [r for r in await rows(a) if r["in_text"] == "second"]
     assert [(r["state"], r["detail"]) for r in kept] == [("failed", "epoch_rotated")]
     assert any("re-registered" in alert["message"] for alert in await alerts(a))
+
+
+# ── review round 1 (Codex) ───────────────────────────────────────────────────
+
+
+async def test_an_automatic_release_waits_behind_an_older_held_message(a, limits, monkeypatch):
+    """A daily-kept message never runs before an older message held in its context;
+    the owner's own release still runs it at once."""
+    from genesis.peers import remotes
+
+    limits(daily=1)
+    context = str(uuid4())
+    entered = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    a.invoker.run_streaming.side_effect = blocked
+    a.remote.queue("older", context=context)
+    await collector.collect(a.runtime, registry=a.registry, transport=a.transport)
+    await entered.wait()
+    a.remote.queue("newer", context=context)  # the running turn used the day's allowance
+    await collector.collect(a.runtime, registry=a.registry, transport=a.transport)
+    for sid in tuple(a.runner._active):
+        a.runner.cancel(sid)
+    await settle(a)
+    older = next(r for r in await rows(a) if r["in_text"] == "older")
+    async with a.registry.transaction() as db:  # the restart cut it off after it started
+        await db.execute(
+            "UPDATE cc_sessions SET status='failed', outcome_reason='outcome_unknown', "
+            "metadata=json_set(metadata,'$.native_state','failed','$.execution_started',1) "
+            "WHERE id=?",
+            (older["local_session_id"],),
+        )
+    a.invoker.run_streaming.side_effect = None
+    await tick(a)
+    states = {r["in_text"]: (r["state"], r["detail"]) for r in await rows(a)}
+    assert states["older"] == ("limited", "interrupted")
+    assert states["newer"] == ("limited", "daily")
+
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    monkeypatch.setattr(collector, "_now", lambda: tomorrow)
+    await tick(a)
+    assert {r["in_text"]: r["state"] for r in await rows(a)}["newer"] == "limited"
+
+    newer = next(r for r in await rows(a) if r["in_text"] == "newer")
+    await remotes.mark(a.registry, PEER, "release", newer["remote_message_id"])
+    await tick(a)
+    assert {r["in_text"]: r["state"] for r in await rows(a)}["newer"] != "limited"
+
+
+async def test_a_reply_from_before_a_re_registration_is_held_not_sent(a):
+    """AM-9: an old-relationship reply waits for the owner; release sends it."""
+    from genesis.peers import remotes
+
+    question = a.remote.queue()
+    await tick(a)
+    await collector.Collector(a.runtime, a.registry).local_work()
+    assert (await rows(a))[0]["state"] == "reply_pending"
+    async with a.registry.transaction() as db:  # a restore renews the epoch
+        await db.execute("UPDATE peers SET epoch=? WHERE peer_id=?", ("e" * 32, PEER))
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["detail"]) == ("reply_held", "epoch_rotated")
+    assert row["out_text"] == "The answer"
+    assert a.remote.posts == []
+    assert any("re-registered and is held" in x["message"] for x in await alerts(a))
+    await remotes.mark(a.registry, PEER, "release", question["messageId"])
+    await tick(a)
+    assert (await rows(a))[0]["state"] == "replied"
+    assert len(a.remote.posts) == 1
+
+
+async def test_a_non_ascii_reply_is_measured_as_sent(a):
+    """httpx sends compact UTF-8; an ASCII-escaped measure would hold this as too large."""
+    a.invoker.run_streaming.return_value = _output("\u4e2d" * 50000)  # 150,000 UTF-8 bytes
+    a.remote.queue()
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["state"] == "replied"
+    (body,) = a.remote.posts
+    assert body["message"]["parts"][0]["text"] == "\u4e2d" * 50000
+
+
+async def test_a_failing_ack_after_a_good_poll_still_reaches_job_health(a):
+    a.remote.ack_fail = httpx.ReadTimeout("ack hangs")
+    a.remote.queue()
+    seen = [await tick(a) for _ in range(3)]
+    assert "ack" not in seen[0] and "ack" in seen[2]

@@ -227,7 +227,11 @@ before a crash returns its existing turn. Messages in one remote context are
 taken oldest first; a busy context waits for the next tick rather than letting a
 later message overtake it. While an older message in a context is kept (by the
 daily limit, or held after a restart), newer messages in that context stay on
-the remote until it runs. The collector never sends a receipt through
+the remote until it runs. An automatic release waits behind an older held message
+in the same conversation; an explicit `peers collected release` runs at once.
+After a restore or re-registration of the peer, an unsent reply from the earlier
+relationship is held with an alert rather than sent: `release` sends it, `drop`
+discards it. The collector never sends a receipt through
 `message:send` (#4855).
 
 **Loop brakes.** `peer_collect` in `config/outreach.yaml`:
