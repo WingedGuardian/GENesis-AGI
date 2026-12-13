@@ -38,7 +38,7 @@ async def registry(tmp_path, monkeypatch):
     monkeypatch.setenv(NAME, "")
     monkeypatch.delenv(NAME)
     secrets_file = tmp_path / "secrets.env"
-    secrets_file.write_text("")
+    secrets_file.write_text("GENESIS_TEST_PLACEHOLDER=1\n")
     monkeypatch.setattr("genesis.env.secrets_path", lambda: secrets_file)
     path = tmp_path / "peers.db"
     async with aiosqlite.connect(path) as db:
@@ -355,3 +355,16 @@ async def test_one_credential_name_belongs_to_one_remote(registry, monkeypatch):
     with pytest.raises(remotes.Refusal, match="already used by another remote"):
         await remotes.add(registry, "genesis_b", "https://other.example/v1/agent/a2a", NAME)
     assert [r["peer_id"] for r in await remotes.rows(registry)] == ["genesis-b"]
+
+
+@pytest.mark.parametrize("content", ['DASHBOARD_PASSWORD="unterminated\n{NAME}=VALUE\n', None])
+async def test_add_refuses_when_secrets_env_cannot_be_read_completely(registry, content):
+    """A partly parsed file could hide a credential the server still holds."""
+    if content is None:
+        registry.secrets_file.unlink()
+    else:
+        value = secrets.token_urlsafe(32)
+        registry.secrets_file.write_text(content.replace("{NAME}", NAME).replace("VALUE", value))
+    with pytest.raises(remotes.Refusal, match="cannot be read completely"):
+        await remotes.add(registry, "genesis-b", URL, NAME)
+    assert await remotes.rows(registry) == []

@@ -34,14 +34,20 @@ def _now() -> str:
 
 
 def _load_secrets() -> None:
-    """Load secrets.env as the server does, so a check sees the server's values."""
+    """Load secrets.env as the server does, so a check sees the server's values.
+
+    A file the parser can only partly load would hide a credential the running
+    server still holds (it loaded the file before it broke), so the collision
+    check would pass against an incomplete set: refuse instead.
+    """
     from dotenv import load_dotenv
 
     from genesis.env import secrets_path
+    from genesis.runtime.init.secrets import unloadable_secrets_file
 
-    path = secrets_path()
-    if path.is_file():
-        load_dotenv(str(path), override=True)
+    if unloadable_secrets_file() is not None:
+        raise Refusal("secrets.env is missing or cannot be read completely")
+    load_dotenv(str(secrets_path()), override=True)
 
 
 def token_name(value: str) -> str:
