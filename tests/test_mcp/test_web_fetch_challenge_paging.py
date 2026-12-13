@@ -116,6 +116,80 @@ class TestLongChallengePage:
         assert result.get("soft_block") is None
 
     @pytest.mark.asyncio
+    async def test_tinyfish_block_then_scrapling_error_escalates_to_ladder(self):
+        """A TinyFish block escalates to Scrapling; if that rung errors out
+        with nothing usable, the auto chain keeps walking to Ladder instead
+        of returning the empty error as the final answer."""
+        block_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": LONG_CHALLENGE,
+            "backend_used": "tinyfish",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len(LONG_CHALLENGE),
+            "error": None,
+            "latency_ms": 1.0,
+            "soft_block": True,
+        }
+        ladder_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": "ladder content",
+            "backend_used": "ladder",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len("ladder content"),
+            "error": None,
+            "latency_ms": 1.0,
+        }
+        errored = FetchResult(
+            url="https://example.com",
+            text="",
+            title="",
+            status_code=0,
+            error="connection failed",
+            client="scrapling",
+        )
+        with (
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
+            patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
+            patch("genesis.mcp.health.web_tools._try_ladder_fetch") as lf,
+        ):
+            tf.return_value = block_result
+            gf.return_value.fetch = AsyncMock(return_value=errored)
+            lf.return_value = ladder_result
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["backend_used"] == "ladder"
+        assert result["content"] == "ladder content"
+        assert result.get("soft_block") is None
+
+    @pytest.mark.asyncio
+    async def test_firecrawl_challenge_past_the_window_still_blocks(self, monkeypatch):
+        """Firecrawl classifies its FULL markdown (like TinyFish), so a
+        challenge marker past the caller's offset window still soft-blocks
+        instead of being returned as clean windowed text."""
+        monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test")
+        markdown = "x" * 600 + " cf-chl token"
+
+        async def fake_scrape(url):
+            return {
+                "markdown": markdown,
+                "metadata": {"title": "T", "sourceURL": url, "statusCode": 200},
+            }
+
+        import genesis.providers.firecrawl_client as fc
+
+        monkeypatch.setattr(fc, "scrape", fake_scrape)
+        result = await _impl_web_fetch(
+            "https://example.com", "firecrawl", max_chars=100,
+        )
+        assert result["soft_block"] is True
+        assert "anti-bot" in (result.get("error") or "")
+        assert result["content"] == "x" * 100
+        assert result["total_chars"] == len(markdown)
+
+    @pytest.mark.asyncio
     async def test_all_rungs_block_returns_soft_block(self):
         block_result = {
             "url": "https://example.com",

@@ -85,15 +85,18 @@ def _result(url: str, result, max_chars: int, start: float, offset: int = 0, **e
 
     The text is attacker-authorable (captions, description), so it is wrapped in
     the keyed untrusted-content boundary like every WebFetcher page (#2568
-    review). It is clipped AFTER wrapping with the offset window, so the
+    review). It is clipped BEFORE wrapping with the offset window, so the
     closing marker survives a small ``max_chars``, and forged markers inside
     the video text are stripped.  ``total_chars`` reports the full formatted
     length; ``truncated`` says whether more text exists past the window.
     """
     content = _format(result)
-    strip_boundary_markers(content[offset:offset + max_chars]) if offset >= 0 else strip_boundary_markers(content[:max_chars])
     truncated = len(content) > offset + max_chars if offset >= 0 else len(content) > max_chars
-    windowed = content[offset:offset + max_chars] if offset >= 0 else content[:max_chars]
+    windowed = (
+        strip_boundary_markers(content[offset:offset + max_chars])
+        if offset >= 0
+        else strip_boundary_markers(content[:max_chars])
+    )
     return {
         "url": url,
         "title": result.metadata.get("title", ""),

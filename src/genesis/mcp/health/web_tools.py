@@ -71,7 +71,6 @@ _AMBIGUOUS_CHALLENGE_MARKERS = (
     "just a moment",
     "attention required",
 )
-_STRONG_CHALLENGE_MARKERS = _UNAMBIGUOUS_CHALLENGE_MARKERS + _AMBIGUOUS_CHALLENGE_MARKERS
 _WEAK_CHALLENGE_MARKERS = ("captcha", "cloudflare", "challenge")
 # Interstitial chrome that accompanies an ambiguous phrase on a real
 # challenge page but not in a prose quotation of it. Generic words such as
@@ -238,18 +237,25 @@ async def _try_firecrawl_fetch(url: str, max_chars: int, offset: int = 0) -> dic
             logger.debug("Firecrawl returned no markdown for %s", url)
             return None
         meta = data.get("metadata") or {}
+        status_code = int(meta.get("statusCode") or 200)
+        # Classify on the FULL markdown before windowing (as TinyFish does):
+        # an offset window can cut the challenge marker out of ``content``.
+        was_block = _is_challenge_response(markdown, status_code)
         content, total_chars, truncated = _apply_offset_window(markdown, max_chars, offset)
-        return {
+        result = {
             "url": str(meta.get("sourceURL") or url),
             "title": str(meta.get("title") or ""),
             "content": content,
             "backend_used": "firecrawl",
-            "status_code": int(meta.get("statusCode") or 200),
+            "status_code": status_code,
             "truncated": truncated,
             "total_chars": total_chars,
             "error": None,
             "latency_ms": round((_time.monotonic() - start) * 1000, 1),
         }
+        if was_block:
+            result["soft_block"] = True
+        return result
     except Exception as exc:
         import httpx as _httpx
 
@@ -394,8 +400,9 @@ async def _try_crawl4ai(url: str, max_chars: int, offset: int = 0) -> dict | Non
         latency = (time.monotonic() - start) * 1000
 
         if result and result.markdown:
+            was_block = _is_challenge_response(result.markdown, 200)
             content, total_chars, truncated = _apply_offset_window(result.markdown, max_chars, offset)
-            return {
+            out = {
                 "url": url,
                 "title": result.metadata.get("title", "") if result.metadata else "",
                 "content": content,
@@ -406,6 +413,9 @@ async def _try_crawl4ai(url: str, max_chars: int, offset: int = 0) -> dict | Non
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
+            if was_block:
+                out["soft_block"] = True
+            return out
     except ImportError:
         logger.debug("Crawl4AI not available for fallback")
     except Exception as exc:
@@ -427,8 +437,9 @@ async def _try_ladder_fetch(url: str, max_chars: int, offset: int = 0) -> dict |
             resp = await client.get(f"http://localhost:8079/raw/{url}")
             latency = (time.monotonic() - start) * 1000
         if resp.status_code == 200 and len(resp.text.strip()) > 100:
+            was_block = _is_challenge_response(resp.text, 200)
             content, total_chars, truncated = _apply_offset_window(resp.text, max_chars, offset)
-            return {
+            out = {
                 "url": url,
                 "title": "",
                 "content": content,
@@ -439,6 +450,9 @@ async def _try_ladder_fetch(url: str, max_chars: int, offset: int = 0) -> dict |
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
+            if was_block:
+                out["soft_block"] = True
+            return out
     except httpx.ConnectError:
         pass  # Ladder not running — silent fallthrough
     except Exception as exc:
@@ -508,13 +522,19 @@ async def _impl_web_fetch(
         # Fallback: Scrapling/httpx via WebFetcher. A TinyFish block has
         # already escalated to this rung; a clean result here is returned
         # as-is, not marked a block for TinyFish's failure.
+        tinyfish_was_block = tf_result is not None and _is_block_result(tf_result)
         result = await fetcher.fetch(url, max_chars=fetch_max)
         latency = (time.monotonic() - start) * 1000
         out = _fetcher_result_to_dict(result, max_chars, offset)
         out["latency_ms"] = round(latency, 1)
 
-        # If challenge detected, escalate: Ladder (lightweight) → Crawl4AI (heavy)
-        if _is_block_fetch_result(result):
+        # If challenge detected, escalate: Ladder (lightweight) → Crawl4AI (heavy).
+        # A TinyFish block followed by an errored/empty WebFetcher result
+        # escalates too: that rung produced nothing usable to return.
+        scrapling_unusable = bool(getattr(result, "error", None)) or not (
+            getattr(result, "text", "") or ""
+        ).strip()
+        if _is_block_fetch_result(result) or (tinyfish_was_block and scrapling_unusable):
             logger.info("Challenge detected for %s, trying Ladder proxy", url)
             ladder_result = await _try_ladder_fetch(url, max_chars, offset)
             if ladder_result is not None and not _is_block_result(ladder_result):
