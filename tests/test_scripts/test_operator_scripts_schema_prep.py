@@ -74,6 +74,15 @@ def scenario(tmp_path, monkeypatch):
     _make_db(db_path)
     monkeypatch.setenv("GENESIS_DB_PATH", str(db_path))
     monkeypatch.setenv("GENESIS_HOME", str(tmp_path))
+    # The suite-wide autouse fixture replaces genesis.env.genesis_db_path
+    # with a lambda returning tmp_path/"isolated-genesis.db"; setting the
+    # env var cannot change that lambda, and each script binds the resolver
+    # at load time (`from genesis.env import genesis_db_path`). Patch the
+    # resolver itself, before any _load_script call, to return this db.
+    monkeypatch.setattr(
+        "genesis.env.genesis_db_path",
+        lambda: db_path,
+    )
 
     schema_stub = _SchemaStub()
     schema_module = types.ModuleType("genesis.db.schema")
@@ -103,7 +112,7 @@ def scenario(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("script_name", _SCRIPT_NAMES)
 async def test_dry_run_does_not_replay_data_migrations(scenario, script_name):
-    db_path, schema_stub, _ = scenario
+    db_path, schema_stub, lock_checks = scenario
     script = _load_script(script_name)
 
     await script.main(
@@ -117,6 +126,9 @@ async def test_dry_run_does_not_replay_data_migrations(scenario, script_name):
     )
 
     assert schema_stub.calls == 0
+    # Discovery must actually have run: an early return at the
+    # database-existence check would otherwise satisfy the asserts above.
+    assert len(lock_checks) == 1
     assert _stored_weight(db_path) == 0.93
 
 
