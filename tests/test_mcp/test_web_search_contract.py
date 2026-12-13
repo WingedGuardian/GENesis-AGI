@@ -140,12 +140,14 @@ async def test_perplexity_returns_wrapped_answer_and_results(monkeypatch):
     from genesis.mcp.health import web_tools
     from genesis.research.types import SearchResult
 
+    answer_text = "This is the synthesized answer from Perplexity API."
+
     # Construct realistic SearchResult items as returned by PerplexityAdapter.search()
     results_data = [
         SearchResult(
             title="Perplexity Answer",
             url="https://example.com/page1",
-            snippet="This is the synthesized answer from Perplexity API.",
+            snippet=answer_text,
             source="perplexity",
             score=1.0,
         ),
@@ -169,14 +171,19 @@ async def test_perplexity_returns_wrapped_answer_and_results(monkeypatch):
     )
 
     with patch("genesis.research.perplexity.PerplexityAdapter", return_value=mock_adapter):
-        out = await web_tools._impl_web_search("q", backend="perplexity")
+        out = await web_tools._impl_web_search("q", backend="perplexity", max_results=1)
+
+    # The documented result maximum is forwarded to the adapter, not dropped.
+    assert mock_adapter.invoke.await_args.args[0]["max_results"] == 1
 
     # answer should be the synthesized text, wrapped as untrusted content
     assert out["answer"] is not None
     assert "external-content" in out["answer"]
     assert "untrusted data" in out["answer"]
-    # Should be plain text inside the wrapper, not a repr of a list
-    assert "This is the synthesized answer from Perplexity API" in out["answer"]
+    # Exactly the wrapped plain text, not a wrapped repr of the result list
+    assert out["answer"] == web_tools._SANITIZER.wrap_content(
+        answer_text, web_tools.ContentSource.WEB_SEARCH
+    )
 
     # results should be non-empty list of SearchResult items
     assert out["results"]  # non-empty
