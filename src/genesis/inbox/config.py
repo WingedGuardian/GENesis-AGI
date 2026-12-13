@@ -28,7 +28,15 @@ def load_inbox_config(path: str | Path, *, strict: bool = False) -> InboxConfig:
     from genesis._config_overlay import merge_local_overlay
 
     base_path = Path(path)
-    raw = yaml.safe_load(base_path.read_text()) or {}
+    try:
+        raw = yaml.safe_load(base_path.read_text()) or {}
+    except yaml.YAMLError as exc:
+        logger.warning(
+            "Failed to parse inbox config at %s — using defaults: %s",
+            base_path,
+            exc,
+        )
+        raw = {}
     raw = merge_local_overlay(raw, base_path, strict=strict)
     return _parse(raw)
 
