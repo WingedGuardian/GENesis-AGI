@@ -47,23 +47,33 @@ async def test_check_health_configured(existing_creds_path, configured_connector
 
 @pytest.mark.asyncio
 async def test_read_rows_unconfigured_raises(unconfigured_connector):
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="requires valid credentials"):
         await unconfigured_connector.read_rows("source")
 
 
 @pytest.mark.asyncio
 async def test_write_rows_unconfigured_raises(unconfigured_connector):
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="requires valid credentials"):
         await unconfigured_connector.write_rows("source", [])
 
 
 @pytest.mark.asyncio
 async def test_update_rows_unconfigured_raises(unconfigured_connector):
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="requires valid credentials"):
         await unconfigured_connector.update_rows("source", [])
 
 
 @pytest.mark.asyncio
 async def test_list_sources_unconfigured_raises(unconfigured_connector):
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="requires valid credentials"):
         await unconfigured_connector.list_sources()
+
+
+@pytest.mark.asyncio
+async def test_read_rows_configured_raises_stub(configured_connector):
+    # A configured connector passes the credential guard and reaches the stub
+    # raise instead — pinning the message keeps the guard tests above honest:
+    # without it, deleting ``_require_configured()`` would still pass them,
+    # since both raises are ``NotImplementedError``.
+    with pytest.raises(NotImplementedError, match="not yet implemented"):
+        await configured_connector.read_rows("source")
