@@ -349,7 +349,42 @@ class TestNoCredentialLeak:
             "repo",
             "head",
             "actor",
+            "session",
+            "session_id",
         }
+
+    @pytest.mark.parametrize(
+        ("env", "kind"),
+        [
+            ({}, "terminal"),
+            ({"GENESIS_CC_SESSION": "1"}, "dispatched"),
+            ({"GENESIS_CC_SESSION": "1", "GENESIS_SESSION_SUPERVISED": "1"}, "attended"),
+            ({"GENESIS_BUILDER_KEY": "b-1"}, "builder"),
+        ],
+    )
+    def test_each_row_records_who_could_have_approved_it(self, log_dir, monkeypatch, env, kind):
+        """Without this field the log could not tell an unattended session's
+        override from the owner's (every row carried the same OS user)."""
+        for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        for var, val in env.items():
+            monkeypatch.setenv(var, val)
+        _note_and_flush(waived="ci:red", pr="1", repo="o/r")
+        assert _rows(log_dir)[0]["session"] == kind
+
+    @pytest.mark.parametrize(
+        ("value", "stored"),
+        [
+            ("5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f", "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"),
+            ("ghp_notAnIdButATokenShapedString12345", ""),
+            ("", ""),
+        ],
+    )
+    def test_session_id_is_shape_checked(self, log_dir, monkeypatch, value, stored):
+        monkeypatch.setenv("GENESIS_SESSION_ID", value)
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        _note_and_flush(waived="ci:red", pr="1", repo="o/r")
+        assert _rows(log_dir)[0]["session_id"] == stored
 
     def test_head_and_repo_are_shape_checked(self, log_dir):
         """`head` is whatever followed --match-head-commit — arbitrary typed text."""

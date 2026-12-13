@@ -4619,7 +4619,7 @@ def _check_inline_review_findings(
                 floor_devin_only.add(key)
         if not cleared:
             named = {i for i in key if i in floor_accept and i in sigil_ids}
-            if named and _is_dispatched():
+            if named and _owner_absent():
                 floor_refused.update(named)
                 why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
             elif named:
@@ -4799,7 +4799,7 @@ def _check_inline_review_findings(
                 f"edited by {tampered[c.get('id')]} after the reviewer posted it; "
                 "only the owner's sigil clears it"
             )
-            if named and _is_dispatched():
+            if named and _owner_absent():
                 floor_refused.update(named)
                 why = "'# floor-accept' records the owner's yes, and a dispatched session has no owner present"
             elif named:
@@ -8613,7 +8613,18 @@ _MAX_OVERRIDE_EVIDENCE_READ = 65536
 #: ``_note_override``. ``base`` is deliberately absent: no gate on this path
 #: returns the base ref without a second API read, and a field that is empty on
 #: every real call is worse than no field (pr + repo resolve it after the fact).
-_OVERRIDE_LOG_FIELDS = ("ts", "sigil", "outcome", "waived", "pr", "repo", "head", "actor")
+_OVERRIDE_LOG_FIELDS = (
+    "ts",
+    "sigil",
+    "outcome",
+    "waived",
+    "pr",
+    "repo",
+    "head",
+    "actor",
+    "session",
+    "session_id",
+)
 #: Outcomes a row can carry. The log records override ATTEMPTS, tagged with what
 #: the command actually did — a sigil appended to a command that was then blocked
 #: by a DIFFERENT gate is a real signal (it says the escape was reached for), but
@@ -8801,6 +8812,8 @@ def _note_override(
             "repo": repo if _REPO_RE.match(repo) else "",
             "head": head if _SHA_RE.match(head) else "",
             "actor": _actor(),
+            "session": _session_kind(),
+            "session_id": _session_id(),
         }
     )
 
@@ -10029,6 +10042,13 @@ def _substitute_available_note(pr_num: str, repo: str | None = None) -> str:
     if not head:
         return ""
     found = _substitute_reviewers_at_head(pr_num, head.strip().lower(), repo=repo)
+    if found and found[0] and _owner_absent():
+        # The merge arm refuses '# substitute-review' with no owner present, so
+        # offering it here would advertise a merge the gate then denies.
+        return (
+            f" — {' and '.join(_substitute_label(x) for x in found[0])} reviewed this "
+            f"head; only a session the owner is in can merge on that review"
+        )
     if not (found and found[0]):
         # Said here too: --check-pr is what a session reads first, and a silent
         # row reads as "nobody reviewed", the road to an override (#4927).
@@ -15141,6 +15161,78 @@ def _is_dispatched() -> bool:
     return os.environ.get("GENESIS_CC_SESSION") == "1"
 
 
+def _session_kind() -> str:
+    """Who could have approved an override here: ``dispatched`` (a Genesis-launched
+    session with no owner attending), ``attended`` (a Genesis-launched conversation
+    the owner is in, such as a channel chat), ``builder`` (a detached slot builder,
+    unattended) or ``terminal`` (no Genesis marker: a session the owner started).
+
+    Read from the HOOK's environment, which Claude Code passes to every hook it
+    runs. A ``VAR=1`` prefix on the guarded command reaches only that command, so
+    a session cannot claim to be attended from the command line. ``builder`` is a
+    session the slot door launched detached (it carries ``GENESIS_BUILDER_KEY``);
+    an owner's own slot session does not carry that key. An orchestrator that
+    launches ``claude`` with no marker reads ``terminal``: a stated residual, until
+    that launcher sets ``GENESIS_BUILDER_KEY`` as the slot door does.
+
+    Two deliberate routes around the markers remain, outside this accident-
+    prevention model: writing an ``env`` block into a settings file Claude Code
+    reloads, and starting a nested ``env -u GENESIS_CC_SESSION claude``.
+    """
+    if os.environ.get("GENESIS_BUILDER_KEY"):
+        # A builder the slot door launched detached (cc-slot.sh launch mode). It
+        # carries no GENESIS_CC_SESSION on purpose, because that marker also
+        # denies pushes and a builder pushes its own PR, but nobody attends it.
+        return "builder"
+    if os.environ.get("GENESIS_CC_SESSION") != "1":
+        return "terminal"
+    if os.environ.get("GENESIS_SESSION_SUPERVISED") == "1":
+        return "attended"
+    return "dispatched"
+
+
+def _session_id() -> str:
+    """The Genesis session row id, else the Claude Code transcript id, if either
+    has the shape of an id; empty otherwise (the field holds no free text)."""
+    for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        value = (os.environ.get(var) or "").strip().lower()
+        if _SESSION_ID_RE.fullmatch(value):
+            return value
+    return ""
+
+
+_SESSION_ID_RE = re.compile(r"[0-9a-f][0-9a-f-]{7,63}")
+
+
+def _owner_absent() -> bool:
+    """True when nobody in this session could have given the owner's yes that an
+    owner-only override sigil records (``_OWNER_ONLY_MERGE_SIGILS``).
+
+    Narrower than :func:`_is_dispatched`, which also covers the owner-attended
+    channel conversations that carry ``GENESIS_CC_SESSION=1``: the owner is
+    present there, so an override the owner approves there stands (owner ruling,
+    2026-12-12). ``_is_dispatched`` keeps its wider meaning for the push denies.
+    """
+    return _session_kind() in ("dispatched", "builder")
+
+
+#: The merge sigils that record the owner's yes for one PR (closing-session skill,
+#: "Always the owner's call"). In a session with no owner present each is refused,
+#: because nobody there could have given that yes and a merge cannot be undone.
+#: `# substitute-review` and `# floor-accept` were refused this way first; the rest
+#: were held back by the skill text alone. Commit-time `# review-override` and
+#: `# depth-ack` are a different gate and are not listed.
+_OWNER_ONLY_MERGE_SIGILS = (
+    "ci-override",
+    "stale-review-override",
+    "review-override",
+    "scheduled-review-override",
+    "substitute-review",
+    "rework-override",
+    "floor-accept",
+)
+
+
 def _is_subagent(payload) -> bool:
     """True when this hook call comes from inside a SUBAGENT (an Agent-tool worker).
 
@@ -19215,6 +19307,32 @@ def _run_merge_and_push_gates() -> int:
                             repo=merge_repo,
                             head=merge_head,
                         )
+                _owner_sigils = [
+                    _sigil
+                    for _sigil, _present in (
+                        ("ci-override", ci_override),
+                        ("stale-review-override", stale_override),
+                        ("review-override", force_override),
+                        ("scheduled-review-override", sched_override),
+                        ("substitute-review", substitute_review),
+                        ("rework-override", rework_override),
+                        ("floor-accept", floor_accept_present),
+                    )
+                    if _present
+                ]
+                if _owner_sigils and _owner_absent():
+                    print(
+                        f"BLOCKED: PR #{pr_num} — "
+                        + ", ".join(f"'# {x}'" for x in _owner_sigils)
+                        + " records the owner's yes for this PR, given in conversation, "
+                        "and no owner is present in this session (a dispatched session or a "
+                        "detached builder), so "
+                        "nobody here could have given it. Remove the sigil: the merge "
+                        "then runs every gate, or leave the PR for a session the owner "
+                        "is in.",
+                        file=sys.stderr,
+                    )
+                    return 2
                 # ── The squash body (argv only, no network, every merge) ──
                 # Text a merge writes into the squash commit is outside the leaks
                 # review, so the only body allowed is the file --check-pr wrote,
@@ -19648,7 +19766,7 @@ def _run_merge_and_push_gates() -> int:
                     # have approved it, so there the sigil cannot mean a yes: refused.
                     _who = " and ".join(substitute_used[0]["reviewers"])
                     bind_source = f"{_who}-verified"
-                    if _is_dispatched():
+                    if _owner_absent():
                         print(
                             f"BLOCKED: PR #{pr_num} — '# substitute-review' records the "
                             f"owner's approval given in conversation, and a dispatched "
