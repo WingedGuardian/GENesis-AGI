@@ -718,6 +718,11 @@ rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
 
+**Shadow entity lane.** The shadow recall probe resolves query n-grams using
+the entity name index. It follows matching merged names by entity ID and puts
+active name matches ahead of redirects for the same n-gram. Fuzzy extraction
+uses its similarity scorer and candidates from the same type or concept cluster.
+
 **Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
 `memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
 `similar`, an untyped FalkorDB edge as `linked`, a typed edge as its type;
@@ -2522,7 +2527,9 @@ the shared banner is not an assertion about all concurrent sessions.
   settles as a preparation refusal (pending, uncharged, no provider hold) and the
   runner logs its MiB numbers; a refused claim logs a line each tick, and a request
   whose attempts keep ending pending for 2 h (from its first unresolved attempt)
-  queues a health alert.
+  queues a health alert. A claim refused because the provider holds a recorded
+  safety hold queues a health alert at once, per provider, repeated daily until
+  supervised recovery clears the hold.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible
