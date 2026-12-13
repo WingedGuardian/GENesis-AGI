@@ -9,10 +9,12 @@
 #            (the Guardian's drop, #4911)
 #        scripts/deploy_candidates rebuild [--wait N]
 #        scripts/deploy_candidates list [--json [--move-refusals]] | status
+#        scripts/deploy_candidates restore-hooks <before> <after> [--wait N]
 #        scripts/deploy_candidates repair-move [--wait N] [--dismiss TS | --restore TS [--check]] [--explain]
 #
 # This shell is thin on purpose. For every command that writes the manifest or
-# moves the checkout (rebuild, drop in every form, add) it takes update.lock
+# moves the checkout (rebuild, drop in every form, add), and for restore-hooks
+# (the engine refuses it without the lock), it takes update.lock
 # EXCLUSIVE and QUEUING, the way deploy_code_only.sh does (--wait N seconds,
 # default 7200, or GENESIS_DEPLOY_LOCK_WAIT): ONE lock for every manifest
 # mutation, so nothing lands inside update.sh, a deploy, a validation's shared
@@ -140,11 +142,12 @@ cmd="${1:-}"
 case "$cmd" in
     rebuild|drop) needs_lock=1; needs_marker=1 ;;
     add) needs_lock=1 ;;
+    restore-hooks) needs_lock=1 ;;
 esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --wait)
-            [ -n "$needs_lock" ] || die "--wait belongs to rebuild, drop and add."
+            [ -n "$needs_lock" ] || die "--wait belongs to rebuild, drop, add and restore-hooks."
             WAIT_S="${2:?--wait needs a number of seconds}"; shift 2 ;;
         *) args+=("$1"); shift ;;
     esac

@@ -199,6 +199,16 @@ single-label host such as `localhost`, or an IPv4 address, matches only itself.
 An IPv6 address is refused (anything containing `:` is), so its cookies
 cannot be cleared this way.
 
+**Keep logins in the profile.** A login made in Genesis's browser profile is
+kept on purpose, so the next task on that site works without asking the user
+to sign in again. Do not clear a domain's cookies after a task as a cleanup
+step, and do not plan a `browser_clear_domain` just because a task is done.
+`browser_clear_domain` is a targeted repair: use it only when the user asks,
+or when the stored login has to be replaced because it is the wrong account,
+has expired, or has been revoked. The account credentials themselves still go
+to the References store as usual (`reference_store`); the profile keeps the
+live session.
+
 **Profile copies.** A different browser build upgrades a profile the first
 time it opens it, and the older build may then refuse it. So before the first
 launch on a new build, the profile is copied to

@@ -106,6 +106,11 @@ historical identity is unresolved, not attributed to a current executor.
 
 Each connection uses its own 0700 spill directory under `TA_DUCKDB_TMP` or
 `~/tmp/transcript-analytics/duckdb`; an unowned or symlinked root is rejected.
+
+A source that grows while it is extracted (a live transcript) is stored as read,
+up to its size at the start, under that size's fingerprint; the next ingest sees
+the change and rebuilds it with the tail. A source that shrank, was replaced, or
+whose bytes below the old end changed still fails closed for that run.
 The independent storage tests require no query/reconciliation modules.
 
 ## Disposable snapshots

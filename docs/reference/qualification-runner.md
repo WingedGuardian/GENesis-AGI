@@ -322,6 +322,15 @@ subsequence. Its per-contract survivors are diagnostic candidates for full
 qualification. The original protocol retains its original grading and report
 format.
 
+The interrupted-screen archive reader supplies read-only evidence for building
+a continuation. It accepts one final OpenRouter request with a bound response
+and receipt that disagree by less than one billionth of a dollar. It retains
+the whole reservation and keeps the response ineligible. All earlier requests
+still require exact financial settlement and physical evidence. The reader
+checks the owner chronology and raw journals as well as the frozen consent and
+account fingerprints. It derives a unique successor path without launching
+it.
+
 An exclusive launch directory owns five private attempt journals. An
 existing directory always prevents another launch. In v1, each arm stops at
 two errors in a class or an invalid grade. A valid v1 candidate improves the
