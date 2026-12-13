@@ -18,10 +18,44 @@ class CCError(Exception):
     # Optional reported CLI transcript identity, never a Genesis lifecycle ID.
     # Populated by structured-result classification, not inferred from prose.
     cc_session_id: str | None = None
+    # What the run had produced and spent before it failed (#3045). A timeout
+    # used to raise with only "Timeout after Ns (partial: K chars)": the
+    # collected text, the CC session id (whose transcript holds the rest) and
+    # the tokens already burned were all dropped at the raise site, so a
+    # failure path could only record zeros. Populated by the invoker's
+    # timeout/drop paths from the stream it actually read; empty/zero when
+    # the failure happened before anything was observed (e.g. a spawn-time
+    # timeout), which is the honest value. ``cost_usd`` stays 0.0 on a pure
+    # timeout: the CLI reports cost only in its result event, which a killed
+    # run never emits -- tokens are observable mid-stream, cost is not.
+    partial_text: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    model_used: str = ""
 
 
 class CCTimeoutError(CCError):
     """CC session timed out."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        partial_text: str = "",
+        cc_session_id: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost_usd: float = 0.0,
+        model_used: str = "",
+    ):
+        super().__init__(message)
+        self.partial_text = partial_text
+        self.cc_session_id = cc_session_id
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.cost_usd = cost_usd
+        self.model_used = model_used
 
 
 class CCProcessError(CCError):
@@ -41,6 +75,13 @@ class CCReplayUnsafeError(CCProcessError):
         self.raw_text = getattr(cause, "raw_text", None)
         self.raw_event = getattr(cause, "raw_event", None)
         self.cc_session_id = getattr(cause, "cc_session_id", None)
+        # Same inheritance as cc_session_id: a wrapped timeout/drop keeps the
+        # partial output and usage its cause carried (#3045).
+        self.partial_text = getattr(cause, "partial_text", "") or ""
+        self.input_tokens = getattr(cause, "input_tokens", 0) or 0
+        self.output_tokens = getattr(cause, "output_tokens", 0) or 0
+        self.cost_usd = getattr(cause, "cost_usd", 0.0) or 0.0
+        self.model_used = getattr(cause, "model_used", "") or ""
 
 
 class CCMemoryPressureError(CCReplayUnsafeError):
