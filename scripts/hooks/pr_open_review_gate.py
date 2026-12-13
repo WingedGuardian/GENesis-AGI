@@ -209,7 +209,8 @@ except Exception:  # noqa: BLE001 — the note is cosmetic; a failed import must
 
 SIGIL = "pr-review-waived"
 #: The owner's yes to a departure a spec-named reviewer graded material (build-session,
-#: "Building from a spec"). Refused in a dispatched session; logged.
+#: "Building from a spec"). Refused when no owner is present (a dispatched
+#: session or a detached builder: ``guard._owner_absent``); logged.
 DEPARTURE_SIGIL = "departure-approved"
 _ARCHITECT = "genesis-architect"
 #: A run's verdict line, after an optional leading and trailing `**` is removed.
@@ -1328,8 +1329,8 @@ def _departure_refusal(
         f"does not open without the owner's yes. The material lines:\n{listed}\n"
     )
     sigil = (
-        f"append `# {DEPARTURE_SIGIL}` to the create command (logged). A dispatched session "
-        "cannot use it."
+        f"append `# {DEPARTURE_SIGIL}` to the create command (logged). A session with no owner "
+        "present (dispatched, or a detached builder) cannot use it."
     )
     if checkout == _NO_CHECKOUT and not _branch_is_distinctive(head):
         # AM-1: no review replaces a CONTRADICTS here (AM-23 needs this branch or worktree
@@ -1357,7 +1358,7 @@ def _unverified_refusal(head: str, lines: list[str]) -> str:
         "could not be read within the hook's time budget. `# pr-review-waived` alone does not "
         "clear this. Retry; or, on the owner's yes to a question prompt, append "
         f"`# {SIGIL} {DEPARTURE_SIGIL}` (both: no review could be verified either; logged). A "
-        "dispatched session cannot use it."
+        "session with no owner present (dispatched, or a detached builder) cannot use it."
     )
 
 
@@ -1378,7 +1379,8 @@ def _refusal(head: str, reason: str | None, checkout: str | None = None) -> str:
     return (
         f"{first}\n"
         f"If the owner approves opening it unreviewed, ask in chat; on their yes append "
-        f"`# {SIGIL}` to the create command (logged). A dispatched session cannot use it."
+        f"`# {SIGIL}` to the create command (logged). A session with no owner present "
+        "(dispatched, or a detached builder) cannot use it."
     )
 
 
@@ -1582,27 +1584,30 @@ def main() -> int:
         if needed:
             if not has_trailing_override(seg.raw, SIGIL):
                 return refuse(_refusal(head, reason, checkout))
-            if guard._is_dispatched():
+            if guard._owner_absent():
                 return refuse(
-                    f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and a dispatched "
-                    "session has nobody present to give it. Run a reviewer agent instead."
+                    f"BLOCKED: `# {SIGIL}` records the owner's yes in chat, and no owner is "
+                    "present in this session (a dispatched session or a detached builder) "
+                    "to give it. Run a reviewer agent instead."
                 )
             waived.append((head, _head_sha(guard, cmd, payload, seg)))
         if spec is not None:  # CONTRADICTS, or unverified: the owner's yes, or another review
             if not has_trailing_override(seg.raw, DEPARTURE_SIGIL):
                 return refuse(_departure_refusal(head, spec.contradicts, checkout, spec.held))
-            if guard._is_dispatched():
+            if guard._owner_absent():
                 return refuse(
                     f"BLOCKED: `# {DEPARTURE_SIGIL}` records the owner's answer to a question "
-                    "prompt, and a dispatched session has nobody present to give it."
+                    "prompt, and no owner is present in this session (a dispatched session "
+                    "or a detached builder) to give it."
                 )
             departed.append((head, _head_sha(guard, cmd, payload, seg), spec.unverified))
     # Logged only now: a later create in the same command can still refuse the whole of it.
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
     for _head, sha in waived:
-        guard._note_override(SIGIL, waived="pr-open-review", head=sha)
+        guard._note_override(SIGIL, waived="pr-open-review", head=sha, session_id=session_id)
     for _head, sha, unverified in departed:
         label = "spec-unverified" if unverified else "spec-departure"  # AM-27
-        guard._note_override(DEPARTURE_SIGIL, waived=label, head=sha)
+        guard._note_override(DEPARTURE_SIGIL, waived=label, head=sha, session_id=session_id)
     if waived or departed:
         guard._flush_overrides("allowed")
     notes = []

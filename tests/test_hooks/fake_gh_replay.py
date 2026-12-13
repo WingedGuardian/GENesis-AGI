@@ -298,7 +298,7 @@ _GRAPHQL_VARIABLES = {
     "edit_history": {"ids[]": "-f"},
     "base_ref": {"owner": "-f", "name": "-f", "ref": "-f"},
     "blob_oids": {"owner": "-f", "name": "-f", "a": "-f", "b": "-f"},
-    "codex_signal": {"owner": "-F", "name": "-F", "number": "-F"},
+    "codex_signal": {"owner": "-f", "name": "-f", "number": "-F"},
     "outside_pr": {"owner": "-f", "name": "-f", "num": "-F"},
     "review_budget": {"owner": "-f", "name": "-f", "number": "-F"},
     "review_budget_reread": {"owner": "-f", "name": "-f", "number": "-F"},
