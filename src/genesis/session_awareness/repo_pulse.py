@@ -272,7 +272,12 @@ def match_closed_issues(
             item = followup_index.get(str(followup_id))
             if item is not None and item["id"] not in seen_items:
                 seen_items.add(item["id"])
-                matches.append({"item": item, "pr": pr, "via": "closes"})
+                # issue_number rides along so the worker can associate the
+                # PR-mediated decision with the issue closure it handled (the
+                # annotation/evidence key is otherwise the PR number alone).
+                matches.append(
+                    {"item": item, "pr": pr, "via": "closes", "issue_number": number}
+                )
     return matches
 
 

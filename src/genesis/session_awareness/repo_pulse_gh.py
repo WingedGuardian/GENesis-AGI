@@ -140,6 +140,95 @@ def _issue_state_query(numbers: list[int]) -> str:
     )
 
 
+def _issue_not_found_numbers(errors: object) -> set[int]:
+    """Issue numbers a GraphQL ``errors`` array reports as NOT_FOUND.
+
+    A deleted issue answers as a per-alias error (``Could not resolve to an
+    Issue with the number of N``, path ``[..., "iN"]``) alongside usable data
+    for the surviving aliases — that shape is a missing alias, not a failed
+    read. Anything else in the array is not evidence about a specific issue.
+    """
+    numbers: set[int] = set()
+    if not isinstance(errors, list):
+        return numbers
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
+        message = str(err.get("message") or "")
+        is_not_found = (
+            str(err.get("type") or "").upper() == "NOT_FOUND"
+            or "could not resolve to an issue" in message.lower()
+        )
+        if not is_not_found:
+            continue
+        path = err.get("path")
+        found = None
+        if isinstance(path, list):
+            for part in reversed(path):
+                match = re.fullmatch(r"i(\d+)", str(part))
+                if match:
+                    found = int(match.group(1))
+                    break
+        if found is None:
+            match = re.search(r"number of (\d+)", message)
+            found = int(match.group(1)) if match else None
+        if found is not None:
+            numbers.add(found)
+    return numbers
+
+
+def _looks_like_issue_not_found(text: str) -> bool:
+    low = (text or "").lower()
+    return "could not resolve to an issue" in low or ("not_found" in low and "issue" in low)
+
+
+def _parse_json_object(text: str) -> dict | None:
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+async def _fetch_issue_state_repository(
+    repo: str, chunk: list[int], run: Runner
+) -> tuple[dict | None, str | None]:
+    """One issue-state GraphQL call -> ``(repository node, None)`` or ``(None, error)``.
+
+    Deliberately NOT ``_queue_graphql``: that helper treats any ``errors``
+    array (or nonzero gh exit) as fatal, which would discard the surviving
+    aliases when ONE issue was deleted — GitHub answers a deleted issue with
+    data for the other aliases plus a NOT_FOUND error for the missing one,
+    and ``gh api graphql`` exits nonzero for exactly that answer. Partial
+    data is usable here; request-wide failures (no repository node, errors
+    that are not per-alias NOT_FOUND) stay errors.
+    """
+    try:
+        argv = _queue_graphql_argv(repo, _issue_state_query(chunk), {})
+    except ValueError as exc:
+        return None, str(exc)
+    try:
+        rc, out, err = await run(argv)
+    except Exception as exc:  # a runner the default one would have contained
+        return None, f"gh api graphql failed: {exc}"
+    payload = _parse_json_object(out) or _parse_json_object(err)
+    if isinstance(payload, dict):
+        errors = payload.get("errors") or []
+        data = payload.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if isinstance(repository, dict):
+            return repository, None
+        if isinstance(errors, list) and errors:
+            missing = _issue_not_found_numbers(errors)
+            if missing and set(chunk) <= missing:
+                return {}, None  # every alias accounted for: all absent
+            return None, f"gh api graphql returned errors: {str(errors)[:400]}"
+        return None, "issue state read returned no repository"
+    if rc:
+        return None, f"gh api graphql failed (rc={rc}): {(err or out).strip()[:400]}"
+    return None, f"gh api graphql returned invalid JSON: {(out or err).strip()[:200]}"
+
+
 async def list_issue_states(
     numbers: list[int],
     *,
@@ -148,12 +237,15 @@ async def list_issue_states(
 ) -> dict:
     """Read ``state``/``stateReason``/``closedAt``/``title`` for *numbers*.
 
-    Returns ``{"repo", "issues": {number: row}}`` or ``{"error": ...}`` without
+    Returns ``{"repo", "issues": {number: row}}`` or ``{"error": ...}``
+    (with any ``issues`` already collected retained under ``issues``) without
     raising. *numbers* is the BOUNDED set Genesis actually filed (the caller
     intersects pending_issue_posts with still-open follow-ups), so this never
     walks repository history. Chunked (``_ISSUE_STATE_CHUNK`` per GraphQL call)
-    to bound query size; a number whose alias comes back null (deleted or
-    transferred issue) is simply absent from ``issues`` rather than an error.
+    to bound query size; a number whose alias comes back null or NOT_FOUND
+    (deleted or transferred issue) is simply absent from ``issues`` rather
+    than an error — one missing issue must never discard the surviving
+    aliases or earlier chunks.
     """
     run = runner or _default_runner
     wanted = sorted({n for n in numbers if isinstance(n, int) and not isinstance(n, bool)})
@@ -164,15 +256,9 @@ async def list_issue_states(
         if repo is None:
             return {"error": "repo slug resolve failed"}
     issues: dict[int, dict] = {}
-    for start in range(0, len(wanted), _ISSUE_STATE_CHUNK):
-        chunk = wanted[start : start + _ISSUE_STATE_CHUNK]
-        data, error = await _queue_graphql(repo, _issue_state_query(chunk), {}, run)
-        if error:
-            return {"error": f"issue state read failed: {error}"}
-        repository = data.get("repository")
-        if not isinstance(repository, dict):
-            return {"error": "issue state read returned no repository"}
-        for number in chunk:
+
+    def collect(repository: dict, nums: list[int]) -> None:
+        for number in nums:
             node = repository.get(f"i{number}")
             if not isinstance(node, dict) or node.get("number") != number:
                 continue  # missing/malformed alias: no state evidence for it
@@ -182,6 +268,31 @@ async def list_issue_states(
                 "closedAt": node.get("closedAt"),
                 "title": node.get("title"),
             }
+
+    for start in range(0, len(wanted), _ISSUE_STATE_CHUNK):
+        chunk = wanted[start : start + _ISSUE_STATE_CHUNK]
+        repository, error = await _fetch_issue_state_repository(repo, chunk, run)
+        if error:
+            if _looks_like_issue_not_found(error) and len(chunk) > 1:
+                # No usable payload (gh printed only the error): isolate the
+                # missing number(s) one alias at a time rather than losing
+                # the whole chunk. A non-NOT_FOUND single failure is
+                # request-wide — stop and report it, keeping what was read.
+                for number in chunk:
+                    single, single_error = await _fetch_issue_state_repository(
+                        repo, [number], run
+                    )
+                    if single_error:
+                        if _looks_like_issue_not_found(single_error):
+                            continue  # this number is gone; the rest may read fine
+                        return {
+                            "error": f"issue state read failed: {single_error}",
+                            "issues": issues,
+                        }
+                    collect(single or {}, [number])
+                continue
+            return {"error": f"issue state read failed: {error}", "issues": issues}
+        collect(repository or {}, chunk)
     return {"repo": repo, "issues": issues}
 
 

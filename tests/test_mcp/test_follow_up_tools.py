@@ -981,14 +981,14 @@ async def test_a_long_but_malformed_id_is_stored_as_NULL(db):
         row = await follow_ups.get_by_id(db, res["id"])
         assert row["source_session"] is None, bad
 
-async def _seed_proposal(db, *, item_id, pr_number=42):
+async def _seed_proposal(db, *, item_id, pr_number=42, rationale="why"):
     await db.execute(
         "INSERT INTO repo_pulse_annotations "
         "(id, run_id, observed_at, tier, item_id, item_text, pr_number, pr_title,"
         " confidence, rationale, status, target_kind) "
         "VALUES (?, 'r1', '2026-01-02T00:00:00', 'exact', ?, 'txt', ?, 'a pr title',"
-        " 0.9, 'why', 'proposed', 'follow_up')",
-        (f"ann-{item_id}-{pr_number}", item_id, pr_number),
+        " 0.9, ?, 'proposed', 'follow_up')",
+        (f"ann-{item_id}-{pr_number}", item_id, pr_number, rationale),
     )
     await db.commit()
 
@@ -1022,6 +1022,34 @@ async def test_list_surfaces_a_pulse_completion_proposal(db):
     assert row["pulse_proposal"]["pr_number"] == 1313
     assert row["pulse_proposal"]["pr_title"] == "a pr title"
     assert res["external_state"]["proposals"] == "ok"
+
+
+async def test_list_surfaces_issue_state_proposal_reason(db):
+    """The NOT_PLANNED vs COMPLETED distinction must reach the caller: an
+    abandoned issue (closed not planned) and a completed closure produce the
+    same-shaped proposal otherwise, and only the rationale/state_reason
+    tells 'flag stale work' from 'mark completed'."""
+    with patch.object(follow_up_tools, "_get_db", return_value=db):
+        abandoned = await _one_followup(db, content="the abandoned row")
+        finished = await _one_followup(db, content="the finished row")
+        await _seed_proposal(
+            db, item_id=abandoned, pr_number=777,
+            rationale="issue-state (closed as not planned)",
+        )
+        await _seed_proposal(
+            db, item_id=finished, pr_number=778,
+            rationale="issue-state (closed as completed, pinned, proposal-only)",
+        )
+        res = await follow_up_tools._impl_follow_up_list()
+    rows = {r["id"]: r for r in res["follow_ups"]}
+    prop = rows[abandoned]["pulse_proposal"]
+    assert prop["evidence_kind"] == "issue_state"
+    assert prop["state_reason"] == "NOT_PLANNED"
+    assert prop["closure_reason"] == "NOT_PLANNED"
+    assert prop["rationale"] == "issue-state (closed as not planned)"
+    done = rows[finished]["pulse_proposal"]
+    assert done["evidence_kind"] == "issue_state"
+    assert done["state_reason"] == "COMPLETED"
 
 
 async def test_unlinked_row_has_no_issue_key_at_all(db):

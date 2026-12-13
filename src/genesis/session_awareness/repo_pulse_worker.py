@@ -486,15 +486,90 @@ def _issue_pseudo_pr(issue: dict) -> dict:
     and PRs share ONE number sequence in a repository, so the value is
     unambiguous within the repo and gives the lane its natural per-issue dedup
     key. The title is prefixed so a human reading the annotation can tell it was
-    not a PR.
+    not a PR. ``mergedAt`` carries the issue's ``closedAt``: that is the
+    closure EVENT's identity (a reopen + reclose yields a new ``closedAt``),
+    stored in the annotation's ``pr_merged_at`` column so replays of the same
+    closure can be told from distinct later closures.
     """
     number = issue["number"]
     title = str(issue.get("title") or "").strip()
     return {
         "number": number,
         "title": f"issue #{number}: {title}"[:200] if title else f"issue #{number}",
-        "mergedAt": None,
+        "mergedAt": issue.get("closed_at"),
     }
+
+
+def _closure_reason_from_rationale(rationale: str | None) -> str | None:
+    """State reason an issue-state/issue-close rationale encodes, or None."""
+    text = str(rationale or "")
+    if "not planned" in text:
+        return "NOT_PLANNED"
+    if "closed as completed" in text or text.startswith("issue-close"):
+        return "COMPLETED"
+    return None
+
+
+def _prior_repo_pulse_closure_times(notes: str | None, issue_number: int) -> list[str]:
+    """Closed-at timestamps of prior repo-pulse completions OF THIS ISSUE.
+
+    Read from the follow_up's own ``resolution_notes`` — the durable record
+    ``absorb_followup`` appends to and a reopen does not clear. Unlike the
+    annotation store this survives retention pruning, and unlike the
+    annotation key it names the ISSUE (the issue-close lane records its
+    evidence with the issue it handled), so a PR-mediated completion counts
+    here even though its annotation sits under the PR number.
+    """
+    if not notes:
+        return []
+    pattern = re.compile(
+        rf"issue #{int(issue_number)}\b[^\n]*?\(closed\s+([0-9][^)\s]*)\)[^\n]*\[repo-pulse"
+    )
+    return pattern.findall(str(notes))
+
+
+def _ts_after_all(ts: str, times: list[str]) -> bool:
+    """True iff *ts* is strictly later than every timestamp in *times*."""
+    parsed = _parse_iso(ts)
+    for other in times:
+        other_parsed = _parse_iso(other)
+        if parsed is not None and other_parsed is not None:
+            if not parsed > other_parsed:
+                return False
+        elif not str(ts) > str(other):
+            return False
+    return True
+
+
+def _ts_within_seconds(a: str | None, b: str | None, seconds: int) -> bool:
+    pa, pb = _parse_iso(str(a or "")), _parse_iso(str(b or ""))
+    return pa is not None and pb is not None and abs((pa - pb).total_seconds()) <= seconds
+
+
+def _is_same_closure_event(
+    prior: dict, *, closed_at: str | None, reason: str | None, notes_show_newer: bool
+) -> bool:
+    """Whether an existing issue-number annotation IS the closure being observed.
+
+    Same ``closedAt`` -> same event (replay: skip). A different ``closedAt``
+    is a distinct closure (reopen + reclose: the prior observation is
+    superseded). Legacy rows carry no ``closedAt`` (NULL ``pr_merged_at``):
+    an 'applied' legacy row cannot be distinguished from a replay, so it
+    blocks — unless the follow_up's own notes prove a strictly newer closure
+    (``notes_show_newer``); a legacy proposal blocks only when its recorded
+    reason matches the observed one.
+    """
+    if notes_show_newer:
+        return False
+    prior_closed = prior.get("pr_merged_at")
+    if closed_at and prior_closed:
+        pa, pb = _parse_iso(str(closed_at)), _parse_iso(str(prior_closed))
+        if pa is not None and pb is not None:
+            return pa == pb
+        return str(closed_at) == str(prior_closed)
+    if prior.get("status") == "applied":
+        return True
+    return _closure_reason_from_rationale(prior.get("rationale")) == reason
 
 
 async def _issue_state_lane(
@@ -530,6 +605,12 @@ async def _issue_state_lane(
     failure only delays the observation. Unlike the cursor-driven PR lanes there
     is no window that a failed read could permanently skip.
 
+    Dedup is by closure EVENT (issue + ``closedAt``), not by issue alone: a
+    replay of the closure already handled — including one handled by the
+    PR-close lane or since pruned from the annotation store — never
+    re-completes a reopened follow_up, while a reopen + reclose (new
+    ``closedAt``) supersedes the earlier observation and takes effect.
+
     Returns ``(annotations, n_matches)``.
     """
     if not repo:
@@ -561,9 +642,24 @@ async def _issue_state_lane(
     listing = await list_issue_states(candidates, repo=repo)
     if "error" in listing:
         detail_notes.append(f"issue_state_read_failed: {str(listing['error'])[:120]}")
-        return [], 0
-    matches = match_issue_state_closures(listing["issues"], posted_index, followup_index)
-    if not matches:
+        if not listing.get("issues"):
+            return [], 0
+        # Partial read: the surviving issues are still evidence — process
+        # them (the note above records what could not be read).
+    issue_states = listing.get("issues") or {}
+    matches = match_issue_state_closures(issue_states, posted_index, followup_index)
+    # Issues observed OPEN again: an earlier closure proposal for one is
+    # stale the moment the issue reopens, so it is superseded below rather
+    # than left to misdescribe the follow_up until the stale sweep.
+    reopened: list[tuple[dict, int]] = []
+    for number, state in issue_states.items():
+        if not isinstance(state, dict) or str(state.get("state") or "").upper() != "OPEN":
+            continue
+        followup_id = posted_index.get(number)
+        item = followup_index.get(str(followup_id)) if followup_id else None
+        if item is not None:
+            reopened.append((item, number))
+    if not matches and not reopened:
         return [], 0
     import aiosqlite
 
@@ -574,13 +670,81 @@ async def _issue_state_lane(
         db.row_factory = aiosqlite.Row
         if not await pulse_crud.tables_available(db):
             return [], 0
+        n_reopened = 0
+        for item, number in reopened:
+            prior = await pulse_crud.annotation_by_key(
+                db, "exact", item["id"], number, target_kind="follow_up"
+            )
+            if (
+                prior is not None
+                and prior.get("status") == "proposed"
+                and await pulse_crud.resolve_annotation(
+                    db,
+                    prior["id"],
+                    status="superseded",
+                    resolved_at=_now(),
+                    resolution_ref="issue_reopened",
+                )
+            ):
+                n_reopened += 1
+        if n_reopened:
+            detail_notes.append(f"issue_state reopened_superseded={n_reopened}")
         for m in matches:
             item, issue = m["item"], m["issue"]
             pseudo_pr = _issue_pseudo_pr(issue)
-            if await pulse_crud.annotation_exists(
+            closed_at = issue.get("closed_at")
+            # Closure-EVENT dedup (not per-issue): this lane re-reads current
+            # state every tick, so the guard must tell a replay of the closure
+            # already handled from a distinct later closure of the same issue.
+            # The durable first line is the follow_up's own resolution_notes:
+            # a prior repo-pulse completion OF THIS ISSUE at or after the
+            # observed closedAt means this closure already completed the
+            # follow_up once (possibly via the PR lane, possibly before the
+            # annotation was pruned) — a reopened follow_up must not be
+            # re-completed by it. Only a strictly newer closedAt is new
+            # evidence.
+            prior_times = _prior_repo_pulse_closure_times(
+                item.get("resolution_notes"), issue["number"]
+            )
+            notes_show_newer = False
+            if prior_times:
+                if not closed_at or not _ts_after_all(str(closed_at), prior_times):
+                    continue
+                notes_show_newer = True
+            if closed_at and not notes_show_newer:
+                # PR-mediated completions recorded before the issue was
+                # associated in the evidence sit under the PR number: an
+                # 'applied' issue-close annotation whose mergedAt is the
+                # observed closure time (GitHub closes the issue at merge)
+                # is the same event.
+                handled_by_pr = False
+                for ann in await pulse_crud.list_annotations(
+                    db, target_kind="follow_up", item_ids=[item["id"]], limit=2000
+                ):
+                    if ann.get("status") != "applied":
+                        continue
+                    if not str(ann.get("rationale") or "").startswith("issue-close"):
+                        continue
+                    if _ts_within_seconds(ann.get("pr_merged_at"), str(closed_at), 120):
+                        handled_by_pr = True
+                        break
+                if handled_by_pr:
+                    continue
+            prior = await pulse_crud.annotation_by_key(
                 db, "exact", item["id"], pseudo_pr["number"], target_kind="follow_up"
-            ):
-                continue  # per-issue re-absorb guard (window-free lane re-reads)
+            )
+            if prior is not None:
+                if _is_same_closure_event(
+                    prior,
+                    closed_at=str(closed_at) if closed_at else None,
+                    reason=issue.get("state_reason"),
+                    notes_show_newer=notes_show_newer,
+                ):
+                    continue  # replay of the same closure event
+                # Distinct later closure: the prior observation (e.g. a
+                # not-planned proposal) is superseded by this event. Its row
+                # frees the (item, issue) unique key for the new outcome.
+                await pulse_crud.delete_annotation(db, prior["id"])
             n_matches += 1
             pinned = bool(item.get("pinned"))
             completed = issue.get("state_reason") == "COMPLETED"
@@ -1343,6 +1507,24 @@ async def _run_locked(
                             closes_matches = []
                         for m in closes_matches:
                             item, pr = m["item"], m["pr"]
+                            issue_number = m.get("issue_number")
+                            # Associate this PR-mediated decision with the issue
+                            # closure it handled: the annotation title and the
+                            # absorb evidence name the issue (with the merge
+                            # time GitHub stamps as its closedAt), so the
+                            # issue-state lane can later tell this handled
+                            # closure from a distinct later one.
+                            pr_for_ann = (
+                                {
+                                    **pr,
+                                    "title": (
+                                        f"{str(pr.get('title') or '')} "
+                                        f"(closes issue #{issue_number})"
+                                    ),
+                                }
+                                if issue_number
+                                else pr
+                            )
                             if await pulse_crud.annotation_exists(
                                 db, "exact", item["id"], pr["number"], target_kind="follow_up"
                             ):
@@ -1360,8 +1542,14 @@ async def _run_locked(
                             if mode == "live" and not pinned:
                                 evidence = (
                                     f"PR #{pr['number']}: {str(pr.get('title') or '')[:120]} "
-                                    f"(merged {pr.get('mergedAt')}) [repo-pulse issue-close]"
+                                    f"(merged {pr.get('mergedAt')})"
                                 )
+                                if issue_number:
+                                    evidence += (
+                                        f" closes issue #{issue_number} "
+                                        f"(closed {pr.get('mergedAt')})"
+                                    )
+                                evidence += " [repo-pulse issue-close]"
                                 if await followups_crud.absorb_followup(
                                     db,
                                     item["id"],
@@ -1373,7 +1561,7 @@ async def _run_locked(
                                     # commit the completion together with its audit
                                     # annotation so a crash can't orphan either.
                                     applied = _followup_annotation(
-                                        "applied", item, pr, rationale="issue-close (Closes #N)"
+                                        "applied", item, pr_for_ann, rationale="issue-close (Closes #N)"
                                     )
                                     await pulse_crud.insert_annotation(
                                         db, applied, run_id=run_id, commit=True
@@ -1387,7 +1575,7 @@ async def _run_locked(
                                     _followup_annotation(
                                         "proposed",
                                         item,
-                                        pr,
+                                        pr_for_ann,
                                         rationale="issue-close (absorb missed)",
                                     )
                                 )
@@ -1398,7 +1586,7 @@ async def _run_locked(
                                     _followup_annotation(
                                         "proposed",
                                         item,
-                                        pr,
+                                        pr_for_ann,
                                         rationale="issue-close (pinned, proposal-only)",
                                     )
                                 )
@@ -1407,7 +1595,7 @@ async def _run_locked(
                                     _followup_annotation(
                                         "proposed",
                                         item,
-                                        pr,
+                                        pr_for_ann,
                                         rationale="issue-close (propose_only)",
                                     )
                                 )

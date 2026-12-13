@@ -599,6 +599,64 @@ async def test_issue_states_resolve_failure_is_error_not_raise():
 
 
 @pytest.mark.asyncio
+async def test_issue_states_partial_data_with_not_found_keeps_valid_alias():
+    # A deleted issue: GitHub returns usable data for the surviving alias
+    # PLUS a NOT_FOUND error for the missing one, and gh exits nonzero.
+    # The surviving closure must still be read — one missing issue must not
+    # block reconciliation of every other tracked issue.
+    payload = {
+        "data": {"repository": {"i101": _issue_node(101), "i102": None}},
+        "errors": [
+            {
+                "type": "NOT_FOUND",
+                "path": ["repository", "i102"],
+                "message": "Could not resolve to an Issue with the number of 102.",
+            }
+        ],
+    }
+    run = _fake_runner({"api": (1, json.dumps(payload), "")})
+    out = await gh.list_issue_states([101, 102], repo="o/r", runner=run)
+    assert "error" not in out
+    assert list(out["issues"]) == [101]
+    assert out["issues"][101]["state"] == "CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_issue_states_not_found_without_payload_is_isolated_per_number():
+    # gh prints only the error (no JSON payload): the chunk fails, but the
+    # missing number is isolated one alias at a time and the valid closure
+    # in the same chunk is still returned.
+    async def run(argv):
+        query = " ".join(argv)
+        if "i102: issue" in query and "i101: issue" not in query:
+            return 1, "", "Could not resolve to an Issue with the number of 102."
+        if "i101: issue" in query and "i102: issue" in query:
+            return 1, "", "Could not resolve to an Issue with the number of 102."
+        return 0, _issue_page([_issue_node(101)]), ""
+
+    out = await gh.list_issue_states([101, 102], repo="o/r", runner=run)
+    assert "error" not in out
+    assert list(out["issues"]) == [101]
+
+
+@pytest.mark.asyncio
+async def test_issue_states_later_chunk_failure_retains_earlier_chunks():
+    # A request-wide failure in a later chunk reports the error but keeps
+    # the issues already read from earlier chunks for the caller to process.
+    calls = []
+
+    async def run(argv):
+        calls.append(argv)
+        if len(calls) == 1:
+            return 0, _issue_page([_issue_node(n) for n in range(1, 101)]), ""
+        return 1, "", "HTTP 502"
+
+    out = await gh.list_issue_states(list(range(1, 102)), repo="o/r", runner=run)
+    assert "error" in out
+    assert len(out["issues"]) == 100
+
+
+@pytest.mark.asyncio
 async def test_issue_states_graphql_failures_are_errors_not_raise():
     for response in (
         (1, "", "HTTP 502"),

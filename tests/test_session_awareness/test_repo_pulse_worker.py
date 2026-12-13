@@ -1215,6 +1215,166 @@ async def test_issue_state_only_queries_issues_of_open_followups(
     assert states.calls[0]["numbers"] == [101]  # 102's follow-up is already completed
 
 
+async def _reopen_followup(db_path, fu_id=FU):
+    async with aiosqlite.connect(str(db_path)) as db:
+        await db.execute(
+            "UPDATE follow_ups SET status = 'pending', completed_at = NULL WHERE id = ?",
+            (fu_id,),
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_issue_state_same_closure_after_pr_close_does_not_recomplete_reopened(
+    pulse_root, db_path, monkeypatch, live_mode, default_branch_main
+):
+    # PR #1300 closes issue #101 and completes the follow_up; the owner
+    # reopens the follow_up (missing work) but the issue stays closed. The
+    # state lane must not re-complete it from that same closure — the PR
+    # annotation sits under the PR number, so the guard has to be the
+    # closure event recorded on the follow_up itself.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([_pr_closes(1300, refs=[_close_ref(101)])]),
+        issue_states=_issue_states({}),
+    )
+    row = await _followup_row(db_path)
+    assert row["status"] == "completed"
+    assert f"closes issue #101 (closed {MERGED_NEW})" in row["resolution_notes"]
+    await _reopen_followup(db_path)
+    states = _issue_states(_state_map(_issue_state(closed=MERGED_NEW)))
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=states)
+    assert (await _followup_row(db_path))["status"] == "pending"  # not re-completed
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1  # only the PR-close 'applied' row; no issue-state row
+    assert anns[0]["rationale"] == "issue-close (Closes #N)"
+
+
+@pytest.mark.asyncio
+async def test_issue_state_same_closure_after_pruning_does_not_recomplete_reopened(
+    pulse_root, db_path, monkeypatch, live_mode, default_branch_main
+):
+    # Same as above, but retention has deleted every annotation: the
+    # resolution_notes record is the only durable guard left, and it holds.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([_pr_closes(1300, refs=[_close_ref(101)])]),
+        issue_states=_issue_states({}),
+    )
+    await _reopen_followup(db_path)
+    async with aiosqlite.connect(str(db_path)) as db:
+        await db.execute("DELETE FROM repo_pulse_annotations")
+        await db.commit()
+    states = _issue_states(_state_map(_issue_state(closed=MERGED_NEW)))
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=states)
+    assert (await _followup_row(db_path))["status"] == "pending"
+    assert await _anns(db_path, target_kind="follow_up") == []
+
+
+@pytest.mark.asyncio
+async def test_issue_state_new_completed_closure_supersedes_not_planned_proposal(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # Monday: closed not planned -> proposal. The maintainer reopens the
+    # issue, ships the fix, closes completed Wednesday: the new closure is a
+    # distinct event and must take effect without waiting for retention to
+    # prune the Monday proposal.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(reason="NOT_PLANNED"))),
+    )
+    assert (await _followup_row(db_path))["status"] == "pending"
+    wed = "2026-07-13T00:00:00Z"
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(reason="COMPLETED", closed=wed))),
+    )
+    row = await _followup_row(db_path)
+    assert row["status"] == "completed"
+    assert "issue #101" in row["resolution_notes"] and wed in row["resolution_notes"]
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1  # Monday proposal superseded, not blocking
+    assert anns[0]["status"] == "applied"
+    assert anns[0]["rationale"] == "issue-state (closed as completed)"
+    assert anns[0]["pr_merged_at"] == wed
+
+
+@pytest.mark.asyncio
+async def test_issue_state_reopen_then_reclose_only_newer_closure_recompletes(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # Hand-closed completed Monday absorbs; reopening the follow_up must
+    # not be undone by that same Monday closure, but a Wednesday reclose of
+    # the issue is new evidence and completes it again.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    mon = _issue_states(_state_map(_issue_state()))  # closed 2026-07-11
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=mon)
+    assert (await _followup_row(db_path))["status"] == "completed"
+    await _reopen_followup(db_path)
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=mon)
+    assert (await _followup_row(db_path))["status"] == "pending"  # same closure: no-op
+    wed = "2026-07-13T00:00:00Z"
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(closed=wed))),
+    )
+    row = await _followup_row(db_path)
+    assert row["status"] == "completed"  # distinct Wednesday closure: absorbed
+    assert wed in row["resolution_notes"]
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1
+    assert anns[0]["pr_merged_at"] == wed
+
+
+@pytest.mark.asyncio
+async def test_issue_state_open_issue_supersedes_earlier_proposal(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # A not-planned proposal goes stale the moment the issue reopens: it is
+    # superseded, and a later completed closure still takes effect.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(reason="NOT_PLANNED"))),
+    )
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(state="OPEN", reason=None))),
+    )
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1
+    assert anns[0]["status"] == "superseded"
+    assert anns[0]["resolution_ref"] == "issue_reopened"
+    wed = "2026-07-13T00:00:00Z"
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(closed=wed))),
+    )
+    assert (await _followup_row(db_path))["status"] == "completed"
+
+
 @pytest.mark.asyncio
 async def test_followup_proposal_confirmed_when_completed_with_pr(
     pulse_root, db_path, monkeypatch, live_mode
