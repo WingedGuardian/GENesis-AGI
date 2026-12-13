@@ -698,7 +698,10 @@ PR unreviewed (owner, 2026-10-03). The rules:
 - **A clean result is not enough on its own.** Before any marker is posted, a
   SECOND independent fresh-context pass re-derives it (CLAUDE.md, Rules, "Verify
   agent output").
-- **On any finding,** fix it and re-run. Never post a passing marker over one.
+- **On any finding,** fix it and re-run. Never post a passing marker over one. If the
+  finding stands and the review requests changes, end it with the explicit refused
+  verdict line `VERDICT: CHANGES REQUESTED`; a `CHANGES_REQUESTED` review state at the
+  marker's head refuses the scan whatever its wording.
 - **Who posts:** only a session authenticated as the repo owner posts the marker;
   otherwise give the owner the result, and do not post it. Prefer a session that
   did not author the PR.
@@ -2479,10 +2482,15 @@ findings below, a gated `gh pr merge`:
   as `ok (at head)`. Measured motive: 6 of 10 sampled multi-push PRs were blocked purely
   because the routine does not re-stamp after a push, and the override had become
   routine. The marker means "ran **clean**", not merely "ran": a
-  review whose body carries a blocking finding (`[P1]`/`HARD BLOCK`/`### ERROR`, unless a
-  clean verdict overrides) is rejected, and DISMISSED/PENDING(draft) reviews don't count.
-  **ALWAYS end a genuinely-clean scheduled review with an explicit verdict line**
-  (`VERDICT: PASS`, or `PII/Secrets/Wording: CLEAN`). The blocking patterns are plain
+  review whose body carries a blocking finding (`[P1]`/`HARD BLOCK`/`### ERROR`/a bold
+  `**ERROR**`/`VERDICT: CHANGES REQUESTED`, unless a clean verdict overrides), or whose
+  review STATE is `CHANGES_REQUESTED` at that head, is rejected, and
+  DISMISSED/PENDING(draft) reviews don't count. The state rule is deliberate: a bold
+  ERROR and the prose "structural ERROR" matched no pattern on #2449, and the review's
+  own CHANGES_REQUESTED state was the one direct signal the scan found something.
+  **ALWAYS end a scheduled review with an explicit verdict line**: `VERDICT: PASS` (or
+  `PII/Secrets/Wording: CLEAN`) when it is genuinely clean, `VERDICT: CHANGES REQUESTED`
+  when it requests changes. The blocking patterns are plain
   substrings with no negation awareness, so prose like "not a hard block" or "no hard
   blocks found" TRIPS them — measured on two 2026-08-28 PRs whose markers both contained
   that phrase in negated prose; the one that also carried a clean-verdict line was

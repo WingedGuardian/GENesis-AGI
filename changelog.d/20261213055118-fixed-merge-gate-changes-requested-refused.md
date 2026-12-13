@@ -1,0 +1,1 @@
+- **The merge gate no longer reads a scheduled scan as clean when the scan requested changes.** An owner-authored `CHANGES_REQUESTED` review at the marker's head now refuses the scan whatever its wording, an explicit `VERDICT: CHANGES REQUESTED` line and a bold `**ERROR**` finding are recognized as blocking, and a later clean verdict can still supersede the refusal.

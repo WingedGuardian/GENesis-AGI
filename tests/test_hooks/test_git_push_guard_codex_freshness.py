@@ -2888,6 +2888,126 @@ class TestARefusalAtHeadIsNotLaunderedByAPlainRepost:
         assert "a plain re-post at this head" in msg, msg
 
 
+class TestChangesRequestedReviewRefusesTheMarker:
+    """#2489: an owner-authored CHANGES_REQUESTED review at the marker's head refuses
+    the scan, whatever its wording.
+
+    MEASURED on #2449 (2026-09-27). The scheduled first-pass scan posted a review in
+    state CHANGES_REQUESTED whose body listed one ERROR as ``**ERROR (1)**`` under a
+    ``## Structural Review`` heading, and a SEPARATE marker comment carrying
+    ``<!-- genesis-scheduled-review: head=<sha> kind=leaks -->`` and the sentence
+    "Changes requested for one structural ERROR". ``git_push_guard.py --check-pr
+    2449`` reported ``scheduled-claude : ok (at head)``: the bold ERROR matched no
+    blocking pattern, and nothing read the review's state.
+    """
+
+    REVIEW_BODY = (
+        "## Structural Review\n\n"
+        "**ERROR (1)**\n\n"
+        "One structural error was found in the changed file.\n"
+    )
+
+    @staticmethod
+    def _marker(head=HEAD):
+        return f"<!-- genesis-scheduled-review: head={head} kind=leaks -->"
+
+    @staticmethod
+    def _row(body, *, state=None, stamp=None, commit_id=None):
+        row = {"login": "owner", "author_association": "OWNER", "body": body}
+        if state is not None:
+            row["state"] = state
+        if stamp is not None:
+            row["stamp"] = stamp
+        if commit_id is not None:
+            row["commit_id"] = commit_id
+        return json.dumps(row)
+
+    def _gate(self, monkeypatch, rows):
+        monkeypatch.setenv("_TEST_CANONICAL_PUBLIC_REPO", "acme/pub")
+        monkeypatch.setenv("_TEST_GH_SCHEDULED_COMMENTS", "\n".join(rows))
+        monkeypatch.setenv("_TEST_REQUIRED_SCHEDULED_REVIEWS", "leaks")
+        return _mod._check_scheduled_claude_reviewed_head("1", head_sha=HEAD, repo="acme/pub")
+
+    def test_the_2449_shape_is_refused_not_read_as_clean(self, monkeypatch):
+        msg = self._gate(
+            monkeypatch,
+            [
+                self._row(
+                    self.REVIEW_BODY,
+                    state="CHANGES_REQUESTED",
+                    stamp="2026-09-27T10:00:00Z",
+                    commit_id=HEAD,
+                ),
+                self._row(
+                    "Changes requested for one structural ERROR.\n" + self._marker(),
+                    stamp="2026-09-27T10:00:05Z",
+                ),
+            ],
+        )
+        assert msg, "a CHANGES_REQUESTED review at the marker's head was read as clean"
+        assert "IS present at THIS head but was REFUSED" in msg, msg
+
+    def test_the_state_refuses_whatever_the_wording(self, monkeypatch):
+        """Even an explicit clean verdict inside the CHANGES_REQUESTED review does not
+        make it clean: the state is the owner's own statement of the outcome."""
+        body = "Everything looked fine.\nVERDICT: PASS\n" + self._marker()
+        msg = self._gate(
+            monkeypatch,
+            [self._row(body, state="CHANGES_REQUESTED", stamp="2026-09-27T10:00:00Z")],
+        )
+        assert msg, "a CHANGES_REQUESTED review carrying VERDICT: PASS was read as clean"
+
+    def test_a_later_clean_verdict_supersedes(self, monkeypatch):
+        """CONTROL: the state joins the ordinary chronology, so the documented remedy --
+        a later clean re-review at the same head -- still clears it."""
+        msg = self._gate(
+            monkeypatch,
+            [
+                self._row(
+                    self.REVIEW_BODY,
+                    state="CHANGES_REQUESTED",
+                    stamp="2026-09-27T10:00:00Z",
+                    commit_id=HEAD,
+                ),
+                self._row(
+                    "Re-reviewed after the fix.\nVERDICT: PASS\n" + self._marker(),
+                    stamp="2026-09-27T11:00:00Z",
+                ),
+            ],
+        )
+        assert msg is None, msg
+
+    def test_a_changes_requested_review_at_another_head_does_not_taint_this_one(self, monkeypatch):
+        """CONTROL: scoping. The state is attributed to the commit the review names."""
+        msg = self._gate(
+            monkeypatch,
+            [
+                self._row(
+                    self.REVIEW_BODY,
+                    state="CHANGES_REQUESTED",
+                    stamp="2026-09-27T10:00:00Z",
+                    commit_id=OTHER_HEAD,
+                ),
+                self._row("scan done.\n" + self._marker(), stamp="2026-09-27T11:00:00Z"),
+            ],
+        )
+        assert msg is None, msg
+
+    def test_the_bold_error_form_is_blocking_without_a_state(self, monkeypatch):
+        """The optional half of the fix: the body shape alone must be read as blocking,
+        even from a review in a non-refusing state."""
+        body = self.REVIEW_BODY + "\n" + self._marker()
+        msg = self._gate(monkeypatch, [self._row(body, state="COMMENTED")])
+        assert msg, "a bold **ERROR (1)** line was read as clean"
+        assert "IS present at THIS head but was REFUSED" in msg, msg
+
+    def test_the_explicit_changes_requested_verdict_line_is_blocking(self, monkeypatch):
+        """The producer convention the issue asks for: an explicit refused verdict."""
+        body = "VERDICT: CHANGES REQUESTED\n" + self._marker()
+        msg = self._gate(monkeypatch, [self._row(body)])
+        assert msg, "VERDICT: CHANGES REQUESTED was read as clean"
+
+
 class TestNamingProblemsKeepTheBodyVerdict:
     @staticmethod
     def _row(body):

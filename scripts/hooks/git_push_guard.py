@@ -89,8 +89,10 @@ design, not an opt-in flag. Fail-closed on scope uncertainty: if the canonical r
 the gate ENGAGES rather than silently disarming.
 A DISMISSED or PENDING (draft) review no longer vouches (its marker is ignored), mirroring
 the Codex path. The marker means "ran CLEAN", not merely "ran": a review whose body carries a
-blocking finding ([P1]/HARD BLOCK/### ERROR, unless a clean marker overrides — the same rule
-the finding scanners use) is rejected, so a scheduled reviewer that explicitly BLOCKED cannot
+blocking finding ([P1]/HARD BLOCK/### ERROR or a bold **ERROR**, or an explicit
+`VERDICT: CHANGES REQUESTED`, unless a clean marker overrides — the same rule
+the finding scanners use), or whose review STATE is CHANGES_REQUESTED at that head, is
+rejected, so a scheduled reviewer that explicitly BLOCKED cannot
 stamp a passing marker (owner-authored bodies are not seen by the bot-only finding scanners).
 On the normal path this is ATOMIC: the Codex-freshness gate's ``--match-head-commit``
 binding pins the merge to the very head the marker was verified at, so a race with a new
@@ -2037,8 +2039,16 @@ def _pr_ci_status(pr_num: str, repo: str | None = None) -> tuple[str, list[str]]
 # Matches structural review ERRORs, gstack [P1] markers, and PII hard blocks.
 _BLOCKING_PATTERNS = [
     re.compile(r"^#{2,3}\s*(?:🔴\s*)?ERROR\b", re.MULTILINE),
+    # The SAME structural finding written in bold instead of as a heading. Measured
+    # on #2449 (2026-09-27): the scheduled scan wrote "**ERROR (1)**" under a
+    # "## Structural Review" heading and matched nothing, so its marker read clean.
+    re.compile(r"^\s*\*\*\s*ERROR\b", re.MULTILINE),
     re.compile(r"\[P1\](?!\d)"),
     re.compile(r"HARD\s+BLOCK", re.IGNORECASE),
+    # The explicit refused verdict a scheduled review ends with when it requests
+    # changes. A heading convention that only the producer has to honour will
+    # drift; this is the producer's own statement of the outcome, in words.
+    re.compile(r"VERDICT:\s*CHANGES\s+REQUESTED\b", re.IGNORECASE),
 ]
 
 # Patterns that indicate the review was clean (no real findings).
@@ -10809,13 +10819,14 @@ def _scheduled_review_rows(pr_num: str, repo: str | None = None) -> list[dict] |
                     "--paginate",
                     "--jq",
                     ".[] | {login: .user.login, author_association: .author_association, "
-                    "body: .body, state: .state, "
+                    "body: .body, state: .state, commit_id: .commit_id, "
                     "stamp: (.updated_at // .submitted_at // .created_at)}",
-                    # .state present on reviews, null on issue comments. `stamp` is the LAST
-                    # MODIFICATION: issue comments are editable and an edit that adds a
-                    # finding must sort by when it was written, not when the comment was
-                    # created. Review bodies expose only submitted_at (an edited review body
-                    # keeps its original stamp -- documented residue in the scan).
+                    # .state and .commit_id are present on reviews, null on issue comments.
+                    # `stamp` is the LAST MODIFICATION: issue comments are editable and an
+                    # edit that adds a finding must sort by when it was written, not when
+                    # the comment was created. Review bodies expose only submitted_at (an
+                    # edited review body keeps its original stamp -- documented residue in
+                    # the scan).
                 ],
                 capture_output=True,
                 text=True,
@@ -10938,6 +10949,11 @@ def _scheduled_review_marker_scan(
     # (neither). The verdict for the pair is resolved AFTER the loop from this list -- see
     # there for the rule and why the order matters.
     stmts: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    # (head, stamp) for owner-authored CHANGES_REQUESTED reviews. The state is a
+    # statement about the REVIEW, not about one marker block, so it carries no kind:
+    # it is applied to every kind whose marker sits at that head, in the same
+    # chronological sequence as any other decisive statement.
+    state_refusals: list[tuple[str, str]] = []
     # Chronology: rows carry `stamp` = last modification (updated_at for issue comments,
     # which are editable; submitted_at for reviews). The two endpoints are fetched
     # separately, so without sorting a review could sort before a comment posted after
@@ -11001,8 +11017,27 @@ def _scheduled_review_marker_scan(
                     )
                 unusable.append((_marker_kind_or_none(block), why, True))
             continue
+        # An owner-authored CHANGES_REQUESTED review is the most direct statement that
+        # the scan found something, whatever its wording. Measured on #2449
+        # (2026-09-27): the review carried "**ERROR (1)**" under "## Structural Review"
+        # and the separate marker comment said "Changes requested for one structural
+        # ERROR"; neither matched a blocking pattern, so the gate reported the scan
+        # clean. The state is attributed to the head the review was submitted at
+        # (commit_id) -- and, for a row carrying markers, to each head its own blocks
+        # name -- then applied to that head's statements after the loop, so the
+        # ordinary chronology still decides whether a LATER clean verdict supersedes it.
+        if _state == "CHANGES_REQUESTED":
+            _stamp = row.get("stamp") or row.get("created_at") or ""
+            _state_head = (row.get("commit_id") or "").strip().lower()
+            if _state_head:
+                state_refusals.append((_state_head, _stamp))
+            for block in blocks:
+                _hm = _SCHEDULED_REVIEW_HEAD_RE.search(block)
+                if _hm and _hm.group(1).lower() != _state_head:
+                    state_refusals.append((_hm.group(1).lower(), _stamp))
         # The marker must mean "ran CLEAN", not merely "ran": a scheduled review whose body
-        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR, unless a clean marker
+        # CONTAINS a blocking finding ([P1]/HARD BLOCK/### ERROR or a bold **ERROR**, or an
+        # explicit `VERDICT: CHANGES REQUESTED`, unless a clean marker
         # overrides — same "clean wins" rule the finding scanners use) does NOT satisfy the
         # gate. Owner-authored review bodies are never seen by _check_pr_review_findings
         # (bots only), so without this a scheduled reviewer that explicitly BLOCKED would
@@ -11121,6 +11156,17 @@ def _scheduled_review_marker_scan(
             stmts.setdefault((head_m.group(1).lower(), _kind), []).append(
                 (row.get("stamp") or row.get("created_at") or "", verdict)
             )
+    # Apply each CHANGES_REQUESTED refusal to every statement at its head, then sort
+    # that pair's sequence back into chronology. Appending AFTER the loop is what lets
+    # the state reach a marker posted in a SEPARATE comment (the measured #2449 shape:
+    # the review requested changes, the marker lived in another comment), and sorting
+    # keeps the rule unchanged -- the owner's latest decisive statement governs, so a
+    # later clean verdict still supersedes the refusal.
+    for seq_key, seq in stmts.items():
+        for _h, _stamp in state_refusals:
+            if _h == seq_key[0]:
+                seq.append((_stamp, "refused"))
+        seq.sort(key=lambda s: s[0])
     # RESOLUTION. Each row used to choose its own map, so a second owner comment at the
     # same head -- same marker, ordinary prose -- was accepted while the first row's [P1]
     # sat refused, and the gate passed with the finding unchanged. The first fix let any
@@ -11896,9 +11942,10 @@ def _check_scheduled_claude_reviewed_head(
         if kind in refused_here:
             rows.append(
                 (
-                    "a marker IS present at THIS head but was REFUSED: its body reads as "
-                    "carrying a blocking finding ([P1] / HARD BLOCK / an '### ERROR' "
-                    "heading) and no clean-verdict line overrides it",
+                    "a marker IS present at THIS head but was REFUSED: the owner's "
+                    "review found something (a blocking finding, or a "
+                    "CHANGES_REQUESTED review state) and no clean-verdict line "
+                    "overrides it",
                     True,
                 )
             )
