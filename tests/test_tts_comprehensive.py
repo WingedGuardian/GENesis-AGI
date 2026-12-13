@@ -514,6 +514,34 @@ class TestTelegramAdapterTTS:
 
         adapter = TelegramAdapterV2(token="t", conversation_loop=AsyncMock())
         assert adapter.tts_provider is None
+        assert adapter._voice_helper is None
+
+    def test_adapter_tts_provider_alone_builds_voice_helper(self):
+        """Legacy single-provider callers must not quietly lose voice:
+        passing only tts_provider= builds the voice helper from it."""
+        from genesis.channels.telegram.adapter_v2 import TelegramAdapterV2
+
+        provider = _mock_tts_provider()
+        adapter = TelegramAdapterV2(
+            token="t", conversation_loop=AsyncMock(), tts_provider=provider,
+        )
+        assert adapter._voice_helper is not None
+        assert adapter._voice_helper.available is True
+        assert adapter.tts_ordered_providers == [provider]
+
+    def test_adapter_ordered_providers_come_before_legacy_tts_provider(self):
+        from genesis.channels.telegram.adapter_v2 import TelegramAdapterV2
+
+        primary = _mock_tts_provider()
+        legacy = _mock_tts_provider(audio=b"legacy-audio")
+        adapter = TelegramAdapterV2(
+            token="t",
+            conversation_loop=AsyncMock(),
+            tts_ordered_providers=[primary],
+            tts_provider=legacy,
+        )
+        assert adapter._voice_helper is not None
+        assert adapter.tts_ordered_providers == [primary, legacy]
 
     @pytest.mark.asyncio
     async def test_send_voice_not_started_raises(self):

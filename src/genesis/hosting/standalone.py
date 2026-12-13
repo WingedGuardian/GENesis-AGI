@@ -915,45 +915,21 @@ class StandaloneAdapter:
                 default_effort=default_effort,
             )
 
-            # TTS
+            # TTS — ordered by config/tts.yaml provider:, with fallback
+            # (shared helper in channels/bridge.py; the returned loader also
+            # backs the adapter's hot-reloadable voice settings).
             import os
 
-            tts_config_loader = None
-            tts_ordered_providers: list | None = None
+            from genesis.channels.bridge import resolve_ordered_tts_providers
+
             tts_enabled = os.environ.get(
                 "TTS_ENABLED", "true",
             ).lower() not in ("false", "0", "no")
-            if tts_enabled and rt.provider_registry:
-                from genesis.channels.tts_config import TTSConfigLoader
-                from genesis.providers.types import ProviderCategory
-
-                tts_config_loader = TTSConfigLoader()
-                tts_config = tts_config_loader.load()
-                tts_providers = rt.provider_registry.list_by_category(
-                    ProviderCategory.TTS,
+            tts_ordered_providers, tts_config_loader = (
+                resolve_ordered_tts_providers(
+                    rt.provider_registry, enabled=tts_enabled, log=logger
                 )
-                # Build ordered list: configured provider first, then remaining available
-                configured_name = tts_config.provider
-                # Map config short name (e.g. "elevenlabs") to registry name (e.g. "elevenlabs_tts")
-                registry_name = configured_name + "_tts" if configured_name else ""
-                preferred: list = []
-                remaining: list = []
-                for p in tts_providers:
-                    if p.name == registry_name or p.name == configured_name:
-                        preferred.append(p)
-                    else:
-                        remaining.append(p)
-                ordered = preferred + remaining
-                if ordered:
-                    tts_ordered_providers = ordered
-                    logger.info(
-                        "TTS provider (config=%s): %s",
-                        configured_name or "first-available",
-                        ordered[0].name,
-                    )
-
-            if tts_config_loader is None and tts_enabled and rt.provider_registry:
-                tts_config_loader = TTSConfigLoader()
+            )
 
             # Reply waiter
             from genesis.outreach.reply_waiter import ReplyWaiter

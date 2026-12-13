@@ -137,3 +137,87 @@ async def test_the_adapter_hands_the_first_allowlist_id_to_the_handlers(
         await adapter.start()
     (ctx,) = seen
     assert ctx.owner_id == owner
+
+
+class _FakeTTSProvider:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeRegistry:
+    def __init__(self, providers):
+        self._providers = providers
+        self.categories = []
+
+    def list_by_category(self, category):
+        self.categories.append(category)
+        return list(self._providers)
+
+
+class _FakeTTSConfigLoader:
+    def __init__(self, provider):
+        self._provider = provider
+
+    def load(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(provider=self._provider)
+
+
+@pytest.mark.parametrize(
+    "configured,expected_first",
+    [
+        ("cartesia", "cartesia_tts"),
+        ("elevenlabs_tts", "elevenlabs_tts"),
+        ("fish_audio", "fish_audio_tts"),
+    ],
+)
+def test_resolve_ordered_tts_providers_puts_configured_provider_first(
+    configured, expected_first
+):
+    """Issue #4056: the config/tts.yaml provider wins over registration order,
+    and the remaining registered providers follow as fallback."""
+    from genesis.channels.bridge import resolve_ordered_tts_providers
+    from genesis.providers.types import ProviderCategory
+
+    registered = [
+        _FakeTTSProvider("fish_audio_tts"),
+        _FakeTTSProvider("cartesia_tts"),
+        _FakeTTSProvider("elevenlabs_tts"),
+    ]
+    registry = _FakeRegistry(registered)
+    loader = _FakeTTSConfigLoader(configured)
+
+    ordered, used_loader = resolve_ordered_tts_providers(registry, config_loader=loader)
+
+    assert used_loader is loader
+    assert registry.categories == [ProviderCategory.TTS]
+    assert [p.name for p in ordered][0] == expected_first
+    # Every other registered provider stays, in registration order, as fallback.
+    assert {p.name for p in ordered} == {p.name for p in registered}
+    assert [p.name for p in ordered][1:] == [
+        p.name for p in registered if p.name != expected_first
+    ]
+
+
+def test_resolve_ordered_tts_providers_disabled_returns_no_providers():
+    from genesis.channels.bridge import resolve_ordered_tts_providers
+
+    registry = _FakeRegistry([_FakeTTSProvider("elevenlabs_tts")])
+
+    ordered, loader = resolve_ordered_tts_providers(
+        registry, enabled=False, config_loader=_FakeTTSConfigLoader("elevenlabs")
+    )
+
+    assert ordered is None
+    assert loader is None
+    assert registry.categories == []
+
+
+def test_resolve_ordered_tts_providers_no_registry_returns_nothing():
+    from genesis.channels.bridge import resolve_ordered_tts_providers
+
+    ordered, loader = resolve_ordered_tts_providers(None)
+
+    assert ordered is None
+    assert loader is None

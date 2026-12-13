@@ -73,7 +73,16 @@ class TelegramAdapterV2(ChannelAdapter):
         self.conversation_loop = conversation_loop
         self.allowed_users = allowed_users or set()
         self.whisper_model = whisper_model
-        self.tts_ordered_providers = tts_ordered_providers
+        # Legacy single-provider callers (tts_provider=) keep working: the
+        # provider joins the ordered list as fallback after any explicitly
+        # ordered providers, so passing only tts_provider= still builds the
+        # voice helper instead of silently losing voice.
+        effective_tts_providers: list = list(tts_ordered_providers or [])
+        if tts_provider is not None and not any(
+            p is tts_provider for p in effective_tts_providers
+        ):
+            effective_tts_providers.append(tts_provider)
+        self.tts_ordered_providers = effective_tts_providers or None
         self.tts_provider = tts_provider
         self._reply_waiter = reply_waiter
         self._engagement_tracker = engagement_tracker
@@ -99,10 +108,10 @@ class TelegramAdapterV2(ChannelAdapter):
         # the litellm_delegate._should_log_failure fix (commit cf71db2).
         self._last_offset_write: float | None = None
 
-        if tts_ordered_providers:
+        if effective_tts_providers:
             from genesis.channels.voice import VoiceDeliveryHelper
 
-            self._voice_helper = VoiceDeliveryHelper(tts_ordered_providers, config_loader)
+            self._voice_helper = VoiceDeliveryHelper(effective_tts_providers, config_loader)
         else:
             self._voice_helper = None
 
@@ -406,8 +415,7 @@ class TelegramAdapterV2(ChannelAdapter):
                 return {"signal": "neutral", "details": {}}
             outcome = row.get("engagement_outcome")
             if outcome in ("useful",):
-                return {"signal": "engaged", "details": {"outcome": outcome,
-                        "response": row.get("user_response")}}
+                return {"signal": "engaged", "details": {"outcome": outcome, "response": row.get("user_response")}}
             if outcome == "ignored":
                 return {"signal": "ignored", "details": {"outcome": outcome}}
             if outcome == "ambivalent":

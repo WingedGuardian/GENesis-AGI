@@ -59,8 +59,57 @@ def _load_bridge_config() -> dict | None:
     # malformed value still raises here exactly as before (adapter stays stopped).
     return build_bridge_config(parse_secrets_env_text(text), log=log)
 
+
+
 # _load_channel_defaults is imported from genesis.channels.config above
 # and re-exported for backwards compatibility with standalone.py.
+
+
+def resolve_ordered_tts_providers(
+    provider_registry,
+    *,
+    enabled: bool = True,
+    config_loader=None,
+    log=None,
+):
+    """Order the registered TTS providers for voice delivery (issue #4056).
+
+    The provider named in ``config/tts.yaml`` (``provider:``) comes first;
+    every other registered provider follows in registration order as
+    fallback. Config uses short names (``"elevenlabs"``) while registry
+    names carry the ``_tts`` suffix (``"elevenlabs_tts"``), so both forms
+    match. Single home for the selection both ``bridge.main()`` and
+    ``hosting/standalone.py`` need.
+
+    Returns ``(ordered_providers, config_loader)``. When TTS is disabled or
+    there is no registry, both are ``None`` and the registry is not queried.
+    ``ordered_providers`` is ``None`` (not an empty list) when no TTS
+    provider is registered; the loader is still returned then, matching the
+    pre-existing wiring where the adapter receives the loader regardless.
+    """
+    if not enabled or not provider_registry:
+        return None, None
+
+    from genesis.channels.tts_config import TTSConfigLoader
+    from genesis.providers.types import ProviderCategory
+
+    loader = config_loader if config_loader is not None else TTSConfigLoader()
+    configured_name = loader.load().provider
+    providers = provider_registry.list_by_category(ProviderCategory.TTS)
+
+    names = (
+        {configured_name, f"{configured_name}_tts"} if configured_name else set()
+    )
+    ordered = [p for p in providers if getattr(p, "name", None) in names] + [
+        p for p in providers if getattr(p, "name", None) not in names
+    ]
+    if ordered and log is not None:
+        log.info(
+            "TTS provider (config=%s): %s",
+            configured_name or "first-available",
+            getattr(ordered[0], "name", ordered[0]),
+        )
+    return (ordered or None), loader
 
 
 def create_telegram_adapter(
@@ -70,6 +119,7 @@ def create_telegram_adapter(
     runtime: "GenesisRuntime",
     tts_ordered_providers: list | None = None,
     config_loader: object | None = None,
+    tts_provider: object | None = None,
     reply_waiter: object | None = None,
 ):
     """Single factory for the Telegram adapter.
@@ -97,6 +147,7 @@ def create_telegram_adapter(
         whisper_model=config["whisper_model"],
         tts_ordered_providers=tts_ordered_providers,
         config_loader=config_loader,
+        tts_provider=tts_provider,
         reply_waiter=reply_waiter,
         engagement_tracker=runtime.engagement_tracker,
         autonomous_cli_gate=autonomous_cli_gate,
@@ -175,41 +226,15 @@ async def main():
         default_effort=default_effort,
     )
 
-    # Resolve TTS provider by config/tts.yaml provider: with fallback
-    tts_config_loader = None
-    tts_ordered_providers: list | None = None
+    # Resolve TTS providers by config/tts.yaml provider:, with fallback.
+    # The returned loader also backs the adapter's hot-reloadable voice
+    # settings, so it is kept even when no provider is registered.
     tts_enabled = os.environ.get("TTS_ENABLED", "true").lower() not in ("false", "0", "no")
-    if tts_enabled and runtime.provider_registry:
-        from genesis.channels.tts_config import TTSConfigLoader
-        from genesis.providers.types import ProviderCategory
-
-        tts_config_loader = TTSConfigLoader()
-        tts_config = tts_config_loader.load()
-        tts_providers = runtime.provider_registry.list_by_category(
-            ProviderCategory.TTS
-        )
-        # Build ordered list: configured provider first, then remaining available
-        configured_name = tts_config.provider
-        # Map config short name (e.g. "elevenlabs") to registry name (e.g. "elevenlabs_tts")
-        registry_name = configured_name + "_tts" if configured_name else ""
-        preferred: list = []
-        remaining: list = []
-        for p in tts_providers:
-            if p.name == registry_name or p.name == configured_name:
-                preferred.append(p)
-            else:
-                remaining.append(p)
-        ordered = preferred + remaining
-        if ordered:
-            tts_ordered_providers = ordered
-            log.info("TTS provider (config=%s): %s", configured_name or "first-available",
-                     ordered[0].name)
-    elif not tts_enabled:
+    tts_ordered_providers, tts_config_loader = resolve_ordered_tts_providers(
+        runtime.provider_registry, enabled=tts_enabled, log=log
+    )
+    if not tts_enabled:
         log.info("TTS disabled via TTS_ENABLED=false")
-
-    # TTS config loader for hot-reloadable voice settings
-    if tts_config_loader is None and tts_enabled and runtime.provider_registry:
-        tts_config_loader = TTSConfigLoader()
 
     # Create ReplyWaiter for bidirectional outreach (send-and-wait-for-reply)
     from genesis.outreach.reply_waiter import ReplyWaiter

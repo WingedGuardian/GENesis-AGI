@@ -97,6 +97,62 @@ class TestSynthesizeAndDeliver:
         assert result is False
         adapter.send_voice.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_failing_provider_falls_through_to_next(self):
+        """Issue #4056: a provider that raises must not end the attempt —
+        the next provider in the ordered list gets its turn."""
+        failing = MagicMock()
+        failing.synthesize = AsyncMock(side_effect=RuntimeError("API down"))
+        working = MagicMock()
+        working.synthesize = AsyncMock(return_value=b"second-audio")
+        adapter = MagicMock()
+        adapter.send_voice = AsyncMock(return_value="msg-1")
+
+        helper = VoiceDeliveryHelper([failing, working])
+        result = await helper.synthesize_and_deliver(adapter, "123", "hello")
+
+        assert result is True
+        failing.synthesize.assert_called_once()
+        working.synthesize.assert_called_once()
+        adapter.send_voice.assert_called_once_with(
+            "123", b"second-audio", reply_to_message_id=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_empty_audio_provider_falls_through_to_next(self):
+        """Empty audio is as undeliverable as an exception: try the next provider."""
+        empty = MagicMock()
+        empty.synthesize = AsyncMock(return_value=b"")
+        working = MagicMock()
+        working.synthesize = AsyncMock(return_value=b"second-audio")
+        adapter = MagicMock()
+        adapter.send_voice = AsyncMock(return_value="msg-1")
+
+        helper = VoiceDeliveryHelper([empty, working])
+        result = await helper.synthesize_and_deliver(adapter, "123", "hello")
+
+        assert result is True
+        empty.synthesize.assert_called_once()
+        working.synthesize.assert_called_once()
+        adapter.send_voice.assert_called_once_with(
+            "123", b"second-audio", reply_to_message_id=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_all_providers_failing_returns_false(self):
+        failing = MagicMock()
+        failing.synthesize = AsyncMock(side_effect=RuntimeError("API down"))
+        empty = MagicMock()
+        empty.synthesize = AsyncMock(return_value=b"")
+        adapter = MagicMock()
+        adapter.send_voice = AsyncMock(return_value="msg-1")
+
+        helper = VoiceDeliveryHelper([failing, empty])
+        result = await helper.synthesize_and_deliver(adapter, "123", "hello")
+
+        assert result is False
+        adapter.send_voice.assert_not_called()
+
 
 class TestVoiceDeliveryHelperProperties:
     def test_available_true(self):
