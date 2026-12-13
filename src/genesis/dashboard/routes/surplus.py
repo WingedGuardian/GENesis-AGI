@@ -18,6 +18,7 @@ import aiosqlite
 from flask import jsonify, request
 
 from genesis.dashboard._blueprint import _async_route, blueprint
+from genesis.util.atomic import atomic_cas_yaml_write
 
 logger = logging.getLogger(__name__)
 
@@ -247,9 +248,13 @@ async def update_surplus_config():
             # _deep_merge is PURE — discarding its return wrote the UNMERGED overlay
             # back for months (pre-existing bug surfaced by the 2026-08-18 review).
             local = _deep_merge(local, data)
-            _atomic_yaml_write(
-                _local_filename("surplus.yaml"), local,
+            # Write via CAS compare-and-swap to protect against concurrent writers
+            # clobbering each other's changes; retry on conflict.
+            atomic_cas_yaml_write(
+                _local_filename("surplus.yaml"),
+                mutate=lambda current: _deep_merge(current, data),
                 provenance="user via dashboard surplus PUT",
+                max_retries=3,
             )
 
             merged = _load_yaml_merged("surplus.yaml")

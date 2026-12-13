@@ -11,7 +11,6 @@ from genesis.dashboard._blueprint import _async_route, blueprint
 from genesis.mcp.health.settings import (
     _DOMAIN_REGISTRY,
     _DOMAIN_VALIDATORS,
-    _atomic_yaml_write,
     _deep_merge,
     _load_yaml,
     _load_yaml_local,
@@ -21,6 +20,7 @@ from genesis.mcp.health.settings import (
     _settings_write_lock,
     gate_disable_error,
 )
+from genesis.util.atomic import atomic_cas_yaml_write
 
 logger = logging.getLogger(__name__)
 
@@ -217,13 +217,19 @@ async def settings_update(domain_name: str):
                 ) is False
             )
 
-            # Write changes to the local overlay (not the base file)
-            new_local = ego_overlay if ego_overlay is not None else _deep_merge(
-                _load_yaml_local(domain.config_filename), changes,
-            )
+            # Write changes to the local overlay (not the base file) via CAS
+            # compare-and-swap to protect against concurrent writers clobbering
+            # each other's changes.  The mutate function deep-merges the changes
+            # on top of whatever config is currently on disk; if another process
+            # wrote in the meantime, the CAS will retry (up to max_retries).
             local_file = _local_filename(domain.config_filename)
-            _atomic_yaml_write(
-                local_file, new_local, provenance="user via dashboard PUT",
+            atomic_cas_yaml_write(
+                local_file,
+                mutate=lambda current: _deep_merge(current, changes)
+                if ego_overlay is None
+                else ego_overlay,
+                provenance="user via dashboard PUT",
+                max_retries=3,
             )
             # Return the full merged view
             base = ego_base if ego_base is not None else _load_yaml(domain.config_filename)
