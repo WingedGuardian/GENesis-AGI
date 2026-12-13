@@ -427,7 +427,9 @@ async def test_get_or_create_foreground_processes_pending_bookmark_in_background
 async def test_schedule_pending_bookmark_keeps_in_flight_task(db, manager, monkeypatch):
     """A second schedule while the bookmark task is still running must not
     overwrite ``_pending_bookmark_task`` (dropping the strong reference to
-    the in-flight task) nor start a duplicate task."""
+    the in-flight task) nor start a concurrent duplicate — but the trigger is
+    preserved and runs one follow-up pass once the in-flight task completes
+    (#5679 review)."""
     release = asyncio.Event()
     calls = 0
 
@@ -443,6 +445,95 @@ async def test_schedule_pending_bookmark_keeps_in_flight_task(db, manager, monke
     assert first is not None
     manager._schedule_pending_bookmark()
     assert manager._pending_bookmark_task is first
+    await asyncio.sleep(0)  # let the first pass start and block
+    assert calls == 1
     release.set()
     await first
-    assert calls == 1
+    # The preserved trigger starts a follow-up pass on completion.
+    follow_up = first
+    for _ in range(20):
+        await asyncio.sleep(0)
+        follow_up = manager._pending_bookmark_task
+        if follow_up is not first:
+            break
+    assert follow_up is not first
+    assert follow_up is not None
+    await follow_up
+    assert calls == 2
+    assert not manager._pending_bookmark_retry
+
+
+async def test_pending_bookmark_written_during_extraction_is_drained(
+    db, manager, monkeypatch, tmp_path
+):
+    """A bookmark written by a second SessionEnd while the first bookmark's
+    extraction is still running — and a foreground creation during that
+    interval whose schedule call lands on the in-flight task — must not be
+    dropped: when the in-flight task completes, the preserved trigger runs a
+    follow-up pass that processes the second bookmark (#5679 review)."""
+    pending = tmp_path / "pending_bookmark.json"
+    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
+    pending.write_text(
+        json.dumps(
+            {
+                "session_id": "sess-a",
+                "messages": [{"role": "user", "text": "first"}],
+                "transcript_path": "",
+            }
+        )
+    )
+
+    class _FakeRT:
+        memory_store = object()
+        hybrid_retriever = object()
+
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
+
+    extraction_started = asyncio.Event()
+    release = asyncio.Event()
+    created = []
+
+    class _FakeBookmarkManager:
+        def __init__(self, **kwargs):
+            pass
+
+        async def create_micro(self, *, cc_session_id, context_messages, transcript_path=""):
+            created.append(cc_session_id)
+            if len(created) == 1:
+                extraction_started.set()
+                await release.wait()
+            return f"bookmark-{cc_session_id}"
+
+    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+
+    # First creation schedules extraction of bookmark A, which blocks.
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    first_task = manager._pending_bookmark_task
+    assert first_task is not None
+    await asyncio.wait_for(extraction_started.wait(), timeout=5)
+
+    # Second SessionEnd writes bookmark B while A's extraction is in flight;
+    # a new foreground creation during that interval finds the task busy.
+    pending.write_text(
+        json.dumps(
+            {
+                "session_id": "sess-b",
+                "messages": [{"role": "user", "text": "second"}],
+                "transcript_path": "",
+            }
+        )
+    )
+    await manager.get_or_create_foreground(user_id="u2", channel=ChannelType.TELEGRAM)
+    assert manager._pending_bookmark_task is first_task
+
+    release.set()
+    await first_task
+    # The follow-up pass (if the trigger was preserved) drains bookmark B.
+    for _ in range(20):
+        await asyncio.sleep(0)
+        follow_up = manager._pending_bookmark_task
+        if follow_up is not first_task and follow_up is not None:
+            await follow_up
+            break
+    assert created == ["sess-a", "sess-b"]
+    assert not pending.exists()

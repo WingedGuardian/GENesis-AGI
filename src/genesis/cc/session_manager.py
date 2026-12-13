@@ -42,6 +42,10 @@ class SessionManager:
         # Reference to the pending-bookmark background task, kept so the
         # task is not garbage-collected mid-flight (#3032).
         self._pending_bookmark_task: asyncio.Task | None = None
+        # Set when a schedule lands while that task is in flight: the trigger
+        # is preserved and drained by a follow-up pass when the task completes,
+        # instead of being dropped (#5679 review).
+        self._pending_bookmark_retry = False
 
     @property
     def db(self):
@@ -431,14 +435,29 @@ class SessionManager:
         The task reference is kept on the manager (``self._pending_bookmark_task``)
         so the task is not garbage-collected mid-flight; tracked_task adds a
         done callback that logs any failure the task itself raises. While a
-        task is still in flight a second schedule is a no-op: overwriting the
-        reference would drop the strong reference to the running task (the
-        pending file has already been consumed by it, so nothing is lost; a
-        bookmark written meanwhile is picked up on the next creation).
+        task is still in flight a second schedule must not overwrite the
+        reference (dropping the strong reference to the running task) nor run
+        concurrently — but the trigger is preserved in
+        ``_pending_bookmark_retry`` and drained by a follow-up pass when the
+        in-flight task completes. Dropping it outright loses a bookmark a
+        second SessionEnd wrote during the first extraction: the next turns
+        reuse the active session and never re-trigger scheduling, so the file
+        would sit until the next SessionEnd overwrote it (#5679 review).
         """
         if self._pending_bookmark_task is not None and not self._pending_bookmark_task.done():
+            self._pending_bookmark_retry = True
             return
-        self._pending_bookmark_task = tracked_task(
+        self._pending_bookmark_retry = False
+        task = tracked_task(
             self.process_pending_bookmark(),
             name="genesis-pending-bookmark",
         )
+        self._pending_bookmark_task = task
+        task.add_done_callback(self._on_pending_bookmark_done)
+
+    def _on_pending_bookmark_done(self, _task: asyncio.Task) -> None:
+        """Drain a trigger preserved while the finished task was in flight."""
+        if not self._pending_bookmark_retry:
+            return
+        self._pending_bookmark_retry = False
+        self._schedule_pending_bookmark()
