@@ -28,7 +28,7 @@ def sealed_gn_case(selection, payload_rc, selected, *, late_origin=False, dispat
     source = sys.modules['_source_fixture']
     node.write_text('''#!/usr/bin/python3
 import os,pathlib,sqlite3,sys
-with sqlite3.connect('file:'+os.environ['GN_FIXTURE_DB']+'?mode=ro',uri=True) as db:
+with sqlite3.connect('file:'+os.environ['GITNEXUS_FIXTURE_DB']+'?mode=ro',uri=True) as db:
  row=db.execute("SELECT scope_registration,native_intent FROM executions WHERE provider='gitnexus' ORDER BY execution_seq DESC LIMIT 1").fetchone()
  assert row and row[0], 'preparation before durable registration'
  if sys.argv[1:]==['--version']:
@@ -37,13 +37,13 @@ with sqlite3.connect('file:'+os.environ['GN_FIXTURE_DB']+'?mode=ro',uri=True) as
  else:
   assert row[1], 'native child before intent'
   expected=[os.environ['GITNEXUS_BIN'],'analyze']
-  if os.environ['GN_FIXTURE_SELECTED']=='1': expected+=['--force','--no-parse-cache']
+  if os.environ['GITNEXUS_FIXTURE_SELECTED']=='1': expected+=['--force','--no-parse-cache']
   assert sys.argv[1:]==expected
-  assert pathlib.Path.cwd()==pathlib.Path(os.environ['GN_FIXTURE_REPO'])
+  assert pathlib.Path.cwd()==pathlib.Path(os.environ['GITNEXUS_FIXTURE_REPO'])
   assert pathlib.Path('/proc/self/oom_score_adj').read_text().strip()=='1000'
-  pathlib.Path(os.environ['GN_FIXTURE_MARKER']).write_text('native entered')
-  with open(os.environ['GN_FIXTURE_CALLS'],'a') as calls: calls.write('call\\n')
-  sys.exit(int(os.environ['GN_FIXTURE_RC']))
+  pathlib.Path(os.environ['GITNEXUS_FIXTURE_MARKER']).write_text('native entered')
+  with open(os.environ['GITNEXUS_FIXTURE_CALLS'],'a') as calls: calls.write('call\\n')
+  sys.exit(int(os.environ['GITNEXUS_FIXTURE_RC']))
 ''')
     value = runtime(original, modules)
     facts = _facts(dict(context=value['context'], mode='fast'))
@@ -59,7 +59,7 @@ class ScopeProbe:
   facts['reporter']=dict(pid=pid,start_ticks=state[1],boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
   facts['leaf']['path']=facts['root']['path']+'/'+self.route[1]+'/'+self.unit+'.scope'
   facts['membership']='0::/'+self.route[1]+'/'+self.unit+'.scope\\n'
-  if os.environ.get('GN_FIXTURE_OWNED_OOM')=='1' and Path(os.environ['GN_FIXTURE_MARKER']).exists():
+  if os.environ.get('GITNEXUS_FIXTURE_OWNED_OOM')=='1' and Path(os.environ['GITNEXUS_FIXTURE_MARKER']).exists():
    facts['events']['oom_kill']=facts['local_events']['oom_kill']=1
    for ancestor in facts['ancestors']: ancestor['events']['oom_kill']=1
   return facts
@@ -97,6 +97,10 @@ def assess_headroom(group,root,version,cap,reserve,*,cache_reserve):
 def resolve_control_group(control):
  assert control=='/genesis-workload.slice'
  return Path('/synthetic/genesis-workload.slice'),Path('/synthetic'),2
+def runner_environment():
+ # Fixture runner unit: a fixed file when the case pins one, else this process plays the timer.
+ pinned = Path(__file__).resolve().parents[3]/'runner-environment.json'
+ return json.loads(pinned.read_text()) if pinned.exists() else dict(os.environ)
 ''')
     owner = root/'scripts/lib/code_intel_owner.py'
     owner.write_text(owner.read_text()+'''
@@ -104,7 +108,7 @@ def scope_command(snapshot,modules,ack_fd):
  return ['/bin/bash','--noprofile','--norc','-p','-c','export INVOCATION_ID='+'1'*32+'; exec "$@"','--',
          *snapshot.resume_command('reporter',str(ack_fd))]
 def _fixture_no_manager_action(self,*args):
- if os.environ.get('GN_FIXTURE_OWNED_OOM')=='1':
+ if os.environ.get('GITNEXUS_FIXTURE_OWNED_OOM')=='1':
   assert args[0]=='stop' and args[1]==self.reserved['unit'] and args[2]>0
   return
  raise ValueError('fixture never performs real manager control')
@@ -152,10 +156,10 @@ def register_scope(context, data):
     env = dict(os.environ,**environment)
     env.update(CODE_INTEL_WORKLOAD_SLICE='1',CODE_INTEL_INDEX_DISABLE='0',CODE_INTEL_GITNEXUS_MEMORY_MAX='8G',
         CODE_INTEL_FAKE_LOADAVG='0',CODE_INTEL_FAKE_IOWAIT='0',CODE_INTEL_WATCHDOG_INTERVAL='.02',
-        CODE_INTEL_WATCHDOG_WARMUP_INTERVAL='.02',GN_FIXTURE_DB=str(queue.database_path()),
-        GN_FIXTURE_MARKER=str(marker),GN_FIXTURE_REPO=str(root),GN_FIXTURE_RC=str(payload_rc),
-        GN_FIXTURE_SELECTED='1' if selected else '0',GN_FIXTURE_CALLS=str(marker)+'.calls',
-        GN_FIXTURE_OWNED_OOM='1' if resource_cycle else '0',
+        CODE_INTEL_WATCHDOG_WARMUP_INTERVAL='.02',GITNEXUS_FIXTURE_DB=str(queue.database_path()),
+        GITNEXUS_FIXTURE_MARKER=str(marker),GITNEXUS_FIXTURE_REPO=str(root),GITNEXUS_FIXTURE_RC=str(payload_rc),
+        GITNEXUS_FIXTURE_SELECTED='1' if selected else '0',GITNEXUS_FIXTURE_CALLS=str(marker)+'.calls',
+        GITNEXUS_FIXTURE_OWNED_OOM='1' if resource_cycle else '0',
         CODE_INTEL_RUNNER_IDLE_LOAD='999999', CODE_INTEL_RUNNER_IDLE_IOWAIT='999999',
         CODE_INTEL_RUNNER_IDLE_CLAUDE_CPU='999999')
     if selected:
@@ -251,9 +255,15 @@ def register_scope(context, data):
         acceptance = prefix + snapshot.resume_command('queue', 'accept-retry', '--repo', str(root),
             '--provider', 'gitnexus', '--nonce', grant['nonce'], '--managed-config', '/unused/settings',
             '--evidence-reference', 'fixture://query-and-artifact-verified')
+        # #5497: acceptance runs from another session; the runner unit is unchanged.
+        pinned = root.parent / 'runner-environment.json'
+        pinned.write_text(json.dumps(env))
+        other = dict(env, TERM='another-session', SHLVL='7', CODE_INTEL_WATCHDOG_LOAD_MAX='99')
+        elsewhere = root.parent / 'another-directory'
+        elsewhere.mkdir()
         for replayed in (False, True):
             with snapshot.sealed() as fd:
-                accepted = subprocess.run(acceptance, stdin=fd, env=env, cwd=cwd,
+                accepted = subprocess.run(acceptance, stdin=fd, env=other, cwd=elsewhere,
                                           capture_output=True, timeout=30)
             if payload_rc:
                 assert accepted.returncode != 0
@@ -264,6 +274,7 @@ def register_scope(context, data):
                 assert receipt['trial'] == claimed['context'] and receipt['launch_authority'] is False
                 assert receipt['receipt']['accepted_evidence_reference'] == 'fixture://query-and-artifact-verified'
             assert Path(str(marker)+'.calls').read_text() == 'call\n'
+        pinned.unlink()
         with closing(queue._connect()) as db:
             assert db.execute('SELECT count(*) FROM executions').fetchone()[0] == 1
             assert db.execute('SELECT accepted_sequence FROM provider_state WHERE hash=? AND provider=?',
@@ -274,7 +285,7 @@ def register_scope(context, data):
 def assert_resource_recovery(previous, source, queue, environment, cwd, prefix):
     root = previous.root
     h = queue.marker_hash(str(root))
-    calls = Path(environment["GN_FIXTURE_CALLS"])
+    calls = Path(environment["GITNEXUS_FIXTURE_CALLS"])
     (root / "new-generation.txt").write_text("same source, newer commit\n")
     subprocess.run(["git", "-C", str(root), "add", "new-generation.txt"],
                    check=True, capture_output=True)
@@ -286,7 +297,7 @@ def assert_resource_recovery(previous, source, queue, environment, cwd, prefix):
     snapshot = source.capture(root, "runner", previous.buffers[source.SELF])
     assert snapshot.current_matches()
     queue.write_marker(str(root), "gitnexus", "fast")
-    env = dict(environment, GN_FIXTURE_OWNED_OOM="0", GN_FIXTURE_RC="0")
+    env = dict(environment, GITNEXUS_FIXTURE_OWNED_OOM="0", GITNEXUS_FIXTURE_RC="0")
 
     def run(*args):
         command = snapshot.resume_command(*args)
@@ -302,7 +313,7 @@ def assert_resource_recovery(previous, source, queue, environment, cwd, prefix):
     with closing(queue._connect()) as db:
         assert db.execute("SELECT count(*) FROM executions").fetchone()[0] == 1
     target = ("--repo", str(root), "--provider", "gitnexus", "--managed-config", "/unused/settings")
-    env["GN_FIXTURE_SELECTED"] = "1"  # Keep the frozen provider environment through acceptance.
+    env["GITNEXUS_FIXTURE_SELECTED"] = "1"  # Keep the frozen provider environment through acceptance.
     grant = json.loads(run("queue", "request-retry", *target, "--origin", "pending", "--mode", "full",
                            "--not-after-wall-ns", str(time.time_ns() + 3600 * 10**9),
                            "--evidence-reference", "fixture://resource-recovery"))
@@ -321,7 +332,7 @@ def assert_resource_recovery(previous, source, queue, environment, cwd, prefix):
     with pytest.raises(RuntimeError, match="conflict"):
         queue.remember_native_event(trial, "terminal", late)
     queue.write_marker(str(root), "gitnexus", "fast")
-    env["GN_FIXTURE_SELECTED"] = "0"
+    env["GITNEXUS_FIXTURE_SELECTED"] = "0"
     run("shell", "runner")
     assert calls.read_text() == "call\ncall\n" and _held(queue, h, "gitnexus")
     with closing(queue._connect()) as db:

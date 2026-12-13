@@ -11,8 +11,9 @@ This processor:
 1. Scans for unprocessed JSONL files
 2. Batches observations (up to MAX_OBS_PER_LLM_CALL per LLM request)
 3. Extracts structured notes via router (call site 21_session_observer)
-4. Stores results in memory with source_pipeline="session_observer"
-5. Renames processed files to .done to prevent re-processing
+4. Stores results in memory with source_pipeline="session_observer", the
+   session id and self_inference provenance
+5. Keeps every line not yet sent in the session's file for a later run
 """
 
 from __future__ import annotations
@@ -35,13 +36,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Processing limits
-MAX_OBS_PER_TICK = 50  # Total observations to process per awareness tick
+# Sized to keep up with arrivals (~2,780 observable/day measured 2026-12-09; 50 per
+# 5-minute run is ~14,400/day): the run is out-of-band and single-flight (awareness loop), so a
+# long run makes the next 5-minute tick skip rather than overlap.
+MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
-MAX_PROCESSING_TIME_S = 45.0  # Budget per tick (leave headroom under 60s)
+MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
 # Files older than this are cleaned up (stale sessions)
 STALE_FILE_AGE_S = 7 * 24 * 3600  # 7 days
+BACKLOG_WARN_LINES = 300  # kept lines in one session file worth a warning
+# Unsent observations wait here, beside the hook's file: only the observer writes
+# it, so the hook's size gate on its own file never counts the backlog.
+BACKLOG_NAME = "tool_observations.backlog.jsonl"
 
-# A .processing file older than this cannot belong to a live tick (45s budget,
+# A .processing file older than this cannot belong to a live run (240 s budget,
 # single-flight) — it was stranded by a crash/restart mid-tick and no future
 # tick would ever scan it. Adopted back at tick start.
 STALE_PROCESSING_AGE_S = 3600
@@ -94,6 +102,13 @@ Here is the tool activity to analyze:
 """
 
 
+# Session directory name -> runs in a row whose batch failed. A session that
+# failed goes after the others on later runs, so two failing sessions cannot
+# take the run's attempts (it stops after two failures) every time and starve
+# healthy ones. In-process only; pruned to the sessions still waiting.
+_FAILED_RUNS: dict[str, int] = {}
+
+
 @dataclass
 class SessionNote:
     """A single extracted session note."""
@@ -116,6 +131,9 @@ class ProcessingResult:
     llm_calls: int = 0
     errors: int = 0
     elapsed_s: float = 0.0
+    observations_sent: int = 0  # reached a model call that succeeded
+    observations_kept: int = 0  # written back for a later tick
+    invalid_lines: int = 0  # unparseable lines, dropped
 
 
 def _sessions_dir() -> Path:
@@ -132,29 +150,17 @@ def _find_observation_files() -> list[Path]:
         if not session_dir.is_dir():
             continue
         obs_file = session_dir / "tool_observations.jsonl"
-        if obs_file.exists() and obs_file.stat().st_size > 0:
+        backlog = session_dir / BACKLOG_NAME
+        if _non_empty(obs_file) or _non_empty(backlog):
             files.append(obs_file)
     return files
 
 
-def _read_observations(path: Path, limit: int) -> list[dict]:
-    """Read observations from a JSONL file, up to limit."""
-    observations = []
+def _non_empty(path: Path) -> bool:
     try:
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    observations.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
-                if len(observations) >= limit:
-                    break
+        return path.stat().st_size > 0
     except OSError:
-        logger.warning("Failed to read observations from %s", path, exc_info=True)
-    return observations
+        return False
 
 
 def _format_observations_for_prompt(observations: list[dict]) -> str:
@@ -162,8 +168,10 @@ def _format_observations_for_prompt(observations: list[dict]) -> str:
     lines = []
     for i, obs in enumerate(observations, 1):
         tool = obs.get("tool_name", "?")
-        info = obs.get("key_info", {})
-        output = obs.get("output_summary", "")
+        info = obs.get("key_info")
+        info = info if isinstance(info, dict) else {}
+        output = obs.get("output_summary")
+        output = output if isinstance(output, str) else ""
 
         # Format key info compactly
         info_parts = []
@@ -184,23 +192,34 @@ def _format_observations_for_prompt(observations: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _as_list(value: object) -> list:
+    """A note's list field; anything else (null, a bare string) reads as empty."""
+    return value if isinstance(value, list) else []
+
+
 def _parse_notes(response_text: str) -> list[SessionNote]:
-    """Parse LLM response into SessionNote objects."""
+    """Parse LLM response into SessionNote objects.
+
+    Raises ValueError for a reply that is not the asked-for JSON (prose, no
+    ``notes`` key, a ``notes`` value that is not a list), so the caller keeps
+    the batch; ``{"notes": []}`` is a valid empty answer.
+    """
     match = _JSON_BLOCK_RE.search(response_text)
     raw = match.group(1).strip() if match else response_text.strip()
 
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError:
-        logger.warning("Failed to parse session observer JSON")
-        return []
+    except json.JSONDecodeError as exc:
+        raise ValueError("session observer reply is not JSON") from exc
 
     if isinstance(data, dict):
-        notes_data = data.get("notes", [])
+        notes_data = data.get("notes")
     elif isinstance(data, list):
         notes_data = data
     else:
-        return []
+        notes_data = None
+    if not isinstance(notes_data, list):
+        raise ValueError("session observer reply carries no notes list")
 
     notes = []
     for item in notes_data:
@@ -210,8 +229,8 @@ def _parse_notes(response_text: str) -> list[SessionNote]:
             title=item.get("title", ""),
             note_type=item.get("type", "discovery"),
             narrative=item.get("narrative", ""),
-            files=[str(f) for f in item.get("files", []) if f],
-            concepts=[str(c) for c in item.get("concepts", []) if c],
+            files=[str(f) for f in _as_list(item.get("files")) if f],
+            concepts=[str(c) for c in _as_list(item.get("concepts")) if c],
         ))
     return notes
 
@@ -262,9 +281,23 @@ async def process_pending_observations(
     # a fresh file for new writes.  This prevents race conditions where
     # the hook appends between our read and truncate.
     processing_files: list[tuple[Path, Path]] = []  # (original, processing)
+    age: dict[Path, float] = {}
+    backlog_only: list[Path] = []
+    # A .processing file beside a live hook file was stranded by a run that
+    # died within the stale-file age: fold its lines into the backlog before
+    # the rename below would replace it. All folding happens here, before any
+    # rename, so a cancel during it leaves nothing renamed; the rename loop
+    # below has no await. A session whose fold failed waits for a later run.
+    blocked = await asyncio.to_thread(_fold_all_stranded, obs_files)
     for obs_file in obs_files:
         processing_path = obs_file.with_suffix(".jsonl.processing")
+        if not obs_file.exists():
+            backlog_only.append(obs_file)  # nothing new; its backlog still waits
+            continue
+        if obs_file in blocked:
+            continue
         try:
+            age[processing_path] = obs_file.stat().st_mtime
             os.rename(obs_file, processing_path)
         except OSError:
             # File may have been removed or renamed by another process
@@ -278,119 +311,311 @@ async def process_pending_observations(
             os.utime(processing_path)
         processing_files.append((obs_file, processing_path))
 
-    if not processing_files:
+    if not processing_files and not backlog_only:
         _cleanup_stale_files(obs_files)
         return result
 
-    # Read observations from renamed files, respecting budget
-    all_observations: list[tuple[Path, list[dict]]] = []
-    total_obs = 0
-
-    for _original, processing_path in processing_files:
-        remaining = MAX_OBS_PER_TICK - total_obs
-        if remaining <= 0:
-            break
-        observations = _read_observations(processing_path, limit=remaining)
-        if observations:
-            all_observations.append((processing_path, observations))
-            total_obs += len(observations)
-            result.observations_read += len(observations)
-
-    if not all_observations:
-        # Clean up processing files (they were empty or unreadable)
-        for _original, processing_path in processing_files:
-            with contextlib.suppress(OSError):
-                processing_path.unlink(missing_ok=True)
-        return result
-
-    # Process in batches via LLM
-    batch: list[dict] = []
-    for _path, observations in all_observations:
-        batch.extend(observations)
-
-    # Split into LLM-sized batches. The whole loop is wrapped in try/finally so
-    # that if it's cancelled mid-flight (e.g. server shutdown cancels this
-    # out-of-band task while an LLM call is in progress), the renamed
-    # `.processing` files are still restored to `.jsonl` and reprocessed next
-    # tick — otherwise they'd be orphaned (the finder only scans `.jsonl`) and
-    # those observations lost. CancelledError is a BaseException, so the inner
-    # per-batch `except Exception` does not swallow it; it reaches this finally.
+    # Per session, least recently written first: send that session's waiting
+    # lines (its backlog, then what the hook wrote since), in the order the hook
+    # stamped them, in batches until the run's budget (time, or MAX_OBS_PER_TICK
+    # sent) runs out. A batch counts as sent only when its model call succeeded,
+    # and progress is recorded batch by batch; every line not sent goes to the
+    # session's backlog file for a later run, so nothing read is discarded and a
+    # cancel never re-sends a sent batch.
+    sessions: list[_Session] = []
+    sent_upto: dict[Path, int] = {}
+    failed_sessions = 0
     try:
-        for batch_start in range(0, len(batch), MAX_OBS_PER_LLM_CALL):
-            if time.monotonic() - start > MAX_PROCESSING_TIME_S:
-                logger.info("Session observer hit time budget, stopping")
-                break
+        # A session with only a backlog waits longest: it goes first.
+        candidates = [(o.with_suffix(".jsonl.processing"), 0.0) for o in backlog_only]
+        candidates += [(proc, age.get(proc, 0.0)) for _orig, proc in processing_files]
+        present = {proc.parent.name for proc, _age in candidates}
+        for name in [n for n in _FAILED_RUNS if n not in present]:
+            del _FAILED_RUNS[name]
+        ordered = [
+            proc for proc, _age in
+            sorted(candidates, key=lambda c: (_FAILED_RUNS.get(c[0].parent.name, 0), c[1]))
+        ]
+        # File reads stay off the event loop: a backlog can be large after an outage.
+        sessions.extend(await asyncio.to_thread(_load_sessions, ordered))
+        result.observations_read = sum(len(s.lines) for s in sessions)
 
-            batch_slice = batch[batch_start:batch_start + MAX_OBS_PER_LLM_CALL]
-            obs_text = _format_observations_for_prompt(batch_slice)
-            prompt = OBSERVER_PROMPT.replace("{observations_text}", obs_text)
-
-            try:
-                # 21_session_observer — session-observer-driven memory writes.
-                # Routes via the free chain for opportunistic context capture.
-                response = await router.route_call(
-                    call_site_id="21_session_observer",
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                result.llm_calls += 1
-
-                if not response.success:
-                    logger.warning("Session observer LLM call failed: %s", response.error)
-                    result.errors += 1
-                    continue
-
-                notes = _parse_notes(response.content)
-                result.notes_extracted += len(notes)
-
-                # Store each note as a memory
-                for note in notes:
+        for session in sessions:
+            lines = session.lines
+            position = 0
+            while position < len(lines):
+                if time.monotonic() - start > MAX_PROCESSING_TIME_S:
+                    logger.info("Session observer hit time budget, stopping")
+                    break
+                room = MAX_OBS_PER_TICK - result.observations_sent
+                if room <= 0:
+                    break
+                chunk = lines[position:position + min(MAX_OBS_PER_LLM_CALL, room)]
+                observations = []
+                for raw in chunk:
                     try:
-                        content = f"[{note.note_type}] {note.title}\n{note.narrative}"
-                        tags = ["session_note", note.note_type]
-                        tags.extend(note.concepts[:3])
-
-                        wing = _infer_wing_from_files(note.files)
-
-                        await store.store(
-                            content=content,
-                            source="session_observer",
-                            memory_type="episodic",
-                            tags=tags,
-                            confidence=0.6,
-                            source_pipeline="session_observer",
-                            wing=wing,
-                        )
-                        result.notes_stored += 1
-                    except Exception:
-                        logger.warning("Failed to store session note: %s", note.title, exc_info=True)
-                        result.errors += 1
-
-            except Exception:
-                logger.warning("Session observer batch processing failed", exc_info=True)
-                result.errors += 1
-
-        # Clean up processing files — already fully read, safe to remove
-        for processing_path, _observations in all_observations:
-            try:
-                processing_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Failed to remove %s", processing_path, exc_info=True)
+                        obs = json.loads(raw)
+                    except json.JSONDecodeError:
+                        obs = None
+                    if isinstance(obs, dict):
+                        observations.append(obs)
+                    else:  # unreadable, or JSON that is not an observation
+                        result.invalid_lines += 1
+                if observations and not await _send_batch(
+                    observations, session.session_id, store=store, router=router, result=result
+                ):
+                    # Keep this session's batch for a later run and move on: one
+                    # batch that keeps failing must not hold up other sessions.
+                    failed_sessions += 1
+                    name = session.processing_path.parent.name
+                    _FAILED_RUNS[name] = _FAILED_RUNS.get(name, 0) + 1
+                    break
+                position += len(chunk)
+                result.observations_sent += len(observations)
+                sent_upto[session.processing_path] = position
+                _FAILED_RUNS.pop(session.processing_path.parent.name, None)
+            if (
+                failed_sessions >= 2
+                or time.monotonic() - start > MAX_PROCESSING_TIME_S
+                or result.observations_sent >= MAX_OBS_PER_TICK
+            ):
+                break  # two sessions failed: the provider is down; or out of budget
     finally:
-        # Restore any `.processing` files still on disk. On normal completion
-        # these are the budget-exceeded/unread ones; on cancellation this
-        # restores everything not yet consumed so it's reprocessed next tick.
-        _restore_processing_files(processing_files)
-
-    result.files_processed = len(all_observations)
-    result.elapsed_s = time.monotonic() - start
-
-    if result.notes_stored > 0:
-        logger.info(
-            "Session observer: %d notes stored from %d observations (%.1fs, %d LLM calls)",
-            result.notes_stored, result.observations_read, result.elapsed_s, result.llm_calls,
+        # Settle every session read, also on cancellation, off the event loop
+        # (file lock, fsync, unlink). Shielded: a cancel arriving now lets the
+        # settlement finish in its thread instead of leaving files half-moved.
+        result.observations_kept += await asyncio.shield(
+            asyncio.to_thread(_settle_all, sessions, dict(sent_upto), processing_files)
         )
 
+    result.files_processed = len(sessions)
+    result.elapsed_s = time.monotonic() - start
+    logger.info(
+        "Session observer: read %d, sent %d, kept %d, invalid %d; %d notes stored, "
+        "%d LLM calls, %d errors (%.1fs)",
+        result.observations_read, result.observations_sent, result.observations_kept,
+        result.invalid_lines, result.notes_stored, result.llm_calls, result.errors,
+        result.elapsed_s,
+    )
     return result
+
+
+@dataclass
+class _Session:
+    processing_path: Path  # the hook's file, renamed for this run (may not exist)
+    session_id: str
+    lines: list[str]  # backlog + snapshot, in stamp order
+    snapshot: int  # lines read from the renamed hook file (late appends follow them)
+
+
+def _load_sessions(paths: list[Path]) -> list[_Session]:
+    """Load each session's waiting lines; one that cannot be read now is
+    skipped and its files are left as they are."""
+    return [s for s in map(_load_session, paths) if s is not None]
+
+
+def _settle_all(
+    sessions: list[_Session],
+    sent_upto: dict[Path, int],
+    processing_files: list[tuple[Path, Path]],
+) -> int:
+    """Settle every session read, then put back anything still not settled
+    (an unreadable file) where the hook writes. Returns the lines kept."""
+    total = 0
+    try:
+        for session in sessions:
+            try:
+                kept = _settle(session, sent_upto.get(session.processing_path, 0))
+            except (OSError, ValueError):
+                logger.warning("Failed to settle %s", session.processing_path, exc_info=True)
+                continue
+            total += kept
+            if kept >= BACKLOG_WARN_LINES:
+                logger.warning(
+                    "Session observer backlog: %d lines kept for session %s",
+                    kept, session.processing_path.parent.name,
+                )
+    finally:
+        _restore_processing_files(processing_files)
+    return total
+
+
+def _fold_all_stranded(obs_files: list[Path]) -> set[Path]:
+    """Fold every stranded ``.processing`` file that sits beside a live hook
+    file; return the hook files whose fold failed (they are not renamed)."""
+    blocked: set[Path] = set()
+    for obs_file in obs_files:
+        processing_path = obs_file.with_suffix(".jsonl.processing")
+        if obs_file.exists() and processing_path.exists() and not _fold_stranded(processing_path):
+            blocked.add(obs_file)
+    return blocked
+
+
+def _fold_stranded(processing_path: Path) -> bool:
+    """Move a stranded ``.processing`` file's lines into the session's backlog,
+    nothing marked sent; True when the file is gone afterwards."""
+    session = _load_session(processing_path)
+    if session is None:
+        return False
+    try:
+        _settle(session, 0)
+    except (OSError, ValueError):
+        logger.warning("Failed to fold stranded %s", processing_path, exc_info=True)
+        return False
+    return not processing_path.exists()
+
+
+def _load_session(processing_path: Path) -> _Session | None:
+    backlog = processing_path.with_name(BACKLOG_NAME)
+    waiting = _read_lines(backlog) if backlog.exists() else []
+    fresh = _read_lines(processing_path) if processing_path.exists() else []
+    if waiting is None or fresh is None:
+        return None
+    # A line already in the backlog is not taken again: a run that died after
+    # writing the backlog and before removing the hook's renamed file left both.
+    seen = set(waiting)
+    lines = sorted(waiting + [line for line in fresh if line not in seen], key=_line_ts)
+    return _Session(processing_path, _session_id(processing_path, lines), lines, len(fresh))
+
+
+def _settle(session: _Session, sent: int) -> int:
+    """Move everything not sent to the session's backlog; return how many lines.
+
+    The hook opens its file and then takes an exclusive flock to append, so a
+    hook that opened the file before this run renamed it can still append to the
+    renamed file. Taking the same lock and re-reading picks those lines up; the
+    renamed file is removed while the lock is held.
+    """
+    import fcntl
+
+    from genesis.util.atomic import atomic_write_text
+
+    rest = session.lines[sent:]
+    backlog = session.processing_path.with_name(BACKLOG_NAME)
+    path = session.processing_path
+    if not path.exists():
+        if sent or session.snapshot:  # else nothing sent, nothing new: the file is already this
+            _write_backlog(backlog, rest, atomic_write_text)
+        return len(rest)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            now = [line.rstrip("\n") for line in f if line.strip()]
+            rest = sorted(rest + now[session.snapshot:], key=_line_ts)
+            _write_backlog(backlog, rest, atomic_write_text)
+            path.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return len(rest)
+
+
+def _write_backlog(backlog: Path, lines: list[str], atomic_write_text) -> None:
+    if lines:
+        atomic_write_text(backlog, "\n".join(lines) + "\n", encoding="utf-8")
+    else:
+        backlog.unlink(missing_ok=True)
+
+
+def _session_id(processing_path: Path, lines: list[str]) -> str:
+    """The session a file belongs to: the hook writes one file per session,
+    at ``sessions/<session_id>/tool_observations.jsonl``, and stamps each line."""
+    for raw in lines[:5]:
+        try:
+            sid = json.loads(raw).get("session_id")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if isinstance(sid, str) and sid:
+            return sid
+    return processing_path.parent.name
+
+
+async def _send_batch(
+    observations: list[dict],
+    session_id: str,
+    *,
+    store: MemoryStore,
+    router: Router,
+    result: ProcessingResult,
+) -> bool:
+    """One model call over one session's observations; store its notes.
+
+    False when the call did not succeed or its reply was not the asked-for
+    JSON, so the caller keeps the batch.
+    A note that fails to store is counted and skipped: the call itself
+    succeeded, so re-sending the batch would repeat the notes that did store.
+    """
+    prompt = OBSERVER_PROMPT.replace(
+        "{observations_text}", _format_observations_for_prompt(observations)
+    )
+    try:
+        # 21_session_observer — session-observer-driven memory writes.
+        response = await router.route_call(
+            call_site_id="21_session_observer",
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception:
+        logger.warning("Session observer LLM call raised", exc_info=True)
+        result.errors += 1
+        return False
+    result.llm_calls += 1
+    if not response.success:
+        logger.warning("Session observer LLM call failed: %s", response.error)
+        result.errors += 1
+        return False
+
+    try:
+        notes = _parse_notes(response.content)
+    except Exception:
+        # A malformed reply keeps the batch for a later run, like a failed call.
+        logger.warning("Session observer could not parse a reply", exc_info=True)
+        result.errors += 1
+        return False
+    result.notes_extracted += len(notes)
+    for note in notes:
+        try:
+            content = f"[{note.note_type}] {note.title}\n{note.narrative}"
+            tags = ["session_note", note.note_type]
+            tags.extend(note.concepts[:3])
+            await store.store(
+                content=content,
+                source="session_observer",
+                memory_type="episodic",
+                tags=tags,
+                confidence=0.6,
+                source_pipeline="session_observer",
+                wing=_infer_wing_from_files(note.files),
+                # Traceable to its session, and marked as the observer's
+                # inference rather than a verified record.
+                source_session_id=session_id,
+                assertion_provenance="self_inference",
+                memory_class="fact",
+            )
+            result.notes_stored += 1
+        except Exception:
+            logger.warning("Failed to store session note: %s", note.title, exc_info=True)
+            result.errors += 1
+    return True
+
+
+def _read_lines(path: Path) -> list[str] | None:
+    """Every non-empty line of a file, as written; None when it cannot be read
+    (the caller then leaves the file untouched rather than settling it as empty)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [line.rstrip("\n") for line in f if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        logger.warning("Failed to read observations from %s", path, exc_info=True)
+        return None
+
+
+def _line_ts(raw: str) -> float:
+    """The hook's timestamp on a line (lines restored after newer ones sort back
+    into order); a line without one sorts last, keeping its relative place."""
+    try:
+        ts = json.loads(raw).get("ts")
+    except (json.JSONDecodeError, AttributeError):
+        return float("inf")
+    return float(ts) if isinstance(ts, (int, float)) else float("inf")
 
 
 def _recover_stale_processing_files() -> None:
@@ -434,12 +659,14 @@ def _restore_processing_files(processing_files: list[tuple[Path, Path]]) -> None
                 if original.exists():
                     # Original was recreated by hook — append our unprocessed
                     # data to the new file.
-                    with open(original, "a") as dst, open(processing_path) as src:
+                    # Bytes, not text: an undecodable file is moved whole and
+                    # can never abort the run for every other session.
+                    with open(original, "ab") as dst, open(processing_path, "rb") as src:
                         dst.write(src.read())
                     processing_path.unlink(missing_ok=True)
                 else:
                     os.rename(processing_path, original)
-            except OSError:
+            except (OSError, ValueError):
                 logger.warning("Failed to restore %s", processing_path, exc_info=True)
 
 

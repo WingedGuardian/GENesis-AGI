@@ -39,6 +39,7 @@ from genesis.memory.intent import (
     expand_query,
     rank_by_intent,
 )
+from genesis.memory.provenance import ORIGIN_EXTERNAL_UNTRUSTED, RELAY_VOICE_SOURCE
 from genesis.memory.reranker import VoyageReranker
 from genesis.memory.types import RetrievalResult
 from genesis.observability.call_site_recorder import record_last_run
@@ -50,6 +51,19 @@ if TYPE_CHECKING:
     from genesis.routing.rate_gate import ProviderRateGate
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_relay_voice_attribution(
+    results: list[RetrievalResult], attribution: dict[str, tuple[str, str]],
+) -> list[RetrievalResult]:
+    return [
+        dataclasses.replace(
+            result, origin_class=ORIGIN_EXTERNAL_UNTRUSTED, source_pipeline=RELAY_VOICE_SOURCE,
+            source_session_id=attribution[result.memory_id][0],
+            relay_voice_peer=attribution[result.memory_id][1],
+        ) if result.memory_id in attribution else result
+        for result in results
+    ]
 
 # Backstop for deferred recall side effects (follow-up ac27b693). Each deferred
 # task pins its recall's ``results`` + candidate maps until it drains, so an
@@ -1215,6 +1229,14 @@ class HybridRetriever:
                 ]
             except Exception:
                 logger.debug("origin_class backfill on recall failed", exc_info=True)
+
+        try:
+            attribution = await self._ro_read(
+                memory_crud.relay_voice_by_ids, [r.memory_id for r in results],
+            )
+            results = _apply_relay_voice_attribution(results, attribution)
+        except Exception:
+            logger.debug("Relay voice attribution lookup failed", exc_info=True)
 
         if stats is not None:
             stats["assembly_ms"] = round((time.monotonic() - _ts_asm) * 1000, 1)

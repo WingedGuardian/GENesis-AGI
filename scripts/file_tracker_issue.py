@@ -157,6 +157,73 @@ def premise_refusal(body: str) -> str:
     return "\n".join(reasons)
 
 
+def _issue_evidence():
+    """``issue_evidence`` (scripts/), or None when it cannot be imported."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import issue_evidence  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - reported by the caller
+        return None
+    return issue_evidence
+
+
+def evidence_refusal(body: str, labels: list[str]) -> str:
+    """Why ``body``'s Evidence section stops it being filed, or "" (spec R-40 to
+    R-43, applied here because no hook sees this script's gh call). A defect
+    (``kind:defect``) also owes a Cause line. A rule that cannot be loaded or
+    read refuses nothing, as ``premise_refusal`` does: it is said on stderr, and
+    the issue is filed unchecked for this rule."""
+    rule = _issue_evidence()
+    found = (
+        rule.problems(body, defect="kind:defect" in {x.casefold() for x in labels})
+        if rule
+        else None
+    )
+    if found is None:
+        _warn("the Evidence section was not checked (scripts/issue_evidence.py or its parser did not load)")
+        return ""
+    return rule.message(found) if found else ""
+
+
+def _issue_url(slug: str, posted: str) -> str | None:
+    """The issue URL in what ``create_issue`` returned, or None. That is the URL
+    gh printed, or, for a reconciled create (``<slug>#<n> (reconciled: ...)``),
+    issue ``n``'s canonical URL on ``slug``, the form ``_comment_identity`` binds.
+    Anything else is display text, which never becomes a follow-up's link."""
+    if re.fullmatch(r"https://[^\s/]+/[^\s/]+/[^\s/]+/issues/[1-9][0-9]*", posted):
+        return posted
+    m = re.fullmatch(re.escape(slug) + r"#([1-9][0-9]*) \(reconciled: .*\)", posted, re.DOTALL)
+    return f"https://github.com/{slug}/issues/{m.group(1)}" if m else None
+
+
+def _promote_tabled(body: str, posted: str, slug: str, *, validation: bool) -> None:
+    """Complete the tabled finding a ``Tabled:`` line names, now filed as the
+    issue ``posted`` names (spec R-45); a validator filing only prints the call,
+    because validators write private rows through the MCP tools alone. Never
+    raises: the issue is already filed."""
+    rule = _issue_evidence()
+    tabled = rule.tabled_id(body) if rule else None
+    if not tabled:
+        return
+    url = _issue_url(slug, posted)
+    if url is None:
+        _warn(
+            f"Tabled {tabled}: not completed, because the filing returned no issue URL; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url="<the issue URL>")
+        )
+        return
+    if validation:
+        note = (
+            f"Tabled {tabled}: a validator filing does not complete it; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url=url)
+        )
+    else:
+        note = rule.promote(tabled, url, timeout=2.0)
+    _warn(note)
+
+
 def _redact_home(text: str) -> str:
     """Replace this install's home directory with ``~``.
 
@@ -1236,6 +1303,9 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         refusal = premise_refusal(body)
         if refusal:
             raise Refused("the body is not ready to file:\n" + refusal)
+        refusal = evidence_refusal(body, labels)
+        if refusal:
+            raise Refused("the body does not say whether its problem was seen:\n" + refusal)
         if source:
             body = _with_attribution(body, source)
             body_bytes = body.encode("utf-8")
@@ -1305,6 +1375,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
                     _redact_home(f"POSTED (could not write the URL to stdout): {posted}"),
                     file=sys.stderr,
                 )
+        try:
+            _promote_tabled(body, posted.strip(), slug, validation=args.validation_pr is not None)
+        except Exception as exc:  # noqa: BLE001 - the issue is posted; never report otherwise
+            _warn(f"the tabled follow-up was not completed ({type(exc).__name__}); finish it by hand")
         return _finish(0)
     except Indeterminate as exc:
         if posted:

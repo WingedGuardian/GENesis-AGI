@@ -40,6 +40,9 @@ class ScopeManager:
 def resolve_control_group(control):
  assert control=='/app-capped.slice'
  return Path({str(group)!r}),Path({str(capacity)!r}),2
+def runner_environment():
+ # Fixture: the CLI process stands in for the runner unit, never the host's real one.
+ return dict(os.environ)
 """)
     admission = root / "scripts/lib/code_intel_cbm_admission.py"
     admission.write_text(admission.read_text() + "\ndef _host_available(path): return 64*1024**3\n")
