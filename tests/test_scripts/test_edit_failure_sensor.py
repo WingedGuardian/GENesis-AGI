@@ -194,6 +194,33 @@ class TestStopScan:
         assert [(r[4], r[2]) for r in rows] == [("toolu_naive", 0), ("toolu_after", 1)]
         assert "String to replace not found" in rows[0][3]
 
+    def test_compact_iso_timestamp_does_not_abandon_the_batch(self, monkeypatch, sensor_db, tmp_path):
+        """A compact-ISO stamp (e.g. 20261212T120000Z) parses correctly and does not
+        abandon the batch. The _parse_ts function normalizes it to aware UTC so
+        comparisons with retention cutoffs work without TypeError."""
+        compact_ts = "20261212T120000Z"
+        tp = _write_transcript(
+            tmp_path,
+            [
+                _tool_use("toolu_compact", file_path="/tmp/compact.py"),
+                _tool_result("toolu_compact", is_error=True, text="compact error"),
+                _tool_use("toolu_after", file_path="/tmp/after.py"),
+                _tool_result("toolu_after"),
+            ],
+        )
+        # Override the failure's timestamp to the compact ISO format
+        tp_lines = Path(tp).read_text().splitlines()
+        for i, line in enumerate(tp_lines):
+            rec = json.loads(line)
+            if rec.get("type") == "tool_result" and rec.get("tool_use_id") == "toolu_compact":
+                rec["timestamp"] = compact_ts
+                tp_lines[i] = json.dumps(rec)
+        tp = Path(tmp_path) / "transcript.jsonl"
+        tp.write_text("\n".join(tp_lines))
+        _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+        rows = _rows(sensor_db)
+        assert [(r[4], r[2]) for r in rows] == [("toolu_compact", 0), ("toolu_after", 1)]
+
     def test_records_edit_success(self, monkeypatch, sensor_db, tmp_path):
         """Success (is_error omitted) → success=1 row, tool_use_id set, no snippet."""
         tp = _write_transcript(

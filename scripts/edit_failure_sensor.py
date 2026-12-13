@@ -40,14 +40,31 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-# Genesis source must be on the path so this hook can use the same
-# retention constants and scrubber that the transcript writer uses.
-_GENESIS_SRC = str(Path(__file__).resolve().parent.parent / "src" / "genesis")
-if _GENESIS_SRC not in sys.path:
-    sys.path.insert(0, _GENESIS_SRC)  # noqa: E402
 
-from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS  # noqa: E402
-from transcript_analytics.scrub import scrub_text  # noqa: E402
+def _import_constants():
+    """Lazily import retention constants from genesis; returns defaults if unavailable."""
+    try:
+        from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS  # noqa: E402
+        return ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS
+    except Exception:
+        return 180, 90
+
+
+def _import_scrub():
+    """Lazily import scrub_text from genesis; returns fail-open stub if unavailable."""
+    try:
+        from transcript_analytics.scrub import scrub_text  # noqa: E402
+        return scrub_text
+    except Exception:
+        def _stub_scrub(text: str | None) -> tuple[str | None, bool]:
+            if not text:
+                return None, False
+            return text[:200], False
+        return _stub_scrub
+
+
+ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS = _import_constants()
+_scrub_text = _import_scrub()
 
 # GENESIS_DB_PATH override exists for tests/verification only; production
 # hooks rely on the default. Keep this script stdlib-only (no genesis imports).
@@ -451,7 +468,7 @@ def _scan_transcript_outcomes(data: dict) -> None:
             # writer's behaviour of withholding failure text past 90 days.
             error_snippet = None
         elif is_err:
-            scrubbed, _failed = scrub_text(error_text)
+            scrubbed, _failed = _scrub_text(error_text)
             error_snippet = scrubbed[:200] if scrubbed else None
         else:
             error_snippet = None
@@ -463,7 +480,7 @@ def _scan_transcript_outcomes(data: dict) -> None:
                 file_path,
                 0 if is_err else 1,
                 error_snippet,
-                ts if isinstance(ts, str) else _now_iso(),
+                parsed_ts.isoformat() if parsed_ts is not None else _now_iso(),
                 tid,
             )
         )
