@@ -184,7 +184,7 @@ def thread_reply_facts(
             # The contributor's own follow-up is not "someone engaging".
             continue
         # Count only comment/review rows as replies.
-        if "body" not in row and "submitted_at" not in row and "commit_id" not in row:
+        if "body" not in row and "submitted_at" not in row and "commit_id" not in row and "author_association" not in row:
             continue
         total_replies += 1
         assoc = row.get("author_association")
