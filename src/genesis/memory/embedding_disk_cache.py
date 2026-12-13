@@ -78,7 +78,7 @@ def _release_turn(turn: Future[None], *, on_worker: bool = False) -> None:
     _wake_turn(_next_turn(turn), on_worker=on_worker)
 
 
-async def _disk_call[T](operation: Callable[[], T]) -> T:
+async def _disk_call(operation: Callable[[], Any]) -> Any:
     turn: Future[None] = Future()
     with _turns_lock:
         if not _turns:

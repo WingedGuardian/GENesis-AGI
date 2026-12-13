@@ -24,7 +24,7 @@ from collections.abc import Callable
 DEFAULT_KB_FLOOR_RATIO = 0.2
 
 
-def relative_kb_floor[T](
+def relative_kb_floor(
     results: list[T],
     *,
     ratio: float,

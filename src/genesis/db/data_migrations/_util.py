@@ -53,7 +53,7 @@ class MigrationDependencyUnavailable(RuntimeError):
 DEFAULT_BATCH_SIZE = 100
 
 
-def commit_in_batches[T](
+def commit_in_batches(
     conn: sqlite3.Connection,
     items: Sequence[T],
     apply: Callable[[sqlite3.Connection, T], None],
