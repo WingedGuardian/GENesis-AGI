@@ -83,3 +83,33 @@ def test_validator():
     assert _validate({"max_new_per_day": "5"}) != []
     (err,) = _validate({"bogus": 1})
     assert "Unknown key" in err and "max_new_per_day" in err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_setting_live_warns_until_5525(tmp_path, monkeypatch, dry_run):
+    """Advisory, never a refusal: `live` is applied, and the reply names #5525."""
+    import genesis.mcp.health.settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", tmp_path)
+    result = await settings_mod._impl_settings_update(
+        "learned_rules",
+        {"mode": "live"},
+        dry_run=dry_run,
+    )
+    assert "error" not in result
+    assert result["status"] == ("dry_run_ok" if dry_run else "applied")
+    assert "#5525" in result["warning"]
+    if not dry_run:
+        assert "mode: live" in (tmp_path / "learned_rules.local.yaml").read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [{"mode": "shadow"}, {"mode": "off"}, {"max_new_per_day": 5}])
+async def test_other_learned_rules_changes_do_not_warn(tmp_path, monkeypatch, changes):
+    import genesis.mcp.health.settings as settings_mod
+
+    monkeypatch.setattr(settings_mod, "_USER_CONFIG_DIR", tmp_path)
+    result = await settings_mod._impl_settings_update("learned_rules", changes)
+    assert result["status"] == "applied"
+    assert "warning" not in result
