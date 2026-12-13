@@ -226,6 +226,17 @@ async def run_headless_json(
         return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
 
 
+async def _login_fallback_env(claude_path: str) -> dict[str, str]:
+    """Env additions from ``login_health`` (empty in the common case)."""
+    try:
+        from genesis.cc.login_health import fallback_env_if_login_dead
+
+        return await fallback_env_if_login_dead(cc_path=claude_path) or {}
+    except Exception:
+        logger.debug("headless login fallback check failed", exc_info=True)
+        return {}
+
+
 async def _run_in_cwd(
     prompt: str,
     *,
@@ -255,6 +266,11 @@ async def _run_in_cwd(
         # WS-3: never leak a session origin into the nested claude
         # subprocess (mirrors CCInvoker._build_env's pop invariant).
         env.pop("GENESIS_SESSION_ORIGIN", None)
+        # The stored setup-token, as CCInvoker._apply_login_fallback injects it:
+        # only when the interactive login is hard-expired and a live probe
+        # confirms logged-out, so a working login is never overridden. Without
+        # it every judge on this runner fails while the login is lapsed.
+        env.update(await _login_fallback_env(claude_path))
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
