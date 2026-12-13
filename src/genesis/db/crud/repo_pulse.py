@@ -245,8 +245,9 @@ async def annotation_by_key(
     pr_number: int,
     *,
     target_kind: str = "ledger",
+    pr_merged_at: str | None = None,
 ) -> dict | None:
-    """The single annotation for a (tier, target_kind, item_id, pr_number) key.
+    """The single annotation for a (tier, target_kind, item_id, pr_number, pr_merged_at) key.
 
     At most one row can exist (the dedupe unique index), so this is a point
     lookup, not a scan. The issue-state lane reads the prior row's
@@ -260,10 +261,14 @@ async def annotation_by_key(
         raise ValueError(f"invalid target_kind: {target_kind!r}")
     if not await _tables_available(db):
         return None
+    clauses = ["tier = ?", "target_kind = ?", "item_id = ?", "pr_number = ?"]
+    params = [tier, target_kind, item_id, pr_number]
+    if pr_merged_at is not None:
+        clauses.append("pr_merged_at = ?")
+        params.append(pr_merged_at)
     cursor = await db.execute(
-        "SELECT * FROM repo_pulse_annotations "
-        "WHERE tier = ? AND target_kind = ? AND item_id = ? AND pr_number = ? LIMIT 1",
-        (tier, target_kind, item_id, pr_number),
+        f"SELECT * FROM repo_pulse_annotations WHERE {' AND '.join(clauses)} LIMIT 1",
+        tuple(params),
     )
     row = await cursor.fetchone()
     return dict(row) if row else None

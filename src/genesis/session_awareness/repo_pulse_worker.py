@@ -558,6 +558,10 @@ def _is_same_closure_event(
     blocks — unless the follow_up's own notes prove a strictly newer closure
     (``notes_show_newer``); a legacy proposal blocks only when its recorded
     reason matches the observed one.
+
+    The comparison is tolerant of small clock skew (≤120 s) between
+    ``closedAt`` and ``pr_merged_at`` so that a closure recorded a second
+    after merge does not create a spurious new event.
     """
     if notes_show_newer:
         return False
@@ -565,7 +569,7 @@ def _is_same_closure_event(
     if closed_at and prior_closed:
         pa, pb = _parse_iso(str(closed_at)), _parse_iso(str(prior_closed))
         if pa is not None and pb is not None:
-            return pa == pb
+            return _ts_within_seconds(closed_at, prior_closed, 120)
         return str(closed_at) == str(prior_closed)
     if prior.get("status") == "applied":
         return True
@@ -742,9 +746,9 @@ async def _issue_state_lane(
                 ):
                     continue  # replay of the same closure event
                 # Distinct later closure: the prior observation (e.g. a
-                # not-planned proposal) is superseded by this event. Its row
-                # frees the (item, issue) unique key for the new outcome.
-                await pulse_crud.delete_annotation(db, prior["id"])
+                # not-planned proposal) is superseded by this event. Since
+                # the unique index now includes ``pr_merged_at``, the old row
+                # is kept and the new annotation coexists under a different key.
             n_matches += 1
             pinned = bool(item.get("pinned"))
             completed = issue.get("state_reason") == "COMPLETED"
