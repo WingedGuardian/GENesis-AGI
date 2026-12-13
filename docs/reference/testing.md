@@ -115,9 +115,11 @@ parametrized cases make the collected item count higher still). The suite runs
 without external service dependencies -- Qdrant, Ollama, and LLM APIs are
 mocked in unit tests.
 
-**Runtime.** CI's `test` job runs the suite on four pytest-xdist workers
-(`-n 4 --dist=loadfile --max-worker-restart=0`; xdist is pinned in
-`.github/test-tools/requirements.txt`). MEASURED 2026-11-05 over 6 runs: the
+**Runtime.** CI runs the suite as four `test-shard (n)` jobs, each on four
+pytest-xdist workers (`-n 4 --dist=loadfile --max-worker-restart=0`; xdist is
+pinned in `.github/test-tools/requirements.txt`). The single job had grown to
+51-79 min (12 green main runs, 2026-12-12/13); see "Shards" below. Before the
+split, MEASURED 2026-11-05 over 6 runs: the
 `Run tests` step's median was 33.35 min, against 117.0 serial, with the same
 test ids (62,766), and a 7.8 GB memory peak. A local `-n` run is unsupported:
 that peak is too much for a shared box, and the full-suite guard refuses it.
@@ -139,7 +141,7 @@ Two ceilings bound the suite, and they are different things:
   (`install_runtime_extras`; a code-only deploy warns when it is missing).
   Without it a run starts with a warning saying so, because a hung test then
   holds the box-wide test lock until it is killed by hand.
-- `timeout-minutes: 180` on CI's `test` job bounds the whole job, for a hang
+- `timeout-minutes: 180` on each CI `test-shard` job bounds the whole job, for a hang
   the per-test timeout cannot catch. It must stay above (max job + one
   per-test kill), or it would pre-empt the per-test limit and make it dead
   code. The serial job had reached 82-146 min by 2026-11-05; on four workers
@@ -148,6 +150,55 @@ Two ceilings bound the suite, and they are different things:
 The per-test cost of individual tests had never been measured; CI now prints
 `--durations=25` so the slowest are visible in every run's log. Read them
 before changing either ceiling.
+
+**Shards (#5030).** Three jobs replace the single one, and the required check
+keeps its name, `test`:
+
+- `test-plan` lists the test files from the tree (`git ls-files`, pytest's
+  default `python_files`, the shards' own `--ignore` flags) and assigns each to
+  one of four shards, longest first, by its summed junit time in the newest
+  successful main push run that still has a `junit-test-report`
+  (`scripts/ci/shard_plan.py plan`). The durations only steer balance. With
+  none (no report, or GitHub's API failing) each file goes to its sha256 shard,
+  with a warning. It uploads `shard-plan-<attempt>`, and its sha256 travels in
+  the job's outputs.
+- `test-shard (1..4)` each download that plan, verify its sha256, and run the
+  usual command with `--test-shard=K/4` (`tests/_shard_select.py`: keep the
+  plan's files for shard K, write a manifest per worker). Inside a shard xdist
+  orders the files itself (most tests first). The workflow's read-only token
+  never reaches a test step: no `permissions`, no `GH_TOKEN`, and a checkout
+  that persists no credentials.
+  Each uploads ONE artifact, `test-shard-<n>-<attempt>`: its `junit.xml`,
+  `rerun-ledger.json`, the manifests and `shard-outcome.json`. Its own step
+  summary names its failures and retries.
+- `test` binds each shard to its latest attempt (one jobs API call), merges the
+  four reports and ledgers into the `junit-test-report` and
+  `rerun-ledger-<attempt>` that `skip-floor`, `flaky-report` and later runs
+  read, and uploads both before judging. It then refuses unless every file a
+  shard ran is the plan's for that shard, no test reached an outcome in two
+  shards, and each shard's ledger accounts for exactly the tests it collected
+  (`missing == 0`). Shards that collect different totals (an optional
+  dependency, a different runner image) are printed side by side as a
+  diagnostic, never refused, and also raised as a warning on the run page. The
+  same table shows each shard's collection time (its slowest worker): every
+  shard still collects the whole suite before selecting its files, a fixed
+  cost to watch. The live-writes census stays per shard,
+  report only. `test` is red when the planner or any shard is red or missing.
+
+Re-running: "Re-run failed jobs" re-runs the red shards (and `test`) against the
+SAME plan, because the planner's outputs persist into the re-run. After 14 days
+the plan and the shard artifacts have expired: `test` and the shards then say
+so, and only "Re-run all jobs" recovers. A partial re-run makes `flaky-report`
+comment again on open `flaky` issues for the shards that were not re-run; that
+is noise, not a missed flake.
+
+API budget: the planner makes about 3 REST calls (a list of runs, an artifact
+listing and the report download, plus one listing per candidate run without a
+report; a failed download is tried up to twice more). `test` makes 1, the jobs
+list, tried up to twice more if it fails, plus two per shard artifact the
+download missed (a listing and the zip, the zip tried up to twice more).
+Shards download through the runtime token. The planner's start and end and `test`'s end print `gh api rate_limit`
+into their step summaries.
 
 **Skip floor (#5025).** A test that starts skipping does not turn the run red,
 so the required `skip-floor` job, which runs after `test`, compares the ids
@@ -216,7 +267,7 @@ pytest-rerunfailures, pinned beside xdist). The forced count outranks any
 `@pytest.mark.flaky(reruns=N)` marker, so no test can buy a second retry. A test
 that fails and then passes does not fail the run, but it is never silent:
 
-- A change's own test files get no retry at all. The `test` job's "List the
+- A change's own test files get no retry at all. Each `test-shard` job's "List the
   change's test files" step lists every `.py` file the change touches (from
   the base `collected-floor` uses, failing closed where it does), and the run
   passes each to `--rerun-exclude-path`. A change's own flaky test fails its
@@ -229,8 +280,9 @@ that fails and then passes does not fail the run, but it is never silent:
   missing (seen once in 16 runs, cause not established); this check keeps such
   a run red.
 - The "Account for retried tests" step lists every retried test, and every
-  test with no outcome, in the run summary. Test execution, accounting and
-  artifact upload use `runtime/rerun-ledger.json` from successful storage
+  test with no outcome, in each shard's summary and again, merged, in `test`'s.
+  In a shard, test execution, accounting and packing use
+  `runtime/rerun-ledger.json` from successful storage
   preparation, or `$RUNNER_TEMP/rerun-ledger.json` if preparation did not
   succeed or its ledger output is empty.
 - On a main push, the `flaky-report` job files each retried test as a `flaky`

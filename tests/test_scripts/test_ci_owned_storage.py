@@ -19,6 +19,7 @@ SELECT = re.compile(
 
 
 LEDGER_FALLBACK = "${{ runner.temp }}/rerun-ledger.json"
+SHARD_SELECTION = "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.shard_dir || 'shard-results' }}"
 LEDGER_SELECTION = (
     "${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger "
     "|| format('{0}/rerun-ledger.json', runner.temp) }}"
@@ -39,9 +40,12 @@ def _selection(value, outputs, outcome, runner_temp=None):
 
 
 def _consumers():
+    """The pytest step, the narrator, and the step that packs the shard's results
+    for its one upload (#5030): it reads the report and the ledger at the same
+    selected paths the pytest step wrote them to."""
     by_id, steps = _steps()
     return (by_id["tests"], *(next(step for step in steps if step.get("name") == name)
-            for name in ("Name the failures where truncation cannot reach", "Preserve the test report")))
+            for name in ("Name the failures where truncation cannot reach", "Record the shard outcome")))
 
 
 def _outputs(path):
@@ -66,8 +70,11 @@ def test_all_storage_paths_require_raw_success_and_share_every_consumer():
         assert step["env"]["GENESIS_JUNIT_REPORT"] == junit
         assert '"$GENESIS_JUNIT_REPORT"' in step["run"]
     assert tests["env"]["GENESIS_ACTIVE_TEST_FILE"] == summary["env"]["GENESIS_ACTIVE_TEST_FILE"] == active
-    assert artifact["with"]["path"] == junit
-    by_id, _ = _steps()
+    assert artifact["env"]["GENESIS_JUNIT_REPORT"] == junit
+    assert tests["env"]["SHARD_DIR"] == artifact["env"]["SHARD_DIR"] == SHARD_SELECTION
+    by_id, steps = _steps()
+    upload = next(step for step in steps if step.get("name") == "Preserve the shard results")
+    assert upload["with"]["path"] == SHARD_SELECTION.removesuffix(" }}") + " }}/"
     assert by_id["census_upload"]["with"]["path"] == "${{ steps.census_prepare.outputs.directory }}/"
 
 
@@ -83,6 +90,7 @@ def test_prepared_storage_paths_are_siblings_and_audit_upload_excludes_runtime(t
     assert Path(outputs["active_file"]).parent == runtime
     assert Path(outputs["hypothesis_directory"]).parent == runtime
     assert Path(outputs["rerun_ledger"]) == runtime / "rerun-ledger.json"
+    assert Path(outputs["shard_dir"]) == runtime / "shard"
     assert audit.is_dir() and runtime.is_dir() and list(audit.iterdir()) == list(runtime.iterdir()) == []
 
 
@@ -90,13 +98,15 @@ def test_prepared_storage_paths_are_siblings_and_audit_upload_excludes_runtime(t
 @pytest.mark.parametrize("value", ["", "/owned complete/path", "/truncated"])
 def test_failed_or_partial_storage_handoff_uses_consistent_fallbacks(tmp_path, outcome, value):
     tests, summary, artifact = _consumers()
-    outputs = {key: value for key in ("hypothesis_directory", "junit_report", "active_file", "rerun_ledger")}
+    outputs = {key: value for key in ("hypothesis_directory", "junit_report", "active_file", "rerun_ledger", "shard_dir")}
     expected = value if outcome == "success" and value else "junit.xml"
     for step in (tests, summary):
         expression = step["env"].get("GENESIS_JUNIT_REPORT", "junit.xml")
         assert SELECT.fullmatch(expression), "the real workflow must guard failed, nonempty outputs"
         assert _selection(expression, outputs, outcome) == expected
-    assert _selection(artifact["with"]["path"], outputs, outcome) == expected
+    assert _selection(artifact["env"]["GENESIS_JUNIT_REPORT"], outputs, outcome) == expected
+    for step in (tests, artifact):
+        assert _selection(step["env"]["SHARD_DIR"], outputs, outcome) == (value if outcome == "success" and value else "shard-results")
     for step in (tests, summary):
         assert _selection(step["env"]["GENESIS_ACTIVE_TEST_FILE"], outputs, outcome) == (value if outcome == "success" and value else "active-test.txt")
     assert _selection(tests["env"]["HYPOTHESIS_STORAGE_DIRECTORY"], outputs, outcome) == (value if outcome == "success" and value else "")
@@ -220,8 +230,8 @@ def test_real_pytest_storage_and_diagnostic_consumers(tmp_path, workers, result)
     assert ledger["rerun_failed"] == (["test_owned.py::test_owned_result"] if result == "failure" else [])
     _, steps = _steps()
     retry_summary = next(step for step in steps if step.get("name") == "Account for retried tests")
-    retry_upload = next(step for step in steps if step.get("name") == "Preserve the retry ledger")
-    uploaded_path = _selection(retry_upload["with"]["path"], outputs, "success", env["RUNNER_TEMP"])
+    retry_upload = next(step for step in steps if step.get("name") == "Record the shard outcome")
+    uploaded_path = _selection(retry_upload["env"]["GENESIS_RERUN_LEDGER"], outputs, "success", env["RUNNER_TEMP"])
     assert Path(uploaded_path) == retry_ledger
     summary_file = tmp_path / "retry-summary"
     accounting = _run_consumer(retry_summary, outputs, env, summary_file)
@@ -233,7 +243,7 @@ def test_real_pytest_storage_and_diagnostic_consumers(tmp_path, workers, result)
     assert summary.returncode == 0, summary.stderr
     assert ("test_owned_result" in summary_file.read_text()) == (result == "failure"), summary_file.read_text()
     assert ("owned expected failure" in summary_file.read_text()) == (result == "failure"), summary_file.read_text()
-    assert _selection(artifact["with"]["path"], outputs, "success") == outputs["junit_report"]
+    assert _selection(artifact["env"]["GENESIS_JUNIT_REPORT"], outputs, "success") == outputs["junit_report"]
 
 
 def test_real_crash_keeps_relocated_marker_for_missing_report_summary(tmp_path):
@@ -254,8 +264,8 @@ def test_failed_preparation_keeps_the_real_retry_accounting_path(tmp_path):
     assert not Path(outputs["rerun_ledger"]).exists(), "failed prep must not select its output"
     _, steps = _steps()
     account = next(step for step in steps if step.get("name") == "Account for retried tests")
-    upload = next(step for step in steps if step.get("name") == "Preserve the retry ledger")
-    assert _selection(upload["with"]["path"], outputs, "failure", env["RUNNER_TEMP"]) == str(ledger)
+    upload = next(step for step in steps if step.get("name") == "Record the shard outcome")
+    assert _selection(upload["env"]["GENESIS_RERUN_LEDGER"], outputs, "failure", env["RUNNER_TEMP"]) == str(ledger)
     summary_file = tmp_path / "retry-summary"
     run = _run_consumer(account, outputs, env, summary_file, outcome="failure")
     assert run.returncode == 0, run.stdout + run.stderr
@@ -295,7 +305,7 @@ exec(compile(sys.argv[1], "<actual CI preparation>", "exec"))
     tests, summary, artifact = _consumers()
     for step in (tests, summary):
         assert _selection(step["env"]["GENESIS_JUNIT_REPORT"], outputs, "failure") == "junit.xml"
-    assert _selection(artifact["with"]["path"], outputs, "failure") == "junit.xml"
+    assert _selection(artifact["env"]["GENESIS_JUNIT_REPORT"], outputs, "failure") == "junit.xml"
     for step in (tests, summary):
         assert _selection(step["env"]["GENESIS_ACTIVE_TEST_FILE"], outputs, "failure") == "active-test.txt"
     assert _selection(tests["env"]["HYPOTHESIS_STORAGE_DIRECTORY"], outputs, "failure") == ""

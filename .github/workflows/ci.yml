@@ -141,7 +141,7 @@ jobs:
         # Blocking, unlike the audit above: no continue-on-error. This is the only
         # job that installs [browser], so it is the only one where
         # test_installed_scrapling_fetches_real_http runs instead of skipping (the
-        # test job installs [test,transcript-analytics]). --ceiling 0 fails the
+        # test-shard jobs install [test,transcript-analytics]). --ceiling 0 fails the
         # step if any of the five cases skips, and --min-collected 5 if fewer are
         # collected, so a selection that matches nothing cannot pass.
         #
@@ -405,7 +405,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        # MUST mirror the `test` job, pin file included: the root
+        # MUST mirror the `test-shard` jobs, pin file included: the root
         # tests/conftest.py imports aiosqlite, so a minimal install fails
         # collection and every case ABORTS, and an unpinned pytest could change
         # the summary grammar the harness parses.
@@ -595,14 +595,81 @@ jobs:
           base="$(git merge-base origin/main HEAD 2>/dev/null || true)"
           python scripts/check_cc_pin_receipts.py --advisory --base-sha "$base"
 
-  test:
+  # #5030: the suite runs as four by-file shards. This job decides which test
+  # files each shard runs (scripts/ci/shard_plan.py plan), once per run: every
+  # shard, re-runs included, plans from the one file it uploads, whose sha256
+  # travels in its outputs. Its token never reaches a job that runs test code.
+  test-plan:
     runs-on: ubuntu-latest
-    # skip-floor reads both: when the tests ran, a missing report is a wiring
-    # break, and the artifact id names THIS attempt's report (a rerun adds a
-    # second artifact of the same name).
+    # Bounds a hung gh call (each is capped at 60 s, skip_floor._GH_TIMEOUT_S, and
+    # a report download is tried 3 times); the job takes about 0.5-1 min.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      tests_outcome: ${{ steps.tests.outcome }}
-      report_artifact: ${{ steps.report.outputs.artifact-id }}
+      # Bound to THIS job's attempt. Outputs persist into a partial re-run, so a
+      # re-run shard downloads the plan the planner that actually ran published.
+      plan_artifact: ${{ steps.name.outputs.artifact }}
+      plan_sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Name the plan
+        id: name
+        run: echo "artifact=shard-plan-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      # Measurement only (#5030): REST calls this run adds, read on the PR.
+      - name: API budget, start
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "API budget at the planner's start: $(gh api rate_limit --jq '.resources.core')" | tee -a "$GITHUB_STEP_SUMMARY"
+      # An API problem never fails this step: with no durations every file goes
+      # to its sha256 shard, with a warning (balance only). The selection flags
+      # are the shards' own, so ignored files are never planned.
+      - name: Plan the shards
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/shard_plan.py plan --repo "$REPO" --count 4 --out "$RUNNER_TEMP/shard-plan.json" \
+            --ignore-glob='**/test_*az*.py' \
+            --ignore-glob='**/test_*shim*.py' \
+            --ignore=tests/test_ui/
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/shard-plan.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # No continue-on-error: a planner that cannot publish is red, and no shard
+      # ever plans from nothing.
+      - name: Preserve the plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ runner.temp }}/shard-plan.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: API budget, end
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "API budget at the planner's end: $(gh api rate_limit --jq '.resources.core')" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # One of four by-file shards of the suite (#5030). The required check is the
+  # `test` job below, which merges the shards' results and is red when any shard
+  # is red or missing. The workflow's read-only token (contents: read) never
+  # reaches a test step: no permissions block, no GH_TOKEN in any step, and a
+  # checkout that persists no credentials (the history it needs is read locally).
+  test-shard:
+    name: test-shard (${{ matrix.shard }})
+    needs: test-plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     # CI is blocking — local full-suite runs are banned. See procedure
     # test_verification and CLAUDE.md "Targeted tests during development."
     #
@@ -625,6 +692,7 @@ jobs:
     # since then the suite runs on four workers (see the pytest step), and the
     # measured step took 31-48 min, so this limit has room again.
     # Revisit as the suite grows — the --durations output below is the data.
+    # Since #5030 this bounds one shard, about a quarter of that suite.
     timeout-minutes: 180
     # fetch-depth: 0 because measurement tests derive a rate from this
     # repository's own commit history and SKIP on a shallow clone rather than
@@ -636,6 +704,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -664,7 +733,7 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as destination:
               destination.write(f"GENESIS_LIVE_WRITES_REPORT={directory}/rows.tsv\nGENESIS_LIVE_WRITES_RUN_ID={run_id}\n")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as destination:
-              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\nrerun_ledger={runtime}/rerun-ledger.json\n")
+              destination.write(f"directory={directory}\nhypothesis_directory={runtime}/hypothesis\njunit_report={runtime}/junit.xml\nactive_file={runtime}/active-test.txt\nrerun_ledger={runtime}/rerun-ledger.json\nshard_dir={runtime}/shard\n")
           PY
       # #5024: the change's own test files get no retry. This lists the .py files
       # the change touches, from the base collected-floor uses (merge parent 1 on
@@ -716,6 +785,26 @@ jobs:
           done < "$out.raw"
           echo "retry exclusion: $(tr -cd '\0' < "$out" | wc -c) changed .py file(s) since $base"
           echo "list=$out" >> "$GITHUB_OUTPUT"
+      # #5030. Download-artifact reads this run's artifact with the run's own
+      # runtime token, so the job needs no actions: read. A missing, expired or
+      # different plan stops the shard here, before any test runs.
+      - name: Fetch the plan
+        id: plan_fetch
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.test-plan.outputs.plan_artifact }}
+          path: ${{ runner.temp }}/plan
+      - name: Verify the plan
+        env:
+          PLAN_ARTIFACT: ${{ needs.test-plan.outputs.plan_artifact }}
+          PLAN_SHA256: ${{ needs.test-plan.outputs.plan_sha256 }}
+        run: |
+          plan="$RUNNER_TEMP/plan/shard-plan.json"
+          if [[ ! -f "$plan" || -z "$PLAN_SHA256" || "$(sha256sum "$plan" | cut -d' ' -f1)" != "$PLAN_SHA256" ]]; then
+            echo "::error::the planner's artifact '$PLAN_ARTIFACT' is missing, expired or not the one it published; re-run all jobs"
+            exit 1
+          fi
       - name: Run tests
         # The narrator below fires on THIS step's failure, not on the job's.
         id: tests
@@ -778,6 +867,13 @@ jobs:
           # run when a collected test reached no outcome. --rerun-exclude-path gives every .py file the change touches
           # no retry at all (listed by the step above): a change's own flaky
           # test fails its own run.
+          #
+          # --test-shard* (tests/_shard_select.py, #5030): keep only the files
+          # the plan gives this shard, and write a manifest per worker for the
+          # `test` job's completeness check. Options, not environment, so a
+          # nested pytest a test launches cannot inherit them. No reorder:
+          # xdist's loadfile scheduler already runs the files with the most
+          # tests first.
           excludes=()
           while IFS= read -r -d '' path; do
             excludes+=("--rerun-exclude-path=$path")
@@ -788,8 +884,13 @@ jobs:
             --ignore-glob='**/test_*shim*.py' \
             --ignore=tests/test_ui/ \
             --junit-xml="$GENESIS_JUNIT_REPORT" \
+            --test-shard="$SHARD_INDEX/4" \
+            --test-shard-plan="$RUNNER_TEMP/plan/shard-plan.json" \
+            --test-shard-manifest="$SHARD_DIR" \
             "${excludes[@]}"
         env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_DIR: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.shard_dir || 'shard-results' }}
           GENESIS_TESTING: "1"
           # Select before collection, when Hypothesis first binds its cache.
           # Failed preparation can expose partial outputs: only raw success
@@ -823,7 +924,8 @@ jobs:
               (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
-          name: live-writes-census-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.census_readback.outcome }}
+          # The shard index keeps the four legs of one attempt from colliding.
+          name: live-writes-census-${{ github.run_id }}-${{ github.run_attempt }}-shard${{ matrix.shard }}-${{ steps.census_readback.outcome }}
           # Audit evidence only; runtime caches stay in the sibling directory.
           path: ${{ steps.census_prepare.outputs.directory }}/
           if-no-files-found: ignore
@@ -862,24 +964,7 @@ jobs:
         env:
           GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
           GENESIS_ACTIVE_TEST_FILE: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.active_file || 'active-test.txt' }}
-      # The junit report holds every traceback in full and was previously
-      # DISCARDED with the runner — the skip guard parsed it, then it died
-      # with the VM while the truncated log held ~44% of the run. The
-      # skip-floor job now reads this artifact. !cancelled(), not always():
-      # would also fire on a re-push cancellation and archive a half-written
-      # report as though it described a finished run.
-      - name: Preserve the test report
-        id: report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: junit-test-report
-          path: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
-          # pytest can die before writing any report (collection crash); the
-          # failure-summary step already names that case in the summary, so a
-          # missing file here is information, not an upload error.
-          if-no-files-found: ignore
-          retention-days: 14
+          GENESIS_REPORT_ARTIFACT_HINT: test-shard-${{ matrix.shard }}-${{ github.run_attempt }}
       # #5024. Lists every test that passed only on its retry (from the ledger
       # tests/_rerun_ledger.py writes) and fails the job when a collected test
       # reached no outcome. A change's own tests never get here: they are not
@@ -895,16 +980,188 @@ jobs:
           cat "$RUNNER_TEMP/rerun-summary.md" >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/rerun-summary.md"
           exit "$rc"
+      # #5030. The `test` job reads this shard's results from ONE artifact:
+      # junit.xml, rerun-ledger.json, the workers' manifests and this record of
+      # what ran. !cancelled(), so a shard whose setup failed still says so (its
+      # tests read "skipped"); a missing record is "incomplete", never success.
+      - name: Record the shard outcome
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          CENSUS_OUTCOME: ${{ steps.census_readback.outcome }}
+          SHARD_DIR: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.shard_dir || 'shard-results' }}
+          GENESIS_JUNIT_REPORT: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.junit_report || 'junit.xml' }}
+          GENESIS_RERUN_LEDGER: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
+        run: >-
+          python3 scripts/ci/shard_plan.py outcome --dir "$SHARD_DIR" --shard "$SHARD_INDEX"
+          --attempt "$GITHUB_RUN_ATTEMPT" --tests "$TESTS_OUTCOME" --census "$CENSUS_OUTCOME"
+          --junit "$GENESIS_JUNIT_REPORT" --ledger "$GENESIS_RERUN_LEDGER"
+      # The junit report holds every traceback in full, which the truncated log
+      # does not. !cancelled(), not always(): a re-push cancellation must not
+      # archive a half-written report as though it described a finished run.
+      # The attempt is in the name, so the `test` job reads each shard's latest
+      # attempt and never a leftover. The names junit-test-report and
+      # rerun-ledger-<attempt> belong to the `test` job's merged results alone.
+      - name: Preserve the shard results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-shard-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.shard_dir || 'shard-results' }}/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The required check (#5030): the planner and all four shards, merged. Its
+  # outputs keep the old job's keys, so skip-floor and flaky-report are unchanged.
+  # !cancelled(): it runs, and is red, when the planner failed and every shard was
+  # skipped; on a cancelled run it concludes cancelled, never skipped (MEASURED on
+  # 2 of 2 cancelled runs), so it never stands in for a passing check. Each step
+  # that judges continues on error; the last step fails the job and names every
+  # unmet condition. It runs no test code, so it may hold actions: read.
+  test:
+    needs: [test-plan, test-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    # Bounds a hung gh call or download (each gh call is capped at 60 s); the job
+    # itself takes about a minute.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    # skip-floor reads both: when the tests ran, a missing report is a wiring
+    # break, and the artifact id names THIS attempt's report (a rerun adds a
+    # second artifact of the same name).
+    outputs:
+      tests_outcome: ${{ steps.gather.outputs.tests_outcome }}
+      report_artifact: ${{ steps.report.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Download the plan
+        id: plan_fetch
+        if: ${{ needs.test-plan.outputs.plan_artifact != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.test-plan.outputs.plan_artifact }}
+          path: ${{ runner.temp }}/plan
+      - name: Verify the plan
+        id: plan
+        continue-on-error: true
+        env:
+          PLAN_SHA256: ${{ needs.test-plan.outputs.plan_sha256 }}
+        run: |
+          plan="$RUNNER_TEMP/plan/shard-plan.json"
+          if [[ ! -f "$plan" || -z "$PLAN_SHA256" || "$(sha256sum "$plan" | cut -d' ' -f1)" != "$PLAN_SHA256" ]]; then
+            echo "::error::the planner's artifact is missing, expired or not the one it published; re-run all jobs"
+            exit 1
+          fi
+      # The runtime token, not the REST budget. Every attempt's shard artifacts
+      # may land here; gather picks each shard's latest by the jobs API, and
+      # fetches through the API any it does not find here.
+      - name: Download the shard results
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: test-shard-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/shards
+      - name: Gather
+        id: gather
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 scripts/ci/shard_plan.py gather --repo "$REPO" --run-id "$RUN_ID" --count 4
+          --dir "$RUNNER_TEMP/shards" --selection "$RUNNER_TEMP/selection.json"
+      - name: Merge the reports
+        id: merge
+        if: ${{ !cancelled() && steps.gather.outputs.mergeable == 'true' }}
+        run: >-
+          python3 scripts/ci/shard_plan.py merge --selection "$RUNNER_TEMP/selection.json"
+          --junit-out "$RUNNER_TEMP/merged/junit.xml" --ledger-out "$RUNNER_TEMP/merged/rerun-ledger.json"
+      # Uploaded BEFORE judging, with no continue-on-error, so a green `test`
+      # guarantees both readers' artifacts exist on this attempt.
+      - name: Preserve the test report
+        id: report
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-report
+          path: ${{ runner.temp }}/merged/junit.xml
+          if-no-files-found: error
+          retention-days: 14
       - name: Preserve the retry ledger
-        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        id: ledger_upload
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           # The attempt is in the name so flaky-report reads this attempt's
           # ledger, never an earlier attempt's.
           name: rerun-ledger-${{ github.run_attempt }}
-          path: ${{ steps.census_prepare.outcome == 'success' && steps.census_prepare.outputs.rerun_ledger || format('{0}/rerun-ledger.json', runner.temp) }}
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/merged/rerun-ledger.json
+          if-no-files-found: error
           retention-days: 14
+      - name: Check every test ran in exactly one shard
+        id: check
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && steps.plan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          PLAN_SHA256: ${{ needs.test-plan.outputs.plan_sha256 }}
+        run: |
+          rc=0
+          python3 scripts/ci/shard_plan.py check --plan "$RUNNER_TEMP/plan/shard-plan.json" \
+            --plan-sha256 "$PLAN_SHA256" --selection "$RUNNER_TEMP/selection.json" > "$RUNNER_TEMP/check.md" || rc=$?
+          cat "$RUNNER_TEMP/check.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/check.md"
+          exit "$rc"
+      - name: Account for retried tests
+        id: account
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          rc=0
+          python scripts/ci/flaky_reruns.py "$RUNNER_TEMP/merged/rerun-ledger.json" > "$RUNNER_TEMP/rerun-summary.md" || rc=$?
+          cat "$RUNNER_TEMP/rerun-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/rerun-summary.md"
+          exit "$rc"
+      # Report only: the live-writes census stays per shard and is never merged.
+      - name: Census per shard
+        if: ${{ !cancelled() && steps.gather.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 scripts/ci/shard_plan.py census --selection "$RUNNER_TEMP/selection.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Name the failures across the shards
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && steps.gather.outputs.tests_outcome == 'failure' }}
+        continue-on-error: true
+        run: python scripts/ci/failure_summary.py "$RUNNER_TEMP/merged/junit.xml" >> "$GITHUB_STEP_SUMMARY"
+      - name: API budget, end
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "API budget at the aggregate's end: $(gh api rate_limit --jq '.resources.core')" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Judge
+        if: ${{ !cancelled() }}
+        env:
+          PLAN_RESULT: ${{ needs.test-plan.result }}
+          SHARDS_RESULT: ${{ needs.test-shard.result }}
+          GATHER: ${{ steps.gather.outcome }}
+          MERGE: ${{ steps.merge.outcome }}
+          REPORT: ${{ steps.report.outcome }}
+          LEDGER: ${{ steps.ledger_upload.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+          ACCOUNT: ${{ steps.account.outcome }}
+        run: >-
+          python3 scripts/ci/shard_plan.py judge --selection "$RUNNER_TEMP/selection.json"
+          --plan "$PLAN_RESULT" --shards "$SHARDS_RESULT" --gather "$GATHER" --merge "$MERGE"
+          --report "$REPORT" --ledger "$LEDGER" --check "$CHECK" --account "$ACCOUNT"
 
   skip-floor:
     # A test that stops running is invisible: it makes the suite SMALLER, not
@@ -1132,8 +1389,8 @@ jobs:
   # a `flaky` issue, or comments on the open one (scripts/ci/file_flaky_issues.py
   # owns the dedup and the id grammar). Main pushes only: a pull request's run is
   # not durable, and fork PRs cannot write issues. A dispatch runs it as a dry
-  # run unless flaky_dry_run is unchecked. Its own job, so the `test` job, which
-  # runs the test code, never holds a write token, and continue-on-error so a
+  # run unless flaky_dry_run is unchecked. Its own job, so the `test-shard` jobs,
+  # which run the test code, never hold a write token, and continue-on-error so a
   # filing failure never turns main red. The FLAKY_AUTOFILE repository variable
   # set to `off` switches it off without a code change.
   flaky-report:
@@ -1202,7 +1459,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        # The test job's extras: a module that imports an optional extra at
+        # The test-shard jobs' extras: a module that imports an optional extra at
         # collection time is a collection error without it, and a new one on
         # the PR tree fails this job. The base's fresh venv below installs the
         # same list; tests/test_scripts/test_collected_floor.py keeps the three
@@ -1265,7 +1522,7 @@ jobs:
           git diff -z --no-renames --name-only "$BASE" "$HEAD_SHA" > "$out/changed.txt"
           collect() {
             local rc=0
-            # The test job's three selection flags; tests/test_scripts/
+            # The test-shard jobs' three selection flags; tests/test_scripts/
             # test_collected_floor.py fails if the two lists drift apart.
             COLLECTED_FLOOR_OUT="$out/$1.json" PYTHONPATH="$RUNNER_TEMP" \
               "$2" -m pytest --collect-only -q -p collect_ids_plugin --continue-on-collection-errors \
