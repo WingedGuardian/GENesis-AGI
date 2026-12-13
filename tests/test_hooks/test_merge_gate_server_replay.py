@@ -446,6 +446,7 @@ def _codex_thread(bodies: list[str]) -> dict:
                 "pullRequest": {
                     "comments": {"totalCount": len(nodes), "nodes": nodes},
                     "timelineItems": {"filteredCount": 0, "nodes": []},
+                    "baseChanges": {"filteredCount": 0, "nodes": []},
                 }
             }
         }

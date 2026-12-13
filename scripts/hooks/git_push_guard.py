@@ -8245,14 +8245,21 @@ def _codex_clean_signal_at_head(
       findings as a review object, but MEASURED on 2 of 339 PRs it posted them as a
       `💡` issue comment with no review object while the summary read Completed;
     - no non-Codex edit or deleted edit revision exists on any Codex comment;
-    - the PR's history beneath the signal has not moved: no head force-push,
-      head-branch deletion or restore, or base change. A base change stays a veto
-      because the signal names the head, not the base Codex reviewed against;
-      retargeting changes the effective diff without moving the head. A base
-      force-push stays retired: merging requires the default base
-      (``_check_base_is_default``), whose ruleset forbids force-push and deletion,
-      so a force-pushed non-default base can reach a merge only through a base
-      change, which vetoes. MEASURED 2026-10-01: all 541 commits dropped by 191
+    - the PR's head history beneath the signal has not moved: no head force-push,
+      or head-branch deletion or restore (a permanent veto);
+    - after a base change, only a clean COMMENT that answers a ``@codex review``
+      made at or after the newest base change plus ``_CODEX_BASE_CHANGE_COOLDOWN``
+      counts (owner ruling 2026-12-13). The signal names the head, not the base
+      Codex reviewed against, and retargeting changes the effective diff without
+      moving the head; but every review that could describe the old base started at
+      or before the change and, on the measured bound (none of 164 took over 15
+      min; a slower one is the residual), has posted by the cool-down's end, so a
+      clean comment answering a later request describes the current base. The summary row never
+      counts after a base change (Codex edits it in place). A base force-push stays
+      retired: merging requires the default base (``_check_base_is_default``),
+      whose ruleset forbids force-push and deletion, so a force-pushed non-default
+      base can reach a merge only through a base change, which this rule covers.
+      MEASURED 2026-10-01: all 541 commits dropped by 191
       force-pushes (PR #65 to #2309) still resolve repo-wide by 7-hex id; the
       oldest is from 2026-04-17. Dropped head commits are therefore not the
       binding risk. A deleted comment leaves no trace in the API.
@@ -8278,11 +8285,14 @@ def _codex_clean_signal_at_head(
         note["reason"] = "Codex's comments on this PR could not be read in full"
         return None
     codex = primary.removesuffix("[bot]")  # GraphQL names an App by its slug
-    candidates: list[tuple[str, str]] = []
+    candidates: list[tuple[str, str, _dt.datetime | None]] = []
+    requests: list[_dt.datetime | None] = []
     findings = False
     foreign: tuple[str, str] | None = None
     for c in evidence["comments"]:
         if c["login"] != codex or c["type"] != "Bot":
+            if _CODEX_REQUEST_RE.match(c["body"]):
+                requests.append(c["created"])
             continue
         body = c["body"]
         summary = _CODEX_SUMMARY_MARKER in body
@@ -8299,10 +8309,10 @@ def _codex_clean_signal_at_head(
         if _CODEX_CLEAN_COMMENT_RE.search(body):
             m = _CODEX_REVIEWED_COMMIT_RE.search(body)
             if m:
-                candidates.append(("comment", m.group(1).lower()))
+                candidates.append(("comment", m.group(1).lower(), c["created"]))
         if summary:
             for m in _CODEX_SUMMARY_ROW_RE.finditer(body):
-                candidates.append(("summary", m.group(2).lower()))
+                candidates.append(("summary", m.group(2).lower(), None))
     if foreign:
         kind, desc = foreign
         note["signal"] = f"{kind} by Codex"
@@ -8313,7 +8323,7 @@ def _codex_clean_signal_at_head(
         return None
     if not candidates:
         return None  # nothing clean was said; there is nothing to explain
-    kind, short = candidates[-1]
+    kind, short, _ = candidates[-1]
     note["signal"] = f"{kind} naming commit {short}"
     if findings:
         note["reason"] = "a Codex findings comment sits on this PR, and no gate scores that channel yet"
@@ -8321,12 +8331,38 @@ def _codex_clean_signal_at_head(
         return None
     if evidence["history_moved"]:
         note["reason"] = (
-            "this PR's history moved (a head force-push, a head-branch deletion or "
-            "restore, or a base change), so a clean signal no longer binds to what "
-            "Codex reviewed"
+            "this PR's head history moved (a head force-push, or a head-branch "
+            "deletion or restore), so a clean signal no longer binds to what Codex "
+            "reviewed"
         )
         note["permanent"] = True
         return None
+    if evidence["base_changes"]:
+        # A base change moves the diff, not the head the signal names. Every review
+        # that could describe the old base started at or before the newest change,
+        # so on the measured bound (see the constant) it has posted by the
+        # cool-down's end: a clean COMMENT that answers a
+        # `@codex review` made after that point describes the current base. The
+        # summary row is excluded: Codex edits it in place, so its time proves
+        # nothing. Ties fail closed (strict order, one-second timestamps).
+        ready_at = max(evidence["base_changes"]) + _CODEX_BASE_CHANGE_COOLDOWN
+        asked = [r for r in requests if r is not None and r >= ready_at]
+        candidates = [
+            cand
+            for cand in candidates
+            if cand[0] == "comment"
+            and cand[2] is not None
+            and any(r < cand[2] for r in asked)
+        ]
+        if not candidates:
+            note["reason"] = (
+                "this PR's base changed, so Codex's clean word counts only when it "
+                "answers a '@codex review' requested at or after "
+                f"{ready_at.strftime('%Y-%m-%d %H:%M:%S UTC')} "
+                f"({int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)} minutes after "
+                "the newest base change, past the slowest Codex review measured)"
+            )
+            return None
     reviews = _codex_reviews(pr_num, repo=repo)
     if reviews is None:
         note["reason"] = "Codex's reviews on this PR could not be read"
@@ -8340,7 +8376,7 @@ def _codex_clean_signal_at_head(
         note["reason"] = "a Codex review object (dismissed or pending) sits at the head"
         return None
     looked_up: set[str] = set()
-    for kind, short in reversed(candidates):
+    for kind, short, _ in reversed(candidates):
         # A prefix of anything but the head cannot resolve to the head: no call needed.
         if not head.startswith(short) or short in looked_up:
             continue
@@ -8358,27 +8394,37 @@ def _codex_clean_signal_at_head(
 _CODEX_SIGNAL_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
     "name: $name) { pullRequest(number: $number) { comments(last: 100) { totalCount "
-    "nodes { body author { login __typename } editor { login } "
+    "nodes { createdAt body author { login __typename } editor { login } "
     "userContentEdits(first: 50) { totalCount nodes { editor { login } deletedAt } } } } "
     "timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, HEAD_REF_DELETED_EVENT, "
-    "HEAD_REF_RESTORED_EVENT, BASE_REF_CHANGED_EVENT], first: 1) { filteredCount "
-    "nodes { __typename } } } } }"
+    "HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount nodes { __typename } } "
+    "baseChanges: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 50) { "
+    "filteredCount nodes { ... on BaseRefChangedEvent { createdAt } } } } } }"
 )
+
+#: How long after a base change every Codex review started before it has posted.
+#: MEASURED 2026-12-13: `@codex review` to Codex's next comment or review on the
+#: 150 newest PRs, median 1.5 min, max 14.8 min, none over 15; open-triggered
+#: reviews finished (summary last updated before any request) on 14 of those,
+#: max 3.7 min. Twice the slowest seen.
+_CODEX_BASE_CHANGE_COOLDOWN = _dt.timedelta(minutes=30)
+_CODEX_REQUEST_RE = re.compile(r"\A\s*@codex\s+review\b", re.IGNORECASE)
 
 
 def _codex_signal_evidence(pr_num: str, repo: str | None = None) -> dict | None:
-    """``{"comments": [...], "history_moved": bool}`` for the clean-signal check, or
+    """``{"comments": [...], "history_moved": bool, "base_changes": [datetime]}`` for
+    the clean-signal check, or
     None when unreadable. ONE GraphQL read, because a comment's ``editor`` and
     ``userContentEdits`` exist only there (REST keeps the ORIGINAL author on an edited
     comment, so the author says nothing about the body). Edit-history completeness
     is required only for Codex Bot comments; unrelated comments' edit data is ignored.
-    History moved includes head force-push, head-branch delete/restore, and
-    ``BASE_REF_CHANGED_EVENT``. A base change stays a veto because a clean signal
-    names the head, not the base it was reviewed against; retargeting changes the
-    effective diff without moving the head. A base force-push is retired: merging
-    requires the default base (``_check_base_is_default``), whose ruleset forbids
-    force-push and deletion, so a force-pushed non-default base can reach a merge
-    only through a base change, which vetoes. Delete and restore stay because
+    History moved means head force-push or head-branch delete/restore. Base changes
+    are read apart, each with its time (``baseChanges``, every node, its count
+    reconciled), because the clean-signal check times a request against the newest
+    one; each comment carries its ``createdAt``. A base force-push is retired:
+    merging requires the default base (``_check_base_is_default``), whose ruleset
+    forbids force-push and deletion, so a force-pushed non-default base can reach
+    a merge only through a base change. Delete and restore stay because
     recreating the head branch can replace history without a force-push event.
     MEASURED 2026-10-01: 541 of 541 commits dropped by 191 force-pushes (PR #65 to
     #2309) still resolve repo-wide by 7-hex id; the oldest is from 2026-04-17, so
@@ -8469,6 +8515,7 @@ def _codex_signal_evidence(pr_num: str, repo: str | None = None) -> dict | None:
                     "editor": editor.get("login"),
                     "body": node.get("body") or "",
                     "foreign_edit": foreign_edit,
+                    "created": _github_time(node.get("createdAt")),
                 }
             )
         timeline = pr["timelineItems"]
@@ -8477,9 +8524,34 @@ def _codex_signal_evidence(pr_num: str, repo: str | None = None) -> dict | None:
             return None
         if (count > 0) != bool(nodes):
             return None  # the two readings disagree: trust neither
+        # Every base change, each with its time: the newest one decides when a
+        # clean signal may count again. A count past the page, or a time that
+        # does not parse, is unreadable (fail closed).
+        based = pr["baseChanges"]
+        base_count, base_nodes = based["filteredCount"], based["nodes"]
+        if (
+            type(base_count) is not int
+            or not isinstance(base_nodes, list)
+            or base_count != len(base_nodes)
+        ):
+            return None
+        base_changes = [_github_time(n.get("createdAt")) for n in base_nodes]
+        if any(t is None for t in base_changes):
+            return None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None
-    return {"comments": rows, "history_moved": bool(nodes)}
+    return {"comments": rows, "history_moved": bool(nodes), "base_changes": base_changes}
+
+
+def _github_time(value: object) -> _dt.datetime | None:
+    """A GitHub ISO-8601 timestamp as an aware datetime, or None when it is not one."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None
 
 
 # ── Hook-surface merge teeth (2026-08-23, user decision) ─────────────────────
