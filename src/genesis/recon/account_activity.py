@@ -116,14 +116,9 @@ def _event_hash(repo: str, kind: str, node_id: str) -> str:
 def _actor_hash(login: str) -> str:
     return hashlib.sha256(f"actor:{login.lower()}".encode()).hexdigest()[:32]
 
-# Maintainer-authority associations (OWNER/MEMBER/COLLABORATOR). Reused from the
-# merge gate's single list so "maintainer replied" means the same thing everywhere.
-try:
-    from scripts.hooks.git_push_guard import _MAINTAINER_ASSOCIATIONS as _MAINTAINER_ASSOCIATIONS
-except Exception:  # pragma: no cover - import path only differs in stripped envs
-    _MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
-
-_MAINTAINER_ASSOCIATIONS = {str(a).upper() for a in _MAINTAINER_ASSOCIATIONS}
+# Maintainer-authority associations (OWNER/MEMBER/COLLABORATOR): the same
+# association authority the merge gate uses to say "maintainer replied".
+_MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 def _is_maintainer_assoc(assoc: object) -> bool:
@@ -151,6 +146,7 @@ def thread_reply_facts(
     contributor: str,
     owner: str = "",
     bot_logins: set[str] | None = None,
+    complete: bool = True,
 ) -> dict:
     """Summarize who replied on a thread since a contributor event.
 
@@ -159,6 +155,17 @@ def thread_reply_facts(
     author_association is OWNER/MEMBER/COLLABORATOR. Replies are rows with a
     readable time strictly after ``since``; the contributor's own later rows are
     counted separately from bot/other-human replies.
+
+    ``bot_logins`` is the caller's automation classification (denylist and
+    ``_is_automation`` verdicts): a login in it is a bot reply even with a
+    maintainer association and without a ``[bot]`` suffix.
+
+    ``complete=False`` (a surface failed to read) preserves uncertainty for
+    NEGATIVE conclusions: with no maintainer reply in the rows that did load,
+    the unread surface might hold one, so every fact is ``None`` rather than
+    ``maintainer_replied=False`` / bot-only — the same rule ``_window_actor``
+    applies to absence. A maintainer reply already in hand is positive
+    evidence and survives an incomplete read.
     """
     bots = {b.lower() for b in (bot_logins or set())}
     contributor_key = (contributor or "").lower()
@@ -200,6 +207,19 @@ def thread_reply_facts(
             bot_replies += 1
         else:
             non_maintainer_human_replies += 1
+
+    if not complete and maintainer_replies == 0:
+        # No maintainer reply was FOUND, but a surface that failed to read
+        # might contain one. Absence and bot-only are unproven: unknown.
+        return {
+            "maintainer_replied": None,
+            "last_maintainer_reply_at": None,
+            "maintainer_reply_count": None,
+            "only_bot_replies_since_event": None,
+            "bot_reply_count": None,
+            "non_maintainer_human_reply_count": None,
+            "reply_count_since_event": None,
+        }
 
     only_bots = total_replies > 0 and maintainer_replies == 0 and non_maintainer_human_replies == 0
     return {
@@ -433,7 +453,7 @@ class AccountActivityMonitor:
                     continue
                 if auto:
                     continue
-                did_ping = await self._record_event(ev, mode)
+                did_ping = await self._record_event(ev, mode, denylist)
                 new_events += 1
                 if did_ping:
                     pinged += 1
@@ -487,7 +507,7 @@ class AccountActivityMonitor:
                     steward_cfg.knob_int(cfg, "max_notifications_per_tick"),
                 )
                 for item in items:
-                    did = await self._record_notification(item, mode)
+                    did = await self._record_notification(item, mode, denylist)
                     new_events += 1
                     if did:
                         pinged += 1
@@ -691,7 +711,9 @@ class AccountActivityMonitor:
                 seeded += 1
         return seeded
 
-    async def _record_event(self, ev: ActivityEvent, mode: str) -> bool:
+    async def _record_event(
+        self, ev: ActivityEvent, mode: str, denylist: set[str] | None = None
+    ) -> bool:
         """Record an external-activity observation; ping iff first-contact + live.
 
         First-contact is collapsed to the ACTOR across both the seen-marker and
@@ -720,7 +742,9 @@ class AccountActivityMonitor:
         first_time = not (seen or pending)
 
         now = _now_z()
-        reply_facts = await self._reply_facts_for_event(ev)
+        reply_facts = await self._reply_facts_for_event(ev, denylist)
+        # The JSON observation content is what the digest session reads, so
+        # the engagement_status carried in reply_facts is digest-visible text.
         summary = json.dumps(
             {
                 "repo": ev.repo,
@@ -1036,6 +1060,11 @@ class AccountActivityMonitor:
                 "number": _issue_num(subject.get("url", "")),
                 "title": (subject.get("title") or "")[:120],
                 "url": _api_to_html_url(subject.get("url", "")),
+                # Carry the subject identity into every returned item so
+                # _reply_facts_for_notification can read the thread; without
+                # it that collector always took its missing-subject return.
+                "subject_url": c.get("subject_url") or subject.get("url", ""),
+                "subject_type": c.get("subject_type") or subject.get("type", ""),
             }
             if subject.get("type") == "Discussion":
                 # GraphQL-only actor — record for the digest, no ping (follow-up).
@@ -1274,7 +1303,9 @@ class AccountActivityMonitor:
         rows.append({**thread, _THREAD_ROW_FLAG: True})
         return rows, complete
 
-    async def _record_notification(self, item: dict, mode: str) -> bool:
+    async def _record_notification(
+        self, item: dict, mode: str, denylist: set[str] | None = None
+    ) -> bool:
         """Record a notification observation; ping immediately in ``live`` mode.
 
         Unlike :meth:`_record_event` this is NOT first-contact-gated — every
@@ -1288,7 +1319,9 @@ class AccountActivityMonitor:
         )
         if await observations.exists_by_hash(self._db, source=_SOURCE, content_hash=ev_hash):
             return False
-        reply_facts = await self._reply_facts_for_notification(item)
+        reply_facts = await self._reply_facts_for_notification(item, denylist)
+        # Same digest-visible carrier as _record_event: engagement_status in
+        # the observation content the 6h digest session summarizes.
         content = json.dumps(
             {
                 "repo": item["repo"],
@@ -1319,7 +1352,44 @@ class AccountActivityMonitor:
             return await self._ping_notification(item)
         return False
 
-    async def _reply_facts_for_event(self, ev: ActivityEvent) -> dict:
+    async def _reply_bot_logins(
+        self, rows: list[dict], denylist: set[str] | None = None
+    ) -> set[str]:
+        """Automation classification for every distinct login in ``rows``.
+
+        Seeds the configured denylist, then applies the same
+        :meth:`_is_automation` verdict used for event actors (``[bot]``
+        suffix, denylist, Bot/Organization account type) to each replier, so
+        a denylisted user-account bot with a maintainer association is
+        counted as a bot reply, not as maintainer engagement.
+        """
+        if denylist is None:
+            cfg = steward_cfg.load_config()
+            denylist = {d.lower() for d in steward_cfg.str_list(cfg, "automation_denylist")}
+        bots = {d.lower() for d in denylist}
+        seen: set[str] = set()
+        for row in rows:
+            login = _login(row)
+            if not login:
+                continue
+            key = login.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                if await self._is_automation(login, denylist):
+                    bots.add(key)
+            except Exception:
+                logger.debug(
+                    "github steward: automation classification failed for %s", login, exc_info=True
+                )
+                if key in bots or _is_bot_login(login):
+                    bots.add(key)
+        return bots
+
+    async def _reply_facts_for_event(
+        self, ev: ActivityEvent, denylist: set[str] | None = None
+    ) -> dict:
         """Read thread reply facts for the event's thread.
 
         Returns maintainer-reply/bot-reply facts so the digest can state them
@@ -1335,6 +1405,7 @@ class AccountActivityMonitor:
             "non_maintainer_human_reply_count": None,
             "reply_count_since_event": None,
             "engagement_status": "reply facts unavailable",
+            "reply_facts_complete": False,
         }
         if not ev.number or not ev.repo:
             return unknown
@@ -1346,13 +1417,13 @@ class AccountActivityMonitor:
             if not subject_url or not stype:
                 return unknown
             rows, complete = await self._thread_comments({"url": subject_url, "type": stype})
-            if not complete and not rows:
-                return unknown
             facts = thread_reply_facts(
                 rows,
                 since=ev.created_at or "",
                 contributor=ev.actor,
                 owner=owner,
+                bot_logins=await self._reply_bot_logins(rows, denylist),
+                complete=complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)
             facts["reply_facts_complete"] = complete
@@ -1378,7 +1449,9 @@ class AccountActivityMonitor:
             return "", ""
         return "", ""
 
-    async def _reply_facts_for_notification(self, item: dict) -> dict:
+    async def _reply_facts_for_notification(
+        self, item: dict, denylist: set[str] | None = None
+    ) -> dict:
         """Reply facts for a notification-thread event (best effort)."""
         unknown = {
             "maintainer_replied": None,
@@ -1389,6 +1462,7 @@ class AccountActivityMonitor:
             "non_maintainer_human_reply_count": None,
             "reply_count_since_event": None,
             "engagement_status": "reply facts unavailable",
+            "reply_facts_complete": False,
         }
         subject_url = item.get("subject_url")
         subject_type = item.get("subject_type")
@@ -1397,14 +1471,14 @@ class AccountActivityMonitor:
             return unknown
         try:
             rows, complete = await self._thread_comments({"url": subject_url, "type": subject_type})
-            if not complete and not rows:
-                return unknown
             owner = (item.get("repo") or "").partition("/")[0]
             facts = thread_reply_facts(
                 rows,
                 since=item.get("updated_at") or "",
                 contributor=item.get("actor") or "",
                 owner=owner,
+                bot_logins=await self._reply_bot_logins(rows, denylist),
+                complete=complete,
             )
             facts["engagement_status"] = _format_engagement_status(facts)
             facts["reply_facts_complete"] = complete
