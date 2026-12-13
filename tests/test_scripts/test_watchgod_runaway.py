@@ -384,7 +384,7 @@ def _bare_proc(box, pid: int, comm: str, ppid: int, st: int, cmdline: str) -> No
     _stat(box, pid, comm, ppid, st)
 
 
-def _pip_writer(box, f: Path, *, claude_cmdline: str = "claude --session-id sess-ancestry-1") -> None:
+def _pip_writer(box, f: Path, *, claude_cmdline: str = "claude --session-id 44444444-4444-4444-8444-444444444444") -> None:
     """claude (100) -> bash (200) -> python (201, holds the file): a package
     installer under a Claude Code session, its file carrying no session."""
     _bare_proc(box, 100, "claude", 1, 500, claude_cmdline)
@@ -405,7 +405,7 @@ def test_a_writer_under_the_temp_root_names_its_ancestry_session_and_no_command(
     assert "pid 201 python" in pages[0]["body"]
     assert "cmd:" not in pages[0]["body"]
     assert "pip install" not in pages[0]["body"]
-    assert "Claude Code session: sess-ancestry-1" in pages[0]["body"]
+    assert "Claude Code session: 44444444-4444-4444-8444-444444444444" in pages[0]["body"]
 
 
 def test_the_ancestry_session_comes_from_the_registry_when_the_command_line_names_none(box):
@@ -501,7 +501,7 @@ def test_an_empty_writer_cmdline_does_not_shift_the_ancestry_columns(box):
     pages = _pages(box)
     assert len(pages) == 1
     body = pages[0]["body"]
-    assert "Claude Code session: sess-ancestry-1" in body
+    assert "Claude Code session: 44444444-4444-4444-8444-444444444444" in body
     assert "claude pid 500" not in body
     assert "cmd: 100" not in body
 
@@ -1723,6 +1723,91 @@ def test_a_replacement_writer_is_not_closed_as_exited(box):
     pages = _pages(box)
     assert pages[1]["title"].startswith("Runaway file writer exited:")
     assert "has stopped growing" in pages[1]["body"]
+
+
+def test_a_replacement_writer_below_the_scan_floor_is_not_closed_as_exited(box):
+    """Paged at 60 MB, the writer exits and a replacement truncates the file
+    to 40 MB -- under the scan's 50 MB floor -- and holds it. The scan omits
+    the file, so the follow-up must not read silence as "nothing needs to be
+    stopped": a bounded, floor-independent holder check keeps the page open
+    and tracks the replacement, whose later exit closes it."""
+    f = _file(box, "big.whl", 60)
+    _holder(box, 201, f, comm="python", ppid=200)
+    _stat(box, 201, "python", 200, 2010)
+    hidden = box["tmp"] / "hidden202"
+    _holder(box, 202, f, comm="python", ppid=200)
+    (box["proc"] / "202").rename(hidden)
+    dom = _domain(box, 200)
+    out = _run(
+        box,
+        f"""
+        wg_runaway_check '{dom}'
+        echo AFTER_PAGE=$(ls '{box["queue"]}' | wc -l)
+        rm -rf '{box["proc"]}/201'
+        python3 -c 'import os; os.truncate("{f}", 40 * 1048576)'
+        mv '{hidden}' '{box["proc"]}/202'
+        wg_runaway_check '{dom}'
+        echo AFTER_REPLACEMENT=$(ls '{box["queue"]}' | wc -l)
+        rm -rf '{box["proc"]}/202'
+        wg_runaway_check '{dom}'
+        wg_runaway_check '{dom}'
+        echo AFTER_EXIT=$(ls '{box["queue"]}' | wc -l)
+        """,
+    )
+    assert "AFTER_PAGE=1" in out.stdout, out.stdout
+    assert "AFTER_REPLACEMENT=1" in out.stdout, out.stdout
+    assert "AFTER_EXIT=2" in out.stdout, out.stdout
+    pages = _pages(box)
+    assert pages[1]["title"].startswith("Runaway file writer exited:")
+
+
+def test_an_inaccessible_file_named_like_the_absence_error_is_unknown(box):
+    """GNU stat quotes the pathname in its diagnostic. A file named
+    "...No such file or directory" that is merely inaccessible (EACCES)
+    must read unknown, never absent (review finding)."""
+    f = _file(box, "No such file or directory", 1)
+    shim = box["tmp"] / "shim-eacces"
+    shim.mkdir()
+    probe = shim / "stat"
+    probe.write_text(
+        "#!/bin/sh\n"
+        'for last; do :; done\n'
+        "echo \"stat: cannot statx '$last': Permission denied\" >&2\n"
+        "exit 1\n"
+    )
+    probe.chmod(0o755)
+    out = _run(
+        box,
+        f"""
+        export PATH='{shim}':"$PATH"
+        rc=0; _rw_path_absent '{f}' || rc=$?
+        echo EACCES_RC=$rc
+        """,
+    )
+    assert "EACCES_RC=2" in out.stdout, out.stdout
+
+
+def test_each_writer_keeps_its_own_session(box):
+    """Two displayed writers under different Claude sessions: each writer
+    line carries its own session, not one unassociated summary (review
+    finding)."""
+    f = _file(box, "pip-unpack-xyz/big.whl", 60)
+    _pip_writer(box, f)
+    _bare_proc(
+        box, 101, "claude", 1, 501,
+        "claude --session-id 66666666-6666-4666-8666-666666666666",
+    )
+    _bare_proc(box, 300, "bash", 101, 3000, "bash -c pip install other")
+    _holder(box, 301, f, comm="python", ppid=300)
+    _stat(box, 301, "python", 300, 3010)
+    _check(box, _domain(box, 200))
+    pages = _pages(box)
+    assert len(pages) == 1
+    lines = pages[0]["body"].splitlines()
+    line_201 = next(line for line in lines if "pid 201 " in line)
+    line_301 = next(line for line in lines if "pid 301 " in line)
+    assert "44444444-4444-4444-8444-444444444444" in line_201
+    assert "66666666-6666-4666-8666-666666666666" in line_301
 
 
 def test_the_disappearance_probe_is_bounded_and_unknown_on_timeout(box):

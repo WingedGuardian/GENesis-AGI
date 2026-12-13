@@ -219,6 +219,26 @@ _rw_scan() {
     return 0
 }
 
+_rw_gen_holders() {
+    # $1 generation ("dev:ino:birth"). One "pid fd" line per descriptor still
+    # leading to that file and open FOR WRITING, whatever its size: the scan's
+    # floor must not hide a replacement writer that truncated a paged file
+    # under it (review finding). Same bounded walk and status convention as
+    # _rw_scan ("#rc <status>" last; above 1 means the walk did not complete).
+    local proc="${DG_PROC:-/proc}" key path pid fd listing rc=0 want="${1%:*}"
+    listing="$(timeout -k 2 "$DG_RUNAWAY_SCAN_TIMEOUT_S" find -L "$proc"/[0-9]*/fd -mindepth 1 -maxdepth 1 -type f \
+                   -printf '%D:%i %p\n' 2>/dev/null)" || rc=$?
+    while read -r key path; do
+        [[ -n "$key" && "$key" == "$want" ]] || continue
+        [[ "$path" =~ /([0-9]+)/fd/([0-9]+)$ ]] || continue
+        pid="${BASH_REMATCH[1]}"; fd="${BASH_REMATCH[2]}"
+        _rw_writer "$pid" "$fd" || continue
+        printf '%s %s\n' "$pid" "$fd"
+    done <<< "$listing"
+    printf '#rc %s\n' "$rc"
+    return 0
+}
+
 wg_canon() {
     # $1 with every symlink resolved, or $1 itself when it cannot be resolved.
     # /proc reports a held file by its resolved path, so a watched root must be
@@ -386,7 +406,14 @@ _rw_path_absent() {
     err="$(LC_ALL=C timeout -k 2 "${DG_RUNAWAY_SCAN_TIMEOUT_S:-10}" stat -c %F -- "$1" 2>&1 >/dev/null)" || st=$?
     case "$st" in
         0) return 1 ;;
-        1) [[ "$err" == *"No such file or directory"* ]] && return 0 || return 2 ;;
+        # GNU stat ends its diagnostic with the errno text, after the QUOTED
+        # pathname: `stat: cannot statx '<path>': No such file or directory`.
+        # Only that trailing text names the error category: a pathname may
+        # itself contain "No such file or directory", and matching it
+        # anywhere would read an EACCES on such a file as absent (review
+        # finding). The pathname is quoted, never parsed, and anything that
+        # does not end with the ENOENT text is UNKNOWN.
+        1) [[ "$err" == *": No such file or directory" ]] && return 0 || return 2 ;;
         *) return 2 ;;
     esac
 }
@@ -442,7 +469,30 @@ _rw_writer_exit_followup() {
             unset "_RW_GONE_POLLS[$gen]"
             continue
         fi
-        if (( seen )) && [[ -n "$cur_writers" ]]; then
+        # An unseen file may still be held by a REPLACEMENT writer that
+        # truncated it under the scan's floor: the scan omits it, and the
+        # remembered descriptors above only cover the writers the page
+        # named (review finding). Before closing on "no writer seen", check
+        # every holder of this generation without the floor, bounded like
+        # the scan. A writer found keeps the page open and is tracked; a
+        # check that did not complete keeps it open unadopted (unknown,
+        # never "nothing needs to be stopped").
+        if (( ! seen )) && [[ -z "$cur_writers" ]]; then
+            local holder_out holder_rc="" hp hfd holder_writers=""
+            holder_out="$(_rw_gen_holders "$gen")" || holder_out="#rc unknown"
+            while read -r hp hfd; do
+                [[ -n "$hp" ]] || continue
+                if [[ "$hp" == "#rc" ]]; then holder_rc="$hfd"; continue; fi
+                case " $holder_writers " in *" $hp:? "*) continue ;; esac
+                holder_writers+="${holder_writers:+ }$hp:?"
+            done <<< "$holder_out"
+            if [[ -n "$holder_writers" ]]; then
+                cur_writers="$holder_writers"
+            elif [[ ! "$holder_rc" =~ ^[01]$ ]]; then
+                continue
+            fi
+        fi
+        if [[ -n "$cur_writers" ]]; then
             # Every writer the page named has departed, yet a writer holds
             # the file now: a replacement took over (or the pid was reused
             # between polls, which _rw_pid_departed above established for
@@ -873,22 +923,26 @@ wg_runaway_check() {
         spath="$(_rw_show "$path")"
         local -a shown=("${holders[@]:0:DG_RUNAWAY_MAX_HOLDERS}")
         _rw_page_info "${shown[@]}"
-        local writers_block="" wline wsid="" wcpid=""
+        local writers_block="" wline have_wsid=0
         for pid in "${shown[@]}"; do
             wline="$(_rw_holders "$pid")"
+            # Each writer keeps its own attribution: two writers can belong
+            # to different Claude sessions, and one summary line would
+            # discard all but the first (review finding).
+            if [[ -n "${_RW_ANCESTOR_SESSION[$pid]:-}" ]]; then
+                wline+=" [Claude Code session: $(_rw_show "${_RW_ANCESTOR_SESSION[$pid]}")]"
+                have_wsid=1
+            elif [[ -n "${_RW_ANCESTOR_CLAUDE[$pid]:-}" ]]; then
+                wline+=" [claude pid ${_RW_ANCESTOR_CLAUDE[$pid]}]"
+            fi
             writers_block+="${writers_block:+$'\n'}${wline}"
-            [[ -z "$wsid" && -n "${_RW_ANCESTOR_SESSION[$pid]:-}" ]] && wsid="${_RW_ANCESTOR_SESSION[$pid]}"
-            [[ -z "$wcpid" && -n "${_RW_ANCESTOR_CLAUDE[$pid]:-}" ]] && wcpid="${_RW_ANCESTOR_CLAUDE[$pid]}"
         done
         sid="$(_rw_session_of "${path% (deleted)}")"
-        [[ -n "$wsid" ]] && sid="$wsid"
         [[ -n "$sid" ]] && sid="$(_rw_show "$sid")"
         body="${spath}: ${size_mb} MB in use, held open for writing. Why flagged: ${why}."$'\n'"Writers:"$'\n'"${writers_block}"
         (( ${#holders[@]} > DG_RUNAWAY_MAX_HOLDERS )) && body+=$'\n'"  +$(( ${#holders[@]} - DG_RUNAWAY_MAX_HOLDERS )) more"
-        if [[ -n "$sid" ]]; then
+        if [[ -n "$sid" && $have_wsid -eq 0 ]]; then
             body+=$'\n'"Claude Code session: ${sid}"
-        elif [[ -n "$wcpid" ]]; then
-            body+=$'\n'"Claude Code session: claude pid ${wcpid}"
         fi
         local pkey="watchgod:runaway:${gen}" again=""
         if [[ -n "${_RW_EP[$gen]:-}" ]]; then

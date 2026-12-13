@@ -452,7 +452,7 @@ def test_pageinfo_names_the_claude_ancestors_session_and_no_command_line(tmp_pat
     _cfake(tmp_path, 100, b"claude", 1, 500)
     _cfake(tmp_path, 200, b"bash", 100, 2000)
     _cfake(tmp_path, 201, b"python", 200, 2010)
-    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "sess-1"])
+    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "11111111-1111-4111-8111-111111111111"])
     _cmdline_of(tmp_path, 200, ["bash", "-c", "pip install bigwheel"])
     _cmdline_of(
         tmp_path, 201,
@@ -460,7 +460,7 @@ def test_pageinfo_names_the_claude_ancestors_session_and_no_command_line(tmp_pat
          "https://user:hunter2pass@example.com/big.whl"],
     )
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
-    assert rows == [["201", "2010", "100", "500", "sess-1"]]
+    assert rows == [["201", "2010", "100", "500", "11111111-1111-4111-8111-111111111111"]]
     joined = "\t".join(rows[0])
     assert "supersecretvalue" not in joined and "hunter2pass" not in joined
     assert "pip" not in joined
@@ -536,17 +536,17 @@ def test_pageinfo_empty_writer_cmdline_keeps_every_field(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     _cfake(tmp_path, 100, b"claude", 1, 500)
     _cfake(tmp_path, 201, b"python", 100, 2010)
-    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "sess-empty-cmd"])
+    _cmdline_of(tmp_path, 100, ["claude", "--session-id", "22222222-2222-4222-8222-222222222222"])
     # 201 has no cmdline file at all.
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 2010"])]
-    assert rows == [["201", "2010", "100", "500", "sess-empty-cmd"]]
+    assert rows == [["201", "2010", "100", "500", "22222222-2222-4222-8222-222222222222"]]
 
 
 def test_pageinfo_walks_through_the_comm_status_fallback(tmp_path):
     """No stat records (the runaway tests' fake holders): comm and PPid from
     status, through the same handle, still walk to the claude ancestor."""
     for pid, comm, ppid, argv in (
-        (100, "claude", 1, ["claude", "--session-id", "sess-fallback"]),
+        (100, "claude", 1, ["claude", "--session-id", "33333333-3333-4333-8333-333333333333"]),
         (201, "python", 100, ["python", "-m", "pip", "install", "bigwheel"]),
     ):
         d = tmp_path / str(pid)
@@ -555,7 +555,28 @@ def test_pageinfo_walks_through_the_comm_status_fallback(tmp_path):
         (d / "status").write_text(f"Name:\t{comm}\nPPid:\t{ppid}\n")
         _cmdline_of(tmp_path, pid, argv)
     rows = [r.split("\t") for r in wg.pageinfo(str(tmp_path), ["201 -"])]
-    assert rows == [["201", "?", "100", "?", "sess-fallback"]]
+    assert rows == [["201", "?", "100", "?", "33333333-3333-4333-8333-333333333333"]]
+
+
+def test_pageinfo_takes_only_a_session_identifier_from_argv(tmp_path, monkeypatch):
+    """--resume/-r also take free text: argument text is never returned as a
+    session, and nothing after `--` is read, whatever form it has."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    _cfake(tmp_path, 100, b"claude", 1, 500)
+    _cfake(tmp_path, 201, b"python", 100, 2010)
+    _cmdline_of(tmp_path, 201, ["python"])
+
+    def session() -> str:
+        return wg.pageinfo(str(tmp_path), ["201 2010"])[0].split("\t")[4]
+
+    _cmdline_of(tmp_path, 100, ["claude", "--resume", "secret prompt text"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "-r", "a/big.whl"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "--", "--resume=55555555-5555-4555-8555-555555555555"])
+    assert session() == ""
+    _cmdline_of(tmp_path, 100, ["claude", "--resume=55555555-5555-4555-8555-555555555555"])
+    assert session() == "55555555-5555-4555-8555-555555555555"
 
 
 def test_pageinfo_a_recycled_pid_shows_no_other_processs_ancestry(tmp_path):

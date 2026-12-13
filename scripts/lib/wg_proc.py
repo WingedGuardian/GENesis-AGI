@@ -77,6 +77,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -371,25 +372,35 @@ def _registry_session(pid: str, start: str) -> str:
     return sid
 
 
+# A Claude Code session id is a UUID (the registry's ``sessionId`` is one).
+# The argv fallback accepts nothing else: ``--resume`` and ``-r`` also take
+# free text in some invocations, and a page must never print a prompt or a
+# path as a session (review finding).
+_SESSION_ID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
 def _claude_session(pid: str, start: str, dfd: int) -> str:
     sid = _registry_session(pid, start)
     if sid:
         return sid
     argv = _cmdline(dfd)
     for j, tok in enumerate(argv):
+        # Everything after the end-of-options marker is positional text
+        # (a prompt, a path), never a session flag's value.
+        if tok == "--":
+            break
         for flag in ("--session-id", "--resume", "-r"):
             cand = ""
             if tok == flag and j + 1 < len(argv):
                 cand = argv[j + 1]
             elif tok.startswith(flag + "="):
                 cand = tok[len(flag) + 1:]
-            # The session is the last TSV field and is shown on a page: a
-            # token carrying a separator or a control could forge fields.
-            if cand and all(
-                unicodedata.category(ch)[0] != "C"
-                and unicodedata.category(ch) not in ("Zl", "Zp")
-                for ch in cand
-            ):
+            # The session is the last TSV field and is shown on a page: only
+            # the identifier form is accepted, so argument text can never be
+            # published as one.
+            if cand and _SESSION_ID.fullmatch(cand):
                 return cand
     return ""
 
