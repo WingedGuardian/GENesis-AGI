@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 CURATED_PIPELINE = "curated"
 RETRY_DISCARDED = "credential_retry_discarded"
-RETRY_REBUILT = "credential_retry_rebuilt"
+#: The reason a credential held ahead of its first write carries until that write is tried.
+NOT_YET_WRITTEN = "pending"
 
 
 def fingerprint(*fields) -> str:
@@ -69,10 +70,19 @@ class PendingCredential:
 
     @classmethod
     def from_failure(cls, unit: KnowledgeUnit, reason: str, *, source: str) -> PendingCredential | None:
-        """Validate the held body and apply card redaction to indexed side fields."""
-        if redact_text(unit.body) != unit.body:
-            return None
+        """Validate the held body and apply card redaction to indexed side fields.
+
+        None exactly when the credential writer refuses the body as a card
+        number (``refuses_card``, on the value and empty description the
+        orchestrator writes); such a unit is never held or written. Every body
+        the writer accepts is held, so it is written through the
+        acknowledgement and owned by its source.
+        """
         from genesis.memory.knowledge_ingest import _redacted_like
+        from genesis.memory.reference_ops import refuses_card
+
+        if refuses_card(unit.body, ""):
+            return None
 
         concept = redact_text(unit.concept)
         return cls(
@@ -247,41 +257,45 @@ class RetryAcknowledgement:
 
 async def publish_source_generation(
     manifest: ManifestManager, generation: RetryReceipt, *, managed: bool, can_retry: bool, flags: list[str],
-    lost: dict | None = None,
+    written_ahead: bool = False, carried: list[str] | None = None, incomplete: bool = False,
 ) -> tuple[list[str], int]:
-    """Project a stored generation; ``lost`` is a replaced entry whose receipt was never saved."""
+    """Project a stored generation.
+
+    ``written_ahead``: the generation's receipt was saved before its credential
+    writes (``KnowledgeOrchestrator._store_reference_units``), and each write acknowledged its item on that
+    row in its own transaction. The row is read back here as the record of what
+    was written; ``carried`` names the unit IDs it took over from the source's
+    earlier entry and receipt. ``incomplete`` publishes the source as
+    incomplete with no pending work, so the next matching request extracts it
+    again (a distillation that failed and yielded nothing).
+    """
 
     # The same writer orders reference deletion and credential publication.
     # Refresh ownership here, after potentially lengthy extraction and storage.
     lock = writer(path=env.genesis_db_path()) if managed else contextlib.nullcontext()
-    own = list(generation.unit_ids)
-    carried: list[str] = []
     async with lock:
         prior = None
         if managed:
-            if lost is not None:
-                if lost.get("retry_generation"):
-                    # Record this attempt's stored units on the generation it
-                    # replaces first, so any later failure leaves them retirable.
-                    await publish_manifest(
-                        manifest.add_generation_units, generation.source, lost["retry_generation"], own,
-                    )
-                if generation.pending:
-                    # A credential is still unwritten, and its older row may be
-                    # the only copy. Retire nothing; carry the candidates forward.
-                    carried = [unit_id for unit_id in lost.get("generation_unit_ids", []) if unit_id not in own]
-                else:
-                    await _retire_lost_credentials(manifest, generation.source, lost, keep=set(own))
             prior = await RetryReceipt.load(generation.source)
+            if written_ahead:
+                if prior is None or prior.generation != generation.generation:
+                    raise RuntimeError("Credential retry receipt changed before projection")
+                reasons = {item.id: item.reason for item in generation.pending}
+                generation.unit_ids, generation.created_ids = prior.unit_ids, prior.created_ids
+                generation.pending = [
+                    replace(item, reason=reasons.get(item.id, item.reason)) for item in prior.pending
+                ]
+                # The receipt, not the writers' returns, records what is still unwritten.
+                flags.extend(f"{CREDENTIAL_NOT_STORED}{item.reason}" for item in generation.pending)
+                prior_ids = list(carried or [])
+            else:
+                prior_ids = list(prior.unit_ids) if prior is not None else []
             entry = manifest.source_record(generation.source)
-            prior_ids = list(entry.get("unit_ids", [])) if entry else []
-            if prior is not None:
-                prior_ids.extend(prior.unit_ids)
+            if entry:
+                prior_ids = [*entry.get("unit_ids", []), *prior_ids]
             committed = list(dict.fromkeys([*prior_ids, *generation.unit_ids]))
             live_ids = await live_unit_ids(committed)
-            # Units only this attempt recorded on the lost entry are still new.
-            recorded = set(own) - set(lost.get("unit_ids", [])) if lost is not None else set()
-            created = len((set(generation.unit_ids) - (set(prior_ids) - recorded)).intersection(live_ids))
+            created = len((set(generation.unit_ids) - set(prior_ids)).intersection(live_ids))
             if generation.pending and committed and not live_ids:
                 # Every committed unit was deleted before this first projection.
                 # Retire the pending work, as a deletion after projection does;
@@ -303,6 +317,8 @@ async def publish_source_generation(
                     saved = True
                 except Exception as exc:
                     logger.warning("Could not save credential retry state (%s)", type(exc).__name__)
+                # A receipt written ahead still holds the pending work.
+                saved = saved or written_ahead
             if not saved:
                 flags.append(RETRY_UNAVAILABLE)
         # Save held work before its public projection. Reference deletion
@@ -311,8 +327,11 @@ async def publish_source_generation(
             manifest.add_source, generation.source, source_type=generation.source_type,
             extracted_path=generation.extracted_path, original_path=generation.original_path,
             unit_ids=generation.unit_ids, content_hash=generation.content_hash, ingest_options=generation.options,
-            incomplete=bool(generation.pending), retry_generation=generation.generation if managed else None,
-            generation_unit_ids=[*own, *carried],
+            # Pending work with no verified revision is reported, never retried:
+            # nothing can replay it, and extracting the source again could
+            # store a reworded copy of a credential this attempt wrote.
+            incomplete=(bool(generation.pending) and can_retry) or incomplete,
+            retry_generation=generation.generation if managed else None,
         )
         if saved:
             generation.projected = True
@@ -321,62 +340,11 @@ async def publish_source_generation(
             await prior.remove()
         return generation.unit_ids, created
 
+
 async def retire_generation(manifest: ManifestManager, generation: RetryReceipt, committed: list[str]) -> None:
     """Tombstone a generation whose committed units are all gone, keeping no pending work."""
     generation.pending, generation.unit_ids = [], committed
     await publish_manifest(manifest.project_retry, generation, [])
-
-
-async def _retire_lost_credentials(manifest: ManifestManager, source: str, lost: dict, *, keep: set[str]) -> None:
-    """Delete credentials a receipt-less generation wrote that re-extraction did not reuse.
-
-    The caller holds the writer, so ownership and the deletes are decided
-    together. Only an untrusted credential this source's ingest wrote is
-    deleted. A user-edited credential, another writer's credential that the
-    ingest deduplicated onto, and anything another source or receipt also
-    owns are kept. An unreadable manifest raises before anything is deleted.
-
-    It deletes through the private ``_delete_reference_entry`` because the public
-    wrapper takes the same non-reentrant writer lock and would deadlock. That
-    also skips the wrapper's cancellation shield, so the caller must settle this
-    call against cancellation; the orchestrator does, by running
-    ``publish_source_generation`` under ``settle_resource_task``.
-    """
-    from genesis.db.crud import knowledge
-    from genesis.mcp import memory_mcp
-    from genesis.memory.reference_ops import _delete_reference_entry
-
-    candidates = [unit_id for unit_id in lost.get("generation_unit_ids", []) if unit_id not in keep]
-    if not candidates:
-        return
-    memory_mcp._require_init()
-    db = memory_mcp._db
-    elsewhere = manifest.units_owned_elsewhere(source)
-    for (receipt,) in await db.execute_fetchall(
-        "SELECT receipt FROM knowledge_credential_retries WHERE source_key != ?", (fingerprint(source),),
-    ):
-        elsewhere.update(json.loads(receipt).get("unit_ids", []))
-    for unit_id in candidates:
-        if unit_id in elsewhere:
-            continue
-        rows = await db.execute_fetchall(
-            "SELECT k.project_type, k.domain, k.ingestion_source, s.meta FROM knowledge_units k "
-            "LEFT JOIN reference_secrets s ON s.id = k.secret_ref WHERE k.id = ?",
-            (unit_id,),
-        )
-        if not rows:
-            continue
-        project_type, domain, ingested_from, meta = rows[0]
-        try:
-            provenance = json.loads(meta).get("provenance") if meta else None
-        except ValueError:
-            provenance = None
-        source_doc = provenance.get("source_doc") if isinstance(provenance, dict) else None
-        if (
-            knowledge.holds_secret(project_type, domain) and source_doc == source
-            and ingested_from in (None, source) and knowledge._meta_fields(meta)[1] == knowledge.UNTRUSTED
-        ):
-            await _delete_reference_entry(db, memory_mcp._store, unit_id)
 
 
 async def publish_manifest(operation, /, *args, **kwargs):

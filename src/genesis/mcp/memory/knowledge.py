@@ -999,10 +999,11 @@ async def knowledge_ingest_source(
     to verify its revision. Check each result's quality flags for unresolved
     credential writes and refusals. A result with an error may omit units
     that were already committed from its count and unit IDs. If the retry
-    state could not be saved, a matching request extracts the source again,
-    reuses identical credentials and, once it has stored every credential,
-    deletes only credentials that attempt's ingest wrote and the new
-    extraction did not reproduce.
+    state could not be saved, no credential was written, and a matching
+    request extracts the source again. A local file whose revision cannot
+    be verified has no retry state: its failed credential writes are
+    reported in the quality flags and are not retried. A retry never
+    deletes a stored credential.
 
     Args:
         source: File path or URL to ingest.
@@ -1046,8 +1047,9 @@ async def knowledge_ingest_batch(
     credential writes for its unchanged files. Check each source's quality
     flags for unresolved credential writes and refusals. A source result with
     an error may omit units that were already committed from its count and
-    unit IDs. If a file's retry state could not be saved, a repeat extracts
-    it again and retires only that attempt's own unreproduced credentials.
+    unit IDs. If a file's retry state could not be saved, no credential was
+    written, and a repeat extracts the file again. A file whose revision
+    cannot be verified reports failed credential writes without retrying.
 
     Args:
         directory: Path to directory containing files to ingest.

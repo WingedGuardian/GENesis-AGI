@@ -149,6 +149,61 @@ async def test_distill_llm_failure():
     assert units == []
 
 
+async def test_distill_reports_each_failed_chunk_apart_from_an_empty_one():
+    """A failed, raising or unparseable chunk is reported; an empty answer is not."""
+    unit = json.dumps([{"concept": "c", "body": "b", "domain": "d", "confidence": 0.9}])
+    answers = {
+        "alpha": MagicMock(success=True, content=unit),
+        "bravo": MagicMock(success=False, content=None, error="Provider unavailable"),
+        "charlie": RuntimeError("synthetic provider outage"),
+        "delta": MagicMock(success=True, content="not json at all"),
+        "echo": MagicMock(success=True, content="[]"),
+    }
+
+    async def route_call(call_site, messages, **kwargs):
+        answer = next(value for key, value in answers.items() if key in messages[1]["content"])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    pipeline = DistillationPipeline(router=MagicMock(route_call=route_call))
+    sections = [f"{name} {'x' * 30_000}" for name in answers]
+    content = ProcessedContent(
+        text="\n\n".join(sections),
+        source_type="text",
+        source_path="t.txt",
+        sections=sections,
+    )
+    failures: list[int] = []
+    units = await pipeline.distill(content, project_type="test", failures=failures)
+    assert [u.concept for u in units] == ["c"]
+    assert sorted(failures) == [1, 2, 3]
+
+
+async def test_distill_reports_a_chunk_whose_processing_raises():
+    """A raise that escapes a chunk's own handling is reported as that chunk's failure."""
+    unit = [{"concept": "c", "body": "b", "domain": "d", "confidence": 0.9}]
+    pipeline = DistillationPipeline(router=MagicMock())
+
+    async def chunk(text, *args, chunk_index=0, **kwargs):
+        if chunk_index == 1:
+            raise RuntimeError("synthetic chunk processing failure")
+        return unit
+
+    pipeline._distill_chunk = chunk
+    sections = [f"{name} {'x' * 30_000}" for name in ("alpha", "bravo")]
+    content = ProcessedContent(
+        text="\n\n".join(sections),
+        source_type="text",
+        source_path="t.txt",
+        sections=sections,
+    )
+    failures: list[int] = []
+    units = await pipeline.distill(content, project_type="test", failures=failures)
+    assert [u.concept for u in units] == ["c"]
+    assert failures == [1]
+
+
 # ─── New tests: chunk size, doc stats, extraction ratio ────────────────────
 
 

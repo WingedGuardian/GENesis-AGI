@@ -371,6 +371,99 @@ async def test_distill_failure_cancels_orphan_tree_task(tmp_path: Path, monkeypa
     assert cancelled.is_set(), "tree-index task must be cancelled, not orphaned"
 
 
+async def test_cancelled_publication_settles_the_tree_task(tmp_path: Path, monkeypatch):
+    """Cancelling the request while the source is being published cancels and
+    awaits the tree-index task before the cancellation propagates."""
+    import pytest
+
+    from genesis.knowledge.processors.base import ProcessedContent
+
+    monkeypatch.setattr("genesis.knowledge.orchestrator.Path.home", lambda: tmp_path)
+    pdf = tmp_path / "big.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    units = [KnowledgeUnit(concept="Test", body="Test body", domain="test")]
+    orch = _make_orchestrator(tmp_path, mock_distill_result=units)
+    orch._tree_index = MagicMock()
+    orch._tree_index_threshold = 1
+    proc = MagicMock()
+    proc.process = AsyncMock(return_value=ProcessedContent(
+        text="lots of extracted content", source_type="pdf",
+        metadata={"page_count": 30}, source_path=str(pdf),
+    ))
+    orch._registry.get_processor = MagicMock(return_value=proc)
+
+    tree_started, tree_settled, publishing, release = (asyncio.Event() for _ in range(4))
+
+    async def fake_tree_source(source, **kwargs):
+        tree_started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            tree_settled.set()
+
+    async def slow_publish(*args, **kwargs):
+        publishing.set()
+        await release.wait()
+        return ["unit-1"], 1
+
+    orch._tree_index_source = fake_tree_source
+    monkeypatch.setattr("genesis.knowledge.credential_retry.publish_source_generation", slow_publish)
+    with patch("genesis.knowledge.orchestrator.KnowledgeOrchestrator._store_units",
+               new_callable=AsyncMock, return_value=["unit-1"]):
+        ingest = asyncio.create_task(orch.ingest_source(str(pdf), project_type="test"))
+        await asyncio.wait_for(tree_started.wait(), timeout=5)
+        await asyncio.wait_for(publishing.wait(), timeout=5)
+        ingest.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await ingest
+    assert tree_settled.is_set(), "the tree-index task must be cancelled and awaited, not left running"
+
+
+async def test_cancelled_storage_settles_the_tree_task(tmp_path: Path, monkeypatch):
+    """Cancelling the request while its units are being stored also settles the tree-index task."""
+    import pytest
+
+    from genesis.knowledge.processors.base import ProcessedContent
+
+    monkeypatch.setattr("genesis.knowledge.orchestrator.Path.home", lambda: tmp_path)
+    pdf = tmp_path / "big.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    units = [KnowledgeUnit(concept="Test", body="Test body", domain="test")]
+    orch = _make_orchestrator(tmp_path, mock_distill_result=units)
+    orch._tree_index = MagicMock()
+    orch._tree_index_threshold = 1
+    proc = MagicMock()
+    proc.process = AsyncMock(return_value=ProcessedContent(
+        text="lots of extracted content", source_type="pdf",
+        metadata={"page_count": 30}, source_path=str(pdf),
+    ))
+    orch._registry.get_processor = MagicMock(return_value=proc)
+    tree_started, tree_settled, storing = (asyncio.Event() for _ in range(3))
+
+    async def fake_tree_source(source, **kwargs):
+        tree_started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            tree_settled.set()
+
+    async def slow_store(*args, **kwargs):
+        storing.set()
+        await asyncio.sleep(3600)
+
+    orch._tree_index_source = fake_tree_source
+    with patch("genesis.knowledge.orchestrator.KnowledgeOrchestrator._store_units", side_effect=slow_store):
+        ingest = asyncio.create_task(orch.ingest_source(str(pdf), project_type="test"))
+        await asyncio.wait_for(tree_started.wait(), timeout=5)
+        await asyncio.wait_for(storing.wait(), timeout=5)
+        ingest.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ingest
+    assert tree_settled.is_set(), "the tree-index task must be cancelled and awaited, not left running"
+
+
 # ─── content-hash idempotency: re-ingest changed vs unchanged content ─────────
 
 

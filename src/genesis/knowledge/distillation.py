@@ -142,6 +142,12 @@ def _chunk_text(text: str, max_chars: int = _MAX_CHUNK_CHARS) -> list[str]:
 
 def _parse_llm_response(response_text: str) -> list[dict]:
     """Parse JSON array from LLM response, handling common format issues."""
+    parsed = _try_parse_llm_response(response_text)
+    return [] if parsed is None else parsed
+
+
+def _try_parse_llm_response(response_text: str) -> list[dict] | None:
+    """``_parse_llm_response``, with None for a response that does not parse."""
     text = response_text.strip()
 
     # Strip markdown code fences if present
@@ -168,7 +174,7 @@ def _parse_llm_response(response_text: str) -> list[dict]:
                 pass
 
     logger.warning("Failed to parse LLM distillation response as JSON")
-    return []
+    return None
 
 
 def _coerce_confidence(value: object, *, default: float = 0.85) -> float:
@@ -256,6 +262,7 @@ class DistillationPipeline:
         user_context: str | None = None,
         on_chunk_done: typing.Callable | None = None,
         content_source: ContentSource = ContentSource.UNKNOWN,
+        failures: list[int] | None = None,
     ) -> list[KnowledgeUnit]:
         """Distill processed content into knowledge units.
 
@@ -271,6 +278,9 @@ class DistillationPipeline:
                 from URL-vs-file). Each chunk is wrapped in <external-content>
                 boundary markers tagged with this source so the distillation LLM
                 treats it as untrusted data. Defaults to UNKNOWN.
+            failures: Optional list that receives the index of each chunk that
+                could not be distilled. Such a chunk contributes no units, so
+                without it a failed extraction reads as an empty one.
         """
         if not content.text.strip():
             self.last_extraction_ratio = 0.0
@@ -289,6 +299,7 @@ class DistillationPipeline:
 
         # Process chunks in parallel with concurrency limit
         sem = asyncio.Semaphore(_MAX_CONCURRENT_CHUNKS)
+        failed: set[int] = set()
 
         async def _process_one(i: int, chunk: str) -> ChunkResult:
             async with sem:
@@ -303,6 +314,9 @@ class DistillationPipeline:
                     total_chars=total_chars,
                     content_source=content_source,
                 )
+                if raw_units is None:
+                    failed.add(i)
+                    raw_units = []
                 units = []
                 for raw in raw_units:
                     confidence = _coerce_confidence(raw.get("confidence"))
@@ -349,8 +363,15 @@ class DistillationPipeline:
 
                 return result
 
-        tasks = [_process_one(i, chunk) for i, chunk in enumerate(chunks) if chunk.strip()]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        indexes = [i for i, chunk in enumerate(chunks) if chunk.strip()]
+        results = await asyncio.gather(
+            *(_process_one(i, chunks[i]) for i in indexes), return_exceptions=True
+        )
+        failed.update(
+            i for i, r in zip(indexes, results, strict=True) if isinstance(r, BaseException)
+        )
+        if failures is not None:
+            failures.extend(sorted(failed))
 
         # Collect units in chunk order
         all_units: list[KnowledgeUnit] = []
@@ -401,8 +422,12 @@ class DistillationPipeline:
         total_chunks: int = 1,
         total_chars: int = 0,
         content_source: ContentSource = ContentSource.UNKNOWN,
-    ) -> list[dict]:
-        """Send a single chunk through the LLM for distillation."""
+    ) -> list[dict] | None:
+        """Send a single chunk through the LLM for distillation.
+
+        None when the chunk could not be distilled (a failed or raising call,
+        an empty or unparseable answer), apart from an answer with no units.
+        """
         context_hint = ""
 
         # Document scale — helps the LLM calibrate extraction depth
@@ -446,8 +471,8 @@ class DistillationPipeline:
                 logger.warning(
                     "Distillation LLM call failed for chunk: %s", result.error or "empty response"
                 )
-                return []
-            return _parse_llm_response(result.content)
+                return None
+            return _try_parse_llm_response(result.content)
         except Exception:
             logger.warning("Distillation failed for chunk", exc_info=True)
-            return []
+            return None

@@ -208,6 +208,17 @@ class HeldCredential(NamedTuple):
     detail: str | None
 
 
+def refuses_card(value: str | None, detail: str | None = None) -> bool:
+    """True when a credential writer refuses this held value or description as a card number.
+
+    The one predicate for the refusal: ``split_secret`` raises on it, and the
+    retry receipt never holds a credential it is true for.
+    """
+    from genesis.security.card_shapes import contains_card_number
+
+    return contains_card_number(value or "") or contains_card_number(detail or "")
+
+
 def split_secret(
     body: str,
     *,
@@ -230,7 +241,6 @@ def split_secret(
     placeholder part (a re-ingest) is None: the stored one stays, and a placeholder
     value's trailer lines are not kept. ValueError only for a card number in either.
     """
-    from genesis.security.card_shapes import contains_card_number
 
     first = body.partition("\n")[0]
     header = first if header is None else header
@@ -250,7 +260,7 @@ def split_secret(
         held = value if value.strip() else ""
     if detail is not None:
         description = detail.strip()
-    if contains_card_number(held) or contains_card_number(description or ""):
+    if refuses_card(held, description):
         raise ValueError(
             "a credential reference carries a payment card number; cards are "
             "never stored as references"

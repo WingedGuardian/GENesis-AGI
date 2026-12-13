@@ -1937,22 +1937,25 @@ other intake evidence retains its dated basis.
   once it has no live units. SQLite retains at most one active generation per
   source, keyed by a digest of the source identity. The read-only query CLI
   blocks access to receipt rows, and backups follow existing retention.
-  If the receipt itself cannot be saved, the incomplete manifest entry records
-  the unit IDs that generation's own writes returned. The next matching request
-  extracts the source again first; the insert-only writer reuses identical
-  credentials. It first records the units it stored on the incomplete entry,
-  so a later failure leaves them retirable. If any credential is still
-  unwritten, it deletes nothing and carries the candidates forward. Otherwise,
-  under the knowledge writer lock, it deletes only that generation's
-  credentials the new extraction did not reuse, and only when the
-  held record shows an untrusted write whose provenance is this source and no
-  other source or receipt owns the unit. User-edited credentials, other
-  writers' credentials and earlier generations' credentials are kept. A failed
-  extraction deletes nothing. A failed retirement, a failed publication or an
-  unreadable manifest returns an error with the incomplete entry kept, so the
-  request stays retryable and is never cached.
-  Quality flags distinguish pending writes, unavailable retry state, a rebuilt
-  source and permanent card refusals.
+  The receipt is written ahead: the source's other units are stored first, then
+  the receipt is saved with every credential unit pending, and only then is
+  each credential written, with its acknowledgement in the same transaction.
+  A receipt that cannot be saved means no credential is written; the source is
+  published incomplete and the next matching request extracts it again. A crash
+  after the save leaves a receipt that replays exactly the unwritten
+  credentials. A unit is held unless the credential writer would refuse it as
+  a card number (one shared predicate, `reference_ops.refuses_card`); a refused
+  unit is never sent to the writer. A local file whose revision cannot be
+  verified gets no receipt: its credentials are written directly, and a failed
+  one is reported and not retried, since nothing could replay it and extracting
+  again could store a reworded copy of one that was written. Nothing on these
+  paths deletes a stored credential. A
+  distillation that failed and yielded no units publishes the source
+  incomplete; a partial failure is flagged `distillation_incomplete` and
+  cached, because extracting again would rewrite, and could duplicate, the
+  credentials the other chunks yielded.
+  Quality flags distinguish pending writes, unavailable retry state and
+  permanent card refusals.
   Scoped caller-file change: optional orchestrator read locations keep original
   source/directory identities in manifest/cache/tree keys; actual file extraction,
   original copies and PageIndex uploads use the read location. Omitted options

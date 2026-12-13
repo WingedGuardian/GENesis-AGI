@@ -185,7 +185,6 @@ class ManifestManager:
         ingest_options: str | None = None,
         incomplete: bool = False,
         retry_generation: str | None = None,
-        generation_unit_ids: list[str] | None = None,
     ) -> None:
         """Register a source in the manifest.
 
@@ -194,38 +193,14 @@ class ManifestManager:
         unchanged (serve cache) via ``has_unchanged_source``. Additive JSON key —
         entries written before this existed carry no ``content_hash`` and read as
         *changed* the first time (re-distill once, then stabilize).
-
-        ``generation_unit_ids`` (incomplete entries only) names the units this
-        generation's own writes returned, apart from the IDs it carried over.
-        It survives a failed receipt save, so recovery can retire only them.
         """
         with self._edit() as manifest:
             entry = self._source_entry(
                 source, source_type, extracted_path, original_path, unit_ids or [], content_hash,
                 ingest_options, incomplete, retry_generation,
             )
-            if incomplete and generation_unit_ids is not None:
-                entry["generation_unit_ids"] = list(generation_unit_ids)
             manifest[self.source_hash(source)] = entry
             self._save(manifest)
-
-    def add_generation_units(self, source: str, retry_generation: str, unit_ids: list[str]) -> None:
-        """Record a rebuild attempt's stored units on the incomplete generation it replaces."""
-        with self._edit() as manifest:
-            entry = manifest.get(self.source_hash(source))
-            if entry is None or not entry.get("incomplete") or entry.get("retry_generation") != retry_generation:
-                return
-            for field in ("unit_ids", "generation_unit_ids"):
-                entry[field] = list(dict.fromkeys([*entry.get(field, []), *unit_ids]))
-            self._save(manifest)
-
-    def units_owned_elsewhere(self, source: str) -> set[str]:
-        """Unit IDs other live sources own. Strict: an unreadable manifest raises."""
-        key = self.source_hash(source)
-        return {
-            unit_id for h, entry in self._load(strict=True).items()
-            if h != key and not entry.get("tombstoned") for unit_id in entry.get("unit_ids", [])
-        }
 
     @staticmethod
     def _source_entry(
@@ -272,8 +247,6 @@ class ManifestManager:
             else:
                 entry["unit_ids"] = unit_ids
                 entry["incomplete"] = incomplete
-                if not incomplete:
-                    entry.pop("generation_unit_ids", None)
             self._save(manifest)
             return entry.get("pageindex_doc_id"), False
 
