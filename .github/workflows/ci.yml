@@ -57,7 +57,10 @@ jobs:
         run: pip install mypy
       - name: Run mypy
         # Run mypy on the src/ genesis packages; report errors per-package.
-        # Packages with `strict = true` in pyproject.toml are type-checked strictly.
+        # The three packages below carry explicit per-module strict flags in
+        # pyproject.toml (`strict = true` in an override would spill globally).
+        # `--strict` here adds the one global-only strict flag
+        # (`warn_redundant_casts`) for these targeted runs only.
         # All other packages use the permissive baseline (ignore_missing_imports).
         run: |
           # Collect per-package error counts. mypy takes filesystem paths,
@@ -77,7 +80,7 @@ jobs:
           )
           for pkg in "${PACKAGES[@]}"; do
             echo "=== mypy: $pkg ==="
-            { mypy --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
+            { mypy --strict --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
           done
       - name: Publish mypy results
         # Upload mypy output as an artifact for review; the job exits 0

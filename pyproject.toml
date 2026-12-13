@@ -251,17 +251,60 @@ quote-style = "double"
 ignore_missing_imports = true
 strict = false
 
+# Do NOT use `strict = true` in an override: mypy's config parser treats
+# `strict` as a global shortcut (it calls the global set-strict-flags
+# callback for every `strict = true`, override included, and stores no
+# per-module value), so strict flags spill onto every package checked with
+# this config. List the per-module strict flags explicitly instead.
+# `warn_redundant_casts` is the one strict flag mypy only supports globally
+# (it is not in PER_MODULE_OPTIONS, so an override would drop it with a
+# warning); CI passes `--strict` on the command line for these three
+# packages to keep that flag. The permissive baseline above stays in force
+# for everything else.
 [[tool.mypy.overrides]]
 module = ["genesis.calibration", "genesis.calibration.*"]
-strict = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
 
 [[tool.mypy.overrides]]
 module = ["genesis.cc", "genesis.cc.*"]
-strict = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
 
 [[tool.mypy.overrides]]
 module = ["genesis.knowledge", "genesis.knowledge.*"]
-strict = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
