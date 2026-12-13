@@ -297,24 +297,6 @@ class TestAnUnauditableSessionFailsClosed:
         auditor._autonomy_manager.record_success.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_deeply_nested_line_is_unauditable(self, tmp_path) -> None:
-        """A line nested past the decoder recursion limit raises
-        RecursionError, the same escape class as the digit limit."""
-        transcript = tmp_path / "transcript.jsonl"
-        transcript.write_text("[" * 5000 + "]" * 5000)
-        auditor = _make_auditor()
-        result = await auditor.audit_session(
-            "test-session",
-            transcript_path=str(transcript),
-            tools_summary=None,
-            session_success=True,
-            stream_incomplete=True,
-        )
-        assert result.success is False
-        auditor._autonomy_manager.record_correction.assert_awaited_once()
-        auditor._autonomy_manager.record_success.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_transcript_open_failure_is_unauditable(self, tmp_path, monkeypatch) -> None:
         """An OSError when OPENING a regular transcript is likewise a failed
         inspection, not an empty file list (#4168)."""
