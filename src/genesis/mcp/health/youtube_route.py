@@ -51,7 +51,7 @@ def _format(result) -> str:
     return "\n".join(lines)
 
 
-async def fetch_youtube(url: str, max_chars: int) -> tuple[dict | None, str | None]:
+async def fetch_youtube(url: str, max_chars: int, offset: int = 0) -> tuple[dict | None, str | None]:
     """``(result, None)`` on success, ``(None, error)`` when the caller should
     fall back to the ordinary fetch chain; ``(None, None)`` for a non-YouTube URL."""
     from genesis.mcp.health.web_tools import with_scheme
@@ -76,27 +76,32 @@ async def fetch_youtube(url: str, max_chars: int) -> tuple[dict | None, str | No
             return None, error  # metadata failed too: the page is the best left
         # Metadata came through: return it (it says "(no transcript)") rather
         # than a page fetch that is often only a consent or script shell.
-        return _result(url, result, max_chars, start, youtube_error=error, caption=None), None
-    return _result(url, result, max_chars, start, caption=result.caption), None
+        return _result(url, result, max_chars, start, offset=offset, youtube_error=error, caption=None), None
+    return _result(url, result, max_chars, start, offset=offset, caption=result.caption), None
 
 
-def _result(url: str, result, max_chars: int, start: float, **extra) -> dict:
+def _result(url: str, result, max_chars: int, start: float, offset: int = 0, **extra) -> dict:
     """The web_fetch result for a yt-dlp fetch.
 
     The text is attacker-authorable (captions, description), so it is wrapped in
     the keyed untrusted-content boundary like every WebFetcher page (#2568
-    review). It is clipped BEFORE wrapping, so the closing marker survives a
-    small ``max_chars``, and forged markers inside the video text are stripped.
+    review). It is clipped AFTER wrapping with the offset window, so the
+    closing marker survives a small ``max_chars``, and forged markers inside
+    the video text are stripped.  ``total_chars`` reports the full formatted
+    length; ``truncated`` says whether more text exists past the window.
     """
     content = _format(result)
-    body = strip_boundary_markers(content[:max_chars])
+    body = strip_boundary_markers(content[offset:offset + max_chars]) if offset >= 0 else strip_boundary_markers(content[:max_chars])
+    truncated = len(content) > offset + max_chars if offset >= 0 else len(content) > max_chars
+    windowed = content[offset:offset + max_chars] if offset >= 0 else content[:max_chars]
     return {
         "url": url,
         "title": result.metadata.get("title", ""),
-        "content": ContentSanitizer().wrap_content(body, ContentSource.WEB_FETCH),
+        "content": ContentSanitizer().wrap_content(windowed, ContentSource.WEB_FETCH),
         "backend_used": "yt-dlp",
         "status_code": 200,
-        "truncated": len(content) > max_chars,
+        "truncated": truncated,
+        "total_chars": len(content),
         "error": None,
         **extra,
         "tls_verified": result.tls_verified,

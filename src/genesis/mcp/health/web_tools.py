@@ -154,6 +154,9 @@ async def _try_tinyfish_fetch(url: str, max_chars: int, offset: int = 0) -> dict
         if results:
             item = results[0]
             text = item.get("text", "")
+            # Classify challenge on FULL text before windowing, to avoid weak-
+            # marker false positives when the window truncates the challenge sign.
+            was_block = _is_challenge_response(text, 200)
             content, total_chars, truncated = _apply_offset_window(text, max_chars, offset)
             return {
                 "url": item.get("url", url),
@@ -165,6 +168,7 @@ async def _try_tinyfish_fetch(url: str, max_chars: int, offset: int = 0) -> dict
                 "total_chars": total_chars,
                 "error": None,
                 "latency_ms": round(item.get("latency_ms", 0), 1),
+                "soft_block": was_block,
             }
         logger.debug("TinyFish returned empty results for %s", url)
     except Exception as exc:
@@ -407,8 +411,9 @@ def _fetcher_result_to_dict(result, max_chars: int, offset: int = 0) -> dict:
     total_chars = getattr(result, "total_chars", None)
     if total_chars is None:
         total_chars = len(available)
+    normalized_offset = max(offset, 0)
     content, _total, _truncated = _apply_offset_window(available, max_chars, offset)
-    truncated = total_chars > offset + max_chars
+    truncated = total_chars > normalized_offset + max_chars
     return {
         "url": result.url,
         "title": result.title,
@@ -449,7 +454,9 @@ async def _impl_web_fetch(
     if backend == "auto":
         # Primary: TinyFish (free, server-side anti-bot, JS rendering)
         tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
-        if tf_result is not None and not _is_block_result(tf_result):
+        # Use the pre-computed full-text soft_block from the adapter so that
+        # challenge classification is not affected by windowing/truncation.
+        if tf_result is not None and not tf_result.get("soft_block", False):
             return tf_result
 
         # Fallback: Scrapling/httpx via WebFetcher
@@ -459,7 +466,8 @@ async def _impl_web_fetch(
         out["latency_ms"] = round(latency, 1)
 
         # If challenge detected, escalate: Ladder (lightweight) → Crawl4AI (heavy)
-        if _is_block_fetch_result(result):
+        tinyfish_was_block = tf_result is not None and tf_result.get("soft_block", False)
+        if _is_block_fetch_result(result) or tinyfish_was_block:
             logger.info("Challenge detected for %s, trying Ladder proxy", url)
             ladder_result = await _try_ladder_fetch(url, max_chars, offset)
             if ladder_result is not None and not _is_block_result(ladder_result):
@@ -477,7 +485,7 @@ async def _impl_web_fetch(
     elif backend == "tinyfish":
         tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
         if tf_result is not None:
-            if _is_block_result(tf_result):
+            if tf_result.get("soft_block", False):
                 return _mark_block(tf_result, "anti-bot challenge page")
             return tf_result
         return {"url": url, "error": "TinyFish fetch failed or unavailable", "backend_used": "tinyfish"}
@@ -908,7 +916,7 @@ async def _web_fetch_unwrapped(
             return await _impl_web_fetch_multi(urls, max_chars, offset)
         return await _overlay_video_batch(urls, normalized, max_chars, offset)
     if backend == "auto":
-        yt, yt_error = await fetch_youtube(url.strip(), max_chars)
+        yt, yt_error = await fetch_youtube(url.strip(), max_chars, offset)
         if yt is not None:
             return yt
         if yt_error is not None:
@@ -931,7 +939,7 @@ async def _linkedin_post(url: str, max_chars: int, offset: int = 0) -> dict:
 
     async def captions() -> dict:
         try:
-            return await fetch_linkedin_captions(url, max_chars)
+            return await fetch_linkedin_captions(url, max_chars, offset)
         except Exception as exc:  # the page must survive a failed caption lookup
             logger.warning("LinkedIn caption lookup failed for %s", url, exc_info=True)
             return {"video_error": f"{type(exc).__name__}: {exc}"}
