@@ -4,6 +4,7 @@ modes, the writer and the strip backstop. Every transcript here is synthetic."""
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from genesis.db.schema import create_all_tables
 
 NOW = datetime(2026, 12, 2, 11, 0, tzinfo=UTC)
 OLD = (NOW - timedelta(hours=30)).isoformat().replace("+00:00", "Z")
+OLD_NS = int((NOW - timedelta(days=40)).timestamp()) * 10**9
 SID = "00000000-0000-4000-8000-0000000000"
 
 
@@ -233,6 +235,81 @@ async def test_live_appends_exactly_one_title_line(db, folder, settings):
     assert again["skipped"]["marked"] == 1 and path.read_bytes() == after
 
 
+def set_times(path: Path, ns: int) -> None:
+    os.utime(path, ns=(ns, ns))
+
+
+async def test_live_mark_keeps_the_transcript_mtime(db, folder, settings):
+    # The /resume picker loads its first page by mtime (#5591).
+    path = write(folder, SID + "23", entries())
+    set_times(path, OLD_NS)
+    summary = await sweep_run(db, Router(), folder, settings)
+    assert summary["marked"] == 1
+    assert path.read_text().count("✓ Flaky test fix") == 1
+    assert path.stat().st_mtime_ns == OLD_NS
+
+
+def test_times_stay_bumped_when_another_writer_appended_too(folder):
+    path = write(folder, SID + "24", entries())
+    set_times(path, OLD_NS)
+    title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "24")
+    resumed = json.dumps({"type": "user", "timestamp": NOW.isoformat()}) + "\n"
+    sweep.keeping_times(path, sweep.append_line, path, title + resumed)
+    assert path.stat().st_mtime_ns != OLD_NS
+
+
+def test_a_write_that_added_nothing_restores_nothing(folder, monkeypatch):
+    path = write(folder, SID + "25", entries())
+    calls = []
+    monkeypatch.setattr(sweep.os, "utime", lambda *a, **k: calls.append(a))
+    assert sweep.keeping_times(path, lambda: False) is False
+    assert calls == []
+
+
+def test_a_title_someone_else_added_while_strip_wrote_nothing_keeps_its_mtime(folder):
+    path = write(folder, SID + "27", entries())
+    set_times(path, OLD_NS)
+    renamed = sweep.strip_hook().title_line("Renamed meanwhile", SID + "27")
+
+    def strip_found_nothing():
+        sweep.append_line(path, renamed)  # Claude Code's /rename lands during the scan
+        return False
+
+    assert sweep.keeping_times(path, strip_found_nothing) is False
+    assert path.stat().st_mtime_ns != OLD_NS
+
+
+def test_an_append_racing_the_restore_keeps_a_current_mtime(folder, monkeypatch):
+    path = write(folder, SID + "28", entries())
+    set_times(path, OLD_NS)
+    resumed = json.dumps({"type": "user", "timestamp": NOW.isoformat()}) + "\n"
+    real_utime = os.utime
+
+    def utime_after_a_resume(target, *args, **kwargs):
+        if kwargs.get("ns") == (OLD_NS, OLD_NS):  # Claude Code lands just before the restore
+            with Path(target).open("a") as handle:
+                handle.write(resumed)
+        real_utime(target, *args, **kwargs)
+
+    monkeypatch.setattr(sweep.os, "utime", utime_after_a_resume)
+    title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "28")
+    sweep.keeping_times(path, sweep.append_line, path, title)
+    assert path.read_text().endswith(resumed)
+    assert path.stat().st_mtime_ns != OLD_NS
+
+
+def test_a_failed_restore_does_not_fail_the_write(folder, monkeypatch):
+    path = write(folder, SID + "26", entries())
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("not the owner")
+
+    monkeypatch.setattr(sweep.os, "utime", refuse)
+    title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "26")
+    sweep.keeping_times(path, sweep.append_line, path, title)
+    assert path.read_text().endswith(title)
+
+
 async def test_writer_skips_a_transcript_that_changed_after_judging(db, folder):
     path = write(folder, SID + "21", entries())
     facts = sweep.read_facts(path)
@@ -270,12 +347,14 @@ async def test_backstop_strips_a_marked_session_the_owner_came_back_to(db, folde
         db, session_id=sid, verdict="MARK", size_at_judge=1, last_entry_ts_at_judge=OLD
     )
     await resume_marks.mark(db, sid)
+    set_times(path, OLD_NS)
     summary = await sweep_run(db, Router(), folder, settings)
     assert summary["stripped"] == 1
     assert path.read_text().splitlines()[-1] == sweep.strip_hook().title_line(
         "Flaky test fix", sid
     ).rstrip("\n")
     assert (await resume_marks.get(db, sid))["stripped_seen_at"]
+    assert path.stat().st_mtime_ns == OLD_NS
 
 
 async def test_retires_rows_for_gone_transcripts_but_never_on_an_empty_folder(db, folder, settings):
