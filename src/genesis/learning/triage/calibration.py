@@ -17,9 +17,7 @@ import contextlib
 import json
 import logging
 import math
-import os
 import re
-import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,6 +27,7 @@ from genesis.learning.events import LEARNING_EVENTS
 from genesis.learning.triage.classifier import TriageClassifier
 from genesis.learning.types import CalibrationRules, InteractionSummary
 from genesis.observability.types import Severity, Subsystem
+from genesis.util.atomic import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
@@ -526,14 +525,10 @@ class TriageCalibrator:
     def _save_state(self, state: dict) -> None:
         path = self._state_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                "w", dir=path.parent, delete=False, suffix=".tmp"
-            ) as handle:
-                json.dump(state, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-                temp_path = Path(handle.name)
-            os.replace(temp_path, path)
+            atomic_write_text(
+                path,
+                json.dumps(state, indent=2, sort_keys=True) + "\n",
+            )
         except OSError:
             logger.warning("Could not persist triage calibration state", exc_info=True)
 
