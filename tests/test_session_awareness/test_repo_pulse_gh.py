@@ -160,7 +160,9 @@ def _open_pr(number, updated, **extra):
 @pytest.mark.asyncio
 async def test_list_open_prs_requests_open_state_and_fields():
     prs = [_open_pr(2, "2026-08-10T00:00:00Z"), _open_pr(1, "2026-08-01T00:00:00Z")]
-    run = _fake_runner({"repo": (0, "owner/real-repo\n", ""), "pr": (0, json.dumps(prs), "")})
+    run = _fake_runner(
+        {"repo": (0, "owner/real-repo\n", ""), "pr": (0, json.dumps(prs), ""), "api": _NO_MARKED}
+    )
     out = await gh.list_open_prs(runner=run)
     assert out["repo"] == "owner/real-repo"
     assert out["limit_hit"] is False
@@ -178,10 +180,11 @@ async def test_list_open_prs_requests_open_state_and_fields():
 
 @pytest.mark.asyncio
 async def test_list_open_prs_explicit_repo_skips_resolve():
-    run = _fake_runner({"pr": (0, "[]", "")})
+    run = _fake_runner({"pr": (0, "[]", ""), "api": _NO_MARKED})
     out = await gh.list_open_prs(repo="o/r", runner=run)
     assert out == {"repo": "o/r", "prs": [], "limit_hit": False}
-    assert len(run.calls) == 1
+    # The stalest-first listing, then the stale-marked one; no slug resolve.
+    assert [argv[1] for argv in run.calls] == ["pr", "api"]
 
 
 @pytest.mark.asyncio
@@ -210,7 +213,7 @@ async def test_list_open_prs_malformed_rows_dropped():
         {"number": "2", "updatedAt": "2026-08-02T00:00:00Z"},  # str number
         "not a dict",
     ]
-    run = _fake_runner({"pr": (0, json.dumps(raw), "")})
+    run = _fake_runner({"pr": (0, json.dumps(raw), ""), "api": _NO_MARKED})
     out = await gh.list_open_prs(repo="o/r", runner=run)
     assert [p["number"] for p in out["prs"]] == [1]
 
@@ -218,8 +221,97 @@ async def test_list_open_prs_malformed_rows_dropped():
 @pytest.mark.asyncio
 async def test_list_open_prs_limit_hit_is_loud():
     prs = [_open_pr(i, "2026-08-01T00:00:00Z") for i in range(3)]
-    run = _fake_runner({"pr": (0, json.dumps(prs), "")})
+    run = _fake_runner({"pr": (0, json.dumps(prs), ""), "api": _NO_MARKED})
     out = await gh.list_open_prs(repo="o/r", limit=3, runner=run)
+    assert out["limit_hit"] is True
+
+
+def _marked_page(nodes, *, more=False):
+    """A GraphQL answer for the stale-marked listing."""
+    return json.dumps(
+        {"data": {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": more}, "nodes": nodes}}}}
+    )
+
+
+_NO_MARKED = (0, _marked_page([]), "")
+
+
+def _marked_node(number, updated, events, *, typename="User", login="human"):
+    return {
+        "number": number,
+        "title": f"pr {number}",
+        "url": f"https://x/pull/{number}",
+        "isDraft": True,
+        "mergeable": "MERGEABLE",
+        "updatedAt": updated,
+        "createdAt": "2026-06-01T00:00:00Z",
+        "author": {"login": login, "__typename": typename},
+        "timelineItems": {"nodes": events},
+    }
+
+
+def _labeled(name, actor, at):
+    return {"createdAt": at, "label": {"name": name}, "actor": {"login": actor}}
+
+
+@pytest.mark.asyncio
+async def test_list_open_prs_adds_stale_marked_prs_with_their_marking_time():
+    # A PR the inactive-PR workflow marked has an updatedAt of the marking time, so
+    # the stalest-first window can omit it; the stale-marked listing brings it back
+    # with staleMarkedAt, and its row replaces the first listing's for the same PR.
+    marked_at = "2026-08-20T06:17:30Z"
+    nodes = [
+        _marked_node(
+            2,
+            marked_at,
+            [
+                _labeled("stale", "human", "2026-08-01T00:00:00Z"),
+                _labeled("stale", "github-actions", "2026-08-10T00:00:00Z"),
+                _labeled("stale", "github-actions", marked_at),
+                _labeled("kind:gap", "github-actions", "2026-08-21T00:00:00Z"),
+            ],
+        ),
+        _marked_node(9, "2026-08-20T00:00:00Z", [_labeled("stale", "human", "2026-08-20T00:00:00Z")]),
+        _marked_node(11, "2026-08-20T00:00:00Z", [], typename="Bot", login="renovate"),
+    ]
+    stalest = [_open_pr(1, "2026-08-01T00:00:00Z"), _open_pr(2, "2026-08-02T00:00:00Z")]
+    run = _fake_runner({"pr": (0, json.dumps(stalest), ""), "api": (0, _marked_page(nodes), "")})
+    out = await gh.list_open_prs(repo="o/r", runner=run)
+    rows = {p["number"]: p for p in out["prs"]}
+    assert sorted(rows) == [1, 2, 9, 11]
+    assert out["limit_hit"] is False
+    assert rows[2]["staleMarkedAt"] == marked_at  # the workflow's latest stale event
+    assert rows[2]["updatedAt"] == marked_at  # the listing's row replaced the first
+    assert rows[9]["staleMarkedAt"] is None  # a person's label is not a marking
+    assert rows[11]["author"] == {"login": "renovate", "is_bot": True}
+    assert "staleMarkedAt" not in rows[1]
+    gql = next(a for a in run.calls if a[1] == "api")
+    query = next(a for a in gql if a.startswith("query="))
+    assert 'labels:["stale"]' in query and "states:OPEN" in query and "LABELED_EVENT" in query
+
+
+@pytest.mark.asyncio
+async def test_list_open_prs_stale_marked_listing_failure_is_error():
+    for answer in ((1, "", "HTTP 502"), (0, "not json", ""), (0, json.dumps({"data": {"repository": {}}}), "")):
+        run = _fake_runner({"pr": (0, "[]", ""), "api": answer})
+        out = await gh.list_open_prs(repo="o/r", runner=run)
+        assert "error" in out
+
+
+@pytest.mark.asyncio
+async def test_list_open_prs_stale_marked_listing_tolerates_malformed_events():
+    node = _marked_node(3, "2026-08-20T00:00:00Z", [])
+    node["timelineItems"] = ["not", "a", "dict"]
+    bad_events = _marked_node(4, "2026-08-20T00:00:00Z", ["x", {"label": "stale", "actor": ["github-actions"]}])
+    run = _fake_runner({"pr": (0, "[]", ""), "api": (0, _marked_page([node, bad_events]), "")})
+    out = await gh.list_open_prs(repo="o/r", runner=run)
+    assert {p["number"]: p["staleMarkedAt"] for p in out["prs"]} == {3: None, 4: None}
+
+
+@pytest.mark.asyncio
+async def test_list_open_prs_stale_marked_listing_more_pages_is_loud():
+    run = _fake_runner({"pr": (0, "[]", ""), "api": (0, _marked_page([], more=True), "")})
+    out = await gh.list_open_prs(repo="o/r", runner=run)
     assert out["limit_hit"] is True
 
 
