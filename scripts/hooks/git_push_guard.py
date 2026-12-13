@@ -4267,9 +4267,9 @@ def _foreign_editor(node: object, rest_id: object) -> str | None:
     for row in rows:
         if not isinstance(row, dict):
             return _HISTORY_UNREADABLE
-        for role in ("editor", "deletedBy"):
-            actor = row.get(role)
-            if role == "deletedBy" and actor is None:
+        for field in ("editor", "deletedBy"):
+            actor = row.get(field)
+            if field == "deletedBy" and actor is None:
                 continue
             if not isinstance(actor, dict) or not actor.get("login"):
                 return "an unknown account"

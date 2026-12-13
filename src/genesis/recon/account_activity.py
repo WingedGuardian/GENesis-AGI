@@ -1161,8 +1161,8 @@ class AccountActivityMonitor:
             # payload does not carry at all; hence the flag, read by
             # `_window_actor`. Inside the window it attributes. Outside it, it
             # testifies to nothing.
-            for actor_field in ("committer", "author"):
-                stamp = (meta.get(actor_field) or {}).get("date")
+            for field in ("committer", "author"):
+                stamp = (meta.get(field) or {}).get("date")
                 if isinstance(stamp, str) and stamp:
                     thread = {**thread, "created_at": stamp, _COMMIT_DATE_FLAG: True}
                     break
