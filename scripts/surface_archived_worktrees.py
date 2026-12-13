@@ -33,6 +33,7 @@ is never blocked. Output routes through `hook_output.BoundedStdout`.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -108,10 +109,8 @@ def _save_shown(sid: str, names: set[str], now: datetime) -> None:
             tmp.write_text(json.dumps(pruned), encoding="utf-8")
             os.replace(tmp, path)
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
     except OSError:
         pass
 
