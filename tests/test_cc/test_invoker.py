@@ -6148,6 +6148,9 @@ def test_O_EXCL_refuses_a_name_planted_between_the_purge_and_the_create(
     seal.mkdir()
     (seal / "hosts.yml").write_text("github.com:\n  oauth_token: LEAKED\n")
     monkeypatch.setattr(inv_mod, "_SEALED_GH_CONFIG_DIR", seal)
+    # The audit event omits dir_fd. Match cwd to the owned descriptor's
+    # directory so the observer resolves the same fixture entry as openat.
+    monkeypatch.chdir(seal)
 
     real_purge = inv_mod._purge_dir_entries
     planted: list[str] = []

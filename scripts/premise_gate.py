@@ -53,6 +53,19 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    not run on that event, so it stays as set until the next event the gate does
    run on (an edit, a reopen, a ``bug`` relabel, ``devin-ready`` applied; owner
    ruling 2026-11-15).
+4. **Required labels.** The label job also holds every issue created from
+   ``issue_labels.EPOCH`` to exactly one ``kind:``, ``area:``, ``source:`` and
+   ``priority:`` label (``config/issue_labels.yaml``; ``scripts/issue_labels.py``
+   has the rule the filing hook and script share). It adds what it can derive,
+   only on an empty axis: ``kind:defect`` from ``bug`` or the bug form, and
+   ``source:contributor`` for an outside author. Whatever is still missing,
+   doubled or not an allowed value gets ``labels-missing``, which is removed once
+   all four axes are right. Adding or removing an axis label by hand runs the
+   job again, so a fix clears the flag. It judges its own additions in the same
+   run: an edit made with the workflow's token starts no new run. An unreadable
+   label file skips this rule (the log says so) and leaves the other labels to
+   the rules above. Not covered: an issue a workflow opens with its own token,
+   which starts no run at all, so those filers pass their labels themselves.
 
 ``python3 scripts/premise_gate.py check <issue>`` is the read-only check a
 session runs BEFORE applying ``devin-ready`` (exit 0 ready, 1 answers missing or
@@ -78,6 +91,7 @@ the parser and to ``gh`` only as argv list items or a file, never through a shel
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -93,6 +107,11 @@ import plan_doc as _plan_doc  # noqa: E402
 import plan_premise_gate as _plan_gate  # noqa: E402
 from plan_doc import premise_answers, strip_quoted  # noqa: E402
 from plan_premise_gate import _QUESTIONS, _empty, _problem  # noqa: E402
+
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.append(_SCRIPTS)  # after the hooks dir, so sibling names stay the hooks'
+import issue_labels as _labels  # noqa: E402
 
 MISSING_LABEL = "premises-missing"
 #: Answer 2 says ``Stated: nowhere``: nothing states the behaviour the issue asks
@@ -134,6 +153,14 @@ _LABEL_DEFS = {
         "No What happens or Expected section; see .claude/docs/premise-check.md",
     ),
 }
+LABELS_FLAG = "labels-missing"
+#: Set by ``live`` on an issue whose current labels could not be read; rule 4
+#: then derives no label, and syncs only the flag.
+STALE = "_labels_stale"
+_LABEL_DEFS[LABELS_FLAG] = (
+    "D93F0B",
+    "Needs exactly one kind:, area:, source: and priority: label; see config/issue_labels.yaml",
+)
 DEVIN_LABEL = "devin-ready"
 BUG_LABEL = "bug"
 #: A bug report answers whether the bug is REAL, not how to build a change (owner
@@ -464,6 +491,51 @@ def _sync_sections_label(plan: Plan, issue: dict, labels: set[str]) -> None:
         plan.remove.append(SECTIONS_LABEL)
 
 
+def _sync_labels_flag(plan: Plan, issue: dict, labels: set[str]) -> None:
+    """Rule 4: add the derivable axis labels and bring ``labels-missing`` in line,
+    judged on the labels as they will be once this run's additions land. Before
+    ``issue_labels.EPOCH`` it only removes the flag. A real event always carries
+    ``created_at``; a payload without one reads as old, so it is never flagged."""
+    if (issue.get("created_at") or "") < _labels.EPOCH:
+        if LABELS_FLAG in labels:
+            plan.remove.append(LABELS_FLAG)
+        return
+    try:
+        axes = _labels.load()
+    except _labels.LabelConfigError as exc:
+        print(f"premise_gate: required-label check skipped: {exc}", file=sys.stderr)
+        return
+    if issue.get(STALE):
+        # A derived label cannot be taken back (``--add-label`` never replaces),
+        # so none is derived from a stale snapshot. The flag still follows it: any
+        # label change since fired its own event, queued behind this run, which
+        # judges the flag again.
+        print(
+            "premise_gate: no labels derived: the issue's current labels could not be read",
+            file=sys.stderr,
+        )
+        add: list[str] = []
+    else:
+        add = _labels.derived(
+            labels,
+            axes,
+            bug_form=is_bug_form(issue.get("body") or ""),
+            external=_labels.external_author(issue),
+        )
+    plan.add.extend(add)
+    owed = _labels.gaps([*labels, *add], axes)
+    if owed and LABELS_FLAG not in labels:
+        plan.add.append(LABELS_FLAG)
+    elif not owed and LABELS_FLAG in labels:
+        plan.remove.append(LABELS_FLAG)
+
+
+def _axis_label(name: str | None) -> bool:
+    return isinstance(name, str) and name.casefold().startswith(
+        tuple(f"{a}:" for a in _labels.AXES)
+    )
+
+
 def sections_message(missing: Sequence[str], body: str = "") -> str:
     """The fix for a body without its narrative sections, for whoever files it.
     A section whose heading is there but holds no prose is named as such, so the
@@ -521,8 +593,9 @@ def owed_answers(issue: dict) -> tuple[str, list[int]]:
     after it. A test pins that agreement cell by cell, at one commit: the hook runs
     the local copy, the Action the default branch's.
 
-    It adds no module, deliberately: the Action sparse-checks out exactly five
-    files, so a new module here would fail every run there. ``issue`` needs
+    It adds no module, deliberately: the Action sparse-checks out a fixed file
+    list (``.github/workflows/premise-gate.yml``), so a new module here fails every
+    run there until it joins that list. ``issue`` needs
     ``body``, ``labels`` and ``created_at``; a caller filing a new issue passes the
     current UTC time.
     """
@@ -611,15 +684,21 @@ def decide(event: dict) -> Plan:
         _sync_proposal_label(plan, issue, labels)
         _sync_summary_label(plan, issue, labels)
         _sync_sections_label(plan, issue, labels)
+        # Not _sync_labels_flag: the label job alone owns labels-missing. This job
+        # has no concurrency group, so a run that read the labels before a hand fix
+        # could land a stale flag the label job never re-checks.
         return plan
 
-    relabelled_bug = action in ("labeled", "unlabeled") and changed == BUG_LABEL
-    if action not in ("opened", "edited", "reopened") and not relabelled_bug:
+    relabelled = action in ("labeled", "unlabeled") and (
+        changed == BUG_LABEL or _axis_label(changed)
+    )
+    if action not in ("opened", "edited", "reopened") and not relabelled:
         return plan
     _sync_missing_label(plan, issue, labels, may_add=_may_add(issue))
     _sync_proposal_label(plan, issue, labels)
     _sync_summary_label(plan, issue, labels)
     _sync_sections_label(plan, issue, labels)
+    _sync_labels_flag(plan, issue, labels)
     return plan
 
 
@@ -702,7 +781,8 @@ def apply(plan: Plan, number: int, run: Runner = _gh) -> int:
 
     Removing ``devin-ready`` goes FIRST and on its own, so no later or cosmetic
     step (creating a label, the comment) can stand between a paid trigger and
-    its removal. Each label in ``_LABEL_DEFS`` is created before it is added;
+    its removal. Each label in ``_LABEL_DEFS`` (and each axis label from
+    ``config/issue_labels.yaml``, for a derived add) is created before it is added;
     creating it fails when it already exists, which is the usual case, so that
     exit code is ignored: if the label really is missing, the add that follows
     fails and that failure is reported.
@@ -714,9 +794,12 @@ def apply(plan: Plan, number: int, run: Runner = _gh) -> int:
         codes.append(removed)
         if removed != 0:
             comment = comment.replace(REMOVED_LINE, NOT_REMOVED_LINE, 1)
+    defs = dict(_LABEL_DEFS)
+    with contextlib.suppress(_labels.LabelConfigError):
+        defs.update(_labels.load().defs)  # derived axis labels, for a repo that lacks one
     for name in plan.add:
-        if name in _LABEL_DEFS:
-            color, description = _LABEL_DEFS[name]
+        if name in defs:
+            color, description = defs[name]
             run(["label", "create", name, "--color", color, "--description", description])
     edit: list[str] = []
     for name in plan.add:
@@ -769,13 +852,19 @@ def live(event: dict, view: Viewer = _view) -> dict:
     number = issue.get("number")
     current = view(number) if isinstance(number, int) else None
     if not isinstance(current, dict):
-        return event
+        # Rule 4 adds labels: ``--add-label`` never replaces, so a label derived
+        # from a stale snapshot would land beside one added since (``STALE``).
+        return {**event, "issue": {**issue, STALE: True}}
     merged = dict(issue)
     merged["body"] = current.get("body") or ""
     # A read with no label LIST tells us nothing about the labels: keep the
     # event's, so the guard never mistakes "unknown" for "devin-ready is gone".
     live_labels = current.get("labels")
-    merged["labels"] = live_labels if isinstance(live_labels, list) else issue.get("labels") or []
+    if isinstance(live_labels, list):
+        merged["labels"] = live_labels
+    else:
+        merged["labels"] = issue.get("labels") or []
+        merged[STALE] = True
     merged["created_at"] = current.get("createdAt") or issue.get("created_at")
     return {**event, "issue": merged}
 

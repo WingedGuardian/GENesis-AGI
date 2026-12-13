@@ -359,6 +359,37 @@ dg_tier() {
     _dg_name $(( e > f ? e : f ))
 }
 
+DG_ETA_ORANGE_HOLD_S="${DG_ETA_ORANGE_HOLD_S:-90}"
+
+dg_eta_orange_hold() {
+    # The tier to act on for filesystem key $1, given its floor tier $2, the
+    # tier dg_tier gave $3 and epoch seconds $4. An ORANGE that only the
+    # time-to-full raised (floor below ORANGE) acts as YELLOW until it has
+    # lasted DG_ETA_ORANGE_HOLD_S: one bounded burst, such as a ~1 GB database
+    # dump, projects "full within the hour" for a minute and pages for nothing.
+    # A sustained writer still pages, that much later. An ORANGE from free
+    # space, and RED, are never held. The start time is persisted, so a
+    # restart does not reset it; when it cannot be saved there is no hold.
+    local key="$1" floor="$2" tier="$3" now="$4" hold="$DG_ETA_ORANGE_HOLD_S" f start
+    [[ "$hold" =~ ^(0|[1-9][0-9]{0,4})$ ]] || hold=90
+    f="$DG_STATE_DIR/etahold_${key}"
+    if [[ "$tier" != orange || "$floor" == orange || "$floor" == red ]]; then
+        rm -f -- "$f" 2>/dev/null || true
+        printf '%s' "$tier"; return
+    fi
+    if ! { read -r start < "$f"; } 2>/dev/null || ! [[ "$start" =~ ^[0-9]+$ ]] || (( start > now )); then
+        start="$now"
+        mkdir -p "$DG_STATE_DIR" 2>/dev/null || true
+        # A hold that cannot be recorded would restart on every poll and never
+        # expire, so an unsaved start acts on the unheld tier instead.
+        if ! { printf '%s\n' "$start" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null; then
+            rm -f -- "$f.tmp" 2>/dev/null || true
+            printf '%s' "$tier"; return
+        fi
+    fi
+    if (( now - start < hold )); then printf 'yellow'; else printf 'orange'; fi
+}
+
 dg_worse() {
     local a b
     a="$(_dg_rank "$1")"; b="$(_dg_rank "$2")"

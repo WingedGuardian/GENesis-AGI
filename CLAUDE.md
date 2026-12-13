@@ -59,7 +59,7 @@ NEVER use `nohup` or bare `python -m genesis serve` — a bare process holds
 the lock file and blocks the systemd unit.
 
 ```bash
-scripts/deploy_code_only.sh                      # Deploy code: locked pull + restart (launch detached: see its header)
+scripts/deploy_code_only.sh                      # Deploy code: locked pull + restart (launch detached: scripts/deploy_detached.sh code-only)
 scripts/deploy_code_only.sh pull                 # Locked pull, no restart; names what the server has not loaded
 scripts/deploy_code_only.sh restart              # Locked restart of the tree as it stands (launch detached; refuses while server-launched sessions run, --allow-killing)
 scripts/deploy_code_only.sh status               # What the server runs + a validation token (--verify <token> judges it)
@@ -123,7 +123,7 @@ gh pr checks <PR-number>                          # CI results (replaces local f
 ~/genesis/.venv/bin/python -m genesis.hostmetrics run --name N --ram GB --cpu PCT -- CMD  # Admit + cap a heavy job
 ~/genesis/.venv/bin/python -m genesis.trash put PATH --reason R  # Delete user/project data recoverably, not with rm
 curl -s http://localhost:6333/collections | jq .  # Verify Qdrant
-scripts/deploy_code_only.sh                       # Deploy main: locked pull + restart (launch detached)
+scripts/deploy_code_only.sh                       # Deploy main: locked pull + restart (launch detached: scripts/deploy_detached.sh code-only)
 systemctl --user restart genesis-server           # Bare restart, bypasses the deploy lock (NEVER nohup)
 systemctl --user status genesis-server            # Verify server running
 ```

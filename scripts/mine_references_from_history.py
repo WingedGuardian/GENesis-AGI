@@ -183,6 +183,7 @@ async def main(args: argparse.Namespace) -> None:
             reference_only_mode=True,
             start_line_override=args.start_line,
             session_filter=session_filter,
+            capture_corrections=False,
         )
 
         logger.info(

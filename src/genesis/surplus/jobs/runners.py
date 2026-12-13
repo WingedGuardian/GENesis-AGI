@@ -473,3 +473,12 @@ async def run_memory_extraction(sched: SchedulerContext) -> None:
                 **failure_details(exc=exc),
             )
         record_failure("memory_extraction", str(exc))
+
+    try:
+        from genesis.memory.relay_voice import project_relay_voice
+
+        relay_summary = await project_relay_voice(sched._db)
+        if any(relay_summary.values()):
+            logger.info("Relay voice projection results: %s", relay_summary)
+    except Exception as exc:
+        logger.warning("Relay voice projection unavailable (%s)", type(exc).__name__)

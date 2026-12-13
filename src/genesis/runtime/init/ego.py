@@ -110,8 +110,8 @@ async def init(rt: GenesisRuntime) -> None:
         # world, not Genesis infrastructure. System issues reach it only via
         # genesis ego escalations.
         config_builder = SessionConfigBuilder()
-        user_ego_mcp_path = config_builder.build_mcp_config("user_reflection")
-        genesis_ego_mcp_path = config_builder.build_mcp_config("reflection")
+        user_ego_mcp_path = config_builder.build_mcp_config("ego_cycle_user")
+        genesis_ego_mcp_path = config_builder.build_mcp_config("ego_cycle_genesis")
 
         # -- Shared components --
         # ProposalWorkflow is shared — both egos create proposals that go

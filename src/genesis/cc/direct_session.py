@@ -48,6 +48,7 @@ from genesis.cc.types import (
     origin_delivery_supported,
 )
 from genesis.observability.session_context import set_session_id as _set_obs_session
+from genesis.util.atomic import atomic_write_text
 from genesis.util.inflight import close_unit, open_unit, within
 from genesis.util.proc_kill import ProcessCleanupUncertain
 from genesis.util.tasks import tracked_task
@@ -83,6 +84,20 @@ _NO_RESULT_NOTICE = (
 _TG_MSG_CAP = 3500
 
 
+# metadata.output_text keeps this many characters of a session's result.
+_STORED_OUTPUT_CAP = 20000
+# Appended to a resent result that hit that cap with no full-result file left:
+# the rest of the text is gone, and the file must not pass for the whole.
+_EXCERPT_NOTICE = (
+    "\n\n(Stored copy ends here: a restart cut off this result's first send, "
+    f"and only its first {_STORED_OUTPUT_CAP:,} characters were kept.)"
+)
+
+
+def _result_artifact_path(session_id: str) -> Path:
+    return Path.home() / ".genesis" / "output" / f"bg-session-{session_id}.md"
+
+
 def _write_result_artifact(session_id: str, raw: str) -> str | None:
     """Write a background session's full result to ``~/.genesis/output`` so an
     oversized outcome can be delivered as a head + file pointer instead of a
@@ -90,10 +105,17 @@ def _write_result_artifact(session_id: str, raw: str) -> str | None:
     (delivery still proceeds with just the truncated head).
     """
     try:
-        out_dir = Path.home() / ".genesis" / "output"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"bg-session-{session_id}.md"
-        path.write_text(raw, encoding="utf-8")
+        path = _result_artifact_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A resend after a restart rebuilds from the stored (20,000-character)
+        # output; the file an earlier send wrote holds the full text, so keep it.
+        # Text under the cap is the whole result, so it replaces any file (one
+        # an older, non-atomic writer may have cut off). Written atomically: a
+        # file at this path is always a complete result.
+        with contextlib.suppress(FileExistsError):
+            atomic_write_text(
+                path, raw, encoding="utf-8", overwrite=len(raw) < _STORED_OUTPUT_CAP
+            )
         return str(path)
     except Exception:
         logger.error(
@@ -170,6 +192,36 @@ _NO_OPEN_QUESTION_AUTHORITY = [
 # re-enabled by a tool_exception, and refused server-side for any dispatched,
 # unsupervised caller by guard_human_gate in the tool itself.
 _NO_EDGE_TRANSCRIPTS = ["mcp__genesis-health__edge_transcripts"]
+
+# A turn an enrolled peer's message starts (a managed agent_api session) is
+# input from another agent, not the owner. These tools change the owner's
+# campaigns, tasks, experiments, goals, reflexes, cognitive state, verification
+# record, zero-drop record or indexed documents, or start sessions of their
+# own (skill_replay_run), and none refuses a dispatched caller in its own body,
+# so a peer turn must not reach them (#5502). Owner and ego dispatches keep them.
+_NO_PEER_TURN_CONTROL = [
+    "mcp__genesis-health__campaign_create",
+    "mcp__genesis-health__campaign_update",
+    "mcp__genesis-health__campaign_resume",
+    "mcp__genesis-health__campaign_trigger",
+    "mcp__genesis-health__task_control",
+    "mcp__genesis-health__experiment_run",
+    "mcp__genesis-health__evo_run",
+    "mcp__genesis-health__reflex_signal_resolve",
+    "mcp__genesis-health__cognitive_modification_rollback",
+    "mcp__genesis-health__pr_verification_close",
+    "mcp__genesis-health__ego_goal_create",
+    "mcp__genesis-health__ego_goal_update",
+    "mcp__genesis-health__ego_goal_progress",
+    "mcp__genesis-health__ego_focus_reset",
+    "mcp__genesis-health__skill_replay_run",
+    "mcp__genesis-health__zero_drop_ack",
+    "mcp__genesis-memory__document_delete",
+]
+# Recording a ruling stays open to a peer holding owner_relay, which relays the
+# owner's own decisions (a decision talked through with Muse is recorded here);
+# a peer without that grant cannot write the owner's rulings (#5502).
+_NO_PEER_TURN_RULINGS = ["mcp__genesis-health__ego_decision"]
 
 _UNIVERSAL_DISALLOW = [
     "Bash",
@@ -1139,8 +1191,12 @@ class DirectSessionRunner:
                         exc_info=True,
                     )
 
-    async def spawn(self, request: DirectSessionRequest) -> str:
-        """Fire-and-forget. Managed requests must adopt an atomic receipt."""
+    async def spawn(self, request: DirectSessionRequest, *, queue_id: str | None = None) -> str:
+        """Fire-and-forget. Managed requests must adopt an atomic receipt.
+
+        *queue_id* (a direct-session queue claim) is written on the session row
+        before the run starts, so a restart cannot lose which claim it serves.
+        """
         if request.managed:
             raise ValueError("Managed requests require a prepared receipt")
         await self._check_background(request)
@@ -1158,6 +1214,7 @@ class DirectSessionRunner:
             # skill-evolution effectiveness analyzer has usage signal.
             # (Same resolution used for prompt injection in _build_invocation.)
             skill_tags=_resolve_skills(request),
+            **({"queue_id": queue_id} if queue_id else {}),
         )
         session_id = session["id"]
 
@@ -1184,6 +1241,11 @@ class DirectSessionRunner:
 
     def is_active(self, session_id: str) -> bool:
         return session_id in self._active
+
+    def active_session_ids(self) -> frozenset[str]:
+        """Sessions this process has spawned and not yet finished: waiting for
+        a slot, running, or delivering. Empty after a restart."""
+        return frozenset(self._active)
 
     def register_admission(self, task: asyncio.Task) -> None:
         """Track a task that may adopt a receipt; refused once shutdown began."""
@@ -1430,6 +1492,9 @@ class DirectSessionRunner:
         # telemetry's preview is an unscrubbed 200-char cut, not this record.
         inventory: list[dict] = []
         start = time.monotonic()
+        # Set once complete() has recorded the run's result: a cancel after it
+        # (a restart during delivery) must not rewrite that record.
+        completed = False
 
         async def on_event(event: StreamEvent) -> None:
             nonlocal inventory
@@ -1555,6 +1620,7 @@ class DirectSessionRunner:
                 outcome=result.outcome,
                 outcome_reason=result.outcome_reason,
             )
+            completed = True
 
             # RESULT-mode: deliver the finished outcome back to the origin
             # conversation. Best-effort (own try/except) — never fails the run.
@@ -1595,6 +1661,23 @@ class DirectSessionRunner:
             # normally complete; a closed DB is caught and logged, while a
             # genuinely re-delivered second cancel propagates immediately
             # (skipping the log — same terminal task state either way).
+            if completed or await self._stored_completed(session_id):
+                # The run finished and its result is stored: keep it 'completed'.
+                # complete() writes the status before its own later awaits (cost
+                # writes, end hooks), so a cancel there is read from the row.
+                # Rewriting it 'failed' would hide that, so a rate-limit park it
+                # was closing would be reclaimed and its work sent again;
+                # close_delivered_resuming closes that park on the next tick.
+                logger.warning(
+                    "Direct session %s cancelled after it completed; its result stands",
+                    session_id[:8],
+                )
+                if not completed:
+                    # Read from the row, which may have been unreadable: a resumed
+                    # run still records the calls it made, so a later retry checks
+                    # before repeating them (own statement; it never raises).
+                    await self._record_resumed_calls(request, inventory)
+                raise
             elapsed = time.monotonic() - start
             cancel_result = DirectSessionResult(
                 session_id=session_id,
@@ -2100,6 +2183,15 @@ class DirectSessionRunner:
         # _UNIVERSAL_DISALLOW, so the edge transcript deny is added here whatever
         # the profile lists; the tool's own server-side refusal still backs it.
         disallowed += [t for t in _NO_EDGE_TRANSCRIPTS if t not in disallowed]
+        # Managed requests are exactly the peer turns (__post_init__ ties them to
+        # agent_api and refuses tool_exceptions, so nothing re-grants these). A
+        # contained peer never reaches here: it runs with no tools at all.
+        # request_from_payload does not carry `managed`, so any future path that
+        # parks or queues a managed run must carry it, or these denies are lost.
+        if request.managed:
+            disallowed += [t for t in _NO_PEER_TURN_CONTROL if t not in disallowed]
+            if not request.owner_relay:
+                disallowed += [t for t in _NO_PEER_TURN_RULINGS if t not in disallowed]
 
         # Give background sessions access to Genesis MCP servers. Profile
         # determines which servers (see module-level _PROFILE_TO_MCP, which
@@ -2254,7 +2346,7 @@ class DirectSessionRunner:
                 "profile": request.profile,
                 "caller_context": request.caller_context,
                 "origin_caller_context": request.origin_caller_context,
-                "output_text": result.output_text[:20000],
+                "output_text": result.output_text[:_STORED_OUTPUT_CAP],
                 "tools_summary": tool_counts,
                 "cc_session_id": result.cc_session_id,
                 "transcript_path": transcript_path,
@@ -2420,6 +2512,55 @@ class DirectSessionRunner:
                 return num, None
         return None, None
 
+    async def _stored_completed(self, session_id: str) -> bool:
+        """Is this session already recorded 'completed'? An unreadable status
+        counts as completed: the cancel cleanup that a False answer allows
+        overwrites the stored result, and one that is in fact still running is
+        swept by the stale-session reaper instead."""
+        db = getattr(self._rt, "_db", None)
+        if db is None:
+            return False
+        from genesis.db.crud import cc_sessions
+
+        try:
+            row = await cc_sessions.get_by_id(db, session_id)
+        except Exception:
+            logger.warning(
+                "Could not read status of %s; leaving its row as stored",
+                session_id[:8],
+                exc_info=True,
+            )
+            return True
+        return bool(row and row.get("status") == "completed")
+
+    async def redeliver_result(
+        self, request: DirectSessionRequest, session_id: str, row: dict,
+    ) -> None:
+        """Send a completed session's stored result to its origin again.
+
+        For a send a restart cut off: *row* is the session's cc_sessions row
+        (metadata, outcome, outcome_reason), as recorded when it completed.
+        """
+        meta: dict = {}
+        with contextlib.suppress(json.JSONDecodeError, TypeError):
+            loaded = json.loads(row.get("metadata") or "{}")
+            if isinstance(loaded, dict):
+                meta = loaded
+        outcome = row.get("outcome")
+        text = str(meta.get("output_text") or "")
+        if len(text) >= _STORED_OUTPUT_CAP and not _result_artifact_path(session_id).exists():
+            text += _EXCERPT_NOTICE
+        result = DirectSessionResult(
+            session_id=session_id,
+            success=not meta.get("error"),
+            output_text=text,
+            error=meta.get("error"),
+            partial=outcome == "partial",
+            outcome=outcome,
+            outcome_reason=row.get("outcome_reason"),
+        )
+        await self._deliver_result_to_origin(request, result)
+
     async def _deliver_result_to_origin(
         self,
         request: DirectSessionRequest,
@@ -2500,7 +2641,8 @@ class DirectSessionRunner:
                 if "&" in head[-6:]:
                     head = head.rsplit("&", 1)[0]
                 pointer = html_mod.escape(str(path)) if path else "(disk write failed)"
-                text = header + head + f"\n\n… (truncated) — full result saved to {pointer}"
+                saved = "stored excerpt" if _EXCERPT_NOTICE in raw else "full result"
+                text = header + head + f"\n\n… (truncated) — {saved} saved to {pointer}"
 
             if not chat_id:
                 # Origin unaddressable (non-telegram, or a chat we don't persist):

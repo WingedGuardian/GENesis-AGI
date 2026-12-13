@@ -50,7 +50,8 @@ GENESIS_READS = {'db': {'query'}, 'eval': {'results', 'datasets'}, 'handoffs': {
                  'session-address': None, 'lessons': {'list', 'sample'}, 'peers': {'list'},
                  'transcripts': {'status', 'verify'}}  # sql can write files (#3640)
 STORE_PORTS = frozenset([5000, 6333])
-DEPLOYS = frozenset(['update.sh', 'bootstrap.sh', 'restore.sh', 'backup.sh', 'disk_hygiene.sh'])
+DEPLOYS = frozenset(['update.sh', 'bootstrap.sh', 'restore.sh', 'backup.sh', 'disk_hygiene.sh',
+                     'deploy_detached.sh'])  # runs update.sh / deploy_code_only.sh in a unit
 READ_UNITS = frozenset(['status', 'show', 'is-active', 'list-units', 'cat'])
 SQL_WRITES = re.compile(r'\b(?:CREATE|VACUUM|ATTACH|DETACH|REINDEX|ANALYZE)\b', re.I)
 HOME_PATTERNS = variable_patterns('HOME|CODEX_HOME')
@@ -479,6 +480,15 @@ def _genesis_module(module, rest):
         raise Refused('Validator resource-governor runs are limited to pytest batches')
 
 
+def _filer(rest):
+    # The filer completes a tabled follow-up in the live database unless the
+    # filing is a validator's (--validation-pr), which only prints the call.
+    # The attribution is optional to the filer, so the role requires it: an
+    # issue create without it, in any spelling, refuses. A comment writes no row.
+    if not any(arg.split('=', 1)[0] in {'--validation-pr', '--comment-on'} for arg in rest):
+        raise Refused('Validator filings pass --validation-pr; the filer writes the live ledger without it')
+
+
 def _scripts(segment):
     argv, name = segment.argv, segment.exe
     operand, rest = argv[0], argv[1:]
@@ -495,10 +505,14 @@ def _scripts(segment):
             return
         kind, operand, rest = entry
         if kind == '-m':
+            if operand == 'runpy' and rest:  # `-m runpy <module>` runs that module
+                operand, rest = rest[0], rest[1:]
             if operand == 'genesis':
                 _genesis_writer(rest)
             elif operand.startswith('genesis.'):
                 _genesis_module(operand, rest)
+            elif operand.rsplit('.', 1)[-1] == 'file_tracker_issue':  # any package path
+                _filer(rest)
             return
     elif name == 'genesis':
         _genesis_writer(rest)  # The console script is the same entry point.
@@ -509,6 +523,8 @@ def _scripts(segment):
             return
         operand, rest = operands[0], operands[1:]
     script = Path(operand).name
+    if script == 'file_tracker_issue.py':
+        _filer(rest)
     if (script in DEPLOYS or (script == 'deploy_code_only.sh' and list(rest) != ['status'])
             or (script == 'watchgod' and rest and rest[0] in {'kill', 'thaw'})):
         raise Refused('Validators cannot deploy, restore, or change live services')

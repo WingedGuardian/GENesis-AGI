@@ -45,15 +45,20 @@ scope. The caller must scrub private detail and withhold a whole item only when
 a useful redacted description necessarily enables concrete disclosure harm.
 
 Usage:
-    file_tracker_issue.py --title-file T --body-file B --area area:memory \\
+    file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
+        --area area:memory --source source:session --priority priority:normal \\
         --difficulty "help wanted" [--dry-run]
-        [--validation-pr N --validation-client codex|claude-code]
+    file_tracker_issue.py --title-file T --body-file B --kind kind:gap \\
+        --area area:memory --priority priority:normal --difficulty "help wanted" \\
+        --validation-pr N --validation-client codex|claude-code [--dry-run]
+        (a validator filing is source:validation; --source may be omitted)
     file_tracker_issue.py --comment-on 123 --body-file B [--dry-run]
 
 The certainty history above describes issue creation. Comment mode performs one
 POST and read-only exact-body reconciliation; even a complete absence after an
 uncertain POST stays INDETERMINATE. It never automatically retries the POST.
-Title, area and difficulty are issue-only arguments.
+Title, kind, area, source, priority and difficulty are issue-only arguments
+(``--validation-pr`` implies ``--source source:validation``).
 
 Exit codes: 0 filed/confirmed (or dry-run OK) · 2 refused, nothing posted · 3 duplicate
 found · 4 INDETERMINATE — a post may or may not exist, reconcile before retrying
@@ -84,24 +89,13 @@ from urllib.parse import urlsplit
 VALIDATION_LABEL = "source:validation"
 VALIDATION_CLIENTS = {"codex": "Codex", "claude-code": "Claude Code"}
 
-# Mirrors of the fail-closed sets enforced server-side by
-# ``src/genesis/mcp/health/contributor_issue.py``. Duplicated deliberately —
-# importing that module pulls the whole MCP stack into a standalone script — and
-# pinned against drift by tests/test_scripts/test_file_tracker_issue.py, which
-# asserts these equal the canonical sets exactly.
-AREA_LABELS = frozenset(
-    {
-        "area:memory",
-        "area:dashboard",
-        "area:runtime",
-        "area:guardian",
-        "area:autonomy",
-        "area:channels",
-        "area:knowledge",
-        "area:eval",
-        "area:other",
-    }
-)
+# The four required axes (kind, area, source, priority) and their values come from
+# config/issue_labels.yaml at run time, through scripts/issue_labels.py, the rule
+# the issue hook and the server gate share. The difficulty set below mirrors the
+# fail-closed set in ``src/genesis/mcp/health/contributor_issue.py``. Duplicated
+# deliberately — importing that module pulls the whole MCP stack into a
+# standalone script — and pinned against drift by
+# tests/test_scripts/test_file_tracker_issue.py.
 DIFFICULTY_LABELS = frozenset(
     {
         "good first issue",
@@ -161,6 +155,73 @@ def premise_refusal(body: str) -> str:
     if missing:
         reasons.append(premise_gate.sections_message(missing, body).rstrip("\n"))
     return "\n".join(reasons)
+
+
+def _issue_evidence():
+    """``issue_evidence`` (scripts/), or None when it cannot be imported."""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import issue_evidence  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - reported by the caller
+        return None
+    return issue_evidence
+
+
+def evidence_refusal(body: str, labels: list[str]) -> str:
+    """Why ``body``'s Evidence section stops it being filed, or "" (spec R-40 to
+    R-43, applied here because no hook sees this script's gh call). A defect
+    (``kind:defect``) also owes a Cause line. A rule that cannot be loaded or
+    read refuses nothing, as ``premise_refusal`` does: it is said on stderr, and
+    the issue is filed unchecked for this rule."""
+    rule = _issue_evidence()
+    found = (
+        rule.problems(body, defect="kind:defect" in {x.casefold() for x in labels})
+        if rule
+        else None
+    )
+    if found is None:
+        _warn("the Evidence section was not checked (scripts/issue_evidence.py or its parser did not load)")
+        return ""
+    return rule.message(found) if found else ""
+
+
+def _issue_url(slug: str, posted: str) -> str | None:
+    """The issue URL in what ``create_issue`` returned, or None. That is the URL
+    gh printed, or, for a reconciled create (``<slug>#<n> (reconciled: ...)``),
+    issue ``n``'s canonical URL on ``slug``, the form ``_comment_identity`` binds.
+    Anything else is display text, which never becomes a follow-up's link."""
+    if re.fullmatch(r"https://[^\s/]+/[^\s/]+/[^\s/]+/issues/[1-9][0-9]*", posted):
+        return posted
+    m = re.fullmatch(re.escape(slug) + r"#([1-9][0-9]*) \(reconciled: .*\)", posted, re.DOTALL)
+    return f"https://github.com/{slug}/issues/{m.group(1)}" if m else None
+
+
+def _promote_tabled(body: str, posted: str, slug: str, *, validation: bool) -> None:
+    """Complete the tabled finding a ``Tabled:`` line names, now filed as the
+    issue ``posted`` names (spec R-45); a validator filing only prints the call,
+    because validators write private rows through the MCP tools alone. Never
+    raises: the issue is already filed."""
+    rule = _issue_evidence()
+    tabled = rule.tabled_id(body) if rule else None
+    if not tabled:
+        return
+    url = _issue_url(slug, posted)
+    if url is None:
+        _warn(
+            f"Tabled {tabled}: not completed, because the filing returned no issue URL; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url="<the issue URL>")
+        )
+        return
+    if validation:
+        note = (
+            f"Tabled {tabled}: a validator filing does not complete it; "
+            + rule._UPDATE_CALL.format(id=f"<the id starting {tabled}>", url=url)
+        )
+    else:
+        note = rule.promote(tabled, url, timeout=2.0)
+    _warn(note)
 
 
 def _redact_home(text: str) -> str:
@@ -448,19 +509,53 @@ def find_duplicate(slug: str, title: str, run: Runner = _run) -> int | None:
     return None
 
 
-def validate_labels(area: str, difficulty: str) -> list[str]:
-    """Both classes are mandatory, and a nonexistent label makes `gh` fail."""
-    if area not in AREA_LABELS:
+def validate_labels(
+    kind: str | None,
+    area: str | None,
+    source: str | None,
+    priority: str | None,
+    difficulty: str,
+    *,
+    validation: bool = False,
+) -> list[str]:
+    """The labels to file with: one per required axis (config/issue_labels.yaml)
+    plus the difficulty label. All are mandatory, and a nonexistent label makes
+    `gh` fail. A validator filing is ``source:validation``; any other source with
+    it is refused."""
+    if validation:
+        if source is not None and source.casefold() != VALIDATION_LABEL:
+            raise Refused(f"a validator filing is {VALIDATION_LABEL}, not {source!r}")
+        source = VALIDATION_LABEL
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import issue_labels  # noqa: PLC0415
+
+        axes = issue_labels.load()
+    except Exception as exc:  # noqa: BLE001 - a rule that cannot be read refuses
         raise Refused(
-            f"{area!r} is not a real area label. Allowed: "
-            f"{', '.join(sorted(AREA_LABELS))}. Use area:other if none fits."
+            f"the required-label file could not be read ({type(exc).__name__}); "
+            "check config/issue_labels.yaml"
+        ) from exc
+    canonical = {n.casefold(): n for names in axes.values.values() for n in names}
+    chosen = [canonical.get(x.strip().casefold(), x) for x in (kind, area, source, priority) if x]
+    owed = issue_labels.gaps(chosen, axes)
+    if owed:
+        raise Refused(
+            issue_labels.message(
+                owed,
+                axes,
+                example="--kind kind:gap --area area:memory --source source:session "
+                "--priority priority:normal",
+            ).rstrip("\n")
         )
     if difficulty not in DIFFICULTY_LABELS:
         raise Refused(
             f"{difficulty!r} is not a real difficulty/environment label. Allowed: "
             f"{', '.join(sorted(DIFFICULTY_LABELS))}."
         )
-    return [area, difficulty]
+    return [*chosen, difficulty]
 
 
 def _with_attribution(draft: str, source: str) -> str:
@@ -1097,7 +1192,11 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         "--title-file", help="issue title file (required for issue creation)"
     )
     ap.add_argument("--body-file", required=True)
-    ap.add_argument("--area", help=f"one of: {', '.join(sorted(AREA_LABELS))}")
+    axes = ("kind", "area", "source", "priority")
+    for axis in axes:
+        ap.add_argument(
+            f"--{axis}", action="append", help=f"one {axis}: label from config/issue_labels.yaml"
+        )
     ap.add_argument(
         "--difficulty", help=f"one of: {', '.join(sorted(DIFFICULTY_LABELS))}"
     )
@@ -1106,15 +1205,30 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
     ap.add_argument("--validation-client", choices=VALIDATION_CLIENTS, help="client that measured the finding")
     ap.add_argument("--dry-run", action="store_true", help="run every check, post nothing")
     args = ap.parse_args(argv)
+    for axis in axes:  # one label per axis: a repeat is refused, never last-one-wins
+        given = getattr(args, axis)
+        if given and len(given) > 1:
+            ap.error(f"--{axis} given more than once; an issue carries exactly one {axis}: label")
+        setattr(args, axis, given[0] if given else None)
     validation = (args.validation_pr, args.validation_client)
     if args.comment_on is not None:
         if args.comment_on <= 0 or any(
-            value is not None for value in (args.title_file, args.area, args.difficulty, *validation)
+            value is not None
+            for value in (
+                args.title_file, args.kind, args.area, args.source, args.priority,
+                args.difficulty, *validation,
+            )
         ):
             ap.error("--comment-on requires a positive number and accepts only comment options")
         return _comment_main(args, run)
-    if any(value is None for value in (args.title_file, args.area, args.difficulty)):
-        ap.error("issue creation requires --title-file, --area and --difficulty")
+    required = [args.title_file, args.kind, args.area, args.priority, args.difficulty]
+    if args.validation_pr is None:
+        required.append(args.source)  # a validator filing is source:validation
+    if any(value is None for value in required):
+        ap.error(
+            "issue creation requires --title-file, --kind, --area, --source (implied "
+            "by --validation-pr), --priority and --difficulty"
+        )
     if (None in validation and validation != (None, None)) or (
         args.validation_pr is not None and args.validation_pr <= 0
     ):
@@ -1162,7 +1276,14 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         if "\n" in title or "\r" in title:
             raise Refused("title contains a newline — GitHub's handling of that is unverified")
 
-        labels = validate_labels(args.area, args.difficulty)
+        labels = validate_labels(
+            args.kind,
+            args.area,
+            args.source,
+            args.priority,
+            args.difficulty,
+            validation=args.validation_pr is not None,
+        )
         source = ""
         if args.validation_pr is not None:
             client = VALIDATION_CLIENTS[args.validation_client]
@@ -1182,10 +1303,12 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
         refusal = premise_refusal(body)
         if refusal:
             raise Refused("the body is not ready to file:\n" + refusal)
+        refusal = evidence_refusal(body, labels)
+        if refusal:
+            raise Refused("the body does not say whether its problem was seen:\n" + refusal)
         if source:
             body = _with_attribution(body, source)
             body_bytes = body.encode("utf-8")
-            labels.append(VALIDATION_LABEL)
         # Only now, once the bytes have PASSED, are they snapshotted for gh.
         # Taking it before the scan would leave a scanned-clean snapshot on disk
         # for a draft that was then refused.
@@ -1252,6 +1375,10 @@ def _run_main(argv: Sequence[str] | None, run: Runner) -> int:
                     _redact_home(f"POSTED (could not write the URL to stdout): {posted}"),
                     file=sys.stderr,
                 )
+        try:
+            _promote_tabled(body, posted.strip(), slug, validation=args.validation_pr is not None)
+        except Exception as exc:  # noqa: BLE001 - the issue is posted; never report otherwise
+            _warn(f"the tabled follow-up was not completed ({type(exc).__name__}); finish it by hand")
         return _finish(0)
     except Indeterminate as exc:
         if posted:

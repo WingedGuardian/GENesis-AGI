@@ -397,15 +397,16 @@ def _acquire_checkout_lock(repo: Repo) -> int:
 #: "partial" (git wrote part of the tree and failed), "clean" (git refused and
 #: wrote nothing), "done" (the checkout is at "to"). Where it goes is the
 #: repo's (Repo.record_move): the engine writes it into the calling update.sh's
-#: own update_state.json row as "live_move" (#3492); with no caller, nowhere.
+#: own update_state.json row as "live_move" (#3492); with no caller (a hand
+#: move, the Guardian's drop), into a row of its own in the same file.
 MOVE_PHASES = ("ref", "moving", "partial", "clean", "done")
 
 
-def _write_move_record(repo: Repo, to: str, phase: str, *, before: bool) -> None:
+def _write_move_record(repo: Repo, to: str, phase: str, *, before: bool) -> bool:
     """Record the move's phase. Before the move a failure refuses (nothing has
     moved: a missing record must keep meaning "the engine never moved"); after
-    it, a failure only warns (repo.record_move decides both)."""
-    repo.record_move(to, phase, before=before)
+    it, a failure only warns (repo.record_move decides both). True when written."""
+    return bool(repo.record_move(to, phase, before=before))
 
 
 def move_checkout(
@@ -506,14 +507,15 @@ def _move_checkout_locked(
                 # write error; MEASURED, git 2.43). Compare, never infer.
                 changed = sorted({rec[3:] for rec in before ^ _worktree_status(repo, move_paths)})
                 if changed:
-                    _write_move_record(repo, plan.tip, "partial", before=False)
+                    recorded = _write_move_record(repo, plan.tip, "partial", before=False)
                     more = f"\n  … and {len(changed) - 20} more" if len(changed) > 20 else ""
-                    # Recorded in update.sh's row, the move is one the repair reads;
-                    # a hand run records nothing, so its paths go back by hand.
+                    # Recorded (in update.sh's row or a hand move's own), the move is
+                    # one the repair reads; a record that could not be written
+                    # leaves the paths to go back by hand.
                     put_back = (
                         "Put them back with scripts/deploy_candidates repair-move (it saves every "
                         "path it changes under ~/.genesis/deploy-backups/ first)"
-                        if repo.env.get("DEPLOY_CANDIDATES_OWN_STATE_PID")
+                        if recorded
                         else "Put the tracked ones back (git restore --source=HEAD --staged "
                         "--worktree -- <path>), delete the new untracked ones"
                     )

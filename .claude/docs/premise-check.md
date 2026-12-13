@@ -79,6 +79,10 @@ convention, not checked.
 ## Expected
 <what should happen instead, and where that is stated>
 
+## Evidence
+Seen in operation: <where it happened: a live run, a real session, a CI run, a query on a real install> | no
+Cause: confirmed: <the evidence> | suspected, <NN>%: <what would falsify it>   (a defect)
+
 ## Premise checks
 1. Observed: ...
 ```
@@ -132,6 +136,44 @@ create, so `git push -u origin HEAD && gh issue create --body-file body.md`
 is judged. The gate judges only a create bound for the configured public repo,
 and passes everything else.
 Dispatched sessions are never blocked.
+
+**Every issue carries four labels.** Exactly one each of `kind:`, `area:`,
+`source:` and `priority:`, from `config/issue_labels.yaml` (one file names the
+axes and their values; other labels stay free). The same pre-filing hook refuses a
+`gh issue create` whose `-l` labels miss an axis, carry two values on one, or use a
+value the file does not list, and names the allowed values; it reads the labels
+even when it cannot read the body. `scripts/file_tracker_issue.py` takes them as
+`--kind`, `--area`, `--source` and `--priority` (a validator filing is
+`source:validation`). The server label job adds what it can derive, on an empty
+axis only: `kind:defect` for a bug report (the bug form also applies it), and
+`source:contributor` for an outside author. Whatever is still missing gets
+`labels-missing` until a hand fix completes it; issues opened before the rule are
+not labelled. A typical session filing: `-l kind:gap -l area:memory
+-l source:session -l priority:normal`. `area:tooling` covers the development
+machinery (hooks, gates, CI, review and merge, dev scripts); `area:other` is for
+work that truly has no single domain. If gh says a label was not found, run
+`python3 scripts/sync_issue_labels.py` once: it creates the missing labels and
+never edits an existing one.
+
+**Every agent-filed issue says whether its problem was seen.** A `## Evidence`
+section after `## Expected` carries `Seen in operation:`, answered with where it
+happened (a live run, a real session, a CI run, a query on a real install) or
+`no`. A `no` needs exactly one of `Reachable because: <how normal use reaches the
+trigger>`, `Exempt: owner` (the owner asked for it) or `Exempt: security` (a hole
+an attacker can reach); without one, the finding is below the filing bar and is
+tabled instead of filed: `follow_up_create(..., work_state="deferred_cold",
+dedup_key="<repo path or component>::<defect in up to eight words>")`. A second
+create with the same key returns the first row (and its issue, once filed). When a
+tabled finding is later seen in real operation, file it with `Tabled: <the first 7
+characters of its id>` in the Evidence section; the post-filing hook completes the
+tabled row with the issue's link. Seven characters, because a longer hex run trips
+the filing script's secret scan. A defect (`kind:defect`, `bug`, or a Verification
+section) also carries `Cause: confirmed: <the evidence>` or `Cause: suspected,
+<NN>%: <what would falsify it>`. The pre-filing hook and
+`scripts/file_tracker_issue.py` check the lines' form, never their truth; the
+server does not check them (it cannot tell an agent filing from the owner or a
+contributor, whom the bar exempts). A body the hook cannot read gets a note after
+filing instead.
 
 **A bug report filed before the switch answered different questions.** Its
 question is whether the bug is real, not how to build a change, so an issue

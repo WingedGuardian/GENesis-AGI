@@ -23,10 +23,70 @@ logger = logging.getLogger(__name__)
 _REPO_CONFIG = Path(__file__).resolve().parents[3] / "config" / "ego.yaml"
 _USER_CONFIG = Path.home() / ".genesis" / "config" / "ego.yaml"
 
+_CYCLE_MODE_KEYS = ("cycle_mode", "genesis_cycle_mode")
+_WINDOW_RANGES = {
+    "continuous_window_minutes": (5, 1440),
+    "genesis_continuous_window_minutes": (5, 1440),
+    "continuous_wake_base_seconds": (30, 3600),
+    "continuous_wake_factor": (1, 4),
+    "continuous_wake_cap_seconds": (60, 14400),
+    "continuous_wake_hold": (1, 10),
+    "continuous_turn_timeout_minutes": (120, 1440),
+}
+_WAKE_BASE = "continuous_wake_base_seconds"
+_WAKE_CAP = "continuous_wake_cap_seconds"
+CONTINUOUS_SETTING_KEYS = frozenset((*_CYCLE_MODE_KEYS, *_WINDOW_RANGES))
+
+
+def _window_errors(values: dict) -> dict[str, str]:
+    errors = {
+        key: f"{key} must be 'classic' or 'continuous'"
+        for key in _CYCLE_MODE_KEYS
+        if key in values and values[key] not in ("classic", "continuous")
+    }
+    for key, (low, high) in _WINDOW_RANGES.items():
+        if key not in values:
+            continue
+        types = (int, float) if key == "continuous_wake_factor" else (int,)
+        value = values[key]
+        if type(value) not in types or not low <= value <= high:
+            kind = "number" if len(types) > 1 else "integer"
+            errors[key] = f"{key} must be a {kind} in [{low}, {high}]"
+    return errors
+
 
 def _config_path() -> Path:
     """User override if it exists, otherwise repo default."""
     return _USER_CONFIG if _USER_CONFIG.exists() else _REPO_CONFIG
+
+
+def _read_base(path: Path) -> dict:
+    with path.open() as file:
+        raw = yaml.safe_load(file)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("ego configuration must be a mapping")
+    return raw
+
+
+def load_ego_settings_overlay(*, strict: bool = False) -> dict:
+    """Use the overlay the Ego currently sees as the seed for a settings write."""
+    from genesis._config_overlay import merge_local_overlay
+
+    return merge_local_overlay({}, _config_path(), strict=strict)
+
+
+def load_ego_settings_base() -> dict:
+    path = _config_path()
+    values = vars(EgoConfig())
+    base = _read_base(path) if path.exists() else {}
+    # Keep classic fields available on partially configured installs. Use the
+    # runtime's actual defaults for the fields absent from the selected base.
+    shipped = _read_base(_REPO_CONFIG) if path != _REPO_CONFIG and _REPO_CONFIG.exists() else base
+    editable = dict.fromkeys((*shipped, *sorted(CONTINUOUS_SETTING_KEYS)))
+    defaults = {key: values[key] for key in editable if key in values}
+    return {**defaults, **base}
 
 
 def load_ego_config(path: Path | None = None) -> EgoConfig:
@@ -40,9 +100,7 @@ def load_ego_config(path: Path | None = None) -> EgoConfig:
     try:
         from genesis._config_overlay import merge_local_overlay
 
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        raw = merge_local_overlay(raw, path)
+        raw = merge_local_overlay(_read_base(path), path)
     except Exception:
         logger.error("Failed to read ego config from %s", path, exc_info=True)
         return EgoConfig()
@@ -60,6 +118,17 @@ def load_ego_config(path: Path | None = None) -> EgoConfig:
             ):
                 continue
             kwargs[field_name] = value
+    window_errors = _window_errors(kwargs)
+    for key, error in window_errors.items():
+        logger.warning("Ignoring invalid ego configuration: %s", error)
+        kwargs.pop(key)
+    defaults = EgoConfig()
+    if kwargs.get(_WAKE_CAP, defaults.continuous_wake_cap_seconds) < kwargs.get(
+        _WAKE_BASE, defaults.continuous_wake_base_seconds
+    ):
+        logger.warning("Ignoring inconsistent ego continuous wake base and cap")
+        kwargs.pop(_WAKE_BASE, None)
+        kwargs.pop(_WAKE_CAP, None)
     # revalidation_interval_hours and auto_table_ttl_hours are defaults-COMPLETE
     # mappings: consumers .get(urgency) and fall back to normal only for
     # MISSING keys, so a partial YAML override like {"high": 12} must merge
@@ -102,9 +171,22 @@ def save_ego_config(config: EgoConfig, path: Path | None = None) -> None:
         raise
 
 
-def validate_ego_config(changes: dict) -> list[str]:
+def _validate_window_changes(changes: dict, effective_after_write: dict | None) -> list[str]:
+    errors = list(_window_errors(changes).values())
+    if errors or not {_WAKE_BASE, _WAKE_CAP}.intersection(changes):
+        return errors
+    effective = (
+        {**vars(load_ego_config()), **changes} if effective_after_write is None else effective_after_write
+    )
+    errors = list(_window_errors({key: effective[key] for key in (_WAKE_BASE, _WAKE_CAP)}).values())
+    if not errors and effective[_WAKE_CAP] < effective[_WAKE_BASE]:
+        errors.append(f"{_WAKE_CAP} must be at least {_WAKE_BASE}")
+    return errors
+
+
+def validate_ego_config(changes: dict, *, effective_after_write: dict | None = None) -> list[str]:
     """Validate proposed ego config changes. Returns list of error strings."""
-    errors = []
+    errors = _validate_window_changes(changes, effective_after_write)
     if "cadence_minutes" in changes:
         v = changes["cadence_minutes"]
         if not isinstance(v, (int, float)) or v < 1:

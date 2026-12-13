@@ -479,6 +479,8 @@ class TestProvisioningProposeHook:
 
     @pytest.mark.asyncio
     async def test_crit_but_genesis_up_does_not_propose(self, config: GuardianConfig) -> None:
+        from genesis.guardian.capacity_pressure import read_alerts
+
         dispatcher = MagicMock()
         dispatcher.send = AsyncMock(return_value=True)
         status = StoragePoolStatus(detected=True, data_pct=95.0)
@@ -488,6 +490,9 @@ class TestProvisioningProposeHook:
         ):
             await _check_storage_pool_and_alert(config, dispatcher, genesis_down=False)
         propose.assert_not_called()
+        reports = read_alerts(config.shared_path)
+        assert len(reports) == 1
+        assert reports[0]["guardian_pressure"]["used_pct"] == {"data": 95.0}
 
     @pytest.mark.asyncio
     async def test_warn_tier_never_proposes_even_if_down(self, config: GuardianConfig) -> None:

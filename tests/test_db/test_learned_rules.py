@@ -165,6 +165,27 @@ async def test_add_rule_rejects_bad_input(raw, kw):
         await _add(raw, **kw)
 
 
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "# Learned from the owner's corrections",
+        "Run the tests.\n## Another heading",
+        "Hide this <!-- note --> from the owner.",
+        "_[A note like the resolver's own.]_",
+        "Run the tests. [genesis_chat; 2026-12-01; abc123]",
+        "Do it [a;b;c] always.",
+    ],
+)
+async def test_add_rule_refuses_text_that_imitates_the_file(raw, rule):
+    with pytest.raises(ValueError, match="file structure"):
+        await _add(raw, rule=rule)
+    assert await lr.list_active(raw, "global") == []
+
+
+async def test_add_rule_keeps_ordinary_brackets_and_semicolons(raw):
+    assert await _add(raw, rule="Use [brackets] freely; semicolons too; fine.")
+
+
 async def test_add_rule_refuses_an_active_duplicate(raw):
     assert await _add(raw)
     assert await _add(raw, rule="Always run the targeted   test file.", locator="11") is None
@@ -284,6 +305,34 @@ async def test_retire_and_restore_noop_on_wrong_state(raw):
     await lr.retire(raw, rule_id, by="owner", reason="r")
     assert not await lr.retire(raw, rule_id, by="owner", reason="again")
     assert len(await lr.history(raw, rule_id)) == 2
+
+
+async def test_consolidation_restore_never_revives_owner_blocked_text(raw):
+    """Consolidation retires A, a capture adds B with the same text, the owner
+    retires B: the text is blocked, so restoring A must not bring it back."""
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    b = await _add(raw, session_id="s2", locator="20")
+    assert b and b != a
+    assert await lr.retire(raw, b, by="owner", reason="wrong")
+    assert not await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert (await lr.get(raw, a))["status"] == "retired"
+    assert await lr.list_active(raw, "global") == []
+
+
+async def test_consolidation_restore_never_makes_text_active_twice(raw):
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    b = await _add(raw, session_id="s2", locator="20")
+    assert not await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert [r["id"] for r in await lr.list_active(raw, "global")] == [b]
+
+
+async def test_consolidation_restore_applies_when_the_text_is_free(raw):
+    a = await _add(raw)
+    assert await lr.retire(raw, a, by="consolidate", reason="redundant", expected_version=1)
+    assert await lr.restore(raw, a, by="consolidate", expected_version=2)
+    assert (await lr.get(raw, a))["status"] == "active"
 
 
 async def test_owner_retire_takes_over_a_consolidation_retire(raw):

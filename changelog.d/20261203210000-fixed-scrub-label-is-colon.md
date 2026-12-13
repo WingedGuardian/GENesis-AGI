@@ -1,0 +1,1 @@
+- The shared credential scrubber and the outbound credential detector now recognise a label followed by "is:" or "is=" ("the password is: …", "token is= …"), which they used to let through, so such a value is redacted in transcripts and hook output and flagged before text leaves the machine.

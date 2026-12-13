@@ -632,6 +632,50 @@ def test_t4i_a_rollback_killed_midway_back_to_the_tag_is_a_mixed_tree(guard, liv
     assert verdict == "mixed_tree" and "  ?? O" in reason, reason
 
 
+def _hand_row(d: dict, phase: str = "moving") -> dict:
+    """A hand move's own row (the engine's, no calling update.sh)."""
+    row = live_row(d, phase, writer="deploy_candidates", own_head=d["old"])
+    row.pop("deploy_head")
+    return row
+
+
+def test_a_hand_move_at_its_target_is_finished_not_awaiting_bootstrap(guard, live):
+    """A hand move never bootstraps, so HEAD on `live` at the target is a move
+    that finished (SAFE), never GUARDS with --post-merge as the remedy; the same
+    position is still GUARDS for update.sh's own row."""
+    root = live["root"]
+    _git(root, "checkout", "-q", "-B", "live", live["new"])
+    assert _live_verdict(guard, live, live_row(live, "done"))[0] == "guards", "control"
+    for phase in ("moving", "done"):
+        verdict, reason = _live_verdict(guard, live, _hand_row(live, phase))
+        assert verdict == "safe" and "hand move finished" in reason, (phase, reason)
+
+
+def test_a_hand_move_at_its_target_with_tag_side_residue_is_a_mixed_tree(guard, live):
+    """HEAD on `live` at the target proves the move's switch finished, not that
+    nothing wrote toward the tag since (a later checkout killed partway): the
+    hand row is half-written there, as update.sh's row is (t4i)."""
+    root = live["root"]
+    _git(root, "checkout", "-q", "-B", "live", live["new"])
+    assert _live_verdict(guard, live, _hand_row(live))[0] == "safe", "control"
+    (root / "O").write_text("o\n")
+    verdict, reason = _live_verdict(guard, live, _hand_row(live))
+    assert verdict == "mixed_tree" and "  ?? O" in reason, reason
+    # Its remedy heals toward the target (owner ruling), never moving `live` back.
+    assert reason.startswith(guard._HAND_FORWARD), reason
+    text = guard.message("state.json", verdict, reason)
+    assert "keeps `live` there" in text and "moves `live` back" not in text, text
+
+
+def test_a_hand_move_killed_mid_switch_is_a_mixed_tree(guard, live):
+    """At the tag a hand row is judged exactly as update.sh's: a killed switch
+    that wrote part of the tree is half-written."""
+    root = live["root"]
+    kill_switch_after(root, live["new"], "Z")
+    verdict, _reason = _live_verdict(guard, live, _hand_row(live))
+    assert verdict == "mixed_tree", verdict
+
+
 def test_t4f_main_residue_is_a_mixed_tree_for_every_caller(guard, repo):
     """T4f: main keeps its range (rb...deploy_head), and what used to be the
     plain GUARDS verdict on it is the new verdict: exit 4, which every caller

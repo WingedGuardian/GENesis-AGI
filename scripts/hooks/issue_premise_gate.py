@@ -25,8 +25,24 @@ passes, as on the server, which labels the same bodies ``summary-missing``. In
 the same way it BLOCKS a body without its narrative sections,
 ``premise_gate.sections_short``: a ``## What happens`` and a ``## Expected``
 heading, each with prose under it (owner, 2026-12-01: the documented shape is
-enforced, not recommended); the server labels those ``sections-missing``. It
-asks for work, never for approval, so the agent can satisfy it alone.
+enforced, not recommended); the server labels those ``sections-missing``. And
+it BLOCKS a create whose ``-l`` labels miss a required axis: exactly one
+``kind:``, ``area:``, ``source:`` and ``priority:`` label from
+``config/issue_labels.yaml`` (``issue_labels.gaps``; ``bug`` or a bug-form body
+supplies ``kind:defect``). The labels need no body, so they are judged even when
+the body is not read; the server labels the rest ``labels-missing``. And it
+BLOCKS a readable body without a valid ``## Evidence`` section after ``## Expected``
+(``issue_evidence.problems``; spec R-40 to R-43, owner 2026-11-20 and 2026-12-08):
+``Seen in operation:`` says where the problem happened, or ``no`` with exactly one of
+``Reachable because:``, ``Exempt: owner`` or ``Exempt: security``; a defect
+(``kind:defect`` or ``bug``, or a Verification section) adds a ``Cause:`` line,
+``confirmed: <evidence>`` or ``suspected, <NN>%: <falsifier>``. A bare ``no`` is a
+finding below the filing bar, and the block prints the ``follow_up_create`` call
+that tables it under a ``dedup_key``. The lines are checked for form, never truth.
+Only this hook and ``file_tracker_issue.py`` apply it: the server cannot tell an
+agent filing from the owner or a contributor, whom the bar exempts, so there is no
+server label behind it. It asks for work, never for approval, so the agent can
+satisfy it alone.
 
 A DISPATCHED SESSION IS NEVER BLOCKED. ``GENESIS_CC_SESSION=1`` (the stamp
 ``needs_user.is_dispatched`` reads) exits 0 before anything else runs, a broken
@@ -83,8 +99,10 @@ of these hold:
   dropped) are read from the heredoc the parser excised. A ``--body`` value with any
   ``$`` or backtick, or with a substitution step, is unknown: the argv is past quote
   removal, so a single-quoted literal cannot be told from an expansion;
-* every ``-l``/``--label`` value is literal, and is read as gh resolves it: a name
-  equal to ``bug`` in any case counts as ``bug`` (gh matches label names
+* every ``-l``/``--label`` value is literal and holds no quote or line break
+  (``_UNREAD_LABEL_CHARS``: gh reads the value as one CSV record with Go's reader,
+  which agrees with a plain comma split only then), and is read as gh resolves it:
+  a name equal to ``bug`` in any case counts as ``bug`` (gh matches label names
   case-insensitively, so ``-l Bug`` files the repo's ``bug``);
 * ``markdown-it`` is importable, so the answers are read as the server reads them;
 * the answers are read within ``_PARSE_LIMIT_S``. markdown-it is super-linear on
@@ -98,15 +116,22 @@ The parser and the gate are imported LAZILY, after a cheap raw-text prefilter, s
 a command that names no issue create never pays for them; when that import fails,
 ``hook_input.degraded_exit`` blocks a command whose raw text names ``issue
 create``/``issue new`` and allows the rest with a notice. Any error while judging
-exits 0 in silence.
+exits 0 in silence. An unreadable ``config/issue_labels.yaml`` blocks nothing:
+the label check is skipped with an ``additionalContext`` note, and the premise
+rules above still run.
 
 The hook runs the main checkout's copy (the ``genesis-hook`` launcher), the Action
 the default branch's; between a merge and a local pull the two can disagree. The
 parity test proves agreement at one commit.
 
 NOT COVERED: ``gh issue edit`` and ``gh api`` filings, creates in a dispatched
-session, and every shape above that passes unread. The planned after-call
-read-back in ``issue_dup_advisory`` reports on those.
+session, and every shape above that passes unread (a ``-l`` value with ``$`` or a
+backtick included). The after-call read-back in ``issue_dup_advisory`` reports
+an Evidence section missing from those, and the server's ``labels-missing`` covers
+their labels. MEASURED 2026-12-08 over 644 ``gh issue create`` calls in 14 days of
+this install's sessions: 561 passed the body as a file (read here), 17 inline with
+no backtick (read), 28 inline with a backtick and 20 as a heredoc (unread unless the
+parser excises the heredoc), 18 other spellings.
 
 KNOWN RESIDUALS (round-1 class audit; each is rare, and most err toward passing):
 
@@ -130,7 +155,6 @@ KNOWN RESIDUALS (round-1 class audit; each is rare, and most err toward passing)
 from __future__ import annotations
 
 import contextlib
-import csv
 import io
 import json
 import os
@@ -205,6 +229,13 @@ _EDITOR = frozenset({"--editor", "-e"})
 #: ``--recover`` without a terminal (MEASURED, gh 2.100).
 _NO_FILING = frozenset({"--template", "-T", "--recover"})
 _TITLE = frozenset({"-t", "--title"})
+#: A ``-l`` value holding any of these passes the create unread. gh splits the value
+#: with pflag's ``readAsCSV``: Go's CSV reader, ONE record (spf13/pflag
+#: string_slice.go), which also rejects a stray quote. Without a quote or a line
+#: break, that record is exactly the value split on commas, the split read here; with
+#: one, the two parsers can disagree. `$` and a backtick are expansions the argv no
+#: longer shows.
+_UNREAD_LABEL_CHARS = ('"', "\n", "\r", "$", "`")
 _OPTIONS = (
     frozenset({"-R", "--repo", "-l", "--label", "-b", "--body", "-F", "--body-file"})
     | _WEB
@@ -213,7 +244,7 @@ _OPTIONS = (
     | _TITLE
 )
 
-sp = pg = plan_doc = discarded_write = pr_body_reader = None  # bound by _load()
+sp = pg = plan_doc = discarded_write = pr_body_reader = issue_labels = issue_evidence = None  # bound by _load()
 #: Parse seconds spent so far, and the creates the clock stopped (reset per call).
 _parse_spent = 0.0
 _unchecked: list[str] = []
@@ -227,6 +258,13 @@ class _ParseTimeout(BaseException):
 
 def _on_alarm(_signum, _frame):
     raise _ParseTimeout
+
+
+#: After the first alarm, the timer fires again this often until it is cancelled.
+#: An alarm that lands in a weakref callback or a ``__del__`` is reported as
+#: "Exception ignored" and dropped (MEASURED on CI 2026-12-10: the hostile body
+#: then ran 2.1 s against a 0.2 s limit); the next alarm ends the parse.
+_ALARM_REPEAT_S = 0.05
 
 
 def _summary_message(chars: int) -> str:
@@ -252,9 +290,11 @@ def _sections_text(issue: dict, body: str) -> str:
     return pg.sections_message(missing, body) if missing else ""
 
 
-def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | None:
+def _bounded_owed_message(
+    issue: dict,
+) -> tuple[str, bool, int | None, str, list[str] | None] | None:
     """``(pg.owed_message(issue), pg.summary_short(issue), pg.summary_chars(body),
-    the sections message or "")``, parsing each text once and
+    the sections message or "", the Evidence problems)``, parsing each text once and
     within what is left of ``_PARSE_LIMIT_S``; None when the clock ran out (could not
     check).
 
@@ -269,7 +309,7 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | No
     previous = signal.signal(signal.SIGALRM, _on_alarm)
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, left)
+            signal.setitimer(signal.ITIMER_REAL, left, _ALARM_REPEAT_S)
             with plan_doc.reuse_parses():
                 body = issue.get("body") or ""
                 return (
@@ -277,6 +317,7 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | No
                     pg.summary_short(issue),
                     pg.summary_chars(body),
                     _sections_text(issue, body),
+                    _evidence_problems(issue, body),
                 )
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -288,7 +329,7 @@ def _bounded_owed_message(issue: dict) -> tuple[str, bool, int | None, str] | No
 
 
 def _load() -> None:
-    global sp, pg, plan_doc, discarded_write, pr_body_reader  # noqa: PLW0603
+    global sp, pg, plan_doc, discarded_write, pr_body_reader, issue_labels, issue_evidence  # noqa: PLW0603
     import plan_doc as _plan_doc  # noqa: PLC0415
     import pr_body_reader as _pr_body_reader  # noqa: PLC0415
     import shell_parse as _sp  # noqa: PLC0415
@@ -296,9 +337,12 @@ def _load() -> None:
     scripts = os.path.dirname(_HOOKS)
     if scripts not in sys.path:
         sys.path.append(scripts)  # after the hooks dir, so sibling names stay hooks'
+    import issue_evidence as _issue_evidence  # noqa: PLC0415
+    import issue_labels as _issue_labels  # noqa: PLC0415
     import premise_gate as _pg  # noqa: PLC0415
 
     sp, pg, plan_doc, pr_body_reader = _sp, _pg, _plan_doc, _pr_body_reader
+    issue_labels, issue_evidence = _issue_labels, _issue_evidence
     try:  # binds the module global (declared above)
         import discarded_write  # noqa: PLC0415
     except Exception:  # noqa: BLE001 — the note is cosmetic; the block must still land
@@ -446,22 +490,23 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             return None
         if not _cwd_targets(cwd, canonical):
             return None
-    found = pr_body_reader.body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc)
-    if found is None:
-        return None
     labels: list[str] = []
     for n, v in opts:
         if n in ("-l", "--label"):
-            if v is None or "$" in v or "`" in v:
+            if v is None or any(c in v for c in _UNREAD_LABEL_CHARS):
                 return None
             # gh matches a name to the repo's label case-insensitively: `Bug` files `bug`
             labels += [
                 pg.BUG_LABEL if x.strip().casefold() == pg.BUG_LABEL else x.strip()
-                for row in csv.reader(io.StringIO(v))
-                for x in row
+                for x in v.split(",")
             ]
-    if plan_doc._parser() is None:
-        return None  # the server reads the answers with markdown-it; line rules can differ
+    where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
+    found = pr_body_reader.body(opts, k, seg, segments, raw, cwd_known, cwd, heredoc)
+    label_reason = _label_reason(labels, found[0] if found else None, where)
+    if found is None or plan_doc._parser() is None:
+        # Without the body, or without markdown-it (the server reads the answers with
+        # it; line rules can differ), only the labels are judged.
+        return label_reason
     issue = {
         "body": found[0],
         "labels": labels,
@@ -478,11 +523,11 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             "filing, `python3 scripts/premise_gate.py check <number>` shows the premise "
             "answers it reads."
         )
-        return None
-    message, short, chars, sections = read
-    if not message and not short and not sections:
-        return None
-    where = f"`gh issue {inv.subcommand}` (segment {k + 1} of {len(segments)} in this command)"
+        return label_reason
+    message, short, chars, sections, evidence = read
+    evidence_reason = _evidence_reason(evidence, where, found[1])
+    if not message and not short and not sections and not evidence_reason:
+        return label_reason
     parts = []
     if message:
         parts.append(
@@ -505,7 +550,66 @@ def _judge_create(k, seg, inv, segments, positions, text, openers, heredoc, cwd,
             f"narrative sections; the server labels such an issue `{pg.SECTIONS_LABEL}` "
             f"(body read from {found[1]}).\n" + sections
         )
+    if evidence_reason:
+        parts.append(evidence_reason)
+    if label_reason:
+        parts.append(label_reason)
     return "\n\n".join(parts)
+
+
+def _evidence_problems(issue: dict, body: str) -> list[str] | None:
+    """``issue_evidence.problems`` for the body. A defect (``kind:defect`` or
+    ``bug``, or a Verification section) also owes a Cause line, and so does a
+    bug-form body with no ``kind:`` label, which ``_label_reason`` accepts as
+    ``kind:defect`` (``issue_labels.derived``). ``issue_evidence.is_defect`` is
+    that rule, shared with the after-filing advisory."""
+    defect = issue_evidence.is_defect(issue.get("labels") or [], body)
+    return issue_evidence.problems(body, defect=defect)
+
+
+def _evidence_reason(found: list[str] | None, where: str, source: str) -> str | None:
+    """The block for a body whose Evidence section is missing or malformed, or
+    None. The server never applies this rule (it cannot tell an agent filing from
+    the owner or a contributor), so there is no server label to name."""
+    if not found:
+        return None
+    return (
+        f"BLOCKED (issue evidence): {where} would publish an issue that does not say "
+        f"whether its problem was seen in real operation (body read from {source}):\n"
+        + issue_evidence.message(found)
+    )
+
+
+def _label_reason(labels: list[str], body: str | None, where: str) -> str | None:
+    """The block for a create whose labels miss an axis (``issue_labels``), or None.
+    An unreadable label file blocks nothing: it is noted as unchecked, and the
+    server's ``labels-missing`` stays the backstop."""
+    try:
+        axes = issue_labels.load()
+    except issue_labels.LabelConfigError as exc:
+        _unchecked.append(
+            f"Required-label check did not run for {where}: {exc}. The server gate "
+            f"still labels the issue `{pg.LABELS_FLAG}` if an axis is missing."
+        )
+        return None
+    bug_form = body is not None and pg.is_bug_form(body)
+    owed = issue_labels.gaps(
+        [*labels, *issue_labels.derived(labels, axes, bug_form=bug_form)], axes
+    )
+    if not owed:
+        return None
+    unread = (
+        ""
+        if body is not None
+        else "The body could not be read here, so a bug-form body was not recognised: "
+        "a bug report passes `-l bug` or a `kind:` label.\n"
+    )
+    return (
+        f"BLOCKED (issue labels): {where} would publish an issue without its required "
+        f"labels; the server labels such an issue `{pg.LABELS_FLAG}`.\n"
+        + issue_labels.message(owed, axes)
+        + unread
+    )
 
 
 def _judge(command: str, cwd) -> list[str]:

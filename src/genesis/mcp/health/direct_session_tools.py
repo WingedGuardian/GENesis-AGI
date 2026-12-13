@@ -49,12 +49,19 @@ def init_direct_session_tools(*, db=None, runner=None) -> None:
 # ---------------------------------------------------------------------------
 
 
+# Owner ruling 2026-12-07: the project's 2-hour timeout floor applies. A content
+# or research session cut at the old 15-minute default was still working; a
+# caller may still ask for less, and nothing runs past 4 hours.
+DEFAULT_TIMEOUT_MINUTES = 120
+MAX_TIMEOUT_MINUTES = 240
+
+
 async def _impl_direct_session_run(
     prompt: str,
     profile: str = "observe",
     model: str = "sonnet",
     effort: str = "high",
-    timeout_minutes: int = 15,
+    timeout_minutes: int = DEFAULT_TIMEOUT_MINUTES,
     notify: bool = True,
     roster_model: str | None = None,
     deliver_to_origin: bool = False,
@@ -126,7 +133,7 @@ async def _impl_direct_session_run(
             profile=profile,
             model=model_lower,
             effort=effort_lower,
-            timeout_s=min(timeout_minutes * 60, 3600),  # cap at 1 hour
+            timeout_s=min(timeout_minutes, MAX_TIMEOUT_MINUTES) * 60,
             notify=notify,
             caller_context="mcp_tool",
             roster_model=roster_model,
@@ -323,7 +330,7 @@ async def direct_session_run(
     profile: str = "observe",
     model: str = "sonnet",
     effort: str = "high",
-    timeout_minutes: int = 15,
+    timeout_minutes: int = DEFAULT_TIMEOUT_MINUTES,
     notify: bool = True,
     roster_model: str | None = None,
     deliver_to_origin: bool = False,
@@ -360,7 +367,7 @@ async def direct_session_run(
         profile: observe | research | interact.
         model: sonnet | opus | haiku | fable.
         effort: low | medium | high | xhigh | max.
-        timeout_minutes: Max runtime (default 15, max 60).
+        timeout_minutes: Max runtime (default 120, max 240).
         notify: Telegram alert on FAILURE; ignored with deliver_to_origin.
         deliver_to_origin: Deliver the outcome to the calling conversation
             (needs a foreground channel session as the caller).

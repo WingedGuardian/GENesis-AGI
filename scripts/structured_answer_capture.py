@@ -15,6 +15,11 @@ measured (a cold worst case of about 1.7 s against the 30 s timeout); every row
 is keyed by (tool_use_id, question index), so re-reading the window each turn
 adds nothing.
 
+After the capture, it starts the detached shadow ruling judge
+(``scripts/ruling_judge_worker.py``) at most once per ``SPAWN_INTERVAL_S``
+across the machine (``spawn_judge``); ``GENESIS_RULING_JUDGE_DISABLED=1``
+stops that.
+
 Skipped in dispatched sessions (``GENESIS_CC_SESSION=1``): no owner answers
 there. Writes nothing to stdout (a Stop hook's stdout never reaches the model),
 never raises and always exits 0: a capture failure must never stop a turn. A
@@ -24,15 +29,30 @@ for tests and verification only.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 _SCAN_EVENTS = ("Stop", "SessionEnd")
 _MAX_SCAN_BYTES = 25_000_000
 _SA_PATH = Path(__file__).resolve().parent / "structured_answers.py"
+_WORKER = Path(__file__).resolve().parent / "ruling_judge_worker.py"
+# GENESIS_HOME as genesis.env.genesis_home resolves it, so the stamp and the
+# worker's lock agree on a relocated install (this hook stays stdlib-only).
+_SA_DIR = (
+    Path(os.environ.get("GENESIS_HOME") or Path.home() / ".genesis").expanduser()
+    / "session_awareness"
+)
+_JUDGE_STAMP = _SA_DIR / "ruling_judge.stamp"
+_JUDGE_ERR_LOG = _SA_DIR / "ruling_judge_err.log"
+#: The judge runs at most this often across all sessions: about 28 runs on a
+#: typical day (27.6 active 15-minute windows a day, measured over 7 days).
+SPAWN_INTERVAL_S = 15 * 60
 
 
 def _db_path() -> Path:
@@ -75,6 +95,40 @@ def capture(data: dict) -> int | None:
     return sa.insert(_db_path(), rows, source="hook", redaction=sa.redaction_status())
 
 
+def spawn_judge(now: float | None = None) -> bool:
+    """Start the detached shadow ruling judge at most once per ``SPAWN_INTERVAL_S``.
+
+    The stamp is machine-wide, so many live sessions do not each start one; the
+    worker's own lock covers two that pass the stamp together. Costs this hook
+    one stat and, at most every interval, one Popen. Never raises.
+    """
+    if os.environ.get("GENESIS_RULING_JUDGE_DISABLED") == "1":
+        return False
+    try:
+        now = time.time() if now is None else now
+        with contextlib.suppress(FileNotFoundError):
+            # A stamp from the future (clock skew) counts as expired, never as fresh.
+            if 0 <= now - _JUDGE_STAMP.stat().st_mtime < SPAWN_INTERVAL_S:
+                return False
+        _JUDGE_STAMP.parent.mkdir(parents=True, exist_ok=True)
+        _JUDGE_STAMP.touch()
+        os.utime(_JUDGE_STAMP, (now, now))
+        with _JUDGE_ERR_LOG.open("ab") as err:
+            subprocess.Popen(  # noqa: S603 - fixed argv, this interpreter
+                [sys.executable, str(_WORKER), "--db-path", str(_db_path())],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+            )
+        return True
+    except Exception as exc:  # noqa: BLE001 - never stop a turn over the judge
+        print(
+            f"structured_answer_capture: judge not started ({type(exc).__name__})", file=sys.stderr
+        )
+        return False
+
+
 def main() -> int:
     if os.environ.get("GENESIS_CC_SESSION") == "1":
         return 0
@@ -84,6 +138,7 @@ def main() -> int:
             capture(json.loads(raw))
     except Exception as exc:  # never stop a turn over a capture failure
         print(f"structured_answer_capture: skipped ({type(exc).__name__}: {exc})", file=sys.stderr)
+    spawn_judge()
     return 0
 
 

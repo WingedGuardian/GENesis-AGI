@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections import Counter
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import yaml
 
 from genesis.routing.litellm_delegate import (
     _DEFAULT_TIMEOUT_S,
@@ -14,7 +19,12 @@ from genesis.routing.litellm_delegate import (
     _build_model_string,
     _resolve_api_key,
 )
-from genesis.routing.types import ProviderConfig, RoutingConfig
+from genesis.routing.types import (
+    BeforeAttemptAfterRedirect,
+    BeforeAttemptUnavailable,
+    ProviderConfig,
+    RoutingConfig,
+)
 
 
 def _config(
@@ -50,6 +60,167 @@ def _mock_response(content="Hello", prompt_tokens=10, completion_tokens=5, model
     if model is not None:
         resp.model = model
     return resp
+
+
+_ROUTING_FILE = Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml"
+_STOCK_ROUTING = yaml.safe_load(_ROUTING_FILE.read_text(encoding="utf-8"))
+_CHECKED_CALL_SITES = ("crag_grade", "judge")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("site", "alias", "mode"), [
+    (site, alias, mode)
+    for site in _CHECKED_CALL_SITES
+    for alias in _STOCK_ROUTING["call_sites"][site]["chain"]
+    for mode in ("once", "deny")
+] + [("crag_grade", "openrouter-haiku", mode) for mode in ("retry", "redirect", "cross-origin", "endpoint")])
+async def test_checked_delegate_authorizes_each_http_request(monkeypatch, site, alias, mode):
+    import httpx
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    for key in ("OPENROUTER_API_BASE", "GROQ_API_BASE", "MISTRAL_API_BASE", "DEEPSEEK_API_BASE", "GEMINI_API_BASE"):
+        monkeypatch.delenv(key, raising=False)
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    counts = Counter()
+    stock = _STOCK_ROUTING["providers"][alias]
+    model = stock["model"]
+
+    async def authorize():
+        counts["guard"] += 1
+        if mode == "deny" or (mode != "once" and counts["guard"] == 2):
+            raise PermissionError("fixture revoked")
+
+    async def send(request):
+        counts["transport"] += 1
+        if mode == "retry":
+            raise httpx.ConnectError("fixture", request=request)
+        if mode == "redirect":
+            return httpx.Response(307, headers={"location": "/redirected"})
+        if mode == "cross-origin":
+            return httpx.Response(307, headers={"location": "https://fixture.invalid/redirected"})
+        body = json.loads(request.content)
+        if stock["type"] == "google":
+            assert model in request.url.path
+            assert body["contents"][0]["parts"][0]["text"] == "invented fixture"
+            return httpx.Response(200, json={
+                "modelVersion": model,
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "fixture response"}]},
+                                "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3, "totalTokenCount": 5},
+            })
+        assert body["model"] == model
+        assert body["messages"][0]["content"] == "invented fixture"
+        response = {
+            "id": "fixture", "model": model, "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "fixture response"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        }
+        if stock["type"] == "groq":
+            response["service_tier"] = "on_demand"
+        return httpx.Response(200, json=response)
+
+    def create_client(self, *args, event_hooks=None, **kwargs):
+        return httpx.AsyncClient(transport=httpx.MockTransport(send), event_hooks=event_hooks, follow_redirects=True)
+
+    def reject_network(*args, **kwargs):
+        counts["unexpected_network"] += 1
+        raise AssertionError("checked calls must use the recording transport")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject_network)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_network)
+    monkeypatch.setattr(LiteLLMAiohttpTransport, "handle_async_request", reject_network)
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", create_client)
+    monkeypatch.setattr("genesis.routing.litellm_delegate._resolve_api_key", lambda _: "fixture-key")
+    base = "https://fixture.invalid" if mode == "endpoint" else stock.get("base_url")
+    config = _config(provider_type=stock["type"], model_id=model, base_url=base)
+    config.providers["test-provider"] = replace(config.providers["test-provider"], params=stock.get("params"))
+    delegate = LiteLLMDelegate(config)
+    options = {"max_tokens": 150} if site == "judge" else {}
+    call = delegate.call(
+        "test-provider", model, [{"role": "user", "content": "invented fixture"}],
+        before_attempt=authorize, timeout=3, temperature=0.0, **options,
+    )
+    if mode == "once":
+        result = await call
+        assert result.success and result.content == "fixture response"
+        assert result.served_model and result.served_model.endswith(model)
+        assert (result.input_tokens, result.output_tokens) == (2, 3)
+    elif mode in ("redirect", "cross-origin"):
+        with pytest.raises(BeforeAttemptAfterRedirect) as stopped:
+            await call
+        denial = PermissionError if mode == "redirect" else BeforeAttemptUnavailable
+        assert isinstance(stopped.value.denial, denial)
+        assert stopped.value.status_code == 307
+    elif mode == "endpoint":
+        with pytest.raises(BeforeAttemptUnavailable):
+            await call
+    else:
+        with pytest.raises(PermissionError, match="fixture revoked"):
+            await call
+    assert counts["guard"] == {"endpoint": 0, "retry": 2, "redirect": 2}.get(mode, 1)
+    assert counts["transport"] == (0 if mode in ("deny", "endpoint") else 1)
+    assert counts["unexpected_network"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [
+    "provider", "caller", "global_fallbacks", "global_alias", "adapter", "model", "pair",
+    "sdk_version", "resolver", "provider_body", "caller_body", "malformed_body",
+    "sdk_observer", "sdk_payload_logging", "sdk_debug", "sdk_verbose", "tls_disabled",
+])
+async def test_checked_delegate_rejects_unverified_dispatch_before_sdk(monkeypatch, source):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    import litellm
+
+    config = _config(provider_type="openai" if source == "adapter" else "groq", model_id="openai/gpt-oss-120b")
+    provider = replace(config.providers["test-provider"], params=_STOCK_ROUTING["providers"]["groq-free"]["params"])
+    config.providers["test-provider"] = provider
+    sdk = AsyncMock()
+    monkeypatch.setattr(litellm, "acompletion", sdk)
+    kwargs = {}
+    if source == "provider":
+        config.providers["test-provider"] = replace(provider, params={"fallbacks": []})
+    elif source == "provider_body":
+        config.providers["test-provider"] = replace(provider, params={"extra_body": {"reasoning_effort": "high"}})
+    elif source == "caller":
+        kwargs["custom_llm_provider"] = "groq"
+    elif source == "caller_body":
+        kwargs["extra_body"] = {"reasoning_effort": "high"}
+    elif source == "malformed_body":
+        kwargs["extra_body"] = ["non-mapping fixture"]
+    elif source == "global_fallbacks":
+        monkeypatch.setattr(litellm, "model_fallbacks", [])
+    elif source == "global_alias":
+        monkeypatch.setattr(litellm, "model_alias_map", {_build_model_string(provider): provider.model_id})
+    elif source == "model":
+        config.providers["test-provider"] = replace(provider, model_id="unqualified-model")
+    elif source == "pair":
+        config.providers["test-provider"] = replace(provider, provider_type="mistral")
+    elif source == "sdk_version":
+        monkeypatch.setattr("litellm._version.version", "unverified-version")
+    elif source == "resolver":
+        monkeypatch.setattr(litellm, "get_llm_provider", lambda **_kwargs: (provider.model_id, "other", None, None))
+    elif source == "sdk_observer":
+        monkeypatch.setattr(litellm, "callbacks", [object()])
+    elif source == "sdk_payload_logging":
+        monkeypatch.setenv("LITELLM_PRINT_STANDARD_LOGGING_PAYLOAD", "0")
+    elif source == "sdk_debug":
+        monkeypatch.setattr("litellm._logging._is_debugging_on", lambda: True)
+    elif source == "sdk_verbose":
+        monkeypatch.setattr(litellm, "set_verbose", True)
+    elif source == "tls_disabled":
+        monkeypatch.setenv("SSL_VERIFY", "false")
+
+    with pytest.raises(BeforeAttemptUnavailable):
+        await LiteLLMDelegate(config).call(
+            "test-provider", provider.model_id, [{"role": "user", "content": "fixture"}],
+            before_attempt=AsyncMock(), **kwargs,
+        )
+
+    sdk.assert_not_awaited()
 
 
 def _install_litellm_exceptions(mock_litellm):

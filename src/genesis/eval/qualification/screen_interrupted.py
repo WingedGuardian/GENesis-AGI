@@ -30,6 +30,12 @@ class Archive:
         return root.with_name(root.name + "-continuation")
 
 
+def record(plan, report, exit_code):
+    """The saved `screen-report --record` result that `read` accepts as its report reference."""
+    return {"plan_sha256": digest(plan), "source_commit": plan["source"]["source_commit"],
+            "exit_code": exit_code, "report": report}
+
+
 def _freeze(stack, references):
     return {name: stack.enter_context(lineage.Frozen(ref["path"], ref["sha256"]))
             for name, ref in references.items()}
@@ -77,6 +83,12 @@ def _child(root, evidence, expected, owner_window):
     dispatched_ids = set(ids)
     if ids != tuple(row["id"] for row in expected["attempts"] if row["id"] in dispatched_ids):
         raise Incomplete("interrupted screen dispatch order changed")
+    # Each contract dispatches its own schedule in order until it is decided, so
+    # within a contract the dispatched attempts are a prefix of its schedule.
+    for contract in {row["contract"] for row in expected["attempts"]}:
+        scheduled = [row["id"] in dispatched_ids for row in expected["attempts"] if row["contract"] == contract]
+        if scheduled != sorted(scheduled, reverse=True):
+            raise Incomplete("interrupted screen skipped an attempt within a contract")
     if any(row.get("reserved_at") is not None and not row["dispatched"] for row in state.attempts.values()):
         raise Incomplete("interrupted screen has a reservation without dispatch")
     for line in dispatched:
@@ -119,8 +131,11 @@ def _read(refs, rendered, prior_generations, stack):
     census = screen_prior.ClosedRoot(root, plan["manifests"])
     lines = _events(root, inputs["owner"])
     owner = {"kind": screen_plan.CONTRACT_PROTOCOL, "plan_hash": digest(plan)}
+    # J9 absorbs the transport error and the qualification adapter raises Incomplete.
+    # The child evidence below establishes that either stop came from the billing incident.
     if ([line["kind"] for line in lines] != ["manifest", "failure"]
-            or lines[0].get("manifest") != owner or lines[1].get("error") != "LocalFailure"):
+            or lines[0].get("manifest") != owner
+            or lines[1].get("error") not in ("LocalFailure", "Incomplete")):
         raise Incomplete("interrupted screen owner did not record an eligible stop")
     owner_window = tuple(datetime.fromisoformat(line["at"]) for line in lines)
     if any(date.utcoffset() != timedelta(0) for date in owner_window) or owner_window[0] > owner_window[1]:

@@ -335,7 +335,13 @@ For an interrupted v2 screen with eligible archived evidence, use plan version
 3 and protocol `judge_screen_v3`. Preserve the full frozen v2 geometry and
 effective requests. Add `interrupted_screen` with file references for the
 old plan, decision, owner journal, report, and every child journal, plus the
-quarantined model alias and attempt ID. Use the reader-derived successor path.
+quarantined model alias and attempt ID. Produce the report reference with
+`screen-report --screen-plan <old plan> --record <new file>`: it writes the
+result with the plan digest, source commit and exit code, and its printed
+`record` field says whether it was written. It refuses an existing file, a
+plan that changed during the report, and a result that is not a screen
+report. Keep the record outside the old screen's root directory. Use the
+reader-derived successor path.
 Offline admission replays the earlier eligible grades and computes the new
 attempt ceiling. The spending decision binds that derived count and the
 new plan hash. Only remaining eligible requests enter the new allocation.

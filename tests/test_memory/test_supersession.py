@@ -22,7 +22,12 @@ def qdrant():
 
 
 @pytest.fixture()
-def db():
+def db(monkeypatch):
+    from genesis.db.crud import deferred_work
+
+    # These unit cases have no queued delete. A real COUNT(*) returns (0,),
+    # while the generic cursor below returns None for missing individual rows.
+    monkeypatch.setattr(deferred_work, "count_open_by_identity", AsyncMock(return_value=0))
     mock = AsyncMock()
     # Default: execute returns a cursor with fetchone returning None
     cursor = AsyncMock()
@@ -90,6 +95,7 @@ async def test_store_with_supersedes_marks_old_deprecated(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "embedded", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(return_value=(old_id, "new"))
 
@@ -133,6 +139,7 @@ async def test_store_with_supersedes_updates_qdrant(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "embedded", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(return_value=(old_id, "new"))
         # The mirror LOCATES the point rather than trusting the metadata
@@ -196,6 +203,7 @@ async def test_store_with_supersedes_skips_qdrant_for_fts5_only(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "fts5_only", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_mem.mark_superseded = AsyncMock(return_value=True)
         mock_mem.find_exact_duplicate = AsyncMock(return_value=None)
@@ -233,6 +241,7 @@ async def test_store_with_supersedes_creates_succeeded_by_link(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "embedded", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(return_value=(old_id, "new"))
 
@@ -294,6 +303,7 @@ async def test_an_infrastructure_failure_during_supersede_does_not_block_the_sto
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "fts5_only", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         # ...and the deprecation itself then fails on infrastructure.
         mock_mem.mark_superseded = AsyncMock(
@@ -481,6 +491,7 @@ async def test_supersede_skips_qdrant_for_non_embedded(store, status):
             "memory_id": "old", "collection": "episodic_memory",
             "embedding_status": status, "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(return_value=("old", "new"))
 
@@ -522,6 +533,7 @@ async def test_supersede_link_invalidates_the_graph_cache(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "embedded", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(return_value=(old_id, "new"))
 
@@ -558,9 +570,11 @@ async def test_failed_supersede_link_does_not_invalidate(store, db):
             "memory_id": old_id, "collection": "episodic_memory",
             "embedding_status": "embedded", "deprecated": 0,
             "superseded_by": None, "superseded_at": None,
+            "invalid_at": None,
         })
         mock_links.create = AsyncMock(side_effect=RuntimeError("db down"))
 
         await store.store("new fact", "conversation", supersedes=old_id)
 
     assert not calls, "a failed link create must not dirty the cache"
+    mock_links.create.assert_awaited_once()

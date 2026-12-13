@@ -82,6 +82,8 @@ EXPECTED_TABLES = [
     "reflex_diagnoses",  # reflex arc P0: Tier-0 diagnose session artifacts (PR2 writes)
     "reflex_verdicts",  # reflex arc P0: taste corpus — every human verdict, never pruned
     "ego_proposal_revisions",  # ego lifecycle PR-4: prior-value audit trail for versioned revision (dark)
+    "ego_continuous_windows",
+    "ego_continuous_turns",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
 ]
 
@@ -105,6 +107,12 @@ async def test_all_tables_exist(db):
 async def test_no_unexpected_tables(db):
     tables = await _get_tables(db)
     known = set(EXPECTED_TABLES) | {
+        "ego_cycle_search_keys",
+        "ego_cycle_fts",
+        "ego_cycle_fts_data",
+        "ego_cycle_fts_idx",
+        "ego_cycle_fts_docsize",
+        "ego_cycle_fts_config",
         "memory_fts",
         "memory_fts_data",
         "memory_fts_idx",
@@ -149,6 +157,7 @@ async def test_no_unexpected_tables(db):
         "user_contacts",
         "ego_directives",
         "ruling_candidates",
+        "ruling_verdicts",
         "tool_call_outcomes",
         "user_jobs",
         "user_job_runs",

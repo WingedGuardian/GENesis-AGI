@@ -1,0 +1,1 @@
+- The Guardian re-runs its Claude Code auth canary within about an hour after a Guardian deploy, a Claude Code upgrade, a token re-sync or a guardian.yaml change, instead of waiting for the next daily run, so a check right after a deploy sees a fresh result. At most one extra run per hour, and the `canary_enabled` setting still turns it off.

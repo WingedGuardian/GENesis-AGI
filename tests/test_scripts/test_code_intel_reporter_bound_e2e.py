@@ -60,7 +60,8 @@ class ScopeManager:
     admission.write_text(admission.read_text() + '\ndef assess(*args, **kwargs): pass\n')
     worker = root / 'scripts/lib/code_intel_cbm_worker.py'
     worker.write_text(worker.read_text() + '\nBUILD = ' + repr(hashlib.sha256(executable.read_bytes()).hexdigest())
-                      + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType(dict(version="fixture", worker="fixture-stock-worker"))})'
+                      + '\nRELEASES = MappingProxyType({**RELEASES, BUILD: MappingProxyType('
+                      'dict(version="fixture", worker="fixture-stock-worker", index_policy=None))})'
                       + '\n_PHASE_FILE = Path(' + repr(str(phase_file)) + ')'
                       + '\n_ENTRY = Path(' + repr(str(entry)) + ')'
                       + '\n_OUTPUT = ' + repr(str(output))

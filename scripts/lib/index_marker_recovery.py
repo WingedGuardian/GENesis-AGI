@@ -1,4 +1,4 @@
-"""Provider safety storage on the facade's connection; no opener or live cutover."""
+"""Provider safety and explicit metadata cutover on the facade's connection."""
 
 from __future__ import annotations
 
@@ -9,6 +9,37 @@ from functools import wraps
 from pathlib import Path
 
 SCHEMA_VERSION = 5
+READY_KEY = "automatic_protocol_ready"
+CUTOVER_KEY = "strict_cutover_completion"
+CUTOVER_RECORD = {"version": 1, "schema_version": SCHEMA_VERSION, "protocol": 3}
+QUEUE_FIELDS = {
+    "pending": {
+        "hash", "provider", "repo_path", "mode", "requested_at", "attempts",
+        "legacy_unqualified", "legacy_shared_attempts",
+    },
+    # validate_schema checks the additional fields introduced by native execution.
+    "executions": {
+        "execution_seq", "hash", "repo_path", "provider", "protocol", "entry_kind",
+        "claim_id", "original_tools", "mode", "requested_at", "attempts", "legacy_unqualified",
+        "legacy_shared_attempts", "nonce_origin", "scalar_action", "recorded_at", "applied_state",
+        "disposition", "charged_attempts", "legacy_reason", "legacy_raw", "legacy_failure_snapshot",
+        "conflict_reason", "conflict_raw",
+    },
+    "inflight": {
+        "hash", "repo_path", "tools", "provider", "protocol", "mode", "requested_at",
+        "attempts", "claim_id", "execution_seq", "legacy_unqualified", "legacy_shared_attempts",
+        "outcome_action", "outcome_recorded_at",
+    },
+    "failed": {
+        "hash", "provider", "legacy_diagnostic", "repo_path", "tools", "mode", "requested_at",
+        "attempts", "reason", "raw_payload", "failed_at", "legacy_unqualified", "legacy_shared_attempts",
+    },
+    "repo_state": {"hash", "last_full", "full_backoff", "repo_path"},
+    "legacy_imports": {
+        "source_name_bytes", "content_sha256", "source_mtime_ns", "imported_at",
+        "disposition", "reason", "raw_payload",
+    },
+}
 PROVIDER_FIELDS = {
     "hash", "repo_path", "provider", "hazard_revision", "accepted_sequence",
     "accepted_terminal_sha256", "accepted_control_sha256", "accepted_source_identity",
@@ -30,6 +61,10 @@ CREATE INDEX executions_unbound ON executions(hash,execution_seq) WHERE completi
 CREATE UNIQUE INDEX executions_observation ON executions(hash,provider,nonce_origin)
  WHERE entry_kind='legacy-observation';
 """
+
+
+class CutoverRetirementError(OSError):
+    """The strict-cutover transaction committed before artifact retirement failed."""
 
 
 def compatible_schema(db, default, native):
@@ -88,21 +123,43 @@ def refuse_unrepresented(db, residual, selected, *, residual_context=None):
             raise RuntimeError("unrepresented native conflict prevents provider admission")
 
 
+def _admitted_legacy_drain(db, api, *, require_native):
+    admission_schema(db, api['SCHEMA_VERSION'], api['_native'], require_native=require_native)
+    return api['_legacy'].drain(api['marker_dir'](), db, api['_import_one'], api['_fsync_dir'])
+
+
+def _cutover_legacy_drain(db, api):
+    status = cutover_status(db, api['_native'])
+    before = status["schema_version"]
+    if before < api['SCHEMA_VERSION']:
+        api['_write_current_schema'](db)
+    imported = _admitted_legacy_drain(db, api, require_native=False)
+    if before < SCHEMA_VERSION:
+        upgrade(db, api['_legs'], api['_native'])
+    else:
+        project_legacy(db, api['_legs'], api['_native'])
+    return imported
+
+
 @contextmanager
-def decision_gate(db, api, *, native=False, admission=None):
+def decision_gate(db, api, *, native=False, admission=None, cutover=False):
     """Same admitted connection plus a final drain after recovery callbacks.
 
     This supplies evidence, not a grant or a provider-hold exception. Ordinary
     admission retains its unrepresented-conflict prefilter on the initial drain.
     """
+    if cutover and (db is None or native or admission is not None):
+        raise ValueError("strict conversion requires its own admitted connection")
     active = False
     try:
         with api['_legacy']._lock(api['marker_dir'](), api['OUTCOME_LOCK_WAIT_S']), ExitStack() as stack:
             if db is None:
                 db = stack.enter_context(closing(api['_connect_existing']()))
             with api['_transaction'](db):
-                admission_schema(db, api['SCHEMA_VERSION'], api['_native'], require_native=native)
-                imported = api['_legacy'].drain(api['marker_dir'](), db, api['_import_one'], api['_fsync_dir'])
+                imported = (
+                    _cutover_legacy_drain(db, api) if cutover
+                    else _admitted_legacy_drain(db, api, require_native=native)
+                )
                 native_imported = []
                 active = True
 
@@ -122,10 +179,83 @@ def decision_gate(db, api, *, native=False, admission=None):
                 if admission is not None:
                     refuse_unrepresented(db, residual, admission, residual_context=annotations)
                 yield db, finalize
-            api['_legacy'].retire(api['marker_dir'](), imported, api['_fsync_dir'])
-            api['_legacy'].retire(api['marker_dir'](), list(dict.fromkeys(native_imported)), api['_fsync_dir'])
+            try:
+                api['_legacy'].retire(api['marker_dir'](), imported, api['_fsync_dir'])
+                api['_legacy'].retire(api['marker_dir'](), list(dict.fromkeys(native_imported)), api['_fsync_dir'])
+            except OSError as error:
+                if cutover:
+                    raise CutoverRetirementError(str(error)) from error
+                raise
     finally:
         active = False
+
+
+def cutover_status(db, native):
+    """Validate capability on the caller's consistent read or write snapshot."""
+    import _genesis_code_intel_execution as proof
+
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version < 0 or version > SCHEMA_VERSION:
+        raise RuntimeError(f"unsupported queue schema {version}")
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if version == SCHEMA_VERSION:
+        validate_schema(db, native)
+        for table, required in QUEUE_FIELDS.items():
+            columns = {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+            if table not in tables or not required <= columns:
+                raise RuntimeError(f"incomplete queue schema: {table}")
+    rows = (
+        db.execute("SELECT key,value FROM queue_meta WHERE key IN (?,?,?)",
+                   (READY_KEY, CUTOVER_KEY, "schema_version")).fetchall()
+        if "queue_meta" in tables else []
+    )
+    metadata = dict(rows)
+    if len(metadata) != len(rows):
+        raise RuntimeError("duplicate strict cutover metadata")
+    ready = metadata.get(READY_KEY)
+    if CUTOVER_KEY in metadata:
+        if version != SCHEMA_VERSION or ready != "1":
+            raise RuntimeError("partial or incompatible strict cutover completion")
+        encoded = metadata[CUTOVER_KEY]
+        if not isinstance(encoded, (str, bytes)):
+            raise ValueError("invalid strict cutover completion encoding")
+        record = json.loads(encoded, object_pairs_hook=proof._unique)
+        native._object(record, CUTOVER_RECORD, "strict cutover completion")
+        if any(type(record[key]) is not int or record[key] != value for key, value in CUTOVER_RECORD.items()):
+            raise RuntimeError("unsupported strict cutover completion")
+        return dict(state="protocol-complete", schema_version=version, automatic_protocol_ready=1)
+    if (READY_KEY in metadata and ready != "0") or (version >= 3 and READY_KEY not in metadata):
+        raise RuntimeError("unsupported automatic queue protocol before cutover")
+    result = dict(state="legacy-schema" if version < 3 else "protocol-incomplete",
+                  schema_version=version, automatic_protocol_ready=0)
+    if version == 1:
+        result["receipts_available"] = False
+    return result
+
+
+def complete_cutover(db, native):
+    if not db.in_transaction or db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        raise RuntimeError("cutover completion requires an admitted schema5 transaction")
+    duplicate = cutover_status(db, native)["automatic_protocol_ready"] == 1
+    if not duplicate:
+        db.execute("INSERT INTO queue_meta(key,value) VALUES(?,?)",
+                   (CUTOVER_KEY, native.encode(CUTOVER_RECORD).decode()))
+        db.execute("UPDATE queue_meta SET value='1' WHERE key=?", (READY_KEY,))
+    return dict(state="already_converted" if duplicate else "converted", schema_version=SCHEMA_VERSION,
+                automatic_protocol_ready=1, launch_authority=False)
+
+
+def strict_cutover(api):
+    """Publish protocol capability while the operator owns the indexing freeze."""
+    with api['_initialization_lock']():
+        path = api['database_path']()
+        api['_legacy'].rollback_queue_present(path)  # Reject WAL before SQLite can create sidecars.
+        with (
+            closing(api['_configured_connection'](path, api['OUTCOME_LOCK_WAIT_S'])) as db,
+            decision_gate(db, api, cutover=True),
+        ):
+            return complete_cutover(db, api['_native'])
+
 
 def validate_schema(db, native):
     """A version number alone is not evidence of a completed conversion."""
@@ -511,6 +641,8 @@ def legacy_transition(operation):
 
 
 def _observe_legacy(db, source, provider, domain, snapshot, native, legs, *, raw=None):
+    if not legs.stored_repo_matches(source["hash"], source["repo_path"]):
+        return False  # An incompatible retained identity cannot be attributed.
     repo = legs._identity(db, source["hash"], source["repo_path"])
     identity = domain + ":" + native.digest(snapshot)
     retained = native.encode(snapshot) if raw is None else raw
@@ -537,6 +669,8 @@ def project_legacy(db, legs, native, *, h=None, initial=False, affected=None):
     sequences = [row[0] for row in db.execute(query, args).fetchall()]
     for sequence in sequences:
         row = dict(db.execute("SELECT * FROM executions WHERE execution_seq=?", (sequence,)).fetchone())
+        if not legs.stored_repo_matches(row["hash"], row["repo_path"]):
+            continue
         if _mark_legacy(db, row):
             for provider in _requested(row["original_tools"]):
                 changes[row["hash"], provider] = row
@@ -575,7 +709,7 @@ def legacy_import(kind):
                                  (h, data["claim_id"])).fetchone()
                 if row is not None:
                     source = dict(row)
-                    core = {"repo_path": os.path.realpath(data["repo_path"]), "original_tools": data["tools"],
+                    core = {"repo_path": data["repo_path"], "original_tools": data["tools"],
                             "mode": data["mode"], "requested_at": float(data["requested_at"]),
                             "attempts": data["attempts"], "nonce_origin": "legacy-provided"}
                     if any(source[name] != value for name, value in core.items()):

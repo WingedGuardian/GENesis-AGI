@@ -36,9 +36,22 @@ from genesis.db.crud import direct_session_queue
 logger = logging.getLogger("genesis.cc.rate_limit_resume")
 
 # Reclaim a park stuck 'resuming' longer than this (retry lost to a crash/restart
-# between claim and outcome). 2h > the 1h direct_session timeout, so a live retry
-# is never yanked out from under itself.
+# between claim and outcome). A park whose retry is still queued or running is
+# never reclaimed, whatever its age (cc_rate_limit_parks.has_live_retry).
 _STALE_RESUMING_S = 7200
+
+
+def _runner_session_ids(rt) -> frozenset[str] | None:
+    """The direct-session runner's live session ids (exact liveness for a
+    park's retry), or None when there is no runner to ask, which falls back to
+    the time-bounded check."""
+    runner = getattr(rt, "_direct_session_runner", None)
+    try:
+        ids = runner.active_session_ids() if runner is not None else None
+    except Exception:
+        logger.warning("Could not read the direct-session runner's sessions", exc_info=True)
+        return None
+    return ids if isinstance(ids, frozenset) else None
 
 
 def _iso(dt: datetime) -> str:
@@ -53,7 +66,8 @@ async def _redispatch(db, park: dict) -> None:
         # A conversation capped after tool calls carries their inventory; the
         # note is rendered here so the stored prompt stays the bare request.
         prompt=park_helpers.with_already_ran_note(
-            payload.get("prompt", ""), payload.get("ran"),
+            payload.get("prompt", ""),
+            payload.get("ran"),
         ),
         profile=payload.get("profile", "research"),
         model=payload.get("model", "sonnet"),
@@ -82,15 +96,22 @@ async def _redispatch(db, park: dict) -> None:
     )
 
 
-async def _alert(rt, *, topic: str, context: str) -> None:
-    """Governed (deduped) owner alert — best-effort, never breaks a tick."""
+async def _alert(rt, *, topic: str, context: str) -> bool:
+    """Governed (deduped) owner alert — best-effort, never breaks a tick.
+
+    True when the alert will reach the owner: delivered now, or a failed send
+    whose retry is confirmed open in the deferred-work queue (that retry is not
+    deduped against a fresh alert, so alerting again would send it twice). The
+    pipeline does not report whether it queued the retry (its enqueue failure is
+    swallowed), so the queue itself is read. False otherwise: no pipeline, no
+    channel (ignored), refused, quarantined, or a retry that was not queued."""
     pipeline = getattr(rt, "_outreach_pipeline", None)
     if pipeline is None:
-        return
+        return False
     try:
-        from genesis.outreach.types import OutreachCategory, OutreachRequest
+        from genesis.outreach.types import OutreachCategory, OutreachRequest, OutreachStatus
 
-        await pipeline.submit(
+        result = await pipeline.submit(
             OutreachRequest(
                 category=OutreachCategory.ALERT,
                 topic=topic,
@@ -101,8 +122,27 @@ async def _alert(rt, *, topic: str, context: str) -> None:
                 verbatim=True,
             )
         )
+        status = getattr(result, "status", None)
+        if status == OutreachStatus.DELIVERED:
+            return True
+        db = getattr(rt, "_db", None)
+        if status != OutreachStatus.FAILED or db is None:
+            return False
+        from genesis.db.crud import deferred_work
+
+        return (
+            await deferred_work.count_open_by_identity(
+                db,
+                work_type="outreach_delivery",
+                topic=topic,
+                category=OutreachCategory.ALERT.value,
+                signal_type="rate_limit_park",
+            )
+            > 0
+        )
     except Exception:
         logger.warning("rate_limit_resume alert failed", exc_info=True)
+        return False
 
 
 def _safe_prompt(payload_json: str) -> str:
@@ -115,23 +155,51 @@ def _safe_prompt(payload_json: str) -> str:
 
 
 async def _escalate_needs_user(rt, db) -> None:
-    """One deduped alert per park that has exhausted auto-resume attempts.
+    """One deduped alert per park that stopped: auto-resume attempts ran out,
+    or a restart cut off its retry part-way (it may have acted, so it is not
+    re-run unless the owner asks).
 
     Each park is isolated: a single corrupt row (bad payload_json, alert failure)
     must not abort the tick before the due-park loop runs (that would recur every
     10 min and block ALL resumes)."""
-    stuck = await parks.list_by_status(db, status="needs_user", limit=50)
+    # Cut-off parks first, by their own query: each closes once alerted, while
+    # parks that ran out of attempts stay and could fill a shared page.
+    def live():
+        return _runner_session_ids(rt)
+
+    cut_off = await parks.list_cut_off_needs_user(db, limit=50, live_session_ids=live)
+    cut_ids = {p["id"] for p in cut_off}
+    stuck = cut_off + [
+        p
+        for p in await parks.list_by_status(db, status="needs_user", limit=50)
+        if p["id"] not in cut_ids
+    ]
     for park in stuck:
         try:
-            await _alert(
+            if park["id"] in cut_ids:
+                why = (
+                    "a restart cut off the retry of a rate-limited request part-way, "
+                    "so it may already have acted. It will not run again on its own. "
+                    "To run it again, ask Genesis: the full request is stored on "
+                    "this park. "
+                )
+            else:
+                why = (
+                    "a rate-limited request could not be auto-resumed after "
+                    f"{park['attempts']} attempts and needs you. "
+                )
+            # The park id leads: alert dedup compares the first 200 characters.
+            delivered = await _alert(
                 rt,
                 topic=f"Rate limit park {park['id']}",
                 context=(
-                    "A rate-limited request could not be auto-resumed after "
-                    f"{park['attempts']} attempts and needs you. Original prompt: "
-                    f"{_safe_prompt(park['payload_json'])}"
+                    f"Park {park['id']}: {why}"
+                    f"Original prompt: {_safe_prompt(park['payload_json'])}"
                 ),
             )
+            if delivered and park["id"] in cut_ids:
+                # Re-checked as it closes: still cut off, and no retry running.
+                await parks.close_alerted_cut_off(db, park["id"], live_session_ids=live)
         except Exception:
             logger.warning(
                 "needs_user escalation failed for park %s", park.get("id"), exc_info=True
@@ -146,8 +214,18 @@ async def run_resume_tick(rt, *, now: datetime | None = None) -> None:
         return
     try:
         # Always reclaim stale claims first — even in off/propose_only, a park
-        # stranded 'resuming' by a restart must return to 'parked'.
-        await parks.recover_stale_resuming(db, max_age_s=_STALE_RESUMING_S)
+        # stranded 'resuming' by a restart must not stay there. A park whose
+        # retry already completed is closed instead: reclaiming it would send
+        # delivered work again. One whose retry a restart cut off part-way goes
+        # to needs_user (the owner decides); any other returns to 'parked'.
+        closed = await parks.close_delivered_resuming(db)
+        if closed:
+            logger.warning("Closed %d delivered park(s) left 'resuming'", closed)
+        await parks.recover_stale_resuming(
+            db,
+            max_age_s=_STALE_RESUMING_S,
+            live_session_ids=lambda: _runner_session_ids(rt),
+        )
 
         mode = cfg_mod.effective_mode()
         if mode == "off":

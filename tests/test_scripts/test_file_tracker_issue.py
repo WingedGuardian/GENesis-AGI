@@ -197,20 +197,72 @@ def test_failed_duplicate_lookup_refuses_rather_than_assuming_none():
 # --- round 3: area:docs / area:infra do not exist and make `gh` fail ---------
 
 
+_AXES = ("kind:gap", "area:memory", "source:session", "priority:normal")
+
+
 def test_plausible_but_nonexistent_area_labels_are_rejected():
-    """The routing rule says 'docs, infra' — so these are what an agent reaches for."""
-    for bogus in ("area:docs", "area:infra", "area:tooling"):
-        with pytest.raises(fti.Refused, match="not a real area label"):
-            fti.validate_labels(bogus, "help wanted")
+    """The routing rule says 'docs, infra' — so these are what an agent reaches for.
+    (`area:tooling` was on this list until config/issue_labels.yaml added it.)"""
+    for bogus in ("area:docs", "area:infra"):
+        with pytest.raises(fti.Refused, match="area: not an allowed value"):
+            fti.validate_labels("kind:gap", bogus, "source:session", "priority:normal", "help wanted")
 
 
-def test_bad_difficulty_label_rejected_and_good_pair_accepted():
+def test_bad_difficulty_label_rejected_and_good_set_accepted():
     with pytest.raises(fti.Refused, match="not a real difficulty"):
-        fti.validate_labels("area:memory", "easy")
-    assert fti.validate_labels("area:memory", "help wanted") == ["area:memory", "help wanted"]
+        fti.validate_labels(*_AXES, "easy")
+    assert fti.validate_labels(*_AXES, "help wanted") == [*_AXES, "help wanted"]
 
 
-def test_label_sets_match_the_canonical_server_side_sets():
+@pytest.mark.parametrize("missing", range(4))
+def test_each_required_axis_is_refused_when_absent(missing):
+    given = [None if i == missing else v for i, v in enumerate(_AXES)]
+    axis = _AXES[missing].split(":")[0]
+    with pytest.raises(fti.Refused, match=f"{axis}: missing"):
+        fti.validate_labels(*given, "help wanted")
+
+
+def test_labels_are_sent_in_the_files_spelling():
+    got = fti.validate_labels(" Kind:Gap", "AREA:memory", "source:Session", "priority:LOW",
+                              "help wanted")
+    assert got == ["kind:gap", "area:memory", "source:session", "priority:low", "help wanted"]
+
+
+def test_two_labels_on_one_axis_are_refused():
+    with pytest.raises(fti.Refused, match="kind: not an allowed value"):
+        fti.validate_labels("kind:gap,kind:docs", *_AXES[1:], "help wanted")
+
+
+def test_a_validator_filing_is_source_validation():
+    got = fti.validate_labels("kind:gap", "area:memory", None, "priority:low", "help wanted",
+                              validation=True)
+    assert got == ["kind:gap", "area:memory", "source:validation", "priority:low", "help wanted"]
+    with pytest.raises(fti.Refused, match="a validator filing is source:validation"):
+        fti.validate_labels(*_AXES, "help wanted", validation=True)
+
+
+def test_an_unreadable_label_file_refuses(monkeypatch):
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    import issue_labels  # noqa: PLC0415 - the same module validate_labels imports
+
+    def broken(*_a, **_k):
+        raise issue_labels.LabelConfigError("gone")
+
+    monkeypatch.setattr(issue_labels, "load", broken)
+    with pytest.raises(fti.Refused, match="required-label file could not be read"):
+        fti.validate_labels(*_AXES, "help wanted")
+
+
+def test_issue_creation_requires_every_axis_but_source_with_a_validator(tmp_path, capsys):
+    t, b = tmp_path / "t.txt", tmp_path / "b.md"
+    t.write_text("x"), b.write_text("y")
+    with pytest.raises(SystemExit):
+        fti.main(["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+                  "--difficulty", "help wanted"], lambda argv: None)
+    assert "--kind" in capsys.readouterr().err
+
+
+def test_label_sets_match_the_canonical_server_side_sets(monkeypatch):
     """Drift-lock: these mirror contributor_issue.py, which enforces them fail-closed.
 
     A mirror that silently drifts is worse than no mirror — this asserts the WHOLE
@@ -224,7 +276,10 @@ def test_label_sets_match_the_canonical_server_side_sets():
         start = src.index(f"{name} = frozenset")
         end = src.index(")", src.index("}", start)) + 1
         exec(compile(src[start:end], "<canonical>", "exec"), ns)  # noqa: S102
-    assert ns["_AREA_LABELS"] == fti.AREA_LABELS
+    monkeypatch.syspath_prepend(str(_SCRIPT.parent))
+    import issue_labels  # noqa: PLC0415
+
+    assert ns["_AREA_LABELS"] == set(issue_labels.load().values["area"])
     assert ns["_ENV_DIFFICULTY_LABELS"] == fti.DIFFICULTY_LABELS
 
 
@@ -286,6 +341,10 @@ The guard reports a migration merged after checkout as deleted, on main at abc12
 ## Expected
 Only a real deletion is reported, as docs/x.md:40 states.
 
+## Evidence
+Seen in operation: a CI run on main at abc123
+Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)
+
 ## Premise checks
 1. Observed: the guard fails on main at abc123; not a stale tree.
 2. Intended: it passes. Stated: docs/x.md:40
@@ -322,8 +381,14 @@ def test_main_dry_run_passes_every_check_without_posting(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
             "--dry-run",
@@ -363,8 +428,14 @@ def test_main_refuses_on_a_fork_without_write_access(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -393,8 +464,14 @@ def test_main_reports_duplicate_and_files_nothing(tmp_path, capsys):
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:other",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -416,8 +493,14 @@ def test_main_refuses_an_empty_title(tmp_path, capsys):
             str(t),
             "--body-file",
             str(b),
+            "--kind",
+            "kind:gap",
             "--area",
             "area:memory",
+            "--source",
+            "source:session",
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
         ],
@@ -558,7 +641,7 @@ def test_main_reports_exit_4_for_an_indeterminate_post(tmp_path, capsys):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--area", "area:memory",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -605,7 +688,7 @@ def test_lookup_and_create_run_inside_the_tracker_lock(tmp_path, monkeypatch):
 
     t, b = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", t, "--body-file", b, "--area", "area:memory",
+        ["--title-file", t, "--body-file", b, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -761,7 +844,7 @@ def test_a_reporting_failure_does_not_reclassify_a_posted_issue(tmp_path, capsys
     monkeypatch.setattr("builtins.print", flaky)
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -835,7 +918,7 @@ def test_unreadable_or_non_utf8_draft_is_exit_2_not_1(tmp_path, capsys):
     b = tmp_path / "body.md"
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
-        ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+        ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         _runner({}),
     )
@@ -848,7 +931,7 @@ def test_missing_title_file_is_exit_2(tmp_path, capsys):
     b.write_text(_GOOD_BODY, encoding="utf-8")
     rc = fti.main(
         ["--title-file", str(tmp_path / "nope.txt"), "--body-file", str(b),
-         "--area", "area:memory", "--difficulty", "help wanted"],
+         "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
         _runner({}),
     )
     assert rc == 2
@@ -867,7 +950,7 @@ def test_over_long_and_multiline_titles_refuse_before_any_network_call(tmp_path)
         t = tmp_path / "title.txt"
         t.write_text(bad, encoding="utf-8")
         rc = fti.main(
-            ["--title-file", str(t), "--body-file", str(b), "--area", "area:memory",
+            ["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -908,7 +991,7 @@ def test_confirmed_post_does_not_exit_120_when_stdout_is_full(tmp_path):
     with open("/dev/full", "w", encoding="utf-8") as full:
         proc = subprocess.run(
             [sys.executable, str(_SCRIPT), "--title-file", str(title), "--body-file",
-             str(body), "--area", "area:memory", "--difficulty", "help wanted"],
+             str(body), "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal", "--difficulty", "help wanted"],
             stdout=full, stderr=subprocess.PIPE, text=True, timeout=60, check=False,
             env=env,
         )
@@ -1002,7 +1085,7 @@ def test_a_late_interrupt_after_creation_reports_the_post_not_a_refusal(tmp_path
     with unittest.mock.patch.object(fti, "tracker_lock", InterruptingLock):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1044,7 +1127,7 @@ def test_dry_run_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted", "--dry-run"],
         run,
     )
@@ -1067,7 +1150,7 @@ def test_duplicate_path_is_finalized_through_finish(tmp_path, monkeypatch):
     )
     tf, bf = _drafts(tmp_path)
     rc = fti.main(
-        ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+        ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
          "--difficulty", "help wanted"],
         run,
     )
@@ -1118,7 +1201,7 @@ def test_interrupt_while_creating_is_indeterminate_not_refused(tmp_path, capsys)
     with unittest.mock.patch.object(fti, "create_issue", interrupting):
         tf, bf = _drafts(tmp_path)
         rc = fti.main(
-            ["--title-file", tf, "--body-file", bf, "--area", "area:memory",
+            ["--title-file", tf, "--body-file", bf, "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
              "--difficulty", "help wanted"],
             run,
         )
@@ -1158,7 +1241,7 @@ class TestSigtermHandlerIsScoped:
         return [
             "--title-file", t_,
             "--body-file", b_,
-            "--area", "area:memory",
+            "--kind", "kind:gap", "--area", "area:memory", "--source", "source:session", "--priority", "priority:normal",
             "--difficulty", "help wanted",
             "--dry-run",
         ]
@@ -1245,14 +1328,20 @@ def _file(tmp_path, title: str, body: str) -> tuple[str, str]:
 
 
 def _main(t, b, run, *extra):
+    source = [] if "--validation-pr" in extra else ["--source", "source:session"]
     return fti.main(
         [
             "--title-file",
             t,
             "--body-file",
             b,
+            "--kind",
+            "kind:gap",
             "--area",
             "area:other",
+            *source,
+            "--priority",
+            "priority:normal",
             "--difficulty",
             "help wanted",
             *extra,
@@ -1308,7 +1397,7 @@ def test_validator_filing_marks_source_in_published_bytes_and_labels(tmp_path, n
         < posted.index(_SOURCE)
         < posted.index("## What happens")
     )
-    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
     # The inserted separators follow the draft's newline style: no mixed endings.
     assert not re.search(r"\r|\n", posted.replace(newline, ""))
 
@@ -1355,7 +1444,7 @@ def test_validator_attribution_follows_the_whole_summary_the_gate_reads(tmp_path
     assert _main(t, b, _creating_runner(created), *_VALIDATOR) == 0
     posted = created["body"]
     assert posted.index(_PART_B) < posted.index(_SOURCE) < posted.index("## What happens")
-    assert created["labels"] == ["area:other", "help wanted", "source:validation"]
+    assert created["labels"] == ["kind:gap", "area:other", "source:validation", "priority:normal", "help wanted"]
 
 
 def test_validator_privacy_refusal_names_the_draft_line(tmp_path, capsys):
@@ -2150,3 +2239,138 @@ def test_a_body_without_its_narrative_sections_is_refused():
     assert "`## What happens` and `## Expected`" in reason
     assert "plain-words summary" not in reason
     assert fti.premise_refusal(_GOOD_BODY) == ""
+
+
+def test_a_repeated_axis_flag_is_refused_not_last_one_wins(tmp_path, capsys):
+    """The hook refuses two values on one axis; the script must not quietly keep the last."""
+    t, b = tmp_path / "t.txt", tmp_path / "b.md"
+    t.write_text("x"), b.write_text("y")
+    with pytest.raises(SystemExit):
+        fti.main(["--title-file", str(t), "--body-file", str(b), "--kind", "kind:gap",
+                  "--kind", "kind:defect", "--area", "area:memory", "--source", "source:session",
+                  "--priority", "priority:low", "--difficulty", "help wanted"], lambda argv: None)
+    assert "--kind given more than once" in capsys.readouterr().err
+
+
+# -- the Evidence section and Cause line (#5345; spec R-40 to R-43, R-45) -------
+
+_NO_EVIDENCE = _GOOD_BODY.replace(
+    _GOOD_BODY[_GOOD_BODY.index("## Evidence") : _GOOD_BODY.index("## Premise checks")], ""
+)
+_TABLED = "0123abc"
+
+
+def test_evidence_a_body_without_it_is_refused_and_nothing_is_posted(tmp_path, capsys):
+    t, b = _draft(tmp_path, _NO_EVIDENCE)
+    calls: list = []
+    assert _main(t, b, _scan_runner(calls)) == 2
+    assert "no `## Evidence` section" in capsys.readouterr().err
+    assert not any("issue create" in " ".join(c) for c in calls)
+
+
+def test_evidence_a_defect_owes_a_cause_line(tmp_path, capsys, monkeypatch):
+    body = _GOOD_BODY.replace(
+        "Cause: confirmed: the guard diffs against HEAD, not the merge base (scripts/x.py)\n", ""
+    )
+    t, b = _draft(tmp_path, body)
+    argv = [
+        "--title-file", t, "--body-file", b, "--kind", "kind:defect", "--area", "area:other",
+        "--source", "source:session", "--priority", "priority:normal",
+        "--difficulty", "help wanted", "--dry-run",
+    ]
+    assert fti.main(argv, run=_scan_runner([])) == 2
+    assert "needs a `Cause:` line" in capsys.readouterr().err
+    t, b = _draft(tmp_path, _GOOD_BODY)
+    argv[3] = b
+    assert fti.main(argv, run=_scan_runner([])) == 0
+
+
+def test_evidence_an_unloadable_rule_files_with_a_warning(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(fti, "_issue_evidence", lambda: None)
+    t, b = _draft(tmp_path, _NO_EVIDENCE)
+    assert _main(t, b, _scan_runner([])) == 0
+    assert "Evidence section was not checked" in capsys.readouterr().err
+
+
+def test_evidence_a_tabled_line_promotes_the_finding_after_filing(tmp_path, capsys, monkeypatch):
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, url, timeout: seen.append((fid, url)) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _scan_runner([])) == 0
+    assert seen == [(_TABLED, "https://github.com/Org/Repo/issues/1")]
+    assert "done" in capsys.readouterr().err
+
+
+def test_evidence_a_validator_filing_only_prints_the_call(tmp_path, capsys, monkeypatch):
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda *a, **k: pytest.fail("a validator wrote the DB"))
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _creating_runner({}), *_VALIDATOR) == 0
+    assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in capsys.readouterr().err
+
+
+def test_evidence_a_dry_run_promotes_nothing(tmp_path, monkeypatch):
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda *a, **k: pytest.fail("a dry run promoted"))
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _scan_runner([]), "--dry-run") == 0
+
+
+def _reconciling_runner(found: int | None):
+    """The create's response is lost (exit 1); the reconciling title lookup then
+    finds issue ``found`` (the pre-create duplicate check found nothing)."""
+    inner = _scan_runner([])
+    lookups = []
+
+    def run(argv):
+        joined = " ".join(argv)
+        if "issue create" in joined:
+            return _proc(returncode=1, stderr="connection reset")
+        if "gh api" in joined and "/issues?" in joined:
+            lookups.append(1)
+            if len(lookups) > 1 and found is not None:
+                return _proc(json.dumps({"number": found, "title": "A real title"}) + "\n")
+        return inner(argv)
+
+    return run
+
+
+def test_evidence_a_reconciled_filing_promotes_with_the_issue_url(tmp_path, capsys, monkeypatch):
+    """A reconciled create returns display text (`Org/Repo#77 (reconciled: ...)`),
+    never stored as the link: the follow-up gets issue 77's URL."""
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, url, timeout: seen.append((fid, url)) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    t, b = _draft(tmp_path, body)
+    assert _main(t, b, _reconciling_runner(77)) == 0
+    assert seen == [(_TABLED, "https://github.com/Org/Repo/issues/77")]
+    assert "Org/Repo#77 (reconciled:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("posted", "url"),
+    [
+        ("https://github.com/Org/Repo/issues/5", "https://github.com/Org/Repo/issues/5"),
+        ("Org/Repo#77 (reconciled: gh exited 1, but the issue EXISTS)",
+         "https://github.com/Org/Repo/issues/77"),
+        ("Other/Repo#77 (reconciled: x)", None),
+        ("Org/Repo#77", None),
+        ("created, see the tracker", None),
+    ],
+)
+def test_evidence_only_an_issue_url_is_ever_promoted(posted, url, capsys, monkeypatch):
+    seen = []
+    rule = fti._issue_evidence()
+    monkeypatch.setattr(rule, "promote", lambda fid, u, timeout: seen.append(u) or "done")
+    body = _GOOD_BODY.replace("## Premise checks", f"Tabled: {_TABLED}\n\n## Premise checks", 1)
+    fti._promote_tabled(body, posted, "Org/Repo", validation=False)
+    assert seen == ([url] if url else [])
+    if url is None:
+        err = capsys.readouterr().err
+        assert "not completed, because the filing returned no issue URL" in err
+        assert f'follow_up_update(follow_up_id="<the id starting {_TABLED}>"' in err

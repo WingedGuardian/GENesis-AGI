@@ -66,6 +66,27 @@ Maturity vocabulary: **LIVE** = wired into the runtime path and running;
 
 ## 1. Memory — retrieval, consolidation, vector store
 
+The scheduled extraction runner projects marked peer voice admissions into
+episodic memory. Each admitted receipt supplies one bounded input and a stable
+memory ID. A private SQLite transaction commits the keyword record, its
+server-authored peer attribution, the pending embedding, and receipt completion.
+The existing embedding worker mirrors it to Qdrant. Recall uses SQLite peer
+attribution and preserves `external_untrusted` treatment. The ordinary
+transcript harvester continues to exclude peer transcripts. Relayed observations
+retain their individual attribution outside dream synthesis and ordinary
+content-based deduplication. See the
+[peer conversation reference](../reference/agent-conversations.md).
+
+The embedding cache keeps a loop-owned in-memory tier and a shared disk tier.
+One worker thread per process opens the disk cache on first use and owns one
+connection per cache directory. It also handles reads, writes, eviction, and
+sampling the entry count. The disk tier expires entries after seven days and
+defaults to a 1 GB size target via `memory.embedding_cache_size_bytes`. Restart
+every cache-opening process after a deployment or size change. Older processes
+can continue evicting using their previous limit until they exit.
+The server runtime waits up to two seconds per cache lease during shutdown.
+The cache worker retains the queued close if the runtime continues teardown.
+
 Persistent hybrid memory: FTS5 + Qdrant episodic/knowledge retrieval on the
 read side, extraction and dream-cycle consolidation on the write/maintenance
 side.
@@ -81,10 +102,25 @@ verifications cover weekly dream centrality and weekly worklist publication. The
 verification covers the request-owned memory thread boundaries below.
 Other memory descriptions retain their individually cited verification dates.
 
+Linker and connection-pass Qdrant reads run off the event loop. The linker
+admits one search at a time per linker instance, retaining its slot through
+physical completion. Embedding recovery publishes its Qdrant point and SQLite
+status under the memory ID lock, which fresh-store supersession also takes for
+the old ID. Dream synthesis, entity retirement and rollback use the same
+locks through their SQLite and Qdrant updates. Rollback clears a removed
+synthesis's pending embedding after the vector delete succeeds. Its completed
+delete record lets delayed link searches recognize the removed synthesis.
+The late link insert checks retirement at both endpoints. An entity retirement
+that exits before its update leaves pending shared SQLite writes alone.
+The guarded hard delete uses its own SQLite transaction on file-backed stores.
+Rollback reports completed deletions and stops opening writers if cleanup fails.
+The memory locks coordinate writers within one process.
+
 **Shared-owner prerequisite (not activated):** nine thread boundaries in
 `memory/store.py`, `retrieval.py`, `intent.py` and `proactive.py` retain actual
-physical completion through their RequestDatabase unit. Legacy connections keep
-ordinary thread cancellation. The retriever forwards the facade to tag expansion;
+physical completion through their RequestDatabase unit. Legacy callers keep
+ordinary thread cancellation by default and can opt in to settlement while
+holding a lock. The retriever forwards the facade to tag expansion;
 tag scans run in independently admitted background units, with accepted-task
 completion as the single-flight release. Pressure or draining serves the stale
 query. The explicit shared factory additionally owns the builtin embedding
@@ -274,7 +310,14 @@ Easy-to-forget mechanisms:
   blocked frame on stderr, instead of being killed silently. Every run also
   writes one `[hook-phases]` stderr line (`scripts/hooks/hook_phases.py`): the
   milliseconds each step took, the container's pressure stall averages, and,
-  on a hard stop, the step that was cut. The
+  on a hard stop, the step that was cut. On the server side every recall's
+  `timings_ms` (log line and `recall_trace` row) names where a cancelled request
+  was: the second query embed, each vector search's queue and call time with
+  planned/submitted/started/done counts written from the worker thread, graph
+  expansion split into its link, point and pair reads, and the container's CPU,
+  I/O and memory stall time during the request (`psi_*_ms`, null when
+  unreadable). Graph expansion's metric row is written after the response on
+  this path, through the same capped deferral as recall's own write-backs. The
   `memory_proactive` MCP tool shares the engine but stays unfiltered/
   un-reranked.
 - **FTS term counts are bounded** (`db/crud/_fts.py` `bounded_terms`,
@@ -292,6 +335,20 @@ Easy-to-forget mechanisms:
   long prompts the top results shift (median 29% overlap with the unbounded
   ranking, measured 2026-10-08). The tag co-occurrence index also skips the
   `session_note` tag (on ~59% of rows), which otherwise widened every expansion.
+- **Session observer** (`memory/session_observer.py`, fed by the PostToolUse hook
+  `scripts/hooks/session_observer_hook.py`, one file per session under
+  `~/.genesis/sessions/<id>/`): each awareness tick sends sessions' observations,
+  oldest session first and never mixing sessions in one model call, in batches of
+  15 up to 50 per run within a 240 s budget (call site `21_session_observer`). A
+  batch counts as sent only when its model call succeeded and its reply is the
+  asked-for JSON (`{"notes": []}` is a valid empty answer); a session whose batch
+  failed goes after the others on later runs, so it cannot starve them, and a run
+  stops after two failed sessions (provider down). Every unsent line goes
+  to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
+  so the hook's 500 KB gate on its own file never counts it), and lines a hook
+  appended after the snapshot are re-read under the hook's flock. Notes are
+  stored with their `source_session_id`, `assertion_provenance=self_inference` and
+  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
@@ -303,7 +360,15 @@ Easy-to-forget mechanisms:
   EXTRACTED/INFERRED/AMBIGUOUS provenance, `merge_entity` tombstone-with-
   redirect), `memory/entity_registry.py` (string→ID resolution tiering; fuzzy
   matches queue `entity_adjudication`), `memory/entity_seed.py` (curated spine
-  incl. the repo-split rule). **Adjudication drainer**
+  incl. the repo-split rule). **Aliases** (`~/.genesis/config/entity_aliases.yaml`,
+  `entity_resolution.normalize_content`) shape entity name keys and session
+  keywords only, and expand an alias only where it stands as a prose word, so
+  paths and identifiers (`src/genesis/cc/x.py`, `~/.genesis/cc-tmp`, `--cc`, `cc:x`) keep their text;
+  stored memory text is kept as written (`MemoryStore` no longer rewrites it; until
+  the stored-text repair, dedup also checks the old rewritten form). Editing the
+  alias file re-keys nothing: existing `norm_name`s keep the old key until a
+  re-key migration runs (as d20261209155417 did for the prose-only rule).
+  **Adjudication drainer**
   (`memory/entity_adjudication.py`, migration 0065 `entity_adjudications`
   ledger): the hourly consumer of the `entity_adjudication` queue — a mechanical
   digit-guard rules out numeric-suffix pairs, then a two-model LLM judgment
@@ -653,6 +718,11 @@ rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
 
+**Shadow entity lane.** The shadow recall probe resolves query n-grams using
+the entity name index. It follows matching merged names by entity ID and puts
+active name matches ahead of redirects for the same n-gram. Fuzzy extraction
+uses its similarity scorer and candidates from the same type or concept cluster.
+
 **Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
 `memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
 `similar`, an untyped FalkorDB edge as `linked`, a typed edge as its type;
@@ -681,7 +751,8 @@ agents count together. MEASURED on a live install: hook
 label step p50 6-13 ms, max 14-28 ms over 20 prompts per run.
 
 **Ruling candidates (2026-11-28, memory spec Amendment A PR 2)** — wired (live
-once deployed and the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
+in Claude Code sessions started after the deploy, since Claude Code reads its hooks
+at session start, and once the server has created the table): the Stop/SessionEnd hook `scripts/structured_answer_capture.py` (skipped in
 dispatched sessions; reads the transcript's last 25 MB; never stops a turn)
 runs `scripts/structured_answers.py`, which reads answered
 `AskUserQuestion` results from a Claude Code transcript (the `toolUseResult` of
@@ -702,6 +773,30 @@ from past transcripts (dry run by default; `--apply` refused unless the known
 values load). Growth follows the owner's answer rate (MEASURED: 2,400 answered
 questions in 14 days on a live install), so no prune: the rows are the history a
 judge and a lapse job read.
+
+**Ruling judge, SHADOW (2026-12-03, memory spec PR 3a-2)** — wired (live in
+sessions started after the deploy, once the server has created
+`ruling_verdicts`). After its capture, `structured_answer_capture.py` starts
+`scripts/ruling_judge_worker.py` detached, rate-limited across the machine by a
+stamp under `~/.genesis/session_awareness/`; the worker runs
+`genesis.memory.ruling_judge.run_once` under one machine-wide lock and refuses
+dispatched sessions. Each run scrubs every candidate through one fail-closed
+egress function (known secret values, then the text in canonical form with
+invisible characters removed and look-alikes folded, the shared credential
+scrubber, whole-component location and email placeholders backed by a final scan
+of the same table plus anchors it must always consume, and a credential scan; a
+location shape the table lacks entirely is not caught; a change to any egress
+source file re-checks withheld rows; nothing is sent when the known values or the scrubber fail to load, a row
+with any other finding is stored `skipped_secret`, and text that cannot be encoded
+is never sent), asks
+the decision client `ruling_kind` and `ruling_session_only`, and asks Haiku (the
+shared headless runner) for a one-sentence restatement that must not copy the
+owner's free text. Verdicts go to `ruling_verdicts` (one row per source item,
+per-stage state, attempts, `judge_version`; SQL in `db/crud/ruling_verdicts.py`); answers are stored as they land, and a provider-wide fault never uses an
+attempt. Batch sizes and limits live in the module docstring. Nothing reads
+verdicts as rulings; per-anchor scope stays `not_run` until PR 3a-3. Levers:
+`config/ruling_judge.yaml` (`mode: off | shadow`) and
+`GENESIS_RULING_JUDGE_DISABLED=1`.
 
 **Merge link rewiring** — the live merge (`_synthesize_and_deprecate`) COPIES
 each original's external `memory_links` edges onto the synthesis
@@ -853,6 +948,10 @@ complete-attempt evidence. See `docs/reference/inbox-attempt-identity.md`.
   cause. Missing/unusable overload turn counts remain retryable by explicit
   policy, not proof of pre-work failure. See `cc/exceptions.py`,
   `cc/transient_retry.py` and `docs/reference/inbox-replay-safety.md`.
+- The continuous Ego window driver wraps the Claude Agent SDK. A launcher
+  owns the process group and waits for a durable run receipt before starting
+  Claude Code. The driver groups results at the CLI's idle boundary, reports
+  per-turn usage, and reports whether replay is safe after a transient error.
 
 - **`gh` holds NO GitHub credential in any dispatched session — the SESSION may
   still reach one** (`cc/invoker.py` `_sealed_gh_config_dir` / `_gh_hardening` /
@@ -1846,6 +1945,17 @@ other intake evidence retains its dated basis.
   contrast the intake bypass in entry 4. A distilled batch's credential units
   go through the credential chokepoint; its other units are stored as written
   (uploaded documents are not redacted, owner ruling 2026-11-23).
+  Scoped caller-file change: optional orchestrator read locations keep original
+  source/directory identities in manifest/cache/tree keys; actual file extraction,
+  original copies and PageIndex uploads use the read location. Omitted options
+  retain ordinary processor origins and traversal behavior. The existing HOME
+  guard applies to the automatic tree upload. Ordinary and shared file
+  writers claim the canonical origin before publishing under a stored key.
+  An incompatible or unverified legacy origin refuses replacement. Existing
+  records stay readable. The install owner can preview and confirm a legacy
+  key's file origin with `python -m genesis.knowledge.reconcile_source`.
+  This stamp covers that path contract; other intake
+  mechanisms retain their individual evidence below.
 - **inbox/**: file-drop monitor with approval-gated dispatch.
   Explicit owner-requested disposition review uses the manual-only Tier-1
   `inbox-review` skill, reached by the attended-request pointer in `CLAUDE.md`.
@@ -2108,9 +2218,15 @@ The explicit `scripts/genesis_mcp_forwarder.py` consumer reads existing P3
 credentials and forwards shared-only RPC through the qualified SDK dispatcher.
 It preserves request IDs, reports uncertain outcomes without resending tools,
 retires failed generations for later requests and handles stdin EOF with
-cancellable pipe output. This remains inert groundwork: caller-path integration,
-the local/bookmark union, per-tool stages, native-client checks and matched
-measurements still gate registration changes. See
+cancellable pipe output. Its versioned `/mcp/v1` endpoint shares the same SDK
+manager and guards as `/mcp`; nine immediate file fields use caller-cwd
+interpretation, and ingestion keeps original cache/manifest identities while
+reading the caller file. The caller's resume file/text decision travels with
+the request. Task submission validates required input before path interpretation.
+Missing shared scope and invalid supplied hints refuse before file consumers.
+Ordinary stdio retains its defaults.
+This remains inert groundwork: the local/bookmark union, per-tool stages,
+native-client checks and matched measurements still gate registration changes. See
 `docs/reference/mcp-shared-forwarder.md`.
 
 The neural monitor includes the non-routing **Fallback** observation, and the
@@ -2145,7 +2261,12 @@ the shared banner is not an assertion about all concurrent sessions.
   contexts and retries to relationship epochs, and admits at most two
   outstanding peer turns globally and per peer, without a daily submission
   quota. Same-owner turns use Genesis identity/cognition, available memory
-  enrichment and observe/interact tools. Cross-owner turns require an additional
+  enrichment and observe/interact tools, minus the owner-authority control tools
+  every managed (peer-turn) session is denied in `cc/direct_session.py`
+  (`_NO_PEER_TURN_CONTROL`: campaign, task, experiment and evolution runs, goal,
+  focus, reflex, cognitive-rollback, verification-close, zero-drop and
+  document-delete), and minus `ego_decision` unless the peer holds owner_relay
+  (#5502). Cross-owner turns require an additional
   explicit conversation_shared grant, use only public identity and mode-bound
   shared history, and select contained tools-free native execution before private
   builders. Saved receipt trust/epoch prevents reclassification from exposing old
@@ -2301,7 +2422,8 @@ the shared banner is not an assertion about all concurrent sessions.
   Node/package metadata before reservation and confirms the pinned installation
   only after original scope registration and admission. It uses the shared
   native-intent seam; imported vendor files remain trusted installed inputs.
-  This wiring preserves negative readiness and does not activate indexing.
+  This wiring defers until protocol readiness and preserves the independent
+  provider admission gates.
   Scoped code-intelligence contribution verification against main70fa89bf5
   (2026-11-15; observer implementation belongs to this contribution): the runner's
   source-only queue-health observer retains a boot-local consecutive-busy clock,
@@ -2344,6 +2466,11 @@ the shared banner is not an assertion about all concurrent sessions.
   evidence to use the acceptance watermark. Trial/newer hazards and physical
   obligations remain independent holds. Cutover and automatic readiness remain
   separate gates.
+  Typed native runs take their environment (a fixed list) and resource policy
+  from the installed runner unit's environment, never the calling process, so a
+  grant, its claim and its acceptance compute the same identity from different
+  sessions; GitNexus resolves from `/` (see docs/reference/codebase-managed.md, "Native environment and
+  policy source"). The Codebase `inherit` slice still follows the caller's cgroup.
   Selected acknowledgements recheck repository-wide physical/control holds after
   their final drain. A transient same-transaction fresh proof binds the original
   lifetime subject and exact-sequence raw cleanup evidence; it grants no durable
@@ -2358,12 +2485,18 @@ the shared banner is not an assertion about all concurrent sessions.
   and raw import evidence; older writers refuse it. No ordinary command converts
   an existing queue (a rollback would strand it): on an older queue `write`
   spools in the schema-2 format and other commands exit 2, and a missing queue
-  is not created while an update runs. Only the strict cutover converts, and that
-  is not built yet. New scalar settlement uses
+  is not created while an update runs. Explicit `strict-cutover` uses the
+  initialization lock and the queue publication barrier for one transaction to
+  convert to schema 5, drain evidence and publish protocol-3 completion.
+  The supervised operator keeps the freeze holding both indexing locks.
+  New scalar settlement uses
   complete provider/protocol/sequence/nonce/repository context. `import-status`
   observes receipt totals without initialization or migration; `automatic-ready`
-  fences every automatic reconciliation/claim/launch until the later protocol
-  completes. There is no readiness setter. Behind that fence, the checked
+  fences automatic reconciliation/claim/launch until it validates the complete
+  record and readiness flag. Older captured readers refuse the positive flag.
+  Strict-cutover behavior was verified against main `bfbb464e8` on 2026-12-04.
+  This verification covers the queue, captured runner and settlement path.
+  After explicit completion, the checked
   consumer validates complete NUL list/claim/escalation acknowledgements and
   transport status, dispatches one provider from its authoritative typed claim and
   settles the complete context. Entrypoint and freeze repository normalization
@@ -2390,14 +2523,19 @@ the shared banner is not an assertion about all concurrent sessions.
   proof to admission and exact-pointer retirement, retaining sticky invalidation
   and independent provider holds. Newly measured owned OOMs use the existing
   durable evidence path; preparation OOM remains visible after admission refusal.
+  A Codebase memory-headroom refusal is checked after scope registration, so it
+  settles as a preparation refusal (pending, uncharged, no provider hold) and the
+  runner logs its MiB numbers; a refused claim logs a line each tick, and a request
+  whose attempts keep ending pending for 2 h (from its first unresolved attempt)
+  queues a health alert.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible
   original ancestor chain. Collector read failures retain the affected physical
   hold without aborting unrelated reconciliation; publication failures propagate.
   Intent callback RuntimeError refuses child creation
-  with private diagnostics. Automatic readiness stays fenced; native kernel
-  and production acceptance remain unqualified. Synthetic fixtures do not
+  with private diagnostics. Strict cutover establishes protocol readiness;
+  native kernel and production acceptance remain separate. Synthetic fixtures do not
   establish native kernel or production acceptance.
   `scripts/lib/code_intel_source.py` provides explicit captured-source diagnostics
   and a finite assembly API: Python and shell buffers match one immutable Git
@@ -2417,7 +2555,10 @@ the shared banner is not an assertion about all concurrent sessions.
   OOM observations survive the handoff; either hierarchical or local sampled
   kills refuse startup. The existing private output carries framed control
   data, with provider output routed to logging. Watchdog/CPU/IO policy binds
-  the same source identity. The private initial-owner endpoint takes the
+  the same source identity. On Incus, the timer gates on container cgroup PSI
+  and the scoped watchdog uses local I/O and memory stalls with a verified CPU
+  quota and spare core. Unproved bounds retain the local CPU stall check.
+  The private initial-owner endpoint takes the
   canonical locks, reserves its actual self once, owns scoped reporter and
   monitor children, and sends ACK only after fresh child checks. Its sole
   private cancellation-pipe writer retires the monitor through EOF. Required
@@ -2692,14 +2833,28 @@ them.
 ```yaml subsystem-map
 entry: ego-self-model
 modules: [ego, identity, deliberation]
-verified: 975d3944 2026-08-31
+verified: 6b33f10fa 2026-12-05
 ```
 
-- **Two egos, both LIVE**: user ego (CEO, Opus, MCP profile `user_reflection`)
-  and Genesis ego (COO, Sonnet, profile `reflection`), sharing `EgoSession`
+- There are two Egos. The User Ego (CEO, Opus) uses the `ego_cycle_user`
+  MCP profile and the Genesis Ego (COO, Sonnet) uses `ego_cycle_genesis`.
+  Both share `EgoSession`
   (~108K). `EgoCadenceManager`: adaptive proactive cycles, morning-report cron,
   30-min mechanical sweep, goal-staleness scans. Review cadence + budget
   controls before adding call sites.
+- The two Ego cycle profiles expose `ego_cycle_recall` through a per-session
+  stdio server. The tool defaults to that Ego's journal and can explicitly
+  search both journals. It returns bounded results and includes cycle output
+  on request. The FTS5 index refers to the existing journal.
+- Continuous-window settings and storage are groundwork. Both Egos default to
+  classic cycles. The window and turn tables hold lifecycle and usage, and
+  continuous journal entries can point back to a window and turn. Existing
+  classic journal rows have no window attribution. The dashboard settings
+  editor and owner-attended settings calls can change window settings.
+  The context builders also expose keyed sections for window wakes. The
+  structured history reads the latest assessment plus outcome and proposal
+  counts for the same Ego. Observation receipts can be deferred until the
+  corresponding section is sent.
 - **Questions channel (`questions[]` in both output contracts)**: the ego can
   ASK the user directly — no approval gate (asking is NOTIFY_USER-class).
   `_process_questions` → ONE sequential background task → outreach
@@ -2809,13 +2964,22 @@ verified: 975d3944 2026-08-31
   tail is deliberately unbounded (user decision 2026-07-16), watched via
   that count line.
 - **identity/**: SOUL/USER/VOICE/STEERING CAPS-markdown + `IdentityLoader`
-  (wired via perception). Every reader resolves SOUL/VOICE/CONVERSATION/STEERING
-  through `identity/paths.py` (`.example` seed fallback; `<stem>.local.md`
+  (wired via perception). Its cache refreshes when the resolver's source paths
+  or file metadata change, including atomic dashboard saves. Every reader
+  resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
+  (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. Captured steering rules are
-  appended to the per-install `STEERING.local.md`, never to the tracked
-  STEERING.md, with no cap or cut. **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
+  SOUL+VOICE, then the owner's STEERING and (in `live`) the learned global
+  rules, through it, not via the loader; that block reaches direct sessions
+  that pass no prompt of their own and the eval bench (which leaves out the
+  learned rules). Deep/Strategic reflection and perception read STEERING
+  separately; the other background builders (task-executor steps, inbox,
+  mail, sentinel, campaigns, research) carry none (#5524). `STEERING.local.md` is the
+  owner's own layer (dashboard editor); the triage pipeline no longer appends
+  captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
+  A damaged local layer leaves readable shipped text in force and displays a
+  recovery notice. Editors require a successful strict read.
 - **deliberation/**: `deliberate()` multi-model panel with explicit dissent —
   reachable ONLY via the `deliberate` MCP tool, recursion-blocked,
   never-raises. On-demand, not a default judgment path.
@@ -3283,6 +3447,9 @@ verified: 204c69c1f 2026-11-22
   `ProxmoxAdapter.set_vm_disk_limits` (one digest-bound config PUT, re-read of
   config and `/pending`, outcome applied / pending / failed / unverified /
   refused, never retried). A grep test locks each hop to its one caller.
+- The provisioning ledger serializes changes across host processes and
+  preserves unreadable history. Its failure disables capped provisioning
+  while read-only host capacity remains available to the container.
 - Read-only `host-profile` verb (`guardian/host_profile.py`) feeds the
   `infra_profile` host plane; the CC diagnosis prompt inlines the shared-mount
   `INFRASTRUCTURE.md` (truncated) so the diagnostician starts with the body
@@ -3303,6 +3470,13 @@ verified: 204c69c1f 2026-11-22
   re-alert window (state `memory_alert_state.json`: `tier` = that peak,
   `axes`, `blind_since`). Read-only `disk-status`/`ram-status` verbs expose
   the same raw measurement to the container.
+- **Capacity reporting** publishes host storage and memory pressure to the
+  optional Guardian shared mount. Genesis combines fresh readings with
+  local alerts as context, or shows a standalone advisory when only the host
+  sees pressure. Host-only alerts do not open a Sentinel approval while the
+  outage path may own the same incident. Live provisioning remains
+  owner-approved in Genesis. Opted-in Proxmox installs retain the
+  confirmed-outage fallback.
 - **Pool RELIEF** (`pool_relief.py`) runs every tick, BEFORE `_check_cycle`
   (during an outage's diagnosis that is about hourly, since the tick is a
   oneshot). The tiers above only alert, and a thin pool once filled to 100%
@@ -3791,7 +3965,15 @@ verified: 41c7343b3 2026-11-15
 - **Open-PR resurfacing** (LIVE): a SessionStart surface lists open PRs left
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
-  one is age-based and passive. `session_awareness/repo_pulse*.py`.
+  one is age-based and passive. `session_awareness/repo_pulse*.py`. A PR the
+  repository's inactive-PR workflow (`.github/workflows/stale-prs.yml`) has
+  labelled `stale` is fetched by a second listing (GraphQL, with the time the
+  workflow's `github-actions` actor applied the label). While nothing has touched
+  the PR since that marking it is aged as at least 30 days plus the time since
+  (rendered `≥Nd`), because the marking itself moves `updatedAt`; any later
+  update ages it by `updatedAt` as usual, label or not. The label name and the
+  30 days are `repo_pulse.STALE_PR_LABEL` / `STALE_PR_MARK_DAYS`, held equal to
+  the workflow's by `tests/test_scripts/test_stale_pr_workflow.py`.
 - **PR queue worklist** (#4519; merged, live verification pending): a
   read-only hourly sweep
   (`scripts/pr_queue_sweep.py`,
@@ -4565,11 +4747,67 @@ verified: 242ea4a32 2026-11-30
   to 8 attempts and then raises `procedure_extraction_lost`. Each lesson built
   from a part also logs its grounding against the part alone, to measure
   lessons built from the context turns.
+- **Learned-rules capture** (`learning/corrections.py`, router site
+  `correction_classify`): after each memory-extraction cycle saves its
+  watermarks, one background call judges the owner-typed turns of foreground
+  Claude Code sessions newly read that cycle (last 7 days, newest 40), each with
+  the Genesis turn before it. Code keeps a result only if its quote is the
+  owner's verbatim words in that turn and in no Genesis or context message
+  before it (the delta and up to 200 earlier messages; compaction summaries
+  excluded; light markdown stripped), and the rule survives credential
+  redaction. A restatement adds evidence;
+  `global`/`dev` rules at confidence 0.7 or more that the owner's steering does
+  not already state are stored under `max_new_per_day`. Results that would relax
+  a gate, rest on quoted material (a blockquote or fenced block counts; stored
+  `external_untrusted`), have a quote under 3 words or sharing no word with the
+  rule (non-Latin quotes exempt), are project rulings, low-confidence, over the
+  cap or restate an owner file go to Genesis memory (tag `owner_correction` plus
+  the reason). Nothing renders into sessions yet; lever `learned_rules`.
+- **Learned-rules capture, Genesis chat** (`cc/conversation.py`
+  `_capture_owner_turn`, `corrections.spawn_chat_capture`): each owner turn on an
+  owner-attended channel goes to the same capture as `genesis_chat`, in a
+  background task started before the Claude Code call, so a timeout or error
+  still captures. Telegram: only the owner's own messages (the first
+  `TELEGRAM_ALLOWED_USERS` id, never a forward), keyed by chat + message id;
+  context is the Genesis message replied to (its text read from the update; the
+  voice transcript echo is not Genesis text), else the last Genesis reply, and
+  the quote check covers the 200 `telegram_messages` rows in the same thread
+  stored before the turn began (the chat lock runs each turn whole, so these are
+  the Genesis messages shown before it), each also as Telegram shows it (the
+  channel converter's output, HTML rows with tags dropped). Telegram's own
+  quote and code-block spans reach capture as Markdown quote and fence blocks,
+  so they count as pasted. Terminal: keyed by the Genesis session and a clock reading; context
+  and quote check come from the session's last 200 replies, which the loop keeps
+  in memory for its 50 most recently active terminal sessions (moved with a
+  stale-resume recovery, lost on restart). A terminal turn with no kept reply (a
+  session's first turn, or after a restart or reset) is not captured.
+  Memories name the Genesis session, no line. The triage pipeline no
+  longer writes `STEERING.local.md`; BIS still logs approach-failure corrections.
+- **Learned-rules files** (`identity/learned.py`): `render_all` writes each
+  scope's active rules to `$GENESIS_HOME/learned/GLOBAL.md` and `DEV.md`
+  (atomic, 0600, in shadow too; a symlinked `learned/` is refused) at server
+  start and after a capture batch adds a rule or evidence, under a fixed
+  header (never grants approval, never waives a gate, loses to owner text); one
+  `- rule [source; added; id]` line each, within 3,000 UTF-16 units per scope,
+  oldest that do not fit left out of the file with a count notice. The store
+  refuses rule text that looks like file structure or a `[x; y; z]` entry.
+  `learned_text(scope)` (`identity/learned_read.py`, no database imports)
+  returns the file only in `live`, and only a file the renderer could have
+  written (its header first, within the 3,000-unit budget), and never raises.
+  Every `SystemPromptAssembler` user (Genesis chat over channels, the
+  terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
+  (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
+  the global rules right after STEERING. Chat gets them in new conversations
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). Direct
+  sessions without a prompt of their own read it through
+  `cc/session_config._load_identity_block`; the session-start hook does not
+  read them yet. Do not switch the lever to `live` before consolidation and
+  the undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
   task. The model gauntlet is weekly but OFF by default (paid inference) and
-  NEVER auto-mutates the roster. Ten snapshot dimensions: the original five
+  NEVER auto-mutates the roster. Eleven snapshot dimensions: the original five
   (memory/system/ego/cognitive/procedure) + cognitive_drift + three
   snapshot-only WS-1 A2 series (approvals gate-throughput, goals scaffold,
   noise/passivity) + `dev_quality` (findings-per-PR by severity, code-audit
@@ -4578,7 +4816,9 @@ verified: 242ea4a32 2026-11-30
   so a gh outage degrades to stale rows instead of silently nulling the
   dimension; the harvester reads INLINE PR comments via
   `gh api pulls/N/comments` — `gh pr view --json reviews,comments` misses
-  bot findings). `run_weekly_aggregation` swallows per-dimension failures
+  bot findings) + `misses` (snapshot-only: failed-call rate and the repeat
+  share over `tool_call_outcomes`, with `trend_ready`; #4750).
+  `run_weekly_aggregation` swallows per-dimension failures
   silently — the registration test in `tests/test_eval/test_j9_eval.py` is
   the guard; keep it in sync when adding a dimension. Resolver-origin
   classification for the approvals series is canonical in
@@ -4979,6 +5219,9 @@ verified: 9a95483a8e7f 2026-10-09
   (`gemini-flash-latest`) is declared but unchained: it resolved to 3.8 Flash
   (same model and quota as `gemini-free`), so it joins the chains only once it
   resolves to a different model.
+- **DeepSeek V4.1 Flash 1017**: the native `deepseek-flash` alias already resolves
+  to 1017. The OpenRouter rung explicitly pins the same revision and excludes
+  DeepInfra text-inference endpoints. Chain order and membership are unchanged.
 - **litellm loads on first use, not on import** (#3558): `litellm_delegate`
   imports it inside `_litellm()` on the first `LiteLLMDelegate.call()` (in a
   worker thread) and registers `_CUSTOM_MODEL_COSTS` then. So importing
@@ -4989,6 +5232,14 @@ verified: 9a95483a8e7f 2026-10-09
   `litellm_delegate.warm()`). Patch `litellm_delegate.litellm` as before; never
   re-add a module-level `import litellm` (locked by
   `tests/test_routing/test_litellm_lazy.py`).
+- **Checked provider attempts** (`Router.route_call(before_attempt=...)`): A
+  checked LiteLLM request authorizes each HTTP send, including redirects and
+  connection retries. The delegate admits verified model and adapter pairs on
+  the tested SDK version and checks the provider's HTTPS origin at dispatch.
+  An unverified model, SDK version, or dispatch setting skips that provider
+  locally. Genesis owns fallback and keeps checked prompts
+  out of the replay queue. When changing a model in `crag_grade` or `judge`, verify
+  the new pair with the recording transport test in `test_litellm_delegate.py`.
 - **Coherent routing reloads** (`Router.reload_config`,
   `LiteLLMDelegate.for_config`): requests capture config/delegate/pacing/breaker
   bindings before yielding. Replacement/rename breakers preserve holds while
@@ -5368,8 +5619,11 @@ logger or unrelated exceptions with copied text and no provenance.
   pending request per requesting process, and a grant consumed once within
   120 s for the exact host, action and label shown; `action_*` rows only.
   The browser tools drive it (`browser.py` `_relay_driven`, a 10-minute hold
-  per call); `relay_purchase_approval.enabled` in `config/payments.yaml`
-  turns it off.
+  per call). A successful rerun with a consumed grant returns `approved: true`
+  and the browser request `nonce`. That nonce joins `action_requested` and
+  `action_granted` via their `request` field to `action_consumed` via its
+  `nonce` field. `relay_purchase_approval.enabled` in `config/payments.yaml` turns
+  the approval flow off.
   Backup: `scripts/lib/payment_vault_backup.sh` from
   backup.sh §8 writes the three files as ONE GPG-encrypted tar,
   `creds/payment_vault.tar.gpg`, renamed into place once (cards.db via SQLite
@@ -5386,6 +5640,9 @@ logger or unrelated exceptions with copied text and no provenance.
   copying, and refuses an item on another volume;
   `python -m genesis.trash list|restore`. Callers: cognitive rollback and the
   dashboard's file-browser and memory-file deletes (`docs/reference/trash.md`).
+  File-browser mutations refuse Git metadata paths, including resolved aliases,
+  separate Git administrative directories, and directory renames that would
+  move a nested checkout's metadata.
   Task-worktree creation now refuses retained or occupied state. Stdlib only.
 - **Worktree reaper trash** (`scripts/worktree_lifecycle.py`, outside `src/`;
   read at 26218b962, 2026-11-10): the daily hygiene run archives stale
@@ -5501,7 +5758,8 @@ logger or unrelated exceptions with copied text and no provenance.
   asyncio proxy, including joined-child work, before DB finalization/admission
   release. Ambiguous submission/canceled-before-start work retains its claim and
   fails shutdown; dependent provider closure requires positive settlement.
-  `run_resource_thread` preserves ordinary legacy thread cancellation. These are
+  `run_resource_thread` preserves ordinary legacy thread cancellation by default.
+  With `settle_on_cancel=True`, legacy workers settle before returning. These are
   internal prerequisites; the nine memory-consumer thread boundaries use them,
   and the explicit shared factory drains them before dependent provider closure.
   Lease budgets bound database
@@ -5864,7 +6122,10 @@ logger or unrelated exceptions with copied text and no provenance.
   awareness tick (`resilience/tailscale_watchdog_events.py`), never read into
   the annotation prompt.
 - **restore/**: thin CLI → `scripts/restore.sh` (counterpart of the 6h
-  encrypted `scripts/backup.sh` timer). `db/crud/peer_restore.py` resets peer
+  encrypted `scripts/backup.sh` timer). Normal restore keeps existing SQLite,
+  memory, eval, and local config overlay destinations unless forced. Verified
+  database-only recovery can replace a quarantined database.
+  `db/crud/peer_restore.py` resets peer
   permissions in staged backup restores and update's pre-migration rollback
   candidate: disabled mode, empty grants, renewed epochs; no credential reads.
   A connection-local SQLite authorizer refuses trigger/view execution and writes
@@ -6103,7 +6364,23 @@ logger or unrelated exceptions with copied text and no provenance.
   written before the move refuses it; the row outlives the run, so a crash
   leaves it for every reader; the old `~/.genesis/live_move.json` side file is
   no longer written or read: no engine ever moved a checkout before it, as
-  readiness refuses every move until PR C2's marker exists), never inferred from git: a moved checkout is adopted only when HEAD is on
+  readiness refuses every move until PR C2's marker exists). A move with no
+  calling update.sh (a hand `rebuild`/`drop`, the Guardian's drop) writes a
+  row of its own into `update_state.json` at its first record point (it holds
+  update.lock and proceeds only when no row stands, after retiring a harmless
+  one): `writer: "deploy_candidates"`, phase "merging", `started_at`, a rollback
+  tag `live-move-<UTC>-<pid>` it creates at the source head, and the same
+  `live_move` record. `clean` and a finished move (after the hook sync, before
+  drop's own confirmation) remove the row and the tag; a kill leaves them, so
+  every reader of the file treats a killed hand move as it treats a killed
+  update, and the boot repair heals it. The shared rule calls a hand row on
+  `live` at its target SAFE (a hand move never bootstraps); the repair then
+  syncs the hooks to HEAD (a sync that fails pages with the `restore-hooks`
+  command, and never keeps the row), clears the row and drops its tag, never
+  moving `live` back; a hand-run bootstrap there refuses naming `repair-move`,
+  never `--post-merge`, and records no crashed update. Orphan `live-move-*`
+  tags are pruned by the next hand move.
+  What the engine did is read from that record, never inferred from git: a moved checkout is adopted only when HEAD is on
   `live` at exactly the commit the record names, then moved back to the
   rollback tag with its git hooks restored (`restore-hooks`), and the services
   restart on the old tip. `restore-hooks` exits 1 when a hook could not be
@@ -6685,7 +6962,7 @@ for contributing code upstream.
 ```yaml subsystem-map
 entry: modules-skills
 modules: [modules, skills, contribution, bookmark, workflows]
-verified: 81bbdb0a9 2026-11-08
+verified: 9665e4a35 2026-12-08
 ```
 
 - **modules/**: capability modules are "hands, not brain" — a module may
@@ -6756,7 +7033,10 @@ verified: 81bbdb0a9 2026-11-08
   budget. The push guard refuses a push, merge or PR create found in a payload
   rather than judging it as typed, refuses a dropped payload that names git or
   gh, and refuses a modelled launcher whose text spells a gated operation it
-  misread. A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
+  misread. It directs recognized low-level Git publishing operations to
+  `git push` in foreground and dispatched sessions, after enforcing the
+  existing subagent publication policy (#5315).
+  A program named by a variable stays unread, carried or typed (#4561). Unopened forms (config keys that run a
   shell, `--config-env` aliases, the launchers listed below) are tracked on
   #4561. Proven inert
   fragments retain narrow relief; complex valid heredoc forms can still be
@@ -6799,6 +7079,14 @@ verified: 81bbdb0a9 2026-11-08
   confirmation consumption, findings, reflection keys, marks and reviewer
   attribution participate; real policy changes still return unknown, and an
   exhausted budget still requires approval. Head/review/ancestry checks remain.
+  Ordinary Codex 0.173.0 sessions also use `scripts/codex_shared_guards.py`
+  for the shared shell safety decisions and file guards on patch targets.
+  Completed denials and approval-required decisions stop the tool. Individual
+  guard errors and timeouts warn while completed decisions still apply. Native
+  dispatcher failures stop the tool. The project loads guard code from the
+  primary checkout and passes the native tool's working directory into the
+  shared guards. Paired Bash events report tracked changes to the primary
+  checkout using the same advisory as Claude Code.
   A separate, inactive `scripts/hooks/codex-validator-adapter` translates native
   validator calls to the existing guards concurrently. It requires an absolute
   Bash cd/exit opener terminated by a newline, confines patches to validator

@@ -1,0 +1,44 @@
+# Required issue labels: every issue carries exactly one label on each of the four
+# axes below. Labels outside these axes stay free.
+#
+# One file, read by every filing path through scripts/issue_labels.py: the issue
+# hook (scripts/hooks/issue_premise_gate.py), the filing script
+# (scripts/file_tracker_issue.py) and the server gate (scripts/premise_gate.py, run
+# by .github/workflows/premise-gate.yml). scripts/sync_issue_labels.py creates any
+# label here that the repository lacks; it never edits an existing one, so a colour
+# or description changed on GitHub stays as the owner set it.
+#
+# Each axis's values all start with "<axis>:". Adding a value: add it here, run the
+# sync script, and update the mirrors a test pins to this file
+# (src/genesis/mcp/health/contributor_issue.py `_AREA_LABELS` for the area axis;
+# the fixed label tuples in scripts/ci/file_flaky_issues.py and
+# scripts/ci/gate_corpus_issue.py).
+axes:
+  kind:
+    - {name: "kind:defect", color: "d73a4a", description: "Something works wrong"}
+    - {name: "kind:gap", color: "a2eeef", description: "Something needed does not exist yet"}
+    - {name: "kind:hardening", color: "5319e7", description: "Works today; make it safer or harder to break"}
+    - {name: "kind:docs", color: "0075ca", description: "Documentation only"}
+    - {name: "kind:tracking", color: "ededed", description: "Tracks other work; nothing to build here"}
+  area:
+    - {name: "area:memory", color: "c5def5", description: "Memory stores, recall and extraction"}
+    - {name: "area:dashboard", color: "c5def5", description: "The dashboard and its routes"}
+    - {name: "area:runtime", color: "c5def5", description: "The server runtime, init and scheduling"}
+    - {name: "area:guardian", color: "c5def5", description: "Guardian, host recovery and deploys"}
+    - {name: "area:autonomy", color: "c5def5", description: "Autonomy, tasks, ego and approval gates"}
+    - {name: "area:channels", color: "c5def5", description: "Telegram, voice, mail and other channels"}
+    - {name: "area:knowledge", color: "c5def5", description: "Knowledge ingestion / processors / RAG"}
+    - {name: "area:eval", color: "c5def5", description: "Evaluation / benchmarking harness"}
+    - {name: "area:tooling", color: "c5def5", description: "Hooks, gates, CI, review and merge machinery, dev scripts"}
+    - {name: "area:other", color: "c5def5", description: "Cross-cutting / no single domain (escape hatch)"}
+  source:
+    - {name: "source:owner", color: "c2e0c6", description: "Filed by the owner"}
+    - {name: "source:session", color: "c2e0c6", description: "Filed by a Genesis session"}
+    - {name: "source:review", color: "c2e0c6", description: "Found in a PR review"}
+    - {name: "source:contributor", color: "c2e0c6", description: "Filed by an outside contributor"}
+    - {name: "source:validation", color: "c2e0c6", description: "Filed during post-merge validation"}
+    - {name: "source:ci", color: "c2e0c6", description: "Filed by a CI workflow"}
+  priority:
+    - {name: "priority:high", color: "b60205", description: "Do soon"}
+    - {name: "priority:normal", color: "fbca04", description: "In the normal queue"}
+    - {name: "priority:low", color: "0e8a16", description: "When there is room"}

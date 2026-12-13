@@ -1,0 +1,1 @@
+- Concurrent dashboard and MCP settings saves preserve each other’s changes. Board setup also keeps edits made while GitHub creates the project.

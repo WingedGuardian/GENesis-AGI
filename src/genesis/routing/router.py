@@ -6,6 +6,8 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Awaitable, Callable
+from functools import partial
 
 from genesis.db.crud.events import MSG_GROUP_PREFIX_LEN
 from genesis.observability.call_site_recorder import record_last_run
@@ -24,6 +26,9 @@ from genesis.routing.provider_identity import provider_identity, retirement_fail
 from genesis.routing.rate_gate import RateGateRegistry
 from genesis.routing.retry import classify_error, compute_delay
 from genesis.routing.types import (
+    BeforeAttemptAfterRedirect,
+    BeforeAttemptTimeout,
+    BeforeAttemptUnavailable,
     BudgetStatus,
     CallDelegate,
     CallResult,
@@ -33,6 +38,11 @@ from genesis.routing.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _AuthorizationStopped(Exception):
+    def __init__(self, error: Exception) -> None:
+        self.error = error
 
 # Sentinel error prefix returned by route_call() when the call_site_id does
 # not exist in the current routing config. The dead-letter replay loop uses
@@ -240,6 +250,10 @@ class Router:
         best-effort and a no-op when disabled; it NEVER alters routing behavior
         (``start_span`` swallows its own faults). ``cost_known`` is intentionally
         not on the span — it lives in ``cost_events`` / the cost_unknown event.
+
+        An optional ``before_attempt`` callback is awaited before each delegate
+        attempt, after rate admission or retry delay. A raised callback exits
+        the route without retrying or persisting the request for replay.
         """
         with start_span(
             "llm.call", SpanKind.LLM, attributes={"call_site": call_site_id}
@@ -308,6 +322,9 @@ class Router:
                 error=f"Degradation level {self.degradation.current_level} skips {call_site_id}",
             )
 
+        if kwargs.get("before_attempt") is not None and type(delegate) is not LiteLLMDelegate:
+            raise BeforeAttemptUnavailable("Router delegate has no checked HTTP transport")
+
         site = config.call_sites[call_site_id]
         policy = config.retry_profiles.get(site.retry_profile)
         if policy is None:
@@ -340,6 +357,7 @@ class Router:
         # consumers predate the split.
         called_failed: list[str] = []
         skipped: list[tuple[str, str]] = []
+        unchecked: BeforeAttemptUnavailable | None = None
 
         # Aggregate wall-clock deadline across the whole chain walk (retries x
         # chain length). A GATE only — checked between providers/attempts, never
@@ -426,10 +444,21 @@ class Router:
             # Try with retry (timed for activity tracking)
             t0 = time.monotonic()
             retirement_evidence: list[bool] = []
-            result = await self._try_with_retry(
-                provider_name, provider_cfg.model_id, messages, policy,
-                deadline=deadline, delegate=delegate, retirement_evidence=retirement_evidence, **kwargs,
-            )
+            stopped: list[Exception] = []
+            try:
+                result = await self._try_with_retry(
+                    provider_name, provider_cfg.model_id, messages, policy,
+                    deadline=deadline, delegate=delegate, retirement_evidence=retirement_evidence,
+                    stopped=stopped, **kwargs,
+                )
+            except BeforeAttemptUnavailable as exc:
+                unchecked = exc
+                logger.info("Checked route %s skipped provider %s: %s", call_site_id, provider_name, exc)
+                failed_providers.append(provider_name)
+                skipped.append((provider_name, "no checked HTTP transport"))
+                continue
+            except _AuthorizationStopped as exc:
+                raise exc.error from None
             latency_ms = (time.monotonic() - t0) * 1000
             attempts += 1
 
@@ -494,6 +523,10 @@ class Router:
                         provider_name, exc_info=True,
                     )
 
+            if result.success and stopped:
+                # The provider answered a redirect. Account for that visit
+                # without returning content or treating the local denial as a failure.
+                raise stopped[0]
             if result.success:
                 # Record cost — always record when cost is known positive,
                 # AND when cost is unknown (so blind spending is visible).
@@ -591,7 +624,12 @@ class Router:
                             call_site=call_site_id,
                         )
 
+            if stopped:
+                raise stopped[0]
+
         # All exhausted
+        if unchecked is not None and attempts == 0:
+            raise unchecked
         if self._event_bus:
             # `attempts` alone is not readable. A provider skipped for an open
             # breaker, a missing key or an exceeded budget costs no attempt, so
@@ -650,7 +688,7 @@ class Router:
             )
 
         dead_lettered = False
-        if self._dead_letter and not suppress_dead_letter:
+        if self._dead_letter and not suppress_dead_letter and kwargs.get("before_attempt") is None:
             try:
                 await self._dead_letter.enqueue(
                     operation_type=f"chain_exhausted:{call_site_id}",
@@ -691,7 +729,9 @@ class Router:
     async def _try_with_retry(
         self, provider: str, model_id: str, messages: list[dict], policy,
         *, deadline: float | None = None, delegate: CallDelegate | None = None,
-        retirement_evidence: list[bool] | None = None, **kwargs,
+        retirement_evidence: list[bool] | None = None,
+        stopped: list[Exception] | None = None,
+        before_attempt: Callable[[], Awaitable[None]] | None = None, **kwargs,
     ) -> CallResult:
         """Try calling a provider with retries. Returns last result."""
         # reached_provider=False: nothing was called yet. Unreachable at the
@@ -705,6 +745,20 @@ class Router:
         delegate = delegate or self.delegate
         max_attempts = policy.max_retries + 1
 
+        async def authorize(check: Callable[[], Awaitable[None]]) -> None:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            try:
+                async with asyncio.timeout(remaining):
+                    await check()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError
+            except TimeoutError:
+                raise _AuthorizationStopped(BeforeAttemptTimeout()) from None
+            except Exception as exc:
+                raise _AuthorizationStopped(exc) from None
+
+        if before_attempt is not None:
+            kwargs["before_attempt"] = partial(authorize, before_attempt)
         for attempt in range(max_attempts):
             # Aggregate deadline: stop starting RETRIES once the budget is spent.
             # Attempt 0 always runs (the chain gate already admitted this
@@ -712,7 +766,24 @@ class Router:
             # in-flight call.
             if attempt > 0 and deadline is not None and time.monotonic() >= deadline:
                 return last_result
-            result = await delegate.call(provider, model_id, messages, **kwargs)
+            try:
+                result = await delegate.call(provider, model_id, messages, **kwargs)
+            except BeforeAttemptAfterRedirect as exc:
+                if stopped is None:
+                    raise
+                denial = exc.denial
+                stopped.append(denial.error if isinstance(denial, _AuthorizationStopped) else denial)
+                return CallResult(success=True, status_code=exc.status_code)
+            except (_AuthorizationStopped, BeforeAttemptTimeout) as exc:
+                if not attempt or stopped is None:
+                    raise
+                stopped.append(exc.error if isinstance(exc, _AuthorizationStopped) else exc)
+                return last_result
+            except BeforeAttemptUnavailable as exc:
+                if not attempt:
+                    raise
+                logger.info("Checked retry skipped provider %s: %s", provider, exc)
+                return last_result
             if result.success:
                 return result
 

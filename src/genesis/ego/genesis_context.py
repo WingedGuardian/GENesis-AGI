@@ -14,6 +14,7 @@ from typing import Any
 
 import aiosqlite
 
+from genesis.ego.context import ContextReceipts, ContextSections
 from genesis.ego.user_context import _USER_WORLD_CATEGORIES
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,17 @@ class GenesisEgoContextBuilder:
         context_weights: dict[str, str] | None = None,
         focus_id: str | None = None,
     ) -> str:
+        return "\n".join(text for _, text in await self.build_sections(
+            context_weights=context_weights, focus_id=focus_id, receipts=None,
+        ))
+
+    async def build_sections(
+        self,
+        *,
+        context_weights: dict[str, str] | None = None,
+        focus_id: str | None = None,
+        receipts: ContextReceipts | None,
+    ) -> ContextSections:
         """Assemble the full Genesis ego context.
 
         Parameters
@@ -86,12 +98,12 @@ class GenesisEgoContextBuilder:
 
         self._blind_drafting = reconcile_config.effective_mode() != "off"
 
-        sections: list[str] = []
-        sections.append("# GENESIS_EGO_CONTEXT — Operations Briefing\n")
-        sections.append(
+        sections: ContextSections = [
+            ("title", "# GENESIS_EGO_CONTEXT — Operations Briefing\n"),
+            ("identity",
             "*You are Genesis's operations intelligence. "
-            "Keep the system healthy so the user doesn't have to.*\n"
-        )
+            "Keep the system healthy so the user doesn't have to.*\n"),
+        ]
 
         # Map weight keys → section methods. Genesis ego sections differ
         # from user ego sections. Keys not in focus.py weight table
@@ -126,16 +138,20 @@ class GenesisEgoContextBuilder:
             if depth == "skip":
                 continue
             is_async = asyncio.iscoroutinefunction(method)
-            if depth == "light":
+            if key == "observations" and receipts is not None:
+                result = await self._observations_section(
+                    depth=depth, receipt_ids=receipts.setdefault(key, []),
+                )
+            elif depth == "light":
                 result = (
                     await method(depth="light") if is_async
                     else method(depth="light")
                 )
             else:
                 result = await method() if is_async else method()
-            sections.append(result)
+            sections.append((key, result))
 
-        return "\n".join(sections)
+        return sections
 
     # -- Section builders --
 
@@ -360,7 +376,9 @@ class GenesisEgoContextBuilder:
             return "\u2192"
         return "\u2191" if delta > 0 else "\u2193"
 
-    async def _observations_section(self, *, depth: str = "deep") -> str:
+    async def _observations_section(
+        self, *, depth: str = "deep", receipt_ids: list[str] | None = None,
+    ) -> str:
         """Genesis-internal observations — system issues needing attention."""
         lines = ["## Unresolved Observations (last 48h, max 20)\n"]
 
@@ -403,12 +421,15 @@ class GenesisEgoContextBuilder:
         # Read-receipt (non-fatal): record that these observations were pulled
         # into the ego's reasoning context this cycle, so already-seen items
         # demote below unread ones next cycle (blares iff unread AND unresolved).
-        try:
-            from genesis.db.crud import observations as _obs_crud
+        if receipt_ids is not None:
+            receipt_ids.extend(row[0] for row in rows)
+        else:
+            try:
+                from genesis.db.crud import observations as _obs_crud
 
-            await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
-        except Exception:
-            logger.debug("Failed to record observation read-receipts", exc_info=True)
+                await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
+            except Exception:
+                logger.debug("Failed to record observation read-receipts", exc_info=True)
 
         lines.append(f"**{len(rows)} items** (sorted by priority):\n")
         for _id, source, obs_type, category, content, priority, _created_at in rows:
