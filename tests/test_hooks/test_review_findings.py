@@ -18,6 +18,15 @@ sys.path.insert(0, str(_ROOT / "scripts"))
 
 import review_findings as rf  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
 CODEX = "chatgpt-codex-connector[bot]"
 DEVIN = "devin-ai-integration[bot]"
 RABBIT = "coderabbitai[bot]"
