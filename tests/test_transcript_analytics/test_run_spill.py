@@ -275,6 +275,24 @@ def test_a_folder_owned_by_someone_else_is_refused(override, monkeypatch):
     assert len(calls) == 2
 
 
+def test_a_failed_private_check_releases_the_own_run(override, monkeypatch):
+    """The lock fd is released even when validating the new private directory
+    raises, because TemporaryDirectory's finalizer skips the cleanup override."""
+    real_lstat = Path.lstat
+
+    def lstat(self, *a, **kw):
+        if self.name.startswith("private-"):
+            raise PermissionError("simulated")
+        return real_lstat(self, *a, **kw)
+
+    before = len(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as m, pytest.raises(PermissionError):
+        m.setattr(Path, "lstat", lstat)
+        query._spill_directory()
+    assert len(os.listdir("/proc/self/fd")) == before
+    assert list((override / "ta-runs").iterdir()) == []
+
+
 def test_a_connection_never_sweeps(tmp_path, override):
     """PR2-8: interactive queries do not pay for a backlog; only ingest sweeps."""
     free = _free_run("e" * 32)

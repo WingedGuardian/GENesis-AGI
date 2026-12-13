@@ -218,10 +218,15 @@ def _spill_directory():
         raise
     if lock_fd is not None:
         temporary._own_run = (run_dir, lock_fd)
-    child = Path(temporary.name).lstat()
-    if not stat.S_ISDIR(child.st_mode) or child.st_uid != os.getuid() or child.st_mode & 0o077:
+    # TemporaryDirectory's own finalizer never calls this cleanup override, so
+    # any failure from here on must release the own run explicitly.
+    try:
+        child = Path(temporary.name).lstat()
+        if not stat.S_ISDIR(child.st_mode) or child.st_uid != os.getuid() or child.st_mode & 0o077:
+            raise ValueError("DuckDB spill directory is not private")
+    except BaseException:
         temporary.cleanup()
-        raise ValueError("DuckDB spill directory is not private")
+        raise
     return temporary
 
 
