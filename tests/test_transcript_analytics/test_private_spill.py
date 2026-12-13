@@ -31,7 +31,7 @@ def test_spill_uses_private_connection_children(tmp_path, monkeypatch, override,
         # derived view eagerly, which live=False does when no snapshot exists.
         first = query.connect(data, memory_limit="16MB", threads=1, live=True)
         second = query.connect(data, memory_limit="16MB", threads=1, live=True)
-        children = sorted(root.glob("private-*"))
+        children = sorted(root.glob("ta-runs/run-*/private-*"))
         assert len(children) == 2
         for child in children:
             assert stat.S_IMODE(child.stat().st_mode) == 0o700
@@ -49,7 +49,8 @@ def test_spill_uses_private_connection_children(tmp_path, monkeypatch, override,
         first = second = None
         gc.collect()
         os.umask(old)
-    assert not list(root.glob("private-*"))
+    assert not list(root.glob("ta-runs/run-*"))
+    assert not list(root.glob("ta-runs/run-*/private-*"))
     if preexisting:
         assert stat.S_IMODE(root.stat().st_mode) == 0o755
 
