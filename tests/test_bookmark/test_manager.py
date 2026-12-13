@@ -65,6 +65,21 @@ async def test_create_micro(mgr, mock_store):
 
 
 @pytest.mark.asyncio
+async def test_persist_micro_defers_extraction(mgr, mock_store):
+    """persist_micro stores + indexes without the LLM extraction phase;
+    run_micro_extraction runs that phase on demand (#3032 split)."""
+    mgr._trigger_extraction = AsyncMock()
+    messages = [{"text": "Discussed the deferred extraction split", "timestamp": ""}]
+    bid = await mgr.persist_micro(cc_session_id="sess-split-1", context_messages=messages)
+    assert bid
+    mock_store.store.assert_called_once()
+    mgr._trigger_extraction.assert_not_called()
+
+    await mgr.run_micro_extraction(bid, "sess-split-1", messages)
+    mgr._trigger_extraction.assert_called_once_with("sess-split-1", messages, "")
+
+
+@pytest.mark.asyncio
 async def test_create_topic(mgr, mock_store):
     messages = [{"text": "Mid-session topic snapshot", "timestamp": ""}]
     bid = await mgr.create_topic(

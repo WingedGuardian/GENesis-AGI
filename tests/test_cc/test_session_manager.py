@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -326,18 +327,78 @@ async def test_check_morning_reset_uses_local_utc_boundary(db, manager, monkeypa
     assert await manager.check_morning_reset(user_id="u1", now=now) is False
 
 
-# ── #3032: pending bookmark processing runs in the background ──────────
+# ── #3032: pending bookmark persistence is awaited, extraction is not ──
 
 
-async def test_get_or_create_foreground_does_not_await_pending_bookmark(db, manager, monkeypatch):
-    """The session is created without waiting for the (blocked) bookmark
-    extraction task; the task is tracked on the manager."""
+def _write_pending(pending, session_id, text):
+    pending.write_text(
+        json.dumps(
+            {
+                "session_id": session_id,
+                "messages": [{"role": "user", "text": text}],
+                "transcript_path": "",
+            }
+        )
+    )
+
+
+def _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, session_id="sess-a", text="first"):
+    pending = tmp_path / "pending_bookmark.json"
+    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
+    _write_pending(pending, session_id, text)
+
+    class _FakeRT:
+        memory_store = object()
+        hybrid_retriever = object()
+
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
+    return pending
+
+
+def _install_fake_bookmark_manager(monkeypatch, persist, extract):
+    """Fake BookmarkManager whose two phases run the given async callbacks."""
+
+    class _FakeBookmarkManager:
+        def __init__(self, **kwargs):
+            pass
+
+        async def persist_micro(self, *, cc_session_id, context_messages, transcript_path=""):
+            return await persist(cc_session_id)
+
+        async def run_micro_extraction(
+            self, *, bookmark_id, cc_session_id, context_messages, transcript_path=""
+        ):
+            await extract(cc_session_id)
+
+    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+
+
+async def _wait_until(predicate, attempts=100):
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("condition not met within attempt budget")
+
+
+async def test_get_or_create_foreground_does_not_await_pending_bookmark(
+    db, manager, monkeypatch, tmp_path
+):
+    """Persistence completes before creation returns (so first-turn recall
+    can find the bookmark); the blocked LLM extraction does not."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, "sess-prev", "hello")
+    persisted, extracted = [], []
     release = asyncio.Event()
 
-    async def blocked_process_pending_bookmark():
+    async def persist(sid):
+        persisted.append(sid)
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
+        extracted.append(sid)
         await release.wait()
 
-    monkeypatch.setattr(manager, "process_pending_bookmark", blocked_process_pending_bookmark)
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
 
     sess = await manager.get_or_create_foreground(
         user_id="u1",
@@ -345,125 +406,109 @@ async def test_get_or_create_foreground_does_not_await_pending_bookmark(db, mana
     )
     assert sess is not None
     assert sess["status"] == "active"
+    assert persisted == ["sess-prev"]
+    assert not pending.exists()
+    assert not list(tmp_path.glob("pending_bookmark.json.claimed-*"))
     task = manager._pending_bookmark_task
     assert task is not None
-    assert not task.done()
+    await _wait_until(lambda: extracted == ["sess-prev"])
+    assert not task.done()  # extraction still blocked, creation already returned
     release.set()
     await task
+    assert extracted == ["sess-prev"]
 
 
 async def test_get_or_create_foreground_background_task_failure_logged(
-    db, manager, monkeypatch, caplog
+    db, manager, monkeypatch, tmp_path, caplog
 ):
-    """An exception escaping process_pending_bookmark is logged by the
-    background task's done callback, not lost."""
+    """An exception escaping the deferred extraction is logged, not lost,
+    and does not fail foreground creation."""
+    _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
 
-    async def boom():
+    async def persist(sid):
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(manager, "process_pending_bookmark", boom)
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
     with caplog.at_level(logging.ERROR):
         sess = await manager.get_or_create_foreground(
             user_id="u1",
             channel=ChannelType.TELEGRAM,
         )
-    assert sess is not None
-    task = manager._pending_bookmark_task
-    assert task is not None
-    with pytest.raises(RuntimeError, match="boom"):
+        task = manager._pending_bookmark_task
+        assert task is not None
         await task
-    assert "Background task 'genesis-pending-bookmark' failed" in caplog.text
+    assert sess is not None
+    assert "Failed to run deferred bookmark extraction" in caplog.text
 
 
 async def test_get_or_create_foreground_processes_pending_bookmark_in_background(
     db, manager, monkeypatch, tmp_path
 ):
-    """With a pending bookmark file present, the session is still created
-    without waiting for the bookmark; the file is consumed and the
-    bookmark is created by the background task."""
-    pending = tmp_path / "pending_bookmark.json"
-    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
-    pending.write_text(
-        json.dumps(
-            {
-                "session_id": "sess-prev",
-                "messages": [{"role": "user", "text": "hello"}],
-                "transcript_path": "",
-            }
-        )
-    )
+    """With a pending bookmark file present, the session is created after
+    persistence only; the file is consumed and extraction runs in the
+    background task tracked on the manager."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, "sess-prev", "hello")
+    persisted, extracted = [], []
 
-    class _FakeRT:
-        memory_store = object()
-        hybrid_retriever = object()
+    async def persist(sid):
+        persisted.append(sid)
+        return "bookmark-1"
 
-    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
+    async def extract(sid):
+        extracted.append(sid)
 
-    created = []
-
-    class _FakeBookmarkManager:
-        def __init__(self, **kwargs):
-            pass
-
-        async def create_micro(self, *, cc_session_id, context_messages, transcript_path=""):
-            created.append((cc_session_id, context_messages))
-            return "bookmark-1"
-
-    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
 
     sess = await manager.get_or_create_foreground(
         user_id="u1",
         channel=ChannelType.TELEGRAM,
     )
     assert sess is not None
+    assert persisted == ["sess-prev"]
     task = manager._pending_bookmark_task
     assert task is not None
     await task
     assert not pending.exists()
-    assert created
-    assert created[0][0] == "sess-prev"
+    assert not list(tmp_path.glob("pending_bookmark.json.claimed-*"))
+    assert extracted == ["sess-prev"]
 
 
 async def test_schedule_pending_bookmark_keeps_in_flight_task(db, manager, monkeypatch, tmp_path):
-    """A second schedule while the bookmark task is still running must not
-    overwrite ``_pending_bookmark_task`` (dropping the strong reference to
-    the in-flight task) nor start a concurrent duplicate — but the trigger is
-    preserved and runs one follow-up pass once the in-flight task completes
-    (#5679 review)."""
-    # The mocked pass never consumes a file, so point the drain-on-completion
-    # file check at a path that stays absent for the whole test.
-    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", tmp_path / "pending_bookmark.json")
+    """A second schedule while background persistence is still running must
+    not overwrite ``_pending_bookmark_processing_task`` (dropping the strong
+    reference to the in-flight task) nor start a concurrent duplicate."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
     release = asyncio.Event()
-    calls = 0
+    persisted, extracted = [], []
 
-    async def blocked():
-        nonlocal calls
-        calls += 1
+    async def persist(sid):
+        persisted.append(sid)
         await release.wait()
+        return f"bookmark-{sid}"
 
-    monkeypatch.setattr(manager, "process_pending_bookmark", blocked)
+    async def extract(sid):
+        extracted.append(sid)
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
 
     manager._schedule_pending_bookmark()
-    first = manager._pending_bookmark_task
+    first = manager._pending_bookmark_processing_task
     assert first is not None
     manager._schedule_pending_bookmark()
-    assert manager._pending_bookmark_task is first
+    assert manager._pending_bookmark_processing_task is first
     await asyncio.sleep(0)  # let the first pass start and block
-    assert calls == 1
+    assert persisted == ["sess-a"]
     release.set()
     await first
-    # The preserved trigger starts a follow-up pass on completion.
-    follow_up = first
-    for _ in range(20):
-        await asyncio.sleep(0)
-        follow_up = manager._pending_bookmark_task
-        if follow_up is not first:
-            break
-    assert follow_up is not first
-    assert follow_up is not None
-    await follow_up
-    assert calls == 2
-    assert not manager._pending_bookmark_retry
+    await _wait_until(lambda: extracted == ["sess-a"])
+    task = manager._pending_bookmark_task
+    assert task is not None
+    await task
+    assert persisted == ["sess-a"]
+    assert not pending.exists()
 
 
 async def test_pending_bookmark_written_during_extraction_is_drained(
@@ -471,147 +516,297 @@ async def test_pending_bookmark_written_during_extraction_is_drained(
 ):
     """A bookmark written by a second SessionEnd while the first bookmark's
     extraction is still running — and a foreground creation during that
-    interval whose schedule call lands on the in-flight task — must not be
-    dropped: when the in-flight task completes, the preserved trigger runs a
-    follow-up pass that processes the second bookmark (#5679 review)."""
-    pending = tmp_path / "pending_bookmark.json"
-    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
-    pending.write_text(
-        json.dumps(
-            {
-                "session_id": "sess-a",
-                "messages": [{"role": "user", "text": "first"}],
-                "transcript_path": "",
-            }
-        )
-    )
-
-    class _FakeRT:
-        memory_store = object()
-        hybrid_retriever = object()
-
-    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
-
+    interval — must not be dropped: the creation persists B (claiming it
+    by rename leaves A's claimed file untouched), and the busy extraction
+    worker drains B's extraction when A's finishes (#5679 review)."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, "sess-a", "first")
     extraction_started = asyncio.Event()
     release = asyncio.Event()
-    created = []
+    persisted, extracted = [], []
 
-    class _FakeBookmarkManager:
-        def __init__(self, **kwargs):
-            pass
+    async def persist(sid):
+        persisted.append(sid)
+        return f"bookmark-{sid}"
 
-        async def create_micro(self, *, cc_session_id, context_messages, transcript_path=""):
-            created.append(cc_session_id)
-            if len(created) == 1:
-                extraction_started.set()
-                await release.wait()
-            return f"bookmark-{cc_session_id}"
+    async def extract(sid):
+        extracted.append(sid)
+        if len(extracted) == 1:
+            extraction_started.set()
+            await release.wait()
 
-    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
 
-    # First creation schedules extraction of bookmark A, which blocks.
+    # First creation persists A and schedules its (blocked) extraction.
     await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
     first_task = manager._pending_bookmark_task
     assert first_task is not None
     await asyncio.wait_for(extraction_started.wait(), timeout=5)
+    assert persisted == ["sess-a"]
 
-    # Second SessionEnd writes bookmark B while A's extraction is in flight;
-    # a new foreground creation during that interval finds the task busy.
-    pending.write_text(
-        json.dumps(
-            {
-                "session_id": "sess-b",
-                "messages": [{"role": "user", "text": "second"}],
-                "transcript_path": "",
-            }
-        )
-    )
+    # Second SessionEnd writes B while A's extraction is in flight; a new
+    # foreground creation persists B and queues its extraction behind A's.
+    _write_pending(pending, "sess-b", "second")
     await manager.get_or_create_foreground(user_id="u2", channel=ChannelType.TELEGRAM)
     assert manager._pending_bookmark_task is first_task
+    assert persisted == ["sess-a", "sess-b"]
+    assert not pending.exists()
 
     release.set()
     await first_task
-    # The follow-up pass (if the trigger was preserved) drains bookmark B.
-    for _ in range(20):
-        await asyncio.sleep(0)
-        follow_up = manager._pending_bookmark_task
-        if follow_up is not first_task and follow_up is not None:
-            await follow_up
-            break
-    assert created == ["sess-a", "sess-b"]
+    await _wait_until(lambda: extracted == ["sess-a", "sess-b"])
     assert not pending.exists()
+    assert not list(tmp_path.glob("pending_bookmark.json.claimed-*"))
 
 
 async def test_pending_bookmark_written_during_extraction_drained_without_new_creation(
     db, manager, monkeypatch, tmp_path
 ):
     """A bookmark written by a second SessionEnd while the first bookmark's
-    extraction is still running — with NO foreground creation in between to
-    preserve as a retry trigger — must still be drained when the in-flight
-    task completes, or it sits until the next SessionEnd overwrites it
-    (#5679 review, drain-on-completion half)."""
-    pending = tmp_path / "pending_bookmark.json"
-    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
-    pending.write_text(
-        json.dumps(
-            {
-                "session_id": "sess-a",
-                "messages": [{"role": "user", "text": "first"}],
-                "transcript_path": "",
-            }
-        )
-    )
+    extraction is still running — with NO foreground creation in between —
+    must still be drained when the in-flight task completes, or it sits
+    until the next SessionEnd overwrites it (#5679 review).
 
-    class _FakeRT:
-        memory_store = object()
-        hybrid_retriever = object()
-
-    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
-
+    This is the case the previous existed-before flag got wrong: the pass
+    started with A present, removed A, and B arrived during extraction, so
+    at completion the stale flag said "file already accounted for" and B
+    was skipped. Claiming by rename makes B's presence at the pending
+    path unambiguous at completion.
+    """
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, "sess-a", "first")
     extraction_started = asyncio.Event()
     release = asyncio.Event()
-    created = []
+    persisted, extracted = [], []
 
-    class _FakeBookmarkManager:
-        def __init__(self, **kwargs):
-            pass
+    async def persist(sid):
+        persisted.append(sid)
+        return f"bookmark-{sid}"
 
-        async def create_micro(self, *, cc_session_id, context_messages, transcript_path=""):
-            created.append(cc_session_id)
-            if len(created) == 1:
-                extraction_started.set()
-                await release.wait()
-            return f"bookmark-{cc_session_id}"
+    async def extract(sid):
+        extracted.append(sid)
+        if len(extracted) == 1:
+            extraction_started.set()
+            await release.wait()
 
-    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
 
-    # First creation schedules extraction of bookmark A, which blocks.
+    # First creation persists A and schedules its (blocked) extraction.
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    first_task = manager._pending_bookmark_task
+    assert first_task is not None
+    await asyncio.wait_for(extraction_started.wait(), timeout=5)
+    assert persisted == ["sess-a"]
+
+    # Second SessionEnd writes B during A's extraction; no new foreground
+    # creation (hence no schedule call) follows.
+    _write_pending(pending, "sess-b", "second")
+
+    release.set()
+    await first_task
+    # Completion alone must drain B: persist it, then extract it.
+    await _wait_until(lambda: extracted == ["sess-a", "sess-b"])
+    assert persisted == ["sess-a", "sess-b"]
+    assert not pending.exists()
+    assert not list(tmp_path.glob("pending_bookmark.json.claimed-*"))
+
+
+async def test_get_or_create_foreground_tolerates_pending_bookmark_filesystem_error(
+    db, manager, monkeypatch, tmp_path
+):
+    """A PermissionError probing the handoff directory (Path.exists/glob
+    propagate it on Python 3.12 when the directory is unsearchable) is
+    logged and must not block foreground session creation."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
+    real_glob = Path.glob
+
+    def denied_glob(self, pattern):
+        if "claimed" in pattern:
+            raise PermissionError("directory search denied")
+        yield from real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", denied_glob)
+
+    sess = await manager.get_or_create_foreground(
+        user_id="u1",
+        channel=ChannelType.TELEGRAM,
+    )
+    assert sess is not None
+    assert sess["status"] == "active"
+    assert manager._pending_bookmark_task is None
+    assert pending.exists()  # untouched: nothing was claimed or consumed
+
+
+async def test_claimed_bookmark_removal_failure_does_not_retry_immediately(
+    db, manager, monkeypatch, tmp_path
+):
+    """If the claimed file cannot be removed after persistence, completion
+    must not spin retrying it: the orphan is left for the next foreground
+    creation, and no follow-up pass runs against it now."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
+    persisted, extracted = [], []
+
+    async def persist(sid):
+        persisted.append(sid)
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
+        extracted.append(sid)
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
+
+    real_unlink = Path.unlink
+    failed_once = []
+
+    def flaky_unlink(self, missing_ok=False):
+        if ".claimed-" in self.name and not failed_once:
+            failed_once.append(True)
+            raise OSError("cannot remove claimed file")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+    await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
+    task = manager._pending_bookmark_task
+    assert task is not None
+    await task
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert persisted == ["sess-a"]
+    assert extracted == ["sess-a"]
+    assert not pending.exists()
+    orphans = list(tmp_path.glob("pending_bookmark.json.claimed-*"))
+    assert len(orphans) == 1  # left recoverable, not spun on
+
+
+async def test_persist_failure_leaves_claimed_handoff_recoverable(
+    db, manager, monkeypatch, tmp_path
+):
+    """A persistence failure does not discard the handoff: the claimed
+    file stays on disk (pending path already renamed away) for the next
+    foreground creation to retry."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
+
+    async def persist(sid):
+        raise RuntimeError("store unavailable")
+
+    async def extract(sid):
+        raise AssertionError("extraction must not run without persistence")
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
+
+    sess = await manager.get_or_create_foreground(
+        user_id="u1",
+        channel=ChannelType.TELEGRAM,
+    )
+    assert sess is not None  # failure logged, creation not blocked
+    assert not pending.exists()
+    orphans = list(tmp_path.glob("pending_bookmark.json.claimed-*"))
+    assert len(orphans) == 1
+    assert manager._pending_bookmark_task is None
+
+
+async def test_aclose_cancels_extraction_without_starting_replacement_work(
+    db, manager, monkeypatch, tmp_path
+):
+    """Shutdown during extraction: aclose() disables rescheduling before
+    cancelling, so the completion callback starts no replacement task;
+    the already-persisted bookmark is not lost and a handoff written
+    during extraction stays pending for the next launch."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path, "sess-a", "first")
+    extraction_started = asyncio.Event()
+    persisted, extracted = [], []
+
+    async def persist(sid):
+        persisted.append(sid)
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
+        extracted.append(sid)
+        extraction_started.set()
+        await asyncio.Event().wait()
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
+
     await manager.get_or_create_foreground(user_id="u1", channel=ChannelType.TELEGRAM)
     first_task = manager._pending_bookmark_task
     assert first_task is not None
     await asyncio.wait_for(extraction_started.wait(), timeout=5)
 
-    # Second SessionEnd writes bookmark B during A's extraction; no new
-    # foreground creation (hence no schedule call) follows.
-    pending.write_text(
-        json.dumps(
-            {
-                "session_id": "sess-b",
-                "messages": [{"role": "user", "text": "second"}],
-                "transcript_path": "",
-            }
-        )
-    )
-    assert not manager._pending_bookmark_retry
+    _write_pending(pending, "sess-b", "second")
 
-    release.set()
-    await first_task
-    # Completion alone must drain B: a follow-up pass runs with no trigger.
+    await manager.aclose()
+    assert first_task.done()
     for _ in range(20):
         await asyncio.sleep(0)
-        follow_up = manager._pending_bookmark_task
-        if follow_up is not first_task and follow_up is not None:
-            await follow_up
-            break
-    assert created == ["sess-a", "sess-b"]
+    assert manager._pending_bookmark_task is first_task  # no replacement started
+    assert manager._pending_bookmark_processing_task is None
+    assert persisted == ["sess-a"]  # A was persisted before extraction began
+    assert pending.exists()  # B untouched, recoverable next launch
+
+    manager._schedule_pending_bookmark()  # closed: must stay a no-op
+    assert manager._pending_bookmark_processing_task is None
+
+
+async def test_aclose_during_persistence_leaves_claimed_handoff_recoverable(
+    db, manager, monkeypatch, tmp_path
+):
+    """Exit while persistence is in its first store call: cancellation
+    must not discard the handoff — the claimed file remains on disk for
+    the next launch (the old read-then-unlink pass deleted it first)."""
+    pending = _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
+    persist_started = asyncio.Event()
+
+    async def persist(sid):
+        persist_started.set()
+        await asyncio.Event().wait()
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
+        raise AssertionError("extraction must not run")
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
+
+    manager._schedule_pending_bookmark()
+    processing = manager._pending_bookmark_processing_task
+    assert processing is not None
+    await asyncio.wait_for(persist_started.wait(), timeout=5)
+
+    await manager.aclose()
+    assert processing.done()
     assert not pending.exists()
+    orphans = list(tmp_path.glob("pending_bookmark.json.claimed-*"))
+    assert len(orphans) == 1
+    assert json.loads(orphans[0].read_text())["session_id"] == "sess-a"
+
+
+async def test_concurrent_persist_claims_handoff_once(db, manager, monkeypatch, tmp_path):
+    """Two concurrent persist passes for one handoff must persist it once:
+    the second waits on the persist lock instead of claiming the first
+    pass's in-flight claimed file as an orphan and duplicating it."""
+    _install_fake_pending_bookmark_runtime(monkeypatch, tmp_path)
+    persisted = []
+    release = asyncio.Event()
+
+    async def persist(sid):
+        persisted.append(sid)
+        await release.wait()
+        return f"bookmark-{sid}"
+
+    async def extract(sid):
+        pass
+
+    _install_fake_bookmark_manager(monkeypatch, persist, extract)
+
+    first = asyncio.create_task(manager.process_pending_bookmark())
+    await _wait_until(lambda: persisted == ["sess-a"])
+    second = asyncio.create_task(manager.process_pending_bookmark())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert persisted == ["sess-a"]  # second pass has not claimed/persisted yet
+    release.set()
+    results = await asyncio.gather(first, second)
+    assert persisted == ["sess-a"]
+    assert results[0] == "bookmark-sess-a"
+    assert results[1] is None
+    task = manager._pending_bookmark_task
+    assert task is not None
+    await task
