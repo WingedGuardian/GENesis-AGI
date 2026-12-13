@@ -13,10 +13,12 @@ from datetime import UTC, date, datetime, timedelta
 
 ARTIFACTS = (
     "spec_or_plan_reference",
+    "issue_reference",
     "failing_then_passing_test",
     "red_cause",
     "independent_review",
     "verification_line",
+    "no_plan_reference",
 )
 _BOT_LOGINS = {"coderabbitai", "chatgpt-codex-connector", "devin-ai-integration"}
 _REVIEW_STATES = {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}
@@ -24,30 +26,32 @@ _CODE_EXTS = {".py", ".sh", ".js", ".ts", ".tsx", ".rb", ".go", ".rs", ".java", 
 _DOC_EXTS = {".md", ".markdown", ".rst", ".adoc", ".txt"}
 _DOC_PREFIXES = ("docs/", "changelog.d/")
 _FLAGS = re.IGNORECASE
-# Stacked fixed-width lookbehinds block a digit + 1-6 whitespace before a prose
-# fail/pass word ("0  failed"); counted patterns separately require [1-9].
-_NC = r"(?<!\d\s)(?<!\d\s\s)(?<!\d\s\s\s)(?<!\d\s\s\s\s)(?<!\d\s\s\s\s\s)(?<!\d\s\s\s\s\s\s)"
+# Digit-count check: the digit before fail/pass must be non-zero.
+# Using fixed positive match instead of variable-width lookbehinds.
+_NC = r"[1-9]\d*"
 
 _PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     "spec_or_plan_reference": [
-        ("issue_ref", re.compile(r"\b(?:closes|fixes|resolves|refs?|part of|issue|pr)\s+#\d+|\(\#\d+\)", _FLAGS)),
         ("premise_checks", re.compile(r"^#{1,6}\s+premise checks\b", _FLAGS | re.MULTILINE)),
         ("spec_plan_heading", re.compile(r"^#{1,6}\s+.*\b(?:spec|plan|prd|design)\b", _FLAGS | re.MULTILINE)),
         ("spec_plan_doc", re.compile(r"(?:docs|\.claude/docs)/[^\s)\]]*\b(?:spec|plan|prd|design)[^\s)\]]*\.md", _FLAGS)),
     ],
+    "issue_reference": [
+        ("issue_ref", re.compile(r"\b(?:closes|fixes|resolves|refs?|part of|issue|pr)\s+#\d+|\(\#\d+\)", _FLAGS)),
+    ],
     # Counted evidence needs a positive count; prose evidence needs the
-    # fail/pass word with no count attached (_NC blocks "0  failed").
+    # Digit count must be non-zero; fixed-width lookbehinds only blocked 1-6 spaces.
     "failing_then_passing_test": [
         ("explicit", re.compile(r"assert[- ]changed|red[- ]green|failing[- ]then[- ]passing", _FLAGS)),
         ("fail_before", re.compile(
-            r"\b" + _NC + r"fail(?:s|ed|ing)?\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b"
-            r"|\b(?:before|pre[- ]fix)\b[^.\n]{0,80}" + _NC + r"\bfail"
-            r"|\bon (?:unchanged )?(?:main|base)\b[^.\n]{0,80}" + _NC + r"\bfail"
+            r"\b[1-9]\d*\s*fail(?:s|ed|ing)?\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b"
+            r"|\b(?:before|pre[- ]fix)\b[^.\n]{0,80}[1-9]\d*\bfail"
+            r"|\bon (?:unchanged )?(?:main|base)\b[^.\n]{0,80}[1-9]\d*\bfail"
             r"|\b(?:before|pre[- ]fix|base run|on (?:unchanged )?(?:main|base)|base)\b[^.\n]{0,80}\b[1-9]\d*\s+fail\w*\b"
             r"|\b[1-9]\d*\s+fail\w*\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b", _FLAGS)),
         ("pass_after", re.compile(
-            r"\b" + _NC + r"pass(?:es|ed)?\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b"
-            r"|\bafter (?:the )?(?:fix|change)\b[^.\n]{0,80}" + _NC + r"\bpass"
+            r"\b[1-9]\d*\s*pass(?:es|ed)?\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b"
+            r"|\bafter (?:the )?(?:fix|change)\b[^.\n]{0,80}[1-9]\d*\bpass"
             r"|\b(?:after|post[- ]fix|with the fix|this branch|current branch)\b[^.\n]{0,120}\b[1-9]\d*\s+passed\b"
             r"|\b[1-9]\d*\s+passed\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b", _FLAGS)),
     ],
@@ -157,15 +161,20 @@ def detect(pr: dict) -> dict:
     code_changing = any(_is_code_path(p) for p in files)
     any_rev, human_rev, bot_rev = _independent_reviews(pr)
     ftp = evidence["failing_then_passing_test"]
+    spec_or_plan = any(evidence.get("spec_or_plan_reference", {}).values())
+    issue_ref = any(evidence.get("issue_reference", {}).values())
     artifacts = {
-        "spec_or_plan_reference": any(evidence["spec_or_plan_reference"].values()),
+        "spec_or_plan_reference": spec_or_plan,
+        "issue_reference": issue_ref,
         "failing_then_passing_test": bool(ftp["explicit"] or (ftp["fail_before"] and ftp["pass_after"])),
         "red_cause": bool(evidence["red_cause"]["explicit"] or evidence["red_cause"]["cause_label"]),
         "independent_review": any_rev,
         "verification_line": bool(evidence["verification_line"]["result_line"] or heading_ok),
+        "no_plan_reference": not spec_or_plan and not issue_ref,
     }
     evidence["independent_review"] = {"any": any_rev, "human": human_rev, "bot": bot_rev}
     evidence["failing_then_passing_test"]["has_test_change"] = has_test_change
+    evidence["spec_or_plan_reference"] = {"spec_or_plan": spec_or_plan, "issue": issue_ref}
     return {"number": pr.get("number"), "merged_at": pr.get("mergedAt"), "artifacts": artifacts,
             "evidence": evidence, "eligible": {"code_changing": code_changing, "has_test_change": has_test_change}}
 
@@ -182,8 +191,14 @@ def summarize(rows: list[dict], *, repo: str, base: str, limit: int) -> dict:
             code_count = sum(1 for r in rows if r["artifacts"][name] and r["eligible"]["code_changing"])
             entry["code_changing"] = {"count": code_count, "denominator": code_eligible,
                                       "rate": round(code_count / code_eligible, 4) if code_eligible else None}
-        entry["evidence"] = {key: sum(1 for r in rows if r["evidence"].get(name, {}).get(key))
-                              for key in (rows[0]["evidence"].get(name, {}) if rows else {})}
+        evidence = {key: sum(1 for r in rows if r["evidence"].get(name, {}).get(key))
+                      for key in (rows[0]["evidence"].get(name, {}) if rows else {})}
+        if name == "spec_or_plan_reference":
+            sp_count = sum(1 for r in rows if r["evidence"].get("spec_or_plan_reference", {}).get("spec_or_plan"))
+            ip_count = sum(1 for r in rows if r["evidence"].get("spec_or_plan_reference", {}).get("issue"))
+            evidence = {"spec_or_plan_reference": {"spec_or_plan": sp_count, "issue": ip_count}}
+        if name == "no_plan_reference":
+            evidence = {"no_plan_rate": entry["rate"]}
         artifacts[name] = entry
     return {"repo": repo, "base": base, "limit": limit,
             "window": {"prs_fetched": total, "merged_from": merged[0] if merged else None,
@@ -332,6 +347,21 @@ def render_markdown(report: dict) -> str:
         a = report["artifacts"][name]
         rate = "n/a" if a["rate"] is None else f"{a['rate']:.1%}"
         lines.append(f"| {name} | {a['count']} | {a['denominator']} | {rate} |")
+    sp = report["artifacts"].get("spec_or_plan_reference", {})
+    sp_count = sp.get("count", 0)
+    sp_denom = sp.get("denominator", 0)
+    sp_rate = f"{sp_count / sp_denom:.1%}" if sp_denom > 0 and sp_count is not None else "n/a"
+    ip = report["artifacts"].get("issue_reference", {})
+    ip_count = ip.get("count", 0)
+    ip_denom = ip.get("denominator", 0)
+    ip_rate = f"{ip_count / ip_denom:.1%}" if ip_denom > 0 and ip_count is not None else "n/a"
+    nop = report["artifacts"].get("no_plan_reference", {})
+    nop_count = nop.get("count", 0)
+    nop_denom = nop.get("denominator", 0)
+    nop_rate = f"{nop_count / nop_denom:.1%}" if nop_denom > 0 and nop_count is not None else "n/a"
+    lines.append(f"| spec_or_plan_reference (spec/plan only) | {sp_count} | {sp_denom} | {sp_rate} |")
+    lines.append(f"| issue_reference | {ip_count} | {ip_denom} | {ip_rate} |")
+    lines.append(f"| no_plan_reference | {nop_count} | {nop_denom} | {nop_rate} |")
     ftp = report["artifacts"]["failing_then_passing_test"].get("code_changing")
     if ftp:
         rate = "n/a" if ftp["rate"] is None else f"{ftp['rate']:.1%}"
