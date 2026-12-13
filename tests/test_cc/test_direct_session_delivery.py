@@ -231,6 +231,31 @@ class TestDeliverResultToOrigin:
         assert "bg-session-s-part-partial.md" in sent.context
         assert "cc-part.jsonl" in sent.context
 
+    async def test_timeout_failure_notice_carries_transcript_without_partial_text(self, db):
+        # A timeout during thinking or tool use emits no assistant text, so
+        # output_text is empty even though the transcript path (from the
+        # session id captured early) is known. The failure notice must still
+        # carry the transcript pointer, not only the error -- and must not
+        # invent a partial-output tail that does not exist.
+        await _make_origin(db, session_id="o-empty-part", channel="telegram", user_id="tg-1")
+        runner, pipeline = _runner_with_pipeline(db)
+        req = DirectSessionRequest(
+            prompt="x", delivery_mode=DeliveryMode.RESULT, origin_session_id="o-empty-part"
+        )
+        res = DirectSessionResult(
+            session_id="s-empty-part",
+            success=False,
+            error="CCTimeoutError: Timeout after 3600s",
+            output_text="",
+            transcript_path="/home/<user>/.claude/projects/-x/cc-empty-part.jsonl",
+        )
+        await runner._deliver_result_to_origin(req, res)
+
+        sent = pipeline.submit_urgent.call_args.args[0]
+        assert "CCTimeoutError" in sent.context
+        assert "cc-empty-part.jsonl" in sent.context
+        assert "Partial output before it stopped" not in sent.context
+
     async def test_oversized_output_writes_file_and_pointers(self, db, tmp_path, monkeypatch):
         # Redirect the artifact dir to a temp path.
         import genesis.cc.direct_session as ds

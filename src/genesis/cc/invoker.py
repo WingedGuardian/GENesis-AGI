@@ -3778,14 +3778,18 @@ class CCInvoker:
         # Mid-stream evidence a timeout must not drop (#3045): the CC session
         # id (its transcript holds everything past the collected text), the
         # model actually named, and the per-message usage summed as it
-        # arrives. Usage is deduped by message id: one assistant message can
-        # be split across several stream lines (parallel tool calls), each
-        # repeating the same usage snapshot.
+        # arrives. Usage is tracked per message id by its LATEST snapshot:
+        # one assistant message can be split across several stream lines
+        # (parallel tool calls), each repeating the same snapshot — or, for
+        # streaming fragments, a snapshot whose output_tokens has grown. The
+        # totals below carry only the delta from each message's previous
+        # snapshot, so an identical repeat adds nothing and a grown snapshot
+        # replaces, rather than supplements, the earlier count.
         stream_cc_session_id: str | None = None
         stream_model = ""
         stream_input_tokens = 0
         stream_output_tokens = 0
-        usage_message_ids: set[str] = set()
+        usage_by_message_id: dict[str, tuple[int, int]] = {}
         rate_limit_raw: dict | None = None
         timed_out = False
         terminated_after_result = False
@@ -3925,17 +3929,36 @@ class CCInvoker:
                                 stream_model = _model
                             _usage = _msg.get("usage")
                             _msg_id = _msg.get("id")
-                            if isinstance(_usage, dict) and (
-                                not isinstance(_msg_id, str) or _msg_id not in usage_message_ids
-                            ):
-                                if isinstance(_msg_id, str):
-                                    usage_message_ids.add(_msg_id)
+                            if isinstance(_usage, dict):
                                 _in = _usage.get("input_tokens")
-                                if type(_in) is int and _in > 0:
-                                    stream_input_tokens += _in
                                 _out = _usage.get("output_tokens")
-                                if type(_out) is int and _out > 0:
-                                    stream_output_tokens += _out
+                                if isinstance(_msg_id, str):
+                                    # Keep only the latest snapshot per
+                                    # message id: add just the change from
+                                    # that id's previous snapshot (zero for
+                                    # an identical repeat, the growth for a
+                                    # later fragment) so the totals end up
+                                    # holding the latest snapshot, summed
+                                    # over distinct messages. A field that
+                                    # is absent/invalid in a later fragment
+                                    # keeps its previous snapshot rather
+                                    # than being read as zero.
+                                    _prev_in, _prev_out = usage_by_message_id.get(
+                                        _msg_id, (0, 0)
+                                    )
+                                    _latest_in, _latest_out = _prev_in, _prev_out
+                                    if type(_in) is int and _in > 0:
+                                        _latest_in = _in
+                                        stream_input_tokens += _in - _prev_in
+                                    if type(_out) is int and _out > 0:
+                                        _latest_out = _out
+                                        stream_output_tokens += _out - _prev_out
+                                    usage_by_message_id[_msg_id] = (_latest_in, _latest_out)
+                                else:
+                                    if type(_in) is int and _in > 0:
+                                        stream_input_tokens += _in
+                                    if type(_out) is int and _out > 0:
+                                        stream_output_tokens += _out
                     if etype == "rate_limit_event":
                         # Retain the raw payload (otherwise discarded) so the
                         # durability layer can parse a reset time off it.

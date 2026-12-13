@@ -2756,18 +2756,24 @@ class DirectSessionRunner:
                 if result.success
                 else f"Task did not complete: {result.error or 'unknown error'}"
             )
-            if not result.success and result.output_text:
-                # The requester is owed what the session produced before it
-                # stopped, not only the error string (#3045): a short tail
-                # inline, the full partial text and the transcript by path.
-                # The oversized handling below still applies to the whole.
-                tail = result.output_text[-800:]
-                raw += f"\n\nPartial output before it stopped (tail):\n{tail}"
-                if result.partial_output_path:
-                    raw += (
-                        "\n\nFull partial output saved to: "
-                        f"{result.partial_output_path}"
-                    )
+            if not result.success:
+                if result.output_text:
+                    # The requester is owed what the session produced before
+                    # it stopped, not only the error string (#3045): a short
+                    # tail inline, and the full partial text by path. The
+                    # oversized handling below still applies to the whole.
+                    tail = result.output_text[-800:]
+                    raw += f"\n\nPartial output before it stopped (tail):\n{tail}"
+                    if result.partial_output_path:
+                        raw += (
+                            "\n\nFull partial output saved to: "
+                            f"{result.partial_output_path}"
+                        )
+                # The transcript pointer is owed independently of any inline
+                # tail: a run that timed out during thinking or tool use may
+                # have emitted no assistant text at all, yet its transcript
+                # (keyed by the session id captured early) is exactly the
+                # recovery pointer the requester needs.
                 if result.transcript_path:
                     raw += f"\n\nFull transcript: {result.transcript_path}"
             # A stop reads as a stop, never as a clean finish: this send is

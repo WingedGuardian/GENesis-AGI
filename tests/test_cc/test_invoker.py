@@ -1654,8 +1654,11 @@ async def test_run_streaming_timeout_carries_partial_evidence(invoker, monkeypat
 
     Regression (#3045): the raise kept only the character count, so a
     timed-out direct session recorded no output, no transcript path and
-    zero tokens. Usage is summed per assistant message, deduped by message
-    id (one message split across stream lines repeats its usage snapshot).
+    zero tokens. Usage is summed per assistant message by its latest
+    snapshot per message id: one message split across stream lines repeats
+    its usage snapshot, while a streaming fragment's snapshot can grow --
+    neither may be summed in full, and the grown value must not be dropped
+    in favour of the first fragment's.
     """
     monkeypatch.setattr("genesis.util.proc_kill.os.killpg", lambda *a: None)
     events = [
@@ -1677,7 +1680,17 @@ async def test_run_streaming_timeout_carries_partial_evidence(invoker, monkeypat
                 "id": "msg_1",
                 "model": "claude-sonnet-4-5",
                 "content": [{"type": "text", "text": "world"}],
-                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "usage": {"input_tokens": 100, "output_tokens": 25},
+            },
+        },
+        {
+            "type": "assistant",
+            "session_id": "cc-timeout-1",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "!"}],
+                "usage": {"input_tokens": 100, "output_tokens": 25},
             },
         },
         {
@@ -1724,10 +1737,13 @@ async def test_run_streaming_timeout_carries_partial_evidence(invoker, monkeypat
             CCInvocation(prompt="hello", timeout_s=0),
         )
     exc = raised.value
-    assert exc.partial_text == "hello worldtail"
+    assert exc.partial_text == "hello world!tail"
     assert exc.cc_session_id == "cc-timeout-1"
+    # msg_1's latest snapshot (100 in / 25 out), counted once despite the
+    # identical repeat, plus msg_2 (50 in / 5 out) -- not the first
+    # fragment's 10 output tokens, and not every fragment summed (65).
     assert exc.input_tokens == 150
-    assert exc.output_tokens == 15
+    assert exc.output_tokens == 30
     assert exc.model_used == "claude-sonnet-4-5"
 
 
