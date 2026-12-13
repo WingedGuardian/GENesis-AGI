@@ -677,6 +677,32 @@ async def _compute_alerts(
     except Exception:
         logger.debug("arbitration alert check failed", exc_info=True)
 
+    # Session observer: a batch that fails on every run is retried forever and
+    # only the server log shows it. One alert per stuck session, with a stable
+    # id, so it resolves when the session makes progress or stops waiting.
+    # _FAILED_RUNS is a per-process counter in the runtime; the standalone
+    # health process sees none, and the awareness tick persists this alert.
+    try:
+        from genesis.memory.session_observer import STUCK_AFTER_FAILED_RUNS, stuck_sessions
+
+        for name, runs in sorted(stuck_sessions().items()):
+            alert_id = f"session_observer:stuck:{name}"
+            alerts.append(
+                {
+                    "id": alert_id,
+                    "severity": "WARNING",
+                    "message": (
+                        f"Session observer batch for session {name} has not succeeded "
+                        f"for {runs} runs in a row; it is retried every "
+                        f"{STUCK_AFTER_FAILED_RUNS}th run and that session's later "
+                        "observations wait behind it"
+                    ),
+                }
+            )
+            current_ids.add(alert_id)
+    except Exception:
+        logger.debug("session observer stuck-batch alert check failed", exc_info=True)
+
     if _service is None:
         if not _health_data_step_pending():
             alerts.append(
