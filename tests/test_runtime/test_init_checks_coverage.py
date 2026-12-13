@@ -169,6 +169,18 @@ class TestGuardianProbeMarker:
         rt._probe_guardian_status()
         assert rt._guardian_heartbeat_fresh is None
 
+    def test_missing_heartbeat_records_disabled(self, tmp_path, monkeypatch):
+        """Test that missing guardian heartbeat records 'disabled', not 'degraded'."""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        rt = GenesisRuntime()
+        rt._probe_guardian_status()
+        rt._record_init_outcome("guardian")
+        # No heartbeat file: _guardian_disabled=True, _INIT_DISABLED_CHECKS
+        # maps "guardian" -> "_guardian_disabled", so manifest records "disabled"
+        # (rank-equal to "ok" in the deploy manifest comparison), not "degraded".
+        assert rt._guardian_disabled is True
+        assert rt._bootstrap_manifest["guardian"] == "disabled"
+
 
 @pytest.mark.asyncio
 async def test_infra_profile_marker_set_after_scheduling():
