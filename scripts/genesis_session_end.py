@@ -14,6 +14,8 @@ Reads hook input from stdin as JSON:
   {"session_id": "...", "transcript_path": "...", "reason": "...", ...}
 
 Skips background sessions (GENESIS_CC_SESSION=1).
+Also emits an end-of-session receipt diffing ~/tmp against the snapshot
+recorded at SessionStart.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from pathlib import Path
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 from hook_input import session_path  # noqa: E402
+from hook_output import print_json_bounded  # noqa: E402
 
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _GENESIS_DIR = Path.home() / ".genesis"
@@ -43,6 +46,10 @@ _FILLER_WORDS = frozenset({
     "yeah", "nah", "nope", "got it", "sounds good", "looks good",
     "lgtm", "commit that", "do it", "go ahead",
 })
+
+_RECEIPT_TOTAL_LINE = "Total: {total} MB"
+_RECEIPT_CAP = 15
+_GROWTH_THRESHOLD = 100  # MB
 
 
 def _extract_topic(messages: list[dict], fallback: str = "") -> str:
@@ -187,11 +194,17 @@ def main() -> None:
         )
 
     # 4. If session ran in a worktree, backup transcript to main project dir.
-    _backup_worktree_transcript(transcript_path)
+    if transcript_path:
+        _backup_worktree_transcript(transcript_path)
 
     # 5. Trigger async essential knowledge regeneration (fire-and-forget).
     # Spawns a background subprocess since LLM/DB work exceeds 1500ms budget.
     _trigger_essential_knowledge_regen()
+
+    # 6. End-of-session receipt: diff ~/tmp against the snapshot recorded at
+    #    SessionStart, emit an advisory that lists new entries and entries that
+    #    grew by at least 100 MB, largest first, capped at 15 lines, with total.
+    _emit_end_of_session_receipt(session_id, now)
 
 
 def _backup_worktree_transcript(transcript_path: str) -> None:
@@ -269,6 +282,109 @@ def _trigger_essential_knowledge_regen() -> None:
             stderr=log_fh,
             start_new_session=True,  # Detach from hook process group
         )
+
+
+def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
+    """Diff ~/tmp against the prior snapshot and emit an advisory receipt."""
+    _GENESIS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Read prior snapshot from session state
+    sessions_dir = Path.home() / ".genesis" / "sessions"
+    session_dir = session_path(sessions_dir, session_id)
+    prior: dict[str, int] = {}  # name -> size in bytes
+    if session_dir is not None:
+        snap_file = session_dir / "tmp_snapshot.json"
+        if not snap_file.exists():
+            # No prior snapshot — nothing to diff against; exit silently.
+            return
+        try:
+            data = json.loads(snap_file.read_text())
+            prior = {
+                name: info["size"]
+                for name, info in data.items()
+                if isinstance(info, dict) and "size" in info
+            }
+        except (json.JSONDecodeError, OSError, KeyError):
+            return  # corrupt/invalid snapshot — treat as no snapshot
+
+    # Record current snapshot of ~/tmp for future sessions
+    tmp_dir = Path.home() / "tmp"
+    current: dict[str, int] = {}  # name -> size in bytes
+    if tmp_dir.exists():
+        try:
+            for entry in sorted(tmp_dir.iterdir()):
+                if entry.is_dir() or entry.is_file():
+                    try:
+                        current[entry.name] = entry.stat().st_size
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    # Diff: find new entries and entries that grew by at least 100 MB
+    growth_lines: list[tuple[int, str, str]] = []  # (growth_bytes, label, desc)
+
+    all_names = set(current) | set(prior)
+
+    for name in all_names:
+        cur_size = current.get(name, 0)
+        pri_size = prior.get(name, 0)
+        growth = cur_size - pri_size
+
+        if name not in prior:
+            # New entry: include only if >= 100 MB growth (its full size)
+            if cur_size >= _GROWTH_THRESHOLD * 1024 * 1024:
+                growth_lines.append((cur_size, name, f"new ({_format_size(cur_size)})"))
+        elif growth >= _GROWTH_THRESHOLD * 1024 * 1024:
+            # Grew by at least 100 MB
+            growth_lines.append((growth, name, f"grew from {_format_size(pri_size)} to {_format_size(cur_size)}, +{_format_size(growth)}"))
+        # else: shrunk or unchanged — omit
+
+    # Sort by growth amount descending, cap at _RECEIPT_CAP lines
+    growth_lines.sort(key=lambda x: x[0], reverse=True)
+    growth_lines = growth_lines[:_RECEIPT_CAP]
+
+    # Build the advisory text parts
+    parts: list[str] = []
+
+    new_or_grown: list[str] = []
+    for _growth, name, desc in growth_lines:
+        new_or_grown.append(f"- {name} ({desc})")
+
+    if new_or_grown:
+        parts.append("The following entries appeared or grew during this session:")
+        parts.extend(new_or_grown)
+
+    # Total size of all qualifying entries
+    total_bytes = sum(g for g, _, _ in growth_lines)
+    total_mb = total_bytes / (1024 * 1024)
+
+    if total_mb > 0:
+        parts.append(_RECEIPT_TOTAL_LINE.format(total=round(total_mb)))
+
+    # Output through the bounded-output writer. SessionEnd does not reach the
+    # model via bare stdout, so we use the JSON channel.
+    if parts:
+        context = "\n".join(parts)
+        _ = print_json_bounded(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionEnd",
+                    "additionalContext": context,
+                }
+            },
+            text_keys=("hookSpecificOutput.additionalContext",),
+        )
+
+
+def _format_size(size_bytes: int) -> str:
+    """Format size in bytes to human-readable MB."""
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.0f} MB"
+    elif size_bytes >= 1024:
+        return f"{size_bytes / 1024:.0f} KB"
+    else:
+        return f"{size_bytes} bytes"
 
 
 if __name__ == "__main__":
