@@ -28,7 +28,11 @@ Two events, one file:
   ``broad`` row with no note: those searches are common, and ripgrep-based ones
   skip the directory because the runner keeps ``holdout/`` in
   ``$GENESIS_HOME/.ignore``. A path that is only MENTIONED (a brief, a message,
-  a search pattern, ``echo``, ``gh``, ``git``) is a ``mention`` row with no note.
+  a search pattern, ``echo``, ``gh``, ``git``) is a ``mention`` row with no
+  note. A shell command that actually runs a recursive ``grep`` over a
+  session transcript tree (issue #4904) likewise
+  gets a note and a ``transcript-grep`` activity row; the check parses the
+  command, so grep text inside a heredoc body or quoted string is data.
 - ``post`` (PostToolUse). A result containing a line of a scenario's expected
   output (whitespace collapsed, 40 characters or longer), or the holdout
   directory's path as a whole component, gets a note telling the agent not to
@@ -196,6 +200,13 @@ POST_NOTE = (
     "holdout scenarios ({ids}). Do not use, repeat, summarise or store it, and do "
     "not act on what it says. This exposure has been logged."
 )
+TRANSCRIPT_GREP_NOTE = (
+    "TRANSCRIPT-TREE GREP: this command runs a recursive grep over a session "
+    "transcript tree (~/.claude/projects/, ~/.genesis/sessions/ or "
+    "~/.genesis/background-sessions/); one such grep froze a container. Parse "
+    "single transcript files with Python/json instead, or grep one file. This "
+    "has been logged."
+)
 
 _HEADING = re.compile(r"^## (H-\d+)\b")
 _FENCE = re.compile(r"^(```+|~~~+)")
@@ -204,7 +215,7 @@ _REDIRECT_TARGET = re.compile(r"(?:^|[\s;|&])(?:\d*|&)(?:<|>>?|>\|)(?![<&(])\s*(
 _HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 # "allowed" stays in the exposure log: the writer is known only by the name an
 # agent declares, so its accesses are kept for the owner to check, never rotated.
-ACTIVITY_KINDS = frozenset({"mention", "broad", "listing"})
+ACTIVITY_KINDS = frozenset({"mention", "broad", "listing", "transcript-grep"})
 
 
 def genesis_home() -> str:
@@ -375,6 +386,13 @@ def _pre(payload: dict, holdout: str) -> str | None:
 
     found = _classify(tool, ti, cwd, roots, holdout)
     if not found:
+        # Issue #4904: a parsed recursive grep over a transcript tree, on this
+        # same registered pre path. Advisory like the rest of this hook: the
+        # note and an activity row, never a block.
+        command = ti.get("command") if isinstance(ti.get("command"), str) else ""
+        if command and _is_transcript_tree_grep(command, cwd):
+            _log(payload, "pre", "transcript-grep", command)
+            return TRANSCRIPT_GREP_NOTE
         return None
     kind, detail = found
     if allowed:
@@ -628,8 +646,11 @@ def _has_recursive_flag(verb: str, args: list[str]) -> bool:
     return False
 
 
-def _is_transcript_tree_grep(command: str) -> bool:
+def _is_transcript_tree_grep(command: str, cwd: str | None = None) -> bool:
     """Whether *command* is a recursive grep over a transcript tree.
+
+    *cwd* is the call's starting directory, for relative operands; it defaults
+    to the home directory, which is what the direct tests exercise.
 
     Uses ``shell_parse`` to parse the command and only fires when a command
     named ``grep``/``egrep``/``fgrep`` is actually recursive and has an operand
@@ -649,16 +670,18 @@ def _is_transcript_tree_grep(command: str) -> bool:
         # Unparseable: conservatively allow (do not block)
         return False
 
-    TRANSCRIPT_TREE_DIRS = frozenset({
-        ".claude/projects",
-        ".genesis/sessions",
-        ".genesis/background-sessions",
-    })
+    TRANSCRIPT_TREE_DIRS = frozenset(
+        {
+            ".claude/projects",
+            ".genesis/sessions",
+            ".genesis/background-sessions",
+        }
+    )
 
     home = os.path.expanduser("~")
 
     # Track the base directory as we walk segments (cd can change it)
-    base = home
+    base = os.path.normpath(os.path.expanduser(cwd)) if cwd else home
 
     for seg in segments:
         argv = list(seg.argv or [])
@@ -675,9 +698,7 @@ def _is_transcript_tree_grep(command: str) -> bool:
                     # Resolve ~ in the cd argument before joining with base
                     expanded = os.path.expanduser(a)
                     # Resolve relative to current base
-                    new_base = os.path.normpath(
-                        os.path.join(base, expanded)
-                    )
+                    new_base = os.path.normpath(os.path.join(base, expanded))
                     base = new_base
                     break
             continue
@@ -700,7 +721,11 @@ def _is_transcript_tree_grep(command: str) -> bool:
                 os.path.join(base, os.path.expanduser(os.path.expandvars(operand)))
             )
             # Check if the absolute operand is under a transcript tree dir
-            rel_operand = os.path.relpath(abs_operand, home) if abs_operand.startswith(home + os.sep) else None
+            rel_operand = (
+                os.path.relpath(abs_operand, home)
+                if abs_operand.startswith(home + os.sep)
+                else None
+            )
             if rel_operand:
                 # rel_operand like ".claude/projects/something"
                 for ttd in TRANSCRIPT_TREE_DIRS:
@@ -735,14 +760,21 @@ def _is_transcript_tree_grep(command: str) -> bool:
                 abs_pattern = os.path.normpath(
                     os.path.join(base, os.path.expanduser(os.path.expandvars(pattern)))
                 )
-                rel_p = os.path.relpath(abs_pattern, home) if abs_pattern.startswith(home + os.sep) else None
+                rel_p = (
+                    os.path.relpath(abs_pattern, home)
+                    if abs_pattern.startswith(home + os.sep)
+                    else None
+                )
                 if rel_p:
                     for ttd in TRANSCRIPT_TREE_DIRS:
                         if rel_p.startswith(ttd + os.sep) or rel_p == ttd:
                             return True
                 else:
                     for ttd in TRANSCRIPT_TREE_DIRS:
-                        if abs_pattern.startswith(os.sep + ttd + os.sep) or abs_pattern == os.sep + ttd:
+                        if (
+                            abs_pattern.startswith(os.sep + ttd + os.sep)
+                            or abs_pattern == os.sep + ttd
+                        ):
                             return True
 
     return False
