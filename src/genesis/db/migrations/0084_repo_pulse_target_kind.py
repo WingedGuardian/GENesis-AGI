@@ -43,7 +43,7 @@ async def up(db: aiosqlite.Connection) -> None:
     await db.execute("DROP INDEX IF EXISTS idx_rpa_dedupe")
     await db.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_rpa_dedupe "
-        "ON repo_pulse_annotations(tier, target_kind, item_id, pr_number)"
+        "ON repo_pulse_annotations(tier, target_kind, item_id, pr_number, pr_merged_at)"
     )
 
 

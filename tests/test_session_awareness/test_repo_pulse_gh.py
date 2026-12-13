@@ -522,3 +522,149 @@ async def test_queue_pr_identity_runner_exception_is_a_read_error():
     out = await gh.read_queue_pr_identity("o/r", 9, runner=run)
 
     assert out == {"error": "PR identity read failed: identity command timed out"}
+
+
+# ── issue-state lane (issue #1779): list_issue_states ─────────────────────
+
+
+def _issue_node(number, *, state="CLOSED", reason="COMPLETED", title="t"):
+    return {
+        "number": number,
+        "state": state,
+        "stateReason": reason,
+        "closedAt": "2026-07-11T00:00:00Z" if state == "CLOSED" else None,
+        "title": title,
+    }
+
+
+def _issue_page(nodes):
+    return json.dumps({"data": {"repository": {f"i{n['number']}": n for n in nodes}}})
+
+
+@pytest.mark.asyncio
+async def test_issue_states_reads_by_number_in_one_call():
+    page = _issue_page([_issue_node(101), _issue_node(102, state="OPEN", reason=None)])
+    run = _fake_runner({"api": (0, page, "")})
+    out = await gh.list_issue_states([102, 101], repo="o/r", runner=run)
+    assert out["repo"] == "o/r"
+    assert out["issues"][101] == {
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "closedAt": "2026-07-11T00:00:00Z",
+        "title": "t",
+    }
+    assert out["issues"][102]["state"] == "OPEN"
+    assert len(run.calls) == 1  # the whole bounded set in one GraphQL call
+    query = " ".join(run.calls[0])
+    assert "i101: issue(number: 101)" in query
+    assert "stateReason" in query and "closedAt" in query
+
+
+@pytest.mark.asyncio
+async def test_issue_states_chunks_large_number_sets():
+    calls = []
+
+    async def run(argv):
+        calls.append(argv)
+        return 0, _issue_page([]), ""
+
+    await gh.list_issue_states(list(range(1, 102)), repo="o/r", runner=run)  # 101 numbers
+    assert len(calls) == 2
+    assert "i1: issue" in " ".join(calls[0])
+    assert "i101: issue" in " ".join(calls[1])
+
+
+@pytest.mark.asyncio
+async def test_issue_states_missing_or_mismatched_alias_is_absent_not_an_error():
+    page = json.dumps({"data": {"repository": {"i101": _issue_node(101), "i102": _issue_node(999)}}})
+    run = _fake_runner({"api": (0, page, "")})
+    out = await gh.list_issue_states([101, 102], repo="o/r", runner=run)
+    assert list(out["issues"]) == [101]
+
+
+@pytest.mark.asyncio
+async def test_issue_states_empty_set_makes_no_call():
+    run = _fake_runner({})
+    out = await gh.list_issue_states([], repo="o/r", runner=run)
+    assert out == {"repo": "o/r", "issues": {}}
+    assert run.calls == []
+
+
+@pytest.mark.asyncio
+async def test_issue_states_resolve_failure_is_error_not_raise():
+    run = _fake_runner({"repo": (1, "", "not a git repository")})
+    assert await gh.list_issue_states([101], runner=run) == {
+        "error": "repo slug resolve failed"
+    }
+
+
+@pytest.mark.asyncio
+async def test_issue_states_partial_data_with_not_found_keeps_valid_alias():
+    # A deleted issue: GitHub returns usable data for the surviving alias
+    # PLUS a NOT_FOUND error for the missing one, and gh exits nonzero.
+    # The surviving closure must still be read — one missing issue must not
+    # block reconciliation of every other tracked issue.
+    payload = {
+        "data": {"repository": {"i101": _issue_node(101), "i102": None}},
+        "errors": [
+            {
+                "type": "NOT_FOUND",
+                "path": ["repository", "i102"],
+                "message": "Could not resolve to an Issue with the number of 102.",
+            }
+        ],
+    }
+    run = _fake_runner({"api": (1, json.dumps(payload), "")})
+    out = await gh.list_issue_states([101, 102], repo="o/r", runner=run)
+    assert "error" not in out
+    assert list(out["issues"]) == [101]
+    assert out["issues"][101]["state"] == "CLOSED"
+
+
+@pytest.mark.asyncio
+async def test_issue_states_not_found_without_payload_is_isolated_per_number():
+    # gh prints only the error (no JSON payload): the chunk fails, but the
+    # missing number is isolated one alias at a time and the valid closure
+    # in the same chunk is still returned.
+    async def run(argv):
+        query = " ".join(argv)
+        if "i102: issue" in query and "i101: issue" not in query:
+            return 1, "", "Could not resolve to an Issue with the number of 102."
+        if "i101: issue" in query and "i102: issue" in query:
+            return 1, "", "Could not resolve to an Issue with the number of 102."
+        return 0, _issue_page([_issue_node(101)]), ""
+
+    out = await gh.list_issue_states([101, 102], repo="o/r", runner=run)
+    assert "error" not in out
+    assert list(out["issues"]) == [101]
+
+
+@pytest.mark.asyncio
+async def test_issue_states_later_chunk_failure_retains_earlier_chunks():
+    # A request-wide failure in a later chunk reports the error but keeps
+    # the issues already read from earlier chunks for the caller to process.
+    calls = []
+
+    async def run(argv):
+        calls.append(argv)
+        if len(calls) == 1:
+            return 0, _issue_page([_issue_node(n) for n in range(1, 101)]), ""
+        return 1, "", "HTTP 502"
+
+    out = await gh.list_issue_states(list(range(1, 102)), repo="o/r", runner=run)
+    assert "error" in out
+    assert len(out["issues"]) == 100
+
+
+@pytest.mark.asyncio
+async def test_issue_states_graphql_failures_are_errors_not_raise():
+    for response in (
+        (1, "", "HTTP 502"),
+        (0, "not json", ""),
+        (0, json.dumps({"errors": [{"message": "nope"}]}), ""),
+        (0, json.dumps({"data": {"repository": None}}), ""),
+        (0, json.dumps({"data": {}}), ""),
+    ):
+        run = _fake_runner({"api": response})
+        out = await gh.list_issue_states([101], repo="o/r", runner=run)
+        assert "error" in out, response

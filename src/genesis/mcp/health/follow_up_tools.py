@@ -281,6 +281,28 @@ async def _impl_follow_up_create(
         return {"error": f"Failed to create follow-up: {exc}"}
 
 
+def _pulse_proposal_kinds(rationale: str | None) -> tuple[str, str | None]:
+    """(evidence_kind, state_reason) for a follow_up pulse proposal.
+
+    The worker encodes the distinction in the annotation rationale: an
+    ``issue-state`` proposal observed the linked issue's own closure, whose
+    reason separates abandoned work (NOT_PLANNED — a stale signal, NOT a
+    completion recommendation) from finished work (COMPLETED); an
+    ``issue-close`` proposal is a merged PR that closed the issue; anything
+    else is a merged-PR proposal with no issue closure behind it.
+    """
+    text = str(rationale or "")
+    if text.startswith("issue-state"):
+        if "not planned" in text:
+            return "issue_state", "NOT_PLANNED"
+        if "closed as completed" in text:
+            return "issue_state", "COMPLETED"
+        return "issue_state", None
+    if text.startswith("issue-close"):
+        return "issue_close", "COMPLETED"
+    return "merged_pr", None
+
+
 async def _enrich_external_state(db, items: list[dict]) -> dict[str, str]:
     """Decorate *items* in place with the external state a triage pass needs, and
     report whether each source could actually be read.
@@ -294,7 +316,13 @@ async def _enrich_external_state(db, items: list[dict]) -> dict[str, str]:
         without this a triage pass cannot tell an unfiled row from a filed one and
         re-files work that is already public.
     ``pulse_proposal``
-        A repo-pulse annotation proposing that a merged PR completed this row.
+        The newest repo-pulse proposal for this row, with its ``rationale``,
+        ``evidence_kind`` (``merged_pr`` / ``issue_close`` / ``issue_state``)
+        and ``state_reason`` classification. A merged-PR proposal recommends
+        marking the row completed; an ``issue_state`` proposal with
+        ``state_reason='NOT_PLANNED'`` instead flags that the linked issue was
+        closed as not planned — abandoned/stale work for a human to judge,
+        never a completion recommendation.
         These are written for ``target_kind='follow_up'`` and rendered NOWHERE —
         the charter block is ledger-only (correctly: it renders a
         ``session_ledger_update`` confirm command that cannot resolve a follow_up
@@ -346,12 +374,23 @@ async def _enrich_external_state(db, items: list[dict]) -> dict[str, str]:
             for item_id, ann in latest.items():
                 row = by_id.get(item_id)
                 if row is not None:
+                    evidence_kind, state_reason = _pulse_proposal_kinds(ann.get("rationale"))
                     row["pulse_proposal"] = {
                         "annotation_id": ann.get("id"),
                         "pr_number": ann.get("pr_number"),
                         "pr_title": ann.get("pr_title"),
                         "confidence": ann.get("confidence"),
                         "observed_at": ann.get("observed_at"),
+                        # The rationale category a caller triages on: without
+                        # these, a NOT_PLANNED (abandoned) issue-state signal
+                        # is indistinguishable from a completion proposal.
+                        # For issue-state rows pr_number is the ISSUE number
+                        # and pr_merged_at carries the issue's closedAt.
+                        "rationale": ann.get("rationale"),
+                        "evidence_kind": evidence_kind,
+                        "state_reason": state_reason,
+                        "closure_reason": state_reason,
+                        "pr_merged_at": ann.get("pr_merged_at"),
                     }
             availability["proposals"] = "ok"
     except Exception:
@@ -842,7 +881,13 @@ async def follow_up_list(
     Each row may carry two keys describing state that lives OUTSIDE the follow-up:
     ``issue`` (``{number, url, repo}``) when Genesis already filed a GitHub issue
     for it — check this before filing another — and ``pulse_proposal`` when
-    repo-pulse has proposed that a merged PR completed it.
+    repo-pulse has a proposal for it. Read the proposal's ``evidence_kind`` and
+    ``state_reason`` before acting: ``merged_pr``/``issue_close`` proposals and
+    ``issue_state`` proposals with ``state_reason='COMPLETED'`` recommend that
+    the work completed, while an ``issue_state`` proposal with
+    ``state_reason='NOT_PLANNED'`` means the linked issue was closed as not
+    planned — a stale-work signal for a human to judge, NOT a completion
+    recommendation (for those rows ``pr_number`` is the issue number).
 
     ``external_state`` reports whether each source could be READ, and the
     difference is load-bearing: a row with NO ``issue`` key was checked and has

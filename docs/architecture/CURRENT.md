@@ -4228,6 +4228,12 @@ verified: 41c7343b3 2026-11-15
   issue (`Closes #N` → `closingIssuesReferences`, joined via
   `pending_issue_posts.source_ref`; default-branch + same-repo scoped). Both reuse
   `absorb_followup` + the annotation store + the `annotation_exists` re-absorb guard.
+  The **issue-state lane** (#1779) covers the closes the PR lanes cannot see (hand
+  close, not-planned/duplicate, direct push, keyword-less PR): it reads the issues'
+  own state for that same bounded set (`pending_issue_posts` ∩ still-open follow-ups,
+  one GraphQL call), absorbs a CLOSED-as-COMPLETED issue in `live` mode (pinned /
+  `propose_only` → proposal), and records NOT_PLANNED (or an unknown reason) as a
+  proposal only, since an abandoned issue is not evidence the work is done.
   Store: `repo_pulse_runs`/`_annotations` (migration 0062,
   `UNIQUE(tier,item_id,pr_number)` dedupe; CRUD `db/crud/repo_pulse.py`).
   Cursor (`cursor.json`, gh-format mergedAt watermark) advances monotonically

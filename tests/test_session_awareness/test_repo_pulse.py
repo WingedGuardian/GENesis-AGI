@@ -581,3 +581,101 @@ def test_format_open_pr_injection_capped_shows_floor():
     assert text.startswith("[Open PRs] ≥2 open PRs idle ≥7d — ")
     # uncapped stays an exact count
     assert rp.format_open_pr_injection(["#1 (12d)"], 7).startswith("[Open PRs] 1 open PR idle")
+
+
+# ── issue-state lane (issue #1779): match_issue_state_closures ────────────
+# The issues' own state is the observation: only CLOSED issues linked to an
+# OPEN follow-up match; the caller splits COMPLETED from NOT_PLANNED.
+
+
+def _state(number, *, state="CLOSED", reason="COMPLETED", title="public issue"):
+    return number, {
+        "state": state,
+        "stateReason": reason,
+        "closedAt": "2026-07-11T00:00:00Z",
+        "title": title,
+    }
+
+
+def _state_matches(states, posted, fu_rows, *, pr_linked=None):
+    return rp.match_issue_state_closures(
+        dict(states), dict(posted), {str(f["id"]): f for f in fu_rows}, pr_linked=pr_linked
+    )
+
+
+def test_issue_state_closed_completed_matches():
+    m = _state_matches([_state(42)], {42: FOLLOWUP}, [_fu()])
+    assert len(m) == 1
+    assert m[0]["via"] == "issue_state"
+    assert m[0]["item"]["id"] == FOLLOWUP
+    assert m[0]["issue"] == {
+        "number": 42,
+        "title": "public issue",
+        "closed_at": "2026-07-11T00:00:00Z",
+        "state_reason": "COMPLETED",
+    }
+
+
+def test_issue_state_not_planned_still_matches_for_the_worker_to_split():
+    # The pure layer observes; the not-planned decision belongs to the worker.
+    m = _state_matches([_state(42, reason="NOT_PLANNED")], {42: FOLLOWUP}, [_fu()])
+    assert m[0]["issue"]["state_reason"] == "NOT_PLANNED"
+
+
+def test_issue_state_null_reason_normalizes_to_none():
+    m = _state_matches([_state(42, reason=None)], {42: FOLLOWUP}, [_fu()])
+    assert m[0]["issue"]["state_reason"] is None
+
+
+def test_issue_state_open_issue_no_match():
+    assert _state_matches([_state(42, state="OPEN", reason=None)], {42: FOLLOWUP}, [_fu()]) == []
+
+
+def test_issue_state_untracked_issue_no_match():
+    assert _state_matches([_state(99)], {42: FOLLOWUP}, [_fu()]) == []
+    assert _state_matches([_state(42)], {}, [_fu()]) == []
+
+
+def test_issue_state_followup_not_open_no_match():
+    assert _state_matches([_state(42)], {42: FOLLOWUP}, []) == []
+
+
+def test_issue_state_pr_linked_skipped_for_attribution():
+    assert _state_matches([_state(42)], {42: FOLLOWUP}, [_fu()], pr_linked={42}) == []
+
+
+def test_issue_state_one_match_per_followup():
+    # Two closed issues naming one follow-up (a data anomaly): first number wins.
+    m = _state_matches([_state(43), _state(42)], {42: FOLLOWUP, 43: FOLLOWUP}, [_fu()])
+    assert len(m) == 1
+    assert m[0]["issue"]["number"] == 42
+
+
+def test_issue_state_completed_close_beats_abandoned_duplicate():
+    # ...but a COMPLETED close is never shadowed by a NOT_PLANNED duplicate.
+    m = _state_matches(
+        [_state(42, reason="NOT_PLANNED"), _state(43)], {42: FOLLOWUP, 43: FOLLOWUP}, [_fu()]
+    )
+    assert len(m) == 1
+    assert m[0]["issue"]["number"] == 43
+    assert m[0]["issue"]["state_reason"] == "COMPLETED"
+
+
+def test_issue_state_malformed_row_skipped():
+    assert _state_matches([(42, "not-a-dict")], {42: FOLLOWUP}, [_fu()]) == []
+
+
+# ── referenced_issue_numbers: the attribution-priority input ─────────────
+
+
+def test_referenced_issue_numbers_same_repo_only():
+    prs = [_pr_closes(refs=[_iref(42), _iref(43, repo="other/project")])]
+    assert rp.referenced_issue_numbers(prs, run_repo=WS_REPO) == {42}
+
+
+def test_referenced_issue_numbers_rejects_non_int_and_unresolved_repo():
+    bad = _pr_closes(refs=[{"number": "42", "repository": {"name": "widgets",
+                                                          "owner": {"login": "acme"}}}])
+    assert rp.referenced_issue_numbers([bad], run_repo=WS_REPO) == set()
+    assert rp.referenced_issue_numbers([_pr_closes()], run_repo="") == set()
+    assert rp.referenced_issue_numbers([_pr(number=1)], run_repo=WS_REPO) == set()

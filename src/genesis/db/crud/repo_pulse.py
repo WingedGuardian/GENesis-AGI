@@ -238,6 +238,62 @@ async def annotation_exists(
     return await cursor.fetchone() is not None
 
 
+async def annotation_by_key(
+    db: aiosqlite.Connection,
+    tier: str,
+    item_id: str,
+    pr_number: int,
+    *,
+    target_kind: str = "ledger",
+    pr_merged_at: str | None = None,
+) -> dict | None:
+    """The single annotation for a (tier, target_kind, item_id, pr_number, pr_merged_at) key.
+
+    At most one row can exist (the dedupe unique index), so this is a point
+    lookup, not a scan. The issue-state lane reads the prior row's
+    ``pr_merged_at`` (which stores the issue's ``closedAt`` for that lane) to
+    tell a replay of the SAME closure event from a distinct later closure.
+    Requires ``db.row_factory = aiosqlite.Row``.
+    """
+    if tier not in TIERS:
+        raise ValueError(f"invalid annotation tier: {tier!r}")
+    if target_kind not in TARGET_KINDS:
+        raise ValueError(f"invalid target_kind: {target_kind!r}")
+    if not await _tables_available(db):
+        return None
+    clauses = ["tier = ?", "target_kind = ?", "item_id = ?", "pr_number = ?"]
+    params = [tier, target_kind, item_id, pr_number]
+    if pr_merged_at is not None:
+        clauses.append("pr_merged_at = ?")
+        params.append(pr_merged_at)
+    cursor = await db.execute(
+        f"SELECT * FROM repo_pulse_annotations WHERE {' AND '.join(clauses)} LIMIT 1",
+        tuple(params),
+    )
+    row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def delete_annotation(db: aiosqlite.Connection, annotation_id: str) -> bool:
+    """Physically delete one annotation row (commits). Returns True iff a row changed.
+
+    Exists for ONE caller shape: the issue-state lane superseding an earlier
+    observation of the same issue when a DISTINCT closure event arrives. The
+    dedupe unique index keys on (tier, target_kind, item_id, issue_number), so
+    a resolved ('superseded') prior row would still block the new event's
+    annotation forever — the row has to go for the new closure to be recorded.
+    The superseded observation's evidence survives on the follow_up itself
+    (``resolution_notes``) whenever it ever completed anything.
+    """
+    if not await _tables_available(db):
+        return False
+    cursor = await db.execute(
+        "DELETE FROM repo_pulse_annotations WHERE id = ?", (annotation_id,)
+    )
+    await db.commit()
+    return bool(cursor.rowcount)
+
+
 async def resolve_annotation(
     db: aiosqlite.Connection,
     annotation_id: str,
