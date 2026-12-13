@@ -48,6 +48,7 @@ from genesis.db.crud import zero_drop as zd_crud
 from genesis.env import genesis_db_path, repo_root
 from genesis.session_awareness.repo_pulse_gh import list_all_prs
 from genesis.session_awareness.zero_drop import (
+    ALL_CLASSES,  # noqa: F401 — re-exported; tests read it as w.ALL_CLASSES
     CLASS_DIRTY,
     CLASS_PUSHED_NO_PR,
     CLASS_UNPUSHED,
@@ -114,7 +115,6 @@ from genesis.session_awareness.zero_drop_runrecord import (
 )
 
 BRANCH_CLASSES = (CLASS_UNPUSHED, CLASS_PUSHED_NO_PR)
-ALL_CLASSES = (*BRANCH_CLASSES, CLASS_DIRTY)
 
 logger = logging.getLogger(__name__)
 

@@ -15,11 +15,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from genesis.env import genesis_home
-from genesis.session_awareness.zero_drop import FUTURE_SKEW_TOLERANCE
+from genesis.session_awareness.zero_drop import ALL_CLASSES, FUTURE_SKEW_TOLERANCE
 
 logger = logging.getLogger(__name__)
-
-ALL_CLASSES = ("unpushed_branch", "pushed_no_pr", "dirty_worktree")
 
 LOCK_FILENAME = "detector.lock"
 LAST_RUN_FILENAME = "last_run.json"

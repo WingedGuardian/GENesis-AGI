@@ -115,6 +115,11 @@ def neutralise(value: str | None) -> str | None:
 CLASS_UNPUSHED = "unpushed_branch"
 CLASS_PUSHED_NO_PR = "pushed_no_pr"
 CLASS_DIRTY = "dirty_worktree"
+#: Every class one sweep reconciles. ONE definition: the normal run record
+#: derives its frozen list from it, and the FAILED record asserts every class is
+#: frozen, so a class rename must reach both writers or a failed sweep would
+#: report obsolete coverage.
+ALL_CLASSES = (CLASS_UNPUSHED, CLASS_PUSHED_NO_PR, CLASS_DIRTY)
 
 # A detached worktree has no branch to key on, so its identity is its path.
 # ':' is forbidden in a git ref name (check-ref-format), so this prefix can
