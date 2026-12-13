@@ -3628,7 +3628,7 @@ The loops that make Genesis think between conversations.
 ```yaml subsystem-map
 entry: ambient-cognition
 modules: [awareness, perception, reflection, attention, session_awareness,
-          session_charter.py]
+          session_charter.py, zero_drop_runrecord, zero_drop_alerts]
 verified: 41c7343b3 2026-11-15
 ```
 
