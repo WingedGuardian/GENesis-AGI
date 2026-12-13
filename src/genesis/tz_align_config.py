@@ -31,8 +31,9 @@ DEFAULTS: dict[str, Any] = {"enabled": True, "mode": "live"}
 _ENV_KILL_SWITCH = "GENESIS_TZ_ALIGN_DISABLED"
 # The shipped genesis.yaml carries `timezone: "UTC"` as a placeholder, so UTC
 # counts as chosen only when the dashboard route that writes the zone also wrote
-# `timezone_chosen: true`. (scripts/lib/timezone.sh, used by the installers,
-# treats UTC as unchosen unconditionally; it does not read that key.)
+# `timezone_chosen: true`. The installers' helper (scripts/lib/timezone.sh,
+# `genesis_config_timezone`) reads the same key the same way, so an explicit
+# UTC choice stays authoritative on an installer rerun too (#4962).
 _PLACEHOLDER_ZONES = ("UTC", "Etc/UTC")
 
 

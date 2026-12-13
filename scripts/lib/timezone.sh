@@ -11,21 +11,40 @@
 #   choice. Prints nothing when the file or key is missing, the value is empty, or
 #   it is UTC / Etc/UTC: the shipped example carries `timezone: "UTC"` as a
 #   placeholder, so UTC there cannot be told apart from "never chosen" (migration
-#   0086 treats it the same way).
+#   0086 treats it the same way) -- unless the dashboard's Timezone control also
+#   wrote top-level `timezone_chosen: true` (the unquoted YAML boolean, as
+#   genesis.tz_align_config.chosen_zone() reads it), which makes an explicit UTC
+#   choice authoritative again on an installer rerun (#4962).
 genesis_config_timezone() {
-    local cfg="$1" line value
+    local cfg="$1" line value chosen_line chosen
     [ -f "$cfg" ] || return 0
     line="$(grep -m1 -E '^timezone:' "$cfg" 2>/dev/null)" || return 0
     value="${line#timezone:}"
     value="${value%%#*}"                    # drop a trailing comment
     value="$(printf '%s' "$value" | tr -d "\"'[:space:]")"
     case "$value" in
-        ""|UTC|Etc/UTC) return 0 ;;
+        "") return 0 ;;
         /*|*..*) return 0 ;;                # never a path outside the zone database
     esac
     # Only a zone this system can load. YAML null/booleans and typos fall through to
     # the next source, as genesis.env.user_timezone() rejects them at runtime too.
     [ -f "/usr/share/zoneinfo/$value" ] || return 0
+    case "$value" in
+        UTC|Etc/UTC)
+            # The placeholder zones count as chosen only with a real boolean
+            # `timezone_chosen: true` alongside. Quotes are kept, so a quoted
+            # "true" (a YAML string, which chose nothing at runtime either)
+            # does not qualify.
+            chosen_line="$(grep -m1 -E '^timezone_chosen:' "$cfg" 2>/dev/null)" || return 0
+            chosen="${chosen_line#timezone_chosen:}"
+            chosen="${chosen%%#*}"          # drop a trailing comment
+            chosen="$(printf '%s' "$chosen" | tr -d '[:space:]')"
+            case "$chosen" in
+                true|True|TRUE|yes|Yes|YES|on|On|ON) ;;
+                *) return 0 ;;
+            esac
+            ;;
+    esac
     printf '%s\n' "$value"
 }
 
