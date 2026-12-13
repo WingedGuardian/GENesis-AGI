@@ -323,6 +323,62 @@ async def test_a_reservation_holds_the_remaining_slots_until_released(db):
     await ej._release_lesson_cap(db, token3)
 
 
+class _RacingCursor:
+    """Commits on the shared connection the moment the RETURNING row is fetched
+    -- the interleaving another subsystem's commit produces on the server's
+    SerializedConnection, where execute() releases the lock before a separate
+    fetch."""
+
+    def __init__(self, cursor, commit):
+        self._cursor, self._commit = cursor, commit
+
+    async def fetchone(self):
+        await self._commit()
+        return await self._cursor.fetchone()
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _CommitBetweenExecuteAndFetch:
+    """Delegates to a SerializedConnection, but wraps the RETURNING statement's
+    cursor so its first fetch commits first."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def execute(self, sql, parameters=None):
+        result = self._inner.execute(sql, parameters)
+        if "RETURNING" not in sql:
+            return result
+
+        async def _racing():
+            return _RacingCursor(await result, self._inner.commit)
+
+        return _racing()
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_survives_a_commit_between_execute_and_fetch(db):
+    """Codex P1 on #4965: on the shared SerializedConnection, execute() releases
+    its lock before a separate fetchone(), so another subsystem's commit landing
+    in between meets the still-active INSERT ... RETURNING and raises 'cannot
+    commit transaction - SQL statements in progress'. The reservation must run
+    and consume its RETURNING row under one lock (execute_fetchall), as
+    db/crud/cc_sessions.py already does."""
+    from genesis.db.connection import SerializedConnection
+
+    shared = _CommitBetweenExecuteAndFetch(SerializedConnection(db))
+    for _ in range(6):
+        await _add_lesson(db)
+    token, slots = await ej._reserve_lesson_cap(shared, CC, 7)
+    assert slots == 1 and token
+    await ej._release_lesson_cap(shared, token)
+
+
 async def _file_conn(path):
     conn = await aiosqlite.connect(path)
     conn.row_factory = aiosqlite.Row

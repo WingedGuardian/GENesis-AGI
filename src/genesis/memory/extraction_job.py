@@ -253,7 +253,10 @@ async def _reserve_lesson_cap(
         " WHERE datetime(expires_at) <= datetime(?)",
         (now.isoformat(),),
     )
-    cursor = await db.execute(
+    # Run and consume the RETURNING statement as one operation: on the shared
+    # server connection, execute() releases the lock before a separate fetch,
+    # and another coroutine's commit would then meet a statement in progress.
+    rows = await db.execute_fetchall(
         "WITH counts(used) AS (SELECT"  # noqa: S608
         " (SELECT COUNT(*) FROM procedural_memory" + _CAP_COUNT_WHERE + ")"
         " + ?"
@@ -270,11 +273,10 @@ async def _reserve_lesson_cap(
             (now + _LESSON_CAP_RESERVATION_TTL).isoformat(), cap,
         ),
     )
-    row = await cursor.fetchone()
     await db.commit()
-    if row is None:
+    if not rows:
         return None, 0
-    return token, int(row[0])
+    return token, int(rows[0][0])
 
 
 async def _release_lesson_cap(db: aiosqlite.Connection, token: str | None) -> None:
