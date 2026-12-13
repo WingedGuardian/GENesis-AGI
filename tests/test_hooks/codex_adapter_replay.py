@@ -163,7 +163,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for #4927 over its merge with main (#5315): the review_findings import
 # block also imports CHECK_RUN_REVIEWS, and a budget comment in
 # _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "6ded88308c934498941a9162e61ad8f49c200a28c09eb2f149f11fc1f971cf5f"
+# Re-pinned for #2489: the guard's module docstring now names the bold-ERROR /
+# VERDICT: CHANGES REQUESTED / CHANGES_REQUESTED-state refusals for the scheduled
+# scan; the docstring is a chosen segment, so the digest moves. The new patterns
+# and state rule live in unlisted code the six cases do not run; allowances unchanged.
+PUBLISHING_GUARD_DIGEST = "7e320672726cc3406cede2ffc5c90c72646fcddbdb53ee2594fa37504c91a14d"
 
 
 def direct_publishing_allowance(request, guard):
