@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from genesis.mcp.memory import locate as locate_mod
-from genesis.mcp.memory.locate import _impl_locate, _list_worktrees
+from genesis.mcp.memory.locate import _impl_locate, _list_worktrees, _worktree_list_paths
 from genesis.session_awareness.zero_drop_git import scrubbed_git_env
 from scripts.hooks.destructive_command_guard import _check_target
 
@@ -222,6 +222,23 @@ def test_locate_falls_back_to_plain_porcelain_without_z(tmp_path, monkeypatch):
     assert wts == [Path("/tmp/wt")]
     assert "-z" in calls[0]
     assert "-z" not in calls[1]
+
+
+def test_worktree_list_paths_z_detached_and_locked_reason_newline():
+    """Assert `-z` records parse when a non-path field holds a newline.
+
+    Measured from real git output: a detached record has no `branch` field,
+    and a locked record's `locked <reason>` field can itself contain a
+    newline. Records are split on the double NUL, so neither shape shifts
+    the following record's path.
+    """
+    raw = (
+        b"worktree /tmp/main\0HEAD aaa\0branch refs/heads/main\0\0"
+        b"worktree /tmp/detached\0HEAD bbb\0detached\0\0"
+        b"worktree /tmp/locked wt\0HEAD ccc\0branch refs/heads/f\0"
+        b"locked multi\nline reason\0\0"
+    )
+    assert _worktree_list_paths(raw) == [Path("/tmp/detached"), Path("/tmp/locked wt")]
 
 
 @pytest.mark.asyncio
