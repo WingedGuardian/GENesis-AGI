@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -18,6 +19,7 @@ from genesis.cc.types import (
 )
 from genesis.db.crud import cc_sessions
 from genesis.util import tz
+from genesis.util.tasks import tracked_task
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,9 @@ class SessionManager:
         self._on_start_hooks: list[OnSessionStart] = []
         self._on_end_hooks: list[OnSessionEnd] = []
         self._live_background: Callable[[str], bool] = lambda _sid: False
+        # Reference to the pending-bookmark background task, kept so the
+        # task is not garbage-collected mid-flight (#3032).
+        self._pending_bookmark_task: asyncio.Task | None = None
 
     @property
     def db(self):
@@ -92,11 +97,11 @@ class SessionManager:
                 existing["status"] = "active"
             return existing
 
-        # Process any pending auto-bookmark from the previous session
-        try:
-            await self.process_pending_bookmark()
-        except Exception:
-            logger.error("Failed to process pending bookmark", exc_info=True)
+        # Process any pending auto-bookmark from the previous session in the
+        # background (#3032): the LLM extraction must not sit on the path of
+        # the next message. The bookmark is keyed to the previous session;
+        # nothing on session creation or the first turn reads it.
+        self._schedule_pending_bookmark()
         now = datetime.now(UTC).isoformat()
         sess_id = str(uuid.uuid4())
         await cc_sessions.create(
@@ -366,7 +371,8 @@ class SessionManager:
         """Check for and process a pending auto-bookmark from the previous session.
 
         Returns the bookmark_id if created, None otherwise.
-        Called on foreground session creation to pick up SessionEnd hook data.
+        Called (in the background) on foreground session creation to pick up
+        SessionEnd hook data.
         """
         if not self._PENDING_BOOKMARK_FILE.exists():
             return None
@@ -418,3 +424,15 @@ class SessionManager:
         except Exception:
             logger.error("Failed to create auto-bookmark", exc_info=True)
             return None
+
+    def _schedule_pending_bookmark(self) -> None:
+        """Start process_pending_bookmark() as a background task (#3032).
+
+        The task reference is kept on the manager (``self._pending_bookmark_task``)
+        so the task is not garbage-collected mid-flight; tracked_task adds a
+        done callback that logs any failure the task itself raises.
+        """
+        self._pending_bookmark_task = tracked_task(
+            self.process_pending_bookmark(),
+            name="genesis-pending-bookmark",
+        )

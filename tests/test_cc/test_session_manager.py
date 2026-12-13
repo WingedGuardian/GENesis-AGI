@@ -1,6 +1,8 @@
 """Tests for SessionManager."""
 
+import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -322,3 +324,101 @@ async def test_check_morning_reset_uses_local_utc_boundary(db, manager, monkeypa
         source_tag="background",
     )
     assert await manager.check_morning_reset(user_id="u1", now=now) is False
+
+
+# ── #3032: pending bookmark processing runs in the background ──────────
+
+
+async def test_get_or_create_foreground_does_not_await_pending_bookmark(db, manager, monkeypatch):
+    """The session is created without waiting for the (blocked) bookmark
+    extraction task; the task is tracked on the manager."""
+    release = asyncio.Event()
+
+    async def blocked_process_pending_bookmark():
+        await release.wait()
+
+    monkeypatch.setattr(manager, "process_pending_bookmark", blocked_process_pending_bookmark)
+
+    sess = await manager.get_or_create_foreground(
+        user_id="u1",
+        channel=ChannelType.TELEGRAM,
+    )
+    assert sess is not None
+    assert sess["status"] == "active"
+    task = manager._pending_bookmark_task
+    assert task is not None
+    assert not task.done()
+    release.set()
+    await task
+
+
+async def test_get_or_create_foreground_background_task_failure_logged(
+    db, manager, monkeypatch, caplog
+):
+    """An exception escaping process_pending_bookmark is logged by the
+    background task's done callback, not lost."""
+
+    async def boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(manager, "process_pending_bookmark", boom)
+    with caplog.at_level(logging.ERROR):
+        sess = await manager.get_or_create_foreground(
+            user_id="u1",
+            channel=ChannelType.TELEGRAM,
+        )
+    assert sess is not None
+    task = manager._pending_bookmark_task
+    assert task is not None
+    with pytest.raises(RuntimeError, match="boom"):
+        await task
+    assert "Background task 'genesis-pending-bookmark' failed" in caplog.text
+
+
+async def test_get_or_create_foreground_processes_pending_bookmark_in_background(
+    db, manager, monkeypatch, tmp_path
+):
+    """With a pending bookmark file present, the session is still created
+    without waiting for the bookmark; the file is consumed and the
+    bookmark is created by the background task."""
+    pending = tmp_path / "pending_bookmark.json"
+    monkeypatch.setattr(SessionManager, "_PENDING_BOOKMARK_FILE", pending)
+    pending.write_text(
+        json.dumps(
+            {
+                "session_id": "sess-prev",
+                "messages": [{"role": "user", "text": "hello"}],
+                "transcript_path": "",
+            }
+        )
+    )
+
+    class _FakeRT:
+        memory_store = object()
+        hybrid_retriever = object()
+
+    monkeypatch.setattr("genesis.runtime.GenesisRuntime.instance", lambda: _FakeRT())
+
+    created = []
+
+    class _FakeBookmarkManager:
+        def __init__(self, **kwargs):
+            pass
+
+        async def create_micro(self, *, cc_session_id, context_messages, transcript_path=""):
+            created.append((cc_session_id, context_messages))
+            return "bookmark-1"
+
+    monkeypatch.setattr("genesis.bookmark.manager.BookmarkManager", _FakeBookmarkManager)
+
+    sess = await manager.get_or_create_foreground(
+        user_id="u1",
+        channel=ChannelType.TELEGRAM,
+    )
+    assert sess is not None
+    task = manager._pending_bookmark_task
+    assert task is not None
+    await task
+    assert not pending.exists()
+    assert created
+    assert created[0][0] == "sess-prev"
