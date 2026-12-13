@@ -57,14 +57,25 @@ _WORD_LEVEL_RE = re.compile(r"\b(BLOCKER|SHOULD-FIX|NOTE)\b", re.IGNORECASE)
 _P_TO_BUCKET = {"1": "blocker", "2": "should_fix", "3": "note"}
 _WORD_TO_BUCKET = {"blocker": "blocker", "should-fix": "should_fix", "note": "note"}
 
-# CodeSeverity: CodeRabbit italic/bold headers, Devin markers.
-# - CodeRabbit italic: _⚠️ Potential issue_ or _🟠 Major_ at start of line
-# - CodeRabbit bold: **🟠 Major** or **🩺 Stability & Availability** | **🟠 Major** | **⚡ Quick win**
-# - CodeRabbit middle-dot: **<picture>…** · Major · … (from 2026-10-25)
+# CodeRabbit/Devin severity. The authoritative readers live in
+# ``scripts/review_findings.py`` (``cr_severity`` / ``devin_finding``), which a
+# ``src/`` module cannot import — scripts/ is not part of the installed
+# package — so the two small readers below mirror them exactly: a CodeRabbit
+# header is the FIRST non-blank line (marker comment skipped) and must parse
+# as complete italic/bold fields end to end; a lone bold span is a finding
+# TITLE, never a header. Searching the whole body for any ``**…**`` span made
+# a later ``**Example**`` line swallow a ``[P1]`` body and report it
+# ``unlabeled`` (and read only ``Potential issue``, the field before the
+# severity field, on a normal header).
 # - Devin markers: 🔴/🟥=floor (blocker), 🟡/🟨=minor (note), 🔍=analysis (unlabeled)
-_CR_HEADER_RE = re.compile(r"^(?:_([^_\n]{1,64})_|\*\*([^*\n]{1,64})\*\*)", re.MULTILINE)
-_CR_SEVERITY_WORD_RE = re.compile(r"\b(critical|major|minor|trivial|info)\b", re.IGNORECASE)
-_DEVIN_META_RE = re.compile(r"<!--\s*devin-review-comment\s+(\{.*?\})\s*-->")
+_CR_SEVERITIES = frozenset({"critical", "major", "minor", "trivial", "info"})
+_CR_SEVERITY_TO_BUCKET = {
+    "critical": "blocker", "major": "should_fix",
+    "minor": "note", "trivial": "note", "info": "note",
+}
+_CR_FIELD_RE = re.compile(r"^(?:_([^_\n]{1,64})_|\*\*([^*\n]{1,64})\*\*)$")
+_CR_PICTURE_RE = re.compile(r"<picture.*?</picture>|<img[^>]*>")
+_CR_MIDDLE_DOT = "\u00b7"
 _DEVIN_MARKERS: dict[str, str] = {
     "🔴": "blocker",   # severe bug
     "🟥": "blocker",   # critical security
@@ -95,35 +106,114 @@ async def _default_runner(argv: list[str]) -> tuple[int, str, str]:
     return proc.returncode or 0, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
+def _cr_field_chunks(line: str) -> list[str]:
+    """Header fields of *line*, icons removed (``review_findings`` shape)."""
+    line = _CR_PICTURE_RE.sub("", line)
+    if "|" in line:
+        return line.split("|")
+    chunks = line.split(_CR_MIDDLE_DOT)
+    return chunks if len(chunks) >= 3 else [line]
+
+
+def _cr_header_fields(line: str) -> list[str] | None:
+    """Field texts when *line* is entirely complete italic/bold spans, else None.
+
+    A bold field counts only with a separator: CodeRabbit's finding title is a
+    lone bold line, and reading it as a one-field header would make every
+    title an unreadable header.
+    """
+    chunks = _cr_field_chunks(line)
+    fields: list[str] = []
+    for chunk in chunks:
+        m = _CR_FIELD_RE.match(chunk.strip())
+        if m is None or (m.group(2) is not None and len(chunks) < 2):
+            return None
+        fields.append(m.group(1) if m.group(1) is not None else m.group(2))
+    return fields
+
+
+def _cr_header_shaped(line: str) -> bool:
+    """Whether *line* looks like an attempted header (fields + separator)."""
+    chunks = _cr_field_chunks(line)
+    if len(chunks) < 2:
+        return False
+    stripped = _CR_PICTURE_RE.sub("", line)
+    if len(stripped) > 2 and stripped.startswith("_") and stripped.endswith("_"):
+        return True
+    m = _CR_FIELD_RE.match(chunks[0].strip())
+    return stripped.endswith("**") and m is not None and m.group(2) is not None
+
+
+def _cr_severity(body: str) -> tuple[str | None, bool]:
+    """(level, header_seen) from the first non-blank line, per ``cr_severity``.
+
+    ``header_seen`` with no level means a CodeRabbit header this reader could
+    not adjudicate — consumed as ``unlabeled``. No header at all falls
+    through to the P-level/word parsers, so a ``[P1]`` body is never
+    downgraded by a later ``**Example**`` span.
+    """
+    for line in (body or "").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (
+            stripped.startswith("<!-- coderabbit-")
+            and stripped.endswith("-->")
+            and stripped.find("-->", 4) == len(stripped) - 3
+        ):
+            continue  # CodeRabbit's own marker comment ahead of the header
+        fields = _cr_header_fields(stripped)
+        if fields is None:
+            return None, _cr_header_shaped(stripped)
+        hits = [
+            words[-1].casefold()
+            for text in fields
+            if (words := text.split()) and words[-1].casefold() in _CR_SEVERITIES
+        ]
+        if hits and len(set(hits)) == 1:
+            return hits[0], True
+        return None, True
+    return None, False
+
+
+def _devin_bucket(body: str) -> str | None:
+    """Bucket from a Devin comment, or None when the body is not Devin-shaped.
+
+    The severity emoji is the first token AFTER the closing ``-->`` of the
+    metadata tag (whose JSON carries ``id``/``kind``, never a ``marker``
+    key), mirroring ``review_findings.devin_finding``.
+    """
+    text = (body or "").lstrip()
+    prefix = "<!-- devin-review-comment "
+    if not text.startswith(prefix):
+        return None
+    end = text.find("-->", len(prefix))
+    if end < 0:
+        return "unlabeled"
+    try:
+        meta = json.loads(text[len(prefix):end])
+    except Exception:
+        meta = None
+    if not (isinstance(meta, dict) and isinstance(meta.get("id"), str) and meta["id"]):
+        return "unlabeled"  # unreadable metadata is drift, never a guess
+    rest = text[end + 3:].split(None, 1)
+    marker = rest[0] if rest else ""
+    return _DEVIN_MARKERS.get(marker, "unlabeled")
+
+
 def parse_severity(body: str) -> str:
     """Map a review-comment body to a canonical severity bucket."""
-    # 1. CodeRabbit header: italic _word_ or bold **word** at start of line
-    m = _CR_HEADER_RE.search(body or "")
-    if m:
-        field = m.group(1) or m.group(2)
-        if not field:
-            return "unlabeled"
-        words = field.split()
-        if words:
-            level = words[-1].casefold()
-            if level in _CR_SEVERITY_WORD_RE.findall(field.casefold()):
-                # Map the level word to a bucket
-                level_map = {"critical": "blocker", "major": "should_fix",
-                             "minor": "note", "trivial": "note", "info": "note"}
-                if level in level_map:
-                    return level_map[level]
+    # 1. CodeRabbit: only a complete header on the first line is consumed.
+    level, header_seen = _cr_severity(body or "")
+    if level is not None:
+        return _CR_SEVERITY_TO_BUCKET[level]
+    if header_seen:
         return "unlabeled"
 
-    # 2. Devin marker: parse <!-- devin-review-comment {..} --> prefix
-    m = _DEVIN_META_RE.search(body or "")
-    if m:
-        try:
-            meta = json.loads(m.group(1))
-            marker = meta.get("marker", "")
-            return _DEVIN_MARKERS.get(marker, "unlabeled")
-        except Exception:
-            pass
-        return "unlabeled"
+    # 2. Devin marker after its metadata tag.
+    bucket = _devin_bucket(body or "")
+    if bucket is not None:
+        return bucket
 
     # 3. Original P-level and word-level checks
     m = _P_LEVEL_RE.search(body or "")

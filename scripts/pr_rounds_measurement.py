@@ -26,8 +26,19 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import review_budget  # noqa: E402
+import review_findings  # noqa: E402
 
 _GH_TIMEOUT_S = 180
+
+#: ``author_association`` values that count as a maintainer (the push guard's
+#: set: a reply from anyone else must not silence a floor finding).
+_MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 
 def _gh(args: list[str]) -> tuple[int, str, str]:
@@ -93,51 +104,34 @@ def _week_window(w: int, now: datetime) -> tuple[str, str]:
 def parse_severity(body: str) -> str:
     """Map a review-comment body to a canonical severity bucket.
 
-    Handles Codex P1/P2/P3, CodeRabbit italic/bold headers, and Devin markers.
+    CodeRabbit and Devin are read with the shared readers in
+    ``review_findings`` (``cr_severity`` consumes only a complete header on
+    the first line — a later ``**Example**`` span must never swallow a
+    ``[P1]`` body; ``devin_finding`` reads the emoji token after the
+    metadata tag, whose JSON has ``id``/``kind``, never a ``marker`` key).
+    Codex P1/P2/P3 and spelled-out labels fall through when no CodeRabbit
+    header was seen.
     """
-    # 1. CodeRabbit header: italic _word_ or bold **word** at start of line
-    m = re.compile(
-        r"^(?:_([^_\n]{1,64})_|\*\*([^*\n]{1,64})\*\*)", re.MULTILINE
-    ).search(body or "")
-    if m:
-        field = m.group(1) or m.group(2)
-        if not field:
-            return "unlabeled"
-        words = field.split()
-        if words:
-            level = words[-1].casefold()
-            level_map = {
-                "critical": "blocker",
-                "major": "should_fix",
-                "minor": "note",
-                "trivial": "note",
-                "info": "note",
-            }
-            if level in level_map:
-                return level_map[level]
+    level, header_seen = review_findings.cr_severity(body or "")
+    if level is not None:
+        return {
+            "critical": "blocker",
+            "major": "should_fix",
+            "minor": "note",
+            "trivial": "note",
+            "info": "note",
+        }[level]
+    if header_seen:
         return "unlabeled"
 
-    # 2. Devin marker: parse <!-- devin-review-comment {..} --> prefix
-    m = re.compile(r"<!--\s*devin-review-comment\s+(\{.*?\})\s*-->").search(
-        body or ""
-    )
-    if m:
-        try:
-            meta = json.loads(m.group(1))
-            marker = meta.get("marker", "")
-            devin_map = {
-                "🔴": "blocker",
-                "🟥": "blocker",
-                "🟡": "note",
-                "🟨": "note",
-                "🔍": "unlabeled",
-            }
-            return devin_map.get(marker, "unlabeled")
-        except Exception:
-            pass
-        return "unlabeled"
+    # Devin: severity is the first token after the metadata tag.
+    if (body or "").lstrip().startswith(review_findings.DEVIN_META_PREFIX):
+        _, devin_class = review_findings.devin_finding(body or "")
+        return {"floor": "blocker", "minor": "note", "analysis": "unlabeled"}.get(
+            devin_class or "", "unlabeled"
+        )
 
-    # 3. Original P-level and word-level checks
+    # Original P-level and word-level checks
     m = re.compile(r"\bP([123])\b", re.IGNORECASE).search(body or "")
     if m:
         return {"1": "blocker", "2": "should_fix", "3": "note"}[m.group(1)]
@@ -168,6 +162,180 @@ def _parse_concat_json(text: str) -> list[dict]:
         elif isinstance(value, dict):
             items.append(value)
     return items
+
+
+def _parse_dt(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _comment_dt(comment: dict) -> datetime | None:
+    """REST pull-comment time. The API spells it ``created_at``; ``createdAt``
+    is the GraphQL/`gh pr list` spelling and never appears on raw REST rows."""
+    return _parse_dt(comment.get("created_at") or comment.get("createdAt"))
+
+
+def _login_of(row: dict) -> str | None:
+    return (row.get("user") or {}).get("login")
+
+
+def _is_full_sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(ch in "0123456789abcdef" for ch in value.lower())
+    )
+
+
+def _commit_dt(item: dict) -> datetime | None:
+    commit = item.get("commit") or {}
+    for who in ("committer", "author"):
+        dt = _parse_dt((commit.get(who) or {}).get("date"))
+        if dt is not None:
+            return dt
+    return None
+
+
+def _is_floor_finding(author: str | None, body: str) -> bool:
+    """Always-fix floor per reviewer/format (``review_findings.is_blocking``):
+    Codex P1, CodeRabbit Critical/Major, Devin severe — a Codex P2 or
+    CodeRabbit Minor is below the floor, never a floor stop."""
+    return review_findings.is_blocking(author or "", body or "") is True
+
+
+def _evidence_rounds(
+    comments: list[dict],
+    reviews_rest: list[dict],
+    commits_rest: list[dict],
+    head_sha: object,
+) -> int:
+    """Review rounds via the shared evaluator: distinct finding-bearing HEADS.
+
+    REST reviews are projected to the evaluator's record shape, with
+    top-level inline comments attached by ``pull_request_review_id`` (orphan
+    top-level comments group by login + ``commit_id``). Three P2s on one head
+    are one round; a P3-only head is none — counting comments instead would
+    measure comment density. An ``unknown`` verdict raises: the caller
+    records the PR in ``errors`` rather than silently scoring it.
+    """
+    if not _is_full_sha(head_sha):
+        raise RuntimeError(f"no full head SHA for round evaluation: {head_sha!r}")
+    commit_heads: list[object] = []
+    seen: set[str] = set()
+    for item in commits_rest:
+        sha = item.get("sha")
+        if not _is_full_sha(sha) or sha in seen:
+            continue
+        seen.add(sha)
+        entry: dict[str, object] = {"sha": sha}
+        parents = [
+            p.get("sha")
+            for p in (item.get("parents") or [])
+            if isinstance(p, dict) and _is_full_sha(p.get("sha"))
+        ]
+        if parents:
+            entry["parents"] = parents
+        dt = _commit_dt(item)
+        if dt is not None:
+            entry["committed_at"] = dt.isoformat()
+        commit_heads.append(entry)
+    # Heads the evaluator must know: the current head (required) plus any
+    # reviewed head a force-push has since removed from the PR's commits.
+    extra_shas = [head_sha]
+    extra_shas += [r.get("commit_id") for r in reviews_rest]
+    extra_shas += [c.get("commit_id") for c in comments]
+    for sha in extra_shas:
+        if _is_full_sha(sha) and sha not in seen:
+            seen.add(sha)  # type: ignore[arg-type]
+            commit_heads.append(sha)
+
+    review_ids = {r.get("id") for r in reviews_rest if r.get("id") is not None}
+    tops_by_review: dict[object, list[dict]] = {}
+    orphans: dict[tuple[str | None, object], list[dict]] = {}
+    for c in comments:
+        if c.get("in_reply_to_id"):
+            continue  # replies never open a round
+        rid = c.get("pull_request_review_id")
+        if rid is not None and rid in review_ids:
+            tops_by_review.setdefault(rid, []).append(c)
+        else:
+            orphans.setdefault((_login_of(c), c.get("commit_id")), []).append(c)
+
+    evidence: list[dict] = []
+    for rv in reviews_rest:
+        tops = tops_by_review.get(rv.get("id"), [])
+        evidence.append(
+            {
+                "login": _login_of(rv),
+                "commit_id": rv.get("commit_id"),
+                "state": rv.get("state"),
+                "submitted_at": rv.get("submitted_at"),
+                "body": rv.get("body") or "",
+                "top_level": [c.get("body") or "" for c in tops],
+                "top_level_paths": [c.get("path") for c in tops],
+            }
+        )
+    for (login, commit_id), group in orphans.items():
+        stamped = [c for c in group if _comment_dt(c) is not None]
+        earliest = min(stamped, key=lambda c: _comment_dt(c)) if stamped else None
+        evidence.append(
+            {
+                "login": login,
+                "commit_id": commit_id,
+                "state": "COMMENTED",
+                "submitted_at": (earliest or {}).get("created_at")
+                or (earliest or {}).get("createdAt"),
+                "body": "",
+                "top_level": [c.get("body") or "" for c in group],
+                "top_level_paths": [c.get("path") for c in group],
+            }
+        )
+
+    changed_files = sorted(
+        {c.get("path") for c in comments if isinstance(c.get("path"), str) and c.get("path")}
+    )
+    result = review_budget.evaluate_evidence(
+        current_head=head_sha,  # type: ignore[arg-type]
+        commit_heads=commit_heads,
+        reviews=evidence,
+        issue_comments=[],
+        changed_files=changed_files,
+    )
+    if result.get("status") != "ok":
+        raise RuntimeError(
+            f"review-round evaluation unknown: {result.get('error')}"
+        )
+    return int(result["count"])
+
+
+def _coverage(repo: str, merged_since: str, listed: int) -> dict:
+    """Listed-vs-population coverage for the window, via the exact count.
+
+    ``gh pr list --limit`` truncates silently; the ``search/issues``
+    ``total_count`` does not. A short listing is reported, never published
+    as if it were the whole window.
+    """
+    try:
+        total = _count(repo, f"is:merged merged:>={merged_since}")
+    except Exception as exc:  # the count is advisory; say so loudly
+        return {
+            "population_total": None,
+            "prs_listed": listed,
+            "truncated": False,
+            "coverage": None,
+            "error": f"population count failed: {exc}",
+        }
+    return {
+        "population_total": total,
+        "prs_listed": listed,
+        "truncated": total > listed,
+        "coverage": round(listed / total, 4) if total else 1.0,
+        "error": None,
+    }
 
 
 def _measure_one_pr(
@@ -209,81 +377,111 @@ def _measure_one_pr(
     reviews = _parse_concat_json(out)
     review_count = len(reviews)
 
+    # Fetch PR commits (paginated): the head history for the round evaluator
+    # and the pre-merge fix evidence for the last-fix latency.
+    rc, out, err = _gh(
+        ["api", f"repos/{repo}/pulls/{number}/commits", "--paginate"]
+    )
+    if rc != 0:
+        raise RuntimeError(f"commits fetch failed (rc={rc}): {err.strip()}")
+    commits_rest = _parse_concat_json(out)
+
     # Parse findings severity for each comment
     findings = []
     for c in comments:
         body = c.get("body") or ""
+        author = _login_of(c)
         findings.append(
             {
+                "id": c.get("id"),
                 "severity": parse_severity(body),
-                "author": (c.get("user") or {}).get("login"),
+                "author": author,
                 "path": c.get("path"),
                 "excerpt": " ".join(body.split())[:120],
+                "floor": _is_floor_finding(author, body),
             }
         )
 
-    # Count external review rounds: number of finding comments with a
-    # recognised severity (i.e. not "unlabeled"). Each such comment thread
-    # represents a round where the PR head drew reviewer attention.
-    rounds_to_merge = sum(
-        1 for f in findings if f["severity"] != "unlabeled"
+    # External review rounds: distinct finding-bearing heads, evaluated by
+    # the shared round evaluator over review/head evidence — not a count of
+    # finding comments (three P2s on one head are one round; P3 opens none).
+    head_sha = pr.get("headRefOid") or pr.get("headRef_oid")
+    if not head_sha:
+        for item in reversed(commits_rest):
+            if _is_full_sha(item.get("sha")):
+                head_sha = item.get("sha")
+                break
+    rounds_to_merge = _evidence_rounds(comments, reviews, commits_rest, head_sha)
+
+    # Per-stage latencies (REST comments carry ``created_at``)
+    finding_dts = [
+        dt
+        for c, f in zip(comments, findings, strict=True)
+        if f["severity"] != "unlabeled" and (dt := _comment_dt(c)) is not None
+    ]
+    first_review_dt = min(finding_dts) if finding_dts else None
+    first_review_secs = (
+        None if first_review_dt is None
+        else (first_review_dt - created).total_seconds()
     )
 
-    # Per-stage latencies
-    # Find first review with a recognised severity finding
-    first_review_secs = None
-    for c in comments:
-        if not c.get("createdAt"):
-            continue
-        body = c.get("body") or ""
-        if parse_severity(body) != "unlabeled":
-            c_time = datetime.fromisoformat(
-                c["createdAt"].replace("Z", "+00:00")
-            )
-            first_review_secs = (c_time - created).total_seconds()
-            break
-
-    # Find last comment timestamp as proxy for "last fix"
-    last_comment_secs = open_to_merge_secs  # default: merge time
-    last_dt = merged
-    for c in comments:
-        if c.get("createdAt"):
-            c_dt = datetime.fromisoformat(c["createdAt"].replace("Z", "+00:00"))
-            if c_dt > last_dt:
-                last_dt = c_dt
-                last_comment_secs = (c_dt - created).total_seconds()
-
-    # Classify floor stops for this PR
-    # Heuristic rules based on API-available data:
-    # - If any finding has severity blocker or should_fix:
-# - And there are multiple comment authors → maintainer_answered
-# - And there's a refutation signal in comment bodies → refuted
-# - Otherwise → real_defect_fixed
-    comment_authors = {
-        c.get("user", {}).get("login") for c in comments if c.get("user")
-    }
-    floor_findings = [f for f in findings if f["severity"] in ("blocker", "should_fix")]
-
-    if not floor_findings:
-        floor_classification = "unclassified"
-    elif len(comment_authors) > 1:
-        # Maintainer replied to at least one finding → maintainer-answered
-        floor_classification = "maintainer_answered"
-    else:
-        # Check for explicit refutation signals
-        has_refutation = False
+    # Last fix: actual pre-merge fix evidence — the last commit pushed at or
+    # after the first finding review, or the last reply to a finding before
+    # merge. Never an accumulator seeded at merge time (that made every
+    # pre-merge fix invisible and the stage latency identically empty).
+    fix_dts: list[datetime] = []
+    if first_review_dt is not None:
+        for item in commits_rest:
+            dt = _commit_dt(item)
+            if dt is not None and first_review_dt <= dt <= merged:
+                fix_dts.append(dt)
         for c in comments:
-            body = (c.get("body") or "").lower()
-            if any(
-                word in body
-                for word in ["not a defect", "works as intended", "ismissed",
-                              "won't fix", "clipped", "duplicate"]
-            ):
-                has_refutation = True
-        floor_classification = "refuted" if has_refutation else "real_defect_fixed"
+            dt = _comment_dt(c)
+            if c.get("in_reply_to_id") and dt is not None and dt <= merged:
+                fix_dts.append(dt)
+    last_fix_dt = max(fix_dts) if fix_dts else None
+    last_fix_secs = (
+        None if last_fix_dt is None else (last_fix_dt - created).total_seconds()
+    )
+
+    # Classify floor stops for this PR. Floor membership is reviewer-specific
+    # (``is_blocking``): a Codex P2 alone never creates a floor stop. A stop
+    # is maintainer-answered only when a maintainer (``author_association``)
+    # actually REPLIED to a floor finding — other reviewers merely having
+    # commented on the PR is not an answer.
+    floor_comments = [
+        c for c in comments
+        if _is_floor_finding(_login_of(c), c.get("body") or "")
+    ]
+    floor_ids = {c.get("id") for c in floor_comments if c.get("id") is not None}
+    floor_replies = [
+        c for c in comments if c.get("in_reply_to_id") in floor_ids
+    ]
+    maintainer_answered = any(
+        (c.get("author_association") or "").upper() in _MAINTAINER_ASSOCIATIONS
+        for c in floor_replies
+    )
+    refuted = any(
+        word in (c.get("body") or "").lower()
+        for c in floor_replies
+        for word in ["not a defect", "works as intended", "ismissed",
+                     "won't fix", "clipped", "duplicate"]
+    )
+    if not floor_comments:
+        floor_classification = None
+    elif maintainer_answered:
+        floor_classification = "maintainer_answered"
+    elif refuted:
+        floor_classification = "refuted"
+    else:
+        floor_classification = "real_defect_fixed"
 
     open_to_first = None if first_review_secs is None else round(first_review_secs, 1)
-    open_to_last_fix = None if last_comment_secs >= open_to_merge_secs else round(last_comment_secs, 1)
+    open_to_last_fix = (
+        None
+        if last_fix_secs is None or last_fix_secs >= open_to_merge_secs
+        else round(last_fix_secs, 1)
+    )
     open_to_merge = round(open_to_merge_secs, 1)
 
     return {
@@ -298,7 +496,7 @@ def _measure_one_pr(
         },
         "latencies": {
             "open_to_first_review_seconds": first_review_secs,
-            "open_to_last_fix_seconds": last_comment_secs,
+            "open_to_last_fix_seconds": last_fix_secs,
             "open_to_merge_seconds": open_to_merge_secs,
         },
         "open_to_first_display": open_to_first,
@@ -332,7 +530,7 @@ def main() -> None:
             "--state", "merged",
             "--search", f"merged:>={merged_since}",
             "--json",
-            "number,mergedAt,title,createdAt",
+            "number,mergedAt,title,createdAt,headRefOid",
             "--limit", "100",
         ])
         if rc != 0:
@@ -344,12 +542,30 @@ def main() -> None:
             print(f"pr_rounds_measurement: pr list returned invalid JSON: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
 
+        # The listing is capped at --limit; measure its coverage against the
+        # exact population count and say so in the report when it fell short.
+        coverage = _coverage(repo, merged_since, len(prs))
+        errors: list[str] = []
+        if coverage["error"]:
+            errors.append(coverage["error"])
+        if coverage["truncated"]:
+            errors.append(
+                "Listing truncated: measured "
+                f"{coverage['prs_listed']} of {coverage['population_total']} "
+                f"merged PRs in window (coverage {coverage['coverage']}); "
+                "statistics describe the measured sample only."
+            )
+
         if not prs:
             report = {
                 "repo": repo,
                 "window_weeks": args.weeks,
                 "prs_measured": 0,
-                "denominator": 0,
+                "prs_listed": coverage["prs_listed"],
+                "population_total": coverage["population_total"],
+                "truncated": coverage["truncated"],
+                "coverage": coverage["coverage"],
+                "denominator": coverage["population_total"] or 0,
                 "avg_rounds_per_merge": 0.0,
                 "latencies": {
                     "open_to_first_review_seconds": None,
@@ -360,7 +576,7 @@ def main() -> None:
                 "findings_by_severity": {
                     "blocker": 0, "should_fix": 0, "note": 0, "unlabeled": 0,
                 },
-                "errors": ["No merged PRs found in the specified window."],
+                "errors": errors + ["No merged PRs found in the specified window."],
             }
             if args.json:
                 print(json.dumps(report, indent=2))
@@ -377,7 +593,6 @@ def main() -> None:
 
         # Measure each PR
         results = []
-        errors = []
         for pr in prs:
             try:
                 result = _measure_one_pr(repo, pr, now)
@@ -390,7 +605,10 @@ def main() -> None:
                 continue
 
         prs_measured = len(results)
-        denominator = prs_measured  # the measured sample IS the denominator
+        # Denominator is the full window population when the exact count
+        # answered; the measured sample is reported alongside it (and the
+        # truncation error above whenever the listing fell short).
+        denominator = coverage["population_total"] or prs_measured
 
         # Aggregate round statistics
         total_rounds = sum(r["rounds_to_merge"] for r in results)
@@ -414,7 +632,9 @@ def main() -> None:
         ]
 
         floor_distribution = Counter(
-            r["floor_stop_classification"] for r in results
+            r["floor_stop_classification"]
+            for r in results
+            if r["floor_stop_classification"] is not None
         )
 
         findings_by_severity = {
@@ -426,6 +646,10 @@ def main() -> None:
             "repo": repo,
             "window_weeks": args.weeks,
             "prs_measured": prs_measured,
+            "prs_listed": coverage["prs_listed"],
+            "population_total": coverage["population_total"],
+            "truncated": coverage["truncated"],
+            "coverage": coverage["coverage"],
             "denominator": denominator,
             "total_rounds": total_rounds,
             "avg_rounds_per_merge": round(avg_rounds, 2),
@@ -463,8 +687,13 @@ def main() -> None:
                 "",
                 f"window: {report['window_weeks']} weeks complete (back from now)",
                 f"PRs measured: {report['prs_measured']}",
-                f"denominator (measured sample): {report['denominator']}",
-                f"avg review rounds to merge: {report['avg_rounds_per_merge']}",
+                f"denominator (window population): {report['denominator']}",
+                f"population: {report['population_total']}, "
+                f"listed: {report['prs_listed']}, "
+                f"coverage: {report['coverage']}, "
+                f"truncated: {report['truncated']}",
+                f"avg review rounds to merge (measured sample): "
+                f"{report['avg_rounds_per_merge']}",
                 "",
                 "latencies (seconds):",
             ]
@@ -495,7 +724,7 @@ def main() -> None:
             for cls, count in report["floor_stop_distribution"].items():
                 lines.append(f"  {cls}: {count}")
             lines += [
-                f"  total PRs: {prs_measured}",
+                f"  PRs with a floor stop: {sum(floor_distribution.values())}",
                 "",
                 f"findings by severity (across {prs_measured} PRs):",
             ]
@@ -506,6 +735,9 @@ def main() -> None:
                 "(note: findings with severity 'unlabeled' are not at the always-fix floor — "
                 "Codex P3, CodeRabbit trivial/info, Devin 🔍 analysis)",
             ]
+            if errors:
+                lines += ["", "errors:"]
+                lines += [f"  - {msg}" for msg in errors]
             print("\n".join(lines))
 
     except Exception as exc:
