@@ -144,13 +144,20 @@ def test_a_reader_that_cannot_import_is_silent_while_the_lever_is_not_live(monke
 def test_a_lever_that_cannot_import_reads_as_off(monkeypatch, capsys):
     import importlib.util
 
+    import genesis.learning
+
     monkeypatch.delenv("GENESIS_CC_SESSION", raising=False)
     monkeypatch.setitem(sys.modules, "genesis.learning.learned_rules_config", None)
+    # An earlier test may have imported the module, which caches it as an attribute
+    # of the package; `from genesis.learning import ...` would then never fail.
+    monkeypatch.delattr(genesis.learning, "learned_rules_config", raising=False)
     spec = importlib.util.spec_from_file_location("learned_rules_context_under_test", _SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.main()  # must not raise
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "learned_rules_config" in captured.err  # the import really failed
 
 
 def test_a_reader_that_cannot_import_says_so_when_live(monkeypatch, capsys):
