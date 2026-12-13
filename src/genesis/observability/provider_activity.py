@@ -252,8 +252,14 @@ class ProviderActivityTracker:
 
         ram_records: dict[str, list[CallRecord]] = {}
         for provider in list(self._calls):
-            self._evict(provider)
-            ram_records[provider] = list(self._calls.get(provider, deque()))
+            # Evict against the SAME window the DB query below uses, so a
+            # db_window_hours override also bounds the RAM records, and
+            # drop providers with no in-window records: a list-for-all
+            # answer must not gain zero-call providers.
+            self._evict(provider, window_seconds)
+            recs = list(self._calls.get(provider, deque()))
+            if recs:
+                ram_records[provider] = recs
 
         if not self._db:
             return ram_rows(ram_records)
@@ -341,9 +347,10 @@ class ProviderActivityTracker:
             "cache_hit_rate": round(cache_hits / total, 4) if total else 0.0,
         }
 
-    def _evict(self, provider: str) -> None:
-        """Remove entries older than window_seconds."""
-        cutoff = time.monotonic() - self._window
+    def _evict(self, provider: str, window_seconds: int | float | None = None) -> None:
+        """Remove entries older than the window (default: the tracker's)."""
+        window = self._window if window_seconds is None else window_seconds
+        cutoff = time.monotonic() - window
         q = self._calls.get(provider)
         if q is None:
             return

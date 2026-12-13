@@ -206,3 +206,31 @@ def test_all_cache_hits_zero_latency():
     assert s["avg_latency_ms"] == 0.0
     assert s["p95_latency_ms"] == 0.0
     assert s["cache_hit_rate"] == 1.0
+
+
+async def test_db_fallback_drops_providers_outside_the_window():
+    """A provider whose records all left the window must not surface as a
+    zero-call row in the merged list."""
+    tracker = ProviderActivityTracker(window_seconds=10)
+    tracker.record("gone", latency_ms=5, success=True)
+    with patch("genesis.observability.provider_activity.time") as mock_time:
+        base = time.monotonic()
+        mock_time.monotonic.return_value = base + 20
+        rows = await tracker.summary_with_db_fallback()
+    assert rows == []
+
+
+async def test_db_window_hours_override_bounds_ram_records_too():
+    """A db_window_hours override is the one window for RAM and DB, so a
+    RAM record older than the tracker's window but inside the override
+    still counts."""
+    tracker = ProviderActivityTracker(window_seconds=10)
+    tracker.record("x", latency_ms=5, success=True)
+    with patch("genesis.observability.provider_activity.time") as mock_time:
+        base = time.monotonic()
+        mock_time.monotonic.return_value = base + 20
+        rows = await tracker.summary_with_db_fallback(db_window_hours=1)
+    (row,) = rows
+    assert row["provider"] == "x"
+    assert row["calls"] == 1
+    assert row["window_hours"] == 1
