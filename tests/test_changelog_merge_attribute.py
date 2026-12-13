@@ -123,6 +123,23 @@ def _hermetic_env() -> dict[str, str]:
 
 
 def _git(*args: str, cwd: Path, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    if "-z" in args:
+        raw_stdin = None if stdin is None else stdin.encode("utf-8", errors="surrogateescape")
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=False,
+            check=False,
+            input=raw_stdin,
+            env=_hermetic_env(),
+        )
+        return subprocess.CompletedProcess(
+            args=proc.args,
+            returncode=proc.returncode,
+            stdout=proc.stdout.decode("utf-8", errors="surrogateescape"),
+            stderr=proc.stderr.decode("utf-8", errors="surrogateescape"),
+        )
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -495,3 +512,19 @@ def test_union_does_not_reach_paths_that_do_not_exist_yet(path: str) -> None:
         f"{path} inherited merge=union; union resolves silently and must apply "
         "only to the repo-root CHANGELOG.md"
     )
+
+
+def test_non_utf8_crlf_index_path_roundtrips_check_attr(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, attributes="real")
+    (repo / ".gitattributes").write_text("*.txt merge=union\n", encoding="utf-8")
+    blob = _git_ok("rev-parse", "HEAD:CHANGELOG.md", cwd=repo).stdout.strip()
+    path = b"probe-\xff\r\n.txt".decode("utf-8", "surrogateescape")
+    entry = f"100644 blob {blob}\t{path}\0"
+    _git_ok("update-index", "-z", "--index-info", cwd=repo, stdin=entry)
+    listed = _git_ok("ls-files", "-z", cwd=repo).stdout
+    assert path in listed.split("\0")
+    proc = _git_ok("check-attr", "--stdin", "-z", "merge", cwd=repo, stdin=listed)
+    fields = proc.stdout.split("\0")
+    triplets = [tuple(fields[i : i + 3]) for i in range(0, len(fields) - 2, 3)]
+    assert fields[-1] == ""
+    assert (path, "merge", "union") in triplets

@@ -335,6 +335,20 @@ Easy-to-forget mechanisms:
   long prompts the top results shift (median 29% overlap with the unbounded
   ranking, measured 2026-10-08). The tag co-occurrence index also skips the
   `session_note` tag (on ~59% of rows), which otherwise widened every expansion.
+- **Session observer** (`memory/session_observer.py`, fed by the PostToolUse hook
+  `scripts/hooks/session_observer_hook.py`, one file per session under
+  `~/.genesis/sessions/<id>/`): each awareness tick sends sessions' observations,
+  oldest session first and never mixing sessions in one model call, in batches of
+  15 up to 50 per run within a 240 s budget (call site `21_session_observer`). A
+  batch counts as sent only when its model call succeeded and its reply is the
+  asked-for JSON (`{"notes": []}` is a valid empty answer); a session whose batch
+  failed goes after the others on later runs, so it cannot starve them, and a run
+  stops after two failed sessions (provider down). Every unsent line goes
+  to the session's `tool_observations.backlog.jsonl` (only the observer writes it,
+  so the hook's 500 KB gate on its own file never counts it), and lines a hook
+  appended after the snapshot are re-read under the hook's flock. Notes are
+  stored with their `source_session_id`, `assertion_provenance=self_inference` and
+  class `fact`, tagged `session_note`; every run logs read/sent/kept counts.
 - `procedure_recall` deliberately uses Jaccard tag-overlap
   (`learning/procedural/matcher.py find_relevant`), not hybrid retrieval.
 - External-world recall results are provenance-wrapped (`wrap_external_recall`)
@@ -2242,7 +2256,12 @@ the shared banner is not an assertion about all concurrent sessions.
   contexts and retries to relationship epochs, and admits at most two
   outstanding peer turns globally and per peer, without a daily submission
   quota. Same-owner turns use Genesis identity/cognition, available memory
-  enrichment and observe/interact tools. Cross-owner turns require an additional
+  enrichment and observe/interact tools, minus the owner-authority control tools
+  every managed (peer-turn) session is denied in `cc/direct_session.py`
+  (`_NO_PEER_TURN_CONTROL`: campaign, task, experiment and evolution runs, goal,
+  focus, reflex, cognitive-rollback, verification-close, zero-drop and
+  document-delete), and minus `ego_decision` unless the peer holds owner_relay
+  (#5502). Cross-owner turns require an additional
   explicit conversation_shared grant, use only public identity and mode-bound
   shared history, and select contained tools-free native execution before private
   builders. Saved receipt trust/epoch prevents reclassification from exposing old
@@ -2499,6 +2518,11 @@ the shared banner is not an assertion about all concurrent sessions.
   proof to admission and exact-pointer retirement, retaining sticky invalidation
   and independent provider holds. Newly measured owned OOMs use the existing
   durable evidence path; preparation OOM remains visible after admission refusal.
+  A Codebase memory-headroom refusal is checked after scope registration, so it
+  settles as a preparation refusal (pending, uncharged, no provider hold) and the
+  runner logs its MiB numbers; a refused claim logs a line each tick, and a request
+  whose attempts keep ending pending for 2 h (from its first unresolved attempt)
+  queues a health alert.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible
@@ -2940,7 +2964,12 @@ verified: 6b33f10fa 2026-12-05
   resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
   (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  SOUL+VOICE, then the owner's STEERING and (in `live`) the learned global
+  rules, through it, not via the loader; that block reaches direct sessions
+  that pass no prompt of their own and the eval bench (which leaves out the
+  learned rules). Deep/Strategic reflection and perception read STEERING
+  separately; the other background builders (task-executor steps, inbox,
+  mail, sentinel, campaigns, research) carry none (#5524). `STEERING.local.md` is the
   owner's own layer (dashboard editor); the triage pipeline no longer appends
   captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
@@ -3931,7 +3960,15 @@ verified: 41c7343b3 2026-11-15
 - **Open-PR resurfacing** (LIVE): a SessionStart surface lists open PRs left
   idle past a threshold, so a ready-but-forgotten PR is re-raised instead of
   rotting. Sibling of the PR-watch surface above (external PR *changes*); this
-  one is age-based and passive. `session_awareness/repo_pulse*.py`.
+  one is age-based and passive. `session_awareness/repo_pulse*.py`. A PR the
+  repository's inactive-PR workflow (`.github/workflows/stale-prs.yml`) has
+  labelled `stale` is fetched by a second listing (GraphQL, with the time the
+  workflow's `github-actions` actor applied the label). While nothing has touched
+  the PR since that marking it is aged as at least 30 days plus the time since
+  (rendered `≥Nd`), because the marking itself moves `updatedAt`; any later
+  update ages it by `updatedAt` as usual, label or not. The label name and the
+  30 days are `repo_pulse.STALE_PR_LABEL` / `STALE_PR_MARK_DAYS`, held equal to
+  the workflow's by `tests/test_scripts/test_stale_pr_workflow.py`.
 - **PR queue worklist** (#4519; merged, live verification pending): a
   read-only hourly sweep
   (`scripts/pr_queue_sweep.py`,
@@ -4750,7 +4787,17 @@ verified: 242ea4a32 2026-11-30
   oldest that do not fit left out of the file with a count notice. The store
   refuses rule text that looks like file structure or a `[x; y; z]` entry.
   `learned_text(scope)` (`identity/learned_read.py`, no database imports)
-  returns the file only in `live`; nothing calls it yet.
+  returns the file only in `live`, and only a file the renderer could have
+  written (its header first, within the 3,000-unit budget), and never raises.
+  Every `SystemPromptAssembler` user (Genesis chat over channels, the
+  terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
+  (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
+  the global rules right after STEERING. Chat gets them in new conversations
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). Direct
+  sessions without a prompt of their own read it through
+  `cc/session_config._load_identity_block`; the session-start hook does not
+  read them yet. Do not switch the lever to `live` before consolidation and
+  the undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus

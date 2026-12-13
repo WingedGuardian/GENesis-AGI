@@ -12,9 +12,10 @@ charter/ledger are unchanged since its stored verdict is not judged again. A
 marked session gets one appended ``custom-title`` line, written only in ``live``
 mode, only after liveness, size, last entry and the charter/ledger hash are
 checked again, and through the strip hook's
-own ``title_line`` so the hook recognises it. The file's mtime is left as the
-append sets it: the picker orders by the last timestamped entry, and a title
-line has none (measured). The same pass re-applies the strip hook's rule to
+own ``title_line`` so the hook recognises it. Each write puts the file's prior
+mtime back: the picker orders by the last timestamped entry, but it picks which
+transcripts to load by mtime, so a bumped mtime crowds recent sessions off its
+first page (measured, #5591). The same pass re-applies the strip hook's rule to
 marked sessions that are no longer live, as a backstop for a missed SessionEnd.
 """
 
@@ -28,6 +29,7 @@ import logging
 import mmap
 import os
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -288,6 +290,47 @@ def append_line(path: Path, line: str) -> None:
         os.close(descriptor)
 
 
+_MAX_TITLE_LINE = 64 * 1024  # a title line is a few hundred bytes; more means another writer
+
+
+def _is_one_title_line(added: bytes) -> bool:
+    if len(added) > _MAX_TITLE_LINE or not added.endswith(b"\n") or added.count(b"\n") != 1:
+        return False
+    try:
+        entry = json.loads(added)
+    except ValueError:
+        return False
+    return isinstance(entry, dict) and entry.get("type") == "custom-title"
+
+
+def keeping_times(path: Path, write: Callable[..., Any], *args: Any) -> Any:
+    """Run ``write(*args)`` (an append), then put back the file's access and modify times.
+
+    The /resume picker chooses which transcripts make its first page by mtime, so a
+    title append that bumps it pushes recently active sessions off that page (#5591).
+    The times go back only when everything added since the stat is one custom-title
+    line: a write that added nothing, or Claude Code writing alongside us, leaves the
+    mtime as it is, and an append that lands during the restore sets it to now.
+    The restore is best effort and never fails the write.
+    Cost: the backup re-encrypts a transcript only when its mtime moves, so a title
+    added this way reaches the backup with the session's next real activity."""
+    before = path.stat()
+    result = write(*args)
+    if result is False:  # strip wrote nothing; any title added since is someone else's
+        return result
+    try:
+        with path.open("rb") as handle:
+            handle.seek(before.st_size)
+            added = handle.read(_MAX_TITLE_LINE + 1)
+        if _is_one_title_line(added):
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if path.stat().st_size != before.st_size + len(added):
+                os.utime(path)  # a writer appended after the read; its activity is now
+    except OSError:
+        logger.warning("resume marker: could not restore the mtime of %s", path.name, exc_info=True)
+    return result
+
+
 async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now: datetime) -> str:
     """Append the ✓ title if nothing changed since judging. Returns what happened."""
     if await is_live(db, session_id, now=now):
@@ -309,7 +352,8 @@ async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now:
         return "not_mark"
     if row.get("context_hash") != context_hash(await session_context(db, session_id)):
         return "context_changed"  # the charter or ledger moved since judging; the next run re-judges it
-    append_line(path, strip_hook().title_line(MARK + facts.title, session_id))
+    line = strip_hook().title_line(MARK + facts.title, session_id)
+    keeping_times(path, append_line, path, line)
     await resume_marks.mark(db, session_id)
     return "marked"
 
@@ -460,7 +504,9 @@ async def run_sweep(
             summary["writes"]["would_check_strip"] += 1
             continue
         try:
-            if not await is_live(db, sid, now=now) and strip_hook().strip(path, sid):
+            if not await is_live(db, sid, now=now) and keeping_times(
+                path, strip_hook().strip, path, sid
+            ):
                 summary["stripped"] += 1
                 await resume_marks.record_stripped(db, sid)
         except Exception:
