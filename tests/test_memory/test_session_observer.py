@@ -645,7 +645,7 @@ async def test_a_session_whose_batch_keeps_failing_does_not_block_others(
     ok = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
     down = MagicMock(success=False, error="poison batch", content="")
 
-    async def route_call(*, call_site_id, messages):
+    async def route_call(*, call_site_id, messages, **kwargs):
         return down if "/f0.py" in messages[0]["content"] else ok
 
     router = AsyncMock()
@@ -669,7 +669,7 @@ async def test_a_cancel_keeps_progress_already_made(sessions_root, monkeypatch):
     calls = 0
     ok = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
 
-    async def route_call(*, call_site_id, messages):
+    async def route_call(*, call_site_id, messages, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -798,7 +798,7 @@ async def test_a_malformed_reply_keeps_the_batch_and_the_run_goes_on(sessions_ro
     malformed = MagicMock(success=True, error=None, content=json.dumps({"notes": None}))
     fine = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
 
-    async def route_call(*, call_site_id, messages):
+    async def route_call(*, call_site_id, messages, **kwargs):
         return malformed if "/f0.py" in messages[0]["content"] else fine
 
     router = AsyncMock()
@@ -976,7 +976,7 @@ async def test_two_failing_sessions_do_not_starve_a_healthy_one(sessions_root, m
     malformed = MagicMock(success=True, error=None, content=json.dumps({"notes": None}))
     fine = MagicMock(success=True, error=None, content=json.dumps({"notes": []}))
 
-    async def route_call(*, call_site_id, messages):
+    async def route_call(*, call_site_id, messages, **kwargs):
         return fine if "/f100.py" in messages[0]["content"] else malformed
 
     router = AsyncMock()
@@ -1190,3 +1190,140 @@ async def test_a_batch_failing_twelve_runs_is_alerted_and_retried_every_twelfth(
     # count 24: retried again
     await process_pending_observations(store=AsyncMock(), router=router)
     assert router.route_call.await_count == calls + 2
+
+
+# ── PR #5638 review: a cut-off call must still advance the chain ──
+
+
+def _shipped_observer_profile():
+    """The retry profile the shipped config wires to 21_session_observer."""
+    from genesis.routing.config import load_config
+
+    path = Path(__file__).resolve().parents[2] / "config" / "model_routing.yaml"
+    cfg = load_config(path, check_api_keys=False)
+    site = cfg.call_sites["21_session_observer"]
+    return site, cfg.retry_profiles[site.retry_profile]
+
+
+def test_the_observer_profile_fits_inside_the_run_budget():
+    """The sizing the fallback guarantee rests on, locked against the shipped
+    config: no same-provider retries, and even a provider admitted just
+    inside the router's between-attempts gate finishes its per-attempt
+    timeout before the run budget would cancel route_call — which is what
+    used to lose the breaker failure and strand the chain."""
+    import genesis.memory.session_observer as mod
+
+    site, profile = _shipped_observer_profile()
+
+    assert profile.max_retries == 0
+    assert profile.max_total_s is not None
+    assert len(site.chain) * mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
+    assert profile.max_total_s + mod._PER_ATTEMPT_TIMEOUT_SECONDS <= mod.MAX_PROCESSING_TIME_S
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_call_still_advances_the_chain_to_a_fallback(
+    sessions_root, monkeypatch
+):
+    """A slow first provider is cut off per-attempt, the router records its
+    breaker failure, and the same run reaches the healthy fallback.
+
+    Scaled timings through the REAL Router (not a mock of it): the shipped
+    observer profile, a per-attempt timeout scaled to 50ms, and a delegate
+    that honours ``timeout`` the way LiteLLMDelegate does (a bounded wait
+    around the call, a 408 on expiry). Without the per-attempt timeout and
+    with ``background``'s five attempts, the run budget cancelled the
+    retries mid-call: no breaker failure, no fallback, and the next run
+    restarted at the same provider.
+    """
+    import asyncio as _asyncio
+
+    import genesis.memory.session_observer as mod
+    from genesis.routing.circuit_breaker import CircuitBreakerRegistry
+    from genesis.routing.degradation import DegradationTracker
+    from genesis.routing.router import Router
+    from genesis.routing.types import (
+        BudgetStatus,
+        CallResult,
+        CallSiteConfig,
+        ProviderConfig,
+        RoutingConfig,
+    )
+
+    site_cfg, profile = _shipped_observer_profile()
+    providers = {
+        name: ProviderConfig(
+            name=name, provider_type="test", model_id="m",
+            is_free=True, rpm_limit=None, open_duration_s=120,
+        )
+        for name in ("slow", "healthy")
+    }
+    config = RoutingConfig(
+        providers=providers,
+        call_sites={
+            "21_session_observer": CallSiteConfig(
+                id="21_session_observer", chain=["slow", "healthy"],
+                retry_profile=site_cfg.retry_profile,
+            )
+        },
+        retry_profiles={site_cfg.retry_profile: profile},
+    )
+    breakers = CircuitBreakerRegistry(providers, persist=False, restore_state=False)
+
+    class _Delegate:
+        """The slow provider hangs past any timeout; the healthy one answers."""
+
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def call(self, provider, model_id, messages, **kwargs):
+            self.calls.append(provider)
+            if provider == "slow":
+                timeout = kwargs.get("timeout")
+                try:
+                    await _asyncio.wait_for(_asyncio.sleep(30), timeout=timeout)
+                except TimeoutError:
+                    return CallResult(
+                        success=False, status_code=408,
+                        error=f"litellm call exceeded hard timeout of {timeout}s",
+                    )
+                return CallResult(success=False, status_code=503, error="down")
+            return CallResult(
+                success=True, cost_usd=0.0,
+                content=json.dumps({"notes": [{
+                    "title": "via fallback", "type": "discovery",
+                    "narrative": "n", "files": [], "concepts": [],
+                }]}),
+            )
+
+    class _CostTracker:
+        db = None
+
+        async def check_budget(self):
+            return BudgetStatus.UNDER_LIMIT
+
+        async def record(self, *args, **kwargs):
+            pass
+
+    delegate = _Delegate()
+    router = Router(
+        config=config, breakers=breakers, cost_tracker=_CostTracker(),
+        degradation=DegradationTracker(), delegate=delegate,
+    )
+
+    f = _session_file(sessions_root, "sid-a", 3)
+    monkeypatch.setattr(mod, "_find_observation_files", lambda: [f])
+    monkeypatch.setattr(mod, "MAX_PROCESSING_TIME_S", 2.0)  # scaled run budget
+    monkeypatch.setattr(mod, "_PER_ATTEMPT_TIMEOUT_SECONDS", 0.05)
+
+    result = await process_pending_observations(store=AsyncMock(), router=router)
+
+    # One cut-off attempt at the slow provider, then the fallback served —
+    # in the same run, inside the (scaled) run budget.
+    assert delegate.calls == ["slow", "healthy"]
+    # The router recorded the slow provider's failure on its way past it:
+    # the breaker advances, so later runs stop restarting there blindly.
+    assert breakers.get("slow").consecutive_failures == 1
+    assert result.observations_sent == 3
+    assert result.notes_stored == 1
+    assert result.errors == 0

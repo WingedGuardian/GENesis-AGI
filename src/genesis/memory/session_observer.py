@@ -42,6 +42,18 @@ logger = logging.getLogger(__name__)
 MAX_OBS_PER_TICK = 50  # Observations sent per run (owner, 2026-12-09)
 MAX_OBS_PER_LLM_CALL = 15  # Observations to batch per LLM call
 MAX_PROCESSING_TIME_S = 240.0  # Budget per run (under the 5-minute tick)
+# Per-attempt timeout for one provider try of an observer call, passed to
+# route_call, where the delegate applies it as its hard timeout (the desk
+# lane passes one the same way). Sized with the `session_observer` retry
+# profile in model_routing.yaml (max_retries: 0, max_total_s: 150): the
+# 5-provider chain at one 30s attempt each is 150s, inside the 240s run
+# budget, so a cut-off provider returns as a timeout failure — the router
+# records its breaker failure and advances to the next provider — instead
+# of the run budget's outer timeout cancelling route_call mid-retry, which
+# records nothing and restarts at the same provider on the next run. The
+# outer timeout in _send_batch still bounds the whole call by what is left
+# of the run.
+_PER_ATTEMPT_TIMEOUT_SECONDS = 30.0
 # Files older than this are cleaned up (stale sessions)
 STALE_FILE_AGE_S = 7 * 24 * 3600  # 7 days
 BACKLOG_WARN_LINES = 300  # kept lines in one session file worth a warning
@@ -622,7 +634,11 @@ async def _send_batch(
     """One model call over one session's observations; store its notes.
 
     ``timeout_s`` bounds the call by the run's remaining budget, so one slow
-    call cannot outlive the run and make the next dispatch skip.
+    call cannot outlive the run and make the next dispatch skip. Inside it,
+    each provider attempt is cut off after ``_PER_ATTEMPT_TIMEOUT_SECONDS``
+    by the delegate itself, so the router still records that provider's
+    breaker failure and advances the chain to a fallback within the run
+    (see the constant and the ``session_observer`` retry profile).
     False when the call did not succeed, ran out of time, or its reply was not
     the asked-for JSON, so the caller keeps the batch.
     A note that fails to store is counted and skipped: the call itself
@@ -637,6 +653,7 @@ async def _send_batch(
             response = await router.route_call(
                 call_site_id="21_session_observer",
                 messages=[{"role": "user", "content": prompt}],
+                timeout=_PER_ATTEMPT_TIMEOUT_SECONDS,
             )
     except TimeoutError:
         # Cut off by the run's budget, not by the provider: keep the batch.
