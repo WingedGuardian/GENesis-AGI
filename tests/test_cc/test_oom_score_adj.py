@@ -10,9 +10,10 @@ child this test spawns and reaps itself. No live service is touched.
 
 The floor is not exposed in ``/proc`` and is not the child's starting value
 in general (a process that was raised unprivileged starts above its floor),
-so it is discovered by a bounded binary search over the owned child:
-writes at or above the floor succeed, writes below it are refused and
-leave the value unchanged, which makes the predicate monotonic.
+so it is discovered by a bounded binary search over the owned child using
+raw ``/proc`` writes, never the helper under test: writes at or above the
+floor succeed, writes below it are refused and leave the value unchanged,
+which makes the predicate monotonic.
 """
 
 from __future__ import annotations
@@ -40,6 +41,32 @@ _OOM_MAX = 1000
 
 def _read_adj(pid: int) -> int:
     return int(Path(f"/proc/{pid}/oom_score_adj").read_text())
+
+
+def _try_write_adj(pid: int, score: int) -> bool:
+    """Write oom_score_adj directly, bypassing the helper, and report success."""
+    try:
+        Path(f"/proc/{pid}/oom_score_adj").write_text(str(score))
+    except OSError:
+        return False
+    return _read_adj(pid) == score
+
+
+def _discover_floor(pid: int, writable_hi: int) -> int:
+    """Lowest oom_score_adj a raw unprivileged write can reach.
+
+    ``hi`` is always a value a write has reached; ``lo`` converges up to it.
+    The predicate is monotonic: writes at or above the inherited floor
+    succeed, writes below it are refused and leave the value unchanged.
+    """
+    lo, hi = _OOM_MIN, writable_hi
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _try_write_adj(pid, mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
 
 
 def _cap_eff(pid: int) -> int | None:
@@ -84,18 +111,16 @@ def test_set_oom_score_adj_raise_decrease_and_below_floor_refusal(monkeypatch):
         raised = min(_OOM_MAX, max(500, started + 1))
         assert write_and_read(raised) == raised
 
-        # Discover the inherited floor: lowest value a write can reach.
-        # ``hi`` is always writable (just written); ``lo`` converges up to it.
-        lo, hi = _OOM_MIN, raised
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if mid == _read_adj(child.pid) or write_and_read(mid) == mid:
-                hi = mid
-            else:
-                lo = mid + 1
-        floor = lo
+        # Discover the inherited floor through RAW writes, never the helper
+        # under test: a floor discovered through the helper collapses onto the
+        # raised value when the helper refuses every decrease, turning the
+        # decrease legs below into same-value writes that pass without
+        # exercising a decrease at all.
+        floor = _discover_floor(child.pid, raised)
+        assert floor < raised, "no decrease below the raise is available to exercise"
 
-        # Allowed-decrease leg: from the raised value back down to the floor.
+        # Allowed-decrease leg: from the raised value back down to the floor,
+        # through the helper, so a helper that refuses decreases fails here.
         assert write_and_read(raised) == raised
         assert write_and_read(floor) == floor
 
