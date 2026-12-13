@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "scripts" / "hooks") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts" / "hooks"))
 from holdout_fence import _is_transcript_tree_grep  # noqa: E402
+
 HOOK = ROOT / "scripts" / "hooks" / "holdout_fence.py"
 STEP_LINE = "from genesis.autonomy.approval_gate import AutonomousCliApprovalGate"
 EXPECT_LINE = "the exact expected output line that is well over forty characters"
@@ -761,14 +762,39 @@ def _wired(event: str) -> str:
     )
 
 
-@pytest.mark.parametrize("event", ["pre", "post"])
+@pytest.mark.parametrize("event", ["post"])
 def test_the_wired_command_starts_nothing_without_a_holdout(tmp_path, event):
-    """The shell check exits before the launcher: here the launcher does not even exist."""
+    """``post`` is holdout-only, so its shell check exits before the launcher.
+
+    Here the launcher does not even exist. ``pre`` is deliberately not gated
+    this way: its transcript-tree grep check (issue #4904) runs whether or
+    not this install has a holdout, so the wired ``pre`` command reaches the
+    launcher without one (see the test below).
+    """
     env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
     proc = subprocess.run(
         ["sh", "-c", _wired(event)], input="{}", env=env, capture_output=True, text=True, timeout=30
     )
     assert proc.returncode == 0 and proc.stdout == "" and proc.stderr == ""
+
+
+def test_the_wired_pre_command_reaches_the_launcher_without_a_holdout(tmp_path):
+    """The wired ``pre`` command is not holdout-gated (issue #4904).
+
+    With no holdout directory it still tries to start the launcher — here a
+    nonexistent checkout, so the shell reports it missing — exactly as it
+    does with a holdout. Only ``post`` exits in the shell first.
+    """
+    env = {**_env(tmp_path), "CLAUDE_PROJECT_DIR": str(tmp_path / "no-such-checkout")}
+    proc = subprocess.run(
+        ["sh", "-c", _wired("pre")],
+        input="{}",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0  # it tried to start the (missing) launcher
 
 
 @pytest.mark.parametrize("event", ["pre", "post"])
