@@ -275,6 +275,43 @@ def test_timer_ingests_after_default_projects_appears(timer_store, capsys):
     }
 
 
+def test_ingest_stdout_stays_json_when_the_sweep_removes_folders(tmp_path, monkeypatch, capsys):
+    """The sweep's housekeeping line goes to stderr; stdout is the JSON summary."""
+    import argparse
+
+    from genesis.transcript_analytics import derive, spill, store
+
+    monkeypatch.setattr(spill, "sweep", lambda: 3)
+    monkeypatch.setattr(store, "ingest", lambda *a, **kw: {"failed": 0})
+    monkeypatch.setattr(derive, "is_current", lambda *a: True)
+    args = argparse.Namespace(
+        timer=False, projects=tmp_path, data=tmp_path, since=None, no_derive=False
+    )
+    cli.cmd_ingest(args)
+    out, err = capsys.readouterr()
+    assert json.loads(out)["failed"] == 0
+    assert "removed 3 orphaned spill folder(s)" in err
+
+
+def test_a_failing_sweep_never_blocks_the_ingest(tmp_path, monkeypatch, capsys):
+    import argparse
+
+    from genesis.transcript_analytics import spill, store
+
+    def broken():
+        raise ValueError("spill namespace is not a private, owned directory")
+
+    monkeypatch.setattr(spill, "sweep", broken)
+    monkeypatch.setattr(store, "ingest", lambda *a, **kw: {"failed": 0})
+    args = argparse.Namespace(
+        timer=False, projects=tmp_path, data=tmp_path, since=None, no_derive=True
+    )
+    assert cli.cmd_ingest(args) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["failed"] == 0
+    assert "spill sweep skipped" in err
+
+
 def test_ingest_root_adoption_is_explicit(tmp_path, monkeypatch, capsys):
     import argparse
 
