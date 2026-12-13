@@ -839,6 +839,27 @@ def dirty_state_key(entries: list[tuple[str, str]], newest: datetime | None) -> 
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _tracked_state_key(entries: list[tuple[str, str]]) -> str:
+    """Digest of the TRACKED subset of *entries* — the equivalent evidence.
+
+    A complete scan and a tracked-only fallback scan of the same unchanged
+    worktree disagree on the full ``dirty_state_key`` (the fallback never
+    enumerated untracked files), but they agree on this: the tracked
+    ``(xy, path)`` pairs are exactly what both scans observed. Persisting it
+    beside the finding lets the store compare equivalent evidence when an
+    acknowledgement would otherwise expire on a completeness flip alone
+    (Codex P1, PR #5625).
+
+    ``newest`` is deliberately absent: a complete scan's newest mtime may
+    belong to an untracked file, so folding it in would make the two scans'
+    tracked digests differ on an unchanged tree. A pure touch of an already
+    tracked file is therefore invisible to THIS key; the full key still
+    catches it whenever both sides scanned completely.
+    """
+    payload = "\n".join(sorted(f"{xy}\t{path}" for xy, path in entries if xy != "??"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 # An identity is returned VERBATIM (it is the ack key), so the refusal here has
 # to cover everything the display sanitiser would otherwise have removed —
 # control characters AND the invisible/reordering ones. A key cannot be cleaned
@@ -986,6 +1007,9 @@ def classify_worktrees(observations: list[dict], *, now: datetime, min_age_hours
             "untracked_files": untracked,
             "newest_change_at": newest.isoformat() if newest else None,
             "detached": bool(obs.get("detached")),
+            # The equivalent-evidence digest the store compares when scan
+            # completeness flips between sweeps (see `_tracked_state_key`).
+            "tracked_state_key": _tracked_state_key(entries),
         }
         if obs.get("untracked_checked") is False:
             # Tracked-only fallback read: the untracked set was never

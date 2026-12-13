@@ -81,6 +81,7 @@ from genesis.session_awareness.zero_drop_git import (
     count_unique_work_commits,
     is_ancestor,
     is_safe_base_ref,
+    is_shallow_repository,
     list_local_branches,
     list_remote_heads,
     list_worktrees,
@@ -218,6 +219,12 @@ _LAST_RUN_SHAPE: dict[str, type | tuple[type, ...]] = {
     # the probe budget moved on. Nested values validated at the use site
     # (`_prior_ancestry_proofs`); only the container is pinned here.
     "ancestry_proofs": dict,
+    # Whether those proofs were gathered from a SHALLOW history
+    # ("true"/"false"/"unknown" — a string, because `_validate_last_run`
+    # rejects bool for every field). A negative verdict is only a proof when
+    # the history was complete; see `_prior_ancestry_proofs`. Validated at
+    # the use site (`_ancestry_proofs_shallow`).
+    "ancestry_proofs_shallow": str,
 }
 
 # Key under which a shape violation is recorded INTO `degraded`, so the board
@@ -476,6 +483,18 @@ def _valid_degraded_entry(entry: object) -> dict | None:
     return None
 
 
+def _ancestry_proofs_shallow(prior: dict) -> str:
+    """The persisted shallow provenance: ``"true"``/``"false"``/``"unknown"``.
+
+    Anything else — a missing field (a record written before provenance
+    existed), a hand-edited value — reads as ``"unknown"``, which the caller
+    treats as shallow for negative verdicts: re-probing a negative costs one
+    probe, while trusting a shallow one can suppress coverage forever.
+    """
+    value = prior.get("ancestry_proofs_shallow")
+    return value if value in ("true", "false", "unknown") else "unknown"
+
+
 def _prior_ancestry_proofs(prior: dict) -> dict[str, bool]:
     """Established ancestry verdicts carried from the prior run record.
 
@@ -486,14 +505,29 @@ def _prior_ancestry_proofs(prior: dict) -> dict[str, bool]:
     immutable, so a definitive verdict for a pair can never go stale — it can
     only become irrelevant when the pair itself disappears, and the caller
     prunes to pairs present in the current sweep.
+
+    **Negatives additionally need complete-history provenance.** In a shallow
+    clone, ``merge-base --is-ancestor`` answers ``False`` when the connecting
+    history is past the shallow cut even though both SHAs are present, and
+    ``--unshallow`` flips the same pair to ``True`` with neither SHA moving
+    (Codex P2, PR #5625). A cached shallow negative therefore re-used
+    forever after the fetch that would have corrected it. So a ``False``
+    survives only when the record proves the history was complete
+    (``ancestry_proofs_shallow == "false"``); legacy records carry no
+    provenance and their negatives are re-probed once. Positives need no
+    guard — a path reachable in a shallow history is reachable in full.
     """
     proofs = prior.get("ancestry_proofs")
     if not isinstance(proofs, dict):
         return {}
+    proven_complete = _ancestry_proofs_shallow(prior) == "false"
     return {
         key: value
         for key, value in proofs.items()
-        if isinstance(key, str) and ".." in key and isinstance(value, bool)
+        if isinstance(key, str)
+        and ".." in key
+        and isinstance(value, bool)
+        and (value or proven_complete)
     }
 
 
@@ -827,7 +861,12 @@ async def _resolve_merge_ancestry(
     pairs do not consume this sweep's probe budget, and only pairs in the
     CURRENT candidate set are seeded, which prunes proofs for pairs that no
     longer exist. ``None`` verdicts are never seeded: the object may have
-    been fetched since, so they are re-probed.
+    been fetched since, so they are re-probed. Nor are negatives the caller
+    cannot vouch for: ``_prior_ancestry_proofs`` drops a cached ``False``
+    unless its record proves the history was complete, because a shallow
+    ``False`` can flip to ``True`` after ``--unshallow`` with neither SHA
+    moving (Codex P2, PR #5625) — such pairs reach this function unseeded
+    and are re-probed here.
     """
     pairs: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -1805,6 +1844,9 @@ def _write_failure_record(*, trigger: str, mode: str, exc: BaseException) -> Non
             "degraded_since": degraded_since,
             "probe_cursors": dict(cursors) if isinstance(cursors, dict) else {},
             "ancestry_proofs": _prior_ancestry_proofs(prior),
+            # Carried with the proofs it describes, so negatives the prior
+            # record proved complete stay trusted across the failure.
+            "ancestry_proofs_shallow": _ancestry_proofs_shallow(prior),
             "coverage": f"FROZEN: {','.join(ALL_CLASSES)}",
             "frozen_classes": list(ALL_CLASSES),
             "notes": ["record replaced by a FAILED sweep — nothing was measured"],
@@ -1873,6 +1915,9 @@ async def _run_locked(
     # branch leg, for the same reason the cursors are: a freeze must not
     # discard proofs already established.
     ancestry_proofs: dict[str, bool] = _prior_ancestry_proofs(prior)
+    # Provenance for those proofs, carried unchanged until the branch leg
+    # re-measures it this sweep (see `_prior_ancestry_proofs`).
+    ancestry_proofs_shallow = _ancestry_proofs_shallow(prior)
 
     # ── Branch legs: for-each-ref + ls-remote + full PR history ──────────────
     resolved_base = await _resolve_base_ref(repo_path)
@@ -1956,7 +2001,24 @@ async def _run_locked(
         # after a fetch), and only for pairs probed or seeded THIS sweep —
         # which is exactly the returned map, so proofs for vanished pairs
         # prune themselves instead of accumulating in the record forever.
-        ancestry_proofs = {k: v for k, v in ancestry.items() if isinstance(v, bool)}
+        #
+        # A NEGATIVE verdict additionally persists only when this history is
+        # proven complete right now (Codex P2, PR #5625): in a shallow clone
+        # `False` can mean "the connecting path is past the cut", and caching
+        # it would skip every later probe of a pair that `--unshallow` may
+        # already have made reachable. Positives always persist — reachability
+        # found in the history on hand is reachability. An unanswerable
+        # shallow probe (`None`) is treated as shallow here, the safe side:
+        # the negative is re-probed next sweep instead of trusted.
+        shallow = await is_shallow_repository(repo_path)
+        ancestry_proofs_shallow = (
+            "true" if shallow is True else "false" if shallow is False else "unknown"
+        )
+        ancestry_proofs = {
+            k: v
+            for k, v in ancestry.items()
+            if isinstance(v, bool) and (v or shallow is False)
+        }
         classified = classify_branches(
             local["branches"],
             push_states=pushed["push_states"],
@@ -2265,6 +2327,10 @@ async def _run_locked(
         # Definitive ancestry verdicts for this sweep's pairs, reused next
         # sweep so rotating the probe budget cannot un-prove coverage.
         "ancestry_proofs": ancestry_proofs,
+        # Whether the history those verdicts were gathered from was shallow,
+        # so a negative verdict is only trusted next sweep when it was
+        # proven complete (see `_prior_ancestry_proofs`).
+        "ancestry_proofs_shallow": ancestry_proofs_shallow,
         "notes": notes,
         "applied": applied,
         "counts_by_status": counts,

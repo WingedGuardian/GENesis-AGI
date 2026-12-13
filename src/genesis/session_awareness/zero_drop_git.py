@@ -452,6 +452,39 @@ async def is_ancestor(
     return None
 
 
+async def is_shallow_repository(root: str, *, runner: Runner | None = None) -> bool | None:
+    """Is *root* a shallow clone? ``None`` when unanswerable.
+
+    The caller needs this before PERSISTING a negative ancestry verdict: in a
+    shallow history ``merge-base --is-ancestor`` answers ``False`` for a pair
+    whose connecting history is past the shallow cut even when both commits
+    are present, and fetching the missing history (``--unshallow``) can flip
+    the same pair to ``True`` without either SHA changing (Codex P2,
+    PR #5625). A negative verdict measured here is therefore not a proof —
+    it is the absence of a path through history this clone does not hold.
+    A POSITIVE verdict needs no such guard: a path found in the shallow
+    history is present in the full history too.
+
+    ``None`` (the probe failed, or git printed neither ``true`` nor
+    ``false``) is the caller's cue to treat the repository as shallow for
+    persistence purposes: keep positives, re-probe negatives next sweep.
+    """
+    run = runner or default_runner
+    rc, out, err = await run(
+        _git(root, "rev-parse", "--is-shallow-repository"), REF_SWEEP_TIMEOUT_S
+    )
+    if rc != 0:
+        logger.debug("zero_drop is-shallow unanswerable (rc=%s): %s", rc, err.strip()[:200])
+        return None
+    answer = out.strip()
+    if answer == "true":
+        return True
+    if answer == "false":
+        return False
+    logger.debug("zero_drop is-shallow unanswerable (output=%r)", answer[:80])
+    return None
+
+
 async def count_unique_work_commits(
     root: str, exclude: str, include: str, *, runner: Runner | None = None
 ) -> int | None:
