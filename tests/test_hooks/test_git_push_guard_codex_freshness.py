@@ -3007,6 +3007,40 @@ class TestChangesRequestedReviewRefusesTheMarker:
         msg = self._gate(monkeypatch, [self._row(body)])
         assert msg, "VERDICT: CHANGES REQUESTED was read as clean"
 
+    def test_a_bold_error_with_zero_findings_refused_without_verdict_pass(self, monkeypatch):
+        """#2489: a bold **ERROR (0)** without VERDICT: PASS refuses the review.
+
+        The new bold-ERROR pattern refuses a scheduled review that carries
+        ``**ERROR (0)**`` unless a clean-verdict line such as ``VERDICT: PASS``
+        is present — even when the body has zero explicit findings numbered.
+        """
+        body = (
+            "## Structural Review\n\n"
+            "**ERROR (0)**\n\n"
+            "No errors were found.\n"
+        )
+        msg = self._gate(
+            monkeypatch,
+            [self._row(body)],
+        )
+        assert msg, "a bold **ERROR (0)** line was read as clean"
+        assert "IS present at THIS head but was REFUSED" in msg, msg
+
+    def test_a_bold_error_with_zero_findings_accepts_with_verdict_pass(self, monkeypatch):
+        """CONTROL: a bold **ERROR (0)** with VERDICT: PASS is read as clean."""
+        body = (
+            "## Structural Review\n\n"
+            "**ERROR (0)**\n\n"
+            "No errors were found.\n"
+            "VERDICT: PASS\n"
+            self._marker()
+        )
+        msg = self._gate(
+            monkeypatch,
+            [self._row(body)],
+        )
+        assert msg is None, msg
+
 
 class TestNamingProblemsKeepTheBodyVerdict:
     @staticmethod
