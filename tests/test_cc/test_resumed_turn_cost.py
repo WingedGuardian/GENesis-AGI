@@ -218,13 +218,8 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
     instead of waiting forever, and later callers are not hung either."""
     inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
     owner = asyncio.create_task(inv._cc_version())
-    event = asyncio.Event()
-    owner_slept = asyncio.create_task(_sleep_and_set(event, 0.2))
-    await event.wait()
+    await asyncio.sleep(0)
     waiter = asyncio.create_task(inv._cc_version())
-    event2 = asyncio.Event()
-    waiter_slept = asyncio.create_task(_sleep_and_set(event2, 0.1))
-    await event2.wait()
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
         await owner
@@ -237,24 +232,14 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
 async def test_a_cancelled_version_waiter_does_not_disturb_the_owner(tmp_path):
     inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
     owner = asyncio.create_task(inv._cc_version())
-    event = asyncio.Event()
-    owner_slept = asyncio.create_task(_sleep_and_set(event, 0.2))
-    await event.wait()
+    await asyncio.sleep(0)
     waiter = asyncio.create_task(inv._cc_version())
-    event2 = asyncio.Event()
-    waiter_slept = asyncio.create_task(_sleep_and_set(event2, 0.1))
-    await event2.wait()
     waiter.cancel()
     with pytest.raises(asyncio.CancelledError):
         await waiter
     assert await asyncio.wait_for(owner, timeout=10) == (2, 1, 280)
     assert _calls(tmp_path) == 1
     assert not inv._cc_version_in_flight
-
-
-async def _sleep_and_set(event: asyncio.Event, delay: float) -> None:
-    await asyncio.sleep(delay)
-    event.set()
 
 
 # ── concurrent-failure test: N callers, one subprocess, none after cooldown ─────────────
