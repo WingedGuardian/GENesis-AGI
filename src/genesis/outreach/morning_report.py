@@ -46,11 +46,7 @@ def _drop_unredacted_sources(rows: list[dict]) -> list[dict]:
     what reviewers find one instance of at a time — so a bucket now has to route
     through here to render anything.
     """
-    return [
-        row
-        for row in rows
-        if row.get("source") is not None and row.get("source") not in _UNREDACTED_CONTENT_SOURCES
-    ]
+    return [row for row in rows if row.get("source") not in _UNREDACTED_CONTENT_SOURCES]
 
 
 # Genesis's internal reflection/audit artifacts. They are kept OUT of the shared
