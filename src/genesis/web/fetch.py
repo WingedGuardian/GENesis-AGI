@@ -115,7 +115,8 @@ class WebFetcher:
                 error=f"Unsupported content type: {content_type}", client=actual_client,
             )
 
-        truncated = len(text) > limit
+        total_chars = len(text)
+        truncated = total_chars > limit
         if truncated:
             text = text[:limit]
 
@@ -125,6 +126,7 @@ class WebFetcher:
         return FetchResult(
             url=url, text=text, title=title,
             status_code=status_code, truncated=truncated, client=actual_client,
+            total_chars=total_chars,
         )
 
     async def _fetch_scrapling(self, url: str) -> tuple[str, int, str, str | None]:

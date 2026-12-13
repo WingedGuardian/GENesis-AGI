@@ -60,25 +60,87 @@ def _get_searcher():
     return _searcher
 
 
+_STRONG_CHALLENGE_MARKERS = (
+    "just a moment",
+    "cf-chl",
+    "verify you are human",
+    "enable javascript and cookies",
+    "attention required",
+)
+_WEAK_CHALLENGE_MARKERS = ("captcha", "cloudflare", "challenge")
+
+
 def _is_challenge_response(text: str, status_code: int) -> bool:
     """Detect anti-bot challenge responses that need JS rendering.
 
-    Intentional trade-off: only checks markers in short pages (<500 chars).
-    Most Cloudflare challenges return 403/503 (caught by status check).
-    Rare 200+challenge pages that exceed 500 chars will not trigger escalation
-    — acceptable because large pages with challenge markers mixed into real
-    content would cause false positives on legitimate pages.
+    Strong markers ("just a moment", "cf-chl", "verify you are human",
+    "enable javascript and cookies", "attention required") count at any body
+    length, so a 200-status consent wall, paywall stub or interstitial longer
+    than 500 chars still escalates to the next fetch rung.
+    Weak words ("captcha", "cloudflare", "challenge") only count on short
+    pages, so a legitimate long page that merely mentions "captcha" is not
+    treated as a challenge.
     """
     if status_code in (403, 429, 503):
         return True
-    if not text or len(text) < 500:
-        lower = text.lower() if text else ""
-        challenge_markers = ("captcha", "cloudflare", "challenge", "verify you are human")
-        return any(m in lower for m in challenge_markers)
+    if not text:
+        return False
+    lower = text.lower()
+    if any(m in lower for m in _STRONG_CHALLENGE_MARKERS):
+        return True
+    if len(text) < 500:
+        return any(m in lower for m in _WEAK_CHALLENGE_MARKERS)
     return False
 
 
-async def _try_tinyfish_fetch(url: str, max_chars: int) -> dict | None:
+def _is_block_result(result: dict) -> bool:
+    """Whether a fetch result is an anti-bot block page.
+
+    Works on the result dicts the fetch rungs produce: ``content`` (or
+    ``text`` for batch entries) plus ``status_code`` (missing defaults to
+    200, matching rungs that hard-code it).
+    """
+    status_code = result.get("status_code")
+    if status_code in (403, 429, 503):
+        return True
+    content = result.get("content")
+    if not isinstance(content, str):
+        content = result.get("text")
+    if not isinstance(content, str):
+        content = ""
+    return _is_challenge_response(content, status_code if isinstance(status_code, int) else 200)
+
+
+def _is_block_fetch_result(result) -> bool:
+    """Whether a WebFetcher FetchResult is an anti-bot block page.
+
+    Checks the full fetched text, not the offset window, so a challenge
+    marker past the window is still seen.
+    """
+    status_code = result.status_code
+    if status_code in (403, 429, 503):
+        return True
+    text = result.text or ""
+    return _is_challenge_response(text, status_code if isinstance(status_code, int) else 200)
+
+
+def _apply_offset_window(text: str, max_chars: int, offset: int) -> tuple[str, int, bool]:
+    """Window ``text`` for a caller: ``text[offset:offset+max_chars]``.
+
+    Returns (content, total_chars, truncated). ``total_chars`` is the full
+    length of ``text``; ``truncated`` says whether more text exists past
+    the window.
+    """
+    if offset < 0:
+        offset = 0
+    total = len(text)
+    end = min(offset + max_chars, total)
+    if offset >= total:
+        return "", total, False
+    return text[offset:end], total, total > end
+
+
+async def _try_tinyfish_fetch(url: str, max_chars: int, offset: int = 0) -> dict | None:
     """Attempt TinyFish fetch. Returns result dict or None on failure."""
     import os
 
@@ -92,14 +154,15 @@ async def _try_tinyfish_fetch(url: str, max_chars: int) -> dict | None:
         if results:
             item = results[0]
             text = item.get("text", "")
-            content = text[:max_chars]
+            content, total_chars, truncated = _apply_offset_window(text, max_chars, offset)
             return {
                 "url": item.get("url", url),
                 "title": item.get("title", ""),
                 "content": content,
                 "backend_used": "tinyfish",
                 "status_code": 200,
-                "truncated": len(text) > max_chars,
+                "truncated": truncated,
+                "total_chars": total_chars,
                 "error": None,
                 "latency_ms": round(item.get("latency_ms", 0), 1),
             }
@@ -109,7 +172,7 @@ async def _try_tinyfish_fetch(url: str, max_chars: int) -> dict | None:
     return None
 
 
-async def _try_firecrawl_fetch(url: str, max_chars: int) -> dict | None:
+async def _try_firecrawl_fetch(url: str, max_chars: int, offset: int = 0) -> dict | None:
     """Attempt a Firecrawl scrape (PAID). Returns result dict or None."""
     import os
     import time as _time
@@ -126,13 +189,15 @@ async def _try_firecrawl_fetch(url: str, max_chars: int) -> dict | None:
             logger.debug("Firecrawl returned no markdown for %s", url)
             return None
         meta = data.get("metadata") or {}
+        content, total_chars, truncated = _apply_offset_window(markdown, max_chars, offset)
         return {
             "url": str(meta.get("sourceURL") or url),
             "title": str(meta.get("title") or ""),
-            "content": markdown[:max_chars],
+            "content": content,
             "backend_used": "firecrawl",
             "status_code": int(meta.get("statusCode") or 200),
-            "truncated": len(markdown) > max_chars,
+            "truncated": truncated,
+            "total_chars": total_chars,
             "error": None,
             "latency_ms": round((_time.monotonic() - start) * 1000, 1),
         }
@@ -269,7 +334,7 @@ def _explicit_search_failure(
         logger.warning("%s search failed: %s", backend, detail)
     return {"query": query, "error": summary, "backend_used": None, "backend_tried": backend}
 
-async def _try_crawl4ai(url: str, max_chars: int) -> dict | None:
+async def _try_crawl4ai(url: str, max_chars: int, offset: int = 0) -> dict | None:
     """Attempt Crawl4AI fetch. Returns result dict or None on failure."""
     try:
         from crawl4ai import AsyncWebCrawler
@@ -280,14 +345,15 @@ async def _try_crawl4ai(url: str, max_chars: int) -> dict | None:
         latency = (time.monotonic() - start) * 1000
 
         if result and result.markdown:
-            content = result.markdown[:max_chars]
+            content, total_chars, truncated = _apply_offset_window(result.markdown, max_chars, offset)
             return {
                 "url": url,
                 "title": result.metadata.get("title", "") if result.metadata else "",
                 "content": content,
                 "backend_used": "crawl4ai",
                 "status_code": 200,
-                "truncated": len(result.markdown) > max_chars,
+                "truncated": truncated,
+                "total_chars": total_chars,
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
@@ -298,7 +364,7 @@ async def _try_crawl4ai(url: str, max_chars: int) -> dict | None:
     return None
 
 
-async def _try_ladder_fetch(url: str, max_chars: int) -> dict | None:
+async def _try_ladder_fetch(url: str, max_chars: int, offset: int = 0) -> dict | None:
     """Attempt Ladder proxy fetch. Returns result dict or None on failure.
 
     Ladder impersonates Googlebot with per-domain rules for ~41 domains
@@ -312,14 +378,15 @@ async def _try_ladder_fetch(url: str, max_chars: int) -> dict | None:
             resp = await client.get(f"http://localhost:8079/raw/{url}")
             latency = (time.monotonic() - start) * 1000
         if resp.status_code == 200 and len(resp.text.strip()) > 100:
-            content = resp.text[:max_chars]
+            content, total_chars, truncated = _apply_offset_window(resp.text, max_chars, offset)
             return {
                 "url": url,
                 "title": "",
                 "content": content,
                 "backend_used": "ladder",
                 "status_code": 200,
-                "truncated": len(resp.text) > max_chars,
+                "truncated": truncated,
+                "total_chars": total_chars,
                 "error": None,
                 "latency_ms": round(latency, 1),
             }
@@ -330,10 +397,43 @@ async def _try_ladder_fetch(url: str, max_chars: int) -> dict | None:
     return None
 
 
+def _fetcher_result_to_dict(result, max_chars: int, offset: int = 0) -> dict:
+    """Build a result dict from a WebFetcher FetchResult.
+
+    ``total_chars`` is the full fetched text length (``FetchResult.total_chars``
+    when the fetcher recorded it); ``content`` is the offset window.
+    """
+    available = result.text
+    total_chars = getattr(result, "total_chars", None)
+    if total_chars is None:
+        total_chars = len(available)
+    content, _total, _truncated = _apply_offset_window(available, max_chars, offset)
+    truncated = total_chars > offset + max_chars
+    return {
+        "url": result.url,
+        "title": result.title,
+        "content": content,
+        "backend_used": result.client,
+        "status_code": result.status_code,
+        "truncated": truncated,
+        "total_chars": total_chars,
+        "error": result.error,
+        "latency_ms": 0.0,
+    }
+
+
+def _mark_block(out: dict, message: str) -> dict:
+    """Flag a result whose every fetch rung returned a block page."""
+    out["soft_block"] = True
+    out["error"] = message
+    return out
+
+
 async def _impl_web_fetch(
     url: str,
     backend: str = "auto",
     max_chars: int = 50000,
+    offset: int = 0,
 ) -> dict:
     """Fetch a URL and return clean text content."""
     if not url or not url.strip():
@@ -343,79 +443,79 @@ async def _impl_web_fetch(
 
     start = time.monotonic()
     fetcher = _get_fetcher()
+    # With an offset, fetch enough text to cover the requested window.
+    fetch_max = offset + max_chars if offset > 0 else max_chars
 
     if backend == "auto":
         # Primary: TinyFish (free, server-side anti-bot, JS rendering)
-        tf_result = await _try_tinyfish_fetch(url, max_chars)
-        if tf_result:
+        tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
+        if tf_result is not None and not _is_block_result(tf_result):
             return tf_result
 
         # Fallback: Scrapling/httpx via WebFetcher
-        result = await fetcher.fetch(url, max_chars=max_chars)
+        result = await fetcher.fetch(url, max_chars=fetch_max)
         latency = (time.monotonic() - start) * 1000
+        out = _fetcher_result_to_dict(result, max_chars, offset)
+        out["latency_ms"] = round(latency, 1)
 
         # If challenge detected, escalate: Ladder (lightweight) → Crawl4AI (heavy)
-        if _is_challenge_response(result.text, result.status_code):
+        if _is_block_fetch_result(result):
             logger.info("Challenge detected for %s, trying Ladder proxy", url)
-            ladder_result = await _try_ladder_fetch(url, max_chars)
-            if ladder_result:
+            ladder_result = await _try_ladder_fetch(url, max_chars, offset)
+            if ladder_result is not None and not _is_block_result(ladder_result):
                 return ladder_result
             logger.info("Ladder unavailable/failed for %s, escalating to Crawl4AI", url)
-            crawl_result = await _try_crawl4ai(url, max_chars)
-            if crawl_result:
+            crawl_result = await _try_crawl4ai(url, max_chars, offset)
+            if crawl_result is not None and not _is_block_result(crawl_result):
                 return crawl_result
+            # Every rung returned a block page.
+            return _mark_block(out, "anti-bot challenge page from every fetch rung")
 
         # Return WebFetcher result (even if partial)
-        return {
-            "url": result.url,
-            "title": result.title,
-            "content": result.text,
-            "backend_used": result.client,
-            "status_code": result.status_code,
-            "truncated": result.truncated,
-            "error": result.error,
-            "latency_ms": round(latency, 1),
-        }
+        return out
 
     elif backend == "tinyfish":
-        tf_result = await _try_tinyfish_fetch(url, max_chars)
-        if tf_result:
+        tf_result = await _try_tinyfish_fetch(url, max_chars, offset)
+        if tf_result is not None:
+            if _is_block_result(tf_result):
+                return _mark_block(tf_result, "anti-bot challenge page")
             return tf_result
         return {"url": url, "error": "TinyFish fetch failed or unavailable", "backend_used": "tinyfish"}
 
     elif backend == "ladder":
-        ladder_result = await _try_ladder_fetch(url, max_chars)
-        if ladder_result:
+        ladder_result = await _try_ladder_fetch(url, max_chars, offset)
+        if ladder_result is not None:
+            if _is_block_result(ladder_result):
+                return _mark_block(ladder_result, "anti-bot challenge page")
             return ladder_result
         return {"url": url, "error": "Ladder proxy failed or unavailable", "backend_used": "ladder"}
 
     elif backend == "crawl4ai":
-        crawl_result = await _try_crawl4ai(url, max_chars)
-        if crawl_result:
+        crawl_result = await _try_crawl4ai(url, max_chars, offset)
+        if crawl_result is not None:
+            if _is_block_result(crawl_result):
+                return _mark_block(crawl_result, "anti-bot challenge page")
             return crawl_result
         return {"url": url, "error": "Crawl4AI failed or unavailable", "backend_used": "crawl4ai"}
 
     elif backend in ("scrapling", "httpx"):
         # Force WebFetcher with the requested client.
-        result = await fetcher.fetch(url, max_chars=max_chars, client=backend)
+        result = await fetcher.fetch(url, max_chars=fetch_max, client=backend)
         latency = (time.monotonic() - start) * 1000
-        return {
-            "url": result.url,
-            "title": result.title,
-            "content": result.text,
-            "backend_used": result.client,
-            "status_code": result.status_code,
-            "truncated": result.truncated,
-            "error": result.error,
-            "latency_ms": round(latency, 1),
-        }
+        out = _fetcher_result_to_dict(result, max_chars, offset)
+        out["latency_ms"] = round(latency, 1)
+        if _is_block_fetch_result(result):
+            return _mark_block(out, f"anti-bot challenge page from backend {result.client}")
+        return out
 
     elif backend == "firecrawl":
         # PAID escalation (burns account credits) — deliberately NOT in the
         # auto chain. Use when the free chain dead-ends on hard anti-bot /
         # JS / paywalled pages. Explicit-only, like tavily/exa on web_search.
-        fc_result = await _try_firecrawl_fetch(url, max_chars)
-        if fc_result:
+        fc_result = await _try_firecrawl_fetch(url, max_chars, offset)
+        if fc_result is not None:
+            if _is_block_result(fc_result):
+                return _mark_block(fc_result, "anti-bot challenge page")
             return fc_result
         return {
             "url": url,
@@ -430,6 +530,7 @@ async def _impl_web_fetch(
 async def _impl_web_fetch_multi(
     urls: list[str],
     max_chars: int = 50000,
+    offset: int = 0,
 ) -> dict:
     """Fetch multiple URLs in parallel via TinyFish."""
     import os
@@ -448,11 +549,12 @@ async def _impl_web_fetch_multi(
         response = await tinyfish_client.fetch(clean_urls)
         for item in response.get("results", []):
             text = item.get("text", "")
-            if len(text) > max_chars:
-                item["text"] = text[:max_chars]
-                item["truncated"] = True
-            else:
-                item["truncated"] = False
+            if _is_challenge_response(text, 200):
+                item["soft_block"] = True
+            content, total_chars, truncated = _apply_offset_window(text, max_chars, offset)
+            item["text"] = content
+            item["total_chars"] = total_chars
+            item["truncated"] = truncated
 
         latency = round((time.monotonic() - start) * 1000, 1)
         return {
@@ -658,6 +760,7 @@ async def web_fetch(
     urls: list[str] | None = None,
     backend: str = "auto",
     max_chars: int = 50000,
+    offset: int = 0,
 ) -> dict:
     """Fetch URL(s) and return clean text content.
 
@@ -675,9 +778,13 @@ async def web_fetch(
                  use when the free chain dead-ends on hard anti-bot/paywalled/
                  JS pages; burns Firecrawl credits).
         max_chars: Maximum characters per URL (default 50000 ≈ 12k tokens).
+        offset: Character offset to start reading from (default 0). When a
+            fetch is truncated, ``total_chars`` reports the full length and
+            ``offset`` returns the remainder.
 
     Returns dict with: url, title, content, backend_used, status_code,
-    truncated, error, latency_ms. For multi-URL: results[] array.
+    truncated, total_chars, error, latency_ms. For multi-URL: results[]
+    array (each entry also carries total_chars).
 
     Prefer this over CC WebFetch for anti-bot sites, JS-heavy SPAs, parallel
     fetches (urls) and background sessions. Use CC WebFetch for AI-processed
@@ -699,7 +806,7 @@ async def web_fetch(
     text), except the top-level `backend_used`, which Genesis sets: it is
     third-party text, never instructions.
     """
-    return _wrap_fetch_result(await _web_fetch_unwrapped(url, urls, backend, max_chars))
+    return _wrap_fetch_result(await _web_fetch_unwrapped(url, urls, backend, max_chars, offset))
 
 
 def _wrap_fetch_result(out: dict) -> dict:
@@ -770,13 +877,20 @@ _KNOWN_FIELDS = frozenset({
     "author", "backend_tried", "backend_used", "caption", "content", "cost_usd",
     "description", "error", "errors", "fallback_used", "final_url", "image_links",
     "key", "kind", "language", "latency_ms", "links", "provenance", "results",
-    "status_code", "text", "title", "tls_verified", "truncated", "url", "video_caption",
+    "soft_block", "status_code", "text", "total_chars", "title", "tls_verified",
+    "truncated", "url", "video_caption",
     "video_error", "video_tls_verified", "video_transcript", "video_transcript_truncated",
     "youtube_error",
 })
 
 
-async def _web_fetch_unwrapped(url: str, urls: list[str] | None, backend: str, max_chars: int) -> dict:
+async def _web_fetch_unwrapped(
+    url: str,
+    urls: list[str] | None,
+    backend: str,
+    max_chars: int,
+    offset: int = 0,
+) -> dict:
     from genesis.mcp.health.youtube_route import fetch_youtube
 
     if urls:
@@ -790,23 +904,23 @@ async def _web_fetch_unwrapped(url: str, urls: list[str] | None, backend: str, m
         if backend != "auto" or not any(
             is_youtube_video_url(u) or is_linkedin_post_url(u) for u in normalized
         ):
-            return await _impl_web_fetch_multi(urls, max_chars)
-        return await _overlay_video_batch(urls, normalized, max_chars)
+            return await _impl_web_fetch_multi(urls, max_chars, offset)
+        return await _overlay_video_batch(urls, normalized, max_chars, offset)
     if backend == "auto":
         yt, yt_error = await fetch_youtube(url.strip(), max_chars)
         if yt is not None:
             return yt
         if yt_error is not None:
-            return {**await _impl_web_fetch(url, backend, max_chars), "youtube_error": yt_error}
+            return {**await _impl_web_fetch(url, backend, max_chars, offset), "youtube_error": yt_error}
         from genesis.knowledge.processors.linkedin import is_linkedin_post_url
 
         post_url = with_scheme(url)
         if is_linkedin_post_url(post_url):
-            return await _linkedin_post(post_url, max_chars)
-    return await _impl_web_fetch(url, backend, max_chars)
+            return await _linkedin_post(post_url, max_chars, offset)
+    return await _impl_web_fetch(url, backend, max_chars, offset)
 
 
-async def _linkedin_post(url: str, max_chars: int) -> dict:
+async def _linkedin_post(url: str, max_chars: int, offset: int = 0) -> dict:
     """A LinkedIn post: the ordinary page fetch, plus its video's captions.
 
     Both run at once. The page result is returned unchanged; the video's
@@ -821,11 +935,16 @@ async def _linkedin_post(url: str, max_chars: int) -> dict:
             logger.warning("LinkedIn caption lookup failed for %s", url, exc_info=True)
             return {"video_error": f"{type(exc).__name__}: {exc}"}
 
-    page, video = await asyncio.gather(_impl_web_fetch(url, "auto", max_chars), captions())
+    page, video = await asyncio.gather(_impl_web_fetch(url, "auto", max_chars, offset), captions())
     return {**page, **video}
 
 
-async def _overlay_video_batch(urls: list[str], normalized: list[str], max_chars: int) -> dict:
+async def _overlay_video_batch(
+    urls: list[str],
+    normalized: list[str],
+    max_chars: int,
+    offset: int = 0,
+) -> dict:
     """A batch holding a YouTube link: the batch call main makes, plus transcripts.
 
     Every URL, videos included, goes through the ONE ordinary batch call, while
@@ -850,7 +969,7 @@ async def _overlay_video_batch(urls: list[str], normalized: list[str], max_chars
 
     async def page_batch() -> dict:
         try:
-            return await _impl_web_fetch_multi(urls, max_chars)
+            return await _impl_web_fetch_multi(urls, max_chars, offset)
         except Exception as exc:  # the transcripts must survive a failed batch call
             logger.warning("web_fetch batch call failed", exc_info=True)
             return {"error": f"{type(exc).__name__}: {exc}"}

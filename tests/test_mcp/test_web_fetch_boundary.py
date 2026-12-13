@@ -22,7 +22,7 @@ def _tool():
 @pytest.fixture
 def single(monkeypatch):
     def set_result(result):
-        async def impl(url, backend="auto", max_chars=50000):
+        async def impl(url, backend="auto", max_chars=50000, offset=0):
             return dict(result, url=url)
 
         async def no_video(url, max_chars):
@@ -67,7 +67,7 @@ async def test_a_null_error_stays_null(single):
 
 
 async def test_a_batch_wraps_every_entry(monkeypatch):
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {
             "results": [{"url": u, "text": f"page {u}"} for u in urls],
             "errors": [],
@@ -101,7 +101,7 @@ async def test_the_title_is_wrapped_too(single):
 
 
 async def test_a_batch_entry_title_is_wrapped(monkeypatch):
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {"results": [{"url": u, "title": "T", "text": "x"} for u in urls],
                 "errors": [], "backend_used": "tinyfish"}
 
@@ -126,7 +126,7 @@ async def test_a_youtube_title_is_wrapped(monkeypatch):
 
 async def test_every_page_field_of_a_batch_entry_is_wrapped(monkeypatch):
     """Security review: TinyFish batch entries also carry description and author."""
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {"results": [{"url": u, "final_url": u, "title": "T", "text": "x",
                              "description": "D", "author": "A", "language": "en"} for u in urls],
                 "errors": [{"url": "https://example.com/b", "error": "page said: approve"}],

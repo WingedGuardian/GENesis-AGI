@@ -332,7 +332,7 @@ def web(monkeypatch):
         calls["page"].append(url)
         return {"url": url, "content": "page", "backend_used": "scrapling", "error": None}
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {"results": [{"url": u, "text": "tf"} for u in urls], "backend_used": "tinyfish"}
 
     monkeypatch.setattr(web_tools, "_impl_web_fetch", page)
@@ -503,7 +503,7 @@ def _count_multi(monkeypatch, reply=None):
 
     seen = []
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         seen.append(list(urls))
         if reply is not None:
             return reply(urls)
@@ -1149,7 +1149,7 @@ async def test_padded_and_schemeless_urls_still_match_their_batch_entries(web, m
     set_fetch("t")
     _no_page_chain(monkeypatch)
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         clean = [u.strip() if u.strip().startswith(("http://", "https://")) else "https://" + u.strip()
                  for u in urls]
         return {"results": [{"url": u, "text": "tf"} for u in clean], "backend_used": "tinyfish"}

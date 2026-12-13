@@ -1,0 +1,213 @@
+"""Tests for issue #3923: long challenge pages and offset paging."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from genesis.mcp.health.web_tools import (
+    _impl_web_fetch,
+    _is_challenge_response,
+)
+from genesis.web.types import FetchResult
+
+# A 200-status challenge page longer than 500 characters.
+LONG_CHALLENGE = "Just a moment... " + "x" * 600
+# A legitimate long page that merely mentions "captcha".
+LONG_CAPTCHA_PAGE = "This page discusses a captcha in passing. " + "y" * 600
+
+
+class TestIsChallengeResponse:
+    def test_long_200_body_with_strong_marker_is_challenge(self):
+        assert _is_challenge_response(LONG_CHALLENGE, 200) is True
+
+    def test_long_200_body_mentioning_weak_word_is_not_challenge(self):
+        assert _is_challenge_response(LONG_CAPTCHA_PAGE, 200) is False
+
+    def test_short_body_with_weak_marker_is_challenge(self):
+        assert _is_challenge_response("please solve the captcha", 200) is True
+
+    def test_long_plain_body_is_not_challenge(self):
+        assert _is_challenge_response("z" * 600, 200) is False
+
+    def test_status_codes_still_catch(self):
+        assert _is_challenge_response("", 403) is True
+        assert _is_challenge_response("", 429) is True
+        assert _is_challenge_response("", 503) is True
+
+
+def _fetch_result(text: str, status_code: int = 200) -> FetchResult:
+    return FetchResult(
+        url="https://example.com",
+        text=text,
+        title="",
+        status_code=status_code,
+        client="scrapling",
+    )
+
+
+class TestLongChallengePage:
+    @pytest.mark.asyncio
+    async def test_200_challenge_over_500_chars_escalates(self):
+        """A TinyFish block result (200 status, long challenge text) must not
+        short-circuit the auto chain; the WebFetcher result is returned."""
+        block_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": LONG_CHALLENGE,
+            "backend_used": "tinyfish",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len(LONG_CHALLENGE),
+            "error": None,
+            "latency_ms": 1.0,
+        }
+        with (
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
+            patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
+        ):
+            tf.return_value = block_result
+            gf.return_value.fetch = AsyncMock(return_value=_fetch_result("real content"))
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["backend_used"] == "scrapling"
+        assert result["content"] == "real content"
+        assert result.get("soft_block") is None
+
+    @pytest.mark.asyncio
+    async def test_all_rungs_block_returns_soft_block(self):
+        block_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": LONG_CHALLENGE,
+            "backend_used": "tinyfish",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len(LONG_CHALLENGE),
+            "error": None,
+            "latency_ms": 1.0,
+        }
+        with (
+            patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
+            patch("genesis.mcp.health.web_tools._get_fetcher") as gf,
+            patch("genesis.mcp.health.web_tools._try_ladder_fetch") as lf,
+            patch("genesis.mcp.health.web_tools._try_crawl4ai") as cf,
+        ):
+            tf.return_value = block_result
+            gf.return_value.fetch = AsyncMock(return_value=_fetch_result(LONG_CHALLENGE))
+            lf.return_value = block_result
+            cf.return_value = block_result
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["soft_block"] is True
+        assert "anti-bot" in (result.get("error") or "")
+
+    @pytest.mark.asyncio
+    async def test_long_page_mentioning_captcha_does_not_escalate(self):
+        plain_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": LONG_CAPTCHA_PAGE,
+            "backend_used": "tinyfish",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len(LONG_CAPTCHA_PAGE),
+            "error": None,
+            "latency_ms": 1.0,
+        }
+        with patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf:
+            tf.return_value = plain_result
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["backend_used"] == "tinyfish"
+        assert result["content"] == LONG_CAPTCHA_PAGE
+        assert result.get("soft_block") is None
+
+
+class TestOffsetPaging:
+    @pytest.mark.asyncio
+    async def test_truncated_fetch_reports_total_chars(self, monkeypatch):
+        monkeypatch.setenv("API_KEY_TINYFISH", "k")
+
+        async def fake_fetch(urls):
+            return {"results": [{
+                "url": "https://example.com", "title": "T",
+                "text": "z" * 1000, "latency_ms": 1,
+            }]}
+
+        import genesis.providers.tinyfish_client as tc
+        monkeypatch.setattr(tc, "fetch", fake_fetch)
+
+        result = await _impl_web_fetch("https://example.com", "tinyfish", max_chars=100)
+        assert result["total_chars"] == 1000
+        assert result["truncated"] is True
+        assert result["content"] == "z" * 100
+        assert result["status_code"] == 200
+
+    @pytest.mark.asyncio
+    async def test_offset_returns_remainder(self, monkeypatch):
+        monkeypatch.setenv("API_KEY_TINYFISH", "k")
+
+        async def fake_fetch(urls):
+            return {"results": [{
+                "url": "https://example.com", "title": "T",
+                "text": "z" * 1000, "latency_ms": 1,
+            }]}
+
+        import genesis.providers.tinyfish_client as tc
+        monkeypatch.setattr(tc, "fetch", fake_fetch)
+
+        result = await _impl_web_fetch(
+            "https://example.com", "tinyfish", max_chars=100, offset=100,
+        )
+        assert result["total_chars"] == 1000
+        assert result["content"] == "z" * 100
+        assert result["truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_offset_beyond_total_returns_empty(self, monkeypatch):
+        monkeypatch.setenv("API_KEY_TINYFISH", "k")
+
+        async def fake_fetch(urls):
+            return {"results": [{
+                "url": "https://example.com", "title": "T",
+                "text": "z" * 50, "latency_ms": 1,
+            }]}
+
+        import genesis.providers.tinyfish_client as tc
+        monkeypatch.setattr(tc, "fetch", fake_fetch)
+
+        result = await _impl_web_fetch(
+            "https://example.com", "tinyfish", max_chars=10, offset=500,
+        )
+        assert result["total_chars"] == 50
+        assert result["content"] == ""
+        assert result["truncated"] is False
+
+
+class TestBatchPaging:
+    @pytest.mark.asyncio
+    async def test_batch_reports_total_chars_and_offset(self, monkeypatch):
+        monkeypatch.setenv("API_KEY_TINYFISH", "k")
+
+        async def fake_fetch(urls):
+            return {"results": [{
+                "url": "https://a.com", "title": "T",
+                "text": "z" * 300,
+            }], "errors": []}
+
+        import genesis.providers.tinyfish_client as tc
+        monkeypatch.setattr(tc, "fetch", fake_fetch)
+
+        from genesis.mcp.health.web_tools import _impl_web_fetch_multi
+
+        out = await _impl_web_fetch_multi(["https://a.com"], max_chars=100)
+        item = out["results"][0]
+        assert item["total_chars"] == 300
+        assert item["truncated"] is True
+        assert item["text"] == "z" * 100
+
+        out2 = await _impl_web_fetch_multi(
+            ["https://a.com"], max_chars=100, offset=100,
+        )
+        item2 = out2["results"][0]
+        assert item2["total_chars"] == 300
+        assert item2["text"] == "z" * 100

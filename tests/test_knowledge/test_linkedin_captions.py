@@ -124,11 +124,11 @@ def page(monkeypatch):
 
     calls = []
 
-    async def impl(url, backend="auto", max_chars=50000):
+    async def impl(url, backend="auto", max_chars=50000, offset=0):
         calls.append(url)
         return {"url": url, "content": "the post text", "backend_used": "tinyfish", "error": None}
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {
             "results": [{"url": u, "text": "post " + u[-4:]} for u in urls],
             "errors": [],
@@ -260,7 +260,7 @@ async def test_a_batch_post_with_no_page_keeps_the_page_error_and_the_video(page
     missing-page row lost the caption error."""
     from genesis.mcp.health import web_tools
 
-    async def multi(urls, max_chars=50000):
+    async def multi(urls, max_chars=50000, offset=0):
         return {"results": [], "errors": [{"url": u, "error": "page_not_found"} for u in urls],
                 "backend_used": "tinyfish"}
 

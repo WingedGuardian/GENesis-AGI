@@ -244,3 +244,17 @@ async def test_scrapling_unsupported_content_type(fetcher: WebFetcher):
     assert result.error is not None
     assert "Unsupported" in result.error
     assert result.client == "scrapling"
+
+
+@pytest.mark.asyncio
+@patch("genesis.web.fetch._HAS_SCRAPLING", False)
+async def test_fetch_truncation_reports_total_chars(fetcher: WebFetcher):
+    long_html = "<html><body><p>" + "x" * 1000 + "</p></body></html>"
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=_make_httpx_response(long_html))
+    fetcher._client = mock_client
+    result = await fetcher.fetch("https://example.com", max_chars=100)
+    assert result.truncated is True
+    assert result.total_chars is not None
+    assert result.total_chars > 100
+    assert result.total_chars > len(result.text)

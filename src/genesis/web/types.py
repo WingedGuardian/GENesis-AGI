@@ -46,3 +46,5 @@ class FetchResult:
     error: str | None = None
     truncated: bool = False
     client: str = ""
+    # Full length of the fetched text, before any max_chars truncation.
+    total_chars: int | None = None

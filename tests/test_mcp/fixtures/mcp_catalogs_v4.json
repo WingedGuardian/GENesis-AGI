@@ -2920,6 +2920,11 @@
             "default": 50000,
             "type": "integer",
             "description": "Maximum characters per URL (default 50000 ≈ 12k tokens)."
+          },
+          "offset": {
+            "default": 0,
+            "type": "integer",
+            "description": "Character offset to start reading from (default 0). When a fetch is truncated, ``total_chars`` reports the full length and ``offset`` returns the remainder."
           }
         }
       },
