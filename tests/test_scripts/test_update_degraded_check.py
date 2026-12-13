@@ -107,6 +107,7 @@ def _run(
     main_pid: str = _PID,
     pid_before: str | None = None,
     no_python: bool = False,
+    restart_shape: str | None = None,
     label: str = "case",
 ) -> tuple[str, str, int]:
     """Drive the shipped block. Returns (DEGRADED value, combined output, rc).
@@ -141,6 +142,7 @@ HEALTH_OK=true
 MANIFEST_DELTA_PY="$(cat "{REPO / "scripts" / "lib" / "manifest_delta.py"}")"
 MANIFEST_BEFORE={json.dumps(before_json)}
 SERVER_PID_BEFORE="{pid_b}"
+{'' if restart_shape is None else f'RESTART_SHAPE="{restart_shape}"'}
 _do_rollback() {{ echo "ROLLBACK-CALLED: $*"; exit 9; }}
 {_extract_degraded_block(text)}
 echo "DEGRADED=[${{DEGRADED:-}}]"
@@ -219,6 +221,27 @@ def test_all_ok_reports_nothing(tmp_path: Path, text: str) -> None:
     )
     assert rc == 0, out
     assert value == "", f"clean deploy must report nothing, got {value!r}"
+
+
+@pytest.mark.parametrize("prestop_shape", ["bridge-only", "bare-process"])
+def test_restored_systemd_server_is_checked_despite_prestop_shape(
+    tmp_path: Path, text: str, prestop_shape: str
+) -> None:
+    """Recovery can add genesis-server after RESTART_SHAPE was captured, and
+    _start_genesis_server starts the systemd unit first regardless of the old
+    process. A pre-stop bridge-only/bare-process shape must therefore not skip
+    the manifest check for the systemd server that actually came up: a hard
+    failure in its manifest must still be named."""
+    value, out, rc = _run(
+        tmp_path,
+        text,
+        before=_doc({"db": "ok", "router": "ok"}, _OLD_PID),
+        after=_doc({"db": "ok", "router": "failed: boom"}),
+        restart_shape=prestop_shape,
+        label=f"restored-{prestop_shape}",
+    )
+    assert rc == 0, out
+    assert value == "router", f"restored systemd server must be checked; got {value!r}"
 
 
 def test_improvement_is_not_reported(tmp_path: Path, text: str) -> None:
