@@ -175,6 +175,33 @@ def _open_regular(path):
         yield handle
 
 
+# Bytes re-read just below the extracted length to tell an append from a
+# rewrite. Claude Code only appends to a transcript; a rewrite normally also
+# replaces the inode, which the fingerprint compares on its own.
+_PREFIX_TAIL = 4096
+
+
+def _prefix_tail(handle, size: int) -> bytes:
+    start = max(0, size - _PREFIX_TAIL)
+    return os.pread(handle.fileno(), size - start, start)
+
+
+def _only_appended(fp: dict, observed: dict, before: bytes, handle) -> bool:
+    """The source grew after extraction began and the bytes read did not change:
+    same file and metadata, not shorter, and the same bytes below the old end.
+
+    Only the last ``_PREFIX_TAIL`` bytes below the old end are compared, so a
+    same-inode rewrite further back followed by an append is accepted for one
+    run (the next ingest rebuilds the source, since its size changed)."""
+    same = {k: v for k, v in fp.items() if k not in ("size", "mtime_ns")}
+    seen = {k: v for k, v in observed.items() if k not in ("size", "mtime_ns")}
+    return (
+        same == seen
+        and observed["size"] > fp["size"]
+        and _prefix_tail(handle, fp["size"]) == before
+    )
+
+
 def source_fingerprint(path: Path, st: os.stat_result | None = None) -> dict:
     fp = _fingerprint(st or path.stat())
     if path.name.startswith("agent-"):
@@ -592,10 +619,13 @@ def _build_source(
     # describe a different inode than the one extraction consumed, and comparing
     # only ``meta`` missed body churn. Compare the whole fingerprint afterwards.
     with _open_regular(path) as handle:
+        before = _prefix_tail(handle, st.st_size)
         res = extract_source(path, rel, stop_at=st.st_size, fh=handle)
         observed = source_fingerprint(path, os.fstat(handle.fileno()))
-    if observed != fp:
-        raise ValueError("source changed during extraction; retry required")
+        if observed != fp and not _only_appended(fp, observed, before, handle):
+            raise ValueError("source changed during extraction; retry required")
+    # A source that only grew was read up to its size at the start (stop_at);
+    # the record keeps that fingerprint, so the next ingest picks up the tail.
     key = srckey(rel)
     if key in source_keys(data):
         previous, reason = source_metadata(data, key)

@@ -989,6 +989,8 @@ class Repair:
         self._fds: list[int] = []
         self.update_fd: int | None = None  # update.lock's, handed to restore-hooks
         self.forward = False  # HEAD on `live` at the target: finishing a rollback
+        # A hand move's own row there: healed toward the target, `live` kept (owner ruling).
+        self.hand_forward = False
         self.start_mark: str | None = None  # at boot, the checkout as the heal found it
         self.torn = False  # _keep_index rebuilt the index from the tag (it changed the checkout)
 
@@ -1342,7 +1344,16 @@ class Repair:
             # no result; readers judge "unresolved" by the guard, not by it.
             # A switch killed before it wrote anything leaves only its locks.
             self._retire_locks(self._backup_dir())
+            hand = isinstance(state, dict) and state.get("writer") == "deploy_candidates"
+            if hand:
+                self._finish_hand_move(state, to, verdict, reason, raw)
             self._clear(raw)
+            # The tag only after the row is gone: a stop between the two leaves
+            # an orphan tag (the next hand move prunes it), never a row naming
+            # a tag that no longer resolves (HOLD, which no repair retires).
+            self._drop_hand_tag(state)
+            if hand and not os.path.lexists(self.state_path):
+                self._say("finished an interrupted hand move: its record is cleared")
             return 0
         if verdict != self.guard.MIXED_TREE:
             # At boot only the reason's first sentence: a HOLD reason carries its
@@ -1367,10 +1378,50 @@ class Repair:
                 self._say("the checkout is neither at its rollback tag nor on `live` at the target")
                 self._page("refused", "critical", verdict, reason, raw, _DOWN)
                 return 1
-            self.forward = True
+            # A hand move (writer deploy_candidates) has no rollback to finish:
+            # its move finished and only something since wrote toward the tag,
+            # so the tree is healed forward to the target and `live` stays.
+            if isinstance(state, dict) and state.get("writer") == "deploy_candidates":
+                self.hand_forward = True
+            else:
+                self.forward = True
         if self.boot and self._repeats(raw, f"{verdict}: {reason}"):
             return 1
         return self._heal(state, raw, to, index_lock)
+
+    def _finish_hand_move(self, state: dict, to: str, verdict: str, reason: str, raw: bytes) -> None:
+        """A hand move's own row (the engine's, no calling update.sh) that the
+        shared rule calls finished: when HEAD reached the target, put the git
+        hooks to what it holds, as the engine would have after its switch. The
+        caller then clears the row and only after that drops its tag. A hook
+        sync that fails or does not fit the boot deadline never keeps the row;
+        it says so with the command, paged at boot and printed by command (the
+        Guardian's drop is the repair path for a hook that blocks every
+        session, so a hook left behind must not go unsaid)."""
+        tag = self.guard._tag_commit(state, self.repo)
+        head = _out(self.repo, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        if tag and head == to and not self._restore_hooks(tag, to):
+            _log("the git hooks were not synced after an interrupted hand move")
+            body = (
+                "An interrupted live move finished, but its git hooks were not synced: run "
+                f"scripts/deploy_candidates restore-hooks {tag} {to}"
+            )
+            if not self.boot:
+                self._say(body)
+            self._page("kept", "critical", verdict, reason, raw, body=body)
+
+    def _drop_hand_tag(self, state: object) -> None:
+        """Delete a hand move's rollback tag once its row is gone. While any
+        state file stands the tag is kept (a row naming a tag that no longer
+        resolves is HOLD, which no repair retires); an orphan tag is harmless,
+        and the next hand move prunes it."""
+        if os.path.lexists(self.state_path):
+            return
+        if not isinstance(state, dict) or state.get("writer") != "deploy_candidates":
+            return
+        name = state.get("rollback_tag")
+        if isinstance(name, str) and name.startswith("live-move-"):
+            _git(self.repo, "tag", "-d", name, check=False)
 
     def _live_target(self, state: object) -> str | None:
         """The move's target of a live row (rule 6's record, or 6a's own_head)."""
@@ -1381,7 +1432,13 @@ class Repair:
 
     def _heal(self, state: dict, raw: bytes, to: str, index_lock: str) -> int:
         repo = self.repo
-        self.tag = tag = self.guard._tag_commit(state, repo)
+        tag = self.guard._tag_commit(state, repo)
+        if self.hand_forward:
+            # Healed toward the target: it takes the tag's part in every step
+            # below (what is restored, the report's `tag`, the hooks' `after`),
+            # and the move's rollback point is the other side. HEAD stays.
+            tag, to = to, tag
+        self.tag = tag
         if _out(repo, "rev-parse", "--verify", "HEAD^{commit}") != (to if self.forward else tag):
             raise RepairError("HEAD moved while the repair judged it")
         self.fmt = _out(repo, "rev-parse", "--show-object-format")
@@ -1433,6 +1490,14 @@ class Repair:
                 why = cas.stderr.decode(errors="replace").strip()
                 result = f"unresolved: `live` could not be moved from {to[:12]} to the tag ({why})"
                 return self._finish(backup, manifest, result, 1)
+            manifest["hooks"] = self._put_hooks_back(backup, manifest, to, tag)
+        elif self.hand_forward:
+            # The engine syncs the hooks after its switch, which a killed move
+            # may not have reached: as the finished case (_finish_hand_move),
+            # from the rollback point to the target; a failure stays pending
+            # and the next run retries it (_retry_hooks: `live` is the target).
+            manifest["hooks"] = "pending"
+            write_json(os.path.join(backup, "REPAIR.json"), manifest, private=True)
             manifest["hooks"] = self._put_hooks_back(backup, manifest, to, tag)
         _git(repo, "update-index", "-q", "--refresh", check=False)
         return self._after(backup, manifest, state, raw, readable, index_lock)
@@ -1755,6 +1820,7 @@ class Repair:
             if dirty or os.path.lexists(index_lock):
                 return self._finish(backup, manifest, "unresolved: the tree is not clean", 1)
             self._clear(raw)
+            self._drop_hand_tag(state)
             return self._finish(backup, manifest, "healed (the target was unreadable)", 0)
         judged = state
         move = state.get("live_move")
@@ -1766,6 +1832,7 @@ class Repair:
         verdict, reason = self.guard.state_verdict(judged, self.repo)
         if verdict == self.guard.SAFE:
             self._clear(raw)
+            self._drop_hand_tag(state)
             return self._finish(backup, manifest, "healed", 0)
         if verdict in (self.guard.GUARDS, self.guard.HOLD):
             # The tree is the tag's on the move's paths; what still guards is not
@@ -1830,7 +1897,12 @@ class Repair:
         if self.boot:
             manifest["end_mark"] = _end_mark(self.repo)
         write_json(os.path.join(backup, "REPAIR.json"), manifest, private=True)
-        body = f"{result}. The checkout went back to {manifest['tag'][:12]}; what changed is saved in {backup}."
+        went = (
+            f"The checkout was put to the hand move's target {manifest['tag'][:12]} (`live` kept)"
+            if self.hand_forward
+            else f"The checkout went back to {manifest['tag'][:12]}"
+        )
+        body = f"{result}. {went}; what changed is saved in {backup}."
         foreign = sum(1 for r in manifest["paths"] if r["class"] == "foreign")
         if foreign:
             cmd = f"scripts/deploy_candidates repair-move --restore {manifest['ts']}"
@@ -2154,8 +2226,8 @@ EXPLAIN = """The repair's steps, by hand, for when it cannot run:
    delete the others.
 3. HEAD on `live` at the target (a rollback killed partway): then
    git update-ref refs/heads/live <tag> <target>. The git hooks the rebuild
-   installed are put back by restore-hooks <target> <tag>, which needs update.lock
-   held for it, and no by-hand route takes it: once the kit is installed,
+   installed are put back by scripts/deploy_candidates restore-hooks <target> <tag>,
+   which takes update.lock itself. Once the kit is installed, you can instead
    re-run scripts/deploy_candidates repair-move (it retries pending hooks).
 4. Once scripts/lib/update_state_guard.py <state> <repo> exits 10, remove the state."""
 
