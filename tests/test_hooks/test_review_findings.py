@@ -239,13 +239,13 @@ def test_freshness_reads_the_primary_constant(guard, monkeypatch):
         {"login": ACME_CODEX, "commit_id": H, "state": "COMMENTED"},
     )
     assert guard._codex_reviews("1") == [
-        {"commit_id": "b" * 40, "state": "COMMENTED", "reply_wrapper": False}
+        {"commit_id": "b" * 40, "state": "COMMENTED", "reply_wrapper": False, "submitted_at": None}
     ]
     # Bound to the constant, not a copy: moving it moves freshness and the
     # substitute exclusion with it.
     monkeypatch.setattr(rf, "CODEX_LOGIN", ACME_CODEX)
     assert guard._codex_reviews("1") == [
-        {"commit_id": H, "state": "COMMENTED", "reply_wrapper": False}
+        {"commit_id": H, "state": "COMMENTED", "reply_wrapper": False, "submitted_at": None}
     ]
     assert rf.is_substitute_candidate(CODEX, "Bot") is True
     assert rf.is_substitute_candidate(ACME_CODEX, "Bot") is False

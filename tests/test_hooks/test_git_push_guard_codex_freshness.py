@@ -1456,7 +1456,7 @@ class TestReportFreshnessUnreadable:
         monkeypatch.setattr(
             _mod, "_check_codex_reviewed_head", lambda n, repo=None: (False, "", HEAD)
         )
-        monkeypatch.setattr(_mod, "_latest_codex_reviewed_sha", lambda n, repo=None: None)
+        monkeypatch.setattr(_mod, "_latest_codex_review", lambda n, repo=None: None)
         monkeypatch.setattr(_mod, "_pr_head_sha", lambda n, repo=None: None)
         _mod.check_pr_report("5")
         out = capsys.readouterr().out
@@ -3961,3 +3961,428 @@ class TestCodexSignalGraphqlFlags:
                 "-F", "number=42",
             ]
         ]
+
+# A base change at _RETARGET; a review counts again from _READY (30 minutes on).
+_RETARGET = "2026-12-12T22:12:02Z"
+_READY = "2026-12-12T22:42:02Z"
+_DEVIN = "devin-ai-integration[bot]"
+_CODERABBIT = "coderabbitai[bot]"
+_NO_REVIEW = object()  # _substitute: no review record at all
+
+
+def _base_changes(*times, count=None):
+    """The ``_BASE_CHANGES_QUERY`` answer: one node per base change."""
+    return json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "timelineItems": {
+                            "filteredCount": len(times) if count is None else count,
+                            "nodes": [{"createdAt": t} for t in times],
+                        }
+                    }
+                }
+            }
+        }
+    )
+
+
+def _timed_review(commit_id, submitted_at, *, login=_CODEX, body=_REAL_BODY):
+    """A review record carrying ``submitted_at`` (omitted when None)."""
+    record = {"login": login, "commit_id": commit_id, "body": body}
+    if submitted_at is not None:
+        record["submitted_at"] = submitted_at
+    return json.dumps(record)
+
+
+def _coderabbit_run(completed_at=None):
+    """CodeRabbit's finished run at HEAD for PR 1 (see test_check_run_substitute)."""
+    run = {
+        "url": "https://api.github.com/repos/o/r/check-runs/1",
+        "name": "CodeRabbit",
+        "head_sha": HEAD,
+        "status": "completed",
+        "conclusion": "success",
+        "app": {"id": 347564, "slug": "coderabbitai"},
+        "output": {"title": "Finished"},
+        "details_url": "https://app.coderabbit.ai/change-stack/o/r/pull/1?scope=x",
+    }
+    if completed_at is not None:
+        run["completed_at"] = completed_at
+    return json.dumps({"total_count": 1, "check_runs": [run]})
+
+
+class TestReviewObjectAfterBaseChange:
+    """A Codex review OBJECT names a commit, not the base it was computed against, so
+    after a retarget it vouches for the current diff only when it was submitted at or
+    after the newest base change plus the cool-down (owner ruling 2026-12-13). The
+    same rule binds every arm that accepts a review object, and the substitute."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh_pass_reason(self):
+        _mod._FRESHNESS_PASS.clear()
+        yield
+        _mod._FRESHNESS_PASS.clear()
+
+    def _setup(self, monkeypatch, *reviews, base_changes=(_RETARGET,)):
+        monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
+        monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", "\n".join(reviews))
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", _base_changes(*base_changes))
+
+    @staticmethod
+    def _trivial_delta(monkeypatch):
+        monkeypatch.setattr(_mod, "_classify_post_review_delta", lambda r, h, repo: "inline")
+
+    @staticmethod
+    def _base_advance(monkeypatch):
+        monkeypatch.setattr(_mod, "_classify_post_review_delta", lambda r, h, repo: "substantial")
+        monkeypatch.setattr(_mod, "_pr_base_sha", lambda n, repo=None: "ba5e" * 10)
+        monkeypatch.setattr(_mod, "_classify_base_advance_delta", lambda r, h, b, repo: "inline")
+
+    def _arm(self, monkeypatch, arm):
+        if arm == "trivial":
+            self._trivial_delta(monkeypatch)
+        elif arm == "base-advance":
+            self._base_advance(monkeypatch)
+
+    # -- arm 1: the review at head --------------------------------------------------
+
+    def test_a_review_at_head_from_before_the_cooldown_refuses_with_the_remedy(self, monkeypatch):
+        self._setup(monkeypatch, _timed_review(HEAD, "2026-12-12T22:20:00Z"))
+        block, msg, verified = _mod._check_codex_reviewed_head("1")
+        assert block is True and verified is None
+        assert "2026-12-12 22:20:00 UTC" in msg
+        assert "2026-12-12 22:42:02 UTC" in msg
+        assert "push an empty commit" in msg
+        assert "'@codex review'" in msg
+        assert "owner's yes" in msg
+
+    @pytest.mark.parametrize("submitted", [_READY, "2026-12-13T01:00:00Z"])
+    def test_a_review_at_head_from_the_cooldown_end_on_passes(self, monkeypatch, submitted):
+        self._setup(monkeypatch, _timed_review(HEAD, submitted))
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+        assert _mod._FRESHNESS_PASS == {"head": HEAD, "reason": "current, after base change"}
+
+    def test_a_review_at_head_with_no_time_refuses(self, monkeypatch):
+        self._setup(monkeypatch, _timed_review(HEAD, None))
+        block, msg, _ = _mod._check_codex_reviewed_head("1")
+        assert block is True
+        assert "no readable time" in msg
+
+    def test_the_newest_base_change_decides(self, monkeypatch):
+        """After an OLD retarget's cool-down, inside the newest one's."""
+        self._setup(
+            monkeypatch,
+            _timed_review(HEAD, "2026-12-12T22:30:00Z"),
+            base_changes=("2026-12-12T04:54:24Z", _RETARGET),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    def test_a_refused_review_at_head_does_not_fall_to_the_clean_signal(self, monkeypatch):
+        """The owner kept the clean-signal veto: a review object at head still bars a
+        clean comment there, so the block sends the reader to move the head."""
+        self._setup(monkeypatch, _timed_review(HEAD, "2026-12-12T22:20:00Z"))
+        monkeypatch.setattr(
+            _mod,
+            "_codex_clean_signal_at_head",
+            lambda *a, **k: pytest.fail("the clean-signal path was consulted"),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    # -- arms 2 and 3: a stale review with an inline delta ---------------------------
+
+    @pytest.mark.parametrize("arm", ["trivial", "base-advance"])
+    @pytest.mark.parametrize("submitted", ["2026-12-12T22:20:00Z", None])
+    def test_a_stale_review_from_before_the_cooldown_refuses(self, monkeypatch, arm, submitted):
+        self._setup(monkeypatch, _timed_review(STALE, submitted))
+        self._arm(monkeypatch, arm)
+        block, msg, verified = _mod._check_codex_reviewed_head("1")
+        assert block is True and verified is None
+        assert f"it reviewed {STALE[:12]}" in msg
+        assert "2026-12-12 22:42:02 UTC" in msg
+        assert "newest base change" in msg
+
+    @pytest.mark.parametrize(
+        ("arm", "reason"),
+        [
+            ("trivial", f"STALE review of {STALE[:12]}, delta since is trivial, after base change"),
+            (
+                "base-advance",
+                f"STALE review of {STALE[:12]}, base-advance delta inline, after base change",
+            ),
+        ],
+    )
+    def test_a_stale_review_from_the_cooldown_end_on_passes(self, monkeypatch, arm, reason):
+        self._setup(monkeypatch, _timed_review(STALE, _READY))
+        self._arm(monkeypatch, arm)
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+        assert _mod._FRESHNESS_PASS["reason"] == reason
+
+    # -- no base change, and when the history is read -------------------------------
+
+    @pytest.mark.parametrize("arm", ["head", "trivial", "base-advance"])
+    def test_no_base_change_leaves_every_arm_as_it_was(self, monkeypatch, arm):
+        """An untimed review passes, as it did before the rule existed."""
+        self._setup(
+            monkeypatch, _timed_review(HEAD if arm == "head" else STALE, None), base_changes=()
+        )
+        self._arm(monkeypatch, arm)
+        assert _mod._check_codex_reviewed_head("1") == (False, "", HEAD)
+        assert "after base change" not in _mod._FRESHNESS_PASS["reason"]
+
+    @pytest.mark.parametrize("case", ["no-review", "stale-substantial"])
+    def test_no_base_change_read_when_no_arm_accepts(self, monkeypatch, case):
+        if case == "no-review":
+            self._setup(monkeypatch)
+        else:
+            self._setup(monkeypatch, _timed_review(STALE, _READY))
+            monkeypatch.setattr(
+                _mod, "_classify_post_review_delta", lambda r, h, repo: "substantial"
+            )
+            monkeypatch.setattr(_mod, "_pr_base_sha", lambda n, repo=None: None)
+        monkeypatch.setattr(
+            _mod,
+            "_base_change_ready_at",
+            lambda *a, **k: pytest.fail("the base-change history was read"),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param("not json", id="garbage"),
+            pytest.param("null", id="null"),
+            pytest.param(json.dumps({"errors": [{"message": "x"}]}), id="errors"),
+            pytest.param(_base_changes(_RETARGET, count=2), id="count-past-the-page"),
+            pytest.param(_base_changes(count=1), id="count-without-nodes"),
+            pytest.param(_base_changes(_RETARGET, count="1"), id="count-not-an-int"),
+            pytest.param(_base_changes("not a time"), id="bad-time"),
+        ],
+    )
+    @pytest.mark.parametrize("arm", ["head", "trivial"])
+    def test_an_unreadable_base_change_history_blocks_an_accepted_review(
+        self, monkeypatch, raw, arm
+    ):
+        self._setup(monkeypatch, _timed_review(HEAD if arm == "head" else STALE, _READY))
+        self._arm(monkeypatch, arm)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", raw)
+        block, msg, verified = _mod._check_codex_reviewed_head("1")
+        assert block is True and verified is None
+        assert "base-change history could not be read" in msg
+
+    # -- the reader -----------------------------------------------------------------
+
+    def test_the_reader_returns_the_newest_change_plus_the_cooldown(self, monkeypatch):
+        monkeypatch.setenv(
+            "_TEST_GH_BASE_CHANGES", _base_changes("2026-12-12T04:54:24Z", _RETARGET)
+        )
+        assert _mod._base_change_ready_at("1") == _mod._github_time(_READY)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", _base_changes())
+        assert _mod._base_change_ready_at("1") is None
+
+    @pytest.mark.parametrize(
+        ("repo", "flags"),
+        [
+            ("12345/my-repo", ["-f", "owner=12345", "-f", "name=my-repo"]),
+            (None, ["-F", "owner={owner}", "-F", "name={repo}"]),
+        ],
+    )
+    def test_the_live_read_is_one_memoised_graphql_call(self, monkeypatch, repo, flags):
+        monkeypatch.delenv("_TEST_GH_BASE_CHANGES", raising=False)
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=_base_changes(_RETARGET), stderr="")
+
+        monkeypatch.setattr(_mod.subprocess, "run", fake_run)
+        first = _mod._base_change_ready_at("42", repo=repo)
+        assert first == _mod._github_time(_READY)
+        assert _mod._base_change_ready_at("42", repo=repo) == first
+        assert seen == [
+            [
+                "gh",
+                "api",
+                "graphql",
+                "-f",
+                f"query={_mod._BASE_CHANGES_QUERY}",
+                *flags,
+                "-F",
+                "number=42",
+            ]
+        ]
+
+    def test_a_failed_live_read_is_unreadable_and_not_memoised(self, monkeypatch):
+        monkeypatch.delenv("_TEST_GH_BASE_CHANGES", raising=False)
+        answers = iter(
+            [
+                subprocess.CompletedProcess([], 1, "", "boom"),
+                subprocess.CompletedProcess([], 0, _base_changes(), ""),
+            ]
+        )
+        monkeypatch.setattr(_mod.subprocess, "run", lambda argv, **kw: next(answers))
+        assert _mod._base_change_ready_at("7") == _mod._BASE_CHANGES_UNREADABLE
+        assert _mod._base_change_ready_at("7") is None
+
+    def test_the_query_reads_only_base_changes_with_their_times(self):
+        q = _mod._BASE_CHANGES_QUERY
+        assert "BASE_REF_CHANGED_EVENT" in q and "last: 50" in q
+        assert "filteredCount" in q and "BaseRefChangedEvent { createdAt }" in q
+        assert "comments" not in q
+
+    def test_the_review_record_carries_its_submitted_time(self, monkeypatch):
+        monkeypatch.setenv(
+            "_TEST_GH_CODEX_REVIEWS",
+            _timed_review(STALE, "2026-12-12T22:20:00Z") + "\n" + _timed_review(HEAD, None),
+        )
+        assert _mod._latest_codex_review("1") == (HEAD, None)
+        assert _mod._codex_reviews("1")[0]["submitted_at"] == _mod._github_time(
+            "2026-12-12T22:20:00Z"
+        )
+
+    # -- the substitute ---------------------------------------------------------------
+
+    def _substitute(self, monkeypatch, *, review_at=_NO_REVIEW, run_completed=None, runs=True):
+        """``review_at``: a time, None for an untimed record, or no record at all."""
+        reviews = (
+            []
+            if review_at is _NO_REVIEW
+            else [_timed_review(HEAD, review_at, login=_DEVIN, body="Devin Review found 0 issues")]
+        )
+        self._setup(monkeypatch, *reviews)
+        if runs:
+            monkeypatch.setenv("_TEST_GH_CHECK_RUNS", _coderabbit_run(run_completed))
+
+    def test_a_substitute_review_from_before_the_cooldown_is_not_counted(self, monkeypatch):
+        self._substitute(monkeypatch, review_at="2026-12-12T22:20:00Z", runs=False)
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == ([], [])
+        out: list = []
+        block, msg, _ = _mod._check_codex_reviewed_head("1", substitute=True, substitute_out=out)
+        assert block is True and not out
+        assert "Not counted" in msg and _DEVIN in msg and "2026-12-12 22:42:02 UTC" in msg
+
+    def test_a_substitute_review_from_the_cooldown_end_on_counts(self, monkeypatch):
+        self._substitute(monkeypatch, review_at=_READY, runs=False)
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == ([_DEVIN], [])
+        out: list = []
+        block, _msg, verified = _mod._check_codex_reviewed_head(
+            "1", substitute=True, substitute_out=out
+        )
+        assert block is False and verified == HEAD and out[0]["reviewers"] == [_DEVIN]
+
+    @pytest.mark.parametrize("completed", ["2026-12-12T22:20:00Z", None])
+    def test_a_check_run_finished_before_the_cooldown_is_not_counted(self, monkeypatch, completed):
+        self._substitute(monkeypatch, run_completed=completed)
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == ([], [])
+        assert _mod._SUBSTITUTE_EARLY == [_CODERABBIT]
+
+    def test_a_check_run_finished_from_the_cooldown_end_on_counts(self, monkeypatch):
+        self._substitute(monkeypatch, run_completed=_READY)
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == ([_CODERABBIT], [])
+
+    def test_with_no_base_change_an_untimed_substitute_still_counts(self, monkeypatch):
+        """Both an untimed review object and an untimed check run, as before the rule."""
+        self._substitute(monkeypatch, review_at=None, run_completed=None)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", _base_changes())
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == ([_DEVIN, _CODERABBIT], [])
+
+    def test_an_unreadable_base_change_history_makes_the_substitute_unreadable(self, monkeypatch):
+        self._substitute(monkeypatch, review_at=_READY)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        assert _mod._substitute_reviewers_at_head("1", HEAD) is None
+        block, msg, _ = _mod._check_codex_reviewed_head("1", substitute=True, substitute_out=[])
+        assert block is True and "could not be evaluated" in msg
+
+    def test_an_unreadable_history_found_through_a_check_run_is_unreadable_too(self, monkeypatch):
+        self._substitute(monkeypatch, run_completed=_READY)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        assert _mod._substitute_reviewers_at_head("1", HEAD) is None
+
+    @pytest.mark.parametrize("elsewhere", [False, True])
+    def test_the_history_is_not_read_when_nothing_at_head_would_count(
+        self, monkeypatch, elsewhere
+    ):
+        reviews = (
+            [_timed_review(STALE, _READY, login=_DEVIN, body="Devin Review found 0 issues")]
+            if elsewhere
+            else []
+        )
+        self._setup(monkeypatch, *reviews)
+        monkeypatch.setattr(
+            _mod,
+            "_base_change_ready_at",
+            lambda *a, **k: pytest.fail("the base-change history was read"),
+        )
+        expected = ([], [(_DEVIN, STALE)] if elsewhere else [])
+        assert _mod._substitute_reviewers_at_head("1", HEAD) == expected
+
+    # -- the --check-pr row -------------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        ("kind", "login"),
+        [("review", _DEVIN), ("check-run", _CODERABBIT)],
+    )
+    def test_the_row_says_a_review_was_set_aside_not_that_nobody_reviewed(
+        self, monkeypatch, kind, login
+    ):
+        if kind == "review":
+            self._substitute(monkeypatch, review_at="2026-12-12T22:20:00Z", runs=False)
+        else:
+            self._substitute(monkeypatch, run_completed="2026-12-12T22:20:00Z")
+        note = _mod._substitute_available_note("1")
+        assert note == (
+            " — before the base-change cool-down ended (2026-12-12 22:42:02 UTC), "
+            f"{login} reviewed this head"
+        )
+
+    def test_the_row_says_the_history_was_unreadable(self, monkeypatch):
+        self._substitute(monkeypatch, review_at=_READY, runs=False)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        assert _mod._substitute_available_note("1") == (
+            " — substitute not ruled out: base-change history unreadable"
+        )
+
+    def test_the_row_is_unchanged_with_no_base_change(self, monkeypatch):
+        self._substitute(monkeypatch, runs=False)
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", _base_changes())
+        assert _mod._substitute_available_note("1") == ""
+
+    # -- every new line survives the report's per-line cap --------------------------
+
+    def _messages(self, monkeypatch):
+        """Each new block message, by name."""
+        got = {}
+        self._setup(monkeypatch, _timed_review(HEAD, "2026-12-12T22:20:00Z"))
+        got["arm1-early"] = _mod._check_codex_reviewed_head_core("12345")[1]
+        self._setup(monkeypatch, _timed_review(STALE, "2026-12-12T22:20:00Z"))
+        self._trivial_delta(monkeypatch)
+        got["stale-early"] = _mod._check_codex_reviewed_head_core("12345")[1]
+        monkeypatch.setenv("_TEST_GH_BASE_CHANGES", "not json")
+        got["unreadable"] = _mod._check_codex_reviewed_head_core("12345")[1]
+        self._substitute(monkeypatch, review_at="2026-12-12T22:20:00Z", runs=False)
+        got["substitute-early"] = _mod._check_codex_reviewed_head(
+            "1", substitute=True, substitute_out=[]
+        )[1]
+        return got
+
+    def test_every_time_sha_and_remedy_line_survives_the_report_cap(self, monkeypatch):
+        msgs = self._messages(monkeypatch)
+        # The lines this change added (the substitute message keeps its older lines).
+        facts = ("UTC", HEAD[:12], STALE[:12], "@codex review", "empty commit", "Retry")
+        for name, msg in msgs.items():
+            if name == "substitute-early":
+                msg = "\n".join(x for x in msg.split("\n") if x.startswith("Not counted"))
+            assert msg, name
+            kept = _mod._sanitize_gate_text(msg).split("\n")
+            carrying = [line for line in msg.split("\n") if any(f in line for f in facts)]
+            assert carrying, name
+            for line in carrying:
+                assert len(line) <= _mod._GATE_TEXT_MAX_CHARS, (name, len(line), line)
+                assert line in kept, (name, line)
+        assert "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in (
+            msgs["arm1-early"].split("\n")
+        )
+        assert "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in (
+            msgs["stale-early"].split("\n")
+        )

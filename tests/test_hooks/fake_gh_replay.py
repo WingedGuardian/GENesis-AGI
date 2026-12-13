@@ -195,6 +195,7 @@ def _normalize(document: str) -> str:
 #: ``test_every_stored_graphql_document_matches_the_live_query`` names the one to
 #: re-record. Sources: ``base_ref`` is the local ``query`` in
 #: ``git_push_guard._pr_base_sha``; ``codex_signal`` is ``_CODEX_SIGNAL_QUERY``;
+#: ``base_changes`` is ``_BASE_CHANGES_QUERY`` (a review against a retarget);
 #: ``outside_pr`` is ``_OUTSIDE_PR_QUERY``; the two ``review_budget`` documents are
 #: ``review_budget._graphql_query`` of the connections in ``_REVIEW_BUDGET_READS``;
 #: ``delivery_changes`` is ``delivery_marker._CHANGES_Q`` (the delivery row);
@@ -224,6 +225,12 @@ GRAPHQL_DOCUMENTS = {
         " } } } } timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT,"
         " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT], first: 1) { filteredCount"
         " nodes { __typename } } baseChanges: timelineItems(itemTypes:"
+        " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
+        " BaseRefChangedEvent { createdAt } } } } } }"
+    ),
+    "base_changes": (
+        "query($owner: String!, $name: String!, $number: Int!) { repository(owner:"
+        " $owner, name: $name) { pullRequest(number: $number) { timelineItems(itemTypes:"
         " [BASE_REF_CHANGED_EVENT], last: 50) { filteredCount nodes { ... on"
         " BaseRefChangedEvent { createdAt } } } } } }"
     ),
@@ -301,6 +308,7 @@ _GRAPHQL_VARIABLES = {
     "base_ref": {"owner": "-f", "name": "-f", "ref": "-f"},
     "blob_oids": {"owner": "-f", "name": "-f", "a": "-f", "b": "-f"},
     "codex_signal": {"owner": "-f", "name": "-f", "number": "-F"},
+    "base_changes": {"owner": "-f", "name": "-f", "number": "-F"},
     "outside_pr": {"owner": "-f", "name": "-f", "num": "-F"},
     "review_budget": {"owner": "-f", "name": "-f", "number": "-F"},
     "review_budget_reread": {"owner": "-f", "name": "-f", "number": "-F"},
