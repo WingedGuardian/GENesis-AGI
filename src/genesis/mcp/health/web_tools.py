@@ -764,9 +764,7 @@ async def web_fetch(
 ) -> dict:
     """Fetch URL(s) and return clean text content.
 
-    Smart fallback chain: TinyFish (anti-bot, JS rendering) → Scrapling
-    (TLS impersonation) → Ladder (Googlebot proxy) → Crawl4AI (local
-    Playwright) → httpx (plain).
+    Auto fallback order: TinyFish → Scrapling → Ladder → Crawl4AI → httpx.
 
     Args:
         url: Single URL to fetch.
@@ -785,10 +783,6 @@ async def web_fetch(
     Returns dict with: url, title, content, backend_used, status_code,
     truncated, total_chars, error, latency_ms. For multi-URL: results[]
     array (each entry also carries total_chars).
-
-    Prefer this over CC WebFetch for anti-bot sites, JS-heavy SPAs, parallel
-    fetches (urls) and background sessions. Use CC WebFetch for AI-processed
-    summaries, browser_navigate to interact with a page.
 
     YouTube: with backend "auto", a video URL returns its metadata,
     description and transcript (captions, preferring the video's own
@@ -891,6 +885,13 @@ async def _web_fetch_unwrapped(
     max_chars: int,
     offset: int = 0,
 ) -> dict:
+    """Route a fetch to the video overlay or the ordinary chain.
+
+    Callers reach this through the ``web_fetch`` MCP tool: prefer it over CC
+    WebFetch for anti-bot sites, JS-heavy SPAs, parallel fetches (urls) and
+    background sessions; use CC WebFetch for AI-processed summaries, and
+    ``browser_navigate`` to interact with a page.
+    """
     from genesis.mcp.health.youtube_route import fetch_youtube
 
     if urls:

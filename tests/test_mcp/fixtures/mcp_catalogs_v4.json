@@ -2886,7 +2886,7 @@
     {
       "name": "web_fetch",
       "title": "Web Fetch",
-      "description": "Fetch URL(s) and return clean text content.\n\nSmart fallback chain: TinyFish (anti-bot, JS rendering) → Scrapling\n(TLS impersonation) → Ladder (Googlebot proxy) → Crawl4AI (local\nPlaywright) → httpx (plain).",
+      "description": "Fetch URL(s) and return clean text content.\n\nAuto fallback order: TinyFish → Scrapling → Ladder → Crawl4AI → httpx.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -2923,8 +2923,8 @@
           },
           "offset": {
             "default": 0,
-            "type": "integer",
-            "description": "Character offset to start reading from (default 0). When a fetch is truncated, ``total_chars`` reports the full length and ``offset`` returns the remainder."
+            "description": "Character offset to start reading from (default 0). When a\nfetch is truncated, ``total_chars`` reports the full length and\n``offset`` returns the remainder.",
+            "type": "integer"
           }
         }
       },

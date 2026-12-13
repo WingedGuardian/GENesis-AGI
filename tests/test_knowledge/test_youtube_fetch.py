@@ -328,7 +328,7 @@ def web(monkeypatch):
 
     calls = {"page": [], "yt": []}
 
-    async def page(url, backend="auto", max_chars=50000):
+    async def page(url, backend="auto", max_chars=50000, offset=0):
         calls["page"].append(url)
         return {"url": url, "content": "page", "backend_used": "scrapling", "error": None}
 
@@ -618,7 +618,7 @@ async def test_a_raising_batch_backend_does_not_sink_the_transcripts(web, monkey
     set_fetch("t")
     _no_page_chain(monkeypatch)
 
-    async def boom(urls, max_chars=50000):
+    async def boom(urls, max_chars=50000, offset=0):
         raise RuntimeError("batch backend exploded")
 
     monkeypatch.setattr(web_tools, "_impl_web_fetch_multi", boom)
