@@ -10,7 +10,8 @@ Recovery actions in escalation order:
                        by genesis-server booting from `live`'s new tip (#2978)
 5. RESTART_CONTAINER — incus restart genesis
 6. SNAPSHOT_ROLLBACK — incus snapshot restore genesis {last_healthy}
-7. ESCALATE          — alert user, stop automated recovery
+7. VENV_REBUILD      — rebuild the container's Python venv (#2071)
+8. ESCALATE          — alert user, stop automated recovery
 
 Each step: pre-alert → pre-snapshot → execute → wait → verify → post-alert.
 With recovery.live_engine on and the checkout on `live`, no action runs while
@@ -1081,30 +1082,64 @@ class RecoveryEngine:
     async def _venv_rebuild(self, container: str) -> tuple[bool, str]:
         """Rebuild the Python venv inside the container.
 
-        Deletes the existing .venv if broken (no python/pip) and recreates it.
+        The interpreter is resolved in the container's login shell (the
+        bootstrap's PYTHON_BIN is assigned in its own process and is not
+        exported there), and a replacement venv is built beside the old one
+        and swapped in only once it works: a failed rebuild never leaves the
+        install with no venv. A venv whose entry points are executable but
+        whose interpreter does not run counts as broken, and a missing pip is
+        repaired in place instead of costing the installed packages.
         Runs inside the container as the ubuntu user, outside the dependent
         process (the host Guardian), so it is safe to uninstall the runtime
         being rebuilt.
         """
         cname = self._config.container_name
         venv_cmd = (
-            f'if [[ ! -d "$HOME/genesis/.venv" ]] || '
-            f'[[ ! -x "$HOME/genesis/.venv/bin/python" ]] || '
-            f'[[ ! -x "$HOME/genesis/.venv/bin/pip" ]]; then\n'
-            f'    [[ -d "$HOME/genesis/.venv" ]] && '
-            f'rm -rf "$HOME/genesis/.venv";\n'
-            f'    echo "  Creating venv (using $PYTHON_BIN)..."\n'
-            f'    "$PYTHON_BIN" -m venv "$HOME/genesis/.venv"\n'
-            f'fi'
+            'venv="$HOME/genesis/.venv"\n'
+            'py="$(command -v python3.12 || command -v python3)"\n'
+            'if [ -z "$py" ] || ! "$py" -c "" >/dev/null 2>&1; then\n'
+            '    echo "No usable Python interpreter to build a venv; leaving $venv in place" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'if [ -x "$venv/bin/python" ] && "$venv/bin/python" -c "" >/dev/null 2>&1; then\n'
+            '    if [ -x "$venv/bin/pip" ]; then\n'
+            '        echo "  Venv is healthy; nothing to rebuild"\n'
+            '        exit 0\n'
+            '    fi\n'
+            '    echo "  pip is missing; repairing it in place"\n'
+            '    if "$venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1; then\n'
+            '        echo "  Venv pip repaired"\n'
+            '        exit 0\n'
+            '    fi\n'
+            'fi\n'
+            'tmp="${venv}.rebuild.$$"\n'
+            'rm -rf "$tmp"\n'
+            'echo "  Creating replacement venv (using $py)..."\n'
+            'if ! "$py" -m venv "$tmp"; then\n'
+            '    rm -rf "$tmp"\n'
+            '    echo "Could not create a replacement venv; keeping $venv" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'rm -rf "${venv}.old"\n'
+            'if [ -d "$venv" ]; then mv "$venv" "${venv}.old"; fi\n'
+            'if ! mv "$tmp" "$venv"; then\n'
+            '    rm -rf "$tmp"\n'
+            '    if [ -d "${venv}.old" ]; then mv "${venv}.old" "$venv"; fi\n'
+            '    echo "Could not swap in the replacement venv" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'rm -rf "${venv}.old"\n'
+            'echo "  Venv rebuilt"'
         )
-        rc, _, stderr = await _run_subprocess(
+        rc, out, stderr = await _run_subprocess(
             "incus", "exec", cname, "--",
             "su", "-", "ubuntu", "-c", venv_cmd,
             timeout=120.0,
         )
         if rc != 0:
-            return False, f"Venv rebuild failed (exit {rc}): {stderr}"
-        return True, "Python venv rebuilt"
+            return False, f"Venv rebuild failed (exit {rc}): {stderr or out or 'no output'}"
+        last = out.splitlines()[-1].strip() if out else ""
+        return True, last or "Python venv rebuilt"
 
     async def _escalate(self, diagnosis: DiagnosisResult) -> RecoveryResult:
         """Send escalation alert — no automated recovery."""

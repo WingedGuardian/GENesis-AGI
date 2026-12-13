@@ -294,9 +294,10 @@ class TestRecoveryAction:
 
     def test_all_actions_defined(self) -> None:
         actions = list(RecoveryAction)
-        assert len(actions) == 7
+        assert len(actions) == 8
         assert RecoveryAction.RESTART_SERVICES in actions
         assert RecoveryAction.IO_TRIAGE in actions
+        assert RecoveryAction.VENV_REBUILD in actions
         assert RecoveryAction.ESCALATE in actions
 
     def test_escalation_order(self) -> None:
@@ -307,9 +308,18 @@ class TestRecoveryAction:
             RecoveryAction.REVERT_CODE,
             RecoveryAction.RESTART_CONTAINER,
             RecoveryAction.SNAPSHOT_ROLLBACK,
+            RecoveryAction.VENV_REBUILD,
             RecoveryAction.ESCALATE,
         ]
         assert all(a in RecoveryAction for a in ordered)
+        assert list(RecoveryAction) == ordered
+
+    def test_the_diagnosis_prompt_offers_every_action(self) -> None:
+        from genesis.guardian.diagnosis import _build_diagnosis_prompt
+
+        prompt = _build_diagnosis_prompt(_snap(), "", "genesis")
+        for action in RecoveryAction:
+            assert action.value in prompt, action
 
 
 def test_prompt_includes_essential_knowledge(tmp_path, monkeypatch):

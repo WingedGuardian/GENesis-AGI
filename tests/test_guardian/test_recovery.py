@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -674,3 +678,143 @@ async def test_a_cancelled_subprocess_kills_and_reaps_its_child(tmp_path):
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
+
+
+# ── #2071: the venv repair ───────────────────────────────────────────────────
+
+
+class TestRecoveryVenvRebuild:
+    """The repair never sacrifices a venv it cannot replace, and treats a venv
+    whose entry points exist but whose interpreter does not run as broken."""
+
+    @staticmethod
+    def _stub(path: Path, body: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    @classmethod
+    def _python(
+        cls, bin_dir: Path, *, alive: bool = True, venv_rc: int = 0,
+        ensurepip_rc: int = 0,
+    ) -> Path:
+        """An outside interpreter: `-c` says whether it runs, `-m venv` builds
+        a venv whose python is this same stub, `-m ensurepip` adds its pip."""
+        return cls._stub(bin_dir / "python3.12", f"""\
+case "$1" in
+-c) exit {0 if alive else 1} ;;
+-m)
+    case "$2" in
+    venv)
+        mkdir -p "$3/bin"
+        cp "$0" "$3/bin/python"
+        printf '#!/bin/bash\\nexit 0\\n' > "$3/bin/pip"
+        chmod +x "$3/bin/pip"
+        exit {venv_rc} ;;
+    ensurepip)
+        v="$(dirname "$(dirname "$0")")"
+        printf '#!/bin/bash\\nexit 0\\n' > "$v/bin/pip"
+        chmod +x "$v/bin/pip"
+        exit {ensurepip_rc} ;;
+    esac ;;
+esac
+exit 0""")
+
+    @staticmethod
+    def _venv(home: Path, *, python_runs: bool = True, pip: bool = True) -> Path:
+        """An existing venv with a marker standing in for installed packages."""
+        venv = home / "genesis" / ".venv"
+        (venv / "bin").mkdir(parents=True)
+        python = venv / "bin" / "python"
+        python.write_text(f"""#!/bin/bash
+if [ "$1" = -m ] && [ "$2" = ensurepip ]; then
+    v="$(dirname "$(dirname "$0")")"
+    printf '#!/bin/bash\\nexit 0\\n' > "$v/bin/pip"
+    chmod +x "$v/bin/pip"
+fi
+exit {0 if python_runs else 1}
+""")
+        python.chmod(0o755)
+        if pip:
+            (venv / "bin" / "pip").write_text("#!/bin/bash\nexit 0\n")
+            (venv / "bin" / "pip").chmod(0o755)
+        marker = venv / "lib" / "MARKER"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("installed packages")
+        return marker
+
+    async def _rebuild(
+        self, engine: RecoveryEngine, home: Path, path: str,
+    ) -> tuple[bool, str]:
+        def run(script: str) -> tuple[int, str, str]:
+            proc = subprocess.run(
+                [shutil.which("bash") or "/bin/bash", "-c", script],
+                env={"HOME": str(home), "PATH": path},
+                capture_output=True, text=True, timeout=60,
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+        async def fake(*args, **kwargs):
+            return run(args[-1])
+
+        with patch("genesis.guardian.recovery._run_subprocess", fake):
+            return await engine._venv_rebuild("genesis")
+
+    @pytest.mark.asyncio
+    async def test_a_healthy_venv_is_left_alone(self, engine: RecoveryEngine, tmp_path) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home)
+        self._python(tmp_path / "bin")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "healthy" in detail, detail
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_missing_pip_is_repaired_without_losing_packages(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, pip=False)
+        self._python(tmp_path / "bin")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "repaired" in detail, detail
+        assert marker.exists()  # repaired in place, not rebuilt
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+
+    @pytest.mark.asyncio
+    async def test_a_dead_interpreter_is_rebuilt_not_called_healthy(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "rebuilt" in detail, detail
+        proc = subprocess.run([str(home / "genesis" / ".venv" / "bin" / "python"), "-c", ""])
+        assert proc.returncode == 0  # the replacement runs
+        assert not marker.exists()  # the dead venv was replaced
+
+    @pytest.mark.asyncio
+    async def test_a_failed_rebuild_keeps_the_old_venv(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", venv_rc=1)
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "keeping" in detail, detail
+        assert marker.exists()
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+
+    @pytest.mark.asyncio
+    async def test_no_interpreter_leaves_the_venv_alone(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home)
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        ok, detail = await self._rebuild(engine, home, str(empty))
+        assert not ok and "No usable Python" in detail, detail
+        assert marker.exists()

@@ -187,8 +187,8 @@ class RecoveryAction(StrEnum):
     REVERT_CODE = "REVERT_CODE"
     RESTART_CONTAINER = "RESTART_CONTAINER"
     SNAPSHOT_ROLLBACK = "SNAPSHOT_ROLLBACK"
-    ESCALATE = "ESCALATE"
     VENV_REBUILD = "VENV_REBUILD"
+    ESCALATE = "ESCALATE"
 
 
 @dataclass(frozen=True)
@@ -232,6 +232,7 @@ Known failure mode inventory (from real incidents):
 | Full disk | Multiple services fail, disk >95% | Disk exhaustion | RESOURCE_CLEAR |
 | Network partition | Container running, ping fails, APIs fail | Network issue | RESTART_CONTAINER |
 | Total container death | All 5 probes fail | Catastrophic failure | RESTART_CONTAINER, then SNAPSHOT_ROLLBACK |
+| Dead container venv | Guard-layer probe reports `venv_dead`; watchdog dead; the server may still serve modules already loaded | Broken shared Python runtime | VENV_REBUILD |
 | killpg(1) | All processes dead simultaneously | Bad PGID in test/code | RESTART_CONTAINER |
 | Systemd user manager death | All user services dead, systemd --user gone | OOM cascading | RESTART_CONTAINER |
 | Page cache I/O storm | D-state processes, high io.pressure | Memory pressure cascade | RESTART_CONTAINER |
@@ -517,7 +518,8 @@ When you've reached a conclusion, output your final report as a JSON block:
 ```
 
 Field values:
-- `recommended_action`: RESTART_SERVICES | IO_TRIAGE | RESOURCE_CLEAR | REVERT_CODE | RESTART_CONTAINER | SNAPSHOT_ROLLBACK | ESCALATE
+- `recommended_action`: RESTART_SERVICES | IO_TRIAGE | RESOURCE_CLEAR | REVERT_CODE | RESTART_CONTAINER | SNAPSHOT_ROLLBACK | VENV_REBUILD | ESCALATE
+  (VENV_REBUILD is for a dead container `~/genesis/.venv` — the guard-layer probe's `venv_dead` — when the server still serves modules it loaded in memory but the watchdog and hooks cannot start.)
 - `investigation_steps`: the READ-ONLY diagnostic steps you took to reach the diagnosis (NOT recovery actions — you take none)
 - `outcome`: ALWAYS "proposed". You investigate and propose; you never resolve.
 
