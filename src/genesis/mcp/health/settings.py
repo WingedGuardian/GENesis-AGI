@@ -1988,7 +1988,11 @@ def _validate_memory_recall(changes: dict) -> list[str]:
                 continue
             for sub_key, sub_value in value.items():
                 if sub_key != "trace":
-                    errors.append(f"Unknown key 'proactive.{sub_key}'. Valid: trace")
+                    errors.append(
+                        f"Unknown key 'proactive.{sub_key}'. Only 'proactive.trace' "
+                        "is editable here; engine enablement and profile budgets "
+                        "are file-edited in config/memory_recall.yaml"
+                    )
                 elif not (isinstance(sub_value, bool) or sub_value in ("on", "off")):
                     errors.append(f"'proactive.trace' must be on/off or a boolean; got {sub_value!r}")
         elif key in section_modes:
