@@ -102,11 +102,11 @@ async def prepare(db, req, sid=None, **changes):
 _SETTLE_CAP_S = 5
 
 
-async def settled(runner, sid):
+async def settled(runner, sid, cap=_SETTLE_CAP_S):
     task = runner._active[sid]
     started = time.monotonic()
     try:
-        await asyncio.wait_for(asyncio.shield(task), _SETTLE_CAP_S)
+        await asyncio.wait_for(asyncio.shield(task), cap)
     except TimeoutError:
         if task.done() and not task.cancelled():
             raise  # the task's own TimeoutError, not the cap
@@ -125,7 +125,7 @@ async def settled(runner, sid):
             )
         meta = metadata(row) if row else {}
         raise AssertionError(
-            f"managed receipt {sid[:8]} did not settle within {_SETTLE_CAP_S}s "
+            f"managed receipt {sid[:8]} did not settle within {cap}s "
             f"(elapsed {time.monotonic() - started:.2f}s); "
             f"status={row['status'] if row else None} "
             f"native_state={meta.get('native_state')} error={meta.get('error')} "
@@ -147,8 +147,8 @@ async def test_settled_cap_hit_reports_pending(db):
         _session_manager=SimpleNamespace(db=db),
     )
     try:
-        with pytest.raises(AssertionError, match="did not settle within 5s"):
-            await settled(runner, sid)
+        with pytest.raises(AssertionError, match="did not settle within 0.05s"):
+            await settled(runner, sid, cap=0.05)
     finally:
         task.cancel()
 
