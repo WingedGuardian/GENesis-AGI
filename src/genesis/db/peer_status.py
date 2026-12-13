@@ -65,8 +65,12 @@ async def install(db):
         ("delete", "DELETE", old),
     ):
         where = f"id IN ({ids}) AND source_tag='agent_api'"
+        # DROP first: an earlier install could have left a trigger whose body
+        # is wrong (the unquoted `source_tag=agent_api` predicate), and
+        # CREATE TRIGGER IF NOT EXISTS would never replace it.
+        await db.execute(f"DROP TRIGGER IF EXISTS peer_status_approval_{suffix}")
         await db.execute(
-            f"CREATE TRIGGER IF NOT EXISTS peer_status_approval_{suffix} AFTER {event} ON approval_requests "
+            f"CREATE TRIGGER peer_status_approval_{suffix} AFTER {event} ON approval_requests "
             f"BEGIN {_refresh(where)} END"
         )
     await db.execute(

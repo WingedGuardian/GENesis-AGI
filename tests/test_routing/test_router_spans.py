@@ -23,7 +23,7 @@ from genesis.routing.cost_tracker import CostTracker
 from genesis.routing.dead_letter import DeadLetterQueue
 from genesis.routing.degradation import DegradationTracker
 from genesis.routing.router import Router
-from genesis.routing.types import BudgetStatus, CallResult, ErrorCategory
+from genesis.routing.types import BudgetStatus, CallResult, ErrorCategory, RetryPolicy
 
 from .conftest import MockDelegate
 
@@ -240,6 +240,40 @@ async def test_all_skipped_budget_exhaustion_is_error_span(wired_router, monkeyp
 
     s = (await _spans(db))[0]
     assert s["status"] == "error"
+    attrs = json.loads(s["attributes_json"])
+    assert "not_run" not in attrs
+    assert attrs["attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_deadline_exhaustion_is_error_span(wired_router) -> None:
+    """A walk abandoned by the aggregate deadline is a FAILED call, not not_run.
+
+    max_total_s=0 makes the first deadline check exit before any provider is
+    recorded, so `attempts == 0` and an empty `failed_providers` alone cannot
+    tell this apart from intentional non-execution (unknown site, degradation).
+    """
+    router, writer, db, delegate = wired_router
+    router.config = dataclasses.replace(
+        router.config,
+        retry_profiles={
+            "default": RetryPolicy(
+                max_retries=0, base_delay_ms=0, jitter_pct=0.0, max_total_s=0.0,
+            )
+        },
+    )
+
+    result = await router.route_call("test_mixed", _MSG)
+    assert result.success is False
+    assert result.attempts == 0
+    assert result.failed_providers == ()
+    assert result.deadline_exceeded is True
+    assert delegate.calls == []
+    await _drain(writer)
+
+    s = (await _spans(db))[0]
+    assert s["status"] == "error"
+    assert "exhausted" in (s["status_message"] or "")
     attrs = json.loads(s["attributes_json"])
     assert "not_run" not in attrs
     assert attrs["attempts"] == 0

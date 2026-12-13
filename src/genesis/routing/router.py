@@ -286,7 +286,7 @@ class Router:
                 # missing API key, open breaker, budget spent). The
                 # latter must surface as an error, not be silenced as
                 # not_run.
-                if result.failed_providers or deadline_exceeded:
+                if result.failed_providers or result.deadline_exceeded:
                     span.set_status_error(
                         result.error or "all providers exhausted"
                     )
@@ -732,6 +732,7 @@ class Router:
             failed_providers=tuple(failed_providers),
             error="All providers exhausted",
             dead_lettered=dead_lettered,
+            deadline_exceeded=deadline_exceeded,
         )
 
     def _filter_chain(self, site, config: RoutingConfig | None = None) -> list[str]:

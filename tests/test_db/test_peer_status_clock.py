@@ -232,3 +232,29 @@ async def test_install_failure_rolls_back_ddl_and_preserves_envelope(tmp_path, m
             assert (await (await execute("SELECT count(*) FROM schema_migrations")).fetchone())[0] == 0
         columns = {r[1] for r in await (await execute("PRAGMA table_info(cc_sessions)")).fetchall()}
         assert "a2a_state" not in columns and "a2a_status_at" not in columns
+
+
+async def test_install_replaces_a_stale_approval_trigger(clock_db):
+    """An earlier install's broken trigger body must be replaced, not kept.
+
+    The first shipped predicate was `source_tag=agent_api` (unquoted), which
+    SQLite reads as a column reference and rejects on every approval write.
+    `CREATE TRIGGER IF NOT EXISTS` would leave that body in place forever.
+    """
+    db = clock_db
+    await db.execute("DROP TRIGGER peer_status_approval_insert")
+    await db.execute(
+        "CREATE TRIGGER peer_status_approval_insert AFTER INSERT ON approval_requests "
+        "BEGIN UPDATE cc_sessions SET a2a_state='working' "
+        "WHERE id IN (json_extract(NEW.context,'$.agent_session_id')) AND source_tag=agent_api; END"
+    )
+    await receipt(db)
+    await db.commit()
+    with pytest.raises(aiosqlite.OperationalError, match="no such column"):
+        await approval(db, "stale")
+    await db.rollback()
+
+    await peer_status.install_base(db)
+
+    await approval(db, "fresh")
+    assert (await projected(db))[0] == "auth_required"
