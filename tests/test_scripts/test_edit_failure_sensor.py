@@ -21,6 +21,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,17 @@ def _run_process(monkeypatch, db_path, payload):
 _MISSING = object()
 
 
+def _fresh_ts() -> str:
+    """A run-time timestamp inside both retention windows (90d snippet / 180d row).
+
+    A fixed calendar date silently expires out of those windows and the
+    snippet/row assertions start failing on an unrelated clock change.
+    Generating fresh timestamps also covers the subprocess cases, which
+    cannot monkeypatch/freezing the in-process clock.
+    """
+    return datetime.now(UTC).isoformat()
+
+
 def _tool_use(tid, name="Edit", file_path="/tmp/x.py", sidechain=False):
     return {
         "type": "assistant",
@@ -120,7 +132,7 @@ def _tool_result(tid, is_error=_MISSING, text="String to replace not found in fi
         "type": "user",
         "isSidechain": sidechain,
         "sessionId": "s1",  # see _tool_use — camelCase is the transcript's own field
-        "timestamp": "2026-12-01T22:00:00+00:00",  # within 90-day snippet retention window
+        "timestamp": _fresh_ts(),  # within 90-day snippet retention window
         "message": {"content": [result]},
     }
     if failure:
@@ -160,6 +172,27 @@ class TestStopScan:
         tool_name, file_path, success, snippet, tid = rows[0]
         assert (tool_name, file_path, success, tid) == ("Edit", "/tmp/x.py", 0, "toolu_fail01")
         assert "String to replace not found" in snippet
+
+    def test_naive_timestamp_does_not_abandon_the_batch(self, monkeypatch, sensor_db, tmp_path):
+        """A timezone-less stamp parses naive; comparing it with the UTC-aware
+        retention cutoffs raised TypeError (only ValueError was caught), so
+        main() silently abandoned the ENTIRE batch — including valid rows
+        after it — on every rescan. Normalize to aware UTC instead."""
+        naive_failure = _tool_result("toolu_naive", is_error=True)
+        naive_failure["timestamp"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
+        tp = _write_transcript(
+            tmp_path,
+            [
+                _tool_use("toolu_naive", file_path="/tmp/naive.py"),
+                naive_failure,
+                _tool_use("toolu_after", file_path="/tmp/after.py"),
+                _tool_result("toolu_after"),
+            ],
+        )
+        _run_process(monkeypatch, sensor_db, _stop_payload(tp))
+        rows = _rows(sensor_db)
+        assert [(r[4], r[2]) for r in rows] == [("toolu_naive", 0), ("toolu_after", 1)]
+        assert "String to replace not found" in rows[0][3]
 
     def test_records_edit_success(self, monkeypatch, sensor_db, tmp_path):
         """Success (is_error omitted) → success=1 row, tool_use_id set, no snippet."""
@@ -379,7 +412,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-12-01T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {"type": "tool_result", "tool_use_id": "toolu_soft", "content": text}
@@ -417,7 +450,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-12-01T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {
@@ -443,7 +476,7 @@ class TestSoftFailureFallback:
             "type": "user",
             "isSidechain": False,
             "session_id": "s1",
-            "timestamp": "2026-12-01T22:00:00+00:00",
+            "timestamp": _fresh_ts(),
             "message": {
                 "content": [
                     {

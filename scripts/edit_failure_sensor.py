@@ -95,6 +95,25 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _parse_ts(value: object) -> datetime | None:
+    """Parse an ISO timestamp to an aware UTC datetime, or None if unparseable.
+
+    A timezone-less stamp (``2026-12-12T12:00:00``) parses naive; comparing it
+    with the UTC-aware retention cutoffs raises TypeError, not ValueError, so
+    normalize it to UTC first — as ``learning/tool_outcomes.py`` does. Without
+    this the whole scan batch is silently abandoned on every Stop/SessionEnd.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def main() -> None:
     try:
         raw = sys.stdin.read()
@@ -404,28 +423,23 @@ def _scan_transcript_outcomes(data: dict) -> None:
 
         # Skip calls whose timestamp is past the row horizon (180 days),
         # matching the prune behaviour in db/crud/tool_call_outcomes.py.
+        # _parse_ts normalizes naive stamps to aware UTC, so these comparisons
+        # cannot raise TypeError; an unparseable stamp (None) still inserts
+        # (fail-open) and keeps its snippet.
         ts = rec.get("timestamp")
+        parsed_ts = _parse_ts(ts)
+        now = datetime.now(UTC)
         if isinstance(ts, str) and ts.strip():
-            try:
-                parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                row_cut = datetime.now(UTC) - timedelta(days=ROW_RETENTION_DAYS)
-                if parsed < row_cut:
-                    continue  # past the horizon: do not resurrect
-            except ValueError:
-                pass  # unparseable stamp: still insert (fail-open)
+            if parsed_ts is not None and parsed_ts < now - timedelta(days=ROW_RETENTION_DAYS):
+                continue  # past the horizon: do not resurrect
         else:
             ts = _now_iso()
+            parsed_ts = now
 
-        # Compute snippet horizon (90 days) matching the transcript writer.
-        if isinstance(ts, str) and ts.strip():
-            try:
-                parsed_ts = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                text_cut = datetime.now(UTC) - timedelta(days=SNIPPET_RETENTION_DAYS)
-                snippet_eligible = parsed_ts >= text_cut
-            except ValueError:
-                snippet_eligible = True  # unparseable: allow (fail-open)
-        else:
-            snippet_eligible = True
+        # Snippet horizon (90 days) matching the transcript writer.
+        snippet_eligible = parsed_ts is None or parsed_ts >= now - timedelta(
+            days=SNIPPET_RETENTION_DAYS
+        )
 
         # Pass stored text through scrub_text, as the transcript writer does,
         # then cap at 200 chars. Text past the snippet horizon (90 days) will
