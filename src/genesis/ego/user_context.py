@@ -844,12 +844,17 @@ class UserEgoContextBuilder:
         every escalation with its age and flag a newer one from the same source
         as possibly superseding an older one, so the reader sees the conflict
         instead of only the winner.
+
+        The ``LIMIT 10`` below is only the primary display selection.  Newer
+        same-source peers of displayed rows are fetched afterwards and
+        retained alongside them, so a lower-priority correction is not lost
+        merely because ten higher-priority rows filled the primary selection.
         """
         lines = ["## Genesis Ego Escalations\n"]
 
         try:
             cursor = await self._db.execute(
-                "SELECT id, source, content, priority, created_at "
+                "SELECT id, source, content, priority, created_at, retrieved_count "
                 "FROM observations "
                 "WHERE resolved = 0 "
                 "AND type = 'escalation_to_user_ego' "
@@ -878,15 +883,25 @@ class UserEgoContextBuilder:
         # permanently holding one of the LIMIT slots against rows the user
         # actually needs to see. The row was read this cycle even when its
         # text is not shown; the receipt says so. r[0] is the observation id.
-        if receipt_ids is not None:
-            receipt_ids.extend(row[0] for row in rows)
-        else:
-            try:
-                from genesis.db.crud import observations as _obs_crud
+        async def _record_receipts(fetched: list) -> None:
+            if not fetched:
+                return
+            if receipt_ids is not None:
+                receipt_ids.extend(row[0] for row in fetched)
+            else:
+                try:
+                    from genesis.db.crud import observations as _obs_crud
 
-                await _obs_crud.increment_retrieved_batch(self._db, [r[0] for r in rows])
-            except Exception:
-                logger.debug("Failed to record escalation read-receipts", exc_info=True)
+                    await _obs_crud.increment_retrieved_batch(
+                        self._db, [r[0] for r in fetched],
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to record escalation read-receipts", exc_info=True,
+                    )
+
+        await _record_receipts(rows)
+        primary_ids = [r[0] for r in rows]
 
         # Filter out pure infrastructure escalations — the genesis ego
         # handles those.  Keep escalations with user-facing impact.
@@ -894,6 +909,81 @@ class UserEgoContextBuilder:
         rows = [
             r for r in rows if not any(kw in r[2].lower() for kw in self._INFRA_ESCALATION_KEYWORDS)
         ]
+
+        if rows:
+            # Include newer same-source peers before supersession is judged.
+            # The LIMIT 10 above is only the primary display selection: a
+            # newer medium-priority correction to a displayed older claim
+            # sorts after ten high-priority rows, so it fell outside the
+            # LIMIT and the older claim was shown unflagged. Priority sorts
+            # before receipt state, so read receipts do not rescue the
+            # correction on later builds either. Fetching peers of the
+            # *displayed* (post-filter) rows and retaining them alongside
+            # those rows keeps conflicting entries together, even when that
+            # takes the section past ten rows.
+            oldest_by_source: dict[str, datetime] = {}
+            for _id, source, _content, _priority, created_at, _retrieved in rows:
+                ts = self._parse_ts(created_at)
+                if ts is not None and (
+                    source not in oldest_by_source or ts < oldest_by_source[source]
+                ):
+                    oldest_by_source[source] = ts
+
+            if oldest_by_source:
+                source_placeholders = ", ".join("?" for _ in oldest_by_source)
+                id_placeholders = ", ".join("?" for _ in primary_ids)
+                try:
+                    peer_cursor = await self._db.execute(
+                        "SELECT id, source, content, priority, created_at, "
+                        "retrieved_count "
+                        "FROM observations "
+                        "WHERE resolved = 0 "
+                        "AND type = 'escalation_to_user_ego' "
+                        "AND created_at >= datetime('now', '-48 hours') "
+                        f"AND source IN ({source_placeholders}) "
+                        f"AND id NOT IN ({id_placeholders}) "
+                        "ORDER BY created_at DESC",
+                        [*oldest_by_source, *primary_ids],
+                    )
+                    peers = await peer_cursor.fetchall()
+                except Exception:
+                    logger.debug(
+                        "Failed to fetch newer same-source escalations",
+                        exc_info=True,
+                    )
+                    peers = []
+
+                # "Newer" is judged with the same parser as the supersession
+                # marks below, and only against the oldest displayed row of
+                # the same source — a peer older than every displayed row of
+                # its source cannot supersede any of them.
+                peers = [
+                    p for p in peers
+                    if (peer_ts := self._parse_ts(p[4])) is not None
+                    and p[1] in oldest_by_source
+                    and peer_ts > oldest_by_source[p[1]]
+                ]
+                if peers:
+                    await _record_receipts(peers)
+                    peers = [
+                        p for p in peers
+                        if not any(
+                            kw in p[2].lower()
+                            for kw in self._INFRA_ESCALATION_KEYWORDS
+                        )
+                    ]
+                if peers:
+                    priority_rank = {"critical": 0, "high": 1, "medium": 2}
+
+                    def _display_key(row: Any) -> tuple[int, bool, float]:
+                        ts = self._parse_ts(row[4])
+                        return (
+                            priority_rank.get(row[3], 3),
+                            bool(row[5] and row[5] > 0),
+                            -ts.timestamp() if ts is not None else float("inf"),
+                        )
+
+                    rows = sorted([*rows, *peers], key=_display_key)
 
         if not rows:
             lines.append("*No escalations from Genesis ego.*\n")
@@ -908,7 +998,7 @@ class UserEgoContextBuilder:
         # This is a marker, not a resolution: without a contradiction signal
         # (which the writer cannot currently set) both stay visible.
         newest_by_source: dict[str, datetime] = {}
-        for _id, source, _content, _priority, created_at in rows:
+        for _id, source, _content, _priority, created_at, _retrieved in rows:
             ts = self._parse_ts(created_at)
             if ts is None:
                 continue
@@ -933,7 +1023,7 @@ class UserEgoContextBuilder:
             return f"## Genesis Ego Escalations\n{', '.join(parts)}.\n"
 
         lines.append(f"**{len(rows)} escalations** needing your attention:\n")
-        for _id, source, content, priority, created_at in rows:
+        for _id, source, content, priority, created_at, _retrieved in rows:
             age = self._escalation_age(created_at)
             short = content[:300] + "..." if len(content) > 300 else content
             short = short.replace("\n", " ")
