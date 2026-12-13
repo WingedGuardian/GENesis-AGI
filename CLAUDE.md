@@ -625,7 +625,7 @@ gate works, its exemption categories, and the unit rules for size bounds:
   — ask the user in conversation each time; the sigil records the yes. A CLI
   reviewer (a model run outside GitHub) stands in for Codex only through
   `# cli-review=<file>`: the user's yes in chat for that use, and the evidence file
-  at the exact head whose name the gate prints (refused in a dispatched session).
+  at the exact head whose name the gate prints (refused with no owner present).
   That stand-in never also fills the gate-surface lane's second round-1 reviewer slot.
   A maintainer reply clears a below-floor finding. A floor finding clears only on a
   reply line starting `Fixed in <sha>` for a later PR commit touching its file, or on the

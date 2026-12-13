@@ -1407,10 +1407,10 @@ _KNOWN_SIGILS = (
     "rework-override",
     "discard-override",
     # pr_open_review_gate: open a PR with no independent review, on the owner's yes in
-    # conversation. Refused in a dispatched session; logged.
+    # conversation. Refused when no owner is present (dispatched or builder); logged.
     "pr-review-waived",
     # pr_open_review_gate: open a PR whose spec-named review graded a contradiction
-    # material, on the owner's yes to a question prompt. Refused when dispatched; logged.
+    # material, on the owner's yes to a question prompt. Refused with no owner present; logged.
     "departure-approved",
     # Both were passed to has_trailing_override from the day they shipped but never
     # listed here, so the "kept in sync" claim above was false. The consequence is

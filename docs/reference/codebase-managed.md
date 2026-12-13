@@ -947,7 +947,8 @@ retain their transaction-failure behavior. A newly observed
 owned OOM is durably retained before release, including when the first cleanup
 proof is already occupied; an unchanged counter does not generate repeated
 resource facts. A preparation OOM observed before an admission refusal remains
-resource evidence even when no native intent was recorded.
+resource evidence even when no native intent was recorded; the capacity refusal
+itself defers without a hold (see below).
 The collector samples recursive population before the owned counters, so an OOM
 at the last descendant's exit is retained before physical release. A populated
 sample remains unresolved for that observation even if tasks exit afterward.
@@ -1025,6 +1026,40 @@ positive first sample before startup acknowledgement or registration and retain
 that original observation through the optional startup witness; supplying an
 arbitrary positive registration baseline directly is not that startup protocol.
 This contribution does not reinterpret historical native baselines or accounting.
+
+A Codebase capacity shortfall never becomes startup uncertainty. On the queued
+path the reporter checks scope identity, containment and its OOM adjustment
+before registration, as before, and checks memory headroom (`assess_headroom`)
+only after registering its scope, the order GitNexus already uses. A headroom
+refusal there, or at the second admission check just before native intent, is
+recorded as a preparation refusal: the request stays pending, no attempt is
+charged, no provider hold is placed, and the next tick retries it. The runner
+log names the check and its numbers in MiB (never a path). A misconfigured cap,
+OOM adjustment or scope identity still refuses before registration and keeps
+its existing uncertainty hold; once the scope is registered, every preparation
+refusal (this re-check included) is a preparation refusal, as it already was. When a claim is refused (held, in flight or no
+longer pending) the runner logs one line per tick instead of skipping silently.
+A request whose indexing attempts keep ending pending queues a health alert
+once that has lasted 2 hours, counted from its first still-unresolved attempt
+(time spent waiting for an idle host does not count; a consumed or failed
+attempt resets it). The alert is per request, and the alert queue's 24-hour
+dedup repeats it daily while the condition lasts.
+When a claim is refused because the provider holds a recorded safety hold (the
+claim's own predicate, which `status-recovery` reports as
+`recorded_provider_hold`), the runner also queues a health alert right away,
+keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
+repeated daily by the same dedup. It names `status-recovery` and the supervised
+recovery verbs, and says that an `unbound` possible writer, which `request-retry`
+refuses, cannot be cleared that way and needs investigation first. It repeats
+while a retry grant is open but not yet claimed
+(`status-recovery` shows the grant), pauses while no request is pending (a
+claimed trial removes it), and stops for good once `accept-retry` accepts the
+hold. Only the provider hold alerts: a claim refused for a control obligation,
+which the queue reconciles itself, logs the line above without an alert (#2798
+tracks a broader queue health check). A request refused for another reason (in
+flight, no longer pending) does not alert, nor does a held request while CBM is disabled or the
+host is not idle (the runner skips those before claiming). A hold check that
+fails logs `hold state unavailable` and the tick continues.
 
 Provider safety persists across ordinary enqueue and commit generations. The
 reader recognizes coverage only from the exact selected trial's clean terminal,

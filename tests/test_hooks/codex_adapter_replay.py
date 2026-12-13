@@ -163,11 +163,13 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for #4927 over its merge with main (#5315): the review_findings import
 # block also imports CHECK_RUN_REVIEWS, and a budget comment in
 # _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
-# Re-pinned for #5028 (2026-12-12): the merge arm gains the `# cli-review=` stand-in
-# and imports trailing_sigil_value; the push allowances are unchanged.
-# Re-pinned for #5676 round 2: the evidence-file key lookup goes through a table that
-# refuses look-alike keys; the push allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "7ac00a78111aac9a75c238898672c2710f2059b3df17910bbce53ae73bb52161"
+# Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
+# sigils when no owner is present and passes the payload session id to the
+# override log; both run only on merge segments, so the allowances are unchanged.
+# Re-pinned for #5028 over its merge with main (#5640): the merge arm gains the
+# `# cli-review=` stand-in (on the owner-only list), imports trailing_sigil_value, and
+# its evidence-file key lookup refuses look-alike keys; the push allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "77eb2f4e61ff8049607a81bd965ac3edbd2393f09d8be38545a7091c206648bb"
 
 
 def direct_publishing_allowance(request, guard):

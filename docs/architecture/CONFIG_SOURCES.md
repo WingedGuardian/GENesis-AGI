@@ -314,7 +314,8 @@ names, so an overlay of a read-only file is editable (#2446).
   `learned_rules_history`; `genesis.db.crud.learned_rules`).
   The rendered files live in `$GENESIS_HOME/learned/` (`GLOBAL.md` and `DEV.md`).
   The default directory is `~/.genesis/learned/`. `identity.learned_read.learned_text`
-  returns a scope's file only in `live`; no session reads these files yet.
+  returns a scope's file only in `live`. In `live`, Genesis chat, Deep/Strategic
+  reflection and perception add the rendered global rules after STEERING.
 - **Claude Code** — `.claude/settings.json` (tracked, hook wiring, ships to every clone);
   `.claude/settings.local.json` (gitignored); `~/.claude/settings.json` (user level;
   `scripts/setup_claude_config.py --global` applies `config/cc-global-settings.yaml`, and

@@ -718,6 +718,11 @@ rows with a NULL `valid_at`). Consequence to carry into MW-5: this also shrinks
 the graph `centrality_scores` runs on, hence the shield's bridge-node
 population.
 
+**Shadow entity lane.** The shadow recall probe resolves query n-grams using
+the entity name index. It follows matching merged names by entity ID and puts
+active name matches ahead of redirects for the same n-gram. Fuzzy extraction
+uses its similarity scorer and candidates from the same type or concept cluster.
+
 **Labelled neighbours (2026-11-25, memory spec MW-11)** — `memory_expand` and
 `memory_recall` neighbours carry a `relation` (`supports`/`extends` read as
 `similar`, an untyped FalkorDB edge as `linked`, a typed edge as its type;
@@ -2518,6 +2523,13 @@ the shared banner is not an assertion about all concurrent sessions.
   proof to admission and exact-pointer retirement, retaining sticky invalidation
   and independent provider holds. Newly measured owned OOMs use the existing
   durable evidence path; preparation OOM remains visible after admission refusal.
+  A Codebase memory-headroom refusal is checked after scope registration, so it
+  settles as a preparation refusal (pending, uncharged, no provider hold) and the
+  runner logs its MiB numbers; a refused claim logs a line each tick, and a request
+  whose attempts keep ending pending for 2 h (from its first unresolved attempt)
+  queues a health alert. A claim refused because the provider holds a recorded
+  safety hold queues a health alert at once, per provider, repeated daily until
+  supervised recovery clears the hold.
   Typed manager inspection is read-only and bounds every call by its remaining
   deadline. Registration binds the manager's native cgroup ID to the captured
   original leaf on 64-bit Linux; missing-leaf cleanup verifies the visible
@@ -2959,7 +2971,12 @@ verified: 6b33f10fa 2026-12-05
   resolves SOUL/VOICE/CONVERSATION/STEERING through `identity/paths.py`
   (`.example` seed fallback; `<stem>.local.md`
   layer, whose replace form says so in the text). `cc/session_config` reads
-  SOUL+VOICE through it, not via the loader. `STEERING.local.md` is the
+  SOUL+VOICE, then the owner's STEERING and (in `live`) the learned global
+  rules, through it, not via the loader; that block reaches direct sessions
+  that pass no prompt of their own and the eval bench (which leaves out the
+  learned rules). Deep/Strategic reflection and perception read STEERING
+  separately; the other background builders (task-executor steps, inbox,
+  mail, sentinel, campaigns, research) carry none (#5524). `STEERING.local.md` is the
   owner's own layer (dashboard editor); the triage pipeline no longer appends
   captured rules to it (they go to the learned-rules store). **USER.md auto-synthesis is PERMANENTLY DISABLED** — the
   evolver writes system-owned `USER_KNOWLEDGE.md` instead, ledger-tracked.
@@ -4777,7 +4794,17 @@ verified: 242ea4a32 2026-11-30
   oldest that do not fit left out of the file with a count notice. The store
   refuses rule text that looks like file structure or a `[x; y; z]` entry.
   `learned_text(scope)` (`identity/learned_read.py`, no database imports)
-  returns the file only in `live`; nothing calls it yet.
+  returns the file only in `live`, and only a file the renderer could have
+  written (its header first, within the 3,000-unit budget), and never raises.
+  Every `SystemPromptAssembler` user (Genesis chat over channels, the
+  terminal, OpenClaw, private peer conversations), Deep/Strategic reflection
+  (`reflection_bridge`) and perception (`IdentityLoader.identity_block`) add
+  the global rules right after STEERING. Chat gets them in new conversations
+  only: a resumed turn carries no system prompt (`cc/conversation.py`). Direct
+  sessions without a prompt of their own read it through
+  `cc/session_config._load_identity_block`; the session-start hook does not
+  read them yet. Do not switch the lever to `live` before consolidation and
+  the undo page land (#5525).
 - **eval/**: J9 = fire-and-forget emit hooks on live cognitive paths (the
   "cannot break production" contract — hooks must never raise) + weekly Sunday
   aggregation (hard 7-day window) + an on-demand batch judge as a surplus
@@ -5615,6 +5642,9 @@ logger or unrelated exceptions with copied text and no provenance.
   copying, and refuses an item on another volume;
   `python -m genesis.trash list|restore`. Callers: cognitive rollback and the
   dashboard's file-browser and memory-file deletes (`docs/reference/trash.md`).
+  File-browser mutations refuse Git metadata paths, including resolved aliases,
+  separate Git administrative directories, and directory renames that would
+  move a nested checkout's metadata.
   Task-worktree creation now refuses retained or occupied state. Stdlib only.
 - **Worktree reaper trash** (`scripts/worktree_lifecycle.py`, outside `src/`;
   read at 26218b962, 2026-11-10): the daily hygiene run archives stale

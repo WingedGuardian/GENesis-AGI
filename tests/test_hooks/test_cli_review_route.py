@@ -47,7 +47,13 @@ def _env(tmp_path, monkeypatch):
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     monkeypatch.setenv("GENESIS_OVERRIDE_REVIEW_EVIDENCE_DIR", str(evidence))
-    for var in ("GITHUB_ACTIONS", "_TEST_SQUASH_BODY_FILE", "GENESIS_CC_SESSION"):
+    for var in (
+        "GITHUB_ACTIONS",
+        "_TEST_SQUASH_BODY_FILE",
+        "GENESIS_CC_SESSION",
+        "GENESIS_BUILDER_KEY",
+        "GENESIS_SESSION_SUPERVISED",
+    ):
         monkeypatch.delenv(var, raising=False)
     for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
         monkeypatch.delenv(var, raising=False)
@@ -445,6 +451,45 @@ def test_refused_in_a_dispatched_session(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert rc == 2, "an unattended session merged on a CLI review nobody approved"
     assert "dispatched session" in err and "'# cli-review'" in err
+
+
+def test_refused_in_a_detached_builder(monkeypatch, capsys):
+    """On #5640's owner-only list: a slot builder has no owner either."""
+    _write_evidence()
+    monkeypatch.setenv("GENESIS_BUILDER_KEY", "k")
+    rc = _drive(monkeypatch, _merge())
+    err = capsys.readouterr().err
+    assert rc == 2 and "'# cli-review'" in err
+
+
+def test_accepted_in_an_owner_attended_conversation(monkeypatch, capsys):
+    """Owner ruling 2026-12-12 (#5640): the owner is present in a channel
+    conversation, so the yes the sigil records could have been given there."""
+    _write_evidence()
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    monkeypatch.setenv("GENESIS_SESSION_SUPERVISED", "1")
+    rc = _drive(monkeypatch, _merge())
+    err = capsys.readouterr().err
+    assert rc == 0, err
+
+
+@pytest.mark.parametrize("trailer", ["# cli-review", "# cli-review=../x", f"# cli-review={NAME}"])
+def test_any_cli_review_sigil_is_refused_with_no_owner_before_any_read(monkeypatch, capsys, trailer):
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    rc = _drive(monkeypatch, _merge(trailer))
+    err = capsys.readouterr().err
+    assert rc == 2 and "'# cli-review'" in err and "no owner is present" in err
+
+
+def test_check_pr_says_only_an_owner_session_can_merge_on_the_file(monkeypatch, capsys):
+    _write_evidence()
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    row = _report(monkeypatch, capsys)
+    assert row.endswith(" — cli review file present for Kimi K3; only a session the owner is in can merge on it")
+
+
+def test_cli_review_is_an_owner_only_merge_sigil():
+    assert "cli-review" in _mod._OWNER_ONLY_MERGE_SIGILS
 
 
 def test_with_the_stale_sigil_too_it_says_use_one_route(monkeypatch, capsys):

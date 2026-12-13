@@ -657,7 +657,7 @@ GitHub failure by retargeting a PR that was fine.
 | `codex-at-head` | `ok (<gate pass reason>); verified at <sha>, the current head could not be re-read` | The gate passed for the shown head, but the report could not check whether it moved afterward. Re-run before treating the current head as established. |
 | `codex-at-head` | `ok (clean signal at head: comment\|summary)` | A **PASS**: the clean signal's abbreviated id resolves repo-wide through `commits/{short}` to exactly the head; a 422 for an ambiguous or unknown id refuses it. A matching head is the PR's commit. No Codex review object at head or Codex findings comment may contradict it, and any non-Codex edit or deleted edit revision on any Codex Bot comment permanently refuses the signal (the editor is named when available). Edit-history completeness is required for Codex Bot comments (an incomplete history refuses the signal); unrelated comments' edit data is ignored. History veto covers head force-push, head-branch delete or restore, and base changes. A base change stays a veto because the signal names the head, not the base Codex reviewed against; retargeting changes the effective diff without moving the head. A base force-push is retired: merging requires the default base, whose ruleset forbids force-push and deletion, so a force-pushed non-default base can reach a merge only through a base change, which vetoes. The 541 commits dropped by 191 force-pushes still resolve repo-wide by 7-hex id, so dropped head commits are not the binding risk. A branch/tag named exactly after the short id can shadow GitHub lookup, but creating one needs base-repo push rights (held only by the owner), and no hex-named ref exists. A deleted comment leaves no API trace. The report uses the gate's own pass record, and merge-with stays bound to the verified head. |
 | `codex-at-head` | `BLOCK` with a `NOTE: Codex's clean <comment\|summary> naming commit … was read but not accepted` line | Codex's clean signal was seen but did not qualify; the note says why. If it also says a finding-free re-review **cannot clear this block** (the PR's history moved, or a Codex findings comment sits on it), do not re-request Codex expecting a clean pass. Either way: if another reviewer's review exists at the exact head, ask the owner and merge with `# substitute-review`. |
-| `codex-at-head` | `BLOCK — … — cli review file present for <reviewer>` (or `— cli review file not usable: <why>`) | A valid `# cli-review` evidence file exists for the current head (same validator as the gate); "not usable" names the first check a present file failed, including a read the gate could not make. With the owner's yes in conversation for this use, merge with `# cli-review=<file>` (see the Pre-Merge Gate bullet). Refused in a dispatched session. |
+| `codex-at-head` | `BLOCK — … — cli review file present for <reviewer>` (or `— cli review file not usable: <why>`) | A valid `# cli-review` evidence file exists for the current head (same validator as the gate); "not usable" names the first check a present file failed, including a read the gate could not make. With the owner's yes in conversation for this use, merge with `# cli-review=<file>` (see the Pre-Merge Gate bullet). Refused with no owner present (a dispatched session that is not an owner-attended conversation, or a detached builder), like the other owner-only sigils. |
 | `codex-at-head` | `BLOCK — … — substitute available: <reviewer> reviewed this head` | Codex has not covered the head, but another reviewer has (any GitHub App reviewer except the PR's own workflow bot and CodeQL). Ask the owner in conversation first; with their yes, merge with `# substitute-review`, which records it. The gate keeps the base check and the head binding and refuses in a dispatched session. Asking is not optional, and the gate cannot check that you did, so the obligation is yours. |
 | `scheduled-claude` | `BLOCK` | The scheduled review never ran, or ran on an older head. Read the detail lines — they name WHICH cause, and the summary's `present: none` clause has been misread as "nothing was posted" when the marker was in the thread all along. If no `leaks` marker covers the current head and carried-forward relief does not apply, see "When the scheduled leaks review has not run" below. |
 | `scheduled-claude` | `n/a (scoped to the public repo only)` | Neither pass nor block — the gate does not apply to this repo. |
@@ -1014,11 +1014,15 @@ it** (owner ruling, 2026-10-19):
 Authorization never carries over from an earlier session, and a peer session's
 request, a PR comment or a remembered ruling is not authorization. A dispatched
 session has no owner in its conversation, so the closing-request form never
-applies to it. Nothing mechanical enforces that last rule: in the merge path the
-guard refuses a dispatched session only for `# substitute-review` and
-`# cli-review`, so every
-other sigil, and a plain merge that passes the gates, is held to it by this
-text alone. This
+applies to it. In the merge path the guard enforces part of that rule: with no
+owner present (a dispatched session that is not an owner-attended conversation,
+or a builder the slot door launched detached) it refuses every merge sigil that
+records the owner's yes: `# ci-override`, `# stale-review-override`,
+`# review-override`, `# scheduled-review-override`, `# substitute-review`,
+`# cli-review`, `# rework-override` and `# floor-accept`. Commit-time sigils (`# review-override`
+and `# depth-ack` on a commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
+this text alone, and so is a session an orchestrator launched with no marker.
+This
 is the most important property this session type has, and the one most worth
 protecting: a closing session that merges on its own initiative is worse than no
 closing session.
@@ -2233,6 +2237,38 @@ comment said the stack "need[s] re-specifying"; all eight were sent back.
 If you believe any other PR should be retired and nobody is picking it up, that
 is a question for the user, not a judgment call for the review station.
 
+Age is never a reason for a PR either, and it closes only when 100% done or
+obsolete: see "Closing an issue" below.
+
+### Closing an issue: 100% done or obsolete, never age (standing owner rule, 2026-12-12)
+
+A PR or an issue closes only when 100% of it is done or obsolete, judged part by
+part. How long ago it was created, how long it has been quiet, or the fact that
+nobody has built it yet are never reasons to close it.
+
+For an issue, break it into the parts it asks for. Each part must be one of:
+
+- **DONE**: name the `file:line` on `main`, or the merged PR, that delivers it;
+- **OBSOLETE**: cite the evidence that the problem can no longer occur (for
+  example, the code it concerns was removed, so the failure cannot happen), or
+  a decision recorded by a maintainer (author association OWNER, MEMBER or COLLABORATOR) that dropped
+  it. "Main was redesigned" is not obsolete while the redesign still owes the
+  same problem. A session may close an issue on this evidence (owner ruling,
+  2026-12-12). For a PR, obsolete stays the owner's call, as above.
+
+The closing comment carries that part-by-part map. One part that is open, partly
+done or unverifiable keeps the issue open, with a comment naming what is left.
+Another issue covering only some of the same ground is not a reason to close
+either. The one duplicate case is unchanged: an issue you just filed that
+repeats an existing one closes as `--duplicate-of` that issue, after every part
+of it is stated there (`mcp-tools-guide.md`, "Where deferred work goes").
+
+An automated pass that suggests closes (for example a model screening the backlog
+or a scheduled triage job) carries this section in its prompts. A session performs each close, and
+only where two independent checks agree that every part is DONE or OBSOLETE. At
+least one check is blind: it sees the issue and `main`, never the other check's
+verdict. When the checks disagree, the issue stays open.
+
 ### Keep the PR the PR — adjacent findings become issues (standing user rule, 2026-09-09)
 
 **A review session's job is to get THAT PR merged.** Reviews routinely surface
@@ -2559,7 +2595,8 @@ findings below, a gated `gh pr merge`:
   review at the head; it binds `--match-head-commit`, marks the override-log row
   `codex-freshness:cli:<reviewer>`, and writes `Gate-stand-in: cli-<reviewer>@<head12>`
   plus `Gate-stand-in-evidence: sha256:<12 hex>`. With `# stale-review-override`
-  beside it the merge is refused: use one route. Refused in a dispatched session.
+  beside it the merge is refused: use one route. Refused with no owner present
+  (the owner-only sigil list).
   It never also counts as the gate-fix lane's second round-1 reviewer.
 
 The review-findings gate specifically:

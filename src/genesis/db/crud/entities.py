@@ -28,6 +28,7 @@ PROVENANCE_WEIGHTS = {"EXTRACTED": 1.0, "INFERRED": 0.8, "AMBIGUOUS": 0.5}
 
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
 _MAX_LINK_TYPE_LEN = 40
+_NORM_LOOKUP_BATCH = 256
 
 # The entity read set, SELECTed by NAME everywhere in this module — never
 # `SELECT *`. The tuple-decode fallback in `_row_to_dict` zips against this
@@ -233,6 +234,41 @@ async def list_norm_names(
             "SELECT norm_name, entity_id, entity_type FROM entities WHERE status = 'active'",
         )
     return [(r[0], r[1], r[2]) for r in rows]
+
+
+async def resolve_candidate_names(
+    db: aiosqlite.Connection, names: list[str],
+) -> dict[str, list[str]]:
+    """Find active IDs and terminal redirects for the supplied exact names."""
+    name_to_ids: dict[str, list[str]] = {}
+    for first in range(0, len(names), _NORM_LOOKUP_BATCH):
+        batch = names[first : first + _NORM_LOOKUP_BATCH]
+        marks = ",".join("?" for _ in batch)
+        # UNION visits each reachable ID once for the entire batch, even
+        # when many aliases share a redirect chain. Row order preserves ties.
+        sql = f"""WITH RECURSIVE walk(entity_id) AS (
+                    SELECT entity_id
+                    FROM entities INDEXED BY idx_entities_norm
+                    WHERE norm_name IN ({marks}) AND status IN ('active', 'merged')
+                    UNION
+                    SELECT entity.merged_into
+                    FROM walk CROSS JOIN entities AS entity
+                    WHERE entity.entity_id = walk.entity_id
+                      AND entity.status = 'merged' AND entity.merged_into <> ''
+                )
+                SELECT entity.entity_id, entity.norm_name, entity.status, entity.merged_into
+                FROM walk CROSS JOIN entities AS entity
+                WHERE entity.entity_id = walk.entity_id
+                ORDER BY entity.rowid"""  # noqa: S608
+        rows = await db.execute_fetchall(sql, batch)
+        matched = set(batch)
+        for entity_id, name, status, _target in rows:
+            if status == "active" and name in matched:
+                name_to_ids.setdefault(name, []).append(entity_id)
+        for name, survivors in _norm_redirects(rows, names=matched).items():
+            ids = name_to_ids.setdefault(name, [])
+            ids.extend(survivor for survivor in survivors if survivor not in ids)
+    return name_to_ids
 
 
 async def upsert_mention(
@@ -711,11 +747,16 @@ async def merged_norm_redirects(db: aiosqlite.Connection) -> dict[str, list[str]
     rows = await db.execute_fetchall(
         "SELECT entity_id, norm_name, status, merged_into FROM entities"
     )
+    return _norm_redirects(rows)
+
+
+def _norm_redirects(rows, *, names: set[str] | None = None) -> dict[str, list[str]]:
+    """Resolve selected aliases against the already-loaded reachable rows."""
     by_id: dict[str, tuple[str, str | None]] = {}
     merged: list[tuple[str, str]] = []  # (norm_name, merged_into)
     for entity_id, norm_name, status, merged_into in rows:
         by_id[entity_id] = (status, merged_into)
-        if status == "merged" and merged_into:
+        if status == "merged" and merged_into and (names is None or norm_name in names):
             merged.append((norm_name, merged_into))
     # Memoized: each node's terminal (active survivor id, or None for a dead
     # end) is resolved once per scan. Walking every chain independently cost

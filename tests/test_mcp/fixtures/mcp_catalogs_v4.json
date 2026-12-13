@@ -5976,7 +5976,7 @@
     {
       "name": "genesis_ask",
       "title": "Genesis Ask",
-      "description": "Hand Genesis a task or question and wait up to wait_s seconds (max 480) for the answer.\n\nEach call runs a full Genesis background session (minutes, not seconds) on\nthe owner's shared model limits, and at most two run at once across every\nconnected agent. Use it for what this session cannot do itself (messaging,\nGenesis's memory, its other tools), not for quick lookups.\nGenesis starts with NO knowledge of this session: write a self-contained\nbrief (goal, relevant facts, file contents it needs, what done looks like).\nPass context_id from an earlier answer to continue that conversation.\nprofile: \"observe\" (default: read-only, answers questions, cheaper model)\nor \"interact\" (can act: send messages, file reports, browse; runs on the\nlargest model). Choose interact only when Genesis must DO something, and\nname the exact destination (which server and channel, which repo, which\nperson): Genesis can act only where it has access.\nin_reply_to: the message_id of a genesis_inbox message this answers; it\nneeds that message's context_id too.\nmessage_id: pass the message_id an earlier call returned to retry that\nexact send (same text and options); it never duplicates work. Omit it for\na new request. If the answer is not ready in wait_s, call genesis_check.",
+      "description": "Hand Genesis a task or question and wait up to wait_s seconds (max 480) for the answer.\n\nEach call runs a full Genesis background session (minutes, not seconds) on\nthe owner's shared model limits, and at most two run at once across every\nconnected agent. Use it for what this session cannot do itself (messaging,\nGenesis's memory, its other tools), not for quick lookups.\nGenesis starts with NO knowledge of this session: write a self-contained\nbrief (goal, relevant facts, file contents it needs, what done looks like).\nPass context_id from an earlier answer to continue that conversation.\nprofile: omit it to let Genesis choose: a same-owner agent gets \"interact\"\n(can act: send messages, file reports, browse; runs on the largest model)\nwhen Genesis's autonomy level allows it, else \"observe\"; a cross-owner\nagent gets \"observe\". Pass \"observe\" to keep a question read-only. When\nGenesis must DO something, name the exact destination (which server and\nchannel, which repo, which person): it can act only where it has access.\nin_reply_to: the message_id of a genesis_inbox message this answers; it\nneeds that message's context_id too.\nmessage_id: pass the message_id an earlier call returned to retry that\nexact send (same text and options); it never duplicates work. Omit it for\na new request. If the answer is not ready in wait_s, call genesis_check.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -5996,12 +5996,19 @@
             "default": null
           },
           "profile": {
-            "default": "observe",
-            "enum": [
-              "observe",
-              "interact"
+            "anyOf": [
+              {
+                "enum": [
+                  "observe",
+                  "interact"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "type": "string"
+            "default": null
           },
           "effort": {
             "anyOf": [

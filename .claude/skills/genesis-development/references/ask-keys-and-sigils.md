@@ -2,12 +2,13 @@
 
 - **`# pr-review-waived` opens a PR with no independent review, on the owner's yes in
   chat.** It is a sigil, not an ask key: `pr_open_review_gate.py` blocks, and no
-  `hooks.asks` setting changes that. It is logged and refused in a dispatched session.
+  `hooks.asks` setting changes that. It is logged and refused when no owner is present (a dispatched session or a
+  detached builder).
   What satisfies the gate without it: build-session, "a PR opens only after an
   independent review".
 - **`# departure-approved` opens a PR whose spec-named review ended
   `Spec check: CONTRADICTS`, on the owner's yes to a question prompt.** Also a sigil,
-  read by the same gate; logged and refused in a dispatched session. It combines with
+  read by the same gate; logged and refused when no owner is present. It combines with
   the other as one run (`# pr-review-waived departure-approved`). It is also needed when
   the session's records could not be read in time (together with `# pr-review-waived`), and
   for a create the gate could not judge whose body's spec ended CONTRADICTS;
