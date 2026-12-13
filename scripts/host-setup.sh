@@ -21,21 +21,6 @@
 
 set -euo pipefail
 
-# ── CPU feature probe ──────────────────────────────────────────────
-# Prebuilt release binaries (e.g. Node-related tools) may require x86-64-v3 (AVX2).
-# Probe before install so the operator sees a clear message rather than a
-# silent SIGILL.  SIGILL is never the error message.
-check_avx2() {
-    # AVX2 is an x86_64 requirement only: ARM /proc/cpuinfo has no avx2 flag
-    # and its prebuilt binaries do not need it, so probe x86_64 alone.
-    [ "$(uname -m)" = "x86_64" ] || return 0
-    if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
-        echo "ERROR: needs AVX2 (x86-64-v3); this CPU lacks it" >&2
-        return 1
-    fi
-    return 0
-}
-
 # Clear re-exec guard from parent environment (prevents sudo -E leak)
 unset _GENESIS_REEXEC 2>/dev/null || true
 
@@ -1317,6 +1302,11 @@ if [ ! -f "$_cc_env" ]; then
 fi
 # shellcheck source=/dev/null
 source "$_cc_env"
+
+# Shared CPU probe for prebuilt binaries (#4730): check_avx2 lives in
+# lib/cpu_probe.sh so host-setup and bootstrap probe identically.
+# shellcheck source=lib/cpu_probe.sh
+source "$_SCRIPT_DIR/lib/cpu_probe.sh"
 
 _host_node_ok=0
 if command -v node &>/dev/null; then
