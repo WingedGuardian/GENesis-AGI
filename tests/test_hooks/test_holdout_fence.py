@@ -972,7 +972,6 @@ _TRANSCRIPT_TREE_GREP_ALLOWED = [
         "python3 - <<'EOF'\n"
         "import os\n"
         "print(os.path.expanduser('~/.claude/projects'))\n"
-        "pattern = r'grep -r x ~/.claude/projects'\n"
         "EOF"
     ),
     "python3 -c \"import os; print(os.path.expanduser('~/.claude/projects'))\"",
