@@ -586,4 +586,4 @@ def test_both_turn_paths_pass_the_invokers_flag_and_session_id():
 # ── verification ────────────────────────────────────────────────────────
 
 
-# Verified with: python3 -m pytest tests/test_cc/test_resumed_turn_cost.py -v; all tests passed
+# Verified with: python3 -m pytest tests/test_cc/test_resumed_turn_cost.py::test_concurrent_version_reads_run_one_subprocess tests/test_cc/test_resumed_turn_cost.py::test_concurrent_version_reads_run_one_subprocess_and_no_cold_bursts_after_cooldown tests/test_cc/test_resumed_turn_cost.py::test_a_cancelled_version_owner_releases_its_waiters tests/test_cc/test_resumed_turn_cost.py::test_a_cancelled_version_waiter_does_not_disturb_the_owner -v; 4 passed
