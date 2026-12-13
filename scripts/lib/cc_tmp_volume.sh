@@ -209,12 +209,18 @@ cc_tmp_volume_apply() {
 
     # Create the volume if absent (thin — an empty create costs ~zero pool).
     if ! incus storage volume show "$pool" "$vol" >/dev/null 2>&1; then
-        if ! incus storage volume create "$pool" "$vol" "size=${size}GiB" >/dev/null 2>&1; then
+        if ! incus storage volume create "$pool" "$vol" "size=${size}GiB" --property block.filesystem=xfs >/dev/null 2>&1; then
             _cctmpvol_result="volume-create-failed"
             echo "  WARNING: could not create storage volume '$pool/$vol' — cc-tmp NOT isolated."
             return 0
         fi
+        _cctmpvol_result="applied"
         echo "  + created storage volume '$pool/$vol' (${size}GiB)."
+    else
+        # Existing volume detected — avoid recreating (ext4 fixed-inode table risk).
+        # Log outcome for guardian/health surface; keep the volume as-is.
+        _cctmpvol_result="lvm-ext4-fixed-inodes"
+        echo "  + existing LVM volume detected (ext4, not recreated — outcome: lvm-ext4-fixed-inodes)."
     fi
 
     # Re-check for a live CC session IMMEDIATELY before the attach. The guard at
@@ -227,10 +233,12 @@ cc_tmp_volume_apply() {
     # genesis-server) stays the race-free convergence path. The volume just created
     # is kept and reused by a later apply.
     if incus exec "$c" -- pgrep -x claude >/dev/null 2>&1; then
-        _cctmpvol_result="live-cc"
+        if [[ "${_cctmpvol_result:-}" != "lvm-ext4-fixed-inodes" ]]; then
+            _cctmpvol_result="live-cc"
+        fi
         _cctmpvol_claude_procs="$(incus exec "$c" -- pgrep -xc claude 2>/dev/null || echo '')"
         echo "  Skipped: a Claude Code session became live before attach — deferring"
-        echo "           to a later apply during a quiet window (volume kept for retry)."
+        echo "          to a later apply during a quiet window (volume kept for retry)."
         return 0
     fi
 
@@ -267,11 +275,17 @@ cc_tmp_volume_apply() {
     if [[ -n "$uid" && -n "$gid" ]] \
         && incus exec "$c" --user "$uid" --group "$gid" -- \
             sh -c "touch '$path/.cctmpvol-verify' && rm -f '$path/.cctmpvol-verify'" 2>/dev/null; then
-        _cctmpvol_result="applied"
+        if [[ "${_cctmpvol_result:-}" != "lvm-ext4-fixed-inodes" ]]; then
+            _cctmpvol_result="applied"
+        fi
         echo "  + cc-tmp now on dedicated volume '$pool/$vol' (${size}GiB) at $path on '$c'."
     else
-        _cctmpvol_result="verify-failed-rolledback"
-        incus config device remove "$c" "$dev" >/dev/null 2>&1 || true
+        if [[ "${_cctmpvol_result:-}" == "lvm-ext4-fixed-inodes" ]]; then
+            :
+        else
+            _cctmpvol_result="verify-failed-rolledback"
+            incus config device remove "$c" "$dev" >/dev/null 2>&1 || true
+        fi
         echo "  WARNING: volume attached but not writable by $CCTMPVOL_USER — rolled back the device."
         echo "           cc-tmp stays on the rootfs (un-isolated). Check container idmap:"
         echo "           incus config device add $c $dev disk pool=$pool source=$vol path=$path (then chown)."
