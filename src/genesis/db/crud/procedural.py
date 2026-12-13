@@ -415,11 +415,12 @@ async def list_active(
 
 # The columns the hourly promoter actually reads (learning/procedural/
 # promoter.py: tier computation, demotion evidence, quarantine guard and
-# draft clearing). ``list_promotion_candidates`` projects exactly these: the
-# unbounded ``SELECT *`` it replaces hauled every row's 4 KB
-# ``principle_embedding`` blob plus steps/principle JSON the promoter never
-# looks at, which is what pushed the hourly candidate read past its 2 s
-# target (#4960: 12.1 s, 8.1 s, 3.0 s in three consecutive measured runs).
+# draft clearing). ``list_promotion_candidates`` projects exactly these
+# instead of the unbounded ``SELECT *`` it replaces (which also returned
+# e.g. the 4 KB ``principle_embedding`` blob and steps/principle JSON the
+# promoter never looks at). #4960 measured the old hourly candidate read at
+# 12.1 s, 8.1 s and 3.0 s in three consecutive runs against a 2 s target and
+# leaves the cause open; local before/after timings are in the PR discussion.
 _PROMOTION_CANDIDATE_COLUMNS = (
     "confidence",
     "id",
@@ -450,10 +451,13 @@ async def list_promotion_candidates(db: aiosqlite.Connection) -> list[dict]:
     independently of the others).
 
     Backed by the covering partial index ``idx_procedural_promotion_candidates``
-    (same columns, same predicate), so the read is an index-only scan in
-    confidence order with no sorter and no table-page fetches for the blob
-    column. ``_PROMOTION_CANDIDATE_COLUMNS`` leads with ``confidence`` so the
-    SELECT list matches the index key order.
+    (the projected columns in confidence order plus the predicate columns
+    ``deprecated``/``quarantined`` after ``id``, same predicate), so the read
+    is an index-only scan in confidence order with no sorter and no
+    table-page fetches. The predicate columns must be in the index key:
+    without them SQLite 3.40 plans this read as USING INDEX, not
+    USING COVERING INDEX. ``_PROMOTION_CANDIDATE_COLUMNS`` leads with
+    ``confidence`` so the SELECT list matches the index key order.
     """
     sql = (  # noqa: S608 - column list is the module constant above, never caller input
         f"SELECT {', '.join(_PROMOTION_CANDIDATE_COLUMNS)} FROM procedural_memory "
