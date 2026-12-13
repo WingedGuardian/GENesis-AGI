@@ -18,6 +18,8 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from genesis.env import genesis_home
+
 if TYPE_CHECKING:
     import aiosqlite
 
@@ -330,10 +332,15 @@ def _find_skill_path(name: str) -> Path | None:
     path_str = skill.get("path", "")
     if not path_str:
         return None
-    # Paths in catalog are relative to repo root
+    # Paths in catalog are relative to repo root, or absolute to skill library
     full = (_REPO_ROOT / path_str).resolve()
+    repo_root = _REPO_ROOT.resolve()
     # Guard against path traversal via poisoned catalog
-    if full.is_relative_to(_REPO_ROOT.resolve()) and full.is_dir():
+    if full.is_relative_to(repo_root) and full.is_dir():
+        return full
+    # For absolute catalog paths, accept when under genesis_home / skill-library
+    genesis_skill_lib = genesis_home() / "skill-library"
+    if full.is_relative_to(genesis_skill_lib) and full.is_dir():
         return full
     return None
 
@@ -384,7 +391,7 @@ async def load_step_resources(
             continue
         skill_path = _find_skill_path(skill_name)
         if skill_path is None:
-            logger.debug("Skill '%s' not found in catalog", skill_name)
+            logger.warning("Skill '%s' not found in catalog", skill_name)
             continue
         for md_name in ("SKILL.md", "skill.md", "README.md"):
             md_file = skill_path / md_name
