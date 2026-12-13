@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 
 from genesis.cc.conversation import ConversationLoop
@@ -35,31 +36,20 @@ async def run_terminal(
         print("GenesisRuntime bootstrap failed — check logs")
         return
 
+    loop = ConversationLoop(
+        db=runtime.db,
+        invoker=runtime.cc_invoker,
+        assembler=SystemPromptAssembler(),
+        day_boundary_hour=day_boundary_hour,
+        triage_pipeline=runtime.triage_pipeline,
+        context_injector=runtime.context_injector,
+        contingency=runtime.contingency_dispatcher,
+    )
+
+    print(_BANNER)
+
+    aloop = asyncio.get_event_loop()
     try:
-        assembler = SystemPromptAssembler()
-
-        # Inline failure detector
-        failure_detector = None
-        try:
-            from genesis.learning.failure_detector import FailureDetector
-            failure_detector = FailureDetector()
-        except Exception:
-            pass
-
-        loop = ConversationLoop(
-            db=runtime.db,
-            invoker=runtime.cc_invoker,
-            assembler=assembler,
-            day_boundary_hour=day_boundary_hour,
-            triage_pipeline=runtime.triage_pipeline,
-            context_injector=runtime.context_injector,
-            contingency=runtime.contingency_dispatcher,
-            failure_detector=failure_detector,
-        )
-
-        print(_BANNER)
-
-        aloop = asyncio.get_event_loop()
         while True:
             try:
                 text = (await aloop.run_in_executor(None, input, "You: ")).strip()
@@ -91,6 +81,14 @@ async def run_terminal(
             # Newline after streaming output, then formatted final
             print(f"\nGenesis: {response}\n")
     finally:
+        if loop._session_mgr._pending_bookmark_task is not None:
+            if loop._session_mgr._pending_bookmark_task.done():
+                with contextlib.suppress(Exception):
+                    loop._session_mgr._pending_bookmark_task.result()
+            else:
+                loop._session_mgr._pending_bookmark_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop._session_mgr._pending_bookmark_task
         await runtime.shutdown()
 
 

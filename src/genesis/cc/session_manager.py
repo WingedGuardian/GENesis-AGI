@@ -448,6 +448,7 @@ class SessionManager:
             self._pending_bookmark_retry = True
             return
         self._pending_bookmark_retry = False
+        self._pending_bookmark_file_existed_before = self._PENDING_BOOKMARK_FILE.exists()
         task = tracked_task(
             self.process_pending_bookmark(),
             name="genesis-pending-bookmark",
@@ -466,5 +467,8 @@ class SessionManager:
         (#5679 review). The follow-up pass consumes the file before its
         first await, so this cannot spin on the same bookmark.
         """
-        if self._pending_bookmark_retry or self._PENDING_BOOKMARK_FILE.exists():
+        if self._pending_bookmark_retry:
             self._schedule_pending_bookmark()
+        elif self._PENDING_BOOKMARK_FILE.exists():
+            if not self._pending_bookmark_file_existed_before:
+                self._schedule_pending_bookmark()
