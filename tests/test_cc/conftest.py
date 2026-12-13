@@ -103,8 +103,9 @@ def _killpg_stub(*_a, **_k):
     pass  # prevent os.killpg from reaching the real syscall in tests
 
 @pytest.fixture(autouse=True)
-def _killpg_stub_for_tests(monkeypatch):
-    monkeypatch.setattr("genesis.util.proc_kill.os.killpg", _killpg_stub)
+def _killpg_stub_for_tests(request, monkeypatch):
+    if request.node.get_closest_marker("real_killpg") is None:
+        monkeypatch.setattr("genesis.util.proc_kill.os.killpg", _killpg_stub)
     yield
 
 
