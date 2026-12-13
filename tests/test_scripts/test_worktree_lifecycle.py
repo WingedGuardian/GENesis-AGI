@@ -3937,3 +3937,44 @@ def test_a_recreate_restores_a_nested_trash_meta_json(
     restored = re.search(r"Restored (\d+) untracked file", out)
     previewed = re.search(r"WOULD RESTORE (\d+) untracked file", preview)
     assert restored and previewed and restored.group(1) == previewed.group(1), (preview, out)
+
+
+def test_trash_records_days_cold_in_the_tombstone(reaper_repo, tmp_path, monkeypatch):
+    """#2406: the tombstone carries `age_days`, the idle age at archive time, so
+    the session notice can say how many days cold the tree was. The fixture
+    ages its worktrees 20 days; with `min_idle_days` supplied (as `main` does)
+    the figure is the re-read at the archive step, not the classification one."""
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    monkeypatch.setattr(wl, "TRASH_DIR", trash)
+    monkeypatch.setattr(wl, "LOG_DIR", trash / "logs")
+    monkeypatch.setattr(wl, "TOMBSTONE_INDEX", tmp_path / "tombstones.jsonl")
+
+    wt = reaper_repo.wt_branch_merged
+    assert wl._trash_worktree(
+        _wt_by_path(reaper_repo.repo, wt), reaper_repo.repo,
+        lane="unmerged", min_idle_days=14,
+    ) is True
+    assert not wt.exists()
+
+    records = [json.loads(line) for line in wl.TOMBSTONE_INDEX.read_text().splitlines()]
+    assert len(records) == 1
+    record = records[0]
+    assert record["lane"] == "unmerged"
+    assert record["original_path"] == str(wt)
+    assert record["age_days"] == pytest.approx(20, abs=2)
+
+    # Contract with the reader the guard and the SessionStart hook share:
+    # the REAL writer's record formats into a notice naming the recovery.
+    notice_spec = importlib.util.spec_from_file_location(
+        "worktree_archive_notice_contract",
+        _SCRIPT.resolve().parent / "hooks" / "worktree_archive_notice.py",
+    )
+    notice_mod = importlib.util.module_from_spec(notice_spec)
+    notice_spec.loader.exec_module(notice_mod)
+    text = notice_mod.format_notice(record)
+    assert "unmerged lane" in text
+    assert "20d cold" in text
+    assert f"--recover {record['name']}" in text
+    found = notice_mod.archived_worktrees(wl.TOMBSTONE_INDEX)
+    assert list(found) == [notice_mod._norm(str(wt))]

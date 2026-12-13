@@ -9,6 +9,12 @@ Three modes:
      tool, which would RELOCATE the session into a worktree and make the
      conversation unfindable via /resume (see _handle_enter_worktree).
 
+A Bash command that names a path inside a worktree the reaper has already
+archived is allowed, with an advisory (`additionalContext`, never a block)
+saying when and why it was archived and the exact `--recover` command (#2406).
+The advisory is computed only on paths that allow the command, and any failure
+to compute or emit it leaves the verdict untouched.
+
 Removal modes (1 + 2):
   - If another process has its CWD inside the target worktree → hard block
     with PID list (cross-session safety).
@@ -34,6 +40,7 @@ removal to a shell or `source` through stdin.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -96,6 +103,21 @@ try:  # noqa: E402
 except Exception:  # noqa: BLE001 — GUARDED: an unguarded import failure would abort
     # module load → exit 1 → CC reads non-2 as NON-blocking → the removal RUNS.
     discarded_write = None  # type: ignore[assignment]
+
+# The archived-worktree advisory (#2406) and its bounded writer, both OPTIONAL
+# for the same reason as `discarded_write` above: an unguarded import failure
+# here would abort module load and fail the removal guard OPEN. Without them
+# the guard simply allows without the advisory; every removal verdict is
+# unchanged.
+try:  # noqa: E402
+    import worktree_archive_notice
+except Exception:  # noqa: BLE001 — advisory unavailable, guard unaffected.
+    worktree_archive_notice = None  # type: ignore[assignment]
+
+try:  # noqa: E402
+    import hook_output
+except Exception:  # noqa: BLE001 — advisory unavailable, guard unaffected.
+    hook_output = None  # type: ignore[assignment]
 
 # Kept ONLY for the untokenizable fallback below and as a cheap pre-gate — never
 # as the verdict. As the verdict it was quote-blind: it matched the phrase inside
@@ -483,6 +505,43 @@ def _resolve_path(path: str) -> str:
     return os.path.realpath(os.path.abspath(expanded))
 
 
+def _archived_notice(cmd: str) -> str | None:
+    """The archived-worktree advisory for `cmd`, or None. Never raises:
+    `run_guard` fails CLOSED on any exception escaping `main`, so an advisory
+    that cannot be computed must degrade to silence here, not to a block on a
+    benign command."""
+    if worktree_archive_notice is None or hook_output is None:
+        return None
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        # The session's own cwd is gone (e.g. it sat inside the archived
+        # tree). Absolute referrals can still be matched from the root.
+        cwd = os.sep
+    try:
+        return worktree_archive_notice.notice_for_command(cmd, cwd)
+    except Exception:  # noqa: BLE001 — advisory only; the verdict is elsewhere.
+        return None
+
+
+def _allow_with_archive_notice(cmd: str) -> int:
+    """Allow `cmd`, first telling the session if it names an archived
+    worktree (#2406). The notice rides `additionalContext` on stdout (the
+    channel exit-0 stderr does not reach) and changes no verdict."""
+    notice = _archived_notice(cmd)
+    if notice:
+        # Emission failure never decides the verdict.
+        with contextlib.suppress(Exception):
+            hook_output.print_json_bounded(
+                {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": notice,
+                }},
+                text_keys=("hookSpecificOutput.additionalContext",),
+            )
+    return 0
+
+
 def _find_processes_in_dir(dir_path: str) -> list[int]:
     """Return PIDs (excluding self and parent) with CWD inside dir_path.
 
@@ -630,7 +689,7 @@ def _handle_bash(data: dict) -> int:
     # this substring — read through `mentions`, so a quote or a line
     # continuation inside the word cannot skip the parse (widen-only).
     if not mentions(cmd, _SUBCOMMAND):
-        return 0
+        return _allow_with_archive_notice(cmd)
 
     # A command shlex cannot tokenize gets the PREVIOUS, coarser reading rather
     # than a silent allow. analyze() degrades to a naive split without SAYING so,
@@ -695,7 +754,7 @@ def _handle_bash(data: dict) -> int:
     # avoid.
     if blind is not None and blind.bounds_induced:
         if not mentions(cmd, _WORKTREE_REMOVE):
-            return 0
+            return _allow_with_archive_notice(cmd)
         # Only what is known: the text mentions the operation and cannot be read. The
         # lifecycle-manager redirect is NOT printed here, because the command may be
         # prose that merely mentions a removal, and that text would assert one.
@@ -770,7 +829,7 @@ def _handle_bash(data: dict) -> int:
             if not targets:
                 unread = "mention"
     if not targets:
-        return _block_unread_target(unread) if unread else 0
+        return _block_unread_target(unread) if unread else _allow_with_archive_notice(cmd)
 
     # Get the current working directory
     cwd = os.getcwd()
@@ -803,7 +862,7 @@ def _handle_bash(data: dict) -> int:
         return _block_no_direct_removal(target)
 
     # Fallthrough (no targets parsed) — shouldn't happen, but fail-open
-    return 0
+    return _allow_with_archive_notice(cmd)
 
 
 def _handle_exit_worktree(data: dict) -> int:

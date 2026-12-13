@@ -1721,6 +1721,7 @@ def _trash_worktree_locked(
     # whole scan runs before any archive, so an edit in between reached the
     # unmerged lane with the old age and was archived seconds after it was made.
     # `main` passes its lane's threshold; a caller that names none skips this.
+    re_read_idle_days: float | None = None
     if min_idle_days is not None:
         # STRICT: an unanswered git probe, or a path that exists but cannot be
         # read, raises here instead of reading as idle, because this is the last
@@ -1735,6 +1736,7 @@ def _trash_worktree_locked(
                 f"activity {idle_days:.1f}d ago, inside the "
                 f"{min_idle_days:g}-day window it was classified past"
             )
+        re_read_idle_days = idle_days
     # AND COMPARE what git says the worktree is with what `_classify` read. A
     # commit, a rename, any change between the two shows here whether or not an
     # activity signal noticed it, so this does not rest on the signals being
@@ -1844,6 +1846,22 @@ def _trash_worktree_locked(
         # beside it. Fields added after the first write produced three copies of
         # "the metadata" and no complete one.
         patch_text = _dirty_patch(str(wt_path))
+        # Days cold at archive time, recorded so a session that later finds
+        # this worktree gone can be told why it was reaped (#2406). It must be
+        # captured here, before the move: afterwards the tree's activity
+        # signals are in the trash and the figure cannot be reconstructed
+        # from `trashed_at` alone. The fresh re-read wins when `main` supplied
+        # a threshold; otherwise the classification row's figure; otherwise a
+        # measurement now. None when none of the three can answer, never a
+        # guessed number.
+        recorded_age_days = re_read_idle_days
+        if recorded_age_days is None:
+            classified_age = wt.get("age_days")
+            if isinstance(classified_age, (int, float)) and not isinstance(classified_age, bool):
+                recorded_age_days = float(classified_age)
+        if recorded_age_days is None:
+            with contextlib.suppress(OSError, _ProbeFailed):
+                recorded_age_days = (time.time() - _last_activity_time(str(wt_path))) / 86400
         meta = {
             "original_path": str(wt_path),
             "branch": branch,
@@ -1852,6 +1870,7 @@ def _trash_worktree_locked(
             "trashed_at": datetime.now(UTC).isoformat(),
             "lane": lane,
             "merge_method": merge_method,
+            "age_days": round(recorded_age_days, 1) if recorded_age_days is not None else None,
             "name": trash_path.name,
             "unique_commits": _unique_commits(branch or wt.get("head", ""), repo_root),
             # DERIVED FROM STATUS, not from patch presence. `_dirty_patch` runs
