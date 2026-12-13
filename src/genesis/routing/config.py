@@ -437,11 +437,13 @@ def _load_effective(
         if not local_path.is_file():
             return _parse(base_raw, check_api_keys=check_api_keys), base_raw
     except OSError as exc:
-        # Stat failure (e.g. permission denied on a symlinked overlay). Report
-        # through the existing refusal boundary and fall back to the base config,
-        # preserving the supported absent-file behaviour.
+        # Existence/type inspection failed (e.g. permission denied on a
+        # symlinked overlay). Nothing in the file can be read, so the base alone
+        # would lift every restriction it makes: report through the same
+        # refusal boundary as an unreadable overlay, then keep the load refused.
+        # An ABSENT overlay is not this case: `is_file()` answers False for it.
         _report_overlay_rejected(local_path, exc, [_OVERLAY_REFUSED])
-        return _parse(base_raw, check_api_keys=check_api_keys), base_raw
+        raise
     local_raw: object = _UNREADABLE
     try:
         local_raw = _load_local_overlay(path)
