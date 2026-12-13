@@ -276,6 +276,89 @@ def match_closed_issues(
     return matches
 
 
+def referenced_issue_numbers(prs: list[dict], *, run_repo: str) -> set[int]:
+    """Same-repo issue numbers named by merged PRs' ``closingIssuesReferences``.
+
+    The attribution-priority input for the issue-state lane: an issue a PR in
+    the window closes is the PR lane's match, and weaker state-only evidence
+    must not preempt it (the PR number is what the audit trail should name).
+    Same-repo and int-shape validation mirror ``match_closed_issues``; an
+    unresolved ``run_repo`` yields the empty set (nothing is claimed linked).
+    """
+    numbers: set[int] = set()
+    if not run_repo:
+        return numbers
+    for pr in prs:
+        for ref in pr.get("closingIssuesReferences") or []:
+            if not isinstance(ref, dict) or _ref_repo(ref) != run_repo:
+                continue
+            number = ref.get("number")
+            if isinstance(number, int) and not isinstance(number, bool):
+                numbers.add(number)
+    return numbers
+
+
+def match_issue_state_closures(
+    issue_states: dict[int, dict],
+    posted_index: dict[int, str],
+    followup_index: dict[str, dict],
+    *,
+    pr_linked: set[int] | None = None,
+) -> list[dict]:
+    """Deterministic 'a Genesis-posted issue is CLOSED' matches (issue #1779).
+
+    The state-direct analogue of ``match_closed_issues``: instead of inferring a
+    close from a merged PR's ``closingIssuesReferences``, this reads the issues'
+    own current state. ``issue_states`` maps ``issue_number → {state,
+    stateReason, closedAt, title}`` (as ``repo_pulse_gh.list_issue_states``
+    returns it), ``posted_index`` maps ``issue_number → follow_up id`` and
+    ``followup_index`` maps ``id → open follow_up row``.
+
+    Only CLOSED issues linked to an OPEN follow-up match; ``pr_linked`` (issue
+    numbers a merged PR in the window closes) is skipped so the PR lane keeps
+    its attribution (if that PR turns out not to close it after all, the next
+    tick's read picks the issue up once the PR has left the window). One match
+    per follow_up: a COMPLETED close beats NOT_PLANNED/unknown, then the lowest
+    issue number wins (two issues for one follow-up is a data anomaly, but a
+    completed one must not be shadowed by an abandoned duplicate). Shape
+    ``{item, issue, via='issue_state'}`` where ``issue`` carries
+    ``number``/``title``/``closed_at``/``state_reason`` (uppercased
+    COMPLETED/NOT_PLANNED, or None when GitHub reports neither). The caller
+    decides the outcome from ``state_reason``; this function only observes.
+    """
+    best: dict[str, tuple[tuple[int, int], dict]] = {}
+    for number in sorted(issue_states):
+        state = issue_states[number]
+        if not isinstance(state, dict):
+            continue
+        if str(state.get("state") or "").upper() != "CLOSED":
+            continue
+        if pr_linked and number in pr_linked:
+            continue
+        followup_id = posted_index.get(number)
+        if not followup_id:
+            continue
+        item = followup_index.get(str(followup_id))
+        if item is None:
+            continue
+        reason = str(state.get("stateReason") or "").upper()
+        match = {
+            "item": item,
+            "issue": {
+                "number": number,
+                "title": str(state.get("title") or ""),
+                "closed_at": state.get("closedAt"),
+                "state_reason": reason or None,
+            },
+            "via": "issue_state",
+        }
+        rank = (0 if reason == "COMPLETED" else 1, number)
+        prior = best.get(item["id"])
+        if prior is None or rank < prior[0]:
+            best[item["id"]] = (rank, match)
+    return [match for _, match in sorted(best.values(), key=lambda entry: entry[0])]
+
+
 def build_fuzzy_prompt(
     open_items: list[dict], prs: list[dict]
 ) -> tuple[str, list[dict], list[dict]]:

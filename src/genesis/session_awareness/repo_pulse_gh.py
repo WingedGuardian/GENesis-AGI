@@ -116,6 +116,75 @@ async def resolve_default_branch(runner: Runner | None = None) -> str | None:
     return name
 
 
+# ── issue-state lane (issue #1779) ─────────────────────────────────────────────
+# The issues Genesis itself filed, read back by NUMBER. The candidate set is
+# bounded by pending_issue_posts (posted, follow_up-sourced, not adopted), so
+# aliasing every number into one GraphQL query is one call regardless of
+# repository traffic. `state` (OPEN/CLOSED) is the observation; `stateReason`
+# (COMPLETED/NOT_PLANNED, nullable) separates "done" from "abandoned"; `closedAt`
+# is evidence; `title` is what a human reads on the annotation.
+_ISSUE_STATE_CHUNK = 100
+
+
+def _issue_state_query(numbers: list[int]) -> str:
+    aliases = "\n".join(
+        f"    i{n}: issue(number: {n}) {{ number state stateReason closedAt title }}"
+        for n in numbers
+    )
+    return (
+        "query($owner: String!, $name: String!) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        f"{aliases}\n"
+        "  }\n"
+        "}"
+    )
+
+
+async def list_issue_states(
+    numbers: list[int],
+    *,
+    repo: str | None = None,
+    runner: Runner | None = None,
+) -> dict:
+    """Read ``state``/``stateReason``/``closedAt``/``title`` for *numbers*.
+
+    Returns ``{"repo", "issues": {number: row}}`` or ``{"error": ...}`` without
+    raising. *numbers* is the BOUNDED set Genesis actually filed (the caller
+    intersects pending_issue_posts with still-open follow-ups), so this never
+    walks repository history. Chunked (``_ISSUE_STATE_CHUNK`` per GraphQL call)
+    to bound query size; a number whose alias comes back null (deleted or
+    transferred issue) is simply absent from ``issues`` rather than an error.
+    """
+    run = runner or _default_runner
+    wanted = sorted({n for n in numbers if isinstance(n, int) and not isinstance(n, bool)})
+    if not wanted:
+        return {"repo": repo, "issues": {}}
+    if repo is None:
+        repo = await resolve_repo(run)
+        if repo is None:
+            return {"error": "repo slug resolve failed"}
+    issues: dict[int, dict] = {}
+    for start in range(0, len(wanted), _ISSUE_STATE_CHUNK):
+        chunk = wanted[start : start + _ISSUE_STATE_CHUNK]
+        data, error = await _queue_graphql(repo, _issue_state_query(chunk), {}, run)
+        if error:
+            return {"error": f"issue state read failed: {error}"}
+        repository = data.get("repository")
+        if not isinstance(repository, dict):
+            return {"error": "issue state read returned no repository"}
+        for number in chunk:
+            node = repository.get(f"i{number}")
+            if not isinstance(node, dict) or node.get("number") != number:
+                continue  # missing/malformed alias: no state evidence for it
+            issues[number] = {
+                "state": node.get("state"),
+                "stateReason": node.get("stateReason"),
+                "closedAt": node.get("closedAt"),
+                "title": node.get("title"),
+            }
+    return {"repo": repo, "issues": issues}
+
+
 async def list_merged_prs(
     *,
     since_date: str,

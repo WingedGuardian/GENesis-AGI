@@ -120,6 +120,20 @@ def _open_gh(prs, *, limit_hit=False, error=None, repo="owner/repo"):
     return fake
 
 
+def _issue_states(issues, *, repo="owner/repo", error=None):
+    """Fake list_issue_states — canned state map; records the numbers asked for."""
+    calls: list[dict] = []
+
+    async def fake(numbers, **kwargs):
+        calls.append({"numbers": list(numbers), **kwargs})
+        if error is not None:
+            return {"error": error}
+        return {"repo": repo, "issues": dict(issues)}
+
+    fake.calls = calls
+    return fake
+
+
 def _headless(matches=None, *, status="ok", reason=None):
     async def fake(prompt, **kwargs):
         if status != "ok":
@@ -192,12 +206,17 @@ def _write_cursor_file(root: Path, **data):
     (root / rpw.CURSOR_FILENAME).write_text(json.dumps(base))
 
 
-async def _run(db_path, monkeypatch, *, gh, headless=None, force=True, open_gh=None, **kw):
+async def _run(
+    db_path, monkeypatch, *, gh, headless=None, force=True, open_gh=None, issue_states=None, **kw
+):
     monkeypatch.setattr(rpw, "list_merged_prs", gh)
     # The open-PR lane runs on every non-debounced worker run — default it to an
     # empty valid listing so unrelated tests never reach the real gh CLI.
     monkeypatch.setattr(rpw, "list_open_prs", open_gh or _open_gh([]))
     monkeypatch.setattr(rpw, "run_headless_json", headless or _headless([]))
+    # The issue-state lane runs on every tick with a posted issue; default it to
+    # a valid empty answer for the same reason.
+    monkeypatch.setattr(rpw, "list_issue_states", issue_states or _issue_states({}))
     return await rpw.run_pulse_worker(trigger="manual", force=force, db_path=db_path, **kw)
 
 
@@ -1002,6 +1021,198 @@ async def test_issue_close_default_branch_unresolved_fails_run(
     assert await _anns(db_path, target_kind="follow_up") == []
     # cursor NOT advanced past the skipped closing PR (stays at the seeded value)
     assert _cursor(pulse_root)["last_merged_at"] == MERGED_OLD
+
+
+# ── issue-state lane (issue #1779): observe issue closure directly ─────────
+# A hand-closed / not-planned / direct-push issue produces no merged PR, so the
+# PR lanes above can never see it. This lane reads the issues' own state for the
+# bounded set Genesis filed.
+
+
+def _issue_state(
+    number=101,
+    *,
+    state="CLOSED",
+    reason="COMPLETED",
+    title="the public issue",
+    closed="2026-07-11T00:00:00Z",
+):
+    return {
+        "state": state,
+        "stateReason": reason,
+        "closedAt": closed,
+        "title": title,
+        "_number": number,
+    }
+
+
+def _state_map(*rows):
+    return {r["_number"]: {k: v for k, v in r.items() if k != "_number"} for r in rows}
+
+
+@pytest.mark.asyncio
+async def test_issue_state_hand_closed_completed_absorbs_in_live(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # No merged PR at all: the empty PR window is exactly the case the old lanes
+    # could never observe, and the run must not return no_new_prs.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    states = _issue_states(_state_map(_issue_state()))
+    out = await _run(db_path, monkeypatch, gh=_gh([]), issue_states=states)
+    assert out["status"] == "ok"
+    row = await _followup_row(db_path)
+    assert row["status"] == "completed"
+    assert "issue #101" in row["resolution_notes"]
+    assert "[repo-pulse issue-state]" in row["resolution_notes"]
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1
+    assert anns[0]["status"] == "applied"
+    assert anns[0]["rationale"] == "issue-state (closed as completed)"
+    assert states.calls[0]["numbers"] == [101]
+
+
+@pytest.mark.asyncio
+async def test_issue_state_not_planned_is_proposal_only(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    # An abandoned issue is not evidence the work is done and follow_ups has no
+    # 'dropped' status: never auto-write, surface the proposal for a human.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    out = await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(reason="NOT_PLANNED"))),
+    )
+    assert out["status"] == "ok"
+    assert (await _followup_row(db_path))["status"] == "pending"
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1
+    assert anns[0]["status"] == "proposed"
+    assert anns[0]["rationale"] == "issue-state (closed as not planned)"
+
+
+@pytest.mark.asyncio
+async def test_issue_state_unknown_reason_is_proposal(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(reason=None))),
+    )
+    assert (await _followup_row(db_path))["status"] == "pending"
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert anns[0]["rationale"] == "issue-state (closed as reason unknown)"
+
+
+@pytest.mark.asyncio
+async def test_issue_state_pinned_is_proposal(pulse_root, db_path, monkeypatch, live_mode):
+    await _seed_followup(db_path, pinned=1)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=_issue_states(_state_map(_issue_state())))
+    assert (await _followup_row(db_path))["status"] == "pending"  # never auto-resolved
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert anns[0]["status"] == "proposed"
+    assert "pinned" in anns[0]["rationale"]
+
+
+@pytest.mark.asyncio
+async def test_issue_state_propose_only_is_deduped_across_runs(
+    pulse_root, db_path, monkeypatch
+):
+    monkeypatch.setattr(rpw, "effective_mode", lambda: "propose_only")
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    states = _issue_states(_state_map(_issue_state()))
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=states)
+    await _run(db_path, monkeypatch, gh=_gh([]), issue_states=states)
+    assert (await _followup_row(db_path))["status"] == "pending"
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1  # per-issue re-absorb guard, not a duplicate per run
+    assert "propose_only" in anns[0]["rationale"]
+
+
+@pytest.mark.asyncio
+async def test_issue_state_pr_linked_issue_leaves_attribution_to_pr_lane(
+    pulse_root, db_path, monkeypatch, live_mode, default_branch_main
+):
+    # A merged PR in the window closes the issue: the PR lane owns the match and
+    # the state lane must not preempt it with weaker evidence.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([_pr_closes(refs=[_close_ref(101)])]),
+        issue_states=_issue_states(_state_map(_issue_state())),
+    )
+    row = await _followup_row(db_path)
+    assert row["status"] == "completed"
+    assert "PR #1300" in row["resolution_notes"]
+    anns = await _anns(db_path, target_kind="follow_up")
+    assert len(anns) == 1
+    assert anns[0]["rationale"] == "issue-close (Closes #N)"
+
+
+@pytest.mark.asyncio
+async def test_issue_state_open_issue_is_not_a_match(pulse_root, db_path, monkeypatch, live_mode):
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _run(
+        db_path,
+        monkeypatch,
+        gh=_gh([]),
+        issue_states=_issue_states(_state_map(_issue_state(state="OPEN", reason=None))),
+    )
+    assert (await _followup_row(db_path))["status"] == "pending"
+    assert await _anns(db_path, target_kind="follow_up") == []
+
+
+@pytest.mark.asyncio
+async def test_issue_state_read_error_is_nonfatal(pulse_root, db_path, monkeypatch, live_mode):
+    # The lane is stateless and re-runs every tick, so a failed read only
+    # delays the observation: record the note, never wedge the pulse.
+    await _seed_followup(db_path)
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    out = await _run(
+        db_path, monkeypatch, gh=_gh([_pr()]), issue_states=_issue_states({}, error="gh down")
+    )
+    assert out["status"] == "ok"
+    assert (await _followup_row(db_path))["status"] == "pending"
+    assert await _anns(db_path, target_kind="follow_up") == []
+    assert "issue_state_read_failed" in (await _runs(db_path))[0]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_issue_state_no_posted_issue_skips_the_read(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    await _seed_followup(db_path)  # no pending_issue_posts at all
+    states = _issue_states({})
+    out = await _run(db_path, monkeypatch, gh=_gh([_pr()]), issue_states=states)
+    assert out["status"] == "ok"
+    assert states.calls == []  # bounded set empty -> zero gh calls
+
+
+@pytest.mark.asyncio
+async def test_issue_state_only_queries_issues_of_open_followups(
+    pulse_root, db_path, monkeypatch, live_mode
+):
+    await _seed_followup(db_path)
+    await _seed_followup(db_path, fu_id="bbbb2222cccc3333dddd4444aaaa1111", status="completed")
+    await _seed_posted_issue(db_path, issue_number=101, source_ref=FU)
+    await _seed_posted_issue(
+        db_path, issue_number=102, source_ref="bbbb2222cccc3333dddd4444aaaa1111"
+    )
+    states = _issue_states({})
+    await _run(db_path, monkeypatch, gh=_gh([_pr()]), issue_states=states)
+    assert states.calls[0]["numbers"] == [101]  # 102's follow-up is already completed
 
 
 @pytest.mark.asyncio

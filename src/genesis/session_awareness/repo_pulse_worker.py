@@ -55,8 +55,10 @@ from genesis.session_awareness.repo_pulse import (
     match_closed_issues,
     match_exact,
     match_followup,
+    match_issue_state_closures,
     open_prs_cache_path,
     parse_matches,
+    referenced_issue_numbers,
 )
 from genesis.session_awareness.repo_pulse_config import (
     effective_mode,
@@ -65,6 +67,7 @@ from genesis.session_awareness.repo_pulse_config import (
     load_config,
 )
 from genesis.session_awareness.repo_pulse_gh import (
+    list_issue_states,
     list_merged_prs,
     list_open_prs,
     list_pr_files,
@@ -475,6 +478,170 @@ def _followup_annotation(status: str, item: dict, pr: dict, **over) -> dict:
     return ann
 
 
+def _issue_pseudo_pr(issue: dict) -> dict:
+    """Annotation-shaped stand-in for a closed issue.
+
+    ``repo_pulse_annotations`` has no issue-number column (its key is
+    ``pr_number``), so a state-only match rides the issue number there: issues
+    and PRs share ONE number sequence in a repository, so the value is
+    unambiguous within the repo and gives the lane its natural per-issue dedup
+    key. The title is prefixed so a human reading the annotation can tell it was
+    not a PR.
+    """
+    number = issue["number"]
+    title = str(issue.get("title") or "").strip()
+    return {
+        "number": number,
+        "title": f"issue #{number}: {title}"[:200] if title else f"issue #{number}",
+        "mergedAt": None,
+    }
+
+
+async def _issue_state_lane(
+    db_path: Path | str,
+    *,
+    repo: str | None,
+    prs: list[dict],
+    mode: str,
+    run_id: str,
+    detail_notes: list[str],
+) -> tuple[list[dict], int]:
+    """Observe issue closure DIRECTLY for the issues Genesis filed (issue #1779).
+
+    The PR lanes only see a close a merged PR mediates (``Closes #N`` on a
+    default-branch PR). A maintainer closing by hand, a not-planned/duplicate
+    close, a direct push, or a PR without the keyword all close the issue and
+    leave the follow-up pending forever. This lane reads the issues' own state
+    for the BOUNDED set Genesis created (``posted_index`` intersected with
+    still-open follow-ups), so every one of those closes is observed.
+
+    Outcomes are deliberately split by GitHub's state reason:
+
+    - CLOSED as COMPLETED -> absorb in ``live`` mode, like the PR-close lane
+      (pinned rows and ``propose_only`` get a proposal instead).
+    - CLOSED as NOT_PLANNED (or with no reason reported) -> PROPOSAL ONLY,
+      never an auto-write: an abandoned issue is not evidence the follow-up's
+      work is done, and follow_ups has no 'dropped' status to move it to. The
+      proposal (surfaced by ``follow_up_list``) is the stale signal the issue
+      asks for, and a human decides.
+    - a ``pinned`` row is never auto-resolved (proposal only), as in every lane.
+
+    Non-fatal by design: the read is stateless and re-runs every tick, so a
+    failure only delays the observation. Unlike the cursor-driven PR lanes there
+    is no window that a failed read could permanently skip.
+
+    Returns ``(annotations, n_matches)``.
+    """
+    if not repo:
+        return [], 0
+    posted_index = await _load_posted_index(db_path, repo)
+    if posted_index is None:
+        detail_notes.append("issue_state posted_index_read_failed")
+        return [], 0
+    if not posted_index:
+        return [], 0
+    followup_items = await _load_open_followups(db_path)
+    if followup_items is None:
+        detail_notes.append("issue_state followup_read_failed")
+        return [], 0
+    followup_index = {str(f["id"]): f for f in followup_items if f.get("id")}
+    candidates = sorted(
+        number
+        for number, followup_id in posted_index.items()
+        if str(followup_id) in followup_index
+    )
+    if not candidates:
+        return [], 0
+    # Attribution priority: an issue a merged PR in THIS window closes is the PR
+    # lane's match below; the weaker state-only evidence must not preempt it.
+    pr_linked = referenced_issue_numbers(prs, run_repo=repo)
+    candidates = [n for n in candidates if n not in pr_linked]
+    if not candidates:
+        return [], 0
+    listing = await list_issue_states(candidates, repo=repo)
+    if "error" in listing:
+        detail_notes.append(f"issue_state_read_failed: {str(listing['error'])[:120]}")
+        return [], 0
+    matches = match_issue_state_closures(listing["issues"], posted_index, followup_index)
+    if not matches:
+        return [], 0
+    import aiosqlite
+
+    annotations: list[dict] = []
+    n_matches = 0
+    async with _connect_rw(db_path) as db:
+        await db.execute("PRAGMA busy_timeout=5000")
+        db.row_factory = aiosqlite.Row
+        if not await pulse_crud.tables_available(db):
+            return [], 0
+        for m in matches:
+            item, issue = m["item"], m["issue"]
+            pseudo_pr = _issue_pseudo_pr(issue)
+            if await pulse_crud.annotation_exists(
+                db, "exact", item["id"], pseudo_pr["number"], target_kind="follow_up"
+            ):
+                continue  # per-issue re-absorb guard (window-free lane re-reads)
+            n_matches += 1
+            pinned = bool(item.get("pinned"))
+            completed = issue.get("state_reason") == "COMPLETED"
+            if completed and mode == "live" and not pinned:
+                evidence = (
+                    f"issue #{issue['number']}: {str(issue.get('title') or '')[:120]} "
+                    f"(closed {issue.get('closed_at') or 'date unknown'}) "
+                    "[repo-pulse issue-state]"
+                )
+                if await followups_crud.absorb_followup(
+                    db, item["id"], evidence=evidence, require_unpinned=True, commit=False
+                ):
+                    applied = _followup_annotation(
+                        "applied",
+                        item,
+                        pseudo_pr,
+                        rationale="issue-state (closed as completed)",
+                    )
+                    await pulse_crud.insert_annotation(db, applied, run_id=run_id, commit=True)
+                    annotations.append(applied)
+                    continue
+                annotations.append(
+                    _followup_annotation(
+                        "proposed",
+                        item,
+                        pseudo_pr,
+                        rationale="issue-state (closed as completed, absorb missed)",
+                    )
+                )
+            elif not completed:
+                reason = (
+                    "not planned"
+                    if issue.get("state_reason") == "NOT_PLANNED"
+                    else "reason unknown"
+                )
+                annotations.append(
+                    _followup_annotation(
+                        "proposed", item, pseudo_pr, rationale=f"issue-state (closed as {reason})"
+                    )
+                )
+            elif pinned:
+                annotations.append(
+                    _followup_annotation(
+                        "proposed",
+                        item,
+                        pseudo_pr,
+                        rationale="issue-state (closed as completed, pinned, proposal-only)",
+                    )
+                )
+            else:  # propose_only
+                annotations.append(
+                    _followup_annotation(
+                        "proposed",
+                        item,
+                        pseudo_pr,
+                        rationale="issue-state (closed as completed, propose_only)",
+                    )
+                )
+    return annotations, n_matches
+
+
 async def run_pulse_worker(
     *,
     trigger: str = "manual",
@@ -883,7 +1050,17 @@ async def _run_locked(
             ),
             key=lambda p: str(p["mergedAt"]),
         )
-    if not prs and not verif_prs:
+    # ── issue-state lane (issue #1779) ──────────────────────────────────────
+    # ABOVE the no-new-PRs early return on purpose: a hand-closed issue produces
+    # no merged PR at all, so this lane must run on ticks where the PR window is
+    # empty (the issue read is its own event source).
+    state_annotations, n_state = await _issue_state_lane(
+        db_path, repo=repo, prs=prs, mode=mode, run_id=run_id, detail_notes=detail_notes
+    )
+    if n_state:
+        detail_notes.append(f"issue-state exact={n_state}")
+
+    if not prs and not verif_prs and not state_annotations:
         recorded = await _record_run(db_path, **_base_row(status="no_new_prs", repo=repo, n_prs=0))
         if recorded:
             _write_cursor(root, cursor, merged_at=None)
@@ -909,7 +1086,7 @@ async def _run_locked(
         await _record_telemetry(db_path, "failed", "ledger_read_failed")
         return {"status": "failed", "detail": "ledger_read_failed"}
 
-    annotations: list[dict] = []
+    annotations: list[dict] = list(state_annotations)
     absorbed: list[str] = []
     exact_pairs: set[tuple[str, int]] = set()
     n_exact = 0
