@@ -359,7 +359,6 @@ def count_diff(diff_text: str) -> dict:
             continue
         if current.seen_hunk and line.startswith(("+", "-")):
             # A change line after the file's hunks have all completed: the
-            # change is excluded from the diff range.
             # `---`/`+++` headers belong BEFORE the first `@@`; afterwards a
             # `+`/`-` line outside a hunk means the diff is malformed.
             current.unparseable = True
