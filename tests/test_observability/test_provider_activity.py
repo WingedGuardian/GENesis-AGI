@@ -234,3 +234,24 @@ async def test_db_window_hours_override_bounds_ram_records_too():
     assert row["provider"] == "x"
     assert row["calls"] == 1
     assert row["window_hours"] == 1
+
+
+async def test_db_fallback_narrow_window_does_not_evict_retained_records():
+    """A db_window_hours narrower than the retention window bounds only
+    that response: a 90-minute-old RAM-only call in a two-hour tracker is
+    outside a one-hour fallback, but must survive for a later
+    retention-wide summary (there is no DB copy to recover it from)."""
+    tracker = ProviderActivityTracker(window_seconds=7200)
+    tracker.record("x", latency_ms=5, success=True)
+    with patch("genesis.observability.provider_activity.time") as mock_time:
+        base = time.monotonic()
+        mock_time.monotonic.return_value = base + 5400  # 90 minutes later
+        rows = await tracker.summary_with_db_fallback(db_window_hours=1)
+        assert rows == []
+        # Still retained for the tracker's own (two-hour) window.
+        assert tracker.summary("x")["calls"] == 1
+        rows = await tracker.summary_with_db_fallback()
+    (row,) = rows
+    assert row["provider"] == "x"
+    assert row["calls"] == 1
+    assert row["window_hours"] == 2

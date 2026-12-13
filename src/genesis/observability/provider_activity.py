@@ -251,13 +251,26 @@ class ProviderActivityTracker:
             ]
 
         ram_records: dict[str, list[CallRecord]] = {}
+        # Apply the requested cutoff to a COPY of the RAM records instead
+        # of evicting with it: a db_window_hours narrower than the
+        # tracker's retention window must only bound this response, not
+        # destructively drop records that are still inside retention
+        # (a RAM-only call has no DB copy to recover from, and a later
+        # retention-wide summary must still see it). Eviction here is
+        # therefore limited to records older than BOTH windows, which
+        # keeps the lazy cleanup without letting a narrow query shrink
+        # the tracker. Providers with no in-window records are dropped
+        # from this answer: a list-for-all answer must not gain
+        # zero-call providers.
+        cutoff = time.monotonic() - window_seconds
+        evict_window = max(window_seconds, self._window)
         for provider in list(self._calls):
-            # Evict against the SAME window the DB query below uses, so a
-            # db_window_hours override also bounds the RAM records, and
-            # drop providers with no in-window records: a list-for-all
-            # answer must not gain zero-call providers.
-            self._evict(provider, window_seconds)
-            recs = list(self._calls.get(provider, deque()))
+            self._evict(provider, evict_window)
+            recs = [
+                r
+                for r in self._calls.get(provider, deque())
+                if r.timestamp >= cutoff
+            ]
             if recs:
                 ram_records[provider] = recs
 
