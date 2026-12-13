@@ -440,6 +440,7 @@ def test_recorded_provider_hold_queues_one_alert_until_cleared(consumer):
             ("code_intel", "Code-intel provider held", "code-intel-held:" + consumer.hash + ":gitnexus")]
         body = alerts[0]["body"]
         assert consumer.repo in body and "status-recovery --repo" in body and "accept-retry" in body
+        assert "unbound possible writer prevents retry" in body  # the one hold retry cannot clear
         quoted = body.split("status-recovery --repo ", 1)[1].split(" --provider ", 1)[0]
         parsed = subprocess.run(["bash", "-c", 'eval "set -- $1"; printf %s "$1"', "-", quoted],
                                 capture_output=True, text=True, check=True).stdout

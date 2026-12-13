@@ -1049,7 +1049,9 @@ claim's own predicate, which `status-recovery` reports as
 `recorded_provider_hold`), the runner also queues a health alert right away,
 keyed per request and provider (`code-intel-held:<hash>:<provider>`) and
 repeated daily by the same dedup. It names `status-recovery` and the supervised
-recovery verbs. It repeats while a retry grant is open but not yet claimed
+recovery verbs, and says that an `unbound` possible writer, which `request-retry`
+refuses, cannot be cleared that way and needs investigation first. It repeats
+while a retry grant is open but not yet claimed
 (`status-recovery` shows the grant), pauses while no request is pending (a
 claimed trial removes it), and stops for good once `accept-retry` accepts the
 hold. Only the provider hold alerts: a claim refused for a control obligation,

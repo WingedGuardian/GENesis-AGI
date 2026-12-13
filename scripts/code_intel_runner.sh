@@ -321,7 +321,7 @@ for ((i=0; i<${#_MARKERS[@]}; i+=6)); do
             elif [ "${_WIRE[4]}" = 1 ]; then
                 printf -v held_repo_arg '%q' "$listed_repo"
                 if ! queue_alert_try warning code_intel "Code-intel provider held" \
-                        "$provider indexing of $listed_repo is stopped by a recorded safety hold and stays off until supervised recovery. Run status-recovery --repo $held_repo_arg --provider $provider (it also shows a retry grant already open), then request-retry, claim-selected and accept-retry." \
+                        "$provider indexing of $listed_repo is stopped by a recorded safety hold and stays off until supervised recovery. Run status-recovery --repo $held_repo_arg --provider $provider (it also shows a retry grant already open), then request-retry, claim-selected and accept-retry. If request-retry refuses with \"unbound possible writer prevents retry\", supervised retry cannot clear this hold: an indexer event was retained without its registration and needs investigation first." \
                         "code-intel-held:$hash:$provider"; then
                     _log "hold alert could not be queued: $listed_repo (tools=$provider)"
                 fi
