@@ -247,6 +247,19 @@ ignore = [
 [tool.ruff.format]
 quote-style = "double"
 
+[tool.mypy]
+ignore_missing_imports = true
+strict = false
+
+[tool.mypy.packages."src.genesis.calibration"]
+strict = true
+
+[tool.mypy.packages."src.genesis.cc"]
+strict = true
+
+[tool.mypy.packages."src.genesis.knowledge"]
+strict = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Pytest bootstraps a fresh cache beside cache_dir. Nest it so those transient
