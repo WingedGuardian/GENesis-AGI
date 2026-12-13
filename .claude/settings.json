@@ -178,7 +178,7 @@
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "[ -d \"${GENESIS_HOME:-$HOME/.genesis}/holdout\" ] || exit 0; ${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/holdout_fence.py pre",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/holdout_fence.py pre",
                         "timeout": 10
                     }
                 ]
