@@ -18,6 +18,7 @@ here; the P1b writer hooks decide (they debug-log legitimate re-entries).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -221,6 +222,15 @@ async def stated_share_window(
     ``total``/``stated`` are COALESCEd because ``SUM`` over an empty window
     returns NULL, not 0. The share itself stays the caller's business: it is
     None when the denominator is zero.
+
+    ``cohort_fingerprint`` is a SHA-256 over the ordered ``(id, provenance)``
+    pairs of the rows IN the window. Counts alone cannot identify evidence: a
+    later, disjoint 28-day window can reproduce the same ``(total, stated)``
+    pair with entirely different rows. The fingerprint changes exactly when
+    the window's row set changes (a row enters or ages out) and is stable
+    across repeated reads of the same cohort, however many days apart they
+    fall — so a caller can key an advisory on it idempotently without
+    mistaking new evidence for evidence already acknowledged.
     """
     now = now or datetime.now(UTC)
     cutoff = canonical_iso((now - timedelta(days=window_days)).isoformat())
@@ -233,12 +243,21 @@ async def stated_share_window(
         (cutoff, cutoff),
     )
     total, stated, oldest = await cursor.fetchone()
+    cohort_cursor = await db.execute(
+        "SELECT id, provenance FROM ledger_predictions "
+        "WHERE created_at >= ? ORDER BY created_at, id",
+        (cutoff,),
+    )
+    cohort_hash = hashlib.sha256()
+    for pid, provenance in await cohort_cursor.fetchall():
+        cohort_hash.update(f"{pid}\x00{provenance}\n".encode())
     return {
         "total": total,
         "stated": stated,
         "oldest": oldest,
         "mature": oldest is not None and oldest <= cutoff,
         "window_days": window_days,
+        "cohort_fingerprint": cohort_hash.hexdigest(),
     }
 
 

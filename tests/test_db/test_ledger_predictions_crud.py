@@ -7,6 +7,7 @@ clocks are injected — no wall-clock dependence.
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -225,6 +226,7 @@ async def test_stated_share_window_empty_is_zero_not_null(db):
         "oldest": None,
         "mature": False,
         "window_days": 28,
+        "cohort_fingerprint": hashlib.sha256(b"").hexdigest(),
     }
 
 
@@ -251,3 +253,45 @@ async def test_stated_share_window_immature_when_ledger_is_young(db):
     assert window["total"] == 1
     assert window["stated"] == 1
     assert window["mature"] is False
+
+
+async def test_stated_share_cohort_fingerprint_tracks_the_window_rows(db):
+    """Same cohort re-read is stable; a changed cohort changes the fingerprint.
+
+    Counts alone cannot tell a later disjoint window with the same
+    ``(total, stated)`` from the original one — the fingerprint must. A row
+    OUTSIDE the window (the maturity anchor) must not move it.
+    """
+    old_now = NOW - timedelta(days=30)
+    await _mk(
+        db,
+        subject_ref_id="old",
+        now=old_now,
+        deadline_at=(old_now + timedelta(hours=24)).isoformat(),
+    )
+    await _mk(db, subject_ref_id="recent-prior", now=NOW - timedelta(days=1))
+    first = await lp.stated_share_window(db, now=NOW)
+    again = await lp.stated_share_window(db, now=NOW)
+    assert first["cohort_fingerprint"] == again["cohort_fingerprint"]
+    assert first["total"] == 1 and first["stated"] == 0
+
+    # A new row inside the window is new evidence: fingerprint changes.
+    await _mk(db, subject_ref_id="another-prior", now=NOW)
+    widened = await lp.stated_share_window(db, now=NOW)
+    assert widened["cohort_fingerprint"] != first["cohort_fingerprint"]
+
+    # A disjoint window 29 days later holding one unstated row reproduces the
+    # original (1, 0) counts but must NOT reproduce its fingerprint.
+    later_now = NOW + timedelta(days=29)
+    await _mk(
+        db,
+        subject_ref_id="later-prior",
+        now=later_now,
+        deadline_at=(later_now + timedelta(hours=24)).isoformat(),
+    )
+    later = await lp.stated_share_window(db, now=later_now)
+    # recent-prior (NOW-1) and later-prior are both in the 28d window of
+    # later_now (cutoff NOW+1)... recent-prior is 1 day before the cutoff, so
+    # only later-prior counts, plus another-prior at NOW is also outside.
+    assert later["total"] == 1 and later["stated"] == 0
+    assert later["cohort_fingerprint"] != first["cohort_fingerprint"]

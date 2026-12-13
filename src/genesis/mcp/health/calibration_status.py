@@ -88,13 +88,16 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
         "stated_denominator": total_pred,
         "stated_window_days": _STATED_WINDOW_DAYS,
         "stated_window_mature": window["mature"],
+        "stated_cohort_fingerprint": window["cohort_fingerprint"],
     }
     if (
         stated_share is not None
         and stated_share < _STATED_SHARE_FLOOR
         and window["mature"]
     ):
-        await _raise_stated_share_observation(db, now, total_pred, stated_pred, stated_share)
+        await _raise_stated_share_observation(
+            db, now, total_pred, stated_pred, stated_share, window["cohort_fingerprint"]
+        )
 
     cells = await cc_crud.list_cells(db, domain=domain or None)
     if not cells:
@@ -177,29 +180,40 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
 
 
 async def _raise_stated_share_observation(
-    db, now: datetime, total: int, stated: int, share: float
+    db, now: datetime, total: int, stated: int, share: float, cohort_fingerprint: str
 ) -> None:
     """Raise the stated-share falsifier as an idempotent standing observation.
 
-    The id is derived from the counts, so a later status read with the same
-    evidence must UPDATE that row, not INSERT it again: ``observations.id`` is
-    a primary key and ``obs_crud.create`` is a plain INSERT, so the second
-    read would raise ``IntegrityError`` and lose the whole report. ``upsert``
-    is the idempotent form, and it never clears ``resolved``, so an advisory
-    the owner acknowledged is not re-raised for the same evidence.
+    The id is derived from the counts AND the window cohort fingerprint, so a
+    later status read of the SAME evidence must UPDATE that row, not INSERT
+    it again: ``observations.id`` is a primary key and ``obs_crud.create`` is
+    a plain INSERT, so the second read would raise ``IntegrityError`` and
+    lose the whole report. ``upsert`` is the idempotent form, and it never
+    clears ``resolved``, so an advisory the owner acknowledged is not
+    re-raised for the same evidence.
+
+    The cohort half of the id matters: counts alone collide across disjoint
+    windows. After an advisory for ``(1, 0)`` is acknowledged, the share
+    recovers, and a later disjoint 28-day window again holds one unstated
+    prediction, a counts-only id would silently reuse the resolved row and
+    no unresolved advisory would ever surface. A different cohort is new
+    evidence and must raise afresh; the identical cohort re-read days later
+    keeps the same fingerprint and stays idempotent.
 
     Advisory only: a failed write is logged and must never break the read.
     """
+    cohort_suffix = cohort_fingerprint[:16]
     try:
         await obs_crud.upsert(
             db,
-            id=f"stated_share_low_{total}_{stated}",
+            id=f"stated_share_low_{total}_{stated}_{cohort_suffix}",
             source="calibration_status",
             type="standing_falsifier",
             content=(
                 f"Stated confidence share under {_STATED_SHARE_FLOOR:.0%} in "
                 f"{_STATED_WINDOW_DAYS}-day window: {stated} of {total} "
-                f"ledger_predictions rows provenance='stated' ({share:.1%}) — "
+                f"ledger_predictions rows provenance='stated' ({share:.1%}, "
+                f"cohort {cohort_suffix}) — "
                 f"cognition-originated confidence premise may have failed. "
                 f"Advisory only; no behaviour change."
             ),

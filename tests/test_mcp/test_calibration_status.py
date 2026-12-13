@@ -207,6 +207,19 @@ async def _observation(db, obs_id):
     return await cur.fetchone()
 
 
+async def _stated_share_observations(db, total, stated):
+    """All stated-share advisories for one ``(total, stated)`` count pair.
+
+    The id carries a cohort suffix, so tests look advisories up by prefix and
+    never hard-code the fingerprint of a fixture cohort.
+    """
+    cur = await db.execute(
+        "SELECT * FROM observations WHERE id LIKE ? ORDER BY id",
+        (f"stated_share_low_{total}_{stated}_%",),
+    )
+    return await cur.fetchall()
+
+
 @pytest.mark.asyncio
 async def test_stated_share_fields_reported(db):
     await cc_crud.replace_cells(db, [_cell()], now=NOW)
@@ -253,7 +266,7 @@ async def test_stated_share_observation_requires_four_weeks_of_data(db):
     result = await _run(db)
     assert result["stated_share"] == 0.0
     assert result["stated_window_mature"] is False
-    assert await _observation(db, "stated_share_low_1_0") is None
+    assert await _stated_share_observations(db, 1, 0) == []
 
     # One row older than the window proves the ledger has four weeks of data.
     # It does not count in the window itself, so the counts are unchanged.
@@ -261,10 +274,12 @@ async def test_stated_share_observation_requires_four_weeks_of_data(db):
     result = await _run(db)
     assert result["stated_window_mature"] is True
     assert result["stated_denominator"] == 1
-    row = await _observation(db, "stated_share_low_1_0")
-    assert row is not None
+    (row,) = await _stated_share_observations(db, 1, 0)
     assert row["resolved"] == 0
     assert row["type"] == "standing_falsifier"
+    # the cohort fingerprint surfaces in both the result and the advisory id
+    assert result["stated_cohort_fingerprint"]
+    assert row["id"].endswith(result["stated_cohort_fingerprint"][:16])
 
 
 @pytest.mark.asyncio
@@ -273,18 +288,65 @@ async def test_stated_share_observation_is_idempotent_and_stays_resolved(db):
     await _seed_prediction(db, "p-old", days_ago=29)
     await _seed_prediction(db, "p1")
     await _run(db)
-    # A second read with the same counts must not raise IntegrityError.
+    # A second read with the same evidence must not raise IntegrityError.
     await _run(db)
-    cur = await db.execute(
-        "SELECT COUNT(*) FROM observations WHERE id = 'stated_share_low_1_0'"
-    )
-    assert (await cur.fetchone())[0] == 1
+    (row,) = await _stated_share_observations(db, 1, 0)
     # An acknowledged advisory is not re-raised for the same evidence.
-    await db.execute("UPDATE observations SET resolved = 1 WHERE id = 'stated_share_low_1_0'")
+    await db.execute("UPDATE observations SET resolved = 1 WHERE id = ?", (row["id"],))
     await db.commit()
     await _run(db)
-    row = await _observation(db, "stated_share_low_1_0")
+    (row,) = await _stated_share_observations(db, 1, 0)
     assert row["resolved"] == 1
+
+
+@pytest.mark.asyncio
+async def test_stated_share_disjoint_window_same_counts_raises_new_advisory(db):
+    """Reviewer regression: counts alone must not resurrect a resolved advisory.
+
+    Breach (1, 0) → acknowledged → share recovers above 20% → a later,
+    DISJOINT window again holds one unstated prediction with the same (1, 0)
+    counts. That is new evidence and must surface a NEW unresolved advisory,
+    not silently upsert the resolved historical row.
+
+    The real clock cannot be advanced for this surface, so the first cohort's
+    rows ageing out of the trailing window is simulated by deleting them;
+    the maturity anchor (29d old) stays, exactly as it would in production.
+    """
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    await _seed_prediction(db, "p-old", days_ago=29)
+    await _seed_prediction(db, "p1")
+    await _run(db)
+    (first,) = await _stated_share_observations(db, 1, 0)
+    assert first["resolved"] == 0
+    await db.execute("UPDATE observations SET resolved = 1 WHERE id = ?", (first["id"],))
+    await db.commit()
+
+    # Recovery: stated rows lift the share above the 20% floor — no advisory.
+    for i in range(4):
+        await _seed_prediction(db, f"p-stated-{i}", provenance="stated")
+    result = await _run(db)
+    assert result["stated_share"] >= 0.2
+    (only,) = await _stated_share_observations(db, 1, 0)
+    assert only["id"] == first["id"] and only["resolved"] == 1
+
+    # The first cohort ages out of the window; a new unstated prediction
+    # leaves the same (1, 0) counts over a disjoint cohort.
+    await db.execute("DELETE FROM ledger_predictions WHERE id != 'p-old'")
+    await db.commit()
+    await _seed_prediction(db, "p-new")
+    result = await _run(db)
+    assert result["stated_denominator"] == 1
+    assert result["stated_numerator"] == 0
+    advisories = await _stated_share_observations(db, 1, 0)
+    assert len(advisories) == 2
+    by_id = {row["id"]: row for row in advisories}
+    assert first["id"] in by_id and by_id[first["id"]]["resolved"] == 1
+    (new_row,) = [row for row in advisories if row["id"] != first["id"]]
+    assert new_row["resolved"] == 0
+
+    # ...and re-reading that new evidence stays idempotent (no third row).
+    await _run(db)
+    assert len(await _stated_share_observations(db, 1, 0)) == 2
 
 
 # ── WS-2 P4: earn-back evidence stream ──────────────────────────────────────
