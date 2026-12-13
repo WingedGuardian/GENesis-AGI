@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
 
 import aiosqlite
+from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
 
 from genesis.db.crud import memory as memory_crud
 from genesis.db.crud import pending_embeddings as crud
+from genesis.db.request_database import run_resource_thread, settle_resource_task
 from genesis.memory._locks import memory_id_lock
 
 logger = logging.getLogger(__name__)
@@ -37,10 +40,7 @@ class EmbeddingRecoveryWorker:
 
     async def drain_pending(self, limit: int | None = None) -> int:
         """Embed and upsert pending items. Returns count of successfully processed items."""
-        from datetime import UTC, datetime
-
         from genesis.memory.classification import classify_memory
-        from genesis.qdrant.collections import upsert_point
 
         fetch_limit = limit if limit is not None else 1000
         items = await crud.query_pending(self._db, limit=fetch_limit)
@@ -49,7 +49,9 @@ class EmbeddingRecoveryWorker:
             return 0
 
         processed = 0
+        task = asyncio.current_task()
         for i, item in enumerate(items):
+            cancellations = task.cancelling()
             try:
                 # Embed
                 vector = await self._embedder.embed(item["content"])
@@ -192,51 +194,18 @@ class EmbeddingRecoveryWorker:
                         if fresh_meta.get("superseded_by"):
                             payload["merged_into"] = fresh_meta["superseded_by"]
 
-                    upsert_point(
-                        self._qdrant,
-                        collection=item["collection"],
-                        point_id=item["memory_id"],
-                        vector=vector,
-                        payload=payload,
-                    )
-
-                    # Auto-link if linker available
-                    if self._linker is not None:
-                        try:
-                            await self._linker.auto_link(
-                                item["memory_id"],
-                                vector,
-                                collection=item["collection"],
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Auto-link failed for %s, continuing", item["memory_id"],
-                            )
-
-                    # Record the embed in memory_metadata first, then flip the
-                    # queue row (mark_embedded commits, flushing both). The vector
-                    # already landed in Qdrant above. Metadata-first is
-                    # self-healing: if only the metadata write lands, the queue
-                    # row stays 'pending' and the item is simply re-drained (the
-                    # upsert is idempotent), while metadata already reflects the
-                    # real vector — so it is never mislabelled 'failed' by the
-                    # orphan reconciler. No rollback: self._db is the shared
-                    # SerializedConnection and a rollback discards EVERY
-                    # coroutine's pending write (connection.py).
-                    now = datetime.now(UTC).isoformat()
-                    try:
-                        await memory_crud.set_embedding_status(
-                            self._db, item["memory_id"], "embedded"
-                        )
-                        await crud.mark_embedded(self._db, item["id"], embedded_at=now)
-                        processed += 1
-                    except Exception:
-                        logger.warning(
-                            "Failed to finalize embedding status for %s — will re-drain",
-                            item["memory_id"], exc_info=True,
-                        )
+                    # Once publication starts, let the owned task settle both
+                    # the physical upsert and status before releasing the ID.
+                    await checkpoint()
+                    publication = asyncio.create_task(self._publish_embedding(item, vector, payload))
+                    published = await settle_resource_task(publication)
+                    processed += int(published)
+                    await checkpoint_if_cancelled()
 
             except Exception as exc:
+                if task.cancelling() > cancellations:
+                    raise asyncio.CancelledError from exc
+                await checkpoint_if_cancelled()
                 logger.error(
                     "Failed to embed pending item %s: %s", item["id"], exc,
                 )
@@ -269,6 +238,37 @@ class EmbeddingRecoveryWorker:
             "Embedding recovery: processed %d/%d items", processed, len(items),
         )
         return processed
+
+    async def _publish_embedding(self, item: dict, vector: list[float], payload: dict) -> bool:
+        """Publish under the memory ID lock held by the drain owner."""
+        from genesis.qdrant.collections import upsert_point
+
+        await run_resource_thread(
+            self._db, upsert_point, self._qdrant,
+            settle_on_cancel=True,
+            collection=item["collection"], point_id=item["memory_id"],
+            vector=vector, payload=payload,
+        )
+        if self._linker is not None:
+            try:
+                await self._linker.auto_link(
+                    item["memory_id"], vector, collection=item["collection"],
+                )
+            except Exception:
+                logger.warning("Auto-link failed for %s, continuing", item["memory_id"])
+
+        # Mark the vector in metadata first; a failed queue update leaves an
+        # idempotent pending item to re-drain. Never roll back the shared DB.
+        try:
+            await memory_crud.set_embedding_status(self._db, item["memory_id"], "embedded")
+            await crud.mark_embedded(self._db, item["id"], embedded_at=datetime.now(UTC).isoformat())
+        except Exception:
+            logger.warning(
+                "Failed to finalize embedding status for %s — will re-drain",
+                item["memory_id"], exc_info=True,
+            )
+            return False
+        return True
 
     async def reconcile_orphaned_metadata(self, *, min_age_seconds: int = 3600) -> int:
         """Fix metadata orphans stuck 'pending' with no queue row.

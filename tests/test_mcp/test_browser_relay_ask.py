@@ -8,6 +8,7 @@ tests/test_payments/test_action_approval.py.
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -129,7 +130,7 @@ async def test_a_purchase_click_asks_then_clicks_once_on_approve(rig):
     use(_page())
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
-    assert result == {"clicked": "#go"}
+    assert result == {"clicked": "#go", "approved": True, "nonce": "n1"}
     assert vault.requests == [
         {
             "host": HOST,
@@ -143,6 +144,25 @@ async def test_a_purchase_click_asks_then_clicks_once_on_approve(rig):
     assert vault.consumes == [("n1", HOST, "Buy now", "click", False)]
     click.assert_awaited_once()
     assert browser._relay_open == {}
+
+
+async def test_the_approval_receipt_reaches_the_mcp_client(rig):
+    from fastmcp import Client
+
+    from genesis.mcp.health import mcp
+
+    vault, click, _fill, use = rig
+    use(_page())
+    with request_caller(RELAYED):
+        async with Client(mcp, mode="legacy") as client:
+            response = await client.call_tool("browser_click", {"selector": "#go"})
+    (consume,) = vault.consumes
+    assert json.loads(response.content[0].text) == {
+        "clicked": "#go",
+        "approved": True,
+        "nonce": consume[0],
+    }
+    click.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -162,6 +182,7 @@ async def test_every_ending_but_a_grant_does_not_click(rig, outcome, code):
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
     assert result["code"] == code
+    assert "approved" not in result and "nonce" not in result
     assert "_relay_ask" not in result
     click.assert_not_awaited()
     assert vault.consumes == []
@@ -175,9 +196,10 @@ async def test_a_ten_minute_hold_returns_approval_pending_and_a_repeat_reattache
     with request_caller(RELAYED):
         first = await browser.browser_click("#go")
         assert (first["code"], first["nonce"]) == ("approval_pending", "n1")
+        assert "approved" not in first
         vault.outcome = "granted"  # the owner taps while the session re-calls
         second = await browser.browser_click("#go")
-    assert second == {"clicked": "#go"}
+    assert second == {"clicked": "#go", "approved": True, "nonce": first["nonce"]}
     assert len(vault.requests) == 1, "the repeat attached: no second message"
     click.assert_awaited_once()
 
@@ -205,7 +227,7 @@ async def test_the_hold_outlives_the_tool_timeout_without_a_page_reset(rig, monk
     vault.during_hold = slow_tap
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
-    assert result == {"clicked": "#go"}
+    assert result == {"clicked": "#go", "approved": True, "nonce": "n1"}
     assert browser._active_page is page
 
 
@@ -289,7 +311,7 @@ async def test_a_line_break_that_submits_a_purchase_asks_as_fill_enter(rig, monk
     use(_page(label="Address", submit="Place order"))
     with request_caller(RELAYED):
         result = await browser.browser_fill("#f", "a\n")
-    assert result == {"filled": "#f"}
+    assert result == {"filled": "#f", "approved": True, "nonce": "n1"}
     assert [(r["action"], r["label"]) for r in vault.requests] == [("fill_enter", "Place order")]
     assert vault.consumes[0][3] == "fill_enter"
     fill.assert_awaited_once()
@@ -300,7 +322,7 @@ async def test_typing_into_a_purchase_control_asks_as_a_focus_click(rig):
     use(_page(label="Buy now"))
     with request_caller(RELAYED):
         result = await browser.browser_fill("#f", "x")
-    assert result == {"filled": "#f"}
+    assert result == {"filled": "#f", "approved": True, "nonce": "n1"}
     assert (vault.requests[0]["action"], vault.requests[0]["focus"]) == ("click", True)
     assert vault.consumes[0][3:] == ("click", True)
 
@@ -312,6 +334,8 @@ async def test_a_key_press_asks_and_then_makes_only_the_presses_left(rig):
     with request_caller(RELAYED):
         result = await browser.browser_press_key("Enter", count=2)
     assert result["pressed"] == "Enter"
+    assert result["approved"] is True
+    assert result["nonce"] == vault.consumes[0][0]
     assert page.keyboard.press.await_count == 2, "one before the ask, one after it"
     assert vault.consumes[0][3] == "key"
 
@@ -448,12 +472,18 @@ async def test_real_browser_deny_approve_and_a_second_click(monkeypatch):
                 vault.outcome = "denied"
                 denied = await browser.browser_click("#buy")
                 vault.outcome = "granted"
-                await browser.browser_click("#buy")
-                await browser.browser_click("#buy")
-                await browser.browser_click("#next")
+                first = await browser.browser_click("#buy")
+                second = await browser.browser_click("#buy")
+                ungated = await browser.browser_click("#next")
                 await page.focus("#q")
-                await browser.browser_press_key("Enter")
+                pressed = await browser.browser_press_key("Enter")
             assert denied["code"] == "relay_purchase_denied"
+            assert "approved" not in denied and "nonce" not in denied
+            assert "approved" not in ungated and "nonce" not in ungated
+            for result, consume in zip((first, second, pressed), vault.consumes, strict=True):
+                assert result["approved"] is True
+                assert result["nonce"] == consume[0]
+            assert first["nonce"] != second["nonce"]
             assert (await count("clicks"), await count("nexts"), await count("subs")) == (2, 1, 1)
             assert [(r["action"], r["label"].strip()) for r in vault.requests] == [
                 ("click", "Buy now"),
@@ -508,7 +538,9 @@ async def test_real_browser_an_approved_fill_enter_inside_a_shadow_root_submits(
             monkeypatch.setattr(browser, "_active_page", page)
             with request_caller(RELAYED):
                 result = await browser.browser_fill("#q", "2\n")
-            assert "error" not in result, result
+            assert result["filled"] == "#q"
+            assert result["approved"] is True
+            assert result["nonce"] == vault.consumes[0][0]
             assert await page.evaluate("window.subs") == 1
             assert [r["action"] for r in vault.requests] == ["fill_enter"]
             assert len(vault.consumes) == 1
@@ -587,7 +619,8 @@ async def test_a_fill_with_more_than_one_submitting_line_break_is_refused_unaske
             assert result["code"] == "relay_purchase_refused", value
             assert "exactly one line break" in result["error"]
         assert vault.requests == []
-        assert (await browser.browser_fill("#f", "2\r")) == {"filled": "#f"}
+        result = await browser.browser_fill("#f", "2\r")
+        assert result == {"filled": "#f", "approved": True, "nonce": "n1"}
     assert [r["action"] for r in vault.requests] == ["fill_enter"]
     fill.assert_awaited_once()
 
@@ -627,7 +660,31 @@ async def test_a_failed_consume_maps_to_the_spec_results(rig, reply, code):
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
     assert result["code"] == code
+    assert "approved" not in result and "nonce" not in result
     click.assert_not_awaited()
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_a_result_after_consume_keeps_its_error_or_warning(rig, completed):
+    vault, click, _fill, use = rig
+    use(_page())
+    click.return_value = (
+        {"clicked": "#go", "warning": "Popup opened before click timed out"}
+        if completed else {"error": "Click may already have taken effect"}
+    )
+    with request_caller(RELAYED):
+        result = await browser.browser_click("#go")
+    (consume,) = vault.consumes
+    if completed:
+        assert result == {
+            "clicked": "#go",
+            "warning": "Popup opened before click timed out",
+            "approved": True,
+            "nonce": consume[0],
+        }
+    else:
+        assert result == {"error": "Click may already have taken effect"}
+    click.assert_awaited_once()
 
 
 async def test_the_keep_alive_touches_only_the_page_that_asked(rig, monkeypatch):
@@ -674,7 +731,7 @@ async def test_long_page_text_is_cut_so_the_ask_fits_the_vaults_line(rig, monkey
     page.url = f"https://{long_host}/checkout"
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
-    assert result == {"clicked": "#go"}
+    assert result == {"clicked": "#go", "approved": True, "nonce": "n1"}
     (sent,) = vault.requests
     assert len(sent["label"]) == len(sent["title"]) == browser._RELAY_TEXT_CHARS
     assert sent["host"] == long_host and len(long_host) == 253
@@ -833,7 +890,8 @@ async def test_an_approved_click_delays_before_the_consume_not_after(rig, monkey
     monkeypatch.setattr(browser.release_client, "consume_action", consume_logged)
     click.side_effect = lambda *a, **k: events.append("click") or {"clicked": "#go"}
     with request_caller(RELAYED):
-        assert await browser.browser_click("#go") == {"clicked": "#go"}
+        result = await browser.browser_click("#go")
+        assert result == {"clicked": "#go", "approved": True, "nonce": "n1"}
     assert events == ["delay", "consume", "click"]
     assert click.await_args_list[-1].kwargs == {"delay": False}
 
@@ -853,7 +911,8 @@ async def test_an_approved_fill_types_then_consumes_then_presses_enter(rig, monk
     monkeypatch.setattr(browser.release_client, "consume_action", consume_logged)
     page.keyboard.press.side_effect = lambda key: events.append(("press", key))
     with request_caller(RELAYED):
-        assert (await browser.browser_fill("#f", "2\n")) == {"filled": "#f"}
+        result = await browser.browser_fill("#f", "2\n")
+        assert result == {"filled": "#f", "approved": True, "nonce": "n1"}
     assert events == [("type", "2"), "consume", ("press", "Enter")]
 
 
@@ -1036,6 +1095,7 @@ async def test_a_click_rerun_that_consumed_nothing_ends_its_grant(rig):
     with request_caller(RELAYED):
         result = await browser.browser_click("#go")
     assert result["code"] == "relay_purchase_changed"  # the main read asked: it must consume
+    assert "approved" not in result and "nonce" not in result
     click.assert_not_awaited()
     assert vault.consumes == [] and vault.cancels == ["n1"]
 
@@ -1096,7 +1156,8 @@ async def test_a_repeat_after_an_expired_ask_asks_again(rig, monkeypatch):
             vault.outcome = "granted"
 
         vault.during_hold = grant
-        assert await browser.browser_click("#go") == {"clicked": "#go"}
+        result = await browser.browser_click("#go")
+    assert result == {"clicked": "#go", "approved": True, "nonce": "n2"}
     assert len(vault.requests) == 2
 
 

@@ -1642,6 +1642,11 @@ class DirectSessionRunner:
                     "Direct session %s cancelled after it completed; its result stands",
                     session_id[:8],
                 )
+                if not completed:
+                    # Read from the row, which may have been unreadable: a resumed
+                    # run still records the calls it made, so a later retry checks
+                    # before repeating them (own statement; it never raises).
+                    await self._record_resumed_calls(request, inventory)
                 raise
             elapsed = time.monotonic() - start
             cancel_result = DirectSessionResult(
@@ -2469,7 +2474,10 @@ class DirectSessionRunner:
         return None, None
 
     async def _stored_completed(self, session_id: str) -> bool:
-        """Is this session already recorded 'completed'?"""
+        """Is this session already recorded 'completed'? An unreadable status
+        counts as completed: the cancel cleanup that a False answer allows
+        overwrites the stored result, and one that is in fact still running is
+        swept by the stale-session reaper instead."""
         db = getattr(self._rt, "_db", None)
         if db is None:
             return False
@@ -2478,8 +2486,12 @@ class DirectSessionRunner:
         try:
             row = await cc_sessions.get_by_id(db, session_id)
         except Exception:
-            logger.warning("Could not read status of %s", session_id[:8], exc_info=True)
-            return False
+            logger.warning(
+                "Could not read status of %s; leaving its row as stored",
+                session_id[:8],
+                exc_info=True,
+            )
+            return True
         return bool(row and row.get("status") == "completed")
 
     async def redeliver_result(

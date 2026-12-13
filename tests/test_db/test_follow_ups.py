@@ -57,6 +57,48 @@ async def test_purge_completed_keeps_pinned(db):
     assert row is not None
 
 
+async def _complete_long_ago(db, fid):
+    await db.execute(
+        "UPDATE follow_ups SET status = 'completed', "
+        "completed_at = '2025-01-01T00:00:00+00:00' WHERE id = ?",
+        (fid,),
+    )
+    await db.commit()
+
+
+async def test_purge_completed_keeps_a_keyed_tabled_finding(db):
+    """A tabled finding's ``component::defect`` key stops it being tabled twice
+    and holds its issue link, so the 30-day purge keeps it. Machine keys (inbox
+    hashes) and keyed hot rows are purged as before."""
+    finding = await follow_ups.create(
+        db, **_BASE, kind="tabled", dedup_key="scripts/x.py::reads-a-stale-snapshot"
+    )
+    hashed = await follow_ups.create(db, **_BASE, kind="tabled", dedup_key="ab" * 32)
+    hot = await follow_ups.create(db, **_BASE, dedup_key="scripts/y.py::not-tabled")
+    for fid in (finding, hashed, hot):
+        await _complete_long_ago(db, fid)
+
+    assert await follow_ups.purge_completed(db) == 2
+    assert await follow_ups.get_by_id(db, finding) is not None
+    assert await follow_ups.get_by_id(db, hashed) is None
+    assert await follow_ups.get_by_id(db, hot) is None
+
+
+async def test_find_by_dedup_key_returns_the_holder_in_any_status(db):
+    key = "scripts/x.py::reads-a-stale-snapshot"
+    assert await follow_ups.find_by_dedup_key(db, key) is None
+    assert await follow_ups.find_by_dedup_key(db, "") is None
+    fid = await follow_ups.create(db, **_BASE, kind="tabled", dedup_key=key)
+    await follow_ups.update_status(db, fid, status="completed", resolution_notes="filed")
+    await follow_ups.escalate(db, fid, "https://github.com/o/r/issues/7")
+    assert await follow_ups.find_by_dedup_key(db, key) == {
+        "id": fid,
+        "status": "completed",
+        "kind": "tabled",
+        "escalated_to": "https://github.com/o/r/issues/7",
+    }
+
+
 async def test_purge_completed_keeps_pending(db):
     """Pending follow-ups are never touched."""
     fid = await follow_ups.create(db, **_BASE)

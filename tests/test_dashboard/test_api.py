@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -855,6 +856,26 @@ def test_surplus_put_actually_persists_merge(client, tmp_path):
 
         written = _yaml.safe_load((tmp_path / "surplus.local.yaml").read_text())
         assert written.get("enabled") is True
+
+
+@pytest.mark.parametrize("route", ["/api/genesis/settings/surplus", "/api/genesis/surplus/config"])
+def test_dashboard_config_write_times_out_without_replacing_overlay(client, tmp_path, monkeypatch, route):
+    config = tmp_path / "config"
+    config.mkdir()
+    overlay = config / "surplus.local.yaml"
+    before = "# preserve this exact file\nenabled: false\n"
+    overlay.write_text(before)
+    monkeypatch.setattr("genesis._config_overlay._CONFIG_LOCK_TIMEOUT", 0.05)
+    monkeypatch.setattr("genesis.mcp.health.settings._CONFIG_DIR", config)
+    monkeypatch.setattr("genesis.mcp.health.settings._USER_CONFIG_DIR", config)
+
+    with (tmp_path / ".config-write.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert client.put(route, json={"enabled": True}).status_code == 503
+        assert overlay.read_text() == before
+
+    assert client.put(route, json={"enabled": True}).status_code == 200
+    assert "enabled: true" in overlay.read_text()
 
 
 def test_settings_put_string_false_does_not_confirm_gate_disable(client, tmp_path):

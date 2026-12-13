@@ -131,6 +131,38 @@ def _receipt(receipt, spec, generation):
         raise Incomplete("raw generation receipt contradicts its identity or charge")
 
 
+def gateway_charges(row, semantic_manifest):
+    """Verify each raw amount and identity independently of journal settlement."""
+    spec, observed, generation = row["spec"], row["observations"][0], _generation(row)
+    if generation is None:
+        raise Incomplete("gateway generation evidence is missing or contradictory")
+    binding = semantic_manifest["binding"]["transports"][spec["alias"]]
+    prepared = semantic_manifest["binding"]["admission"]["plan"][spec["contract"]][spec["case_id"]]
+    if (pinned.model_identities(binding) != pinned.model_identities(spec)
+            or pinned.frozen_credential_mode(binding) != pinned.frozen_credential_mode(spec)
+            or pinned.frozen_receipt_policy(binding) != pinned.frozen_receipt_policy(spec)
+            or digest(pinned.request_body(spec["model"], binding["params"], spec["contract"],
+                                          prepared["messages"])) != spec["request_hash"]):
+        raise Incomplete("gateway physical evidence request or transport changed")
+    pinned.verify_routing(observed, spec)
+    if (observed.get("http_status") != 200 or observed.get("error")
+            or not isinstance(observed.get("content"), str)
+            or any(observed.get(key) != spec[target] for key, target in (
+                ("model", "model"), ("response_model", "model"),
+                ("upstream", "upstream"), ("response_provider", "receipt_provider")))):
+        raise Incomplete("gateway physical evidence did not verify the response identity")
+    raw = pinned.financial_json(observed["raw_body"].encode(), (("usage", "cost"),))
+    if (raw.get("id") != generation or raw.get("model") != spec["model"]
+            or raw["choices"][0]["message"]["content"] != observed["content"]
+            or accounting.currency(raw["usage"]["cost"])
+               != accounting.currency(observed["usage"]["cost"])):
+        raise Incomplete("gateway physical evidence retained raw completion contradicts normalized evidence")
+    for receipt in row["receipts"]:
+        _receipt(receipt, spec, generation)
+    return (accounting.currency(raw["usage"]["cost"]),
+            tuple(accounting.currency(receipt["charge"]) for receipt in row["receipts"]))
+
+
 def eligible(history, identity):
     """Return a verified physical row regardless of whether its judgment agrees."""
     history.check()
@@ -163,27 +195,7 @@ def eligible_row(state, identity, semantic_manifest):
                     or profile.native_expense.interval(row) is None):
                 return None
             return copy.deepcopy(row)
-        if (pinned.model_identities(binding) != pinned.model_identities(spec)
-                or pinned.frozen_credential_mode(binding) != pinned.frozen_credential_mode(spec)
-                or pinned.frozen_receipt_policy(binding) != pinned.frozen_receipt_policy(spec)
-                or digest(pinned.request_body(spec["model"], binding["params"], spec["contract"],
-                                              prepared["messages"])) != spec["request_hash"]):
-            return None
-        pinned.verify_routing(observed, spec)
-        if (observed.get("http_status") != 200 or observed.get("error")
-                or not isinstance(observed.get("content"), str)
-                or any(observed.get(key) != spec[target] for key, target in (
-                    ("model", "model"), ("response_model", "model"),
-                    ("upstream", "upstream"), ("response_provider", "receipt_provider")))):
-            return None
-        raw = pinned.financial_json(observed["raw_body"].encode(), (("usage", "cost"),))
-        if (raw.get("id") != generation or raw.get("model") != spec["model"]
-                or raw["choices"][0]["message"]["content"] != observed["content"]
-                or accounting.currency(raw["usage"]["cost"])
-                   != accounting.currency(observed["usage"]["cost"])):
-            return None
-        for receipt in row["receipts"]:
-            _receipt(receipt, spec, generation)
+        gateway_charges(row, semantic_manifest)
     except (ValueError, KeyError, TypeError, IndexError):
         return None
     return copy.deepcopy(row)
