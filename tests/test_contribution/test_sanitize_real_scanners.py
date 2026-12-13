@@ -56,6 +56,30 @@ def test_detect_secrets_real_binary_flags_suffixed_true():
 
 
 @pytest.mark.skipif(
+    sanitize._resolve_detect_secrets() is None, reason="detect-secrets not installed"
+)
+def test_detect_secrets_verdict_is_seed_independent(monkeypatch):
+    """#4327: the REAL detect-secrets --string verdict must not depend on the
+    parent's PYTHONHASHSEED. On this borderline line (prose with a 10-char hex
+    id) the unpinned child flips between 'True' and 'False' across seeds; with
+    the child env pinned every parent seed must get the SAME verdict."""
+    parsed = sanitize.parse_diff(
+        "diff --git a/notes.md b/notes.md\n"
+        "--- a/notes.md\n"
+        "+++ b/notes.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+Fixed the flake in `a1b2c3d4e5` yesterday.\n"
+    )
+    verdicts = set()
+    for seed in ("0", "1", "2", "3"):
+        monkeypatch.setenv("PYTHONHASHSEED", seed)
+        ran, hits = sanitize._run_detect_secrets(parsed)
+        assert ran
+        verdicts.add(any(h.kind == FindingKind.SECRET for h in hits))
+    assert len(verdicts) == 1, f"verdict depends on the parent hash seed: {verdicts}"
+
+
+@pytest.mark.skipif(
     sanitize._resolve_detect_secrets() is None,
     reason="detect-secrets not installed in the test env",
 )

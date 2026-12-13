@@ -462,6 +462,29 @@ def test_detect_secrets_runs_when_available(clean_diff, monkeypatch):
     assert "detect-secrets" in r.scanners_run
 
 
+def test_detect_secrets_pins_pythonhashseed_for_determinism(clean_diff, monkeypatch):
+    """#4327: detect-secrets' adhoc --string verdict is decided by the child's
+    set iteration order, which follows PYTHONHASHSEED. The scan must pin the
+    child's seed (one input, one verdict) WITHOUT mutating this process's env."""
+    seen: dict = {}
+
+    def capture_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "detect-secrets":
+            import subprocess as _sp
+
+            seen["env"] = kwargs.get("env")
+            return _sp.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+    monkeypatch.setattr(sanitize.subprocess, "run", capture_run)
+    monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+    r = sanitize.scan_diff(clean_diff)
+    assert r.ok is True
+    assert seen["env"] is not None, "detect-secrets must be run with an explicit env"
+    assert seen["env"]["PYTHONHASHSEED"] == "0"
+    assert "PYTHONHASHSEED" not in sanitize.os.environ, "the parent env must not be mutated"
+
+
 def test_detect_secrets_missing_is_blocking_p1_1(clean_diff, monkeypatch):
     """P1-1 regression: missing detect-secrets binary must fail CLOSED,
     not silently skip. This is the sanitizer's required floor."""
