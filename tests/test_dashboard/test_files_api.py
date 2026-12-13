@@ -12,6 +12,7 @@ from flask import Flask
 
 import genesis.dashboard.routes.files as files_mod
 from genesis.dashboard.api import blueprint
+from genesis.session_awareness.zero_drop_git import scrubbed_git_env
 
 
 @pytest.fixture()
@@ -99,10 +100,7 @@ def test_file_browser_protects_a_separate_git_directory(client, tmp_path, monkey
     container.mkdir(parents=True)
     metadata = container / "project-admin"
     worktree = tmp_path / "checkout"
-    subprocess.run(
-        ["git", "init", "-q", f"--separate-git-dir={metadata}", str(worktree)],
-        check=True, capture_output=True,
-    )
+    _git("init", "-q", f"--separate-git-dir={metadata}", str(worktree))
     monkeypatch.setenv("GIT_COMMON_DIR", str(tmp_path / "unrelated-git-directory"))
     stored = metadata / "config"
     original = stored.read_bytes()
@@ -137,6 +135,22 @@ def test_file_browser_protects_a_separate_git_directory(client, tmp_path, monkey
     assert ordinary.read_text() == "updated"
 
 
+def test_fixture_git_init_ignores_an_inherited_git_dir(tmp_path, monkeypatch):
+    """With GIT_DIR pointing at a developer checkout, an unscrubbed fixture
+    ``git init --separate-git-dir`` relocates THAT checkout's metadata into the
+    fixture (and teardown deletes it). _git scrubs the environment, so the
+    control repository stays intact and only the fixture is created."""
+    control = tmp_path / "control"
+    _git("init", "-q", str(control))
+    monkeypatch.setenv("GIT_DIR", str(control / ".git"))
+    metadata = tmp_path / "fixture-admin"
+    worktree = tmp_path / "fixture"
+    _git("init", "-q", f"--separate-git-dir={metadata}", str(worktree))
+    assert (control / ".git").is_dir()
+    assert (metadata / "HEAD").exists()
+    assert (worktree / ".git").is_file()
+
+
 def test_ordinary_git_lookalike_does_not_block_parent_rename(client, tmp_path):
     source = tmp_path / "plain"
     resemble = source / "folder"
@@ -149,11 +163,17 @@ def test_ordinary_git_lookalike_does_not_block_parent_rename(client, tmp_path):
 
 
 def _git(*args, cwd=None):
-    """Run a fixture Git command with a fixed identity and no global hooks."""
+    """Run a fixture Git command with a fixed identity and no global hooks.
+
+    ``scrubbed_git_env()`` drops repository-selection overrides (``GIT_DIR``
+    and kin): with one inherited from a developer checkout, a fixture
+    ``git init --separate-git-dir`` would relocate THAT checkout's metadata
+    into the fixture instead of creating the fixture's own, and teardown
+    would then delete it."""
     subprocess.run(
         ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
          "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always", *args],
-        cwd=cwd, check=True, capture_output=True,
+        cwd=cwd, check=True, capture_output=True, env=scrubbed_git_env(),
     )
 
 

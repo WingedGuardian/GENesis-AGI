@@ -144,9 +144,13 @@ def resolve_file(dotted: str, root: Path) -> str | None:
     return fits[0] if len(fits) == 1 else None
 
 
-def skip_added_lines(body: str) -> list[str] | bool:
-    """What follows each visible ``Skip-added:``, or False if unscannable."""
-    visible = _readable_body(body)
+def skip_added_lines(body: str, *, max_body: int | None = -1) -> list[str] | bool:
+    """What follows each visible ``Skip-added:``, or False if unscannable.
+
+    ``max_body`` is forwarded to the shared scanner: -1 keeps its PR-body cap,
+    ``None`` scans whole (a commit message — a squash subject in front of a
+    capped PR body must not spend the body's budget)."""
+    visible = _readable_body(body, max_body=max_body)
     if visible is None:
         return False
     return [m.group(1).strip() for m in map(_SKIP_ADDED_RE.match, visible.split("\n")) if m]
@@ -463,6 +467,26 @@ def _say_skipped(skipped: list[str]) -> None:
         _say(f"skipped base candidate {line}")
 
 
+def _validate_run(run: dict, what: str) -> None:
+    """A run row carrying the fields base selection reads, or an API miss.
+
+    ``id`` orders and excludes runs, ``head_sha`` indexes/ancestry-checks them
+    and ``created_at`` bounds and orders them. A row without one (``{}`` passes
+    the list check) would be indexed under an empty SHA, never inspected, and
+    the search would report a completed "no base" — which seeds — for a listing
+    nobody actually read. A valid empty listing still reads as no base."""
+    rid, sha, created = run.get("id"), run.get("head_sha"), run.get("created_at")
+    if (
+        not isinstance(rid, int)
+        or isinstance(rid, bool)
+        or not isinstance(sha, str)
+        or not sha.strip()
+        or not isinstance(created, str)
+        or not created.strip()
+    ):
+        raise _Unreadable(f"could not read {what}: malformed run record {run!r}")
+
+
 def _list_runs(
     repo: str, gh, workflow_file: str, query: str, what: str, horizon: str = ""
 ) -> tuple[list[dict], bool]:
@@ -480,6 +504,8 @@ def _list_runs(
         runs = _dicts(
             _read(gh, path, f"page {page} of {what}"), "workflow_runs", f"page {page} of {what}"
         )
+        for run in runs:
+            _validate_run(run, f"page {page} of {what}")
         found += runs
         oldest = min((str(r.get("created_at") or "") for r in runs), default="")
         if len(runs) < 100 or (horizon and oldest < horizon):
@@ -550,11 +576,44 @@ def find_base(
     )
 
 
-def _is_ancestor(sha: str, head: str) -> bool:
-    done = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", sha, head], capture_output=True, check=False
-    )
+def _rev_resolves(ref: str) -> bool:
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise _Unreadable(f"git rev-parse could not run: {exc}") from exc
     return done.returncode == 0
+
+
+def _is_ancestor(sha: str, head: str) -> bool:
+    """True/False for ancestor/not, raising ``_Unreadable`` on a git failure.
+
+    ``merge-base --is-ancestor`` exits 1 for a non-ancestor and 128 for a
+    missing ref; only 1 (and 0) are answers. A head that does not resolve is
+    this search's own plumbing failing, so it raises — mapping it to "not an
+    ancestor" skipped every candidate and finished as "no base", which seeds.
+    A candidate sha absent from this (full) checkout is simply not in this
+    history, so it is not an ancestor and the search moves on."""
+    if not _rev_resolves(head):
+        raise _Unreadable(f"git merge-base: head {head!r} does not resolve to a commit")
+    if not _rev_resolves(sha):
+        return False
+    try:
+        done = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", sha, head], capture_output=True, check=False
+        )
+    except OSError as exc:
+        raise _Unreadable(f"git merge-base --is-ancestor could not run: {exc}") from exc
+    if done.returncode == 0:
+        return True
+    if done.returncode == 1:
+        return False
+    raise _Unreadable(
+        f"git merge-base --is-ancestor {sha[:12]} {head} exited {done.returncode}"
+    )
 
 
 def find_previous(
@@ -623,6 +682,36 @@ def _emit(path: str | None, text: str) -> None:
             fh.write(text)
 
 
+def _ledger_allows_seed(path: str) -> bool:
+    """Whether this run's own retry ledger shows every collected test finished.
+
+    A readable ledger with ``missing == 0`` only: an interrupted suite can write
+    a readable junit with no collection/internal ``<error>`` (an unnamed
+    testcase), so the report alone cannot show the run was whole, while the
+    ledger — the positive record — can. Ordinary test failures do not raise
+    ``missing``; an early stop does. Unreadable counts as not whole: said, and
+    the seed marker is withheld (the next base lookup rejects such a run too)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        missing = data["missing"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"::warning::{TAG}: retry ledger {path} unreadable ({type(exc).__name__}); seeds nothing")
+        return False
+    if missing != 0:
+        print(f"::warning::{TAG}: retry ledger {path} has missing={missing!r}; seeds nothing")
+        return False
+    return True
+
+
+def _may_seed(args) -> bool:
+    """The seed marker, gated on this run's ledger when one was supplied.
+
+    Without ``--ledger`` (ci.yml's separate skip-floor job holds no local
+    ledger) the marker follows the verdict alone, as before."""
+    ledger = getattr(args, "ledger", None)
+    return ledger is None or _ledger_allows_seed(ledger)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -665,6 +754,11 @@ def main(argv: list[str] | None = None) -> int:
         "--window-messages", help="file: `git log -z --format=%%H%%n%%B` over the window"
     )
     cp.add_argument("--root", default=".", help="the checkout, for resolving test files")
+    cp.add_argument(
+        "--ledger",
+        help="this run's retry ledger (weekly 3.14 job, same checkout): seeds=true only "
+        "when it is readable with missing == 0",
+    )
     body = cp.add_mutually_exclusive_group()
     body.add_argument("--body-file")
     body.add_argument("--body-unreadable", action="store_true")
@@ -729,6 +823,21 @@ def main(argv: list[str] | None = None) -> int:
     return compare(args)
 
 
+def _is_test_file(target: str, root: Path) -> bool:
+    """Whether ``target`` is an existing collected test file under ``root``.
+
+    Collected tests live under ``tests/`` (pyproject ``testpaths``) in a
+    ``test_*.py`` / ``*_test.py`` module: an existing non-test file (``README.md``,
+    a source module) naming it in a ``Skip-added`` line is not a test file, so
+    the line names nothing this check can bind."""
+    parts = target.split("/")
+    if len(parts) < 2 or parts[0] != "tests" or ".." in parts or not target.endswith(".py"):
+        return False
+    if not (parts[-1].startswith("test_") or parts[-1].endswith("_test.py")):
+        return False
+    return os.path.isfile(root / target)
+
+
 class _Escape:
     """One bound ``Skip-added`` line: it excuses only skips in its file or id."""
 
@@ -761,7 +870,10 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
         sources += [(message, f"commit {sha[:12]}", False) for sha, message in pairs]
     found: list[_Escape] = []
     for text, where, strict in sources:
-        lines = skip_added_lines(text)
+        # A commit message is scanned whole: a squash subject in front of a
+        # PR body must not spend the body's 65,536-char scanner budget and drop
+        # a waiver near its end (the live PR body got the full budget).
+        lines = skip_added_lines(text) if strict else skip_added_lines(text, max_body=None)
         if lines is False:
             return "could not load the shared PR-body scanner to read Skip-added"
         for line in lines:
@@ -771,7 +883,7 @@ def _escapes(args, head: dict[str, str], root: Path) -> list[_Escape] | str:
             # only the weekly 3.14 run sees is named by its test FILE, which
             # this run can check and which excuses that file there.
             def names(t: str) -> bool:
-                return t in head or os.path.isfile(root / t)
+                return t in head or _is_test_file(t, root)
 
             parsed = parse_escape(line, names)
             resolvable = bool(parsed) and names(parsed[0])
@@ -830,11 +942,11 @@ def compare(args) -> int:
         _write(
             args.summary, f"## Skipped tests: NOT COMPARED\n\n{reason}. {len(head)} skipped here.\n"
         )
-        if args.bootstrap:
+        if args.bootstrap and _may_seed(args):
             # find-base searched to its end and no run in reach qualified: this
             # run is the bootstrap. Only on that positive signal: an API failure,
             # a failed search step or a lost output must not launder a skip into
-            # every later base.
+            # every later base. And only on a whole run (see --ledger).
             _emit(args.github_output, "seeds=true\n")
         return OK
     base = skip_ids(args.base)
@@ -914,7 +1026,7 @@ def compare(args) -> int:
     summary.id_block("Explained: new skips in files this change touched", explained)
     summary.id_block("No longer skipped", gone)
     _write(args.summary, "".join(summary.parts))
-    if verdict == OK:
+    if verdict == OK and _may_seed(args):
         _emit(args.github_output, "seeds=true\n")
     return verdict
 

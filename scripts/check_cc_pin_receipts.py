@@ -311,7 +311,7 @@ def _outside_comments(line: str, in_comment: bool) -> tuple[str, bool]:
     return "".join(out), in_comment
 
 
-def readable_body(body: str, *, keep_blank: bool = False) -> str:
+def readable_body(body: str, *, keep_blank: bool = False, max_body: int | None = _MAX_BODY) -> str:
     """The part of a PR body a human actually reads.
 
     Removes HTML comments and fenced code blocks. Both hide text from the
@@ -326,12 +326,17 @@ def readable_body(body: str, *, keep_blank: bool = False) -> str:
     can end a list item. Lines still dropped: anything a fence hides (the fence
     markers included), anything a comment hides, and a line left empty only by
     comment removal — none of those is a rendered blank line.
+
+    ``max_body`` bounds the scan (default GitHub's body cap); ``None`` scans the
+    whole text, for a caller whose input is not a PR body — a commit message
+    carrying a squash-merged PR body behind its subject, where the default cap
+    would silently drop a receipt near the end. The scan is linear either way.
     """
     visible: list[str] = []
     in_comment = False
     fence: str | None = None
 
-    for line in _LINE_ENDS.split(body[:_MAX_BODY]):
+    for line in _LINE_ENDS.split(body if max_body is None else body[:max_body]):
         # A FENCED line is OPAQUE — checked before comment state is touched, and its
         # own text is never interpreted. Markdown treats `<!--` inside a fence as
         # literal characters, so letting it open a comment here made the scanner and

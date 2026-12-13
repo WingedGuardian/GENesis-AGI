@@ -282,8 +282,11 @@ def under_changed_conftest(path: str, conftest_dirs: set[str]) -> bool:
     return any(d == "" or parent == d or parent.startswith(d + "/") for d in conftest_dirs)
 
 
-def _readable_body(body: str) -> str | None:
-    """Visible text of a PR body via the shared scanner, or None if unloadable."""
+def _readable_body(body: str, *, max_body: int | None = -1) -> str | None:
+    """Visible text of a PR body via the shared scanner, or None if unloadable.
+
+    ``max_body`` -1 keeps the scanner's own cap; ``None`` scans the whole text
+    (a commit message, not a PR body — see ``readable_body``)."""
     name = "_cc_pin_receipts_for_collected_floor"
     try:
         path = Path(__file__).resolve().parent.parent / "check_cc_pin_receipts.py"
@@ -299,7 +302,7 @@ def _readable_body(body: str) -> str | None:
         except Exception:
             sys.modules.pop(name, None)
             raise
-        return mod.readable_body(body)
+        return mod.readable_body(body) if max_body == -1 else mod.readable_body(body, max_body=max_body)
     except Exception:
         return None
 

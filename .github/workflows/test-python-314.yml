@@ -113,16 +113,19 @@ jobs:
             # warned on an API miss, or wrote nothing, seeds no base.
             boot=()
             if [[ "${BOOTSTRAP:-}" == "true" ]]; then boot=(--bootstrap); fi
-            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" "${boot[@]}"
+            exec python3 scripts/ci/skip_floor.py compare junit.xml --no-base "${NO_BASE:-no base report was found}" --ledger "$RUNNER_TEMP/rerun-ledger.json" "${boot[@]}"
           fi
           git diff -z --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/skip-floor-changed.txt"
           git log -z --format='%H%n%B' "$BASE_SHA..HEAD" > "$RUNNER_TEMP/skip-floor-window.txt"
-          python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --no-body
+          python3 scripts/ci/skip_floor.py compare junit.xml --base "$BASE_JUNIT" --changed "$RUNNER_TEMP/skip-floor-changed.txt" --window-messages "$RUNNER_TEMP/skip-floor-window.txt" --ledger "$RUNNER_TEMP/rerun-ledger.json" --no-body
       # The next weekly run takes this report as its base only when this step
       # succeeded (skip_floor._unseeded): the floor compared and passed, or the
       # search ran to its end and found no base at all (bootstrap=true). The tests
       # step fails weekly for other reasons, so this cannot rely on the default
-      # success() condition.
+      # success() condition. compare also checks this run's retry ledger
+      # (--ledger above): seeds=true only when it is readable with missing == 0,
+      # so an interrupted run (a partial junit with no <error>) never seeds,
+      # while a complete run with ordinary failures still does.
       - name: Skip floor seeds a base
         if: ${{ !cancelled() && steps.skip_base.outcome == 'success' && steps.floor.outcome == 'success' && steps.floor.outputs.seeds == 'true' }}
         run: echo "this run's skip set may seed the next weekly comparison"

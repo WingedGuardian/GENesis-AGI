@@ -1628,3 +1628,137 @@ def test_a_pr_run_reads_its_body_and_passes_it_with_no_base_too():
     no_base_call = next(line for line in run.splitlines() if "--no-base" in line)
     assert '"${body[@]}"' in no_base_call
     assert run.index('case "$MODE" in') < run.index("--no-base")
+
+
+# ── review round: weekly ledger, squash budget, malformed runs, ancestry ────
+
+
+def test_a_squash_waiver_past_the_pr_body_cap_survives_in_the_window(tmp_path, pair):
+    """A squash subject in front of a GitHub-capped PR body spent the body's
+    65,536-char scanner budget, dropping a waiver near its end: main then
+    charged the same skip as unexplained. Commit messages scan whole."""
+    pad = "p" * 66_000
+    assert skip_floor.skip_added_lines("x" * 66_000 + "\nSkip-added: tests/test_a.py: r\n") == []
+    assert skip_floor.skip_added_lines(
+        "x" * 66_000 + "\nSkip-added: tests/test_a.py: r\n", max_body=None
+    ) == ["tests/test_a.py: r"]
+    window = _window(
+        tmp_path,
+        ("b" * 40, "feat: the engine (#2)\n\n" + pad + "\nSkip-added: tests/sub/test_b.py: not on the runner\n"),
+    )
+    assert _compare_window(tmp_path, pair, window, "--no-body") == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"head_sha": "f" * 40, "created_at": "2026-01-01T00:00:00Z"},
+        {"id": 1, "created_at": "2026-01-01T00:00:00Z"},
+        {"id": 1, "head_sha": "f" * 40},
+        {"id": "1", "head_sha": "f" * 40, "created_at": "2026-01-01T00:00:00Z"},
+        {"id": 1, "head_sha": "", "created_at": "2026-01-01T00:00:00Z"},
+        {"id": 1, "head_sha": "f" * 40, "created_at": None},
+    ],
+)
+def test_a_malformed_run_record_is_an_api_miss_never_no_base(chain, tmp_path, bad):
+    """``{}`` passed the list check, was indexed under an empty SHA and never
+    inspected: "no base", which seeds. A malformed row is an API miss; a valid
+    empty listing stays a plain no-base (test_an_explicit_empty_listing...)."""
+    gh = lambda args: json.dumps({"workflow_runs": [bad]}).encode()  # noqa: E731
+    got = skip_floor.find_base("o/r", chain[3], tmp_path / "b.xml", gh=gh)
+    assert isinstance(got, skip_floor.ApiMiss), got
+    got = skip_floor.find_previous(
+        "o/r",
+        "test-python-314.yml",
+        0,
+        "HEAD",
+        tmp_path / "b.xml",
+        gh=gh,
+        job="test-python-314",
+        step="Run tests",
+    )
+    assert isinstance(got, skip_floor.ApiMiss), got
+
+
+def test_a_failed_ancestry_check_is_an_api_miss_never_no_base(chain, tmp_path):
+    """Only exit 1 means non-ancestor: a missing ref exits 128, and mapping that
+    to "not an ancestor" finished the weekly search as bootstrap=true."""
+    s = chain
+    assert skip_floor._is_ancestor(s[0], s[3]) is True
+    assert skip_floor._is_ancestor(s[3], s[0]) is False
+    assert skip_floor._is_ancestor("f" * 40, s[3]) is False  # off this history, not an error
+    with pytest.raises(skip_floor._Unreadable):
+        skip_floor._is_ancestor(s[0], "missing-ref")
+    got = skip_floor.find_previous(
+        "o/r",
+        "test-python-314.yml",
+        0,
+        "missing-ref",
+        tmp_path / "b.xml",
+        gh=_FakeGh([{"sha": s[1], "step": "success"}], job="test-python-314"),
+        job="test-python-314",
+        step="Run tests",
+    )
+    assert isinstance(got, skip_floor.ApiMiss), got
+
+
+@pytest.mark.parametrize("target", ["README.md", "src/genesis/mod.py", "tests/conftest.py"])
+def test_a_skip_added_line_naming_a_non_test_file_is_refused(tmp_path, pair, target):
+    """Existence was the whole file test, so ``README.md`` bound a line that
+    names no test file. A real test file (still, for a 3.14-only skip) binds."""
+    root, _base, _head = pair
+    (root / "README.md").write_text("")
+    (root / "src" / "genesis").mkdir(parents=True)
+    (root / "src" / "genesis" / "mod.py").write_text("")
+    (root / "tests" / "conftest.py").write_text("")
+    assert _body_compare(tmp_path, pair, f"Skip-added: {target}: deliberate\n") == 2
+    assert _body_compare(tmp_path, pair, "Skip-added: tests/sub/test_b.py: deliberate\n") == 0
+
+
+@pytest.mark.parametrize(
+    "ledger, seeds",
+    [
+        ('{"missing": 0}', True),
+        ('{"missing": 3}', False),
+        ('{"other": 0}', False),
+        ("not json", False),
+        (None, False),
+    ],
+)
+def test_the_weekly_ledger_gates_the_seed_marker(tmp_path, ledger, seeds, capsys):
+    """An interrupted suite can write a readable junit with no <error>, so the
+    floor passed and emitted seeds=true from a partial report. With --ledger,
+    only a readable ledger at missing == 0 seeds; a complete run's ordinary
+    failures keep missing == 0 and still seed."""
+    root = _tree(tmp_path, "tests/test_a.py")
+    base = _junit(tmp_path, "base.xml", [("tests.test_a", "t", "pass")])
+    head = _junit(tmp_path, "head.xml", [("tests.test_a", "t", "skip")])
+    led = tmp_path / "rerun-ledger.json"
+    if ledger is not None:
+        led.write_text(ledger)
+    out = tmp_path / "gh-output"
+    rc = _compare(
+        str(head),
+        "--base",
+        str(base),
+        "--changed",
+        str(_changed(tmp_path, "tests/test_a.py")),
+        "--root",
+        str(root),
+        "--no-body",
+        "--ledger",
+        str(led),
+        "--github-output",
+        str(out),
+    )
+    assert rc == 0
+    assert ("seeds=true" in (out.read_text() if out.exists() else "")) is seeds
+    if not seeds:
+        assert "seeds nothing" in capsys.readouterr().out
+
+
+def test_the_weekly_floor_passes_its_local_ledger_to_both_compare_calls():
+    job = _jobs("test-python-314.yml")["test-python-314"]
+    floor = next(s for s in job["steps"] if s.get("name") == "Skip floor")
+    assert floor["run"].count('--ledger "$RUNNER_TEMP/rerun-ledger.json"') == 2
