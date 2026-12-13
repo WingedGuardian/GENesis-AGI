@@ -196,9 +196,12 @@
    value must equal that name. The gate opens it once without following a symlink
    and checks: a regular file owned by the session's user, 200 to 65536 bytes,
    strict UTF-8, and each of these lines exactly once (a second line starting with
-   the same key counts). The word "verdict" may appear only once in the whole
-   file, on its line, so a contrary verdict is refused however it is spelled
-   (`**Final verdict:**`, a numbered or bulleted line, another colon):
+   the same key counts). After NFKC normalization, dropping invisible format
+   characters and casefolding, the substring "verdict" may occur only once in the
+   whole file, on its line, so a second verdict is refused when bolded, bulleted,
+   numbered, plural, joined with an underscore, in full-width letters or split by
+   an invisible character. Look-alike letters from other scripts, and a contrary
+   conclusion that never says "verdict", are not caught:
 
        Head: <40 lowercase hex, the live head>
        Reviewer: <[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}>

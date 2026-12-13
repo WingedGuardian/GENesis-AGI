@@ -8957,10 +8957,17 @@ _CLI_REVIEW_LINES = {
 _CLI_REVIEW_KEY_RE = re.compile(r"\s*(head|reviewer|scope|verdict)\s*:", re.IGNORECASE)
 #: The verdict is the one line whose duplicate matters, and a contrary one can be
 # spelled in more ways than any prefix list covers (`**Final verdict:**`, `1. VERDICT`,
-# `VERDICT —`, a full-width colon). So the WORD may appear once in the whole file:
-# on the required line. A duplicate Head, Reviewer or Scope needs no such rule,
-# because the counted one must still name the live head.
-_CLI_REVIEW_VERDICT_WORD_RE = re.compile(r"\bverdict\b", re.IGNORECASE)
+# `VERDICTS:`, `final_verdict:`, full-width letters, an invisible character inside
+# the word). So the text is normalized (NFKC, format characters dropped, casefolded)
+# and the bare substring "verdict" may occur once: on the required line. Look-alike
+# letters from other scripts, and a contrary conclusion that never says "verdict",
+# are not caught: the file is session-written, an anti-autopilot floor, not proof.
+# A duplicate Head, Reviewer or Scope needs no such rule, because the counted one
+# must still name the live head.
+def _cli_review_verdict_mentions(text: str) -> int:
+    norm = unicodedata.normalize("NFKC", text)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").casefold()
+    return norm.count("verdict")
 
 
 def _cli_review_file_name(pr_num: str, head: str, repo: str | None) -> str:
@@ -9054,11 +9061,11 @@ def _cli_review_evidence(
         if m is None:
             return None, f"the evidence file's '{key}:' line is not in the required form"
         values[key] = m
-    verdict_words = len(_CLI_REVIEW_VERDICT_WORD_RE.findall(text))
+    verdict_words = _cli_review_verdict_mentions(text)
     if verdict_words != 1:
         return None, (
             f"the evidence file mentions a verdict {verdict_words} times; only its one "
-            f"'VERDICT:' line may (a second verdict in any spelling is refused)"
+            f"'VERDICT:' line may"
         )
     if values["Head"].group(1) != head:
         return None, f"the evidence file's Head is not the PR's head {head[:12]}"
@@ -9122,15 +9129,22 @@ def _cli_review_stand_in(
 
 
 def _cli_review_available_note(pr_num: str, repo: str | None = None) -> str:
-    """The ``--check-pr`` freshness row's note when a valid CLI-review file exists
-    for the current head, else ``""``. The same validator as the merge gate; the
-    reviewer name it prints passed the file's closed grammar."""
+    """The ``--check-pr`` freshness row's note on the current head's CLI-review file:
+    ``""`` when there is none, the reviewer when it is valid, and the first failing
+    check when it is present but unusable, so "could not check" never reads as "no
+    file". The same validator as the merge gate; the reviewer name it prints passed
+    the file's closed grammar, and every reason is composed by the gate."""
     head = _pr_head_sha(pr_num, repo=repo)
     head = (head or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{40}", head):
         return ""
-    evidence, _why = _cli_review_evidence(pr_num, head, repo=repo)
-    return f" — cli review file present for {evidence['reviewer']}" if evidence else ""
+    name = _cli_review_file_name(pr_num, head, repo)
+    if not os.path.lexists(os.path.join(_override_evidence_dir(), name)):
+        return ""
+    evidence, why = _cli_review_evidence(pr_num, head, repo=repo)
+    if evidence:
+        return f" — cli review file present for {evidence['reviewer']}"
+    return f" — cli review file not usable: {why}"
 
 
 def _pr_changed_files(pr_num: str, repo: str | None = None) -> list[str] | None:
@@ -13435,7 +13449,9 @@ def _pr_commit_rows(pr_num: str, repo: str | None = None) -> tuple[list[dict] | 
             return None, "the PR's commit list could not be read (gh error)"
         raw = result.stdout
     commits: list[dict] = []
-    for line in (raw or "").splitlines():
+    # One JSON record per "\n": str.splitlines() also breaks on U+0085 and U+2028,
+    # which gh leaves raw inside a commit message, and would split one record.
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if not line:
             continue

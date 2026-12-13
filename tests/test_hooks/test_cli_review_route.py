@@ -342,6 +342,31 @@ _BAD_FILES = [
         "mentions a verdict 2 times",
     ),
     (
+        "contrary-verdict-plural",
+        _report_text(extra="VERDICTS: NOT MERGE-SAFE"),
+        "mentions a verdict 2 times",
+    ),
+    (
+        "contrary-verdict-underscore",
+        _report_text(extra="final_verdict: NOT MERGE-SAFE"),
+        "mentions a verdict 2 times",
+    ),
+    (
+        "contrary-verdict-fullwidth-letters",
+        _report_text(extra="\uff36\uff25\uff32\uff24\uff29\uff23\uff34: NOT MERGE-SAFE"),
+        "mentions a verdict 2 times",
+    ),
+    (
+        "contrary-verdict-zero-width",
+        _report_text(extra="VER\u200bDICT: NOT MERGE-SAFE"),
+        "mentions a verdict 2 times",
+    ),
+    (
+        "contrary-verdict-soft-hyphen",
+        _report_text(extra="VER\u00adDICT: NOT MERGE-SAFE"),
+        "mentions a verdict 2 times",
+    ),
+    (
         "contrary-verdict-fullwidth-colon",
         _report_text(extra="VERDICT\uff1a NOT MERGE-SAFE"),
         "mentions a verdict 2 times",
@@ -517,10 +542,27 @@ def test_check_pr_notes_a_valid_file_for_the_head(monkeypatch, capsys):
     assert row.endswith(" — cli review file present for Kimi K3")
 
 
-@pytest.mark.parametrize("content", [None, _report_text(head=OTHER)], ids=["absent", "invalid"])
-def test_check_pr_says_nothing_without_a_valid_file(monkeypatch, capsys, content):
-    if content is not None:
-        _write_evidence(content)
+def test_check_pr_says_nothing_without_a_file(monkeypatch, capsys):
     row = _report(monkeypatch, capsys)
     assert row.startswith("codex-at-head  : BLOCK")
     assert "cli review file" not in row
+
+
+def test_check_pr_names_why_a_present_file_is_unusable(monkeypatch, capsys):
+    """Round 1 (#5676, Kimi P3): "could not check" must not read as "no file"."""
+    _write_evidence(_report_text(head=OTHER))
+    row = _report(monkeypatch, capsys)
+    assert row.startswith("codex-at-head  : BLOCK")
+    assert row.endswith(" — cli review file not usable: the evidence file's Head is not the PR's head " + HEAD[:12])
+
+
+def test_a_commit_message_with_a_unicode_line_break_keeps_its_record(monkeypatch):
+    """Round 1 (#5676, CodeRabbit): gh leaves U+0085 and U+2028 raw in a message;
+    splitting on them broke one record and refused a valid evidence file."""
+    rows = [
+        {"sha": OTHER, "parents": 1, "message": "first\u0085line\u2028more"},
+        {"sha": HEAD, "parents": 1, "message": MESSAGES[1]},
+    ]
+    monkeypatch.setenv("_TEST_GH_PR_COMMITS", "\n".join(json.dumps(r, ensure_ascii=False) for r in rows))
+    got, why = _mod._pr_commit_rows("5", repo="o/r")
+    assert why == "" and [r["sha"] for r in got] == [OTHER, HEAD]
