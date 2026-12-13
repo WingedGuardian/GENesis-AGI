@@ -63,7 +63,7 @@ def test_main_preserves_default_errors_and_propagates_private_reporter_errors(
         tmp_path, monkeypatch, capsys, private, error_type):
     message = "synthetic-private-preparation-detail"
 
-    def refuse(env):
+    def refuse(env, **kwargs):
         raise error_type(message)
 
     monkeypatch.setattr(worker, "verify_scope", refuse)
