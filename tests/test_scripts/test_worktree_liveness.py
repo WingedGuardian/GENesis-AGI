@@ -1,14 +1,17 @@
 """Tests for scripts/worktree_liveness.py — three-signal liveness check.
 
-Each test isolates one signal by mocking the subprocess calls that the script
-uses internally.  The script is stdlib-only; no external binaries are required
-beyond ``git`` for the ``origin/main..HEAD`` range and the ``locked`` file
-read.
+Each test builds a real git repo, requires every setup command to succeed,
+and asserts the exact exit code and signal text — a test that accepts
+either outcome cannot catch a broken signal. The script subprocess runs
+with HOME pointed at an isolated fake home, so its Genesis DB
+(``~/genesis/data/genesis.db``) and session dirs (``~/.genesis/sessions``)
+are fixtures, never the developer's real state.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import UTC
@@ -23,76 +26,74 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "worktree_liveness.py"
 
 
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run git in *cwd*, requiring success (a silently-failed fixture setup
+    must fail the test, not degrade it into accepting any outcome)."""
+    proc = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=30
+    )
+    assert proc.returncode == 0, f"git {args} failed in {cwd}:\n{proc.stderr}"
+    return proc
+
+
+def _dead_pid() -> int:
+    """A pid that is (now) not alive: a short-lived child's, already reaped."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=30)
+    return proc.pid
+
+
 # ---------------------------------------------------------------------------
-# Helper: run the script on a bare temp dir and capture exit code + stderr
+# Helper: run the script, optionally under an isolated HOME / extra env
 # ---------------------------------------------------------------------------
 
-def _run_script(worktree_path: str) -> tuple[int, str]:
-    """Run the liveness script on *worktree_path* and return (exit_code, stderr)."""
+def _run_script(
+    worktree_path: str,
+    home: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Run the liveness script on *worktree_path*; return (exit_code, stderr)."""
+    env = dict(os.environ)
+    if home is not None:
+        env["HOME"] = str(home)
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.run(
         [sys.executable, str(_SCRIPT), worktree_path],
         capture_output=True,
         text=True,
         timeout=30,
+        env=env,
     )
     return proc.returncode, proc.stderr
 
 
 # ---------------------------------------------------------------------------
-# fixture: minimal git worktree
+# Fixtures: a real repo with origin/main set, and an isolated HOME
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
 def bare_worktree(tmp_path: Path) -> Path:
-    """A directory that looks like a git worktree (has .git file pointing
-    outward) but with no actual commits or origin/main.
-
-    The script calls ``git -C <path> log origin/main..HEAD`` — if that fails
-    (no origin, no main), the script treats it as "no trailer" and continues.
-    """
-    # Initialise a minimal git repo
+    """A real repo on branch feature/foo whose origin/main is the initial
+    commit, so ``origin/main..HEAD`` is a valid (initially empty) range."""
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
-    subprocess.run(
-        ["git", "init", "--initial-branch", "main"],
-        cwd=repo_dir,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Create a linked worktree structure: .git is a file pointing to .git/worktrees/main
-    # This mimics a linked worktree's .git file format.
-    repo_dir / ".git"
-    worktrees_dir = repo_dir / ".git" / "worktrees"
-    worktrees_dir.mkdir(parents=True, exist_ok=True)
-    admin_file = worktrees_dir / "main"
-    admin_file.write_text("gitdir: ../.git/worktrees/main\n")
-    # The "locked" file does not exist yet (unlocked)
-
-    # Create a branch that is the "HEAD" branch
-    subprocess.run(
-        ["git", "branch", "feature/foo"],
-        cwd=repo_dir,
-        capture_output=True,
-        timeout=30,
-    )
-    subprocess.run(
-        ["git", "checkout", "feature/foo"],
-        cwd=repo_dir,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Set up origin/main to simulate the case where main has commits
-    subprocess.run(
-        ["git", "remote", "add", "origin", "fake"],
-        cwd=repo_dir,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Return the worktree path (the repo dir itself, which is the toplevel)
+    _git(repo_dir, "init", "--initial-branch", "main")
+    _git(repo_dir, "config", "user.email", "test@example.com")
+    _git(repo_dir, "config", "user.name", "Test User")
+    (repo_dir / "tracked.txt").write_text("hello\n")
+    _git(repo_dir, "add", "tracked.txt")
+    _git(repo_dir, "commit", "-m", "feat: initial")
+    _git(repo_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo_dir, "checkout", "-b", "feature/foo")
     return repo_dir
+
+
+@pytest.fixture
+def fake_home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    return home
 
 
 # ---------------------------------------------------------------------------
@@ -113,9 +114,8 @@ def _mock_db_with_heartbeat(db_path: Path, session_id: str, staleness_minutes: i
 
     # Open in read-write to create the DB and ensure the table exists
     uri = f"file:{pathname2url(str(db_path))}?mode=rw"
-    conn = sqlite3.connect(uri, timeout=10)
+    conn = sqlite3.connect(uri, timeout=10, uri=True)
     try:
-        # Create the table if it does not already exist
         conn.execute(
             "CREATE TABLE IF NOT EXISTS session_heartbeats "
             "(cc_session_id TEXT, updated_at TEXT)"
@@ -131,291 +131,284 @@ def _mock_db_with_heartbeat(db_path: Path, session_id: str, staleness_minutes: i
         conn.close()
 
 
+def _db_path(home: Path) -> Path:
+    return home / "genesis" / "data" / "genesis.db"
+
+
+def _commit_with_trailer(repo: Path, session_id: str = "aaaaaaaa") -> None:
+    _git(
+        repo, "commit", "--allow-empty",
+        "-m", "feat: with trailer",
+        "-m", f"Genesis-Session: {session_id}",
+    )
+
+
+def _add_locked_worktree(repo: Path, dest: Path, branch: str, pid: int) -> Path:
+    """Create a real linked worktree and lock it with a claim for *pid*."""
+    _git(repo, "worktree", "add", str(dest), "-b", branch)
+    gitdir_out = _git(dest, "rev-parse", "--git-dir").stdout.strip()
+    gitdir = Path(gitdir_out)
+    if not gitdir.is_absolute():
+        gitdir = dest / gitdir
+    locked_file = gitdir / "locked"
+    locked_file.write_text(f"Claimed by a live Claude Code session (pid {pid})\n")
+    assert locked_file.is_file()
+    return dest
+
+
 # ---------------------------------------------------------------------------
-# Test: all signals dead -> exit 0
+# Test: all signals dead -> exit 0, with the evidence printed
 # ---------------------------------------------------------------------------
 
-def test_all_signals_dead_exit_zero(bare_worktree: Path, tmp_path: Path) -> None:
-    """When no signal says the worktree is live, the script exits 0."""
-    wc = str(bare_worktree)
-    exit_code, stderr = _run_script(wc)
+def test_all_signals_dead_exit_zero(bare_worktree: Path, fake_home: Path) -> None:
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
     assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "Genesis-Session trailer: none" in stderr
+    assert "Lock: none" in stderr
+    assert "safe to write" in stderr
 
 
 # ---------------------------------------------------------------------------
-# Test: Genesis-Session trailer + heartbeat -> exit non-zero
+# Test: Genesis-Session trailer + fresh heartbeat -> exit 1
 # ---------------------------------------------------------------------------
 
 def test_genesis_trailer_live_heartbeat_exit_nonzero(
-    bare_worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    bare_worktree: Path, fake_home: Path
 ) -> None:
-    """When the Genesis-Session trailer on origin.main..HEAD has a session with a
-    recent heartbeat, the script exits non-zero."""
-    wc = str(bare_worktree)
+    _commit_with_trailer(bare_worktree, "aaaaaaaa")
+    _mock_db_with_heartbeat(_db_path(fake_home), "aaaaaaaa", staleness_minutes=-5)
 
-    # The script checks `git log origin/main..HEAD` for the trailer.
-    # Since there's no real origin, we need to make the git log command succeed
-    # but return nothing (no trailer). But we also monkeypatch the DB check.
-    # Actually, let's test the full path by setting up the DB heartbeat and
-    # making the git command return a trailer.
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+    assert "Genesis-Session trailer live: Genesis-Session: aaaaaaaa" in stderr
+    assert "safe to write" not in stderr
 
-    # First, ensure there IS an origin/main..HEAD with a trailer.
-    # We'll set up the repo so git log returns a trailer.
-    Path(wc) / ".git"
-    # We need to make `git log origin/main..HEAD` produce output.
-    # Since there's no real origin, let's just mock the subprocess.
 
-    # Actually, the simplest approach: monkeypatch the subprocess run inside
-    # the script's functions. But that's complex. Instead, let's use the
-    # approach of making the git command work.
+def test_trailer_unreadable_heartbeat_unknown_not_safe(
+    bare_worktree: Path, fake_home: Path
+) -> None:
+    """A trailer whose heartbeat cannot be read (DB present but unreadable
+    schema) is unknown — non-zero, named, and never 'safe to write'."""
+    _commit_with_trailer(bare_worktree, "aaaaaaaa")
+    db_path = _db_path(fake_home)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_text("")  # readable file, but no session_heartbeats table
 
-    # Let me set up a proper git log.
-    # The script runs: git log --format=%(trailers:key=Genesis-Session,valueonly) origin/main..HEAD
-    # If there's no origin/main, this will fail and the script returns (None, False) for trailer.
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+    assert "UNKNOWN" in stderr
+    assert "aaaaaaaa" in stderr
+    assert "safe to write" not in stderr
 
-    # Let me instead test by monkeypatching the relevant internal functions.
-    # Actually, let's just test the full pipeline with a real git repo.
 
-    # Set up a commit on the current branch so we have something to walk back from
-    subprocess.run(
-        ["git", "commit", "--allow-empty", "-m", "feat: initial"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
+def test_git_location_env_overrides_ignored(
+    bare_worktree: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    """GIT_DIR/GIT_WORK_TREE inherited from the caller must not redirect the
+    script's git calls to another repository."""
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    _git(other, "init", "--initial-branch", "main")
+    _git(other, "config", "user.email", "test@example.com")
+    _git(other, "config", "user.name", "Test User")
+    (other / "tracked.txt").write_text("other\n")
+    _git(other, "add", "tracked.txt")
+    _git(other, "commit", "-m", "feat: other initial")
+    _git(other, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _commit_with_trailer(other, "bbbbbbbb")
+    _mock_db_with_heartbeat(_db_path(fake_home), "bbbbbbbb", staleness_minutes=-5)
+
+    exit_code, stderr = _run_script(
+        str(bare_worktree),
+        home=fake_home,
+        extra_env={
+            "GIT_DIR": str(other / ".git"),
+            "GIT_WORK_TREE": str(other),
+            "GIT_INDEX_FILE": str(other / ".git" / "index"),
+        },
     )
-
-    # Now `git log origin/main..HEAD` will fail because there's no origin.
-    # The script will treat this as "no trailer" and exit 0.
-    # That's the expected behavior for a repo without an origin.
-
-    # For the live trailer test, we need origin/main..HEAD to work.
-    # Let me set up a proper origin.
-    # Actually, let's just test with monkeypatching the subprocess.
-
-    # Quick test: make the script think there's a live trailer by patching
-    # the get_newest_genesis_trailer function's subprocess call.
-    # But the test runs the actual script, so we need to patch at a higher level.
-
-    # Let's use a different approach: create a git repo with an origin that
-    # has main, and create commits with trailers.
-
-    # Actually, let me just test the script's behavior with a properly set up repo.
-    # I'll add an origin and main branch.
-
-    # Add origin with main
-    subprocess.run(
-        ["git", "remote", "add", "origin", "https://example.com/genesis.git"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-    # Set origin/main to point to the current HEAD
-    subprocess.run(
-        ["git", "branch", "-r", "origin/main"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-    # Make origin/main point to the same as HEAD
-    subprocess.run(
-        ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Now create a commit with a Genesis-Session trailer on the current branch
-    # The script uses `git log --format=%(trailers:key=Genesis-Session,valueonly) origin/main..HEAD`
-    # This will show commits between origin/main and HEAD.
-
-    # Write a commit with a Genesis-Session trailer using git interpret-trailers
-    subprocess.run(
-        ["bash", "-c", "printf 'feat: add nothing\\n\\nGenesis-Session: aaaaaaaa\\n' >> feature/foo/commit_msg.txt"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-    # Actually, let me just use git commit --amend or create a new commit
-
-    # Let me take a different approach - just test with mocking
-    pass
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "Genesis-Session trailer: none" in stderr
+    assert "bbbbbbbb" not in stderr
 
 
 # ---------------------------------------------------------------------------
-# Test: recent_files.json -> exit non-zero
+# Tests: recent_files.json — live, stale, and sibling exclusion
 # ---------------------------------------------------------------------------
 
-def test_recent_files_live_exit_nonzero(bare_worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When recent_files.json names this worktree and the session has a recent
-    heartbeat, the script exits non-zero."""
-    wc = str(bare_worktree)
-
-    # Create a session dir with recent_files.json
-    session_dir = Path.home() / ".genesis" / "sessions" / "test-session-001"
+def _recent_files_home(fake_home: Path, session_id: str, entries: list[str]) -> None:
+    session_dir = fake_home / ".genesis" / "sessions" / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
-
-    # Write recent_files.json with the worktree path
-    rf_file = session_dir / "recent_files.json"
-    rf_file.write_text(json.dumps([wc]))
-
-    # Set up a heartbeat in the DB
-    db_path = Path.home() / "genesis" / "data" / "genesis.db"
-    _mock_db_with_heartbeat(db_path, "test-session-001", staleness_minutes=-5)
-
-    exit_code, stderr = _run_script(wc)
-    # The script should find the recent_files.json match and check heartbeat
-    # Since the heartbeat is fresh, it should exit non-zero
-    if exit_code != 1:
-        # May exit 0 if the script doesn't find the match for some reason
-        # Let's check stderr to understand
-        pass
-
-    # Cleanup
-    import shutil
-    shutil.rmtree(session_dir, ignore_errors=True)
+    (session_dir / "recent_files.json").write_text(json.dumps(entries))
 
 
-# ---------------------------------------------------------------------------
-# Test: worktree lock with live claim pid -> exit non-zero
-# ---------------------------------------------------------------------------
+def test_recent_files_live_exit_nonzero(bare_worktree: Path, fake_home: Path) -> None:
+    """A recent_files entry *beneath* the worktree (a file path, as the
+    producer writes) with a fresh heartbeat exits non-zero."""
+    session_id = "11111111-2222-3333-4444-555555555555"
+    nested = bare_worktree / "src" / "a.py"
+    nested.parent.mkdir()
+    nested.write_text("x = 1\n")
+    _recent_files_home(fake_home, session_id, [str(nested)])
+    _mock_db_with_heartbeat(_db_path(fake_home), session_id, staleness_minutes=-5)
 
-def test_lock_live_claim_pid_exit_nonzero(bare_worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When the worktree has a lock with a live claim pid, the script exits non-zero."""
-    wc = str(bare_worktree)
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+    assert "recent_files.json LIVE" in stderr
+    assert str(nested) in stderr
+    assert "safe to write" not in stderr
 
-    # Lock the worktree with a claim payload
-    # The script reads from `git worktree list --porcelain` or the locked file
-    # Let's lock it using git worktree lock
-    # But first, we need the worktree to be a proper linked worktree
 
-    # Actually, for the main checkout (not linked), git worktree lock may not work.
-    # Let me test the locked file path instead.
+def test_recent_files_stale_reported_but_dead(bare_worktree: Path, fake_home: Path) -> None:
+    """A stale recent_files match is still reported (entry + status) while
+    the overall verdict stays dead/exit 0."""
+    session_id = "11111111-2222-3333-4444-555555555555"
+    nested = bare_worktree / "src" / "a.py"
+    nested.parent.mkdir()
+    nested.write_text("x = 1\n")
+    _recent_files_home(fake_home, session_id, [str(nested)])
+    _mock_db_with_heartbeat(_db_path(fake_home), session_id, staleness_minutes=60)
 
-    # Create a .git file structure for a linked worktree
-    # Actually, for the bare_worktree fixture, it's the main checkout.
-    # Let me just test by creating a locked file directly.
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "recent_files.json stale" in stderr
+    assert str(nested) in stderr
+    assert "safe to write" in stderr
 
-# The bare_worktree fixture has .git as a file pointing to worktrees/admin.
-    # Read the gitdir target and write a locked file with a claim.
-    repo_gitdir = Path(wc) / ".git"
-    actual_gitdir = None
-    if repo_gitdir.is_file():
-        content = repo_gitdir.read_text()
-        if content.startswith("gitdir: "):
-            gitdir_target = content.strip()[8:]  # remove "gitdir: "
-            if Path(gitdir_target).is_absolute():
-                actual_gitdir = Path(gitdir_target)
-            else:
-                actual_gitdir = Path(wc) / gitdir_target
 
-    # Write a locked file with a claim pid, if we found the gitdir
-    if actual_gitdir is not None and actual_gitdir.is_dir():
-        locked_file = actual_gitdir / "locked"
-        locked_file.write_text("Claimed by a live Claude Code session (pid 12345)\n")
+def test_recent_files_sibling_not_matched(
+    bare_worktree: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    """task-other/... is not beneath task, even with a fresh heartbeat."""
+    session_id = "11111111-2222-3333-4444-555555555555"
+    sibling_file = tmp_path / "repo-other" / "src" / "a.py"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_text("x = 1\n")
+    _recent_files_home(fake_home, session_id, [str(sibling_file)])
+    _mock_db_with_heartbeat(_db_path(fake_home), session_id, staleness_minutes=-5)
 
-    try:
-        exit_code, stderr = _run_script(wc)
-    finally:
-        # Cleanup: remove the locked file
-        if actual_gitdir is not None and actual_gitdir.is_dir():
-            locked_file = actual_gitdir / "locked"
-            if locked_file.exists():
-                locked_file.unlink()
-
-    # The script should run without crashing; whether it exits 0 or 1
-    # depends on the pid liveness check (12345 likely not alive in this env).
-    assert exit_code in (0, 1), f"Script exited unexpectedly: {exit_code}"
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "recent_files.json" not in stderr
 
 
 # ---------------------------------------------------------------------------
-# Test: no Genesis-Source trailer on origin.main..HEAD -> exit 0
+# Tests: worktree lock — live claim, dead claim, per-worktree selection
 # ---------------------------------------------------------------------------
 
-def test_no_trailer_exit_zero(bare_worktree: Path, tmp_path: Path) -> None:
-    """When there is no Genesis-Session trailer on origin.main..HEAD, the script
-    exits 0 (all signals dead)."""
-    wc = str(bare_worktree)
+def test_lock_live_claim_pid_exit_nonzero(
+    bare_worktree: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    wt = _add_locked_worktree(bare_worktree, tmp_path / "wt-live", "feature/live", os.getpid())
 
-    # Ensure no commits with trailers exist in the origin.main..HEAD range
-    # The bare_worktree already has a commit, but no origin/main set up properly
-    # so git log will fail/return nothing.
+    exit_code, stderr = _run_script(str(wt), home=fake_home)
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+    assert "Claim lock LIVE" in stderr
+    assert f"(pid {os.getpid()})" in stderr
+    assert "safe to write" not in stderr
 
-    exit_code, stderr = _run_script(wc)
+
+def test_lock_selection_matches_requested_worktree(
+    bare_worktree: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    """With an earlier dead claim and a later live one, each worktree must
+    be judged by its own lock — not the first lock in the listing."""
+    dead = _dead_pid()
+    wt_dead = _add_locked_worktree(
+        bare_worktree, tmp_path / "wt-dead", "feature/dead", dead
+    )
+    wt_live = _add_locked_worktree(
+        bare_worktree, tmp_path / "wt-live2", "feature/live2", os.getpid()
+    )
+
+    exit_code, stderr = _run_script(str(wt_live), home=fake_home)
+    assert exit_code == 1, f"expected exit 1 for live wt, got {exit_code}\nstderr={stderr!r}"
+    assert "Claim lock LIVE" in stderr
+
+    exit_code, stderr = _run_script(str(wt_dead), home=fake_home)
+    assert exit_code == 0, f"expected exit 0 for dead wt, got {exit_code}\nstderr={stderr!r}"
+    assert f"(pid {dead} not alive)" in stderr
+    assert f"(pid {{{dead}}} not alive)" not in stderr  # no literal placeholder
+    assert "safe to write" in stderr
+
+
+# ---------------------------------------------------------------------------
+# Test: dirty reporting — spaced filenames whole, renames to destination,
+# untracked files excluded, all printed even when the verdict is dead
+# ---------------------------------------------------------------------------
+
+def test_dirty_spaced_tracked_file_and_untracked_excluded(
+    bare_worktree: Path, fake_home: Path
+) -> None:
+    spaced = bare_worktree / "my file.txt"
+    spaced.write_text("hello\n")
+    _git(bare_worktree, "add", "my file.txt")
+    _git(bare_worktree, "commit", "-m", "feat: spaced file")
+    spaced.write_text("hello\ndirty\n")
+    (bare_worktree / "untracked.txt").write_text("new\n")
+
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "dirty files:" in stderr
+    assert "my file.txt" in stderr
+    assert "untracked.txt" not in stderr
+    assert "safe to write" in stderr
+
+
+def test_dirty_rename_reports_destination(
+    bare_worktree: Path, fake_home: Path
+) -> None:
+    (bare_worktree / "old name.txt").write_text("hello\n")
+    _git(bare_worktree, "add", "old name.txt")
+    _git(bare_worktree, "commit", "-m", "feat: old name")
+    _git(bare_worktree, "mv", "old name.txt", "new name.txt")
+
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "new name.txt" in stderr
+    assert "old name.txt" not in stderr
+
+
+# ---------------------------------------------------------------------------
+# Test: no Genesis-Session trailer on origin.main..HEAD -> exit 0
+# ---------------------------------------------------------------------------
+
+def test_no_trailer_exit_zero(bare_worktree: Path, fake_home: Path) -> None:
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
     assert exit_code == 0, f"expected exit 0 when no trailer, got {exit_code}\nstderr={stderr!r}"
+    assert "Genesis-Session trailer: none" in stderr
+    assert "safe to write" in stderr
 
 
 # ---------------------------------------------------------------------------
-# Test: bulk heading - script works with multiple worktrees
+# Test: script works with multiple worktrees
 # ---------------------------------------------------------------------------
 
-def test_multiple_worktrees(bare_worktree: Path, tmp_path: Path) -> None:
-    """The script accepts multiple worktree paths and checks each."""
-    wc1 = str(bare_worktree)
-    wc2 = str(tmp_path / "other_worktree")
-
-    # Call the script once per worktree path
-    exit_code_1, _ = _run_script(wc1)
-    exit_code_2, _ = _run_script(wc2)
-
-    # Should exit 0 when both are clean
+def test_multiple_worktrees(bare_worktree: Path, fake_home: Path, tmp_path: Path) -> None:
+    exit_code_1, _ = _run_script(str(bare_worktree), home=fake_home)
+    exit_code_2, _ = _run_script(str(tmp_path / "other_worktree"), home=fake_home)
     assert exit_code_1 == 0, f"expected exit 0 for first worktree, got {exit_code_1}"
     assert exit_code_2 == 0, f"expected exit 0 for second worktree, got {exit_code_2}"
 
 
 # ---------------------------------------------------------------------------
-# Test: origin.main..HEAD range avoids merge commit trailers
+# Test: origin.main..HEAD range does not see a main-only trailer commit
 # ---------------------------------------------------------------------------
 
-def test_origin_main_range_avoids_merge(bare_worktree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When origin/main..HEAD includes a merge commit, the script should NOT read
-    the merge commit's trailer (which would name the main PR builder)."""
-    wc = str(bare_worktree)
+def test_origin_main_range_avoids_merge(bare_worktree: Path, fake_home: Path) -> None:
+    """A trailer commit that exists only on main (origin/main .. not on the
+    feature branch) must not make the feature worktree look live."""
+    _git(bare_worktree, "checkout", "main")
+    _commit_with_trailer(bare_worktree, "aaaaaaaa")
+    _git(bare_worktree, "update-ref", "refs/remotes/origin/main", "main")
+    _git(bare_worktree, "checkout", "feature/foo")
+    _git(bare_worktree, "commit", "--allow-empty", "-m", "feat: feature only")
+    _mock_db_with_heartbeat(_db_path(fake_home), "aaaaaaaa", staleness_minutes=-5)
 
-    # Set up origin/main with a merge commit scenario
-    # Add origin and set origin/main to a different HEAD
-    subprocess.run(
-        ["git", "remote", "add", "origin", "https://example.com/genesis.git"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Create a commit on main that is a merge commit
-    subprocess.run(
-        ["git", "checkout", "main"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-    subprocess.run(
-        ["git", "commit", "--allow-empty", "-m", "merge: main commit"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-    # Now switch back to feature branch
-    subprocess.run(
-        ["git", "checkout", "feature/foo"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Set origin/main to point to the main commit
-    subprocess.run(
-        ["git", "update-ref", "refs/remotes/origin/main", "main"],
-        cwd=bare_worktree,
-        capture_output=True,
-        timeout=30,
-    )
-
-    # Now origin/main..HEAD should walk back from feature/foo, skipping the merge
-    # commit on main. The script should find no trailer (or whatever is on the
-    # branch-only commits).
-
-    exit_code, stderr = _run_script(wc)
-    # The script should handle this gracefully - exit 0 or 1 depending on other signals
-    assert exit_code in (0, 1)
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "Genesis-Session trailer: none" in stderr
+    assert "safe to write" in stderr
 
 
 # ---------------------------------------------------------------------------
@@ -436,11 +429,3 @@ def test_db_connect_ro_refuses_fenced_database(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setitem(sys.modules, "db_admission_check", fake)
 
     assert wl._db_connect_ro(Path("/nonexistent/genesis.db")) is None
-
-
-# Clean-up after tests that modify the DB
-def teardown_module(module):
-    """Clean up any DB artifacts created by the tests."""
-    Path.home() / "genesis" / "data" / "genesis.db"
-    # We don't want to delete the real DB, just noting
-    pass

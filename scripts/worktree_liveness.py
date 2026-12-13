@@ -41,6 +41,31 @@ def _is_hex8(s: str) -> bool:
     return bool(re.match(r"^[0-9a-fA-F]{8}$", s))
 
 
+# Repository-location overrides that must never be inherited: if the caller
+# set GIT_DIR/GIT_WORK_TREE/etc, Git would inspect that repository instead
+# of the ``-C <worktree>`` target (verified with a Git 2.56 probe).
+_GIT_LOCATION_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    """Environment for Git subprocesses with repo-location overrides removed."""
+    env = dict(os.environ)
+    for var in _GIT_LOCATION_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
 def _resolve_session_id_from_trailer(trailer_text: str) -> str | None:
     """Extract the 8-hex session id from a Genesis-Session trailer line."""
     m = _GENESIS_SESSION_TRAILER_RE.match(trailer_text.strip())
@@ -53,8 +78,8 @@ def _db_connect_ro(db_path: Path):
     """Open a read-only SQLite connection to the Genesis database.
 
     Returns the connection or None on any failure. A fenced (quarantined)
-    database is never opened: the fail-closed degrade is None, which every
-    caller already treats as "no heartbeat readable"."""
+    database is never opened: None is the fail-closed degrade, and callers
+    treat it as an *unreadable* heartbeat ("unknown"), never as "dead"."""
     # Admission fence (lazy, fail-closed — this script stays stdlib-only at
     # import time): a fenced database cannot be read.
     _hooks = str(Path(__file__).resolve().parent / "hooks")
@@ -77,12 +102,19 @@ def _db_connect_ro(db_path: Path):
         return None
 
 
-def _heartbeat_within_10min(conn, session_id: str) -> bool:
-    """Check whether *session_id* has a heartbeat row with updated_at > now-10m.
+def _heartbeat_state(conn, session_id: str) -> str:
+    """Three-state heartbeat read: "live", "dead", or "unknown".
+
+    "dead" means the query ran and found no fresh row. "unknown" means the
+    heartbeat could not be read at all (no connection — fenced/unopenable DB —
+    or the query raised). Collapsing unknown into dead is a fail-open: the
+    write gate would report "safe to write" for a session it cannot read.
 
     Uses julianday comparison, as the skill already explains, so that heartbeat
     timestamps with 'T' (ISO) and without (sqlite stored) are both parsed correctly.
     """
+    if conn is None or not session_id:
+        return "unknown"
     try:
         result = conn.execute(
             """SELECT cc_session_id, updated_at
@@ -92,90 +124,131 @@ def _heartbeat_within_10min(conn, session_id: str) -> bool:
                LIMIT 1""",
             (session_id + "%",),
         ).fetchone()
-        return result is not None
+        return "live" if result is not None else "dead"
     except Exception:
-        return False
+        return "unknown"
+
+
+def _heartbeat_within_10min(conn, session_id: str) -> bool:
+    """True only when the heartbeat is positively read as fresh.
+
+    Kept for callers that only need a boolean; the gate itself uses
+    :func:`_heartbeat_state` so an unreadable heartbeat is "unknown",
+    never silently "dead".
+    """
+    return _heartbeat_state(conn, session_id) == "live"
 
 
 def get_dirty_files(worktree_path: str) -> list[str]:
-    """Return a list of tracked dirty/unstaged filenames in *worktree_path*."""
+    """Return tracked dirty filenames in *worktree_path*, complete and unquoted.
+
+    Uses NUL-delimited porcelain v1 (``-z``): filenames with spaces/newlines
+    survive intact, a rename/copy reports its destination in the entry and
+    the source as the following NUL token (skipped here), and untracked
+    files are excluded both by ``--untracked-files=no`` and an explicit
+    ``??`` check.
+    """
     try:
         result = subprocess.run(
-            ["git", "-C", worktree_path, "status", "--short"],
+            ["git", "-C", worktree_path, "status", "--porcelain=v1", "-z",
+             "--untracked-files=no"],
             capture_output=True,
-            text=True,
             timeout=30,
+            env=_sanitized_git_env(),
         )
         if result.returncode != 0:
             return []
+        tokens = os.fsdecode(result.stdout).split("\0")
         dirty: list[str] = []
-        for line in result.stdout.splitlines():
-            if not line:
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if len(entry) < 4:  # "XY " + at least one path char
                 continue
-            parts = line.split()
-            if len(parts) >= 2:
-                dirty.append(parts[1])
+            status, path = entry[:2], entry[3:]
+            if status == "??":
+                continue
+            if "R" in status or "C" in status:
+                i += 1  # skip the source-path token that follows in -z mode
+            dirty.append(path)
         return dirty
     except Exception:
         return []
 
 
-def get_newest_genesis_trailer(worktree_path: str):
-    """Return (trailer_text, is_session_live) for the newest Genesis-Session
+def _get_newest_genesis_trailer_detailed(worktree_path: str):
+    """Return (trailer_text, heartbeat_state) for the newest Genesis-Session
     trailer on ``origin/main..HEAD``.
 
     *trailer_text* is the raw ``"Genesis-Session: <id8>"`` string, or ``None``
     when there is no such trailer in the range.
-    *is_session_live* is True when that session has a heartbeat within 10 minutes.
+    *heartbeat_state* is "live"/"dead" from :func:`_heartbeat_state`, or
+    "dead" when there is no trailer to check (nothing unread was required).
+    An unreadable heartbeat for a discovered trailer is "unknown".
     """
     db_path = _GENESIS_DB_DEFAULT
     conn = _db_connect_ro(db_path)
     try:
+        # No ``valueonly``: the parser requires the ``Genesis-Session:``
+        # prefix, which valueonly strips — that made session_id always None.
         result = subprocess.run(
             ["git", "-C", worktree_path, "log",
-             "--format=%(trailers:key=Genesis-Session,valueonly)",
+             "--format=%(trailers:key=Genesis-Session)",
              "origin/main..HEAD"],
             capture_output=True,
             text=True,
             timeout=30,
+            env=_sanitized_git_env(),
         )
         if result.returncode != 0:
-            return None, False
+            return None, "dead"
 
-        output = result.stdout.strip()
-        if not output:
-            return None, False
-
-        # git log outputs one line per commit in the range.
-        # Pick the first (newest) non-empty line.
-        for line in output.splitlines():
-            line = line.strip()
+        # git log outputs one line per commit in the range (blank when a
+        # commit has no such trailer). Pick the first non-empty line.
+        for raw_line in result.stdout.splitlines():
+            line = raw_line.strip()
             if not line:
                 continue
-
             session_id = _resolve_session_id_from_trailer(line)
-            is_live = False
-            if session_id:
-                is_live = _heartbeat_within_10min(conn, session_id)
+            if session_id is None and _is_hex8(line):
+                session_id = line
+            if session_id is None:
+                return line, "dead"
+            return line, _heartbeat_state(conn, session_id)
 
-            return line, is_live
-
-        return None, False
+        return None, "dead"
     finally:
         with contextlib.suppress(Exception):
-            conn.close()
+            if conn is not None:
+                conn.close()
 
 
-def find_recent_files_for_worktree(worktree_path: str):
-    """Return list of ``(file_path, is_live)`` for every ``recent_files.json``
-    that names *worktree_path*.
+def get_newest_genesis_trailer(worktree_path: str):
+    """Return (trailer_text, is_session_live) for the newest Genesis-Session
+    trailer on ``origin/main..HEAD`` (boolean wrapper over the detailed
+    three-state read)."""
+    trailer_text, state = _get_newest_genesis_trailer_detailed(worktree_path)
+    return trailer_text, state == "live"
 
-    *file_path* is the exact entry from the json file.
-    *is_live* is True when the session that owns that ``recent_files.json`` has a
-    recent heartbeat (within 10 min).
+
+def _path_is_at_or_beneath(entry: str, worktree_path: str) -> bool:
+    """True when *entry* is *worktree_path* or a path beneath it.
+
+    The recent-files producer stores individual file paths (e.g.
+    ``.../worktrees/task/src/a.py``), never the worktree root, so exact
+    equality never matches. Component-aware containment keeps a sibling
+    such as ``task-other/...`` excluded.
     """
-    worktree_real = os.path.realpath(worktree_path)
-    results: list[tuple[str, bool]] = []
+    wt = os.path.normpath(os.path.realpath(os.path.expanduser(worktree_path)))
+    candidate = os.path.normpath(os.path.realpath(os.path.expanduser(entry)))
+    return candidate == wt or candidate.startswith(wt + os.sep)
+
+
+def _find_recent_files_detailed(worktree_path: str):
+    """Return ``(file_path, heartbeat_state)`` for every recent_files entry
+    at or beneath *worktree_path* (state from :func:`_heartbeat_state`)."""
+    results: list[tuple[str, str]] = []
 
     sessions_dir = Path.home() / ".genesis" / "sessions"
     if not sessions_dir.is_dir():
@@ -195,24 +268,35 @@ def find_recent_files_for_worktree(worktree_path: str):
         except Exception:
             continue
 
-        for entry in recent:
-            entry_real = os.path.realpath(entry) if os.path.exists(entry) else ""
-            if entry_real == worktree_real:
-                # Session id is the directory name (UUID-like)
-                session_id = session_dir.name
-                db_path = _GENESIS_DB_DEFAULT
-                conn = _db_connect_ro(db_path)
-                try:
-                    is_live = False
-                    if session_id:
-                        is_live = _heartbeat_within_10min(conn, session_id)
-                    results.append((entry, is_live))
-                finally:
-                    with contextlib.suppress(Exception):
-                        conn.close()
-                break  # one match per session dir is enough
+        matching = [
+            entry for entry in recent
+            if isinstance(entry, str) and _path_is_at_or_beneath(entry, worktree_path)
+        ]
+        if not matching:
+            continue
+
+        # Session id is the directory name (UUID-like); one heartbeat read
+        # per owning session serves every matching entry in its file.
+        conn = _db_connect_ro(_GENESIS_DB_DEFAULT)
+        try:
+            state = _heartbeat_state(conn, session_dir.name)
+        finally:
+            with contextlib.suppress(Exception):
+                if conn is not None:
+                    conn.close()
+        results.extend((entry, state) for entry in matching)
 
     return results
+
+
+def find_recent_files_for_worktree(worktree_path: str):
+    """Return list of ``(file_path, is_live)`` for every ``recent_files.json``
+    entry at or beneath *worktree_path* (boolean wrapper over the detailed
+    three-state read)."""
+    return [
+        (entry, state == "live")
+        for entry, state in _find_recent_files_detailed(worktree_path)
+    ]
 
 
 def read_worktree_lock(worktree_path: str):
@@ -226,27 +310,56 @@ def read_worktree_lock(worktree_path: str):
     """
     path = Path(worktree_path).resolve()
 
-    # Strategy 1: read from ``git worktree list --porcelain``
+    # Strategy 1: read from ``git worktree list --porcelain``.
+    # The listing covers every worktree: only the record whose ``worktree``
+    # path matches the requested one (normalized) may contribute its lock —
+    # returning the first lock seen would hand back another worktree's claim.
     try:
         result = subprocess.run(
             ["git", "-C", worktree_path, "worktree", "list", "--porcelain"],
             capture_output=True,
             text=True,
             timeout=30,
+            env=_sanitized_git_env(),
         )
         if result.returncode == 0 and result.stdout.strip():
+            target = os.path.normpath(os.path.realpath(str(path)))
+            matched_path: str | None = None
+            matched_reason: str | None = None
+
+            def _parse_lock(reason: str):
+                pid = None
+                is_live = False
+                m = re.search(r"\(pid (\d+)\)", reason)
+                if m:
+                    pid = int(m.group(1))
+                    is_live = _process_is_alive(pid)
+                return reason, pid, is_live
+
             for line in result.stdout.splitlines():
-                if line.startswith("locked "):
-                    reason = line[7:].strip()
-                    pid = None
-                    is_live = False
-
-                    m = re.search(r"\(pid (\d+)\)", reason)
-                    if m:
-                        pid = int(m.group(1))
-                        is_live = _process_is_alive(pid)
-
-                    return reason, pid, is_live
+                if line.startswith("worktree "):
+                    if (
+                        matched_reason is not None
+                        and matched_path is not None
+                        and os.path.normpath(os.path.realpath(matched_path)) == target
+                    ):
+                        return _parse_lock(matched_reason)
+                    matched_path = line[len("worktree "):].strip()
+                    matched_reason = None
+                elif (
+                    line.startswith("locked")
+                    and matched_path is not None
+                    and os.path.normpath(os.path.realpath(matched_path)) == target
+                ):
+                    matched_reason = line[len("locked"):].strip()
+            if (
+                matched_reason is not None
+                and matched_path is not None
+                and os.path.normpath(os.path.realpath(matched_path)) == target
+            ):
+                return _parse_lock(matched_reason)
+            # Requested worktree's own record (unlocked, or absent from the
+            # listing): fall through to the direct-file fallback below.
     except Exception:
         pass
 
@@ -302,9 +415,11 @@ def _process_is_alive(pid: int) -> bool:
 # ---------------------------------------------------------------------------
 
 def _check_one(worktree_path: str) -> int:
-    """Check one worktree and return exit code: 0 = all signals say dead,
-    1 = any signal says live."""
+    """Check one worktree and return exit code: 0 = every required signal
+    was read and says dead, 1 = any signal says live or was unreadable
+    (unknown). Collected observations print for both outcomes."""
     any_live = False
+    any_unknown = False
     reasons: list[str] = []
 
     # 1. Tracked dirty files
@@ -313,13 +428,19 @@ def _check_one(worktree_path: str) -> int:
         reasons.append(f"dirty files: {', '.join(dirty)}")
 
     # 2. Newest Genesis-Session trailer on origin.main..HEAD + heartbeat
-    trailer_text, is_session_live = get_newest_genesis_trailer(worktree_path)
+    trailer_text, hb_state = _get_newest_genesis_trailer_detailed(worktree_path)
     if trailer_text is not None:
-        if is_session_live:
+        if hb_state == "live":
             any_live = True
             reasons.append(
                 f"Genesis-Session trailer live: {trailer_text} "
                 "(session has recent heartbeat)"
+            )
+        elif hb_state == "unknown":
+            any_unknown = True
+            reasons.append(
+                f"Genesis-Session trailer heartbeat UNKNOWN (unreadable): "
+                f"{trailer_text} (heartbeat could not be read)"
             )
         else:
             reasons.append(
@@ -329,16 +450,26 @@ def _check_one(worktree_path: str) -> int:
     else:
         reasons.append("Genesis-Session trailer: none on origin.main..HEAD")
 
-    # 3. recent_files.json liveness
-    rf_results = find_recent_files_for_worktree(worktree_path)
-    if any(is_live for _, is_live in rf_results):
-        any_live = True
-        for path_entry, is_live in rf_results:
-            if is_live:
-                reasons.append(
-                    f"recent_files.json LIVE: {path_entry} "
-                    "(session has recent heartbeat)"
-                )
+    # 3. recent_files.json liveness — report every match, stale included;
+    # the liveness state only decides the exit code.
+    for path_entry, state in _find_recent_files_detailed(worktree_path):
+        if state == "live":
+            any_live = True
+            reasons.append(
+                f"recent_files.json LIVE: {path_entry} "
+                "(session has recent heartbeat)"
+            )
+        elif state == "unknown":
+            any_unknown = True
+            reasons.append(
+                f"recent_files.json heartbeat UNKNOWN (unreadable): "
+                f"{path_entry} (heartbeat could not be read)"
+            )
+        else:
+            reasons.append(
+                f"recent_files.json stale: {path_entry} "
+                "(session has no recent heartbeat)"
+            )
 
     # 4. Worktree lock + claim pid liveness
     lock_reason, claim_pid, is_claim_live = read_worktree_lock(worktree_path)
@@ -352,7 +483,7 @@ def _check_one(worktree_path: str) -> int:
             else:
                 reasons.append(
                     f"Claim lock: {lock_reason} "
-                    "(pid {claim_pid} not alive)"
+                    f"(pid {claim_pid} not alive)"
                 )
         else:
             reasons.append(
@@ -361,10 +492,16 @@ def _check_one(worktree_path: str) -> int:
     else:
         reasons.append("Lock: none")
 
-    if any_live:
-        print(f"\nWorktree: {worktree_path}", file=sys.stderr)
-        for r in reasons:
-            print(f"  {r}", file=sys.stderr)
+    print(f"Worktree: {worktree_path}", file=sys.stderr)
+    for r in reasons:
+        print(f"  {r}", file=sys.stderr)
+
+    if any_live or any_unknown:
+        if any_unknown and not any_live:
+            print(
+                "Worktree: heartbeat unreadable (unknown) -- write clearance withheld",
+                file=sys.stderr,
+            )
         return 1
 
     print(f"Worktree: {worktree_path} -- all signals indicate dead (safe to write)", file=sys.stderr)
