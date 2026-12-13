@@ -65,7 +65,7 @@ async def install(db):
         ("delete", "DELETE", old),
     ):
         _tag = "agent_api"
-        _inner = f"id IN ({ids}) AND source_tag={_tag}"
+        _inner = f"id IN ({ids}) AND source_tag='{_tag}'"
         await db.execute(
             f"CREATE TRIGGER IF NOT EXISTS peer_status_approval_{suffix} AFTER {event} ON approval_requests "
             f"BEGIN {_refresh(_inner)} END"
