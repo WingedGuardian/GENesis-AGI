@@ -1877,6 +1877,21 @@ for svc in genesis-bridge; do
     fi
 done
 
+# Determine the restart shape so the post-deploy check can emit shape-specific
+# tokens rather than a generic "no pid" for deployments where genesis-server is
+# not the unit that came up (bare-process, bridge-only, etc.).
+if [[ " ${WERE_RUNNING[*]} " == *" genesis-server "* ]]; then
+    if systemctl --user is-active --quiet genesis-server.service 2>/dev/null; then
+        RESTART_SHAPE="systemd"
+    else
+        RESTART_SHAPE="bare-process"
+    fi
+elif [[ " ${WERE_RUNNING[*]} " == *" genesis-bridge "* ]]; then
+    RESTART_SHAPE="bridge-only"
+else
+    RESTART_SHAPE="none"
+fi
+
 # Now stop them. From here a SIG* runs _on_signal_prestop, which restarts
 # WERE_RUNNING (populated above) — so an interrupt mid-stop restores the server.
 #
@@ -3267,7 +3282,7 @@ if [[ ${#WERE_RUNNING[@]} -gt 0 ]]; then
         # startup (MANIFEST_DELTA_PY): the verifier must be the version this run
         # started with, never one the merge replaced under it.
         if ! DEGRADED=$(SERVER_PID="$SERVER_PID" SERVER_PID_BEFORE="$SERVER_PID_BEFORE" \
-                        MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
+                        RESTART_SHAPE="$RESTART_SHAPE" MANIFEST_BEFORE="$MANIFEST_BEFORE" python3 -c "$MANIFEST_DELTA_PY"
 ); then
             # The interpreter itself failed (absent python3, OOM). Unknown, not clean.
             DEGRADED="check:manifest-interpreter-failed"

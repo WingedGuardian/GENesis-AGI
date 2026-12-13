@@ -45,6 +45,15 @@ def payload(doc):
     return m if isinstance(m, dict) and m else None
 
 
+restart_shape = os.environ.get("RESTART_SHAPE", "").strip()
+
+if restart_shape == "bare-process":
+    print("check:bare-process-server")
+    sys.exit(0)
+elif restart_shape == "bridge-only":
+    print("check:bridge-only")
+    sys.exit(0)
+
 try:
     pid_want = (os.environ.get("SERVER_PID") or "").strip()
     if not pid_want or pid_want == "0":
