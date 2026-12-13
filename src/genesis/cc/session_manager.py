@@ -430,8 +430,14 @@ class SessionManager:
 
         The task reference is kept on the manager (``self._pending_bookmark_task``)
         so the task is not garbage-collected mid-flight; tracked_task adds a
-        done callback that logs any failure the task itself raises.
+        done callback that logs any failure the task itself raises. While a
+        task is still in flight a second schedule is a no-op: overwriting the
+        reference would drop the strong reference to the running task (the
+        pending file has already been consumed by it, so nothing is lost; a
+        bookmark written meanwhile is picked up on the next creation).
         """
+        if self._pending_bookmark_task is not None and not self._pending_bookmark_task.done():
+            return
         self._pending_bookmark_task = tracked_task(
             self.process_pending_bookmark(),
             name="genesis-pending-bookmark",

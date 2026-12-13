@@ -422,3 +422,27 @@ async def test_get_or_create_foreground_processes_pending_bookmark_in_background
     assert not pending.exists()
     assert created
     assert created[0][0] == "sess-prev"
+
+
+async def test_schedule_pending_bookmark_keeps_in_flight_task(db, manager, monkeypatch):
+    """A second schedule while the bookmark task is still running must not
+    overwrite ``_pending_bookmark_task`` (dropping the strong reference to
+    the in-flight task) nor start a duplicate task."""
+    release = asyncio.Event()
+    calls = 0
+
+    async def blocked():
+        nonlocal calls
+        calls += 1
+        await release.wait()
+
+    monkeypatch.setattr(manager, "process_pending_bookmark", blocked)
+
+    manager._schedule_pending_bookmark()
+    first = manager._pending_bookmark_task
+    assert first is not None
+    manager._schedule_pending_bookmark()
+    assert manager._pending_bookmark_task is first
+    release.set()
+    await first
+    assert calls == 1
