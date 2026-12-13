@@ -56,7 +56,8 @@ def _snapshot_tmp_dir() -> dict:
     if not _TMP_DIR.exists():
         return snapshot
     try:
-        for entry in sorted(_TMP_DIR.iterdir()):
+        entries = sorted(_TMP_DIR.iterdir())
+        for entry in entries[:20000]:
             if entry.is_dir() or entry.is_file():
                 try:
                     snapshot[entry.name] = (entry_size(entry), entry.stat().st_mtime)
@@ -70,16 +71,6 @@ def _snapshot_tmp_dir() -> dict:
 def _serialize_snapshot(snapshot: dict[str, tuple[int, float]]) -> dict:
     """Convert (size, mtime) tuples to a JSON-serializable dict."""
     return {name: {"size": size, "mtime": mtime} for name, (size, mtime) in snapshot.items()}
-
-
-def _deserialize_snapshot(data: dict) -> dict[str, tuple[int, float]]:
-    """Convert JSON-serializable dict back to (size, mtime) tuples."""
-    result: dict[str, tuple[int, float]] = {}
-    for name, info in data.items():
-        size = info.get("size", 0)
-        mtime = info.get("mtime", 0.0)
-        result[name] = (size, mtime)
-    return result
 
 
 def _pending_receipts() -> list[Path]:

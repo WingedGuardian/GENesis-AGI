@@ -205,9 +205,7 @@ def main() -> None:
             ended_at=now,
         )
 
-    # 4. If session ran in a worktree, backup transcript to main project dir.
-    if transcript_path:
-        _backup_worktree_transcript(transcript_path)
+    
 
     # 5. Trigger async essential knowledge regeneration (fire-and-forget).
     # Spawns a background subprocess since LLM/DB work exceeds 1500ms budget.
