@@ -451,6 +451,205 @@ class TestUserEgoContextBuilder:
         assert "No escalations from Genesis ego" in result
 
     @pytest.mark.asyncio
+    async def test_escalations_infra_filtered_still_recorded_as_read(
+        self, db, mock_health_data, capabilities,
+    ):
+        """A filtered escalation still gets a read-receipt.
+
+        It was selected (and so held a LIMIT slot), but never receipted, so
+        retrieved_count stayed 0 and it sorted unread-first forever. The
+        receipt records that the row was read this cycle even though its
+        text is hidden from the user ego.
+        """
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, "
+            " retrieved_count, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+            (
+                "esc_infra_rr", "genesis_ego", "escalation_to_user_ego", "infrastructure",
+                "Heartbeat stale for the awareness loop", "high", 0, 0,
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        await builder.build()
+        cur = await db.execute(
+            "SELECT retrieved_count FROM observations WHERE id = 'esc_infra_rr'"
+        )
+        assert (await cur.fetchone())[0] == 1
+
+    @pytest.mark.asyncio
+    async def test_escalations_mark_older_same_source_as_possibly_superseded(
+        self, db, mock_health_data, capabilities,
+    ):
+        """An older escalation listed above a newer same-source one is flagged.
+
+        The older row is 'high' and the newer one 'medium', so priority order
+        puts the older claim first. Without a marker the reader cannot tell a
+        newer correction exists.
+        """
+        now = datetime.now(UTC)
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_old", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Root cause demonstrated: the outreach scheduler is dead", "high", 0,
+                (now - timedelta(hours=40)).isoformat(),
+            ),
+        )
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_new", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Correction: cause is not demonstrated, only a hypothesis", "medium", 0,
+                (now - timedelta(hours=1)).isoformat(),
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        result = await builder.build()
+
+        assert "Root cause demonstrated" in result
+        assert "Correction: cause is not demonstrated" in result
+        # Ages are hour-granular so the 40h/1h gap is visible.
+        assert "[40h ago]" in result
+        assert "[1h ago]" in result
+        old_line = next(line for line in result.splitlines() if "Root cause demonstrated" in line)
+        new_line = next(line for line in result.splitlines() if "Correction: cause" in line)
+        assert "possibly superseded" in old_line
+        assert "possibly superseded" not in new_line
+
+    @pytest.mark.asyncio
+    async def test_escalations_newer_correction_retained_past_display_limit(
+        self, db, mock_health_data, capabilities,
+    ):
+        """A newer medium correction is retained past the LIMIT 10 selection.
+
+        Ten high-priority rows fill the primary display selection, with the
+        older same-source claim as the tenth. The newer medium correction
+        sorts eleventh, so judging supersession only among the primary ten
+        would show the older claim unflagged and hide the correction.
+        """
+        now = datetime.now(UTC)
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_limit_old", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Older claim at the display limit boundary", "high", 0,
+                (now - timedelta(hours=40)).isoformat(),
+            ),
+        )
+        for i in range(9):
+            await db.execute(
+                "INSERT INTO observations "
+                "(id, source, type, category, content, priority, resolved, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"esc_limit_high_{i}", f"other_{i}",
+                    "escalation_to_user_ego", "outreach",
+                    f"Unrelated high escalation {i}", "high", 0,
+                    (now - timedelta(hours=30 - i)).isoformat(),
+                ),
+            )
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_limit_new", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Correction at the limit boundary: the older claim is withdrawn",
+                "medium", 0,
+                (now - timedelta(hours=1)).isoformat(),
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        result = await builder.build()
+
+        assert "**11 escalations**" in result
+        assert "Older claim at the display limit boundary" in result
+        assert "Correction at the limit boundary" in result
+        old_line = next(
+            line for line in result.splitlines()
+            if "Older claim at the display limit" in line
+        )
+        new_line = next(
+            line for line in result.splitlines()
+            if "Correction at the limit boundary" in line
+        )
+        assert "possibly superseded" in old_line
+        assert "possibly superseded" not in new_line
+        # The retained peer was displayed, so it records a read-receipt too.
+        cur = await db.execute(
+            "SELECT retrieved_count FROM observations WHERE id = 'esc_limit_new'"
+        )
+        assert (await cur.fetchone())[0] == 1
+
+    @pytest.mark.asyncio
+    async def test_escalations_no_supersession_mark_across_sources(
+        self, db, mock_health_data, capabilities,
+    ):
+        """A newer escalation from a DIFFERENT source does not mark an older one."""
+        now = datetime.now(UTC)
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_a", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "Outreach queue is backing up", "high", 0,
+                (now - timedelta(hours=30)).isoformat(),
+            ),
+        )
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "esc_b", "sentinel", "escalation_to_user_ego", "security",
+                "Unrelated security review pending", "medium", 0,
+                (now - timedelta(hours=1)).isoformat(),
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        result = await builder.build()
+        assert "Outreach queue is backing up" in result
+        assert "possibly superseded" not in result
+
+    @pytest.mark.asyncio
+    async def test_escalations_single_source_no_mark(
+        self, db, mock_health_data, capabilities,
+    ):
+        """A lone escalation from a source is never marked."""
+        await db.execute(
+            "INSERT INTO observations "
+            "(id, source, type, category, content, priority, resolved, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+            (
+                "esc_lone", "genesis_ego", "escalation_to_user_ego", "outreach",
+                "One open outreach issue", "high", 0,
+            ),
+        )
+        builder = UserEgoContextBuilder(
+            db=db, health_data=mock_health_data, capabilities=capabilities,
+        )
+        result = await builder.build()
+        assert "One open outreach issue" in result
+        assert "possibly superseded" not in result
+
+    @pytest.mark.asyncio
     async def test_escalations_empty(self, db, mock_health_data, capabilities):
         builder = UserEgoContextBuilder(
             db=db, health_data=mock_health_data, capabilities=capabilities,
