@@ -12,10 +12,24 @@ from genesis.mcp.health.web_tools import (
 )
 from genesis.web.types import FetchResult
 
-# A 200-status challenge page longer than 500 characters.
-LONG_CHALLENGE = "Just a moment... " + "x" * 600
+# A 200-status challenge page longer than 500 characters. "Just a moment"
+# carries a second signal (checking your browser / cf-ray), as a real
+# interstitial does; a long page merely quoting the phrase has none (below).
+LONG_CHALLENGE = (
+    "Just a moment... Checking your browser before you access this site. "
+    "Cloudflare Ray ID: 12345. " + "x" * 600
+)
 # A legitimate long page that merely mentions "captcha".
 LONG_CAPTCHA_PAGE = "This page discusses a captcha in passing. " + "y" * 600
+# A legitimate long page that merely quotes an interstitial phrase.
+LONG_QUOTED_JUST_A_MOMENT = (
+    "This essay quotes the interstitial title 'Just a moment...' and "
+    "explains at length why automated readers meet it. " + "y" * 600
+)
+LONG_QUOTED_ATTENTION_REQUIRED = (
+    "Attention required! cried the error page this long essay keeps "
+    "quoting while it explains bot walls to its readers. " + "y" * 600
+)
 
 
 class TestIsChallengeResponse:
@@ -24,6 +38,31 @@ class TestIsChallengeResponse:
 
     def test_long_200_body_mentioning_weak_word_is_not_challenge(self):
         assert _is_challenge_response(LONG_CAPTCHA_PAGE, 200) is False
+
+    def test_long_200_body_merely_quoting_just_a_moment_is_not_challenge(self):
+        assert _is_challenge_response(LONG_QUOTED_JUST_A_MOMENT, 200) is False
+
+    def test_long_200_body_merely_quoting_attention_required_is_not_challenge(self):
+        assert _is_challenge_response(LONG_QUOTED_ATTENTION_REQUIRED, 200) is False
+
+    def test_short_just_a_moment_is_challenge(self):
+        assert _is_challenge_response("Just a moment...", 200) is True
+
+    def test_long_200_body_with_attention_and_second_signal_is_challenge(self):
+        body = "Attention required. Checking your browser. Ray ID: 9. " + "x" * 600
+        assert _is_challenge_response(body, 200) is True
+
+    def test_long_raw_html_just_a_moment_is_challenge(self):
+        body = (
+            "<html><head><title>Just a moment</title></head><body>"
+            + "<div><span>x</span></div>" * 80
+            + "</body></html>"
+        )
+        assert len(body) > 500
+        assert _is_challenge_response(body, 200) is True
+
+    def test_long_cf_chl_alone_is_challenge(self):
+        assert _is_challenge_response("cf-chl token " + "x" * 600, 200) is True
 
     def test_short_body_with_weak_marker_is_challenge(self):
         assert _is_challenge_response("please solve the captcha", 200) is True
@@ -52,6 +91,7 @@ class TestLongChallengePage:
     async def test_200_challenge_over_500_chars_escalates(self):
         """A TinyFish block result (200 status, long challenge text) must not
         short-circuit the auto chain; the WebFetcher result is returned."""
+        # Mirrors the real TinyFish adapter: a block carries soft_block.
         block_result = {
             "url": "https://example.com",
             "title": "",
@@ -62,6 +102,7 @@ class TestLongChallengePage:
             "total_chars": len(LONG_CHALLENGE),
             "error": None,
             "latency_ms": 1.0,
+            "soft_block": True,
         }
         with (
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
@@ -86,6 +127,7 @@ class TestLongChallengePage:
             "total_chars": len(LONG_CHALLENGE),
             "error": None,
             "latency_ms": 1.0,
+            "soft_block": True,
         }
         with (
             patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf,
@@ -119,6 +161,26 @@ class TestLongChallengePage:
             result = await _impl_web_fetch("https://example.com", "auto", 50000)
         assert result["backend_used"] == "tinyfish"
         assert result["content"] == LONG_CAPTCHA_PAGE
+        assert result.get("soft_block") is None
+
+    @pytest.mark.asyncio
+    async def test_long_page_quoting_just_a_moment_does_not_escalate(self):
+        plain_result = {
+            "url": "https://example.com",
+            "title": "",
+            "content": LONG_QUOTED_JUST_A_MOMENT,
+            "backend_used": "tinyfish",
+            "status_code": 200,
+            "truncated": False,
+            "total_chars": len(LONG_QUOTED_JUST_A_MOMENT),
+            "error": None,
+            "latency_ms": 1.0,
+        }
+        with patch("genesis.mcp.health.web_tools._try_tinyfish_fetch") as tf:
+            tf.return_value = plain_result
+            result = await _impl_web_fetch("https://example.com", "auto", 50000)
+        assert result["backend_used"] == "tinyfish"
+        assert result["content"] == LONG_QUOTED_JUST_A_MOMENT
         assert result.get("soft_block") is None
 
 

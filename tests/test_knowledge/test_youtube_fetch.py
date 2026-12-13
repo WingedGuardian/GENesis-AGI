@@ -492,7 +492,7 @@ def _no_page_chain(monkeypatch):
     fallback chain, so the page fetcher must not be called at all."""
     from genesis.mcp.health import web_tools
 
-    async def never(url, backend="auto", max_chars=50000):
+    async def never(url, backend="auto", max_chars=50000, offset=0):
         raise AssertionError("a batch must not start a per-URL fallback chain")
 
     monkeypatch.setattr(web_tools, "_impl_web_fetch", never)

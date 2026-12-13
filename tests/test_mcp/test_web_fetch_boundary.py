@@ -25,7 +25,7 @@ def single(monkeypatch):
         async def impl(url, backend="auto", max_chars=50000, offset=0):
             return dict(result, url=url)
 
-        async def no_video(url, max_chars):
+        async def no_video(url, max_chars, offset=0):
             return None, None
 
         monkeypatch.setattr(web_tools, "_impl_web_fetch", impl)

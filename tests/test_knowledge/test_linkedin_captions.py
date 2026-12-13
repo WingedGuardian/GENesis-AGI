@@ -135,7 +135,7 @@ def page(monkeypatch):
             "backend_used": "tinyfish",
         }
 
-    async def no_video(url, max_chars):
+    async def no_video(url, max_chars, offset=0):
         return None, None
 
     monkeypatch.setattr(web_tools, "_impl_web_fetch", impl)
@@ -281,7 +281,7 @@ async def test_a_batch_with_a_youtube_video_and_a_post_keeps_each_result_on_its_
     """Class audit: the two overlays share one gather; results must not cross."""
     from genesis.mcp.health import youtube_route
 
-    async def video(url, max_chars):
+    async def video(url, max_chars, offset=0):
         return {"url": url, "content": "yt transcript", "backend_used": "yt-dlp"}, None
 
     monkeypatch.setattr(youtube_route, "fetch_youtube", video)
