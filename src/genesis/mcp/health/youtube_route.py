@@ -91,7 +91,7 @@ def _result(url: str, result, max_chars: int, start: float, offset: int = 0, **e
     length; ``truncated`` says whether more text exists past the window.
     """
     content = _format(result)
-    body = strip_boundary_markers(content[offset:offset + max_chars]) if offset >= 0 else strip_boundary_markers(content[:max_chars])
+    strip_boundary_markers(content[offset:offset + max_chars]) if offset >= 0 else strip_boundary_markers(content[:max_chars])
     truncated = len(content) > offset + max_chars if offset >= 0 else len(content) > max_chars
     windowed = content[offset:offset + max_chars] if offset >= 0 else content[:max_chars]
     return {
