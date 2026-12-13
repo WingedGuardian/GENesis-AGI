@@ -124,6 +124,10 @@ def test_four_shards_partition_the_tree_exactly(toy, workers):
         assert man["own_items"] == len(ran)
         assert man["own_files"] == sorted({r.split("::")[0] + ".py" for r in ran})
         assert man["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
+        # Every id before selection, once per shard, matching the workers' digest.
+        before = json.loads((manifests / "collected-ids.json").read_text())
+        assert before == sorted(f"{f}::{t}" for f, tests in FILES.items() for t in tests)
+        assert man["collected_sha256"] == _shard_select.collected_sha256(before)
     assert sorted(seen) == sorted(f"{f[:-3]}::{t}" for f, tests in FILES.items() for t in tests)
     assert len(seen) == len(set(seen)) == 13
 

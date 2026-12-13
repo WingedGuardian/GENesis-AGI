@@ -25,13 +25,16 @@ no durations (no report, or the API failing) every file goes to its
 ``hash_shard`` with a warning. Every shard of the run, re-runs included, plans
 from this one file: its sha256 travels in the planner's outputs.
 
-``gather`` (job `test`). Binds each shard to the artifact of its LATEST attempt,
-``test-shard-<n>-<run_attempt>`` (one jobs call), so a leftover from an earlier
-attempt is never read, and derives ``tests_outcome`` for ``skip-floor``.
+``gather`` (job `test`). Binds each shard to the result of its LATEST job: the
+newest ``test-shard-<n>-<k>`` uploaded after that job started (``_pick``; a
+jobs call and an artifacts call), so a leftover from an earlier attempt is
+never read, and derives ``tests_outcome`` for ``skip-floor``.
 ``merge`` joins the shards' junit reports and retry ledgers into the
 ``junit-test-report`` and ``rerun-ledger-<attempt>`` every reader already knows.
-``check`` refuses unless the plan's file partition held and each shard's ledger
-accounts for exactly its own collected tests. ``judge`` turns the job red, naming
+``check`` refuses unless the plan's file partition held, each shard's ledger
+accounts for exactly its own collected tests, and every node id any shard
+collected before selection reached an outcome in the shard owning its file.
+``judge`` turns the job red, naming
 every unmet condition. ``outcome`` (each shard) packs a shard's results; ``census``
 prints the shards' live-writes census outcomes, report only.
 
@@ -251,46 +254,87 @@ def _age_days(job: dict) -> float | None:
         return None
 
 
-def _fetch(repo: str, run_id: int, name: str, dest: Path, gh) -> bool:
-    """download-artifact missed ``name``: try the REST API (an earlier attempt's
-    artifact may not be listed to it). False when the run holds none."""
-    what = f"artifact {name}"
-    arts = _whole_page(
-        _read(gh, f"repos/{repo}/actions/runs/{run_id}/artifacts?name={name}&per_page=100", what),
-        "artifacts",
-        what,
+def _stamp(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _listing(gh, path: str, key: str, what: str, sleep) -> list[dict]:
+    """A whole-page API list. The required check's verdict rests on these reads,
+    so a transient failure is retried like a report download (_zip) before it
+    turns `test` red."""
+    for attempt in range(3):
+        try:
+            return _whole_page(_read(gh, path, what), key, what)
+        except _Unreadable as exc:
+            if attempt == 2:
+                raise _Unreadable(f"{exc} (3 attempts)") from None
+            sleep(5 * 2**attempt)
+    raise AssertionError("unreachable")
+
+
+def _pick(n: int, job: dict, artifacts: dict[str, dict]) -> tuple[str | None, str | None]:
+    """(artifact name, None) for the result of shard ``n``'s latest job, else
+    (None, why).
+
+    The job's ``run_attempt`` does not name the attempt that uploaded its
+    results: MEASURED on a PR run after re-running one shard alone, the jobs API
+    listed the shards that did not re-run under the new attempt (run_attempt 2,
+    their ORIGINAL started_at) while their artifacts stayed ``test-shard-<n>-1``.
+    So the pick is the newest ``test-shard-<n>-<k>`` (k at most the job's
+    attempt) uploaded at or after the job started. A re-run job that uploaded
+    nothing has a new start time, so an older attempt's artifact never stands in
+    for it."""
+    attempt, started = job.get("run_attempt"), _stamp(job.get("started_at"))
+    if not isinstance(attempt, int) or started is None:
+        return None, f"shard {n}'s latest job carries no attempt or start time"
+    names = [f"test-shard-{n}-{k}" for k in range(attempt, 0, -1)]
+    for name in names:
+        art = artifacts.get(name)
+        made = _stamp((art or {}).get("created_at"))
+        if art and not art.get("expired") and made is not None and made >= started:
+            return name, None
+    if any(not (artifacts.get(name) or {"expired": True}).get("expired") for name in names):
+        return None, (
+            f"shard {n}'s artifacts were all uploaded before its latest job started, so none is "
+            "that job's result. Re-run the shard."
+        )
+    age = _age_days(job)
+    old = (
+        f" The shard ran {age:.0f} days ago and artifacts expire after {REPORT_RETENTION_DAYS};"
+        if age is not None and age > REPORT_RETENTION_DAYS
+        else ""
     )
-    live = [a for a in arts if a.get("name") == name and not a.get("expired")]
-    if not live:
-        return False
-    raw = _zip(
-        gh, f"repos/{repo}/actions/artifacts/{max(live, key=lambda a: a.get('id', 0))['id']}/zip"
+    return (
+        None,
+        f"no test-shard-{n}-<attempt> artifact for shard {n}'s latest job.{old} Re-run all jobs.",
     )
-    with zipfile.ZipFile(BytesIO(raw)) as z:
-        z.extractall(dest)
-    return True
 
 
 def gather(repo: str, run_id: int, count: int, shards: Path, gh, sleep=time.sleep) -> dict:
     sel: dict = {"shards": {}}
-    what = f"the latest jobs of run {run_id}"
-    # The required check's verdict rests on this one read, so a transient API
-    # failure is retried like a report download (_zip) before it turns `test` red.
-    for attempt in range(3):
-        try:
-            jobs = _whole_page(
-                _read(
-                    gh, f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", what
-                ),
-                "jobs",
-                what,
-            )
-            sel.pop("api", None)
-            break
-        except _Unreadable as exc:
-            jobs, sel["api"] = None, f"{exc} (3 attempts)"
-            if attempt < 2:
-                sleep(5 * 2**attempt)
+    try:
+        jobs = _listing(
+            gh,
+            f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+            "jobs",
+            f"the latest jobs of run {run_id}",
+            sleep,
+        )
+        listed = _listing(
+            gh,
+            f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+            "artifacts",
+            f"the artifacts of run {run_id}",
+            sleep,
+        )
+        artifacts: dict[str, dict] = {}
+        for a in sorted(listed, key=lambda a: a.get("id", 0)):
+            artifacts[str(a.get("name"))] = a  # one name per run; the newest id wins
+    except _Unreadable as exc:
+        jobs, sel["api"] = None, str(exc)
     for n in range(1, count + 1):
         entry: dict = {"why": []}
         sel["shards"][str(n)] = entry
@@ -302,35 +346,33 @@ def gather(repo: str, run_id: int, count: int, shards: Path, gh, sleep=time.slee
             entry["why"].append(f"{len(named)} latest jobs are named 'test-shard ({n})', not 1")
             continue
         job = named[0]
-        name = f"test-shard-{n}-{job.get('run_attempt')}"
-        entry.update(
-            artifact=name, attempt=job.get("run_attempt"), conclusion=job.get("conclusion")
-        )
+        entry.update(attempt=job.get("run_attempt"), conclusion=job.get("conclusion"))
+        name, why = _pick(n, job, artifacts)
+        if name is None:
+            entry["why"].append(why)
+            continue
+        entry["artifact"] = name
         d = shards / name
         try:
-            found = d.is_dir() or _fetch(repo, run_id, name, d, gh)
+            if not d.is_dir():  # download-artifact may not list an earlier attempt's
+                raw = _zip(gh, f"repos/{repo}/actions/artifacts/{artifacts[name]['id']}/zip", sleep)
+                with zipfile.ZipFile(BytesIO(raw)) as z:
+                    z.extractall(d)
         except (_Unreadable, zipfile.BadZipFile, OSError) as exc:
             entry["why"].append(f"{name}: {exc}")
-            continue
-        if not found:
-            age = _age_days(job)
-            old = (
-                f" The shard ran {age:.0f} days ago and artifacts expire after {REPORT_RETENTION_DAYS};"
-                if age is not None and age > REPORT_RETENTION_DAYS
-                else ""
-            )
-            entry["why"].append(
-                f"no {name} artifact (shard {n}'s latest attempt).{old} Re-run all jobs."
-            )
             continue
         entry["dir"] = str(d)
         try:
             out = json.loads((d / "shard-outcome.json").read_text())
+            if [str(out.get("shard")), str(out.get("attempt"))] != name.split("-")[2:]:
+                raise ValueError(
+                    f"it records shard {out.get('shard')}, attempt {out.get('attempt')}"
+                )
             entry.update(
                 tests=out.get("tests_outcome"), census=out.get("census"), image=out.get("image")
             )
-        except (OSError, ValueError, AttributeError):
-            entry["why"].append(f"{name} has no readable shard-outcome.json")
+        except (OSError, ValueError, AttributeError) as exc:
+            entry["why"].append(f"{name} has no usable shard-outcome.json: {exc}")
         entry["junit"] = (d / "junit.xml").is_file()
         entry["ledger"] = (d / "rerun-ledger.json").is_file()
     every = list(sel["shards"].values())
@@ -356,30 +398,47 @@ def _key(case: ET.Element) -> tuple:
     )
 
 
-def merge_junit(reports: list[bytes]) -> tuple[ET.Element, list[str]]:
-    """One ``<testsuites>`` holding every shard's suites. Each shard reports the
-    collection-phase cases (empty classname) of EVERY file it collected, so a
-    copy identical in classname, name and children is kept once; where shards
-    disagree, a skip never hides another shard's error or failure."""
+def merge_junit(
+    reports: list[tuple[int, bytes]], owner_of=lambda name: None
+) -> tuple[ET.Element, list[str]]:
+    """One ``<testsuites>`` holding every shard's ``(shard, report)`` suites.
+
+    Each shard reports the collection-phase cases (empty classname) of EVERY
+    file it collected, so a copy identical in classname, name and children is
+    kept once. A collection error or failure is kept from ANY shard. A collection
+    skip is kept only from the shard that owns the module (``owner_of`` its
+    dotted name; None keeps it from any shard), and never beside an error: a
+    shard whose environment skips a module another shard ran must not put a skip
+    for it in the report skip-floor reads."""
     root = ET.Element("testsuites", {"name": "pytest tests"})
-    groups: dict[str, list[tuple[ET.Element, ET.Element]]] = {}
-    for raw in reports:
+    groups: dict[str, list[tuple[int, ET.Element, ET.Element]]] = {}
+    for shard, raw in reports:
         doc = ET.fromstring(raw)  # noqa: S314 - this repo's own CI report
         for suite in [doc] if doc.tag == "testsuite" else doc.findall("testsuite"):
             root.append(suite)
             for case in suite.findall("testcase"):
                 if not case.get("classname"):
-                    groups.setdefault(case.get("name") or "", []).append((suite, case))
+                    groups.setdefault(case.get("name") or "", []).append((shard, suite, case))
     notes = []
     counts = {"failure": "failures", "error": "errors", "skipped": "skipped"}
     for name, members in groups.items():
-        if len({_key(c) for _, c in members}) > 1:
+        if len({_key(c) for _, _, c in members}) > 1:
             notes.append(f"shards disagree on collecting {name!r}; the non-skip outcome is kept")
-        has_loud = any(c.find("skipped") is None for _, c in members)
+        has_loud = any(c.find("skipped") is None for _, _, c in members)
+        owner = owner_of(name)
+        # Every shard collects every file, so the owner's own module skip arrives
+        # from all four; only a skip the owner did not also report is news.
+        owners = {_key(c) for s, _, c in members if s == owner}
         kept: set = set()
-        for suite, case in members:
+        for shard, suite, case in members:
             k = _key(case)
-            if k in kept or (has_loud and case.find("skipped") is not None):
+            skip = case.find("skipped") is not None
+            foreign = skip and owner is not None and shard != owner
+            if foreign and k not in owners:
+                notes.append(
+                    f"shard {shard} skipped collecting {name!r}, which shard {owner} owns; not kept"
+                )
+            if k in kept or (has_loud and skip) or foreign:
                 suite.remove(case)
                 for attr in ["tests", *(a for t, a in counts.items() if case.find(t) is not None)]:
                     if suite.get(attr) is not None:
@@ -402,16 +461,34 @@ def merge_ledgers(ledgers: list[dict]) -> dict:
     }
 
 
-def _shard_dirs(selection: Path) -> list[Path]:
+def _shard_dirs(selection: Path) -> dict[int, Path]:
     sel = json.loads(selection.read_text())
-    return [Path(e["dir"]) for _, e in sorted(sel["shards"].items(), key=lambda kv: int(kv[0]))]
+    return {
+        int(n): Path(e["dir"]) for n, e in sorted(sel["shards"].items(), key=lambda kv: int(kv[0]))
+    }
+
+
+def _owner_of(plan: dict, root: Path):
+    """The shard owning a collection case's dotted module, or None if no file fits."""
+
+    def owner(dotted: str) -> int | None:
+        path = resolve_file(dotted, root)
+        return shard_of(plan, path) if path else None
+
+    return owner
 
 
 def cmd_merge(args) -> int:
     try:
         dirs = _shard_dirs(Path(args.selection))
-        root, notes = merge_junit([(d / "junit.xml").read_bytes() for d in dirs])
-        ledger = merge_ledgers([json.loads((d / "rerun-ledger.json").read_text()) for d in dirs])
+        plan = json.loads(Path(args.plan).read_bytes())
+        root, notes = merge_junit(
+            [(n, (d / "junit.xml").read_bytes()) for n, d in dirs.items()],
+            _owner_of(plan, Path(args.root)),
+        )
+        ledger = merge_ledgers(
+            [json.loads((d / "rerun-ledger.json").read_text()) for d in dirs.values()]
+        )
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
         print(f"::error::{TAG}: cannot merge the shard results: {type(exc).__name__}: {exc}")
         return REFUSED
@@ -429,17 +506,37 @@ def cmd_merge(args) -> int:
 # ── check ───────────────────────────────────────────────────────────────────
 
 
-_AGREE = ("shard", "count", "plan_sha256", "own_files", "own_items", "full_collected")
+_AGREE = (
+    "shard",
+    "count",
+    "plan_sha256",
+    "own_files",
+    "own_items",
+    "full_collected",
+    "collected_sha256",
+)
+#: Each shard's node ids before selection (tests/_shard_select.py).
+COLLECTED = "collected-ids.json"
+
+
+def collected_sha256(ids: list[str]) -> str:
+    """Must equal ``tests/_shard_select.py``'s copy (a test pins the two)."""
+    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
 
 
 def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], list[str]]:
     """(refusals, diagnostics). The partition is the plan's: each shard ran only
     files the plan gives it, and its ledger accounts for exactly the tests it
     collected from them. Shards may collect different totals (an optional
-    dependency or another runner image), so that is a diagnostic, not a refusal."""
+    dependency or another runner image), so that is a diagnostic, not a refusal,
+    but every node id ANY shard collected before selection must reach an outcome
+    in the shard that owns its file: a shard whose environment collects nothing
+    from a file another shard collects and deselects ran none of its tests."""
     bad, diag = [], []
     owner: dict[str, int] = {}
     seen: dict[str, int] = {}
+    finals: dict[int, set[str]] = {}
+    union: dict[str, list[int]] = {}
     rows = []
     for n, d in sorted(dirs.items()):
         mans = sorted(d.glob("manifest-*.json"))
@@ -488,6 +585,16 @@ def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], 
                 bad.append(f"shard {n}: {i} is not in a file the shard owns")
         if ledger.get("missing") != 0:  # (g)
             bad.append(f"shard {n}: {ledger.get('missing')} collected tests reached no outcome")
+        finals[n] = set(final)
+        try:
+            ids = json.loads((d / COLLECTED).read_text())
+            if not isinstance(ids, list) or collected_sha256(ids) != first.get("collected_sha256"):
+                raise ValueError("it does not match the shard's manifests")
+        except (OSError, ValueError) as exc:
+            bad.append(f"shard {n}: no usable {COLLECTED} ({exc})")
+            ids = []
+        for i in ids:
+            union.setdefault(i, []).append(n)
         secs = [
             m["collect_seconds"]
             for m in loaded
@@ -502,6 +609,17 @@ def check(plan: dict, plan_sha: str, dirs: dict[int, Path]) -> tuple[list[str], 
                 max(secs) if secs else "-",
             )
         )
+    # (h): the union of every shard's pre-selection collection, each id run by its owner.
+    unrun = 0
+    for i, by in sorted(union.items()):
+        home = shard_of(plan, i.split("::", 1)[0])
+        if home in finals and i not in finals[home]:
+            unrun += 1
+            bad.append(
+                f"{i}: collected by shard(s) {', '.join(map(str, by))} but reached no outcome in shard {home}, which owns its file"
+            )
+    if unrun:
+        bad.append(f"{unrun} collected test(s) ran in no shard")
     # (b): printed side by side; a disagreement is flagged, never refused.
     # The last column is measurement only: the slowest worker's collection, a
     # cost every shard pays in full because it selects after collecting.
@@ -672,6 +790,8 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--selection", required=True)
     m.add_argument("--junit-out", required=True)
     m.add_argument("--ledger-out", required=True)
+    m.add_argument("--plan", required=True)
+    m.add_argument("--root", default=".")
     c = sub.add_parser("check")
     c.add_argument("--plan", required=True)
     c.add_argument("--plan-sha256", required=True)

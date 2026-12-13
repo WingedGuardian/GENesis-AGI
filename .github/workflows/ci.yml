@@ -1000,8 +1000,9 @@ jobs:
       # The junit report holds every traceback in full, which the truncated log
       # does not. !cancelled(), not always(): a re-push cancellation must not
       # archive a half-written report as though it described a finished run.
-      # The attempt is in the name, so the `test` job reads each shard's latest
-      # attempt and never a leftover. The names junit-test-report and
+      # The attempt is in the name, so the `test` job reads the newest result
+      # each shard's latest job uploaded, never an older leftover (shard_plan.py
+      # _pick). The names junit-test-report and
       # rerun-ledger-<attempt> belong to the `test` job's merged results alone.
       - name: Preserve the shard results
         if: ${{ !cancelled() }}
@@ -1062,8 +1063,8 @@ jobs:
             exit 1
           fi
       # The runtime token, not the REST budget. Every attempt's shard artifacts
-      # may land here; gather picks each shard's latest by the jobs API, and
-      # fetches through the API any it does not find here.
+      # may land here; gather picks each shard's from the jobs and artifacts
+      # lists, and fetches through the API any it does not find here.
       - name: Download the shard results
         continue-on-error: true
         uses: actions/download-artifact@v7
@@ -1080,11 +1081,14 @@ jobs:
         run: >-
           python3 scripts/ci/shard_plan.py gather --repo "$REPO" --run-id "$RUN_ID" --count 4
           --dir "$RUNNER_TEMP/shards" --selection "$RUNNER_TEMP/selection.json"
+      # The plan says which shard owns each module, so a collection skip is kept
+      # only from its owner (errors from any shard).
       - name: Merge the reports
         id: merge
-        if: ${{ !cancelled() && steps.gather.outputs.mergeable == 'true' }}
+        if: ${{ !cancelled() && steps.gather.outputs.mergeable == 'true' && steps.plan.outcome == 'success' }}
         run: >-
           python3 scripts/ci/shard_plan.py merge --selection "$RUNNER_TEMP/selection.json"
+          --plan "$RUNNER_TEMP/plan/shard-plan.json"
           --junit-out "$RUNNER_TEMP/merged/junit.xml" --ledger-out "$RUNNER_TEMP/merged/rerun-ledger.json"
       # Uploaded BEFORE judging, with no continue-on-error, so a green `test`
       # guarantees both readers' artifacts exist on this attempt.

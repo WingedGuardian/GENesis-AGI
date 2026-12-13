@@ -39,6 +39,11 @@ def hash_shard(path: str, count: int) -> int:
     return int(hashlib.sha256(path.encode()).hexdigest(), 16) % count + 1
 
 
+def collected_sha256(ids: list[str]) -> str:
+    """Must equal ``scripts/ci/shard_plan.py``'s copy (a test pins the two)."""
+    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+
+
 def pytest_addoption(parser):
     group = parser.getgroup("genesis-test-shard", "CI test shards (#5030)")
     group.addoption("--test-shard", default=None, metavar="K/N", help="run only shard K of N (CI)")
@@ -105,6 +110,10 @@ def pytest_collection_modifyitems(session, config, items):
     if state is None:
         return
     keep, drop = [], []
+    # Every node id before selection: the aggregate requires each to reach an
+    # outcome in the shard owning its file, so a file this environment collects
+    # but its owner's does not is caught rather than run nowhere.
+    collected = sorted(item.nodeid for item in items)
     for item in items:
         path = item.nodeid.split("::", 1)[0]
         (
@@ -119,6 +128,7 @@ def pytest_collection_modifyitems(session, config, items):
         "own_files": sorted({i.nodeid.split("::", 1)[0] for i in keep}),
         "own_items": len(keep),
         "full_collected": len(items),
+        "collected_sha256": collected_sha256(collected),
         "image": f"{os.environ.get('ImageOS', '')} {os.environ.get('ImageVersion', '')}".strip(),  # noqa: SIM112
         # Measurement only: this process's configure-to-collected time. Every
         # shard still collects the whole suite before selecting, a fixed cost
@@ -131,3 +141,5 @@ def pytest_collection_modifyitems(session, config, items):
     worker = getattr(config, "workerinput", {}).get("workerid", "main")
     state["dir"].mkdir(parents=True, exist_ok=True)
     (state["dir"] / f"manifest-{worker}.json").write_text(json.dumps(manifest, sort_keys=True))
+    if worker in ("main", "gw0"):  # the workers' collections are identical (xdist checks)
+        (state["dir"] / "collected-ids.json").write_text(json.dumps(collected))

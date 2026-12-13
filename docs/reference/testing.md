@@ -169,15 +169,24 @@ keeps its name, `test`:
   never reaches a test step: no `permissions`, no `GH_TOKEN`, and a checkout
   that persists no credentials.
   Each uploads ONE artifact, `test-shard-<n>-<attempt>`: its `junit.xml`,
-  `rerun-ledger.json`, the manifests and `shard-outcome.json`. Its own step
+  `rerun-ledger.json`, the manifests, `collected-ids.json` (its test ids before
+  selection) and `shard-outcome.json`. Its own step
   summary names its failures and retries.
-- `test` binds each shard to its latest attempt (one jobs API call), merges the
+- `test` binds each shard to the result of its latest job: the newest
+  `test-shard-<n>-<k>` artifact uploaded after that job started. A partial
+  re-run lists the shards it did not re-run under the new attempt with their
+  original start, so their earlier artifacts still count, while a re-run shard
+  that uploaded nothing never falls back to its old one. It merges the
   four reports and ledgers into the `junit-test-report` and
   `rerun-ledger-<attempt>` that `skip-floor`, `flaky-report` and later runs
   read, and uploads both before judging. It then refuses unless every file a
   shard ran is the plan's for that shard, no test reached an outcome in two
   shards, and each shard's ledger accounts for exactly the tests it collected
-  (`missing == 0`). Shards that collect different totals (an optional
+  (`missing == 0`). Every test id any shard collected before selection must
+  reach an outcome in the shard owning its file, so a file the owner's
+  environment cannot collect, while another shard's can, turns `test` red and
+  is named. A collection skip enters the merged report only from the owning
+  shard; a collection error from any shard. Shards that collect different totals (an optional
   dependency, a different runner image) are printed side by side as a
   diagnostic, never refused, and also raised as a warning on the run page. The
   same table shows each shard's collection time (its slowest worker): every
@@ -194,9 +203,9 @@ is noise, not a missed flake.
 
 API budget: the planner makes about 3 REST calls (a list of runs, an artifact
 listing and the report download, plus one listing per candidate run without a
-report; a failed download is tried up to twice more). `test` makes 1, the jobs
-list, tried up to twice more if it fails, plus two per shard artifact the
-download missed (a listing and the zip, the zip tried up to twice more).
+report; a failed download is tried up to twice more). `test` makes 2, the jobs
+list and the run's artifact list, each tried up to twice more if it fails, plus
+one zip per shard artifact the download missed (also tried up to twice more).
 Shards download through the runtime token. The planner's start and end and `test`'s end print `gh api rate_limit`
 into their step summaries.
 
