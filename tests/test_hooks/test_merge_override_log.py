@@ -25,6 +25,15 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
 _HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
 _spec = importlib.util.spec_from_file_location("git_push_guard_ovl", _HOOKS / "git_push_guard.py")
 _mod = importlib.util.module_from_spec(_spec)

@@ -1018,8 +1018,8 @@ owner present (a dispatched session that is not an owner-attended conversation,
 or a builder the slot door launched detached) it refuses every merge sigil that
 records the owner's yes: `# ci-override`, `# stale-review-override`,
 `# review-override`, `# scheduled-review-override`, `# substitute-review`,
-`# rework-override` and `# floor-accept`. The commit-time `# depth-ack
-review-override` is not covered. A plain merge that passes the gates is still held to the rule by
+`# rework-override` and `# floor-accept`. Commit-time sigils (`# review-override`
+and `# depth-ack` on a commit) are a different gate and are not covered. A plain merge that passes the gates is still held to the rule by
 this text alone, and so is a session an orchestrator launched with no marker.
 This
 is the most important property this session type has, and the one most worth

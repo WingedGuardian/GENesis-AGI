@@ -37,6 +37,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The gate reads who is present from these markers. A test that wants one sets
+    it; otherwise the run must not inherit the markers of the session running
+    pytest, or the verdicts depend on who runs the suite."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_pr_files(monkeypatch):
     """Hermetic default for the hook-surface override gate's changed-files read:
     without this, force-path tests hit a LIVE `gh api pulls/N/files` call —

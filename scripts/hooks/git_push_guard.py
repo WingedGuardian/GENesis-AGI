@@ -8759,6 +8759,7 @@ def _note_override(
     pr: str = "",
     repo: str | None = None,
     head: str | None = None,
+    session_id: str | None = None,
     **_ignored: object,
 ) -> None:
     """Note that an override sigil was invoked. METADATA ONLY; never raises.
@@ -8813,7 +8814,7 @@ def _note_override(
             "head": head if _SHA_RE.match(head) else "",
             "actor": _actor(),
             "session": _session_kind(),
-            "session_id": _session_id(),
+            "session_id": _session_id(session_id),
         }
     )
 
@@ -15191,11 +15192,18 @@ def _session_kind() -> str:
     return "dispatched"
 
 
-def _session_id() -> str:
-    """The Genesis session row id, else the Claude Code transcript id, if either
-    has the shape of an id; empty otherwise (the field holds no free text)."""
-    for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-        value = (os.environ.get(var) or "").strip().lower()
+def _session_id(from_payload: str | None = None) -> str:
+    """The merging session's id: the hook payload's ``session_id`` when the caller
+    has it (the session actually running the command; an inherited variable can
+    name a parent, as ``_receipt_session`` says), else ``GENESIS_SESSION_ID``, else
+    ``CLAUDE_CODE_SESSION_ID``. Stored only with the shape of an id; empty
+    otherwise (the field holds no free text)."""
+    for value in (
+        from_payload,
+        os.environ.get("GENESIS_SESSION_ID"),
+        os.environ.get("CLAUDE_CODE_SESSION_ID"),
+    ):
+        value = (value or "").strip().lower()
         if _SESSION_ID_RE.fullmatch(value):
             return value
     return ""
@@ -19306,20 +19314,22 @@ def _run_merge_and_push_gates() -> int:
                             pr=pr_num,
                             repo=merge_repo,
                             head=merge_head,
+                            session_id=(
+                                payload.get("session_id") if isinstance(payload, dict) else None
+                            ),
                         )
-                _owner_sigils = [
-                    _sigil
-                    for _sigil, _present in (
-                        ("ci-override", ci_override),
-                        ("stale-review-override", stale_override),
-                        ("review-override", force_override),
-                        ("scheduled-review-override", sched_override),
-                        ("substitute-review", substitute_review),
-                        ("rework-override", rework_override),
-                        ("floor-accept", floor_accept_present),
-                    )
-                    if _present
-                ]
+                _present_sigils = {
+                    "ci-override": ci_override,
+                    "stale-review-override": stale_override,
+                    "review-override": force_override,
+                    "scheduled-review-override": sched_override,
+                    "substitute-review": substitute_review,
+                    "rework-override": rework_override,
+                    "floor-accept": floor_accept_present,
+                }
+                # A sigil added to the constant with no presence read here fails
+                # loudly (KeyError, so the hook blocks) instead of going unenforced.
+                _owner_sigils = [x for x in _OWNER_ONLY_MERGE_SIGILS if _present_sigils[x]]
                 if _owner_sigils and _owner_absent():
                     print(
                         f"BLOCKED: PR #{pr_num} — "
