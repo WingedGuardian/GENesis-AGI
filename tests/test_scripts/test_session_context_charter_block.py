@@ -437,6 +437,54 @@ def test_first_word_parsing_is_exact_about_the_type(monkeypatch):
     assert "Session type: unknown." in _ctx._session_type_skill_line("")
 
 
+def test_unmarked_task_verb_does_not_select_a_type_skill(monkeypatch):
+    """No colon, no type: `Build a new tool` is a task, not a build session.
+
+    The router distinguishes a `build X` request from a session-type
+    declaration, and the foreground default is spec — so an ordinary mission
+    verb must fall back to the router, not silently assert build.
+    """
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    for mission in ("Build a new Genesis MCP tool", "build sessions are fun", "Spec the change"):
+        line = _ctx._session_type_skill_line(mission)
+        assert "Session type: unknown." in line, mission
+        assert "`build-session`" not in line, mission
+        assert "`spec-session`" not in line, mission
+    # The documented colon-delimited markers still select their type.
+    assert "Session type: build." in _ctx._session_type_skill_line("Build: implement the item")
+    assert "Session type: spec." in _ctx._session_type_skill_line("Spec: shape the change")
+
+
+def test_untyped_build_verb_mission_falls_back_to_router_in_block(tmp_path, monkeypatch):
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    db = _make_db(tmp_path)
+    _seed_charter(db, mission="Build a new Genesis MCP tool")
+    block = _block(db)
+    assert "Session type: unknown." in block
+    assert "`build-session`" not in block
+    assert "`genesis-development` router" in block
+
+
+def test_unknown_fallback_is_conditional_on_doing_development(monkeypatch):
+    """A charter alone is not development evidence.
+
+    Research/content sessions hold charters with unset or untyped missions;
+    the fallback must scope the router load to Genesis development instead
+    of instructing every chartered session to load it. An explicit type
+    marker (or the builder key) is development evidence, so its line stays
+    unconditional.
+    """
+    monkeypatch.delenv("GENESIS_BUILDER_KEY", raising=False)
+    for mission in ("", "research the topic for a post", "Build a new Genesis MCP tool"):
+        line = _ctx._session_type_skill_line(mission)
+        assert "Session type: unknown." in line, mission
+        assert "If doing Genesis development" in line, mission
+        assert "`genesis-development` router" in line, mission
+    assert "If doing Genesis development" not in _ctx._session_type_skill_line(
+        "Build: implement the item"
+    )
+
+
 def test_blank_builder_key_is_no_builder_key(tmp_path, monkeypatch):
     monkeypatch.setenv("GENESIS_BUILDER_KEY", "  ")
     db = _make_db(tmp_path)

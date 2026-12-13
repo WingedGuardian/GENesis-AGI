@@ -2423,9 +2423,10 @@ def _load_charter_file(session_id: str, sessions_dir: Path | None) -> dict | Non
         return None
 
 
-#: Mission first word -> (type word as written in the line, its type skill).
-#: The session writes its type as the mission's first word (`Spec:`, `Build:`,
-#: `Closing:`, `Validating:`) per genesis-development, "Which session are you?".
+#: Colon-delimited mission prefix -> (type word as written in the line, its
+#: type skill). The session writes its type as the mission's first word
+#: (`Spec:`, `Build:`, `Closing:`, `Validating:`) per genesis-development,
+#: "Which session are you?" — the colon is the marker; a bare verb is a task.
 _TYPE_SKILLS = {
     "spec": ("spec", "spec-session"),
     "build": ("build", "build-session"),
@@ -2443,21 +2444,31 @@ def _session_type_skill_line(mission: str) -> str:
     pasting skill text into the capped injection and without blocking any
     tool call: the session loads the named skills itself.
 
-    The type is the mission's first word. With no type word a board builder
-    slot (``GENESIS_BUILDER_KEY`` set, as ``builder_guard`` reads it) reads as
+    The type marker is the documented colon-delimited prefix (``Spec:``,
+    ``Build:``, …) — the router distinguishes a ``build X`` task from a
+    session-type declaration, so an unmarked first word is an ordinary task
+    verb, never a type. With no marker a board builder slot
+    (``GENESIS_BUILDER_KEY`` set, as ``builder_guard`` reads it) reads as
     build; anything else names the router in ``genesis-development``, which
     is also where a new (``startup``) session gets its type — callers emit
     this line only on ``compact``/``resume``.
+
+    The unknown fallback is explicitly conditional on doing Genesis
+    development: holding a charter is not development evidence (research and
+    content sessions hold charters too, and ``genesis-development`` excludes
+    Genesis-as-tool work), so a non-development session must not be told
+    unconditionally to load the router. An explicit marker or the builder
+    key IS development evidence, so those lines stay unconditional.
     """
     words = mission.split()
-    key = words[0].split(":", 1)[0].lower() if words else ""
-    typed = _TYPE_SKILLS.get(key)
+    first = words[0] if words else ""
+    typed = _TYPE_SKILLS.get(first.split(":", 1)[0].lower()) if ":" in first else None
     if typed is None and os.environ.get("GENESIS_BUILDER_KEY", "").strip():
         typed = _TYPE_SKILLS["build"]
     if typed is None:
         return (
-            "Session type: unknown. Load the `genesis-development` router "
-            "if not in this window, before the next edit or decision."
+            "Session type: unknown. If doing Genesis development, load the "
+            "`genesis-development` router before the next edit or decision."
         )
     type_word, skill = typed
     return (
