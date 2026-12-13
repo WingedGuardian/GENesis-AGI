@@ -44,8 +44,12 @@ def test_sanitized_key_collision_withheld(monkeypatch):
 )
 @pytest.mark.parametrize("flag", [True, False, None])
 def test_structural_error_respects_explicit_success(raw, flag):
+    # These raws are whole-result JSON objects with a string "error": that
+    # signature overrides an explicit False (2 measured results, 2026-10-04),
+    # so the structural error is reported for every flag; only the source
+    # differs (flag vs text).
     assert classify(raw, is_error=flag, denial_kind=None) == (
-        (None, None) if flag is False else ("mcp_error", "flag" if flag else "text")
+        "mcp_error", "flag" if flag else "text"
     )
 
 
