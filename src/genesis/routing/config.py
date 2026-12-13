@@ -252,7 +252,7 @@ def _resolve_provider_alias(name: str, known: set[str] | dict) -> str:
     return current if current in known else name
 
 
-def _rename_depth(name: str, rename_map: dict[str, str]) -> int:
+def _rename_depth_in(name: str, rename_map: dict[str, str]) -> int:
     """How many hops from *name* to its current name given a rename map. 0 if it is current."""
     seen: set[str] = set()
     hops = 0
@@ -393,7 +393,9 @@ def _migrate_renamed_call_sites(result: dict, base_call_sites: set[str]) -> None
     if not isinstance(local_sites, dict):
         return
 
-    for legacy in sorted(_RENAMED_CALL_SITES, key=lambda name: _rename_depth(name, _RENAMED_CALL_SITES)):
+    for legacy in sorted(
+        _RENAMED_CALL_SITES, key=lambda name: _rename_depth_in(name, _RENAMED_CALL_SITES)
+    ):
         if legacy not in local_sites:
             continue
         # THE ALIAS ONLY APPLIES TO A KEY THE BASE HAS ACTUALLY RETIRED.
@@ -444,8 +446,14 @@ def _migrate_renamed_profiles(result: dict, base_retry: set[str]) -> None:
     if not isinstance(local_sites, dict):
         return
 
-    for legacy in sorted(_RENAMED_PROFILES, key=lambda name: _rename_depth(name, _RENAMED_PROFILES)):
-        for cs_name, cs in local_sites.items():
+    for legacy in sorted(
+        _RENAMED_PROFILES, key=lambda name: _rename_depth_in(name, _RENAMED_PROFILES)
+    ):
+        # THE ALIAS ONLY APPLIES TO A NAME THE BASE HAS ACTUALLY RETIRED: a base
+        # that still defines the legacy profile means the reference is live.
+        if legacy in base_retry:
+            continue
+        for cs in local_sites.values():
             if not isinstance(cs, dict):
                 continue
             retry_profile = cs.get("retry_profile")
@@ -460,6 +468,7 @@ def _migrate_renamed_profiles(result: dict, base_retry: set[str]) -> None:
                     legacy, current,
                 )
                 del cs["retry_profile"]
+                continue
             logger.info(
                 "Migrated local overlay profile '%s' -> '%s' (renamed upstream)",
                 legacy, current,
