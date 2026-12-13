@@ -1206,34 +1206,29 @@ class Repair:
                     if os.path.isdir(git_dir):
                         continue
                     non_lock_names.append(n)
-                has_existing_reports = any(
-                    self._report(os.path.join(self.backups, n, "REPAIR.json")) is not None
-                    for n in non_lock_names
-                )
-                if not has_existing_reports:
-                    if not non_lock_names:
-                        # All remaining folders are lock-only from _retire_locks;
-                        # do not count them as failed repair attempts.
-                        return False
-                    # All non-lock repair folders lack REPAIR.json. This could be due
-                    # to initial write failures. Count them as attempts to prevent
-                    # folder-per-start loops.
-                    attempts = min(len(non_lock_names), 2)
-                    if attempts >= 2:
-                        self._say(
-                            "two failed repair attempts detected (no reports); refusing healing"
-                        )
-                        key = f"live_move_repair:two_failed_attempts:{os.path.basename(self.state_path)}"
-                        _queue(
-                            "critical",
-                            "two failed repair attempts",
-                            "two failed repair attempts detected (no reports); refusing healing",
-                            key,
-                            os.path.join(self.backups, non_lock_names[0]),
-                        )
-                        return True
-                    # attempts < 2: allow one retry, then refuse
+                if not non_lock_names:
+                    # All remaining folders are lock-only from _retire_locks;
+                    # do not count them as failed repair attempts.
                     return False
+                # All non-lock repair folders lack REPAIR.json. This could be due
+                # to initial write failures. Count them as attempts to prevent
+                # folder-per-start loops, working alongside any existing reports.
+                attempts = min(len(non_lock_names), 2)
+                if attempts >= 2:
+                    self._say(
+                        "two failed repair attempts detected (no reports); refusing healing"
+                    )
+                    key = f"live_move_repair:two_failed_attempts:{os.path.basename(self.state_path)}"
+                    _queue(
+                        "critical",
+                        _TITLES["unresolved"],
+                        "two failed repair attempts detected (no reports); refusing healing",
+                        key,
+                        os.path.join(self.backups, non_lock_names[0]),
+                    )
+                    return True
+                # attempts < 2: allow one retry, then refuse
+                return False
             return False
         name, report = reports[0]
         state_sha = hashlib.sha256(raw).hexdigest()
