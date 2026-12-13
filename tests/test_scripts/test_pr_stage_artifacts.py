@@ -80,7 +80,12 @@ def test_single_run_summary_is_not_failing_then_passing():
 def test_zero_count_runs_are_not_red_green_evidence():
     for body in ["Before: 0 failed\nAfter: 10 passed",
                  "Before: 1 failed\nAfter: 0 passed, 1 failed",
-                 "0 failed before the fix; 10 passed after the fix"]:
+                 "0 failed before the fix; 10 passed after the fix",
+                 # Variable whitespace between count and word is still a count.
+                 "Before: 0  failed\nAfter: 10 passed",
+                 "Before: 1 failed\nAfter: 0  passed",
+                 "Before: 0\tfailed\nAfter: 10 passed",
+                 "0   failed before the fix; 10 passed after the fix"]:
         row = mod.detect(_pr(body))
         assert row["artifacts"]["failing_then_passing_test"] is False, body
     zero = mod.detect(_pr("Before: 0 failed; After: 10 passed"))
@@ -229,7 +234,7 @@ def test_summarize_empty_window_has_none_rates_not_division_errors():
 
 # --- fetch_prs: selection by merge time, stable pagination --------------------
 
-def _fake_gh(pool, *, created_at=None, calls=None):
+def _fake_gh(pool, *, created_at=None, calls=None, batches=None):
     """Stand-in for mod._sh over `gh search prs` + `gh pr view` + repo view."""
     import json as _json
     from datetime import datetime as _dt
@@ -258,6 +263,8 @@ def _fake_gh(pool, *, created_at=None, calls=None):
                     and (cursor is None or p["createdAt"] < cursor
                          or (inclusive and p["createdAt"] == cursor))]
             rows.sort(key=lambda p: p["createdAt"], reverse=True)
+            if batches is not None:
+                batches.append([p["number"] for p in rows[:limit]])
             return _json.dumps(rows[:limit])
         if args[1] == "pr":  # gh pr view <n> ...
             num = int(args[3])
@@ -308,11 +315,11 @@ def test_fetch_preserves_prs_sharing_pagination_cursor_timestamp(monkeypatch):
     def iso(dt):
         return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     tied_created = iso(today - timedelta(days=2))
-    # 49 newer-created PRs fill the first batch with one of two PRs tied at
-    # the boundary timestamp; the tied PR omitted from batch 1 (number 51)
-    # merged most recently and must win the limit-1 sample.
+    # 49 PRs created within the last hour (all newer than the tied pair) fill
+    # the first batch with only one tied PR; number 51 is omitted from batch 1
+    # and merged most recently, so it must win the limit-1 sample.
     pool = [{"number": i, "title": "t", "body": "", "author": {"login": "o"},
-             "createdAt": iso(today - timedelta(hours=i)),
+             "createdAt": iso(today - timedelta(minutes=i)),
              "closedAt": iso(today - timedelta(minutes=i, hours=1))}
             for i in range(1, 50)]
     pool += [
@@ -321,9 +328,42 @@ def test_fetch_preserves_prs_sharing_pagination_cursor_timestamp(monkeypatch):
         {"number": 51, "title": "tied-b", "body": "", "author": {"login": "o"},
          "createdAt": tied_created, "closedAt": iso(today)},
     ]
-    monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
+    batches = []
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool, batches=batches))
     got = mod.fetch_prs("o/r", "main", 1)
+    assert 50 in batches[0] and 51 not in batches[0]
     assert [p["number"] for p in got] == [51]
+
+
+def test_fetch_preserves_full_batch_sharing_one_created_timestamp(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    tied = iso(today - timedelta(days=2))
+    # 60 PRs share one createdAt (> one 50-row batch), merged over ~2.5 days.
+    pool = [{"number": i, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": tied, "closedAt": iso(today - timedelta(hours=i))}
+            for i in range(60)]
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
+    got = mod.fetch_prs("o/r", "main", 60)
+    assert sorted(p["number"] for p in got) == list(range(60))
+
+
+def test_fetch_walks_past_520_windows_when_repo_older_than_10_years(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    merged_long_ago = today - timedelta(days=4015)  # ~11 years: beyond 520 weeks
+    pool = [{"number": 1, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(merged_long_ago - timedelta(days=10)),
+             "closedAt": iso(merged_long_ago)}]
+    calls = []
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool, created_at=iso(today - timedelta(days=4030)), calls=calls))
+    got = mod.fetch_prs("o/r", "main", 10)
+    assert [p["number"] for p in got] == [1]
+    assert len(calls) > 520
 
 
 def test_fetch_stops_at_repository_creation(monkeypatch):
@@ -370,3 +410,47 @@ def test_fetch_attaches_top_level_to_blank_commented_review(monkeypatch, top, ex
     monkeypatch.setattr(mod, "_sh", fake)
     got = mod.fetch_prs("o/r", "main", 1)
     assert mod.detect(got[0])["artifacts"]["independent_review"] is expected
+
+
+def _fetch_with_reviews(monkeypatch, reviews, *, api_raises=False):
+    import json as _json
+    from datetime import UTC, datetime, timedelta
+    today = datetime.now(UTC)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pool = [{"number": 1, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(today - timedelta(days=1)), "closedAt": iso(today)}]
+
+    def fake(*args):
+        if args[1] == "repo":
+            return _json.dumps({"createdAt": iso(today - timedelta(days=30))})
+        if args[1] == "search":
+            return _json.dumps([] if any(a.startswith("created:<=") for a in args) else pool)
+        if args[1] == "api":
+            if api_raises:
+                raise RuntimeError("gh graphql failed")
+            nodes = [{"id": "PRR_human", "comments": {"nodes": []}},
+                     {"id": "PRR_bot", "comments": {"nodes": [{"id": "c9", "replyTo": None}]}}]
+            return _json.dumps({"data": {"repository": {"pullRequest": {"reviews": {"nodes": nodes}}}}})
+        if args[1] == "pr":
+            return _json.dumps({**pool[0], "mergedAt": pool[0]["closedAt"], "files": [{"path": "src/a.py"}],
+                                "comments": [], "reviews": reviews})
+        raise AssertionError(args)
+
+    monkeypatch.setattr(mod, "_sh", fake)
+    return mod.fetch_prs("o/r", "main", 1)[0]
+
+
+def test_fetch_attaches_top_level_despite_definite_review(monkeypatch):
+    # A definite human approval must not skip the lookup other reviews need:
+    # the bot's blank inline-only review still needs its own classification.
+    reviews = [{"id": "PRR_human", "author": {"login": "alice"}, "state": "APPROVED", "body": "ok"},
+               {"id": "PRR_bot", "author": {"login": "coderabbitai"}, "state": "COMMENTED", "body": ""}]
+    got = _fetch_with_reviews(monkeypatch, reviews)
+    assert mod.detect(got)["evidence"]["independent_review"] == {"any": True, "human": True, "bot": True}
+
+
+def test_failed_top_level_lookup_does_not_classify_blank_review_as_reply(monkeypatch):
+    reviews = [{"id": "PRR_bot", "author": {"login": "alice"}, "state": "COMMENTED", "body": ""}]
+    got = _fetch_with_reviews(monkeypatch, reviews, api_raises=True)
+    assert mod.detect(got)["artifacts"]["independent_review"] is True

@@ -70,7 +70,8 @@ author comments, reviews, and changed-file paths:
   sub-counted; the author reviewing their own PR, dismissed reviews, and
   blank thread-reply records (a `COMMENTED` record with no top-level
   review comment, checked via the review's top-level comments) never
-  count, while inline-only reviews and empty approvals do.
+  count, while inline-only reviews and empty approvals do; a record whose
+  top-level lookup fails is unknown, not a reply, and counts.
 - `verification_line`: a testing/verification heading whose section
   records a result, or an explicit result line (`N passed`,
   `pytest … passed`, `verification:`).

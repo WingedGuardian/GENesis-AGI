@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """Measure dev-process stage artifacts on merged PRs (issue #4735), read-only.
-
-Detector rules: docs/reference/pr-stage-artifacts-baseline.md. Run:
-``python3 scripts/pr_stage_artifacts.py [--limit N] [--base B] [--repo OWNER/REPO] [--out report.json]``.
-"""
+Detector rules: docs/reference/pr-stage-artifacts-baseline.md."""
 
 from __future__ import annotations
 
@@ -27,6 +24,9 @@ _CODE_EXTS = {".py", ".sh", ".js", ".ts", ".tsx", ".rb", ".go", ".rs", ".java", 
 _DOC_EXTS = {".md", ".markdown", ".rst", ".adoc", ".txt"}
 _DOC_PREFIXES = ("docs/", "changelog.d/")
 _FLAGS = re.IGNORECASE
+# Stacked fixed-width lookbehinds block a digit + 1-6 whitespace before a prose
+# fail/pass word ("0  failed"); counted patterns separately require [1-9].
+_NC = r"(?<!\d\s)(?<!\d\s\s)(?<!\d\s\s\s)(?<!\d\s\s\s\s)(?<!\d\s\s\s\s\s)(?<!\d\s\s\s\s\s\s)"
 
 _PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     "spec_or_plan_reference": [
@@ -36,18 +36,18 @@ _PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
         ("spec_plan_doc", re.compile(r"(?:docs|\.claude/docs)/[^\s)\]]*\b(?:spec|plan|prd|design)[^\s)\]]*\.md", _FLAGS)),
     ],
     # Counted evidence needs a positive count; prose evidence needs the
-    # fail/pass word with no count attached ((?<!\d ) blocks "0 failed").
+    # fail/pass word with no count attached (_NC blocks "0  failed").
     "failing_then_passing_test": [
         ("explicit", re.compile(r"assert[- ]changed|red[- ]green|failing[- ]then[- ]passing", _FLAGS)),
         ("fail_before", re.compile(
-            r"\b(?<!\d )fail(?:s|ed|ing)?\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b"
-            r"|\b(?:before|pre[- ]fix)\b[^.\n]{0,80}(?<!\d )\bfail"
-            r"|\bon (?:unchanged )?(?:main|base)\b[^.\n]{0,80}(?<!\d )\bfail"
+            r"\b" + _NC + r"fail(?:s|ed|ing)?\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b"
+            r"|\b(?:before|pre[- ]fix)\b[^.\n]{0,80}" + _NC + r"\bfail"
+            r"|\bon (?:unchanged )?(?:main|base)\b[^.\n]{0,80}" + _NC + r"\bfail"
             r"|\b(?:before|pre[- ]fix|base run|on (?:unchanged )?(?:main|base)|base)\b[^.\n]{0,80}\b[1-9]\d*\s+fail\w*\b"
             r"|\b[1-9]\d*\s+fail\w*\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b", _FLAGS)),
         ("pass_after", re.compile(
-            r"\b(?<!\d )pass(?:es|ed)?\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b"
-            r"|\bafter (?:the )?(?:fix|change)\b[^.\n]{0,80}(?<!\d )\bpass"
+            r"\b" + _NC + r"pass(?:es|ed)?\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b"
+            r"|\bafter (?:the )?(?:fix|change)\b[^.\n]{0,80}" + _NC + r"\bpass"
             r"|\b(?:after|post[- ]fix|with the fix|this branch|current branch)\b[^.\n]{0,120}\b[1-9]\d*\s+passed\b"
             r"|\b[1-9]\d*\s+passed\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b", _FLAGS)),
     ],
@@ -85,8 +85,8 @@ def _is_bot(login: str) -> bool:
 def _is_test_path(path: str) -> bool:
     low = path.lower()
     base = low.rsplit("/", 1)[-1]
-    return (low.startswith("tests/") or "/tests/" in low or "test_" in base
-            or base.startswith("test_") or "_test." in base or ".test." in low)
+    return (low.startswith("tests/") or "/tests/" in low or "test_" in base or base.startswith("test_")
+            or "_test." in base or ".test." in low)
 
 
 def _is_code_path(path: str) -> bool:
@@ -107,6 +107,8 @@ def _is_reply_wrapper(review: dict) -> bool:
     # top_level, so blank records from gh are.
     if (review.get("state") or "").upper() in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
         return False
+    if "top_level" in review and review.get("top_level") is None:
+        return False  # explicit unknown (lookup failed): never classify as a reply
     if "top_level" in review:
         tops = review.get("top_level")
     elif isinstance(review.get("comments"), list):
@@ -120,7 +122,6 @@ def _is_reply_wrapper(review: dict) -> bool:
 
 
 def _independent_reviews(pr: dict) -> tuple[bool, bool, bool]:
-    """(any, human, bot): a non-dismissed review by someone but the author."""
     author = ((pr.get("author") or {}).get("login") or "").lower()
     human = bot = False
     for review in pr.get("reviews") or []:
@@ -142,9 +143,7 @@ def _mask(patterns: list[tuple[str, re.Pattern[str]]], text: str) -> dict[str, b
 
 def detect(pr: dict) -> dict:
     text = _author_text(pr)
-    evidence: dict[str, bool] = {}
-    for artifact, pats in _PATTERNS.items():
-        evidence[artifact] = _mask(pats, text)
+    evidence = {name: _mask(pats, text) for name, pats in _PATTERNS.items()}
     heading_ok = False
     for match in _TEST_HEADING.finditer(text):
         nxt = _NEXT_HEADING.search(text, match.end())
@@ -210,11 +209,13 @@ _MAX_MERGE_WINDOWS = 520  # fallback cap (~10y) when the repo creation date is u
 
 def _fetch_merged_window(repo: str, base: str, start_iso: str, end_iso: str) -> list[dict]:
     # Pagination walks created:<=cursor (inclusive) so PRs sharing the
-    # boundary timestamp complete before the cursor advances past them.
+    # boundary timestamp complete before the cursor advances past them. If a
+    # full batch shares one timestamp the inclusive query repeats it (no fresh rows):
+    # split the merged window in half and complete each side instead.
     fields = "number,title,body,author,createdAt,closedAt"
     out: list[dict] = []
     seen: set[int] = set()
-    cursor = None
+    cursor, saturated = None, False
     while True:
         args = ["gh", "search", "prs", "--repo", repo, "--merged", "--base", base,
                 "--sort", "created", "--order", "desc", "--limit", str(_SEARCH_BATCH),
@@ -224,21 +225,32 @@ def _fetch_merged_window(repo: str, base: str, start_iso: str, end_iso: str) -> 
         batch = json.loads(_sh(*args))
         if not batch:
             break
-        new = 0
-        for pr in batch:
-            if pr.get("number") not in seen:
-                seen.add(pr.get("number"))
-                out.append(pr)
-                new += 1
+        fresh = list({p.get("number"): p for p in batch if p.get("number") not in seen}.values())
+        seen.update(p.get("number") for p in fresh)
+        out.extend(fresh)
         created = [p["createdAt"] for p in batch if p.get("createdAt")]
-        if len(batch) < _SEARCH_BATCH or new == 0 or not created:
+        if len(batch) < _SEARCH_BATCH or not created:
+            break
+        if not fresh:
+            saturated = True
             break
         cursor = min(created)
+    if not saturated:
+        return out
+    start = datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+    end = datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
+    if (end - start).total_seconds() <= 3600:  # too narrow to split usefully
+        return out
+    mid = start + (end - start) / 2
+    for lo, hi in ((start, mid), (mid + timedelta(seconds=1), end)):
+        each = _fetch_merged_window(repo, base, lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        fresh = list({p.get("number"): p for p in each if p.get("number") not in seen}.values())
+        seen.update(p.get("number") for p in fresh)
+        out.extend(fresh)
     return out
 
 
 def _repo_start(repo: str) -> date | None:
-    """Repo creation date: the proven end of history for the window walk."""
     try:
         raw = json.loads(_sh("gh", "repo", "view", repo, "--json", "createdAt"))
         return date.fromisoformat(str(raw["createdAt"])[:10])
@@ -248,23 +260,18 @@ def _repo_start(repo: str) -> date | None:
 
 def _attach_top_level(repo: str, pr: dict) -> None:
     # gh reviews carry no top-level list, so a blank COMMENTED record is
-    # ambiguous (inline-only vs reply). Fetch top_level only when such a
-    # record is the sole possible independent-review evidence.
+    # ambiguous (inline-only vs reply). Fetch top_level whenever such a record
+    # could affect any subcount -- even beside a definite review -- and mark
+    # records unknown (top_level=None) when the lookup cannot decide them.
     author = ((pr.get("author") or {}).get("login") or "").lower()
     reviews = pr.get("reviews") or []
 
     def login(r: dict) -> str:
         return ((r.get("author") or {}).get("login") or "").lower()
 
-    def definite(r: dict) -> bool:
-        state = (r.get("state") or "").upper()
-        return (login(r) and login(r) != author and state in _REVIEW_STATES
-                and bool(str(r.get("body") or "").strip() or state in {"APPROVED", "CHANGES_REQUESTED"}))
-
-    if any(definite(r) for r in reviews):
-        return
-    if not any((r.get("state") or "").upper() == "COMMENTED" and not str(r.get("body") or "").strip()
-               and login(r) and login(r) != author for r in reviews):
+    ambiguous = [r for r in reviews if (r.get("state") or "").upper() == "COMMENTED" and not str(r.get("body") or "").strip()
+                 and login(r) and login(r) != author and "top_level" not in r and not isinstance(r.get("comments"), list)]
+    if not ambiguous:
         return
     owner, _, name = repo.partition("/")
     query = ("query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num)"
@@ -274,16 +281,19 @@ def _attach_top_level(repo: str, pr: dict) -> None:
                               "-f", f"n={name}", "-F", f"num={pr.get('number')}"))
         nodes = data["data"]["repository"]["pullRequest"]["reviews"]["nodes"]
     except Exception:
+        for r in ambiguous:
+            r["top_level"] = None
         return
     tops = {node.get("id"): [c.get("id") for c in (node.get("comments") or {}).get("nodes") or []
                              if not c.get("replyTo")] for node in nodes}
     for review in reviews:
         if review.get("id") in tops:
             review["top_level"] = tops[review.get("id")]
+    for r in ambiguous:
+        r.setdefault("top_level", None)
 
 
 def fetch_prs(repo: str, base: str, limit: int) -> list[dict]:
-    """The ``limit`` most recently merged PRs into ``base``, selected by merge time."""
     if limit <= 0:
         return []
     fields = "number,title,body,author,comments,reviews,files,mergedAt,createdAt"
@@ -291,16 +301,18 @@ def fetch_prs(repo: str, base: str, limit: int) -> list[dict]:
     seen: set[int] = set()
     earliest = _repo_start(repo)
     window_end: date = datetime.now(UTC).date()
-    for _ in range(_MAX_MERGE_WINDOWS):
+    # A known repo age bounds the walk exactly; 520 is only the fallback when
+    # the creation date is unavailable, so >10y repos are not cut short.
+    windows = _MAX_MERGE_WINDOWS if earliest is None else (window_end - earliest).days // _MERGE_WINDOW_DAYS + 2
+    for _ in range(windows):
         if len(collected) >= limit or (earliest is not None and window_end < earliest):
             break
         window_start = window_end - timedelta(days=_MERGE_WINDOW_DAYS - 1)
         window = _fetch_merged_window(repo, base, f"{window_start.isoformat()}T00:00:00Z",
                                       f"{window_end.isoformat()}T23:59:59Z")
-        for pr in window:
-            if pr.get("number") not in seen:
-                seen.add(pr.get("number"))
-                collected.append(pr)
+        fresh = list({p.get("number"): p for p in window if p.get("number") not in seen}.values())
+        seen.update(p.get("number") for p in fresh)
+        collected.extend(fresh)
         window_end = window_start - timedelta(days=1)
     selected = sorted(collected, key=lambda p: p.get("closedAt") or p.get("mergedAt") or "", reverse=True)[:limit]
     out: list[dict] = []
