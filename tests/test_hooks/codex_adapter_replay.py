@@ -163,7 +163,10 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for #4927 over its merge with main (#5315): the review_findings import
 # block also imports CHECK_RUN_REVIEWS, and a budget comment in
 # _run_merge_and_push_gates names the check-run read; the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "6ded88308c934498941a9162e61ad8f49c200a28c09eb2f149f11fc1f971cf5f"
+# Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
+# sigils when no owner is present and passes the payload session id to the
+# override log; both run only on merge segments, so the allowances are unchanged.
+PUBLISHING_GUARD_DIGEST = "b30f9c94f6845a80a4dcd8b4f8b919ee476790689de20d63cb272a102e8cac8b"
 
 
 def direct_publishing_allowance(request, guard):

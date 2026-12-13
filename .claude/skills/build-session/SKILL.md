@@ -2120,8 +2120,8 @@ stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a re
 from another session do not count.
 
 The override is `# pr-review-waived` on the create command, and it records the owner's
-yes given in conversation: ask first, every time. It is logged, and a dispatched session
-cannot use it. A create on that repo it cannot judge says "could not verify": an option it
+yes given in conversation: ask first, every time. It is logged, and refused in a session with no owner present (a dispatched session or
+a detached builder). A create on that repo it cannot judge says "could not verify": an option it
 does not know, an unreadable selector, an earlier git step that may change the branch (name
 the branch with `--head`), a directory the command has yet to create, or subagent records it
 cannot read. Out of scope means another repo was named by a command it can read in full, the
