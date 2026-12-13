@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 import pytest
+import yaml
 
 from genesis.inbox.config import load_inbox_config, load_inbox_config_from_string
 
@@ -233,3 +234,31 @@ def test_malformed_base_yaml_still_honours_overlay_watch_path(
     with caplog.at_level(logging.WARNING, logger="genesis.inbox.config"):
         cfg = load_inbox_config(p)
     assert cfg.watch_path == Path("/tmp/overlay-inbox")
+
+
+def test_malformed_base_yaml_raises_when_strict(tmp_path, monkeypatch):
+    """Strict (the inbox-sync reader) must stay fail-closed on a broken base.
+
+    Review scenario: custom ``watch_path`` in the base, ``sync_remote`` only
+    in the overlay, no ``GENESIS_INBOX_PATH``. The lenient fallback would
+    succeed with ``~/inbox`` + the overlay remote — the sync would then pull
+    and push against that unrelated directory. Strict re-raises the parse
+    failure; the lenient monitor-startup path still falls back.
+    """
+    user_dir = tmp_path / "user-config"
+    user_dir.mkdir()
+    (user_dir / "inbox_monitor.local.yaml").write_text(
+        'inbox_monitor:\n  sync_remote: "dropbox:vault"\n'
+    )
+    monkeypatch.setattr(
+        "genesis._config_overlay._user_config_dir", lambda: user_dir
+    )
+    monkeypatch.delenv("GENESIS_INBOX_PATH", raising=False)
+    p = tmp_path / "inbox_monitor.yaml"
+    p.write_text('inbox_monitor:\n  watch_path: "/tmp/custom-inbox"\n  bad: [\n')
+    with pytest.raises(yaml.YAMLError):
+        load_inbox_config(p, strict=True)
+    # Lenient counterpart is unchanged: fallback path, overlay remote kept.
+    cfg = load_inbox_config(p)
+    assert cfg.watch_path == Path.home() / "inbox"
+    assert cfg.sync_remote == "dropbox:vault"
