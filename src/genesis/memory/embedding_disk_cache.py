@@ -78,7 +78,7 @@ def _release_turn(turn: Future[None], *, on_worker: bool = False) -> None:
     _wake_turn(_next_turn(turn), on_worker=on_worker)
 
 
-async def _disk_call[T](operation: Callable[[], T]) -> T:
+async def _disk_call(operation: Callable[[], object]) -> object:
     turn: Future[None] = Future()
     with _turns_lock:
         if not _turns:
@@ -93,7 +93,7 @@ async def _disk_call[T](operation: Callable[[], T]) -> T:
 
     # The waiter can leave immediately on cancellation. SQLite retains the
     # turn until the physical operation finishes.
-    work: Future[T] = Future()
+    work: Future[object] = Future()
 
     def execute() -> None:
         if not work.set_running_or_notify_cancel():

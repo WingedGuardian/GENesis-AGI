@@ -24,13 +24,13 @@ from collections.abc import Callable
 DEFAULT_KB_FLOOR_RATIO = 0.2
 
 
-def relative_kb_floor[T](
-    results: list[T],
+def relative_kb_floor(
+    results: list,
     *,
     ratio: float,
-    score_of: Callable[[T], float],
-    is_kb: Callable[[T], bool],
-) -> list[T]:
+    score_of: Callable[[object], float],
+    is_kb: Callable[[object], bool],
+) -> list:
     """Drop weak knowledge-base results relative to the strongest KB hit.
 
     Keeps every non-KB result untouched and every KB result scoring at least
