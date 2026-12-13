@@ -286,6 +286,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._ego_disabled: bool | None = None
         self._reflex_disabled: bool | None = None
         self._guardian_monitoring_disabled: bool | None = None
+        self._guardian_disabled: bool | None = None
         self._ego_session: object | None = None  # User ego (primary)
         self._ego_cadence_manager: object | None = None  # User ego cadence
         self._ego_proposal_workflow: object | None = None
@@ -886,6 +887,7 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         "ego": "_ego_disabled",
         "reflex": "_reflex_disabled",
         "guardian_monitoring": "_guardian_monitoring_disabled",
+        "guardian": "_guardian_disabled",
     }
 
     def _record_init_outcome(self, name: str) -> None:

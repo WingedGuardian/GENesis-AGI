@@ -215,6 +215,7 @@ class _InitDelegatesMixin:
         from datetime import UTC, datetime
 
         self._guardian_heartbeat_fresh = None
+        self._guardian_disabled = None
         heartbeat_path = Path.home() / ".genesis" / "guardian_heartbeat.json"
         try:
             data = json.loads(heartbeat_path.read_text())
@@ -228,6 +229,7 @@ class _InitDelegatesMixin:
                 logger.info("Guardian heartbeat file exists but missing timestamp")
         except FileNotFoundError:
             logger.info("Guardian heartbeat not found (Guardian may not be installed)")
+            self._guardian_disabled = True
         except (json.JSONDecodeError, ValueError, OSError, TypeError) as exc:
             logger.info("Guardian heartbeat unreadable: %s", exc)
 
