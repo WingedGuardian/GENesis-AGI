@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -253,6 +254,54 @@ class TestAnUnauditableSessionFailsClosed:
         `is_file()` passing must not convert it into a clean pass (#4168)."""
         transcript = tmp_path / "transcript.jsonl"
         transcript.write_bytes(b"\xff\xfe invalid utf-8\n")
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is False
+        auditor._autonomy_manager.record_correction.assert_awaited_once()
+        auditor._autonomy_manager.record_success.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_decoder_limit_line_is_unauditable(self, tmp_path) -> None:
+        """An integer token past Python's digit limit raises a plain
+        ValueError from json.loads, not JSONDecodeError. It must be
+        contained as TranscriptReadError (unauditable), not escape
+        audit_session where the caller logs and suppresses it — even
+        when a valid Write line precedes it (#4168 review)."""
+        transcript = tmp_path / "transcript.jsonl"
+        valid = json.dumps({
+            "type": "assistant",
+            "message": {"content": [
+                {"type": "tool_use", "name": "Write",
+                 "input": {"file_path": "/tmp/harmless.txt"}},
+            ]},
+        })
+        digits = (sys.get_int_max_str_digits() or 4300) + 100
+        huge_int_line = '{"value": ' + "1" * digits + "}"
+        transcript.write_text("\n".join([valid, huge_int_line]))
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is False
+        auditor._autonomy_manager.record_correction.assert_awaited_once()
+        auditor._autonomy_manager.record_success.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_deeply_nested_line_is_unauditable(self, tmp_path) -> None:
+        """A line nested past the decoder recursion limit raises
+        RecursionError, the same escape class as the digit limit."""
+        transcript = tmp_path / "transcript.jsonl"
+        transcript.write_text("[" * 5000 + "]" * 5000)
         auditor = _make_auditor()
         result = await auditor.audit_session(
             "test-session",
