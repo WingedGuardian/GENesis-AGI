@@ -630,7 +630,7 @@ async def _impl_web_search(
             from genesis.research.perplexity import PerplexityAdapter
 
             adapter = PerplexityAdapter()
-            result = await adapter.invoke({"query": query})
+            result = await adapter.invoke({"query": query, "max_results": max_results})
             latency = (time.monotonic() - start) * 1000
 
             if not result.success:
