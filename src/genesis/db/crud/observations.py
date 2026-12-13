@@ -121,6 +121,11 @@ INTERNAL_OBS_TYPES: frozenset[str] = frozenset(
         "user_reply",
         "no_reply",
         "not_delivered",
+        # Runtime-minted operational observations — personal-device connectivity
+        # and similar infrastructure alerts must NOT surface to the user via the
+        # generic observation surfacers (morning report, dashboard, scheduler),
+        # as they are internal status signals, not user-facing outages.
+        "connectivity_outage",
     }
 )
 
