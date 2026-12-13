@@ -41,30 +41,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 
-def _import_constants():
-    """Lazily import retention constants from genesis; returns defaults if unavailable."""
-    try:
-        from db.crud.tool_call_outcomes import ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS  # noqa: E402
-        return ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS
-    except Exception:
-        return 180, 90
-
-
-def _import_scrub():
-    """Lazily import scrub_text from genesis; returns fail-open stub if unavailable."""
-    try:
-        from transcript_analytics.scrub import scrub_text  # noqa: E402
-        return scrub_text
-    except Exception:
-        def _stub_scrub(text: str | None) -> tuple[str | None, bool]:
-            if not text:
-                return None, False
-            return text[:200], False
-        return _stub_scrub
-
-
-ROW_RETENTION_DAYS, SNIPPET_RETENTION_DAYS = _import_constants()
-_scrub_text = _import_scrub()
+ROW_RETENTION_DAYS = 180
+SNIPPET_RETENTION_DAYS = 90
 
 # GENESIS_DB_PATH override exists for tests/verification only; production
 # hooks rely on the default. Keep this script stdlib-only (no genesis imports).
@@ -77,6 +55,23 @@ _DB_PATH = Path(
 # budget. Stop fires per-turn, so a turn's outcomes are scanned that same turn —
 # long before the tail window could roll past them in steady state.
 _MAX_SCAN_BYTES = 25_000_000
+
+# Guarded, fail-open lazy import of scrub_text from genesis; avoids mutating
+# sys.path at module level and exposing mcp/memory as top-level modules.
+def _lazy_scrub_text():
+    """Return scrub_text if available, otherwise a fail-open stub."""
+    try:
+        from genesis.transcript_analytics.scrub import scrub_text  # noqa: E402
+        return scrub_text
+    except Exception:
+        def _stub_scrub(text: str | None) -> tuple[str | None, bool]:
+            if not text:
+                return None, False
+            return text[:200], False
+        return _stub_scrub
+
+
+_scrub_text = _lazy_scrub_text()
 
 # Events that deliver a transcript to scan. Stop is the per-turn workhorse;
 # SessionEnd narrows the gap for a session that ends after a tool result but
