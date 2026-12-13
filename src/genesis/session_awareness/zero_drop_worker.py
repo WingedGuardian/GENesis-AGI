@@ -38,25 +38,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import json
 import logging
 import os
 import random
-import re
-import tempfile
 import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 from genesis.db.crud import zero_drop as zd_crud
-from genesis.env import genesis_db_path, genesis_home, repo_root
+from genesis.env import genesis_db_path, repo_root
 from genesis.session_awareness.repo_pulse_gh import list_all_prs
 from genesis.session_awareness.zero_drop import (
     CLASS_DIRTY,
     CLASS_PUSHED_NO_PR,
     CLASS_UNPUSHED,
-    FUTURE_SKEW_TOLERANCE,
     PUSH_ABSENT,
     PUSH_BEHIND,
     PUSH_DIVERGED,
@@ -68,11 +64,11 @@ from genesis.session_awareness.zero_drop import (
     index_prs_by_head,
     worktree_identity,
 )
-from genesis.session_awareness.zero_drop import (
-    neutralise as _neutralise,
+from genesis.session_awareness.zero_drop_alerts import (
+    _maintain_alert,
+    _maintain_blind_alert,
 )
 from genesis.session_awareness.zero_drop_config import (
-    alert_priority,
     effective_mode,
     knob_int,
     load_config,
@@ -87,54 +83,26 @@ from genesis.session_awareness.zero_drop_git import (
     scrubbed_git_env,
     worktree_status,
 )
-
 from genesis.session_awareness.zero_drop_runrecord import (
-    LOCK_FILENAME,
-    LAST_RUN_FILENAME,
     ALERT_SOURCE,
+    ALERT_TYPE,  # noqa: F401 — re-exported; morning_report imports it from here
     BLIND_SOURCE,
-    ALERT_TYPE,
-    HEARTBEAT_SUBSYSTEM,
     FAILED_RETRY_FLOOR_MINUTES,
-    _LAST_RUN_SHAPE,
-    _validate_last_run,
-    read_last_run,
-    _within_minutes,
+    HEARTBEAT_SUBSYSTEM,
+    LOCK_FILENAME,
+    MALFORMED_RECORD_KEY,  # noqa: F401 — re-exported; tests read it as w.MALFORMED_RECORD_KEY
     _atomic_write_json,
+    _within_minutes,
     _write_failure_record,
-    last_run_path,
-    _now,
     _zero_drop_root,
+    last_run_path,
+    read_last_run,
 )
-from genesis.session_awareness.zero_drop_alerts import (
-    _bounded,
-    _render_identity,
-    _RENDER_LIMIT,
-)
-
-# How long a FAILED run record suppresses the next sweep. Not the configurable
-# interval: a failure must retry sooner than an hour, but not on every session
-# boundary. Derived from the sweep's own MEASURED cost (~14-20s, including a
-# live ls-remote and a ~1700-PR gh listing) — at this floor a persistently
-# failing detector spends under 7% of wall-clock sweeping. Deliberately NOT a
-# settings knob: it is a floor protecting shared resources, and the lever an
-# operator actually wants is `zero_drop.enabled`.
-FAILED_RETRY_FLOOR_MINUTES = 5
 
 BRANCH_CLASSES = (CLASS_UNPUSHED, CLASS_PUSHED_NO_PR)
 ALL_CLASSES = (*BRANCH_CLASSES, CLASS_DIRTY)
 
-# Display bound for one rendered identity. MEASURED on this install 2026-09-05:
-# 211 local branches, longest name 45 chars (p95 36); longest worktree path 114,
-# so the longest possible `@detached:<path>` identity is ~124. 160 clears every
-# real value with headroom, and the value is NOT lost — the whole identity stays
-# in `zero_drop_findings.branch` and comes back intact from `zero_drop_status`,
-# which is also where you read the name to pass to `zero_drop_ack`. A bounded
-# preview backed by an intact record is a selection; the key itself is never cut.
 logger = logging.getLogger(__name__)
-
-
-
 
 DEFAULT_BASE_REF = "origin/main"
 
@@ -785,6 +753,59 @@ async def _emit_heartbeat(db, *, detail: str) -> None:
 PERSISTENT_ALERT_SOURCES = (ALERT_SOURCE, BLIND_SOURCE)
 
 
+async def run_zero_drop_worker(
+    *,
+    trigger: str = "manual",
+    force: bool = False,
+    db_path: Path | str | None = None,
+    repo_path: str | None = None,
+) -> dict:
+    """One detector sweep. Returns the outcome dict, never raises."""
+    try:
+        return await _run(
+            trigger=trigger,
+            force=force,
+            db_path=db_path or genesis_db_path(),
+            repo_path=repo_path or str(repo_root()),
+        )
+    except Exception as exc:  # noqa: BLE001 — detached: report, never raise
+        return {"status": "failed", "detail": f"{type(exc).__name__}: {exc}"}
+
+
+async def _run(*, trigger: str, force: bool, db_path: Path | str, repo_path: str) -> dict:
+    # The env variable suppresses the SESSION-BOUNDARY spawn only, which is
+    # what it is for: "don't sweep from this session". It deliberately does NOT
+    # stop the daily hygiene run, and that scoping is a fix, not an oversight.
+    #
+    # Honouring it on every trigger looked stricter and was worse. The variable
+    # is per-process, so `_subsystem_enabled` in the health manifest — running
+    # in the server, which cannot read another process's environment — goes on
+    # reporting the detector enabled while its pulse has stopped, and the
+    # overdue alarm fires forever. That is precisely the permanent false alarm
+    # that branch of `_subsystem_enabled` exists to prevent, bought by using
+    # the documented kill switch in the documented way.
+    #
+    # Real disablement is the CONFIG (`enabled: false` / `mode: off`), checked
+    # immediately below: it is durable, cross-process readable, and it is what
+    # the health manifest already consults, so disabling the detector there
+    # silences the pulse and the alarm together.
+    if trigger == "session_start" and os.environ.get("GENESIS_ZERO_DROP_DISABLED") == "1":
+        return {"status": "skipped_disabled"}
+    mode = effective_mode()
+    if mode == "off":
+        return {"status": "skipped_off"}
+
+    root = _zero_drop_root()
+    root.mkdir(parents=True, exist_ok=True)
+    lock_fh = (root / LOCK_FILENAME).open("w")
+    try:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"status": "lock_busy"}
+        try:
+            return await _run_locked(
+                trigger=trigger,
                 force=force,
                 db_path=db_path,
                 repo_path=repo_path,
@@ -811,6 +832,25 @@ PERSISTENT_ALERT_SOURCES = (ALERT_SOURCE, BLIND_SOURCE)
         lock_fh.close()
 
 
+async def _run_locked(
+    *, trigger: str, force: bool, db_path: Path | str, repo_path: str, mode: str
+) -> dict:
+    cfg = load_config()
+    prior = read_last_run()
+    # A FAILED prior debounces on a SHORT floor rather than the full interval.
+    #
+    # Two mistakes are available here and the first draft made the second. A
+    # failure must not buy a full hour of silence — that would turn the record
+    # that fixes a wedge into a slower wedge. But exempting it ENTIRELY is worse
+    # than the behaviour it replaced: before the failure record existed a crash
+    # wrote nothing, so the previous (usually `ok`) record still debounced and a
+    # crash loop was capped at one sweep per interval. Removing the debounce
+    # removed that cap, and the raise that is caught nowhere — `get_raw_db` on a
+    # corrupt or unreadable database — happens AFTER both expensive legs have
+    # run. A persistent DB fault would therefore replay the whole sweep on every
+    # session boundary: MEASURED at ~14-20s including a live `ls-remote` and a
+    # ~1700-PR `gh` listing, where it used to replay hourly.
+    #
     # So the floor is derived from that cost rather than picked: at 5 minutes a
     # persistently failing detector spends under 7% of wall-clock sweeping,
     # while a transient fault still recovers in minutes instead of an hour.

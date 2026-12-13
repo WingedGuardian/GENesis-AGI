@@ -13,13 +13,20 @@ import json
 import logging
 import re
 import uuid
+from pathlib import Path
 
-from genesis.db.crud import observations
 from genesis.session_awareness.zero_drop import neutralise as _neutralise
 from genesis.session_awareness.zero_drop_config import alert_priority, knob_int
 
 logger = logging.getLogger(__name__)
 
+# Display bound for one rendered identity. MEASURED on this install 2026-09-05:
+# 211 local branches, longest name 45 chars (p95 36); longest worktree path 114,
+# so the longest possible `@detached:<path>` identity is ~124. 160 clears every
+# real value with headroom, and the value is NOT lost — the whole identity stays
+# in `zero_drop_findings.branch` and comes back intact from `zero_drop_status`,
+# which is also where you read the name to pass to `zero_drop_ack`. A bounded
+# preview backed by an intact record is a selection; the key itself is never cut.
 _RENDER_LIMIT = 160
 
 
@@ -41,7 +48,7 @@ def _render_identity(value: str | None) -> str:
     return _bounded(_neutralise(value) or "", _RENDER_LIMIT)
 
 
-def _keep_surfacing(
+async def _keep_surfacing(
     db,
     *,
     source: str,
@@ -55,11 +62,23 @@ def _keep_surfacing(
     Each alert is replaced by a NEW row whenever its text changes, and the
     report surfaces a row once. Without the carry, the replacement starts at
     count 0 with no ``surfaced_at``: it is shown as new again, and a fault that
-    lasts weeks never reaches Standing Items.
+    lasts weeks never reaches Standing Items. Called after the create and
+    before the supersede, while the predecessor is still open. A critical row
+    carries the count only, so a changed critical state still reaches the
+    pager (``get_unsurfaced``).
+
+    A dedup-skipped create (``created`` is None) re-confirmed the open row, so
+    its TTL restarts and its text is rewritten to ``content`` (the blind
+    alert's hash ignores digits, so its counts would otherwise stay as first
+    written): a row that stays open while the fault persists is what
+    lets the carry trust only OPEN predecessors. Both are logged on failure and
+    never stop the supersede.
     """
+    from genesis.db.crud import observations
+
     try:
         if created:
-            observations.carry_surfacing(
+            await observations.carry_surfacing(
                 db,
                 source=source,
                 type="infrastructure_alert",
@@ -67,7 +86,7 @@ def _keep_surfacing(
                 carry_surfaced_at=priority != "critical",
             )
         else:
-            observations.refresh_open_expiry(
+            await observations.refresh_open_expiry(
                 db, source=source, type="infrastructure_alert", content_hash=content_hash, content=content
             )
     except Exception:
@@ -101,6 +120,8 @@ async def _maintain_alert(
     create then fails, that window is where the board stays until the next
     sweep an hour later: findings in the store, nothing on any surface.
     """
+    from genesis.db.crud import observations
+
     now_iso = _now()
     if not findings:
         try:
@@ -197,6 +218,8 @@ async def _maintain_blind_alert(
     the set of blind legs, so recovery resolves it and a change of legs
     supersedes rather than dedupes.
     """
+    from genesis.db.crud import observations
+
     now_iso = _now()
     if not degraded:
 
@@ -219,10 +242,7 @@ async def _maintain_blind_alert(
             logger.warning("zero_drop blind-alert resolve failed", exc_info=True)
             return "resolve_failed"
         if lock_exc is not None:
-            from genesis.session_awareness.zero_drop_worker import (
-                _record_lock_giveup,
-                _lock_holder_evidence,
-            )
+            from genesis.session_awareness.zero_drop_worker import _record_lock_giveup
 
             await _record_lock_giveup(
                 db_path,
@@ -254,11 +274,6 @@ async def _maintain_blind_alert(
     first_created: dict[str, str | None] = {"id": None}
 
     async def _write():
-        from genesis.session_awareness.zero_drop_worker import (
-            _retry_on_lock,
-            _record_lock_giveup,
-        )
-
         created = await observations.create(
             db,
             id=str(uuid.uuid4()),
@@ -298,10 +313,7 @@ async def _maintain_blind_alert(
         logger.warning("zero_drop blind-alert write failed", exc_info=True)
         return "alert_failed"
     if lock_exc is not None:
-        from genesis.session_awareness.zero_drop_worker import (
-            _record_lock_giveup,
-            _lock_holder_evidence,
-        )
+        from genesis.session_awareness.zero_drop_worker import _record_lock_giveup
 
         await _record_lock_giveup(
             db_path,
