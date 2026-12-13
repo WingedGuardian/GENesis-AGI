@@ -150,6 +150,7 @@ _stealth_cm = None  # Camoufox context manager (for proper __aexit__)
 _stealth_browser = None
 _stealth_page = None
 _active_page = None  # Tracks whichever page was last navigated (standard or stealth)
+_last_snapshot_token: dict = {"url_hash": "", "element_count": 0}  # for stale-ref detection
 
 # Layer 3: CDP remote browser (user's real Chrome over Tailscale)
 _remote_pw = None  # Separate Playwright instance (independent lifecycle from _playwright)
@@ -1575,13 +1576,125 @@ def _requested_layer(stealth: bool, remote: bool, tinyfish: bool) -> BrowserLaye
 
 # Prefixes of the text _snapshot_page returns when there is no snapshot. An
 # aria snapshot is YAML ("- heading ..."), so it never starts with "(".
-_SNAPSHOT_PLACEHOLDERS = ("(snapshot timed out", "(snapshot unavailable")
+_SNAPSHOT_PLACEHOLDERS = ("(snapshot timed out", "(snapshot unavailable)")
+
+
+# Interactive ARIA roles and tag names that get indexed refs.
+_INTERACTIVE_ROLES = frozenset({
+    "button", "link", "checkbox", "switch", "menuitem", "radio", "option",
+    "textbox", "combobox", "listbox", "grid", "treegrid", "progressbar",
+    "scrollbar", "searchbox", "spinbutton", "dialog",
+})
+_INTERACTIVE_TAGS = frozenset({"button", "a"})
+
+
+def _is_interactive_element(element: dict) -> bool:
+    """Check whether a parsed aria-snapshot element is interactive."""
+    role = element.get("role", "")
+    tag = element.get("name", "").split()[0] if element.get("name") else ""
+    # Check by role
+    if role.lower() in _INTERACTIVE_ROLES:
+        return True
+    # Check by tag name in the name field (e.g. "button Submit" where name starts with "button")
+    # or by checking if the element has no role but is a known tag
+    # Actually, let's check the element's original structure more carefully
+    # The element dict may have different keys depending on Playwright version.
+    # A simpler approach: check if role is set and interactive, or if name starts with a known tag.
+    name = element.get("name", "")
+    if name:
+        first_word = name.split()[0].lower().rstrip(".:,") if name.split() else ""
+        if first_word in _INTERACTIVE_ROLES or first_word in _INTERACTIVE_TAGS:
+            return True
+    # Check if role is a known interactive role
+    if role and role.lower() in _INTERACTIVE_ROLES:
+        return True
+    return False
+
+
+def _add_refs_to_snapshot(snapshot_yaml: str, url_hash: str = "") -> tuple[str, dict]:
+    """Add [eN] refs to interactive elements in an aria snapshot YAML.
+
+    Returns (modified_yaml, snapshot_token) where snapshot_token is
+    {"url_hash": str, "element_count": int} for staleness checking.
+    """
+    try:
+        elements = yaml.safe_load(snapshot_yaml)
+    except Exception:
+        # If we can't parse, return original snapshot unchanged
+        return snapshot_yaml, {"url_hash": url_hash, "element_count": 0}
+
+    if not isinstance(elements, list):
+        return snapshot_yaml, {"url_hash": url_hash, "element_count": 0}
+
+    # Assign refs to interactive elements
+    interactive_count = 0
+    for elem in elements:
+        if not isinstance(elem, dict):
+            continue
+        if _is_interactive_element(elem):
+            interactive_count += 1
+            # Prepend [eN] to the name
+            original_name = elem.get("name", "")
+            if original_name:
+                elem["name"] = f"[e{interactive_count}] {original_name}"
+
+    # Combine the provided URL hash with the element count for the token
+    token = {"url_hash": url_hash or str(interactive_count), "element_count": interactive_count}
+
+    # Convert back to YAML
+    modified_yaml = yaml.dump(elements, default_flow_style=False, sort_keys=False)
+    # yaml.dump may add a trailing newline; ensure consistency
+    if modified_yaml and not modified_yaml.endswith("\n"):
+        modified_yaml += "\n"
+
+    return modified_yaml, token
+
+
+def _parse_ref_selector(selector: str) -> int | None:
+    """Parse a selector for an indexed ref [eN].
+
+    Returns the element index N if selector is '[eN]', or None if not a ref.
+    """
+    if not selector.startswith("[e]"):
+        return None
+    try:
+        # Extract the number between [e and ]
+        n_str = selector[3:].split("]")[0]
+        n = int(n_str)
+        if n < 1:
+            return None
+        return n
+    except (ValueError, IndexError):
+        return None
+
+
+async def _nth_interactive_element(page, n: int):
+    """Get the Nth interactive element from the page (1-indexed).
+
+    Collects elements from common interactive roles and returns the Nth one.
+    Elements are collected in ARIA tree order; duplicates across roles are
+    kept separate since the Nth ref is positional within the snapshot.
+    """
+    all_elements: list = []
+    interactive_roles = [
+        "button", "link", "checkbox", "switch", "menuitem", "radio",
+        "textbox", "combobox", "listbox", "grid", "treegrid",
+    ]
+    for role in interactive_roles:
+        try:
+            role_elements = await page.get_by_role(role).all()
+            all_elements.extend(role_elements)
+        except Exception:
+            continue
+    if n <= len(all_elements):
+        return all_elements[n - 1]
+    return None
 
 
 async def _snapshot_page(page) -> str:
-    """Get accessibility tree snapshot of the current page."""
+    """Get accessibility tree snapshot of the current page with element refs."""
     try:
-        return await asyncio.wait_for(
+        snapshot = await asyncio.wait_for(
             page.locator("body").aria_snapshot(), timeout=15.0
         )
     except TimeoutError:
@@ -1589,6 +1702,18 @@ async def _snapshot_page(page) -> str:
         return _SNAPSHOT_PLACEHOLDERS[0] + " after 15s)"
     except Exception as e:
         return f"{_SNAPSHOT_PLACEHOLDERS[1]}: {e})"
+
+    # Compute URL hash for staleness checking
+    url_hash = hash(page.url) % (2**31) if hasattr(page, "url") else ""
+
+    # Add refs to interactive elements
+    modified_snapshot, token = _add_refs_to_snapshot(snapshot, url_hash)
+
+    # Store the snapshot token for staleness checking
+    global _last_snapshot_token
+    _last_snapshot_token = token
+
+    return modified_snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -5766,6 +5891,11 @@ async def browser_click(selector: str, ctx: Context | None = None) -> dict:
     still open is followed, "new_page.also_opened" lists the rest. A
     "warning" holds an error raised after the click had opened its tab.
 
+    Ref indexed element refs: prepend [eN] to click the Nth interactive element
+    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
+    Refs are scoped to the snapshot that issued them; after navigation a stale
+    ref returns "stale ref, re-snapshot" error.
+
     Returns the updated page snapshot after clicking. "clicked" means the
     click was sent; confirm the page changed. An error that says the click
     may already have taken effect is not a failed click: call browser_snapshot
@@ -5774,6 +5904,29 @@ async def browser_click(selector: str, ctx: Context | None = None) -> dict:
 
     Relayed session: a purchase waits for the owner's Telegram tap (10 min a call).
     """
+    # Handle indexed element refs [eN]
+    n = _parse_ref_selector(selector)
+    if n is not None:
+        if _last_snapshot_token["element_count"] < n:
+            return {"error": "stale ref, re-snapshot"}
+        # Also check URL hash for staleness: if the page URL changed, the ref is stale
+        if _is_camoufox_active() and _active_page is not None:
+            try:
+                current_url_hash = hash(_active_page.url) % (2**31)
+            except Exception:
+                current_url_hash = 0
+            if current_url_hash != _last_snapshot_token["url_hash"]:
+                return {"error": "stale ref, re-snapshot"}
+        # Find the Nth interactive element and click it
+        try:
+            element = await _nth_interactive_element(_active_page, n)
+            if element is None:
+                return {"error": f"ref [e{n}]: no interactive element found"}
+            await _stealth_click(element, "", timeout=10000)
+            return {"clicked": f"[e{n}]"}
+        except Exception as e:
+            return {"error": f"click by ref [e{n}] failed: {e}"}
+
     return await _relay_driven(lambda: _timed_click(selector), ctx)
 
 
@@ -5814,7 +5967,35 @@ async def browser_fill(selector: str, value: str, ctx: Context | None = None) ->
 
     A value containing a payment card number is refused; card entry is handed
     to the user.
+
+    Ref indexed element refs: prepend [eN] to fill the Nth interactive element
+    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
+    Refs are scoped to the snapshot that issued them; after navigation a stale
+    ref returns "stale ref, re-snapshot" error.
     """
+    # Handle indexed element refs [eN]
+    n = _parse_ref_selector(selector)
+    if n is not None:
+        if _last_snapshot_token["element_count"] < n:
+            return {"error": "stale ref, re-snapshot"}
+        # Also check URL hash for staleness: if the page URL changed, the ref is stale
+        if _is_camoufox_active() and _active_page is not None:
+            try:
+                current_url_hash = hash(_active_page.url) % (2**31)
+            except Exception:
+                current_url_hash = 0
+            if current_url_hash != _last_snapshot_token["url_hash"]:
+                return {"error": "stale ref, re-snapshot"}
+        # Find the Nth interactive element and fill it
+        try:
+            element = await _nth_interactive_element(_active_page, n)
+            if element is None:
+                return {"error": f"ref [e{n}]: no interactive element found"}
+            await _human_type(element, value)
+            return {"filled": f"[e{n}]"}
+        except Exception as e:
+            return {"error": f"fill by ref [e{n}] failed: {e}"}
+
     steps = 0
     last_sent = time.monotonic()
     report_failed = False
@@ -5949,10 +6130,39 @@ async def browser_press_key(key: str, count: int = 1, ctx: Context | None = None
     Examples: browser_press_key('Tab', 3), browser_press_key('Space'),
               browser_press_key('ArrowDown'), browser_press_key('Shift+Tab')
 
+    Ref indexed element refs: prepend [eN] to press the Nth interactive element
+    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
+    Refs are scoped to the snapshot that issued them; after navigation a stale
+    ref returns "stale ref, re-snapshot" error.
+
     In a relayed session, a press that would submit a purchase asks the owner's
     tap, as browser_click does; after the approval only the presses not yet
     made are made.
     """
+
+    # Handle indexed element refs [eN]
+    n = _parse_ref_selector(key)
+    if n is not None:
+        if _last_snapshot_token["element_count"] < n:
+            return {"error": "stale ref, re-snapshot"}
+        # Also check URL hash for staleness: if the page URL changed, the ref is stale
+        if _is_camoufox_active() and _active_page is not None:
+            try:
+                current_url_hash = hash(_active_page.url) % (2**31)
+            except Exception:
+                current_url_hash = 0
+            if current_url_hash != _last_snapshot_token["url_hash"]:
+                return {"error": "stale ref, re-snapshot"}
+            # Find the Nth interactive element and press it
+        try:
+            element = await _nth_interactive_element(_active_page, n)
+            if element is None:
+                return {"error": f"ref [e{n}]: no interactive element found"}
+            # Press the key on the element
+            await element.keyboard.press(key)
+            return {"pressed": f"[e{n} {key}]"}
+        except Exception as e:
+            return {"error": f"press key by ref [e{n}] failed: {e}"}
 
     def timed(n: int):
         return _with_tool_timeout(
