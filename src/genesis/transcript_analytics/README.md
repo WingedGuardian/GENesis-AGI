@@ -116,6 +116,11 @@ are still alive. With the default root only, an ingest also removes `private-*`
 folders that older versions left directly under it, once they are 2 hours old.
 Nothing else under an overridden `TA_DUCKDB_TMP` is ever touched, so a shared
 root's other folders, including any left there by older versions, stay put.
+
+A source that grows while it is extracted (a live transcript) is stored as read,
+up to its size at the start, under that size's fingerprint; the next ingest sees
+the change and rebuilds it with the tail. A source that shrank, was replaced, or
+whose bytes below the old end changed still fails closed for that run.
 The independent storage tests require no query/reconciliation modules.
 
 ## Disposable snapshots

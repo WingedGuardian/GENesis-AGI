@@ -174,7 +174,7 @@ async def _with_full_result(http: httpx.AsyncClient, summary: dict) -> dict:
 async def genesis_ask(
     message: str,
     context_id: str | None = None,
-    profile: Literal["observe", "interact"] = "observe",
+    profile: Literal["observe", "interact"] | None = None,
     effort: Literal["low", "medium", "high"] | None = None,
     in_reply_to: str | None = None,
     message_id: str | None = None,
@@ -189,11 +189,12 @@ async def genesis_ask(
     Genesis starts with NO knowledge of this session: write a self-contained
     brief (goal, relevant facts, file contents it needs, what done looks like).
     Pass context_id from an earlier answer to continue that conversation.
-    profile: "observe" (default: read-only, answers questions, cheaper model)
-    or "interact" (can act: send messages, file reports, browse; runs on the
-    largest model). Choose interact only when Genesis must DO something, and
-    name the exact destination (which server and channel, which repo, which
-    person): Genesis can act only where it has access.
+    profile: omit it to let Genesis choose: a same-owner agent gets "interact"
+    (can act: send messages, file reports, browse; runs on the largest model)
+    when Genesis's autonomy level allows it, else "observe"; a cross-owner
+    agent gets "observe". Pass "observe" to keep a question read-only. When
+    Genesis must DO something, name the exact destination (which server and
+    channel, which repo, which person): it can act only where it has access.
     in_reply_to: the message_id of a genesis_inbox message this answers; it
     needs that message's context_id too.
     message_id: pass the message_id an earlier call returned to retry that
@@ -203,7 +204,7 @@ async def genesis_ask(
     if in_reply_to and not context_id:
         return {"error": "in_reply_to needs the context_id of the message being answered."}
     deadline = _deadline(wait_s)
-    meta: dict = {"profile": profile}
+    meta: dict = {"profile": profile} if profile else {}
     if effort:
         meta["effort"] = effort
     if in_reply_to:
@@ -342,8 +343,6 @@ async def genesis_health() -> dict:
     async with _client() as http:
         r = await _request(http, "GET", "/health")
         return r.data if r.status == 200 and isinstance(r.data, dict) else _error(r)
-
-
 
 
 if __name__ == "__main__":
