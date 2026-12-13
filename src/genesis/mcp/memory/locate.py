@@ -199,6 +199,7 @@ def _list_worktrees(repo_root: Path) -> list[Path]:
     """
     stdout = _run_worktree_list(repo_root, zipped=True)
     if stdout is None:
+        logger.info("locate: git does not support -z fallback to plain porcelain format")
         stdout = _run_worktree_list(repo_root, zipped=False)
     if stdout is None:
         return []
