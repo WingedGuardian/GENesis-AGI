@@ -315,13 +315,11 @@ async def memory_recall(
     # Hard-gate: when time_range is specified, filter results to only include
     # memories that fall within the range. This prevents off-window high-score
     # memories from outranking the correct in-window result (issue #4047).
-    #
-    # Membership is checked for the retrieved ids themselves, NOT against
-    # ``event_boost_ids``: that set is the boost candidate pool capped at
-    # ``limit * 3`` (newest first), so using it as the exclusion list would
-    # discard a valid in-range hybrid hit whenever more than ``3 * limit``
-    # event-linked memories fall in the range (PR #5614 review).
-    if time_range_bounds and event_boost_ids:
+    # The gate applies whenever a time_range is given — not only when the
+    # event-calendar pool is non-empty — so a range with no events still
+    # excludes off-window results, and knowledge-base results and memories
+    # with no event row are excluded under a range.
+    if time_range_bounds:
         try:
             from genesis.db.crud import memory_events
 
