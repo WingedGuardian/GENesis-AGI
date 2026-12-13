@@ -1,0 +1,81 @@
+# Mark open pull requests with no activity for 30 days, so old work is visible
+# instead of silently aging in the queue.
+#
+# It only MARKS. A pull request with no update, push or comment for 30 days gets
+# the `stale` label and one comment. Later activity removes the label at the next
+# daily run (`remove-stale-when-updated` defaults to true). It never closes a pull
+# request, never deletes a branch and never touches issues: deciding what happens to
+# an old pull request stays with a maintainer. Pull requests labelled `parked` or
+# `needs-architecture-session` are idle on purpose and are never marked.
+#
+# Operator levers, no code change needed:
+#   * Repository variable STALE_PR_MODE. Only `live` lets it write (GitHub compares
+#     strings case-insensitively, so `LIVE` counts too); unset or any other value
+#     runs actions/stale's debug mode, which reads and logs what it would do and
+#     writes nothing. It ships unset.
+#   * Disabling the workflow in the Actions UI turns it off entirely.
+#   Turning it off does not remove labels it already applied; Genesis's idle-PR
+#   line ages a PR by its marking only while nothing has touched the PR since, so a
+#   label left behind never inflates an age.
+#
+# Labels and comments made with GITHUB_TOKEN start no other workflow runs, so a
+# marking pass does not re-run the merge gate or CI on the PRs it touches. The
+# merge gate does read github-actions[bot] comments; the message below carries no
+# review verdict marker (tests/test_scripts/test_stale_pr_workflow.py checks it
+# against the gate's own patterns).
+name: Stale pull requests
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: stale-prs
+  cancel-in-progress: false
+
+permissions:
+  actions: write # actions/stale keeps its progress between runs in the Actions cache
+  issues: write # labels and comments on a pull request go through the issues API
+  pull-requests: write
+
+jobs:
+  mark:
+    runs-on: ubuntu-latest
+    # The project floor (no measured bound): a pass reads the open issue and PR
+    # lists and takes about a minute, so this only stops a hung run holding a
+    # runner from the account's shared pool for GitHub's six-hour default.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          debug-only: ${{ vars.STALE_PR_MODE != 'live' }}
+          days-before-pr-stale: 30
+          days-before-issue-stale: -1
+          days-before-close: -1
+          days-before-pr-close: -1
+          days-before-issue-close: -1
+          # actions/stale matches labels case-insensitively, so an issue someone
+          # labelled `stale` by hand would otherwise lose it on its next update.
+          remove-issue-stale-when-updated: false
+          stale-pr-label: stale
+          exempt-pr-labels: parked,needs-architecture-session
+          stale-pr-message: >
+            Thanks for this pull request. It has had no activity for 30 days, so
+            it is marked `stale` to keep it visible in the queue. Nothing will be
+            closed automatically: a new commit or comment removes the label at
+            the next daily check, and a maintainer decides what happens next. If you are still working
+            on it, a short note about where it stands helps.
+          # actions/stale counts its API calls against this budget. It walks the
+          # whole open issue list, pull requests included, 100 per page and one
+          # operation per page, even with issue marking off. Marking a pull
+          # request costs about 4 operations, and each run re-checks every
+          # still-labelled pull request for activity at about 2 to 3
+          # (src/classes/issues-processor.ts, v11.0.0). A local debug run of this
+          # configuration on 2026-12-12 read 1,844 open issues and pull requests
+          # (19 pages) and would have marked 25 pull requests for about 100
+          # operations. 400 covers the pages even if all 86 then-open pull
+          # requests carried the label (19 + 86 x 3 = 277), with room to spare;
+          # a run that still runs out resumes from its saved state next day. It is well under GITHUB_TOKEN's 1,000-requests-an-hour budget
+          # for this repository, spent once a day.
+          operations-per-run: 400
