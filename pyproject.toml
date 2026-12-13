@@ -258,9 +258,12 @@ strict = false
 # this config. List the per-module strict flags explicitly instead.
 # `warn_redundant_casts` is the one strict flag mypy only supports globally
 # (it is not in PER_MODULE_OPTIONS, so an override would drop it with a
-# warning); CI passes `--strict` on the command line for these three
-# packages to keep that flag. The permissive baseline above stays in force
-# for everything else.
+# warning); CI passes `--warn-redundant-casts` on the command line for these
+# three packages to keep that flag — not `--strict`, which would re-enable
+# every strict flag globally, imported non-target modules included, despite
+# `--follow-imports=silent` suppressing their diagnostics. The explicit
+# per-module flags above already supply the remaining strict checks for the
+# three target packages. The permissive baseline stays in force elsewhere.
 [[tool.mypy.overrides]]
 module = ["genesis.calibration", "genesis.calibration.*"]
 disallow_any_generics = true

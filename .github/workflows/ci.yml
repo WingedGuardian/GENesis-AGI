@@ -54,13 +54,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install mypy
-        run: pip install mypy
+        # PINNED, like ruff in the lint job: an unpinned mypy release can
+        # change the strict flag set / diagnostics under this job with no
+        # change in this repo. Pinned to the version verified locally.
+        run: pip install 'mypy==2.4.1'
       - name: Run mypy
         # Run mypy on the src/ genesis packages; report errors per-package.
         # The three packages below carry explicit per-module strict flags in
         # pyproject.toml (`strict = true` in an override would spill globally).
-        # `--strict` here adds the one global-only strict flag
-        # (`warn_redundant_casts`) for these targeted runs only.
+        # `--warn-redundant-casts` adds the one global-only strict flag
+        # (`warn_redundant_casts`) for these targeted runs only; NOT
+        # `--strict`, which would re-enable every strict flag globally for
+        # imported non-target modules (silent only hides their diagnostics).
         # All other packages use the permissive baseline (ignore_missing_imports).
         run: |
           # Collect per-package error counts. mypy takes filesystem paths,
@@ -80,8 +85,30 @@ jobs:
           )
           for pkg in "${PACKAGES[@]}"; do
             echo "=== mypy: $pkg ==="
-            { mypy --strict --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
+            { mypy --warn-redundant-casts --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
           done
+      - name: Summarize mypy error counts
+        # Per-package counts together in one place (log + job summary), so
+        # they are readable without opening each artifact file. The count is
+        # mypy's own "Found N errors" total per package file; `Success` (or
+        # no Found line) counts as 0, and a missing Found line falls back to
+        # counting `: error:` lines.
+        run: |
+          {
+            echo "## mypy errors per package"
+            echo ""
+            echo "| Package | Errors |"
+            echo "| --- | ---: |"
+            for f in mypy-results/*.txt; do
+              [ -e "$f" ] || continue
+              count="$(grep -oE 'Found [0-9]+ errors?' "$f" | head -n 1 | awk '{print $2}' || true)"
+              if [ -z "$count" ]; then
+                if grep -q '^Success:' "$f"; then count=0; else count="$(grep -c ': error:' "$f" || true)"; fi
+              fi
+              echo "| $(basename "$f" .txt) | $count |"
+              echo "mypy: $(basename "$f" .txt): $count errors"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish mypy results
         # Upload mypy output as an artifact for review; the job exits 0
         # (continue-on-error) so it does not block merges until a follow-up
