@@ -171,6 +171,15 @@ class TestSanitizeForSpeech:
         assert sanitize_for_speech("$3.15") == "3.15 dollars"
         assert sanitize_for_speech("It cost $3.15 total.") == "It cost 3.15 dollars total."
 
+    def test_dollar_amount_sentence_comma_not_swallowed(self):
+        # A comma after an integer amount is sentence punctuation, not a
+        # thousands separator: it must stay after "dollars".
+        assert sanitize_for_speech("price $5, tax $1") == "price 5 dollars, tax 1 dollars"
+        assert sanitize_for_speech("Total: $1,234.56") == "Total: 1,234.56 dollars"
+
+    def test_adjacent_dollar_amounts_do_not_fuse(self):
+        assert sanitize_for_speech("$5$6") == "5 dollars 6 dollars"
+
     def test_less_than_survives_with_meaning(self):
         assert sanitize_for_speech("<5s") == "less than 5s"
         assert sanitize_for_speech("latency <5s") == "latency less than 5s"
@@ -201,6 +210,15 @@ class TestSanitizeForSpeech:
         settings = SanitizationSettings(max_chars=10)
         result = sanitize_for_speech("a" * 100, settings)
         assert len(result) == 10
+
+    def test_nonpositive_max_chars_means_no_limit(self):
+        # 0 is the "disable truncation" sentinel; a negative budget must
+        # not slice from the end of the text (either strip mode).
+        text = "hello world and more text here"
+        assert sanitize_for_speech(text, SanitizationSettings(max_chars=-5)) == text
+        assert sanitize_for_speech(
+            text, SanitizationSettings(strip_markdown=False, max_chars=-1)
+        ) == text
 
     def test_no_strip_when_disabled(self):
         settings = SanitizationSettings(strip_markdown=False, max_chars=5000)

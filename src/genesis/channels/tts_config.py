@@ -227,7 +227,10 @@ _SPEAKABLE_SYMBOLS = {
     "$": "dollars",
 }
 _SPEAKABLE_SYMBOL_RE = re.compile(r"[<>{}\[\]|\\;$]")
-_DOLLAR_AMOUNT_RE = re.compile(r"\$(\d[\d,]*(?:\.\d+)?)")
+# Thousands grouping requires exactly three digits after each comma, so a
+# sentence comma after an integer amount ("$5, tax $1") is not swallowed
+# into the amount (which spoke as "5, dollars").
+_DOLLAR_AMOUNT_RE = re.compile(r"\$(\d+(?:,\d{3})*(?:\.\d+)?)")
 
 # Truncation marker appended (within budget) when speech is cut, so ending
 # mid-text is announced instead of silent. The bare-ellipsis fallback covers
@@ -242,8 +245,11 @@ def _render_symbols_for_speech(text: str) -> str:
     text = text.replace("<=", " less than or equal to ")
     text = text.replace(">=", " greater than or equal to ")
     text = text.replace("->", " to ").replace("=>", " to ")
-    # "$3.15" reads as an amount, not "dollars 3.15".
-    text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars", text)
+    # "$3.15" reads as an amount, not "dollars 3.15". The trailing space
+    # keeps adjacent amounts ("$5$6") from fusing into "dollars6"; the
+    # caller's whitespace collapse and space-before-punctuation pass
+    # absorb it everywhere else.
+    text = _DOLLAR_AMOUNT_RE.sub(r"\1 dollars ", text)
     return _SPEAKABLE_SYMBOL_RE.sub(
         lambda m: f" {_SPEAKABLE_SYMBOLS[m.group()]} ", text
     )
@@ -255,7 +261,9 @@ def _truncate_for_speech(text: str, max_chars: int) -> str:
     Budgets too small for the spoken suffix fall back to a bare ellipsis,
     and tiny ones to a plain cut; the result never exceeds max_chars.
     """
-    if not max_chars or len(text) <= max_chars:
+    # max_chars <= 0 means "no limit" (0 is the sentinel callers pass to
+    # disable truncation); a negative budget must not slice from the end.
+    if max_chars <= 0 or len(text) <= max_chars:
         return text
     if max_chars >= len(_TRUNCATED_SUFFIX) + 4:
         suffix = _TRUNCATED_SUFFIX
