@@ -158,10 +158,8 @@ collision visible; it does not prevent one. So the standing rule still governs:
 every other worktree is an active session until shown otherwise, the PR is not
 yours to work if it is live, and you never `git worktree remove` it.
 
-A claim lock whose pid is live means the PR is not this session's to touch:
-the worktree is owned by a running Claude Code session.  If the script
-`python3 scripts/worktree_liveness.py <worktree>` exits non-zero because of a
-claim lock with a live pid, do not write to that worktree.
+A claim lock whose pid is a live process other than this session's own
+process or its parent means the PR is not this session's to touch.
 
 **If the build worktree was archived by the reaper** (its
 `git worktree list --porcelain` entry reads `locked archived by the reaper -> …`),

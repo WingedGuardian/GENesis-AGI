@@ -43,6 +43,14 @@ def _dead_pid() -> int:
     return proc.pid
 
 
+def _live_pid() -> subprocess.Popen:
+    """A live process that is neither the test process nor the script's
+    parent (the script runs as this test process's child, so its parent pid
+    is this process's pid -- a lock on that pid is 'own', see the own-lock
+    test). The caller must terminate it."""
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+
 # ---------------------------------------------------------------------------
 # Helper: run the script, optionally under an isolated HOME / extra env
 # ---------------------------------------------------------------------------
@@ -299,13 +307,33 @@ def test_recent_files_sibling_not_matched(
 def test_lock_live_claim_pid_exit_nonzero(
     bare_worktree: Path, fake_home: Path, tmp_path: Path
 ) -> None:
-    wt = _add_locked_worktree(bare_worktree, tmp_path / "wt-live", "feature/live", os.getpid())
+    sleeper = _live_pid()
+    try:
+        wt = _add_locked_worktree(bare_worktree, tmp_path / "wt-live", "feature/live", sleeper.pid)
+
+        exit_code, stderr = _run_script(str(wt), home=fake_home)
+        assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+        assert "Claim lock LIVE" in stderr
+        assert f"(pid {sleeper.pid})" in stderr
+        assert "safe to write" not in stderr
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=30)
+
+
+def test_lock_own_parent_pid_treated_as_own(
+    bare_worktree: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    """A claim lock naming the calling session's parent process is its own
+    lock, not another session's (issue #4389 correction). The script runs as
+    this test process's child, so its parent pid is this process's pid."""
+    wt = _add_locked_worktree(bare_worktree, tmp_path / "wt-own", "feature/own", os.getpid())
 
     exit_code, stderr = _run_script(str(wt), home=fake_home)
-    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
-    assert "Claim lock LIVE" in stderr
-    assert f"(pid {os.getpid()})" in stderr
-    assert "safe to write" not in stderr
+    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert "treated as own" in stderr
+    assert "Claim lock LIVE" not in stderr
+    assert "safe to write" in stderr
 
 
 def test_lock_selection_matches_requested_worktree(
@@ -314,27 +342,32 @@ def test_lock_selection_matches_requested_worktree(
     """With an earlier dead claim and a later live one, each worktree must
     be judged by its own lock — not the first lock in the listing."""
     dead = _dead_pid()
-    wt_dead = _add_locked_worktree(
-        bare_worktree, tmp_path / "wt-dead", "feature/dead", dead
-    )
-    wt_live = _add_locked_worktree(
-        bare_worktree, tmp_path / "wt-live2", "feature/live2", os.getpid()
-    )
+    sleeper = _live_pid()
+    try:
+        wt_dead = _add_locked_worktree(
+            bare_worktree, tmp_path / "wt-dead", "feature/dead", dead
+        )
+        wt_live = _add_locked_worktree(
+            bare_worktree, tmp_path / "wt-live2", "feature/live2", sleeper.pid
+        )
 
-    exit_code, stderr = _run_script(str(wt_live), home=fake_home)
-    assert exit_code == 1, f"expected exit 1 for live wt, got {exit_code}\nstderr={stderr!r}"
-    assert "Claim lock LIVE" in stderr
+        exit_code, stderr = _run_script(str(wt_live), home=fake_home)
+        assert exit_code == 1, f"expected exit 1 for live wt, got {exit_code}\nstderr={stderr!r}"
+        assert "Claim lock LIVE" in stderr
 
-    exit_code, stderr = _run_script(str(wt_dead), home=fake_home)
-    assert exit_code == 0, f"expected exit 0 for dead wt, got {exit_code}\nstderr={stderr!r}"
-    assert f"(pid {dead} not alive)" in stderr
-    assert f"(pid {{{dead}}} not alive)" not in stderr  # no literal placeholder
-    assert "safe to write" in stderr
+        exit_code, stderr = _run_script(str(wt_dead), home=fake_home)
+        assert exit_code == 0, f"expected exit 0 for dead wt, got {exit_code}\nstderr={stderr!r}"
+        assert f"(pid {dead} not alive)" in stderr
+        assert f"(pid {{{dead}}} not alive)" not in stderr  # no literal placeholder
+        assert "safe to write" in stderr
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=30)
 
 
 # ---------------------------------------------------------------------------
 # Test: dirty reporting — spaced filenames whole, renames to destination,
-# untracked files excluded, all printed even when the verdict is dead
+# untracked files excluded, tracked-dirty alone exits 1 (uncommitted work)
 # ---------------------------------------------------------------------------
 
 def test_dirty_spaced_tracked_file_and_untracked_excluded(
@@ -348,11 +381,14 @@ def test_dirty_spaced_tracked_file_and_untracked_excluded(
     (bare_worktree / "untracked.txt").write_text("new\n")
 
     exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
-    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    # Tracked-dirty alone is uncommitted work: exit non-zero, say so clearly,
+    # and never call it safe to write.
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
     assert "dirty files:" in stderr
     assert "my file.txt" in stderr
     assert "untracked.txt" not in stderr
-    assert "safe to write" in stderr
+    assert "uncommitted changes present" in stderr
+    assert "safe to write" not in stderr
 
 
 def test_dirty_rename_reports_destination(
@@ -364,9 +400,11 @@ def test_dirty_rename_reports_destination(
     _git(bare_worktree, "mv", "old name.txt", "new name.txt")
 
     exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
-    assert exit_code == 0, f"expected exit 0, got {exit_code}\nstderr={stderr!r}"
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
     assert "new name.txt" in stderr
     assert "old name.txt" not in stderr
+    assert "uncommitted changes present" in stderr
+    assert "safe to write" not in stderr
 
 
 # ---------------------------------------------------------------------------
@@ -385,10 +423,23 @@ def test_no_trailer_exit_zero(bare_worktree: Path, fake_home: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_multiple_worktrees(bare_worktree: Path, fake_home: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other_worktree"
+    _git(bare_worktree, "worktree", "add", str(other), "-b", "feature/other")
     exit_code_1, _ = _run_script(str(bare_worktree), home=fake_home)
-    exit_code_2, _ = _run_script(str(tmp_path / "other_worktree"), home=fake_home)
+    exit_code_2, _ = _run_script(str(other), home=fake_home)
     assert exit_code_1 == 0, f"expected exit 0 for first worktree, got {exit_code_1}"
     assert exit_code_2 == 0, f"expected exit 0 for second worktree, got {exit_code_2}"
+
+
+def test_git_log_failure_fails_closed(bare_worktree: Path, fake_home: Path) -> None:
+    """A failed trailer lookup (no origin/main ref, so `git log` errors) must
+    fail closed: exit non-zero, never read as 'no trailer' / safe to write."""
+    _git(bare_worktree, "update-ref", "-d", "refs/remotes/origin/main")
+
+    exit_code, stderr = _run_script(str(bare_worktree), home=fake_home)
+    assert exit_code == 1, f"expected exit 1, got {exit_code}\nstderr={stderr!r}"
+    assert "trailer lookup FAILED" in stderr
+    assert "safe to write" not in stderr
 
 
 # ---------------------------------------------------------------------------
