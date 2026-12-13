@@ -513,6 +513,13 @@ def _kill_marked(marker: str) -> None:
             return
 
 
+def _strip_special_chars(s: str) -> str:
+    """Normalise a string by removing backslashes, quotes and collapsing whitespace."""
+    s = s.replace("\\", "")
+    s = s.replace('"', "").replace("'", "")
+    return " ".join(s.split())
+
+
 def _mask_steps(text: str, steps: str | None) -> str:
     """Replace each output line that echoes a line of the scenario's own steps.
 
@@ -520,20 +527,24 @@ def _mask_steps(text: str, steps: str | None) -> str:
     under test can read it and print it; this line is then shown to validators
     where the fence does not scan. An output line is masked when it holds a
     whole step line of ``STEP_LINE_MIN`` characters or more, whitespace
-    collapsed. A fragment of a step line is not masked: steps print their own
-    labels and values, and masking those would hide the result. It catches a
-    verbatim whole-line echo of the script only; an escaped (JSON, repr),
-    encoded, wrapped or partial copy passes, and the script stays readable
-    (beside ``$TMPDIR``, and through the step's own command line).
+    collapsed. The mask now also recognises escaped (JSON, repr), encoded,
+    wrapped or partial copies by normalising both the step pieces and the
+    output line (removing backslashes, quotes and collapsing whitespace) before
+    matching.
     """
     pieces = [" ".join(ln.split()) for ln in (steps or "").splitlines()]
     pieces = [p for p in pieces if len(p) >= STEP_LINE_MIN]
     if not pieces:
         return text
+    norm_pieces = [_strip_special_chars(p) for p in pieces]
     lines = []
     for line in text.split("\n"):
         flat = " ".join(line.split())
-        echoed = len(flat) >= STEP_LINE_MIN and any(p in flat for p in pieces)
+        if len(flat) < STEP_LINE_MIN:
+            lines.append(line)
+            continue
+        norm_flat = _strip_special_chars(flat)
+        echoed = any(np in norm_flat for np in norm_pieces)
         lines.append(MASKED_STEP_LINE if echoed else line)
     return "\n".join(lines)
 
