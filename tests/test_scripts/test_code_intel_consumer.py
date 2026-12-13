@@ -287,6 +287,7 @@ def test_complete_matching_unclaimed_ack_is_a_predicate(consumer):
     log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
     assert ("native request not claimable (held, in flight, or no longer pending): "
             + consumer.repo + " (tools=gitnexus) - see status-recovery") in log
+    assert _alerts(consumer) == []  # not held (#5543): in flight or no longer pending
 
 
 def _alerts(consumer):
@@ -383,6 +384,98 @@ def test_deferral_clock_starts_at_the_first_unresolved_attempt(consumer):
     assert result.returncode == 0, result.stderr
     assert _history(consumer)[-1]["typed_applied_state"] == "consumed"
     assert q.deferred_seconds(consumer.hash, "gitnexus") == 0
+
+
+def test_provider_held_never_creates_or_converts_the_queue(queue):
+    """The hold check is read-only: no queue holds nothing, and an older queue is not converted."""
+    path = queue.database_path()
+    home = Path(os.environ["GENESIS_HOME"])
+
+    def state():
+        return sorted(str(p.relative_to(home)) for p in home.rglob("*")) if home.exists() else []
+
+    before = state()
+    assert queue.provider_held("4408aa696643ed00", "cbm") is False
+    assert state() == before and not path.exists()
+    queue._connect().close()  # an older (untyped) schema, as the creating connector leaves it
+    before, data = state(), path.read_bytes()
+    assert queue.provider_held("4408aa696643ed00", "cbm") is False
+    assert state() == before and path.read_bytes() == data
+
+
+def _hold(consumer, kind):
+    """Record (or clear) a safety hold through the queue's own writer, so provider_state
+    advances exactly as a real hazard does (by-name readers then see the row)."""
+    q = consumer.queue
+    db = q._connect()
+    try:
+        with q._transaction(db):
+            for row in db.execute("SELECT * FROM executions").fetchall():
+                before = dict(row)
+                db.execute("UPDATE executions SET safety_kind=? WHERE execution_seq=?",
+                           (kind, row["execution_seq"]))
+                after = dict(db.execute("SELECT * FROM executions WHERE execution_seq=?",
+                                        (row["execution_seq"],)).fetchone())
+                q._recovery.note_transition(db, before, after)
+        if kind is not None:
+            assert db.execute("SELECT hazard_revision FROM provider_state").fetchone()[0] >= 1
+    finally:
+        db.close()
+
+
+def test_recorded_provider_hold_queues_one_alert_until_cleared(consumer):
+    """#5543: a claim refused because the provider is held alerts right away."""
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0
+    assert q.provider_held(consumer.hash, "gitnexus") is False
+    _hold(consumer, "resource")
+    assert q.provider_held(consumer.hash, "gitnexus") is True
+    for _ in range(2):  # the second tick finds the key still queued
+        result = consumer.run()
+        assert result.returncode == 0, result.stderr
+        assert len(consumer.events()) == 1 and len(_history(consumer)) == 1
+        alerts = _alerts(consumer)
+        assert [(a["source"], a["title"], a["dedupe_key"]) for a in alerts] == [
+            ("code_intel", "Code-intel provider held", "code-intel-held:" + consumer.hash + ":gitnexus")]
+        body = alerts[0]["body"]
+        assert consumer.repo in body and "status-recovery --repo" in body and "accept-retry" in body
+        assert "unbound possible writer prevents retry" in body  # the one hold retry cannot clear
+        quoted = body.split("status-recovery --repo ", 1)[1].split(" --provider ", 1)[0]
+        parsed = subprocess.run(["bash", "-c", 'eval "set -- $1"; printf %s "$1"', "-", quoted],
+                                capture_output=True, text=True, check=True).stdout
+        assert parsed == consumer.repo  # the printed command is safe to paste
+    for path in (consumer.directory / ".genesis/alerts/queue").glob("*.json"):
+        path.unlink()
+    _hold(consumer, None)
+    result = _fault(consumer, "claim-native", _wire("1", "unclaimed", consumer.hash, "gitnexus"), 1)
+    assert result.returncode == 0, result.stderr
+    assert _alerts(consumer) == []
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "hold state unavailable" not in log
+
+
+@pytest.mark.parametrize("kind", ["malformed", "wrong-hash", "wrong-provider", "arity", "status", "busy"])
+def test_unreadable_hold_state_is_logged_and_the_tick_continues(consumer, kind):
+    q = consumer.queue
+    q.write_marker(consumer.repo, "gitnexus", "fast")
+    assert consumer.run(TEST_GITNEXUS_RC="1").returncode == 0
+    _hold(consumer, "resource")
+    fields = ["1", "provider-held", consumer.hash, "gitnexus", "1"]
+    if kind == "malformed":
+        fields[4] = "yes"
+    if kind == "wrong-hash":
+        fields[2] = ("1" if fields[2][0] == "0" else "0") + fields[2][1:]
+    if kind == "wrong-provider":
+        fields[3] = "cbm"
+    if kind == "arity":
+        fields.append("1")
+    status = {"status": 2, "busy": 75}.get(kind, 0)
+    result = _fault(consumer, "provider-held", _wire(*fields), status)
+    assert result.returncode == 0, result.stderr
+    assert _alerts(consumer) == []
+    log = (consumer.directory / ".genesis/code-intelligence-runner.log").read_text()
+    assert "hold state unavailable: " + consumer.repo + " (tools=gitnexus)" in log
 
 
 @pytest.mark.parametrize(
