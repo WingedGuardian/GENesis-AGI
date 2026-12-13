@@ -17,12 +17,13 @@ Each step: pre-alert → pre-snapshot → execute → wait → verify → post-a
 With recovery.live_engine on and the checkout on `live`, no action runs while
 update.lock blocks (live_drop.lock_blocks): execute() reads it before anything
 is counted, again after the snapshot, and the restart is queued under it (B2).
-RESTART_CONTAINER and SNAPSHOT_ROLLBACK run inside live_drop.hold, which holds
-update.lock for them (a deploy cannot take it between the read and the action,
+RESTART_CONTAINER, SNAPSHOT_ROLLBACK and VENV_REBUILD run inside
+live_drop.hold, which holds update.lock for them (a deploy cannot take it
+between the read and the action,
 #5058); RESOURCE_CLEAR's cleanup runs in the queued restart's own exec. An
 approved action's approval is judged again right before it runs (still_stands):
-for those two inside the hold, right before incus acts (_last_moment); for
-every other action in execute().
+for those held actions inside the hold, right before incus acts (_last_moment);
+for every other action in execute().
 """
 
 from __future__ import annotations
@@ -119,7 +120,16 @@ def _clear_cmd() -> str:
 #: _verdict_s() for the approval judged inside it.
 _RESTART_HOLD_S = 150
 #: The actions whose approval is judged inside their update.lock hold.
-_JUDGED_IN_HOLD = (RecoveryAction.RESTART_CONTAINER, RecoveryAction.SNAPSHOT_ROLLBACK)
+_JUDGED_IN_HOLD = (
+    RecoveryAction.RESTART_CONTAINER,
+    RecoveryAction.SNAPSHOT_ROLLBACK,
+    RecoveryAction.VENV_REBUILD,
+)
+#: The venv rebuild's bound, exec timeout and hold alike: creating the venv
+#: plus the editable install of Genesis (its dependency resolve and download,
+#: the bootstrap's own step) cannot fit the 120 s a container restart gets, so
+#: the bound is generous; the hold still releases on its own if this side dies.
+_VENV_REBUILD_TIMEOUT_S = 1800.0
 
 
 def _verdict_s(config: GuardianConfig) -> float:
@@ -370,7 +380,7 @@ class RecoveryEngine:
         # The approval judged last (#5058): health or a stand-down may have come
         # back since check.py's own check. The state goes back first, as it was
         # before the checkpoint; check.py then applies the verdict (SF-1). The
-        # two held actions are judged inside their hold instead (_last_moment).
+        # held actions are judged inside their hold instead (_last_moment).
         if action not in _JUDGED_IN_HOLD:
             try:
                 verdict = await still_stands() if still_stands is not None else "stands"
@@ -1082,14 +1092,35 @@ class RecoveryEngine:
     async def _venv_rebuild(self, container: str) -> tuple[bool, str]:
         """Rebuild the Python venv inside the container.
 
-        The interpreter is resolved in the container's login shell (the
-        bootstrap's PYTHON_BIN is assigned in its own process and is not
-        exported there), and a replacement venv is built beside the old one,
-        verified to run, swapped in, and verified again before the old one
-        is discarded — a failed rebuild never leaves the install with no
-        venv. A venv whose entry points are executable but
-        whose interpreter does not run counts as broken, and a missing pip is
-        repaired in place instead of costing the installed packages.
+        Under live_drop.hold, so no deploy can take update.lock and install
+        into the venv while it is being replaced (the checks in execute()
+        do not reserve the lock; approval is judged inside the hold, as for
+        a restart and a rollback).
+
+        The existing venv is judged first, in the container's login shell
+        (the bootstrap's PYTHON_BIN is assigned in its own process and is
+        not exported there): a venv whose interpreter runs and whose pip
+        actually executes (`pip --version`, not merely an executable bit —
+        a generated entry point keeps its creation path's shebang) is
+        healthy, and a pip that does not run is repaired in place —
+        `ensurepip --upgrade --default-pip` first, then a forced reinstall,
+        because measured ensurepip reports an already-installed pip
+        satisfied and recreates no missing launcher.
+
+        Only then is an outside interpreter sought, each candidate tried
+        until one runs a supported version (3.12 to under 3.15, the
+        checkout's requires-python). The broken venv is set aside at a
+        per-run path — a failed `mv` there stops the rebuild with the venv
+        untouched, never nesting the replacement inside it — and the
+        replacement is created AT the final path, so every generated entry
+        point is born pointing at it (a venv built beside it and moved
+        keeps the build path in its shebangs). Genesis is installed into
+        it under the guarded contract (scripts/lib/venv_setup.sh, with the
+        test/payments extras best-effort after) and its imports verified
+        (genesis.runtime and genesis.mcp.health, as the installer checks)
+        before the set-aside venv is discarded; any failure removes the
+        replacement and puts the old one back, so a failed rebuild never
+        leaves the install with no — or an empty — venv.
         Runs inside the container as the ubuntu user, outside the dependent
         process (the host Guardian), so it is safe to uninstall the runtime
         being rebuilt.
@@ -1097,57 +1128,82 @@ class RecoveryEngine:
         cname = self._config.container_name
         venv_cmd = (
             'venv="$HOME/genesis/.venv"\n'
-            'py="$(command -v python3.12 || command -v python3)"\n'
-            'if [ -z "$py" ] || ! "$py" -c "" >/dev/null 2>&1; then\n'
-            '    echo "No usable Python interpreter to build a venv; leaving $venv in place" >&2\n'
-            '    exit 1\n'
-            'fi\n'
-            'if [ -x "$venv/bin/python" ] && "$venv/bin/python" -c "" >/dev/null 2>&1; then\n'
-            '    if [ -x "$venv/bin/pip" ]; then\n'
+            'repo="$HOME/genesis"\n'
+            'valid_py() { "$1" -c "import sys; raise SystemExit(0 if (3, 12) <= sys.version_info[:2] < (3, 15) else 1)" >/dev/null 2>&1; }\n'
+            'pip_runs() { "$1/bin/pip" --version >/dev/null 2>&1; }\n'
+            'imports_genesis() { "$1/bin/python" -c "from genesis.runtime import GenesisRuntime; import genesis.mcp.health" >/dev/null 2>&1; }\n'
+            'if [ -x "$venv/bin/python" ] && valid_py "$venv/bin/python"; then\n'
+            '    if pip_runs "$venv"; then\n'
             '        echo "  Venv is healthy; nothing to rebuild"\n'
             '        exit 0\n'
             '    fi\n'
-            '    echo "  pip is missing; repairing it in place"\n'
-            '    if "$venv/bin/python" -m ensurepip --upgrade >/dev/null 2>&1 && [ -x "$venv/bin/pip" ]; then\n'
+            '    echo "  pip does not run; repairing it in place"\n'
+            '    "$venv/bin/python" -m ensurepip --upgrade --default-pip >/dev/null 2>&1 || true\n'
+            '    if ! pip_runs "$venv"; then\n'
+            '        "$venv/bin/python" -m pip install --quiet --force-reinstall pip >/dev/null 2>&1 || true\n'
+            '    fi\n'
+            '    if pip_runs "$venv"; then\n'
             '        echo "  Venv pip repaired"\n'
             '        exit 0\n'
             '    fi\n'
             'fi\n'
-            'tmp="${venv}.rebuild.$$"\n'
-            'rm -rf "$tmp"\n'
+            'py=""\n'
+            'for cand in python3.12 python3 python3.13 python3.14; do\n'
+            '    p="$(command -v "$cand" 2>/dev/null || true)"\n'
+            '    [ -n "$p" ] || continue\n'
+            '    if valid_py "$p"; then py="$p"; break; fi\n'
+            'done\n'
+            'if [ -z "$py" ]; then\n'
+            '    echo "No usable Python interpreter to build a venv; leaving $venv in place" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'old="${venv}.old.$$"\n'
+            'rm -rf "$old"\n'
+            'if [ -e "$venv" ] && ! mv "$venv" "$old"; then\n'
+            '    echo "Could not set the broken $venv aside; leaving it in place" >&2\n'
+            '    exit 1\n'
+            'fi\n'
+            'fail_restore() { rm -rf "$venv"; if [ -e "$old" ]; then mv "$old" "$venv"; fi; echo "$1" >&2; exit 1; }\n'
             'echo "  Creating replacement venv (using $py)..."\n'
-            'if ! "$py" -m venv "$tmp"; then\n'
-            '    rm -rf "$tmp"\n'
-            '    echo "Could not create a replacement venv; keeping $venv" >&2\n'
-            '    exit 1\n'
+            'if ! "$py" -m venv "$venv"; then\n'
+            '    fail_restore "Could not create a replacement venv; keeping the previous $venv"\n'
             'fi\n'
-            'if ! "$tmp/bin/python" -c "" >/dev/null 2>&1 || [ ! -x "$tmp/bin/pip" ]; then\n'
-            '    rm -rf "$tmp"\n'
-            '    echo "The replacement venv does not run (or has no pip); keeping $venv" >&2\n'
-            '    exit 1\n'
+            'if ! valid_py "$venv/bin/python" || ! pip_runs "$venv"; then\n'
+            '    fail_restore "The replacement venv does not run (or pip does not run); restored the previous $venv"\n'
             'fi\n'
-            'rm -rf "${venv}.old"\n'
-            'if [ -d "$venv" ]; then mv "$venv" "${venv}.old"; fi\n'
-            'if ! mv "$tmp" "$venv"; then\n'
-            '    rm -rf "$tmp"\n'
-            '    if [ -d "${venv}.old" ]; then mv "${venv}.old" "$venv"; fi\n'
-            '    echo "Could not swap in the replacement venv" >&2\n'
-            '    exit 1\n'
+            'if [ -f "$repo/scripts/lib/venv_setup.sh" ]; then\n'
+            '    . "$repo/scripts/lib/venv_setup.sh"\n'
+            '    if ! editable_install_guarded "$repo" "$venv"; then\n'
+            '        fail_restore "Genesis would not install into the replacement venv; restored the previous $venv"\n'
+            '    fi\n'
+            '    install_runtime_extras "$repo" "$venv" || echo "  WARNING: test/payments packages incomplete (non-fatal; a later update syncs them)"\n'
+            'else\n'
+            '    if ! "$venv/bin/pip" install --quiet -e "$repo" >/dev/null 2>&1; then\n'
+            '        fail_restore "Genesis would not install into the replacement venv; restored the previous $venv"\n'
+            '    fi\n'
             'fi\n'
-            'if ! "$venv/bin/python" -c "" >/dev/null 2>&1 || [ ! -x "$venv/bin/pip" ]; then\n'
-            '    rm -rf "$venv"\n'
-            '    if [ -d "${venv}.old" ]; then mv "${venv}.old" "$venv"; fi\n'
-            '    echo "The rebuilt venv does not run (or has no pip); restored the previous $venv" >&2\n'
-            '    exit 1\n'
+            'if ! imports_genesis "$venv"; then\n'
+            '    fail_restore "Genesis does not import from the replacement venv; restored the previous $venv"\n'
             'fi\n'
-            'rm -rf "${venv}.old"\n'
+            'if ! valid_py "$venv/bin/python" || ! pip_runs "$venv"; then\n'
+            '    fail_restore "The rebuilt venv does not run (or pip does not run); restored the previous $venv"\n'
+            'fi\n'
+            'rm -rf "$old"\n'
             'echo "  Venv rebuilt"'
         )
-        rc, out, stderr = await _run_subprocess(
-            "incus", "exec", cname, "--",
-            "su", "-", "ubuntu", "-c", venv_cmd,
-            timeout=120.0,
-        )
+        async with live_drop.hold(
+            self._config, approved=self._approved,
+            max_s=_VENV_REBUILD_TIMEOUT_S + _verdict_s(self._config),
+        ) as hold:
+            if hold.kind:
+                return False, _held(f"the venv was not rebuilt: {hold.why}", True, hold.kind)
+            if why := await self._last_moment(hold, "the venv was not rebuilt"):
+                return False, why
+            rc, out, stderr = await _run_subprocess(
+                "incus", "exec", cname, "--",
+                "su", "-", "ubuntu", "-c", venv_cmd,
+                timeout=_VENV_REBUILD_TIMEOUT_S,
+            )
         if rc != 0:
             return False, f"Venv rebuild failed (exit {rc}): {stderr or out or 'no output'}"
         last = out.splitlines()[-1].strip() if out else ""

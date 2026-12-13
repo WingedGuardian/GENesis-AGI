@@ -2104,7 +2104,11 @@ async def test_a_last_moment_check_that_raises_restores_the_checkpoint(tmp_path)
 
 # ── #5182 round 2: the two held actions judge the approval inside the hold ────
 
-_IN_HOLD = [RecoveryAction.RESTART_CONTAINER, RecoveryAction.SNAPSHOT_ROLLBACK]
+_IN_HOLD = [
+    RecoveryAction.RESTART_CONTAINER,
+    RecoveryAction.SNAPSHOT_ROLLBACK,
+    RecoveryAction.VENV_REBUILD,
+]
 
 
 def _spawn_seen(monkeypatch, order):
@@ -2127,7 +2131,9 @@ def _back():
 
 
 def _acted(box, snaps) -> bool:
-    return bool(box.sent("incus restart") or box.sent("incus start")) or snaps.restore.await_count > 0
+    return bool(
+        box.sent("incus restart") or box.sent("incus start") or box.sent("genesis/.venv")
+    ) or snaps.restore.await_count > 0
 
 
 @pytest.mark.parametrize("verdict", ["recovered", "stood_down"])
@@ -2251,7 +2257,9 @@ async def test_the_held_actions_are_judged_once_inside_the_hold(monkeypatch, act
     box = LockBox()
 
     async def container(*args, **kw):  # the act recorded when incus receives it
-        if args[:2] in (("incus", "restart"), ("incus", "start")):
+        if args[:2] in (("incus", "restart"), ("incus", "start")) or (
+            args[:2] == ("incus", "exec") and ".venv" in str(args[-1])
+        ):
             order.append("act")
         return await box(*args, **kw)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -698,26 +699,32 @@ class TestRecoveryVenvRebuild:
     def _python(
         cls, bin_dir: Path, *, alive: bool = True, venv_rc: int = 0,
         ensurepip_rc: int = 0, built_python_runs: bool = True,
-        built_pip: bool = True,
+        built_pip: bool = True, name: str = "python3.12",
+        import_genesis: bool = True, install_fails: bool = False,
     ) -> Path:
-        """An outside interpreter: `-c` says whether it runs, `-m venv` builds
-        a venv whose python is this same stub, `-m ensurepip` adds its pip.
-        `built_python_runs`/`built_pip` say what `-m venv` produces instead:
-        a venv whose interpreter does not run, or with no pip, exercises the
-        verification that must keep the old venv."""
+        """An outside interpreter: `-c` says whether it runs (a code string
+        mentioning genesis.runtime follows `import_genesis` instead), `-m venv`
+        builds a venv whose python is this same stub, `-m ensurepip` adds its
+        pip. `built_python_runs`/`built_pip` say what `-m venv` produces
+        instead: a venv whose interpreter does not run, or with no pip,
+        exercises the verification that must keep the old venv.
+        `install_fails`: the built pip refuses `install` (but answers
+        `--version`), exercising the install-validation rollback."""
         built_python = (
             'cp "$0" "$3/bin/python"'
             if built_python_runs
             else "printf '#!/bin/bash\\nexit 1\\n' > \"$3/bin/python\"; chmod +x \"$3/bin/python\""
         )
         built_pip_line = (
-            "printf '#!/bin/bash\\nexit 0\\n' > \"$3/bin/pip\"; chmod +x \"$3/bin/pip\""
+            "printf '#!/bin/bash\\nif [ \"$1\" = install ]; then exit 1; fi\\nexit 0\\n' > \"$3/bin/pip\"; chmod +x \"$3/bin/pip\""
+            if built_pip and install_fails
+            else "printf '#!/bin/bash\\nexit 0\\n' > \"$3/bin/pip\"; chmod +x \"$3/bin/pip\""
             if built_pip
             else ":"
         )
-        return cls._stub(bin_dir / "python3.12", f"""\
+        return cls._stub(bin_dir / name, f"""\
 case "$1" in
--c) exit {0 if alive else 1} ;;
+-c) case "$2" in *genesis.runtime*) exit {0 if import_genesis else 1} ;; *) exit {0 if alive else 1} ;; esac ;;
 -m)
     case "$2" in
     venv)
@@ -737,9 +744,11 @@ exit 0""")
     @staticmethod
     def _venv(
         home: Path, *, python_runs: bool = True, pip: bool = True,
-        ensurepip_creates_pip: bool = True,
+        ensurepip_creates_pip: bool = True, pip_install_creates_pip: bool = False,
     ) -> Path:
-        """An existing venv with a marker standing in for installed packages."""
+        """An existing venv with a marker standing in for installed packages.
+        `pip_install_creates_pip`: `-m pip install` (the forced reinstall)
+        restores the launcher ensurepip left missing."""
         venv = home / "genesis" / ".venv"
         (venv / "bin").mkdir(parents=True)
         python = venv / "bin" / "python"
@@ -751,9 +760,20 @@ exit 0""")
             if ensurepip_creates_pip
             else ":"
         )
+        pip_line = (
+            """v="$(dirname "$(dirname "$0")")"
+    printf '#!/bin/bash\\nexit 0\\n' > "$v/bin/pip"
+    chmod +x "$v/bin/pip"
+"""
+            if pip_install_creates_pip
+            else ":"
+        )
         python.write_text(f"""#!/bin/bash
 if [ "$1" = -m ] && [ "$2" = ensurepip ]; then
     {ensurepip_line}
+fi
+if [ "$1" = -m ] && [ "$2" = pip ]; then
+    {pip_line}
 fi
 exit {0 if python_runs else 1}
 """)
@@ -834,11 +854,113 @@ exit {0 if python_runs else 1}
         self, engine: RecoveryEngine, tmp_path,
     ) -> None:
         home = tmp_path / "home"
-        marker = self._venv(home)
+        marker = self._venv(home, python_runs=False)
         empty = tmp_path / "empty"
         empty.mkdir()
         ok, detail = await self._rebuild(engine, home, str(empty))
         assert not ok and "No usable Python" in detail, detail
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_healthy_venv_needs_no_external_interpreter(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home)
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        ok, detail = await self._rebuild(engine, home, str(empty))
+        assert ok and "healthy" in detail, detail
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_interpreter_is_used_when_python312_cannot_run(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", alive=False)  # python3.12 exists, cannot run
+        self._python(tmp_path / "bin", name="python3")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "rebuilt" in detail, detail
+        assert not marker.exists()
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+
+    @pytest.mark.asyncio
+    async def test_pip_launcher_restored_by_forced_reinstall_when_ensurepip_noops(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(
+            home, pip=False, ensurepip_creates_pip=False, pip_install_creates_pip=True
+        )
+        self._python(tmp_path / "bin")
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert ok and "repaired" in detail, detail
+        assert marker.exists()  # repaired in place, packages kept
+        assert (home / "genesis" / ".venv" / "bin" / "pip").exists()
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_genesis_cannot_import_keeps_the_old_venv(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", import_genesis=False)
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "restored" in detail, detail
+        assert marker.exists()  # empty-but-running venv never replaces the old one
+        assert not (home / "genesis" / ".venv.old").exists()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_genesis_install_keeps_the_old_venv(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin", install_fails=True)
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "restored" in detail, detail
+        assert marker.exists()
+
+    @pytest.mark.asyncio
+    async def test_could_not_set_the_broken_venv_aside_leaves_it_alone(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin")
+        real_mv = shutil.which("mv")
+        self._stub(
+            tmp_path / "bin" / "mv",
+            f'case "$*" in *.old.*) exit 1 ;; esac\nexec {real_mv} "$@"',
+        )
+        ok, detail = await self._rebuild(engine, home, f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        assert not ok and "set" in detail and "aside" in detail, detail
+        assert marker.exists()  # never nested into, never deleted
+
+    @pytest.mark.asyncio
+    async def test_the_rebuild_does_not_run_without_the_update_lock_hold(
+        self, engine: RecoveryEngine, tmp_path,
+    ) -> None:
+        from genesis.guardian import live_drop
+
+        home = tmp_path / "home"
+        marker = self._venv(home, python_runs=False)
+        self._python(tmp_path / "bin")
+
+        @contextlib.asynccontextmanager
+        async def held(_config, *, approved, max_s):
+            yield live_drop.Hold("waiting_on_lock", "update.lock is held (test)", armed=True)
+
+        ran = AsyncMock(return_value=(0, "", ""))
+        with (
+            patch("genesis.guardian.live_drop.hold", held),
+            patch("genesis.guardian.recovery._run_subprocess", ran),
+        ):
+            ok, detail = await engine._venv_rebuild("genesis")
+        assert not ok and "update.lock is held (test)" in detail, detail
+        ran.assert_not_awaited()  # nothing ran unheld
         assert marker.exists()
 
     @pytest.mark.asyncio
