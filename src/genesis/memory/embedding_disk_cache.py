@@ -93,7 +93,7 @@ async def _disk_call(operation: Callable[[], Any]) -> Any:
 
     # The waiter can leave immediately on cancellation. SQLite retains the
     # turn until the physical operation finishes.
-    work: Future[T] = Future()
+    work: Future = Future()
 
     def execute() -> None:
         if not work.set_running_or_notify_cancel():
