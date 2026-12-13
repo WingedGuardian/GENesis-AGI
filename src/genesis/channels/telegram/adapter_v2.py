@@ -61,6 +61,7 @@ class TelegramAdapterV2(ChannelAdapter):
         whisper_model: str = "whisper-large-v3",
         tts_ordered_providers: list | None = None,
         config_loader: TTSConfigLoader | None = None,
+        tts_provider: object | None = None,
         reply_waiter: object | None = None,
         engagement_tracker: object | None = None,
         autonomous_cli_gate: object | None = None,
@@ -73,6 +74,7 @@ class TelegramAdapterV2(ChannelAdapter):
         self.allowed_users = allowed_users or set()
         self.whisper_model = whisper_model
         self.tts_ordered_providers = tts_ordered_providers
+        self.tts_provider = tts_provider
         self._reply_waiter = reply_waiter
         self._engagement_tracker = engagement_tracker
         self._autonomous_cli_gate = autonomous_cli_gate
