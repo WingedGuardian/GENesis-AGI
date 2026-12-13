@@ -4,7 +4,6 @@ local pytest runs (targeted = a specific file or a -k/-m selector).
 The scaling regression check uses thread_time (CPU) rather than perf_counter (wall-clock)
 so it is not inflated by cgroup CPU throttling.  The same quadratic detection logic is
 preserved: an unbounded implementation would still show rapidly growing thread-time costs.
-"""
 
 The prior guard only warned on path-LESS pytest and treated any arg containing '/'
 as targeted, so a whole-directory run like `pytest tests/test_scripts/` (1285 tests)
