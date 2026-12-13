@@ -11,9 +11,11 @@ marker lost in a refactor, or a directory that falls out of collection, LOWERS
 or leaves it unchanged, so the ceiling is structurally blind to them; the
 COLLECTED count is the only instrument for those. In CI that axis is the
 ``collected-floor`` job (``scripts/ci/collected_floor.py``), which compares
-collected test ids against the commit a change lands on, so the CI step passes
-only ``--ceiling``. ``--min-collected`` remains for a caller that wants a fixed
-floor. MEASURED on a 4-test sandbox
+collected test ids against the commit a change lands on. The suite's skip axis
+is no longer a ceiling either: the ``skip-floor`` job compares skip ids
+(``scripts/ci/skip_floor.py``, #5025). This checker remains for the callers that
+want a fixed number (``--ceiling 0 --min-collected N`` on small dedicated
+suites). MEASURED on a 4-test sandbox
 at ``--ceiling 1``: dropping half the suite printed "1 skipped of 2 collected.
 OK." Each failure message names only the causes ITS axis can produce — a
 ceiling trip is never a lost directory, and a floor trip is never an xfail.
@@ -143,8 +145,7 @@ def _read_counts(path: Path) -> tuple[int, int] | str:
                 dirty += int(suite.get(attr) or 0)
             except ValueError:
                 return (
-                    f"testsuite {suite.get('name', '<unnamed>')!r} has a "
-                    f"non-numeric {attr} count"
+                    f"testsuite {suite.get('name', '<unnamed>')!r} has a non-numeric {attr} count"
                 )
     return collected, skipped, dirty
 
@@ -244,10 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return OK
 
-    _say(
-        f"{skipped} skipped of {collected} collected, ceiling {ceiling}, "
-        f"floor {floor}. OK."
-    )
+    _say(f"{skipped} skipped of {collected} collected, ceiling {ceiling}, floor {floor}. OK.")
     return OK
 
 
