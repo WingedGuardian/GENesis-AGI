@@ -1129,6 +1129,26 @@ def test_rule5_first_timers_only_is_an_invitation_too() -> None:
     assert "first-timers-only" in plan.remove
 
 
+def test_rule5_removes_nothing_when_the_current_labels_are_unreadable() -> None:
+    # The hold may have been cleared since the snapshot; a failed read leaves the
+    # snapshot marked STALE, and a wrong removal is never undone.
+    event = gate.live(
+        _event("labeled", _COMPLETE, labels=["blocked", "help wanted"], label="help wanted"),
+        view=lambda _n: None,
+    )
+    plan = gate.decide(event)
+    assert "help wanted" not in plan.remove
+
+
+def test_rule5_removes_nothing_when_the_read_has_no_label_list() -> None:
+    event = gate.live(
+        _event("labeled", _COMPLETE, labels=["blocked", "help wanted"], label="help wanted"),
+        view=lambda _n: {"body": _COMPLETE},
+    )
+    plan = gate.decide(event)
+    assert "help wanted" not in plan.remove
+
+
 def test_rule5_label_names_compare_without_case() -> None:
     plan = gate.decide(_event("opened", _COMPLETE, labels=["Help Wanted", "Blocked"]))
     assert "Help Wanted" in plan.remove

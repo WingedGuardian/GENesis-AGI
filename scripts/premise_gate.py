@@ -76,7 +76,10 @@ Run by ``.github/workflows/premise-gate.yml`` on ``issues`` events. Two jobs:
    ``proposal``) or an invitation runs the whole label job, like a ``bug`` or axis
    relabel, so a pending open-time run a concurrency cancel drops is not lost.
    Names compare without case, as GitHub's do. It only removes: restoring the
-   invitation once the hold clears is a maintainer's call.
+   invitation once the hold clears is a maintainer's call. The invitation is
+   also the difficulty label filing requires (``file_tracker_issue.py``), so the
+   issue's timeline is where the restorer reads which one it carried. Nothing is
+   removed when the current labels could not be read (``STALE``).
 
 ``python3 scripts/premise_gate.py check <issue>`` is the read-only check a
 session runs BEFORE applying ``devin-ready`` (exit 0 ready, 1 answers missing or
@@ -683,12 +686,21 @@ def owed_message(issue: dict) -> str:
     )
 
 
-def _sync_invitation(plan: Plan, labels: set[str]) -> None:
+def _sync_invitation(plan: Plan, issue: dict, labels: set[str]) -> None:
     """Rule 5: an issue that is waiting invites no outside contributor. Judged on
     the labels as this run leaves them (``labels`` plus ``plan.add`` minus
     ``plan.remove``), because a label added with the workflow's token starts no
     new run: a ``proposal`` added here must count now. Only removes; restoring an
-    invitation once the hold clears is a maintainer's call."""
+    invitation once the hold clears is a maintainer's call. Nothing is removed
+    when the current labels could not be read (``STALE``): the hold may have
+    been cleared since the snapshot, removing a hold starts no run, and a wrong
+    removal is never undone."""
+    if issue.get(STALE):
+        print(
+            "premise_gate: rule 5 skipped: the issue's current labels could not be read",
+            file=sys.stderr,
+        )
+        return
     after = (labels | set(plan.add)) - set(plan.remove)
     folded = {name.casefold() for name in after}  # GitHub label names ignore case
     if any(h in folded for h in HOLD_LABELS):
@@ -740,7 +752,7 @@ def decide(event: dict) -> Plan:
     _sync_summary_label(plan, issue, labels)
     _sync_sections_label(plan, issue, labels)
     _sync_labels_flag(plan, issue, labels)
-    _sync_invitation(plan, labels)
+    _sync_invitation(plan, issue, labels)
     return plan
 
 
