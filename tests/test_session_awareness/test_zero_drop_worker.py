@@ -2439,3 +2439,135 @@ async def test_the_observer_COUNTS_and_TIMES_untracked_unchecked_trees(monkeypat
     assert slow["untracked_checked"] is False
     fast = next(o for o in out["observations"] if o["path"] == "/w/fast")
     assert "untracked_checked" not in fast, "a complete read carries no incomplete marker"
+
+
+# ── PR #5625 review: ancestry rotation must sort, and proofs must persist ────
+
+
+async def test_ancestry_pairs_are_SORTED_by_cursor_key_before_rotating(monkeypatch):
+    """Collection order is branch/PR iteration order (`f…`, `1…`, `2…` here);
+    the cursor compares lexicographically. Unsorted, budget-1 sweeps probe
+    `f…` every time (it is the first key >= the saved `1…` cursor) and the
+    tail is never reached. Sorted, three sweeps walk `1…`, `2…`, `f…`."""
+    from genesis.session_awareness.zero_drop import PrIndex
+
+    probed: list[str] = []
+
+    async def _ancestor(root, a, b):
+        probed.append(f"{a}..{b}")
+        return True
+
+    monkeypatch.setattr(w, "is_ancestor", _ancestor)
+
+    branches, by_name = [], {}
+    for char in "f12":
+        tip, head = char * 40, "e" * 40
+        branches.append({"branch": f"b{char}", "tip_sha": tip})
+        by_name[f"b{char}"] = [{"state": "MERGED", "headRefOid": head, "number": 1, "url": "u"}]
+    index = PrIndex(by_name=by_name, by_head_sha={})
+
+    cursor = None
+    for _round in range(3):
+        sink: dict = {}
+        await w._resolve_merge_ancestry(
+            "/repo", branches, index, budget=1, resume_from=cursor, cursor_out=sink
+        )
+        cursor = sink["next_cursor"]
+
+    assert probed == [f"{c * 40}..{'e' * 40}" for c in "12f"], probed
+
+
+async def test_established_ancestry_proofs_are_REUSED_across_rotated_sweeps(monkeypatch):
+    """Budget 2 over 6 pairs: sweep 2 resumes at pair 3. Without reuse, the
+    pair proven covered in sweep 1 is absent from sweep 2's map and reads
+    unconfirmable — a stranded finding reopens with no work changing. With
+    reuse it is still in the map, costs no probe, and a stale proof for a
+    pair no longer present is pruned rather than carried."""
+    from genesis.session_awareness.zero_drop import PrIndex
+
+    probed: list[str] = []
+
+    async def _ancestor(root, a, b):
+        probed.append(f"{a}..{b}")
+        return a != f"{1:040x}"  # pair 2 definitively False, the rest True
+
+    monkeypatch.setattr(w, "is_ancestor", _ancestor)
+
+    branches, by_name = [], {}
+    for i in range(6):
+        tip, head = f"{i:040x}", f"{i + 100:040x}"
+        branches.append({"branch": f"b{i:02d}", "tip_sha": tip})
+        by_name[f"b{i:02d}"] = [{"state": "MERGED", "headRefOid": head, "number": i, "url": "u"}]
+    index = PrIndex(by_name=by_name, by_head_sha={})
+    keys = [f"{i:040x}..{i + 100:040x}" for i in range(6)]
+
+    sink: dict = {}
+    first = await w._resolve_merge_ancestry(
+        "/repo", branches, index, budget=2, resume_from=None, cursor_out=sink
+    )
+    assert set(first) == set(keys[:2]) and sink["probes_used"] == 2
+    proofs = {k: v for k, v in first.items() if isinstance(v, bool)}
+    proofs[f"{'0' * 40}..{'9' * 40}"] = True  # stale: pair no longer present
+
+    probed.clear()
+    sink2: dict = {}
+    second = await w._resolve_merge_ancestry(
+        "/repo",
+        branches,
+        index,
+        budget=2,
+        resume_from=sink["next_cursor"],
+        cursor_out=sink2,
+        prior_proofs=proofs,
+    )
+    assert probed == keys[2:4], "only the unproven pairs consumed budget"
+    assert sink2["probes_used"] == 2
+    assert second[keys[0]] is True, "established coverage survived the rotation"
+    assert second[keys[1]] is False, "a definitive negative is reused too"
+    assert set(second) == set(keys[:4]), "seeded + newly probed, nothing absent in between"
+    assert f"{'0' * 40}..{'9' * 40}" not in second, "stale proofs prune to current pairs"
+
+
+async def test_a_FAILED_sweep_preserves_per_leg_degradation_clocks(tmp_path, monkeypatch):
+    """A chronic leg (4 runs) followed by a failed sweep: the failure record
+    must keep the leg's clock unchanged (not dropped, not incremented — it
+    measured nothing), and the next MEASURED degraded sweep bridges over the
+    failure to run 5 with the original `since`, while a measured-healthy
+    sweep clears it. Dropping it made the leg read as newly degraded, run 1."""
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("GENESIS_HOME", str(tmp_path / "home"))
+    since = (datetime.now(UTC) - timedelta(hours=30)).isoformat()
+    path = w.last_run_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "computed_at": since,
+                "status": "degraded",
+                "degraded": {"worktrees": "1 of 3 worktrees unreadable"},
+                "degraded_since": {"worktrees": {"since": since, "consecutive_runs": 4}},
+                "ancestry_proofs": {"a..b": True, "c..d": None, "e..f": 1},
+            }
+        )
+    )
+
+    w._write_failure_record(trigger="manual", mode="observe", exc=RuntimeError("boom"))
+
+    record = json.loads(path.read_text())
+    assert set(record["degraded"]) == {"sweep_failed"}, "no leg is re-asserted unmeasured"
+    assert record["degraded_since"]["worktrees"] == {
+        "since": since,
+        "consecutive_runs": 4,
+    }, "an unobserved run neither increments nor drops the clock"
+    assert record["degraded_since"]["sweep_failed"]["consecutive_runs"] == 1
+    assert record["ancestry_proofs"] == {"a..b": True}, (
+        "only definitive bool verdicts carry across a failure"
+    )
+
+    later = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    bridged = w._compute_degraded_since(record, {"worktrees": "still unreadable"}, later)
+    assert bridged["worktrees"] == {"since": since, "consecutive_runs": 5}
+    assert w._compute_degraded_since(record, {}, later) == {}, (
+        "a leg measured healthy after the failure clears its clock"
+    )

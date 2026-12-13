@@ -213,6 +213,11 @@ _LAST_RUN_SHAPE: dict[str, type | tuple[type, ...]] = {
     # container type, which is all it can pin for a dict-valued field.
     "degraded_since": dict,
     "probe_cursors": dict,
+    # Established ancestry verdicts ("<tip>..<head>" -> bool), retained across
+    # rotated sweeps so a proof from one sweep is not discarded merely because
+    # the probe budget moved on. Nested values validated at the use site
+    # (`_prior_ancestry_proofs`); only the container is pinned here.
+    "ancestry_proofs": dict,
 }
 
 # Key under which a shape violation is recorded INTO `degraded`, so the board
@@ -432,8 +437,11 @@ def _rotate_from(items: list, cursor: str | None, *, key) -> list:
     resumes at its successor instead of restarting. A cursor past the last
     item wraps to the head, which is what makes a full cycle of
     probed-but-unfinished loops come back around instead of sticking forever.
-    The candidate lists come from ``for-each-ref`` (refname order) or derive
-    from that order, so a lexicographic comparison is the enumeration order.
+    PRECONDITION: *items* are sorted by *key*. The push candidates come from
+    ``for-each-ref`` (refname order), and the ancestry pairs are sorted by
+    their ``"<tip>..<head>"`` key explicitly before rotating — collecting them
+    in branch/PR iteration order and rotating that would probe the same
+    prefix every sweep, because that order is unrelated to the cursor's.
     """
     if not cursor or len(items) < 2:
         return list(items)
@@ -441,6 +449,89 @@ def _rotate_from(items: list, cursor: str | None, *, key) -> list:
         if isinstance(key(item), str) and key(item) >= cursor:
             return [*items[idx:], *items[:idx]] if idx else list(items)
     return list(items)
+
+
+def _valid_degraded_entry(entry: object) -> dict | None:
+    """A normalized ``{since, consecutive_runs}`` entry, or None if unusable.
+
+    The prior record is untrusted beyond its container (see
+    ``_compute_degraded_since``), so this is the ONE validation both the
+    normal carry and the across-failure preservation go through — two copies
+    of the shape check would drift on exactly the malformed-record cases this
+    subsystem exists to survive. Bool is rejected for the count: ``True`` is
+    an ``int`` that is not a count.
+    """
+    if not isinstance(entry, dict):
+        return None
+    since = entry.get("since")
+    runs = entry.get("consecutive_runs")
+    if (
+        isinstance(since, str)
+        and since
+        and isinstance(runs, int)
+        and not isinstance(runs, bool)
+        and runs >= 1
+    ):
+        return {"since": since, "consecutive_runs": runs}
+    return None
+
+
+def _prior_ancestry_proofs(prior: dict) -> dict[str, bool]:
+    """Established ancestry verdicts carried from the prior run record.
+
+    Only a real ``bool`` value survives: ``None`` (unanswerable last time)
+    must be re-probed, because the missing object may have been fetched
+    since, and a non-bool (a hand-edited ``1``/``"yes"``) is not a verdict
+    anyone measured. Keyed by both full SHAs (``"<tip>..<head>"``), which are
+    immutable, so a definitive verdict for a pair can never go stale — it can
+    only become irrelevant when the pair itself disappears, and the caller
+    prunes to pairs present in the current sweep.
+    """
+    proofs = prior.get("ancestry_proofs")
+    if not isinstance(proofs, dict):
+        return {}
+    return {
+        key: value
+        for key, value in proofs.items()
+        if isinstance(key, str) and ".." in key and isinstance(value, bool)
+    }
+
+
+def _preserved_degraded_since(prior: dict) -> dict:
+    """Per-leg clocks carried UNCHANGED across a failed, unobserved sweep.
+
+    A failed sweep measured nothing about any leg, so it must neither
+    increment a leg's ``consecutive_runs`` nor drop it: dropping it is what
+    made a chronic leg read as newly degraded (run count 1) on the next
+    sweep, erasing the chronic-versus-one-off evidence, and incrementing
+    would claim a measurement that never happened. The preserved entries
+    therefore keep their exact ``since``/count; ``_compute_degraded_since``
+    bridges over the failed record (its ``status`` is ``failed``) on the next
+    MEASURED run, and a leg measured healthy there drops out — cleared only
+    by an actual healthy measurement, as it should be.
+
+    ``sweep_failed`` itself is excluded: that clock is owned by
+    ``_compute_degraded_since`` over the failure record's own degraded set,
+    so consecutive failures increment it normally. A key degraded in the
+    prior record but without a valid entry inherits the prior
+    ``computed_at`` with count 1, mirroring ``_compute_degraded_since``'s
+    pre-field migration, rather than being dropped silently.
+    """
+    prior_since = prior.get("degraded_since")
+    prior_since = prior_since if isinstance(prior_since, dict) else {}
+    prior_degraded = prior.get("degraded")
+    prior_degraded = prior_degraded if isinstance(prior_degraded, dict) else {}
+    prior_computed = prior.get("computed_at")
+    out: dict[str, dict] = {}
+    for key in [*prior_since, *prior_degraded]:
+        if key == "sweep_failed" or key in out:
+            continue
+        entry = _valid_degraded_entry(prior_since.get(key))
+        if entry is not None:
+            out[key] = entry
+        elif key in prior_degraded and isinstance(prior_computed, str) and prior_computed:
+            out[key] = {"since": prior_computed, "consecutive_runs": 1}
+    return out
 
 
 def _compute_degraded_since(prior: dict, degraded: dict, now_iso: str) -> dict:
@@ -464,29 +555,31 @@ def _compute_degraded_since(prior: dict, degraded: dict, now_iso: str) -> dict:
     ``since`` (the earliest moment it is known to have persisted) with a run
     count of 1: an understatement on the upgrade run only, never a crash and
     never a fresh ``since`` that hides a fault already present.
+
+    A FAILED prior record bridges: it measured nothing, so a leg preserved
+    across it (see ``_preserved_degraded_since``) carries its clock even
+    though the failed record's ``degraded`` holds only ``sweep_failed``. The
+    alternative — requiring the key in the failed record's ``degraded`` —
+    drops every chronic clock at the first crash. Bridging is scoped to
+    ``status == "failed"`` precisely so a leg measured healthy in between
+    still restarts: only an unobserved run may pass a clock through.
     """
     prior_since = prior.get("degraded_since")
     prior_since = prior_since if isinstance(prior_since, dict) else {}
     prior_degraded = prior.get("degraded")
     prior_degraded = prior_degraded if isinstance(prior_degraded, dict) else {}
     prior_computed = prior.get("computed_at")
+    prior_failed = prior.get("status") == "failed"
     out: dict[str, dict] = {}
     for key in degraded:
-        entry = prior_since.get(key)
-        if (
-            key in prior_degraded
-            and isinstance(entry, dict)
-            and isinstance(entry.get("since"), str)
-            and entry["since"]
-            and isinstance(entry.get("consecutive_runs"), int)
-            and not isinstance(entry.get("consecutive_runs"), bool)
-            and entry["consecutive_runs"] >= 1
-        ):
+        was_present = key in prior_degraded or (prior_failed and key in prior_since)
+        entry = _valid_degraded_entry(prior_since.get(key))
+        if was_present and entry is not None:
             out[key] = {
                 "since": entry["since"],
                 "consecutive_runs": entry["consecutive_runs"] + 1,
             }
-        elif key in prior_degraded and isinstance(prior_computed, str) and prior_computed:
+        elif was_present and isinstance(prior_computed, str) and prior_computed:
             out[key] = {"since": prior_computed, "consecutive_runs": 1}
         else:
             out[key] = {"since": now_iso, "consecutive_runs": 1}
@@ -695,6 +788,7 @@ async def _resolve_merge_ancestry(
     deadline: float | None = None,
     resume_from: str | None = None,
     cursor_out: dict | None = None,
+    prior_proofs: dict | None = None,
 ) -> dict:
     """Test each local tip against the head SHA its merged/closed PRs recorded.
 
@@ -716,6 +810,24 @@ async def _resolve_merge_ancestry(
     written to ``cursor_out["next_cursor"]`` when a sink is given, keeping the
     return shape the classifier consumes unchanged; None there means every
     pair was probed and the next sweep starts at the top again.
+
+    Pairs are SORTED by their ``"<tip>..<head>"`` key before rotating.
+    Collection order is branch/PR iteration order, which is unrelated to the
+    cursor's lexicographic order: with tip order ``f…``, ``1…``, ``2…`` and
+    budget 1, an unsorted rotation finds the first key ``>=`` the saved
+    ``1…`` complement at the head of the list every sweep and re-probes
+    ``f…`` forever, never reaching the tail the cursor exists to reach.
+
+    ``prior_proofs`` (see ``_prior_ancestry_proofs``) reuses definitive
+    verdicts established by earlier sweeps for pairs still present: ancestry
+    between two immutable SHAs cannot change, so re-probing it would only
+    burn budget — and, once the cursor rotates past it, discarding it made
+    a branch proven covered read as unconfirmable and flagged on the next
+    sweep, reopening and resolving findings with no work changing. Seeded
+    pairs do not consume this sweep's probe budget, and only pairs in the
+    CURRENT candidate set are seeded, which prunes proofs for pairs that no
+    longer exist. ``None`` verdicts are never seeded: the object may have
+    been fetched since, so they are re-probed.
     """
     pairs: list[tuple[str, str, str]] = []
     seen: set[str] = set()
@@ -735,10 +847,19 @@ async def _resolve_merge_ancestry(
             seen.add(key)
             pairs.append((key, tip, head))
 
+    pairs.sort(key=lambda p: p[0])
     ancestry: dict[str, bool | None] = {}
+    if isinstance(prior_proofs, dict):
+        for key, _tip, _head in pairs:
+            verdict = prior_proofs.get(key)
+            if isinstance(verdict, bool):
+                ancestry[key] = verdict
+    probes = 0
     next_cursor: str | None = None
     for key, tip, head in _rotate_from(pairs, resume_from, key=lambda p: p[0]):
-        if len(ancestry) >= budget or (deadline is not None and time.monotonic() > deadline):
+        if key in ancestry:
+            continue  # established proof reused; costs no probe this sweep
+        if probes >= budget or (deadline is not None and time.monotonic() > deadline):
             # Same wall clock as its sibling above. Pairs past either cap are
             # simply absent from the map, which the classifier reads as
             # unanswerable and FLAGS — so the ceiling can add findings, never
@@ -746,9 +867,11 @@ async def _resolve_merge_ancestry(
             # resumes here rather than re-testing the head of the list.
             next_cursor = key
             break
+        probes += 1
         ancestry[key] = await is_ancestor(repo_path, tip, head)
     if cursor_out is not None:
         cursor_out["next_cursor"] = next_cursor
+        cursor_out["probes_used"] = probes
     return ancestry
 
 
@@ -1008,8 +1131,9 @@ async def _observe_worktrees(
                 newest = mtime
         observation = {**wt, "entries": entries, "newest_mtime": newest}
         if status.get("untracked_checked") is False:
-            # Propagated so a reader of the finding details can tell a complete
-            # dirty list from a tracked-only one; the classifier ignores it.
+            # Propagated so the classifier can persist it into the finding's
+            # details: a reader must tell a complete dirty list from a
+            # tracked-only one, where `untracked_files: 0` is unmeasured.
             observation["untracked_checked"] = False
         observations.append(observation)
     return {
@@ -1657,6 +1781,20 @@ def _write_failure_record(*, trigger: str, mode: str, exc: BaseException) -> Non
         # restarts every chronic leg's clock at every crash.
         prior = read_last_run()
         cursors = prior.get("probe_cursors")
+        # The failure clock is computed over THIS record's degraded set, then
+        # every prior leg's clock is preserved unchanged underneath it
+        # (``_preserved_degraded_since``): computing over ``sweep_failed``
+        # alone would drop each prior leg, and the next measured sweep would
+        # report a still-broken leg as newly degraded with run count 1 even
+        # though no healthy measurement intervened. ``degraded`` itself stays
+        # ``sweep_failed``-only — nothing was measured this run, so no leg is
+        # re-asserted degraded; the preserved clocks bridge over this failed
+        # record in ``_compute_degraded_since`` and clear only when a leg is
+        # actually measured healthy.
+        degraded_since = {
+            **_preserved_degraded_since(prior),
+            **_compute_degraded_since(prior, failure_degraded, now_iso),
+        }
         record = {
             "version": 1,
             "computed_at": now_iso,
@@ -1664,8 +1802,9 @@ def _write_failure_record(*, trigger: str, mode: str, exc: BaseException) -> Non
             "mode": mode,
             "status": "failed",
             "degraded": failure_degraded,
-            "degraded_since": _compute_degraded_since(prior, failure_degraded, now_iso),
+            "degraded_since": degraded_since,
             "probe_cursors": dict(cursors) if isinstance(cursors, dict) else {},
+            "ancestry_proofs": _prior_ancestry_proofs(prior),
             "coverage": f"FROZEN: {','.join(ALL_CLASSES)}",
             "frozen_classes": list(ALL_CLASSES),
             "notes": ["record replaced by a FAILED sweep — nothing was measured"],
@@ -1728,6 +1867,12 @@ async def _run_locked(
         "push": _prior_cursor(prior, "push"),
         "ancestry": _prior_cursor(prior, "ancestry"),
     }
+    # Ancestry verdicts established by earlier sweeps, reused (and pruned to
+    # this sweep's pairs) in `_resolve_merge_ancestry`. Seeded from the prior
+    # record and carried forward unchanged on any run that never reaches the
+    # branch leg, for the same reason the cursors are: a freeze must not
+    # discard proofs already established.
+    ancestry_proofs: dict[str, bool] = _prior_ancestry_proofs(prior)
 
     # ── Branch legs: for-each-ref + ls-remote + full PR history ──────────────
     resolved_base = await _resolve_base_ref(repo_path)
@@ -1804,8 +1949,14 @@ async def _run_locked(
             deadline=branch_deadline,
             resume_from=probe_cursors["ancestry"],
             cursor_out=ancestry_cursor,
+            prior_proofs=ancestry_proofs,
         )
         probe_cursors["ancestry"] = ancestry_cursor.get("next_cursor")
+        # Only definitive verdicts persist (``None`` may become answerable
+        # after a fetch), and only for pairs probed or seeded THIS sweep —
+        # which is exactly the returned map, so proofs for vanished pairs
+        # prune themselves instead of accumulating in the record forever.
+        ancestry_proofs = {k: v for k, v in ancestry.items() if isinstance(v, bool)}
         classified = classify_branches(
             local["branches"],
             push_states=pushed["push_states"],
@@ -1830,7 +1981,10 @@ async def _run_locked(
             "meta": {
                 "prs_scanned": len(prs["prs"]),
                 "fork_prs_ignored": classified["ignored_forks"],
-                "ancestry_probes": len(ancestry),
+                # Probes PERFORMED this sweep, not proofs in the map: a
+                # reused prior proof is in `ancestry` without a probe, and
+                # counting it would overstate this sweep's cost.
+                "ancestry_probes": ancestry_cursor.get("probes_used", len(ancestry)),
                 "held_total": len(branch_held),
                 # The push-probe cost and stopping point, published so the next
                 # budget question is answerable from the record (#4017) instead
@@ -2108,6 +2262,9 @@ async def _run_locked(
         "degraded_since": degraded_since,
         # Resume points for the capped probe loops, carried into the next run.
         "probe_cursors": probe_cursors,
+        # Definitive ancestry verdicts for this sweep's pairs, reused next
+        # sweep so rotating the probe budget cannot un-prove coverage.
+        "ancestry_proofs": ancestry_proofs,
         "notes": notes,
         "applied": applied,
         "counts_by_status": counts,

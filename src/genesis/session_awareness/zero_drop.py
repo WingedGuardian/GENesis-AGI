@@ -981,17 +981,28 @@ def classify_worktrees(observations: list[dict], *, now: datetime, min_age_hours
         stages["flagged_dirty"] += 1
         tracked = sum(1 for xy, _ in entries if xy != "??")
         untracked = len(entries) - tracked
+        details: dict = {
+            "tracked_changes": tracked,
+            "untracked_files": untracked,
+            "newest_change_at": newest.isoformat() if newest else None,
+            "detached": bool(obs.get("detached")),
+        }
+        if obs.get("untracked_checked") is False:
+            # Tracked-only fallback read: the untracked set was never
+            # enumerated, so `untracked_files: 0` above is "not looked", not
+            # "looked, found none". The marker must reach the PERSISTED
+            # details (which `zero_drop_status` returns verbatim) or a reader
+            # cannot tell an unchecked tree from a measured zero — the
+            # aggregate `untracked_unchecked` count names no finding. Only
+            # the False case is recorded, mirroring the observation marker:
+            # absence still means a complete read.
+            details["untracked_checked"] = False
         findings.append(
             {
                 "branch": worktree_identity(obs),
                 "tip_sha": dirty_state_key(entries, newest),
                 "worktree_path": obs["path"],
-                "details": {
-                    "tracked_changes": tracked,
-                    "untracked_files": untracked,
-                    "newest_change_at": newest.isoformat() if newest else None,
-                    "detached": bool(obs.get("detached")),
-                },
+                "details": details,
             }
         )
 
