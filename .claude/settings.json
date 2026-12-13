@@ -119,7 +119,7 @@
                 "hooks": [
                     {
                         "type": "command",
-                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook scripts/hooks/genesis_tmp_snapshot.py",
+                        "command": "${CLAUDE_PROJECT_DIR}/.claude/hooks/genesis-hook hooks/genesis_tmp_snapshot.py",
                         "timeout": 10
                     }
                 ]

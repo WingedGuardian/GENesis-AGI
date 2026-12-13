@@ -13,13 +13,17 @@ Writes:
 Reads hook input from stdin as JSON:
   {"session_id": "...", "transcript_path": "...", "reason": "...", ...}
 
-Skips background sessions (GENESIS_CC_SESSION=1).
-Also emits an end-of-session receipt diffing ~/tmp against the snapshot
-recorded at SessionStart.
+The end-of-session receipt (diffing ~/tmp against the snapshot recorded at
+SessionStart) runs for EVERY session, background included. It is QUEUED, not
+printed: Claude Code discards a SessionEnd hook's JSON output, so the receipt is
+written to the session's state directory and delivered by the next SessionStart
+(``hooks/genesis_tmp_snapshot.py``), which is a channel that reaches the model.
+The metadata writes below still skip background sessions (GENESIS_CC_SESSION=1).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -30,10 +34,11 @@ from pathlib import Path
 # scripts/ (a different sys.path[0]), so add the hooks dir before importing it.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 from hook_input import session_path  # noqa: E402
-from hook_output import print_json_bounded  # noqa: E402
+from tmp_usage import entry_size  # noqa: E402
 
 _FLAG = Path.home() / ".genesis" / "cc_context_enabled"
 _GENESIS_DIR = Path.home() / ".genesis"
+_TMP_DIR = Path.home() / "tmp"
 _LAST_SESSION_FILE = _GENESIS_DIR / "last_foreground_session.json"
 _PENDING_BOOKMARK_FILE = _GENESIS_DIR / "pending_bookmark.json"
 # Duplicated from genesis.db.crud.cognitive_state — keep in sync.
@@ -108,11 +113,8 @@ def main() -> None:
     if not _FLAG.exists():
         return
 
-    # Skip Genesis-dispatched background sessions
-    if os.environ.get("GENESIS_CC_SESSION") == "1":
-        return
-
-    # Parse hook input from stdin
+    # Parse hook input from stdin. The receipt runs for every session, so it
+    # must happen before the background-session return below.
     try:
         raw = sys.stdin.read()
         hook_input = json.loads(raw) if raw.strip() else {}
@@ -128,6 +130,17 @@ def main() -> None:
 
     now = datetime.now(UTC).isoformat()
 
+    # 0. End-of-session receipt: diff ~/tmp against the snapshot recorded at
+    #    SessionStart, listing new entries and entries that grew by at least
+    #    100 MB, largest first, capped at 15 lines, with the total. Queued for
+    #    delivery at the next SessionStart; runs in background sessions too
+    #    (#2651: the advisory must behave the same there).
+    _emit_end_of_session_receipt(session_id, now)
+
+    # Skip Genesis-dispatched background sessions for the metadata writes below.
+    if os.environ.get("GENESIS_CC_SESSION") == "1":
+        return
+
     # Read message buffer from session-scoped state (written by UserPromptSubmit).
     # The id is a PATH COMPONENT only here, so an unsafe id skips this read — it
     # must NOT skip the path-independent writes below (last-session metadata uses
@@ -141,7 +154,6 @@ def main() -> None:
     if messages_file is not None and messages_file.exists():
         try:
             lines = messages_file.read_text().strip().splitlines()
-            import contextlib
             for line in lines[-5:]:  # Last 5 messages
                 with contextlib.suppress(json.JSONDecodeError):
                     messages.append(json.loads(line))
@@ -200,11 +212,6 @@ def main() -> None:
     # 5. Trigger async essential knowledge regeneration (fire-and-forget).
     # Spawns a background subprocess since LLM/DB work exceeds 1500ms budget.
     _trigger_essential_knowledge_regen()
-
-    # 6. End-of-session receipt: diff ~/tmp against the snapshot recorded at
-    #    SessionStart, emit an advisory that lists new entries and entries that
-    #    grew by at least 100 MB, largest first, capped at 15 lines, with total.
-    _emit_end_of_session_receipt(session_id, now)
 
 
 def _backup_worktree_transcript(transcript_path: str) -> None:
@@ -273,7 +280,6 @@ def _trigger_essential_knowledge_regen() -> None:
     _LOG_DIR = _GENESIS_DIR / "logs"
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
     _log_file = _LOG_DIR / "ek_regen.log"
-    import contextlib
     with contextlib.suppress(OSError):
         log_fh = open(_log_file, "a")  # noqa: SIM115
         subprocess.Popen(
@@ -285,39 +291,42 @@ def _trigger_essential_knowledge_regen() -> None:
 
 
 def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
-    """Diff ~/tmp against the prior snapshot and emit an advisory receipt."""
+    """Diff ~/tmp against the prior snapshot and QUEUE the advisory receipt.
+
+    Claude Code discards a SessionEnd hook's JSON output, so printing the
+    receipt here would deliver it to nobody. It is written to the session's
+    state directory instead, and the next SessionStart
+    (``hooks/genesis_tmp_snapshot.py``) shows it through the bounded writer --
+    SessionStart stdout is a channel the model reads.
+    """
     _GENESIS_DIR.mkdir(parents=True, exist_ok=True)
 
     # Read prior snapshot from session state
-    sessions_dir = Path.home() / ".genesis" / "sessions"
-    session_dir = session_path(sessions_dir, session_id)
+    session_dir = session_path(_GENESIS_DIR / "sessions", session_id)
+    if session_dir is None:
+        return
+    snap_file = session_dir / "tmp_snapshot.json"
+    if not snap_file.exists():
+        # No prior snapshot — nothing to diff against; exit silently.
+        return
     prior: dict[str, int] = {}  # name -> size in bytes
-    if session_dir is not None:
-        snap_file = session_dir / "tmp_snapshot.json"
-        if not snap_file.exists():
-            # No prior snapshot — nothing to diff against; exit silently.
-            return
-        try:
-            data = json.loads(snap_file.read_text())
-            prior = {
-                name: info["size"]
-                for name, info in data.items()
-                if isinstance(info, dict) and "size" in info
-            }
-        except (json.JSONDecodeError, OSError, KeyError):
-            return  # corrupt/invalid snapshot — treat as no snapshot
+    try:
+        data = json.loads(snap_file.read_text())
+        prior = {
+            name: info["size"]
+            for name, info in data.items()
+            if isinstance(info, dict) and "size" in info
+        }
+    except (json.JSONDecodeError, OSError, KeyError):
+        return  # corrupt/invalid snapshot — treat as no snapshot
 
     # Record current snapshot of ~/tmp for future sessions
-    tmp_dir = Path.home() / "tmp"
     current: dict[str, int] = {}  # name -> size in bytes
-    if tmp_dir.exists():
+    if _TMP_DIR.exists():
         try:
-            for entry in sorted(tmp_dir.iterdir()):
+            for entry in sorted(_TMP_DIR.iterdir()):
                 if entry.is_dir() or entry.is_file():
-                    try:
-                        current[entry.name] = entry.stat().st_size
-                    except OSError:
-                        continue
+                    current[entry.name] = entry_size(entry)
         except OSError:
             pass
 
@@ -340,8 +349,16 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
             growth_lines.append((growth, name, f"grew from {_format_size(pri_size)} to {_format_size(cur_size)}, +{_format_size(growth)}"))
         # else: shrunk or unchanged — omit
 
-    # Sort by growth amount descending, cap at _RECEIPT_CAP lines
+    # Sort by growth amount descending
     growth_lines.sort(key=lambda x: x[0], reverse=True)
+
+    # Total over ALL qualifying entries, before the display cap: the cap bounds
+    # what is SHOWN, not what is summed, so a receipt with 16 entries must not
+    # under-report the total by the one it hides.
+    total_bytes = sum(g for g, _, _ in growth_lines)
+    total_mb = total_bytes / (1024 * 1024)
+
+    # Cap the DISPLAYED entries at _RECEIPT_CAP lines
     growth_lines = growth_lines[:_RECEIPT_CAP]
 
     # Build the advisory text parts
@@ -355,26 +372,27 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
         parts.append("The following entries appeared or grew during this session:")
         parts.extend(new_or_grown)
 
-    # Total size of all qualifying entries
-    total_bytes = sum(g for g, _, _ in growth_lines)
-    total_mb = total_bytes / (1024 * 1024)
-
     if total_mb > 0:
         parts.append(_RECEIPT_TOTAL_LINE.format(total=round(total_mb)))
 
-    # Output through the bounded-output writer. SessionEnd does not reach the
-    # model via bare stdout, so we use the JSON channel.
-    if parts:
-        context = "\n".join(parts)
-        _ = print_json_bounded(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionEnd",
-                    "additionalContext": context,
+    if not parts:
+        return
+
+    # Queue the receipt for the next SessionStart. JSON so the reader can name
+    # the session and time it came from; the text is already bounded (15 lines
+    # plus the total), and the reader bounds it again on the way out.
+    receipt = session_dir / "tmp_receipt.json"
+    with contextlib.suppress(OSError):
+        receipt.write_text(
+            json.dumps(
+                {
+                    "session_id": session_id,
+                    "ended_at": ended_at,
+                    "text": "\n".join(parts),
                 }
-            },
-            text_keys=("hookSpecificOutput.additionalContext",),
+            )
         )
+    # Advisory only: an unwritable receipt must not fail the hook.
 
 
 def _format_size(size_bytes: int) -> str:

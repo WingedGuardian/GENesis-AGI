@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""One measurement for a ~/tmp entry, shared by both ends of the receipt.
+
+The SessionStart snapshot (``genesis_tmp_snapshot.py``) and the SessionEnd diff
+(``genesis_session_end.py``) must measure an entry the SAME way, or their two
+numbers are not comparable: a directory measured by its own metadata size at
+start (60 bytes on the probe that found this) and by its contents at end
+(101 MiB) reads as growth the session never made -- and measured the other way
+round, a large directory is invisible in the receipt. Issue #2651's
+large-directory acceptance criterion is exactly this case, so both scans import
+this function.
+
+``stat().st_size`` on a directory is the size of the directory ENTRY, not of the
+files inside it, so directories are walked. The walk does not follow symlinks
+(a link cycle cannot trap it, and a link target is not double-counted), and it
+is BOUNDED because both callers run inside hooks with a hard time budget: after
+``_MAX_ENTRIES`` visited entries the walk stops, so the number reported for a
+pathological tree is a lower bound rather than a hang. Unreadable entries count
+as zero -- an advisory receipt must never fail a session.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+_MAX_ENTRIES = 20_000
+
+
+def entry_size(path: Path) -> int:
+    """Bytes held by ``path``: a file's size, or the sum of a directory's contents."""
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size
+    total = 0
+    visited = 0
+    stack = [path]
+    while stack and visited < _MAX_ENTRIES:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    visited += 1
+                    if visited > _MAX_ENTRIES:
+                        break
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total

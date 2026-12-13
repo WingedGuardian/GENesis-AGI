@@ -1,0 +1,180 @@
+"""End-of-session receipt for ~/tmp: measurement, diff, cap, and delivery.
+
+The receipt is advisory: it must never fail a session, must measure a
+directory by its CONTENTS at both ends, must cap what it SHOWS without
+under-reporting the total, and must reach the model -- which means being
+delivered by the next SessionStart, since SessionEnd output is discarded.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, _REPO / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_end = _load("genesis_session_end", "scripts/genesis_session_end.py")
+_snap = _load("genesis_tmp_snapshot", "scripts/hooks/genesis_tmp_snapshot.py")
+_usage = _load("tmp_usage", "scripts/hooks/tmp_usage.py")
+
+_MB = 1024 * 1024
+_NOW = "2026-01-01T00:00:00+00:00"
+
+
+def _sparse(path: Path, size: int) -> None:
+    """A file whose st_size is ``size`` without writing ``size`` bytes to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.seek(size - 1)
+        fh.write(b"\0")
+
+
+def _env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    tmp = home / "tmp"
+    tmp.mkdir(parents=True)
+    genesis = home / ".genesis"
+    sessions = genesis / "sessions"
+    sid = "sess1"
+    sdir = sessions / sid
+    sdir.mkdir(parents=True)
+    monkeypatch.setattr(_end, "_GENESIS_DIR", genesis)
+    monkeypatch.setattr(_end, "_TMP_DIR", tmp)
+    monkeypatch.setattr(_snap, "_TMP_DIR", tmp)
+    monkeypatch.setattr(_snap, "_SESSIONS_DIR", sessions)
+    # A fresh bounded writer per test: the module-level one accumulates its
+    # budget across emissions, and a shared instance would leak between tests.
+    monkeypatch.setattr(_snap, "_OUT", _snap.BoundedStdout(label="test"))
+    return tmp, genesis, sessions, sdir, sid
+
+
+def _snapshot(sdir: Path, entries: dict[str, int]) -> None:
+    (sdir / "tmp_snapshot.json").write_text(
+        json.dumps({name: {"size": size, "mtime": 0.0} for name, size in entries.items()})
+    )
+
+
+def _receipt(sdir: Path) -> str:
+    return json.loads((sdir / "tmp_receipt.json").read_text())["text"]
+
+
+def test_directory_contents_count_in_both_scans(tmp_path, monkeypatch):
+    """An unchanged directory is NOT growth, even though its metadata size is tiny."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    big = tmp / "big-dir"
+    _sparse(big / "blob.bin", 101 * _MB)
+
+    measured = _usage.entry_size(big)
+    assert measured >= 101 * _MB  # contents, not the directory entry's own size
+    _snapshot(sdir, {"big-dir": measured})
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_new_large_directory_appears_in_receipt(tmp_path, monkeypatch):
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _sparse(tmp / "fresh-dir" / "blob.bin", 101 * _MB)
+    _snapshot(sdir, {})
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+
+    text = _receipt(sdir)
+    assert "fresh-dir" in text
+    assert "101 MB" in text
+    assert "Total: 101 MB" in text
+
+
+def test_entries_under_threshold_are_omitted(tmp_path, monkeypatch):
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _sparse(tmp / "small.bin", 1 * _MB)
+    _snapshot(sdir, {})
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_total_counts_all_qualifying_entries_before_the_cap(tmp_path, monkeypatch):
+    """The cap bounds what is SHOWN; the total sums every qualifying entry."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    for i in range(16):
+        _sparse(tmp / f"f{i}.bin", 101 * _MB)
+    _snapshot(sdir, {})
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+
+    text = _receipt(sdir)
+    bullets = [line for line in text.splitlines() if line.startswith("- ")]
+    assert len(bullets) == 15
+    assert f"Total: {16 * 101} MB" in text
+
+
+def test_no_snapshot_yields_no_receipt_and_no_error(tmp_path, monkeypatch):
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _sparse(tmp / "big.bin", 101 * _MB)
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_background_session_gets_the_receipt(tmp_path, monkeypatch):
+    """#2651: the advisory behaves the same in dispatched sessions."""
+    tmp, genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    flag = genesis / "cc_context_enabled"
+    flag.write_text("1")
+    monkeypatch.setattr(_end, "_FLAG", flag)
+    monkeypatch.setattr(_end, "_LAST_SESSION_FILE", genesis / "last.json")
+    monkeypatch.setattr(_end, "_PENDING_BOOKMARK_FILE", genesis / "pending.json")
+    monkeypatch.setattr(_end, "_PATCHES_FILE", genesis / "patches.json")
+    monkeypatch.setattr(_end, "_trigger_essential_knowledge_regen", lambda: None)
+    monkeypatch.setenv("GENESIS_CC_SESSION", "1")
+    _sparse(tmp / "big.bin", 101 * _MB)
+    _snapshot(sdir, {})
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"session_id": sid, "reason": "clear"}))
+    )
+
+    _end.main()
+
+    assert (sdir / "tmp_receipt.json").exists()
+    # The foreground-only metadata work stays behind the background return.
+    assert not (genesis / "last.json").exists()
+    assert not (genesis / "patches.json").exists()
+
+
+def test_session_start_delivers_and_consumes_the_receipt(tmp_path, monkeypatch, capsys):
+    """The receipt reaches the model through SessionStart stdout, once."""
+    _tmp, _genesis, _sessions, sdir, _sid = _env(tmp_path, monkeypatch)
+    (sdir / "tmp_receipt.json").write_text(
+        json.dumps(
+            {
+                "session_id": "abcdef123456",
+                "ended_at": _NOW,
+                "text": (
+                    "The following entries appeared or grew during this session:\n"
+                    "- big.bin (new (101 MB))\n"
+                    "Total: 101 MB"
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "sys.stdin", io.StringIO(json.dumps({"session_id": "next-session"}))
+    )
+
+    _snap.main()
+
+    out = capsys.readouterr().out
+    assert "abcdef12" in out
+    assert "big.bin" in out
+    assert not (sdir / "tmp_receipt.json").exists()
