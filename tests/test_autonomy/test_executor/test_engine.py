@@ -1884,13 +1884,24 @@ async def test_review_error_blocks_without_fixup_and_resumes_completed_steps(
 
 @pytest.mark.asyncio
 async def test_capacity_review_feedback_blocks_and_resumes_completed_steps(
-    db, plan_file, mock_invoker, mock_decomposer, mock_subprocess,
+    db, plan_file, mock_invoker, mock_decomposer, mock_subprocess, monkeypatch,
 ):
     """Real reviewer+engine path: decoder-capacity review response becomes a
     resumable verification blocker (no repair/delivery), not a failed task."""
     await _seed_task(db, plan_path=plan_file)
 
-    capacity = '{"verdict":"pass","extra":' + ("[" * 20000) + "0" + ("]" * 20000) + "}"
+    # Inject RecursionError deterministically for the capacity response
+    # instead of relying on nesting depth exhausting the decoder, which
+    # varies by CPython version (3.14 decodes depths that exhaust 3.12).
+    capacity = '{"verdict":"pass","extra":"__decoder_capacity__"}'
+    real_loads = json.loads
+
+    def _loads(text, *args, **kwargs):
+        if isinstance(text, str) and "__decoder_capacity__" in text:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("genesis.autonomy.executor.review.json.loads", _loads)
     reviewer = TaskReviewer(router=AsyncMock())
     reviewer.review_plan = AsyncMock(return_value=ReviewResult(passed=True))
     reviewer.pre_mortem = AsyncMock(return_value=None)

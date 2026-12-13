@@ -1027,16 +1027,36 @@ def test_unreadable_feedback_never_passes(feedback):
     assert reviewer._assess_feedback(feedback, None) is False
 
 
-def _capacity_feedback(depth: int = 20000, verdict: str = "pass") -> str:
-    return '{"verdict":"' + verdict + '","extra":' + ("[" * depth) + "0" + ("]" * depth) + "}"
+_CAPACITY_MARKER = "__decoder_capacity__"
+
+
+def _capacity_feedback(verdict: str = "pass") -> str:
+    # Marker only: _patch_capacity_decoder raises RecursionError for any
+    # text carrying it. The fixture must not rely on a fixed nesting depth
+    # exhausting the decoder — CPython 3.14 decodes nesting that exhausts
+    # 3.12, so depth-based fixtures pass a verdict there instead of failing.
+    return '{"verdict":"' + verdict + '","extra":"' + _CAPACITY_MARKER + '"}'
+
+
+def _patch_capacity_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_loads = json.loads
+
+    def loads(text, *args, **kwargs):
+        if isinstance(text, str) and _CAPACITY_MARKER in text:
+            raise RecursionError("maximum recursion depth exceeded (injected)")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("genesis.autonomy.executor.review.json.loads", loads)
 
 
 class TestDecoderCapacityFeedback:
-    def test_capacity_response_is_invalid_verdict_not_exception(self):
+    def test_capacity_response_is_invalid_verdict_not_exception(self, monkeypatch):
+        _patch_capacity_decoder(monkeypatch)
         reviewer = TaskReviewer(router=AsyncMock())
         assert reviewer._feedback_verdict(_capacity_feedback()) == "invalid"
 
-    def test_capacity_response_never_passes_assessment(self):
+    def test_capacity_response_never_passes_assessment(self, monkeypatch):
+        _patch_capacity_decoder(monkeypatch)
         reviewer = TaskReviewer(router=AsyncMock())
         assert reviewer._assess_feedback(_capacity_feedback(verdict="pass"), None) is False
 
@@ -1113,7 +1133,8 @@ async def test_codex_reviews_only_final_agent_message(monkeypatch, final):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leg", ["fresh", "adversarial"])
-async def test_capacity_feedback_retried_and_recovers(leg):
+async def test_capacity_feedback_retried_and_recovers(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
     reviewer = TaskReviewer(router=AsyncMock())
     good = '{"verdict":"pass"}'
     reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), good] if leg == "fresh" else [good])
@@ -1130,7 +1151,8 @@ async def test_capacity_feedback_retried_and_recovers(leg):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leg", ["fresh", "adversarial"])
-async def test_capacity_feedback_repeated_blocks_without_delivery(leg):
+async def test_capacity_feedback_repeated_blocks_without_delivery(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
     reviewer = TaskReviewer(router=AsyncMock())
     good = '{"verdict":"pass"}'
     reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), _capacity_feedback()] if leg == "fresh" else [good])
@@ -1146,7 +1168,8 @@ async def test_capacity_feedback_repeated_blocks_without_delivery(leg):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leg", ["fresh", "adversarial"])
-async def test_capacity_feedback_retry_unavailable_blocks(leg):
+async def test_capacity_feedback_retry_unavailable_blocks(leg, monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
     reviewer = TaskReviewer(router=AsyncMock())
     good = '{"verdict":"pass"}'
     reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), None] if leg == "fresh" else [good])
@@ -1160,7 +1183,8 @@ async def test_capacity_feedback_retry_unavailable_blocks(leg):
 
 
 @pytest.mark.asyncio
-async def test_capacity_feedback_does_not_repeat_other_leg():
+async def test_capacity_feedback_does_not_repeat_other_leg(monkeypatch):
+    _patch_capacity_decoder(monkeypatch)
     reviewer = TaskReviewer(router=AsyncMock())
     reviewer._llm_review = AsyncMock(side_effect=[_capacity_feedback(), '{"verdict":"pass"}'])
     reviewer._tool_capable_review = AsyncMock(return_value='{"verdict":"pass"}')
