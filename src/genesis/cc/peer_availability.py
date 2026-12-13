@@ -87,6 +87,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -548,6 +549,36 @@ _BALANCE_REFUSALS = (
     "insufficient_quota",
 )
 
+#: Account-scoped token ceilings ("daily token limit exceeded"): these say
+#: the PEER's account is out of tokens, so they stay provider refusals even
+#: though they carry a "token limit" phrase. The invoker deliberately maps
+#: "token limit exceeded" to CCQuotaExhaustedError (its _QUOTA_PATTERNS), so
+#: a bare "token limit" match must not undo that classification — only an
+#: explicit per-request phrasing (below) withdraws it.
+_ACCOUNT_TOKEN_QUOTA_RE = re.compile(
+    r"(?:daily|monthly|weekly|hourly|yearly|account"
+    r"|per[- ](?:day|month|week|hour|year))[^.]{0,30}"
+    r"(?:token limit|max[ _-]?tokens?|tokens?)\b"
+    r"|token quota\b"
+    r"|(?:token limit|max[ _-]?tokens?)[^.]{0,30}"
+    r"(?:per[- ](?:day|month|week|hour|year)|daily|monthly|weekly|hourly)"
+)
+
+#: Explicit per-request token-size refusals: the token ceiling is tied to
+#: THIS prompt/input/request (named as the subject, or as "for this
+#: request"), or phrased as exceeding a maximum/max-tokens bound. A bare
+#: "token limit" is deliberately absent — on its own it is account-capacity
+#: wording (see _ACCOUNT_TOKEN_QUOTA_RE above) — and excluding it would also
+#: stop managed provider selection advancing past a token-capped provider.
+_PER_REQUEST_TOKEN_RE = re.compile(
+    r"(?:prompt|input|request|context|message)[^.]{0,40}?"
+    r"(?:token limit|max[ _-]?tokens?|too many tokens|maximum[^.]{0,20}tokens?)"
+    r"|(?:token limit|max[ _-]?tokens?|maximum[^.]{0,20}tokens?)[^.]{0,40}?"
+    r"(?:for this (?:request|prompt|input)|per[- ]request|this request)"
+    r"|exceeds? (?:the )?(?:maximum|max[ _-]?tokens?)\b"
+    r"|too many tokens"
+)
+
 
 def is_provider_refusal(exc: BaseException) -> bool:
     """Public alias — the single place that decides what counts as evidence.
@@ -664,16 +695,21 @@ def _is_provider_refusal(exc: BaseException) -> bool:
     # CCQuotaExhaustedError for context-length or request-size is not a
     # peer account-capacity refusal. Check the message as well as raw_text:
     # a single-arg raise carries the phrase only in str(exc), and checking
-    # raw_text alone let those through as genuine quota refusals.
+    # raw_text alone let those through as genuine quota refusals. Token-limit
+    # wording is excluded ONLY when explicitly tied to this request (see
+    # _PER_REQUEST_TOKEN_RE); a bare or account-scoped "token limit" stays a
+    # refusal, because the invoker maps "token limit exceeded" to quota
+    # deliberately and managed selection must advance past a capped peer.
     if isinstance(exc, CCQuotaExhaustedError):
         raw_text = getattr(exc, "raw_text", None)
         haystacks = [blob]
         if isinstance(raw_text, str):
             haystacks.append(raw_text.lower())
-        context_size_signals = (
-            "context length", "request size", "token limit", "max tokens",
-        )
-        if any(s in h for h in haystacks for s in context_size_signals):
+        if any(s in h for h in haystacks for s in ("context length", "request size")):
+            return False
+        if not any(_ACCOUNT_TOKEN_QUOTA_RE.search(h) for h in haystacks) and any(
+            _PER_REQUEST_TOKEN_RE.search(h) for h in haystacks
+        ):
             return False
 
     # Closed allowlist of account-capacity signals.  Only these explicit
@@ -685,9 +721,8 @@ def _is_provider_refusal(exc: BaseException) -> bool:
         return True
 
     # CCQuotaExhaustedError for genuine peer quota exhaustion — accepted
-    # when the context‑size check above did not reject it (i.e. the error
-    # does not carry "context length", "request size", "token limit", or
-    # "max tokens" in its raw_text).
+    # when the exclusion above did not reject it (i.e. the error is not an
+    # explicit context-length/request-size or per-request token refusal).
     if isinstance(exc, CCQuotaExhaustedError):
         return True
 
