@@ -62,6 +62,9 @@ case "$1" in
     if [ "$2" = "list" ]; then echo "default,lvm,vg0,,1,CREATED"; exit 0; fi
     if [ "$2" = "show" ]; then echo "driver: ${INCUS_DRIVER:-lvm}"; exit 0; fi
     if [ "$2 $3" = "volume show" ]; then exit "${INCUS_VOLUME_EXISTS:-1}"; fi
+    if [ "$2 $3" = "volume get" ]; then
+      if [ "$6" = "block.filesystem" ]; then echo "${INCUS_VOLUME_FS:-}"; fi
+      exit 0; fi
     if [ "$2 $3" = "volume create" ]; then exit "${INCUS_CREATE_RC:-0}"; fi
     exit 0 ;;
   exec)
@@ -242,6 +245,63 @@ def test_volume_already_exists_skips_create_but_attaches(tmp_path):
     log = _log(tmp_path)
     assert "storage volume create" not in log
     assert "config device add" in log  # still attaches the existing volume
+
+
+# ── #2681: dynamic-inode filesystem on LVM pools ────────────────────────────
+
+
+def test_lvm_pool_create_asks_for_xfs(tmp_path):
+    env = _sandbox(tmp_path)  # driver defaults to lvm
+    assert _run(env).returncode == 0
+    assert "--property block.filesystem=xfs" in _log(tmp_path)
+
+
+def test_non_lvm_pool_create_is_unchanged(tmp_path):
+    env = _sandbox(tmp_path, INCUS_DRIVER="zfs")
+    assert _run(env).returncode == 0
+    log = _log(tmp_path)
+    assert "storage volume create" in log
+    assert "block.filesystem" not in log  # LVM-only property; other drivers untouched
+
+
+def test_existing_lvm_ext4_volume_reports_named_outcome_without_recreate(tmp_path):
+    # An existing LVM volume with no block.filesystem property is ext4 (Incus's
+    # LVM default) and must NEVER be recreated (live session state) — the named
+    # outcome is what the guardian/health surface reports instead.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "lvm-ext4-fixed-inodes"
+    assert "storage volume create" not in _log(tmp_path)
+
+
+def test_existing_lvm_xfs_volume_is_applied(tmp_path):
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_VOLUME_FS="xfs")
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
+
+
+def test_existing_non_lvm_volume_has_no_ext4_outcome(tmp_path):
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_DRIVER="zfs")
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "applied"
+    assert "block.filesystem" not in _log(tmp_path)
+
+
+def test_existing_ext4_volume_verify_failure_still_rolls_back(tmp_path):
+    # The ext4 outcome must never suppress the rollback: an attached-but-
+    # unwritable cc-tmp bricks every CC session.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_VERIFY_RC=1)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "verify-failed-rolledback"
+    assert "config device remove" in _log(tmp_path)
+
+
+def test_existing_ext4_volume_live_session_still_reports_live_cc(tmp_path):
+    # A session going live before the attach defers the apply (converging) and
+    # must keep reporting that reason, not the ext4 outcome.
+    env = _sandbox(tmp_path, INCUS_VOLUME_EXISTS=0, INCUS_CLAUDE_LIVE_FROM_CALL=2)
+    rc, res, _ = _result(env)
+    assert rc == 0 and res == "live-cc"
 
 
 # ── failure handling: unwritable volume must roll back ──────────────────────
