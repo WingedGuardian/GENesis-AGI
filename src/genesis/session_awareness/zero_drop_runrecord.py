@@ -26,6 +26,11 @@ LAST_RUN_FILENAME = "last_run.json"
 ALERT_SOURCE = "zero_drop_detector"
 BLIND_SOURCE = "zero_drop_detector_blind"
 ALERT_TYPE = "infrastructure_alert"
+
+#: Every source whose open alert row describes a condition that persists until
+#: the detector reads it gone. The morning report keeps counting these toward
+#: Standing Items while they stay open (``confirm_delivery``).
+PERSISTENT_ALERT_SOURCES = (ALERT_SOURCE, BLIND_SOURCE)
 HEARTBEAT_SUBSYSTEM = "zero_drop"
 
 FAILED_RETRY_FLOOR_MINUTES = 5
@@ -232,3 +237,35 @@ def _write_failure_record(*, trigger: str, mode: str, exc: BaseException) -> Non
         )
     except Exception:
         logger.warning("zero_drop could not record its own failure", exc_info=True)
+
+
+def _assert_sums(leg: dict, denominator: str, degraded: dict, leg_name: str) -> None:
+    """Every item must land in exactly ONE terminal stage. Checked where it is
+    PUBLISHED, not only where it is computed.
+
+    The invariant was asserted in the classifier's unit tests and nowhere near
+    the record that reaches ``last_run.json`` and ``zero_drop_status`` — so a
+    caller that broke it (by folding metadata into the same dict, say) would
+    leave every test green while the published arithmetic stopped adding up.
+    An audit you cannot add up is exactly what this subsystem refuses to
+    publish, and the check belongs on the artifact, not on an intermediate.
+
+    A mismatch DEGRADES the leg rather than raising: the findings are real
+    either way, and losing the whole sweep over a bookkeeping error would trade
+    a wrong denominator for no board at all.
+    """
+    terminal = leg.get("terminal") or {}
+    total = terminal.get(denominator)
+    counted = sum(v for k, v in terminal.items() if k != denominator and isinstance(v, int))
+    if total is not None and counted != total:
+        degraded[f"{leg_name}_accounting"] = (
+            f"stage counts do not sum to {denominator}: {counted} counted vs {total} — "
+            "the suppression audit for this leg is not trustworthy"
+        )
+        logger.error(
+            "zero_drop %s stages do not sum: %s counted vs %s %s",
+            leg_name,
+            counted,
+            total,
+            denominator,
+        )

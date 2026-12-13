@@ -17,6 +17,8 @@ from pathlib import Path
 
 from genesis.session_awareness.zero_drop import neutralise as _neutralise
 from genesis.session_awareness.zero_drop_config import alert_priority, knob_int
+from genesis.session_awareness.zero_drop_lock import _record_lock_giveup, _retry_on_lock
+from genesis.session_awareness.zero_drop_runrecord import ALERT_SOURCE, ALERT_TYPE, BLIND_SOURCE
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +83,13 @@ async def _keep_surfacing(
             await observations.carry_surfacing(
                 db,
                 source=source,
-                type="infrastructure_alert",
+                type=ALERT_TYPE,
                 to_id=created,
                 carry_surfaced_at=priority != "critical",
             )
         else:
             await observations.refresh_open_expiry(
-                db, source=source, type="infrastructure_alert", content_hash=content_hash, content=content
+                db, source=source, type=ALERT_TYPE, content_hash=content_hash, content=content
             )
     except Exception:
         logger.warning("zero_drop alert surfacing carry-over failed (%s)", source, exc_info=True)
@@ -127,8 +129,8 @@ async def _maintain_alert(
         try:
             await observations.resolve_by_source_and_type(
                 db,
-                source="zero_drop_detector",
-                type="infrastructure_alert",
+                source=ALERT_SOURCE,
+                type=ALERT_TYPE,
                 resolved_at=now_iso,
                 resolution_notes="zero-drop board is clean",
             )
@@ -164,8 +166,8 @@ async def _maintain_alert(
         created = await observations.create(
             db,
             id=str(uuid.uuid4()),
-            source="zero_drop_detector",
-            type="infrastructure_alert",
+            source=ALERT_SOURCE,
+            type=ALERT_TYPE,
             content=content,
             priority=alert_priority(cfg),
             created_at=now_iso,
@@ -174,7 +176,7 @@ async def _maintain_alert(
         )
         await _keep_surfacing(
             db,
-            source="zero_drop_detector",
+            source=ALERT_SOURCE,
             created=created,
             content_hash=content_hash,
             content=content,
@@ -182,8 +184,8 @@ async def _maintain_alert(
         )
         await observations.supersede_except_hash(
             db,
-            source="zero_drop_detector",
-            type="infrastructure_alert",
+            source=ALERT_SOURCE,
+            type=ALERT_TYPE,
             keep_content_hash=content_hash,
             resolved_at=now_iso,
             resolution_notes="superseded by a new zero-drop board state",
@@ -226,24 +228,18 @@ async def _maintain_blind_alert(
         async def _resolve():
             await observations.resolve_by_source_and_type(
                 db,
-                source="zero_drop_detector_blind",
-                type="infrastructure_alert",
+                source=BLIND_SOURCE,
+                type=ALERT_TYPE,
                 resolved_at=now_iso,
                 resolution_notes="all zero-drop legs are reading again",
             )
 
         try:
-            from genesis.session_awareness.zero_drop_worker import (
-                _retry_on_lock,
-            )
-
             _r, n, ms, lock_exc = await _retry_on_lock(db, _resolve, label="blind-alert resolve")
         except Exception:
             logger.warning("zero_drop blind-alert resolve failed", exc_info=True)
             return "resolve_failed"
         if lock_exc is not None:
-            from genesis.session_awareness.zero_drop_worker import _record_lock_giveup
-
             await _record_lock_giveup(
                 db_path,
                 label="blind-alert resolve",
@@ -277,8 +273,8 @@ async def _maintain_blind_alert(
         created = await observations.create(
             db,
             id=str(uuid.uuid4()),
-            source="zero_drop_detector_blind",
-            type="infrastructure_alert",
+            source=BLIND_SOURCE,
+            type=ALERT_TYPE,
             content=content,
             priority="high",
             created_at=now_iso,
@@ -288,7 +284,7 @@ async def _maintain_blind_alert(
         first_created["id"] = first_created["id"] or created
         await _keep_surfacing(
             db,
-            source="zero_drop_detector_blind",
+            source=BLIND_SOURCE,
             created=first_created["id"],
             content_hash=content_hash,
             content=content,
@@ -296,25 +292,19 @@ async def _maintain_blind_alert(
         )
         await observations.supersede_except_hash(
             db,
-            source="zero_drop_detector_blind",
-            type="infrastructure_alert",
+            source=BLIND_SOURCE,
+            type=ALERT_TYPE,
             keep_content_hash=content_hash,
             resolved_at=now_iso,
             resolution_notes="superseded by a new zero-drop blindness state",
         )
 
     try:
-        from genesis.session_awareness.zero_drop_worker import (
-            _retry_on_lock,
-        )
-
         _r, n, ms, lock_exc = await _retry_on_lock(db, _write, label="blind-alert write")
     except Exception:
         logger.warning("zero_drop blind-alert write failed", exc_info=True)
         return "alert_failed"
     if lock_exc is not None:
-        from genesis.session_awareness.zero_drop_worker import _record_lock_giveup
-
         await _record_lock_giveup(
             db_path,
             label="blind-alert write",

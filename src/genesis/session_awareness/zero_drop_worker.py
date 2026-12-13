@@ -35,12 +35,10 @@ Discipline (repo_pulse_worker / ledger_worker lineage):
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import fcntl
 import logging
 import os
-import random
 import time
 import uuid
 from datetime import UTC, datetime
@@ -69,28 +67,44 @@ from genesis.session_awareness.zero_drop_alerts import (
     _maintain_blind_alert,
 )
 from genesis.session_awareness.zero_drop_config import (
+    _worktree_budget_s,
     effective_mode,
     knob_int,
     load_config,
 )
 from genesis.session_awareness.zero_drop_git import (
+    _gh_runner,
+    _resolve_base_ref,
     count_unique_work_commits,
     is_ancestor,
     is_safe_base_ref,
     list_local_branches,
     list_remote_heads,
     list_worktrees,
-    scrubbed_git_env,
     worktree_status,
 )
+from genesis.session_awareness.zero_drop_lock import (
+    _emit_heartbeat,
+    _record_lock_giveup,
+    _retry_on_lock,
+)
+from genesis.session_awareness.zero_drop_reaper import (
+    REAPER_ARCHIVE_LOCK_PREFIX,  # noqa: F401 — re-exported; tests read it as w.REAPER_ARCHIVE_LOCK_PREFIX
+    REAPER_ARCHIVE_LOCK_SUFFIXES,  # noqa: F401 — re-exported; tests read it as w.REAPER_ARCHIVE_LOCK_SUFFIXES
+    REAPER_ARCHIVE_SUFFIX,  # noqa: F401 — re-exported; tests read it as w.REAPER_ARCHIVE_SUFFIX
+    _default_trash_dir,
+    _is_reaper_archive,
+)
 from genesis.session_awareness.zero_drop_runrecord import (
-    ALERT_SOURCE,
+    ALERT_SOURCE,  # noqa: F401 — re-exported; tests read it as w.ALERT_SOURCE
     ALERT_TYPE,  # noqa: F401 — re-exported; morning_report imports it from here
-    BLIND_SOURCE,
+    BLIND_SOURCE,  # noqa: F401 — re-exported; tests read it as w.BLIND_SOURCE
     FAILED_RETRY_FLOOR_MINUTES,
-    HEARTBEAT_SUBSYSTEM,
+    HEARTBEAT_SUBSYSTEM,  # noqa: F401 — re-exported; tests read it as w.HEARTBEAT_SUBSYSTEM
     LOCK_FILENAME,
     MALFORMED_RECORD_KEY,  # noqa: F401 — re-exported; tests read it as w.MALFORMED_RECORD_KEY
+    PERSISTENT_ALERT_SOURCES,  # noqa: F401 — re-exported; morning_report imports it from here
+    _assert_sums,
     _atomic_write_json,
     _within_minutes,
     _write_failure_record,
@@ -105,104 +119,6 @@ ALL_CLASSES = (*BRANCH_CLASSES, CLASS_DIRTY)
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_REF = "origin/main"
-
-# One GitHub round-trip. MEASURED 2026-09-05: the full 1651-PR listing returned
-# in ~6s, so this is 5x headroom; the failure mode is a hung call sitting on the
-# detector flock (the raw-subprocess carve-out in the timeout policy).
-_GH_TIMEOUT_S = 60
-
-
-def _gh_runner(repo_path: str):
-    """A gh runner whose cwd is the repository being SWEPT.
-
-    ``repo_pulse_gh``'s default runner pins cwd to ``genesis.env.repo_root()``,
-    which is right for the pulse and wrong here the moment ``--repo-path``
-    points elsewhere: the branches would come from one repository and the PR
-    history from another, and every branch would read "no PR". Binding the
-    runner to the same path keeps the two halves of the join talking about the
-    same repo.
-    """
-
-    async def _run(argv: list[str]) -> tuple[int, str, str]:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=repo_path,
-                # Same reason as the git runner: `cwd` is how this runner binds
-                # gh to the repository being swept, and an inherited GIT_DIR
-                # overrides it — so the PR history could come from a different
-                # repository than the branches, which reads as "no PR" on every
-                # branch and turns the whole board into false positives.
-                env=scrubbed_git_env(),
-            )
-        except Exception as exc:
-            return 127, "", f"gh spawn failed: {exc}"
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_GH_TIMEOUT_S)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            return 124, "", f"gh call timed out after {_GH_TIMEOUT_S}s"
-        return (
-            proc.returncode or 0,
-            stdout.decode(errors="replace"),
-            stderr.decode(errors="replace"),
-        )
-
-    return _run
-
-
-def _worktree_budget_s(cfg: dict) -> float:
-    """Wall-clock ceiling for the worktree leg, DERIVED from the debounce.
-
-    The per-call timeout bounds ONE status call; nothing bounded how many could
-    hang. With ~161 worktrees at 30s each, a stalled mount turns a 12-second
-    sweep into an 80-minute one — and the exclusive `detector.lock` is held for
-    the whole of it, so every session boundary and the daily hygiene floor get
-    `lock_busy` and exit. That is an indefinite silent outage of the subsystem,
-    indistinguishable from ordinary debounce.
-
-    So the budget comes from the debounce interval rather than a chosen number:
-    a sweep must finish well inside its own window, or sweeps serialize and
-    starve each other. A quarter of the interval is 15 minutes at the default,
-    which is ~70x the MEASURED 12.3s over 161 worktrees — it cannot cut a
-    healthy sweep, and it bounds a sick one to a fraction of its window.
-    """
-    return knob_int(cfg, "min_interval_minutes") * 60 / 4
-
-
-def _assert_sums(leg: dict, denominator: str, degraded: dict, leg_name: str) -> None:
-    """Every item must land in exactly ONE terminal stage. Checked where it is
-    PUBLISHED, not only where it is computed.
-
-    The invariant was asserted in the classifier's unit tests and nowhere near
-    the record that reaches ``last_run.json`` and ``zero_drop_status`` — so a
-    caller that broke it (by folding metadata into the same dict, say) would
-    leave every test green while the published arithmetic stopped adding up.
-    An audit you cannot add up is exactly what this subsystem refuses to
-    publish, and the check belongs on the artifact, not on an intermediate.
-
-    A mismatch DEGRADES the leg rather than raising: the findings are real
-    either way, and losing the whole sweep over a bookkeeping error would trade
-    a wrong denominator for no board at all.
-    """
-    terminal = leg.get("terminal") or {}
-    total = terminal.get(denominator)
-    counted = sum(v for k, v in terminal.items() if k != denominator and isinstance(v, int))
-    if total is not None and counted != total:
-        degraded[f"{leg_name}_accounting"] = (
-            f"stage counts do not sum to {denominator}: {counted} counted vs {total} — "
-            "the suppression audit for this leg is not trustworthy"
-        )
-        logger.error(
-            "zero_drop %s stages do not sum: %s counted vs %s %s",
-            leg_name,
-            counted,
-            total,
-            denominator,
-        )
 
 
 async def _resolve_push_states(
@@ -325,118 +241,6 @@ async def _resolve_merge_ancestry(
                 return ancestry
             ancestry[key] = await is_ancestor(repo_path, tip, head)
     return ancestry
-
-
-async def _resolve_base_ref(root: str, runner=None) -> str | None:
-    """The ref every branch's ahead-count is measured against, or None.
-
-    Read LOCALLY from ``refs/remotes/origin/HEAD`` (no network) so a fork whose
-    default branch is not ``main`` measures against its own.
-
-    Returns None on failure rather than the fallback itself: a wrong base
-    inflates every ahead-count, so the caller has to be able to SAY it guessed
-    — and it cannot, if "resolved to origin/main" and "fell back to
-    origin/main" arrive as the same string. The first version of this returned
-    the fallback, so every healthy run on a main-branch repo filed a fallback
-    note that had not happened.
-    """
-    from genesis.session_awareness.zero_drop_git import REF_SWEEP_TIMEOUT_S, default_runner
-
-    run = runner or default_runner
-    rc, out, _err = await run(
-        ["git", "-C", root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-        REF_SWEEP_TIMEOUT_S,
-    )
-    name = out.strip()
-    return name if rc == 0 and name else None
-
-
-# The reaper's ARCHIVE ANCHOR, as written by `scripts/worktree_lifecycle.py`
-# (`_trash_worktree` and the failed-recovery relock in `_restore_from_dir`):
-#     archived by the reaper -> <entry>; recover with --recover
-# The writer is a stdlib-only script that cannot import this package, so the
-# prefix is restated here and a contract test drives the REAL writer into this
-# reader rather than trusting the two spellings to stay aligned.
-REAPER_ARCHIVE_LOCK_PREFIX = "archived by the reaper -> "
-REAPER_ARCHIVE_LOCK_SUFFIXES = (
-    "; recover with --recover",
-    "; recovery did not complete, still recoverable with --recover",
-)
-REAPER_ARCHIVE_SUFFIX = ".tar.gz"
-
-
-def _default_trash_dir() -> Path:
-    """The reaper's trash directory, resolved EXACTLY as the writer resolves it
-    (`Path.home()`, not `genesis_home()`). Two resolutions could disagree under
-    GENESIS_HOME, and a reader looking in the wrong place would hold every
-    archived worktree again — safe, but the defect this exists to fix."""
-    return Path.home() / ".genesis" / "worktree-trash"
-
-
-def _is_reaper_archive(wt: dict, trash_dir: Path) -> bool:
-    """True ONLY on positive evidence that this registration is a reaper archive.
-
-    The sweep HOLDS a worktree it cannot read, deliberately: `prunable`, and a
-    failing `status`, are byte-identical between a DELETED directory and an
-    UNREACHABLE one (a moved-aside directory, an unmounted volume), and resolving
-    would destroy the acknowledgement of work that still exists. None of that
-    changes here. What changes is that ONE kind of missing directory can now be
-    told apart by evidence an unreachable volume cannot produce: the reaper's
-    own lock AND the verified tarball it names, together.
-
-    All four must hold, and every failure answers False — which keeps HOLDING:
-      * the lock reason is EXACTLY the reaper's archive marker: its prefix and
-        one of its known suffixes (a prefix-only match, cut at the first
-        ``;``, would read an entry named ``a;b`` as ``a``);
-      * the named entry is a single plain path component (the reason is text
-        anybody can write, so it may not steer the lookup outside the trash);
-      * ``<trash>/<entry>.tar.gz`` is a regular file (the reason names the entry
-        WITHOUT the extension — comparing verbatim reports every archive missing);
-      * the worktree path itself is ABSENT. A present directory is observed
-        normally: a lock does not make live, readable work disappear.
-
-    Legacy UNCOMPRESSED trash directories are not accepted: the spec names the
-    tarball, and a directory is also exactly what a moved-aside tree looks like.
-    """
-    reason = wt.get("locked")
-    if not isinstance(reason, str) or not reason.startswith(REAPER_ARCHIVE_LOCK_PREFIX):
-        return False
-    rest = reason[len(REAPER_ARCHIVE_LOCK_PREFIX) :]
-    entry = next(
-        (rest[: -len(sfx)] for sfx in REAPER_ARCHIVE_LOCK_SUFFIXES if rest.endswith(sfx)),
-        "",
-    )
-    if not entry or entry in (".", "..") or "/" in entry or "\0" in entry:
-        return False
-    path = wt.get("path")
-    if not path:
-        return False
-    try:
-        archive = trash_dir / f"{entry}{REAPER_ARCHIVE_SUFFIX}"
-        if not archive.is_file():
-            return False
-        if not _path_absent(path):
-            return False
-    except (OSError, ValueError):
-        return False
-    return True
-
-
-def _path_absent(path: str) -> bool:
-    """True ONLY when ``lstat`` says the path does not exist.
-
-    ``os.path.lexists`` answers False for EVERY ``OSError``, so an EACCES or EIO
-    on a present tree would read as "gone" and resolve a finding the sweep must
-    hold. Here any error other than ENOENT/ENOTDIR means "could not tell", which
-    keeps holding.
-    """
-    try:
-        os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
 
 
 async def _observe_worktrees(
@@ -581,176 +385,6 @@ async def _observe_worktrees(
         # denominator discipline must not fail.
         "total": len(listing["worktrees"]),
     }
-
-
-async def _retry_on_lock(db, fn, *, label: str):
-    """Run ``fn()`` (one whole write unit) up to 3 times on a SQLite lock error.
-
-    Whole-unit, not per-statement: ``SerializedConnection._retry_locked``
-    retries one statement, which cannot help a unit whose own transaction has
-    to start over. Each unit here (a class reconcile, the blind alert) is safe
-    to run again from the top — the class reconcile rolls itself back on
-    failure, and the alert writes are dedup-keyed and commit per step.
-
-    Returns ``(result, attempts, elapsed_ms, lock_exc)``; ``lock_exc`` is the
-    last lock error when every attempt lost, else None. A non-lock error
-    propagates at once, exactly as it did before this helper existed. Every
-    lost attempt is logged WITH its SQLite error name and timing, so a retry
-    that eventually succeeds still leaves the evidence of contention: without
-    that, "no failures" after deploy would be indistinguishable from "no
-    contention", and the fix's own falsifier could never fire.
-    """
-    # Private names, imported deliberately: the delays and jitter are the
-    # tuned values the connection layer documents for exactly this convoy
-    # case, `_async_sleep` is its declared test seam, and `_is_lock_error` is
-    # the one lock predicate. Copying them would let the two drift.
-    from genesis.db import connection as dbconn
-
-    delays = dbconn._WRITE_RETRY_DELAYS[:2]
-    started = time.monotonic()
-    last: Exception | None = None
-    for attempt in range(1, len(delays) + 2):
-        try:
-            result = await fn()
-            return result, attempt, round((time.monotonic() - started) * 1000), None
-        except Exception as exc:
-            if not dbconn._is_lock_error(exc):
-                raise
-            last = exc
-            elapsed_ms = round((time.monotonic() - started) * 1000)
-            logger.warning(
-                "zero_drop %s lost the DB lock (attempt %d/%d, %s, %d ms since start)",
-                label,
-                attempt,
-                len(delays) + 1,
-                getattr(exc, "sqlite_errorname", None) or "no error name",
-                elapsed_ms,
-            )
-            if db.in_transaction:
-                # A statement that loses the lock still leaves Python's implicit
-                # BEGIN open (MEASURED: `in_transaction` is True after a failed
-                # INSERT), and every unit here commits per step, so what is
-                # pending is only the failed unit's own work. Discard it before
-                # trying again; if even that fails, another attempt would nest
-                # inside the leftovers, so stop and let the caller see the
-                # state (`in_transaction` stays True).
-                try:
-                    await db.rollback()
-                except Exception:
-                    logger.error(
-                        "zero_drop %s: rollback after a lost lock failed", label, exc_info=True
-                    )
-                    break
-            if attempt <= len(delays):
-                await dbconn._async_sleep(
-                    delays[attempt - 1] * random.uniform(dbconn._JITTER_LOW, dbconn._JITTER_HIGH)
-                )
-    return None, attempt, round((time.monotonic() - started) * 1000), last
-
-
-async def _lock_holder_evidence(db_path: Path | str, context: dict) -> dict:
-    """Who held the writer slot when a unit gave up: written to the shared
-    lock-holder snapshot directory (``db/lock_holders.py``, self-pruning),
-    returned as ``{"snapshot", "writer_pids"}``. Never raises: losing the
-    evidence must not lose the run that went looking for it."""
-    from genesis.db import lock_holders
-
-    if os.environ.get(lock_holders.DISABLE_ENV) == "1":
-        return {"snapshot": "not captured (disabled)", "writer_pids": []}
-    target = lock_holders.snapshot_path()
-    try:
-        snapshot = await asyncio.to_thread(
-            lock_holders.capture_and_write, target, Path(db_path), context
-        )
-    except Exception:
-        logger.warning("zero_drop lock-holder snapshot failed", exc_info=True)
-        return {"snapshot": "not captured (failed)", "writer_pids": []}
-    return {"snapshot": str(target), "writer_pids": snapshot.get("writer_pids", [])}
-
-
-async def _record_lock_giveup(
-    db_path: Path | str | None,
-    *,
-    label: str,
-    exc: Exception,
-    attempts: int,
-    elapsed_ms: int,
-    sink: dict | None,
-) -> str:
-    """A write unit gave up on the lock: say who held it, everywhere it is read.
-
-    The holders go to the log and to ``sink`` (the run record's
-    ``lock_evidence``), never into a ``degraded`` string: that string feeds the
-    blindness alert's text and dedup hash, and a holder set that changes
-    between runs would re-mint the alert for a fault that has not changed.
-    Returns the SQLite error name for the caller's own message.
-    """
-    errname = getattr(exc, "sqlite_errorname", None) or "no error name"
-    if db_path is None:
-        evidence = {"snapshot": "not captured (no database path)", "writer_pids": []}
-    else:
-        evidence = await _lock_holder_evidence(
-            db_path,
-            {
-                "source": "zero_drop_worker",
-                "unit": label,
-                "error": errname,
-                "attempts": attempts,
-                "elapsed_ms": elapsed_ms,
-            },
-        )
-    logger.warning(
-        "zero_drop %s gave up on the DB lock: %s after %d attempts, %d ms; "
-        "writer_pids=%s; lock-holder snapshot: %s",
-        label,
-        errname,
-        attempts,
-        elapsed_ms,
-        evidence["writer_pids"],
-        evidence["snapshot"],
-    )
-    if sink is not None:
-        sink[label] = {
-            "error": errname,
-            "attempts": attempts,
-            "elapsed_ms": elapsed_ms,
-            **evidence,
-        }
-    return errname
-
-
-async def _emit_heartbeat(db, *, detail: str) -> None:
-    """Durable liveness pulse so a DEAD detector is visible as dead.
-
-    A detector that stops running answers "what fell through the cracks?" with
-    a stale zero — the failure mode with no natural symptom. ``subsystem_stale``
-    reads these rows (``events`` is the durable half of the heartbeat probe; the
-    in-memory ring is only a freshness bonus an out-of-process worker cannot
-    reach), and ``zero_drop`` is registered in ``HEARTBEAT_EXPECTED`` and in
-    ``_NO_BOOT_PULSE_SUBSYSTEMS`` — a detached worker emits no bootstrap pulse,
-    so without that membership a fresh boot would false-flag ``never_started``.
-    """
-    try:
-        from genesis.db.crud import events as events_crud
-
-        await events_crud.insert(
-            db,
-            subsystem=HEARTBEAT_SUBSYSTEM,
-            severity="info",
-            event_type="heartbeat",
-            message=f"zero_drop sweep: {detail}",
-        )
-        await db.commit()
-    except Exception:
-        # A missing pulse degrades the health surface, never the sweep — but a
-        # silent one turns "the detector died" into "the detector is fine".
-        logger.warning("zero_drop heartbeat write failed", exc_info=True)
-
-
-#: Every source whose open alert row describes a condition that persists until
-#: the detector reads it gone. The morning report keeps counting these toward
-#: Standing Items while they stay open (``confirm_delivery``).
-PERSISTENT_ALERT_SOURCES = (ALERT_SOURCE, BLIND_SOURCE)
 
 
 async def run_zero_drop_worker(

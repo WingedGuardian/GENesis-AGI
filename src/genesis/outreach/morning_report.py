@@ -334,7 +334,7 @@ class MorningReportGenerator:
         """
         try:
             from genesis.db.crud.observations import open_surfaced_ids
-            from genesis.session_awareness.zero_drop_worker import (
+            from genesis.session_awareness.zero_drop_runrecord import (
                 ALERT_TYPE,
                 PERSISTENT_ALERT_SOURCES,
             )
