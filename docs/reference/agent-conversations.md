@@ -223,7 +223,9 @@ Those sessions run under "What a peer turn can reach" above.
 **Order and receipts.** A message is admitted, or kept as `limited`, before it
 is ACKed on the remote, so a crash or a refusal loses nothing: the admission
 receipt is deterministic per peer, epoch and message id, so a message admitted
-before a crash returns its existing turn. Messages in one remote context are
+before a crash is adopted as it stands, never sent again. Only a real ACK (or a
+404, the message already gone there) counts; any other answer leaves the message
+listed and it is ACKed again next tick. Messages in one remote context are
 taken oldest first; a busy context waits for the next tick rather than letting a
 later message overtake it. While an older message in a context is kept (by the
 daily limit, or held after a restart), newer messages in that context stay on
@@ -239,13 +241,14 @@ discards it. The collector never sends a receipt through
 and `max_auto_turns_per_remote_daily` (default 40, every turn run for that peer
 since UTC midnight, including turns the remote's replies start here). Past
 either, a message is kept with its text, ACKed and announced to the owner, not
-run. A daily-limited message runs automatically on a later UTC day; a
-context-limited one waits for `peers collected release`. They are brakes, not
+run. A daily-limited message runs automatically on a later UTC day than the one
+it was kept on, even if the limit is raised meanwhile; a context-limited one
+waits for `peers collected release`. They are brakes, not
 cost controls: the owner raises them. A two-sided loop is bounded at 80 turns a
 day per install for one remote (160 across the pair) before both collectors stop.
 
 **Failures.** A turn that fails gets one automatic retry with a deterministic
-message id; a second failure sends the asker a fixed "could not process" reply
+message id (it waits while the peer is revoked or ungranted); a second failure sends the asker a fixed "could not process" reply
 and alerts the owner. A turn cut off by a server restart may already have
 acted, so it is never retried by itself: it is kept as `limited` (detail
 `interrupted`) with one alert, its conversation pauses behind it, and
@@ -262,11 +265,19 @@ longer accepts a reply to that message (404 or a 409 other than "already
 received"), it is re-sent once as a fresh message that opens with "Reply to your
 message <id>:". A reply over 256 KiB is held whole, never cut, and the asker is
 told; the owner reads it with `peers collected show`. A 400/413 or an
-undeliverable fresh message is held with an alert. Network errors, 429 and 5xx
-retry each tick, with one alert after 24 hours.
+undeliverable fresh message is held with an alert. Network errors, 429, 5xx and
+a 2xx that carries no task (a proxy's page, say) retry each tick with the same
+message id, with one alert after 24 hours; a held reply the owner releases gets
+its own 24 hours.
 
 **HTTP.** 30 s per request in total; the first call a remote does not answer
-ends its turn for that tick, and three such ticks in a row mark the job failing.
+ends its turn for that tick, and three ticks in a row with a failed poll or ACK
+(no answer, a 5xx, or a body that is not the API's) mark the job failing; a
+401/403 alerts the owner. A remote disabled or peer mode switched off takes
+effect from the next remote's pass in the same tick. A finished row is kept for
+30 days; after that it is deleted once its ACK has landed (until then it stays,
+without its texts, so the remote's copy is never taken as new), and a
+conversation's first row stays, without texts, to keep its context mapping.
 No redirects are followed, a response body over 8 MiB is not read, a page is
 taken to 20 messages, and the bearer is sent only to the configured origin. At 200
 unfinished messages from one remote, collection from it pauses (its messages wait

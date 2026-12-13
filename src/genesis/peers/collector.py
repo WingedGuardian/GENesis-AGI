@@ -99,6 +99,39 @@ def _utf8_size(text: str) -> int:
         return MAX_BODY + 1
 
 
+def _page(data) -> bool:
+    return isinstance(data, dict) and isinstance(data.get("messages"), list)
+
+
+def _acked(data) -> bool:
+    return isinstance(data, dict) and data.get("acknowledged") is True
+
+
+def _task(data) -> bool:
+    task = data.get("task") if isinstance(data, dict) else None
+    return isinstance(task, dict) and bool(task.get("id"))
+
+
+def _outcome(status: int | None, data, expected) -> str:
+    """One reading of a remote's answer, for the poll, the ACK and the reply alike.
+
+    A 2xx counts only with the body the peer API returns for that call
+    (``expected``): a proxy's page or an empty body may come from something
+    that never reached the API, so it is retried like a 5xx, never taken as done.
+    """
+    if status is None:
+        return "silent"
+    if 200 <= status < 300:
+        return "ok" if expected(data) else "retry"
+    if status in (401, 403):
+        return "denied"
+    if status == 429:
+        return "pause"
+    if status == 404:
+        return "gone"
+    return "retry" if status >= 500 else "refused"
+
+
 def _uuid(value) -> str | None:
     from genesis.peers.conversation import ConversationRefusal, uuid_id
 
@@ -207,10 +240,13 @@ class Collector:
         )
 
     async def _mapping(self, peer: dict, remote_context: str) -> str | None:
-        """The local context a remote context maps to: the oldest row that has one."""
+        """The local context a remote context maps to: the oldest row that has one.
+
+        Oldest by rowid, the same row retention keeps for it.
+        """
         row = await self._one(
             "SELECT local_context_id FROM peer_collected WHERE peer_id=? AND epoch=? "
-            "AND remote_context_id=? AND local_context_id IS NOT NULL ORDER BY collected_at, rowid LIMIT 1",
+            "AND remote_context_id=? AND local_context_id IS NOT NULL ORDER BY rowid LIMIT 1",
             (peer["peer_id"], peer["epoch"], remote_context),
         )
         return row["local_context_id"] if row else None
@@ -295,9 +331,12 @@ class Collector:
         except A2AError:
             raise _Refused(400, "invalid_message") from None
 
-    async def _admitted_before(self, peer: dict, message_id: str) -> bool:
-        """A session for this receipt means a crash after admission: skip the limits.
+    async def _receipt_session(self, peer: dict, message_id: str) -> dict | None:
+        """The session an earlier admission of this message id created, if any.
 
+        One exists after a crash between admission and the row's write. It is
+        adopted as it stands and never re-sent: the receipt's digest covers the
+        context chosen then, which the current mapping may no longer give.
         The receipt id depends only on peer, epoch and message id.
         """
         from genesis.peers.auth import PeerIdentity
@@ -306,14 +345,37 @@ class Collector:
         receipt = receipt_id(
             PeerIdentity("", peer), SimpleNamespace(message={"messageId": message_id})
         )
-        return await self._session(receipt) is not None
+        return await self._session(receipt)
 
     async def _over_limit(self, peer: dict, row_context: str, message_id: str) -> str | None:
         if await self._context_count(peer, row_context, message_id) >= self.max_context:
             return "context"
-        if await self._daily_count(peer) >= self.max_daily:
+        if await self._daily_full(peer):
             return "daily"
         return None
+
+    async def _daily_full(self, peer: dict, kept_at: str | None = None) -> bool:
+        """The daily brake, the same on every automatic path.
+
+        A message kept by it (``kept_at``) runs only on a later UTC day than the
+        one it was kept on, even if the cap is raised meanwhile (AM-10); the
+        owner's release runs it at once.
+        """
+        if kept_at is not None and kept_at[:10] >= _day(self.now):
+            return True
+        return await self._daily_count(peer) >= self.max_daily
+
+    async def _current_peer(self, row: dict) -> dict | None:
+        """The peer a kept or retried row may be admitted for now; None: not now.
+
+        Revoked or ungranted: the row waits, as the remote's would. Re-registered
+        since: the row belongs to the old relationship and is closed.
+        """
+        peer = await self._peer(row["peer_id"])
+        if peer is not None and peer["epoch"] != row["epoch"]:
+            await self._epoch_closed(row)
+            return None
+        return peer
 
     def _limit_alert(self, peer: dict, detail: str, remote_context: str) -> tuple[str, str]:
         if detail == "context":
@@ -326,7 +388,7 @@ class Collector:
         return (
             f"daily:{peer['peer_id']}:{_day(self.now)}",
             f"Peer {peer['peer_id']}: {self.max_daily} automatic turns today; later messages "
-            "are kept and run automatically after UTC midnight.",
+            "are kept and run automatically on a later UTC day.",
         )
 
     # ── local work (spec D3 step 6, owner actions, retention) ────────────
@@ -467,46 +529,46 @@ class Collector:
     async def _retry(self, row: dict) -> None:
         """The one automatic retry, from in_text, with a fresh deterministic id."""
         peer = await self._peer(row["peer_id"])
-        if peer is None or peer["epoch"] != row["epoch"]:
-            # A revoked or re-registered peer cannot be admitted for; tell the asker.
+        if peer is None:
+            return  # revoked or ungranted for now: the retry waits, as a kept message does
+        if peer["epoch"] != row["epoch"]:
+            # An old-epoch admitted turn settles locally (AM-9): the could-not-process
+            # reply is then held for the owner, not sent by itself.
             await self._update(row, attempt=2)
             await self._failed(row)
             return
         message_id = _id("retry", row["peer_id"], row["remote_message_id"])
-        if (
-            not await self._admitted_before(peer, message_id)
-            and await self._daily_count(peer) >= self.max_daily
-        ):
-            if row["detail"] != "retry_waiting":
-                await self._update(
-                    row,
-                    detail="retry_waiting",
-                    alert=(
-                        f"retry_waiting:{row['peer_id']}:{row['remote_message_id']}",
-                        f"Peer {row['peer_id']}: the retry of message {row['remote_message_id']} "
-                        "waits for the daily limit to allow it.",
-                    ),
-                )
-            return
-        try:
-            session = await self._admit(peer, message_id, row["in_text"], row["local_context_id"])
-        except _Refused as exc:
-            if exc.status in (429, 503) or exc.reason == "context_busy":
+        session = await self._receipt_session(peer, message_id)
+        if session is None:
+            if await self._daily_full(peer):
                 if row["detail"] != "retry_waiting":
+                    await self._update(
+                        row,
+                        detail="retry_waiting",
+                        alert=(
+                            f"retry_waiting:{row['peer_id']}:{row['remote_message_id']}",
+                            f"Peer {row['peer_id']}: the retry of message "
+                            f"{row['remote_message_id']} waits for the daily limit to allow it.",
+                        ),
+                    )
+                return
+            try:
+                session = await self._admit(
+                    peer, message_id, row["in_text"], row["local_context_id"]
+                )
+            except _Refused as exc:
+                if exc.status in (429, 503) or exc.reason == "context_busy":
+                    if row["detail"] != "retry_waiting":
+                        await self._update(row, detail="retry_waiting")
+                elif exc.status == 404 and row["local_context_id"]:
+                    await self._forget_mapping(peer, row["remote_context_id"])
+                    row["local_context_id"] = None
                     await self._update(row, detail="retry_waiting")
-            elif exc.status == 404 and row["local_context_id"]:
-                await self._update(row, local_context_id=None, detail="retry_waiting")
-            elif exc.status not in (401, 403):
-                await self._update(row, attempt=2)
-                await self._failed(row)
-            return
-        await self._update(
-            row,
-            attempt=2,
-            detail=None,
-            local_session_id=session["id"],
-            admitted_at=self.now.isoformat(),
-        )
+                elif exc.status not in (401, 403):
+                    await self._update(row, attempt=2)
+                    await self._failed(row)
+                return
+        await self._admitted(row, session, 2)
 
     async def _older_held(self, row: dict) -> bool:
         """An older kept message in the same remote context (an owner release overrides)."""
@@ -528,48 +590,46 @@ class Collector:
 
     async def _readmit(self, row: dict, *, released: bool) -> None:
         """Run a kept (`limited`) message: an owner release, or a daily-limited one on a later day."""
-        peer = await self._peer(row["peer_id"])
+        peer = await self._current_peer(row)
         if peer is None:
-            return  # revoked or ungranted for now: it waits, as the remote's would
-        if peer["epoch"] != row["epoch"]:
-            # Re-registered since: this message belongs to the old relationship.
-            await self._finish(
-                row,
-                "failed",
-                "epoch_rotated",
-                in_text=row["in_text"],
-                alert=(
-                    f"epoch:{row['peer_id']}:{row['remote_message_id']}",
-                    f"Peer {row['peer_id']}: kept message {row['remote_message_id']} was from "
-                    "before the peer was re-registered and is closed, not run; its text stays "
-                    f"readable with `python -m genesis peers collected show {row['peer_id']} "
-                    f"--message {row['remote_message_id']}`.",
-                ),
-            )
             return
         attempt, message_id = row["attempt"], row["remote_message_id"]
         if row["detail"] == "interrupted":
             # The original receipt names the cut-off session; a re-run needs a fresh id.
             message_id = _id("release", row["peer_id"], f"{message_id}:{row['local_session_id']}")
             attempt = 2
-        if not released and await self._older_held(row):
-            return  # an older message in this conversation is still held: it runs first
-        if (
-            not released
-            and not await self._admitted_before(peer, message_id)
-            and await self._daily_count(peer) >= self.max_daily
-        ):
-            return
-        context = await self._mapping(peer, row["remote_context_id"])
-        try:
-            session = await self._admit(peer, message_id, row["in_text"], context)
-        except _Refused as exc:
-            if exc.status == 404 and context:
-                await self._forget_mapping(peer, row["remote_context_id"])
-            elif exc.status not in (401, 403, 429, 503) and exc.reason != "context_busy":
-                await self._admission_failed(peer, row, exc)
-            return
+        session = await self._receipt_session(peer, message_id)
+        if session is None:
+            if not released and await self._older_held(row):
+                return  # an older message in this conversation is still held: it runs first
+            if not released and await self._daily_full(peer, row["collected_at"]):
+                return
+            context = await self._mapping(peer, row["remote_context_id"])
+            try:
+                session = await self._admit(peer, message_id, row["in_text"], context)
+            except _Refused as exc:
+                if exc.status == 404 and context:
+                    await self._forget_mapping(peer, row["remote_context_id"])
+                elif exc.status not in (401, 403, 429, 503) and exc.reason != "context_busy":
+                    await self._admission_failed(peer, row, exc)
+                return
         await self._admitted(row, session, attempt)
+
+    async def _epoch_closed(self, row: dict) -> None:
+        """Re-registered since: this message belongs to the old relationship."""
+        await self._finish(
+            row,
+            "failed",
+            "epoch_rotated",
+            in_text=row["in_text"],
+            alert=(
+                f"epoch:{row['peer_id']}:{row['remote_message_id']}",
+                f"Peer {row['peer_id']}: message {row['remote_message_id']} was from "
+                "before the peer was re-registered and is closed, not run again; its text stays "
+                f"readable with `python -m genesis peers collected show {row['peer_id']} "
+                f"--message {row['remote_message_id']}`.",
+            ),
+        )
 
     async def _admitted(self, row: dict, session: dict, attempt: int) -> None:
         from genesis.cc.managed_session import metadata
@@ -606,12 +666,27 @@ class Collector:
             return
         cutoff = (self.now - RETENTION).isoformat()
         async with self.registry.transaction() as db:
+            # A finished row of the peer's current epoch is also the record that its
+            # message was taken, and the oldest row of a conversation holds its
+            # context mapping (_mapping). Such a row goes only once the remote has
+            # the ACK (else the remote lists the message again and it would be taken
+            # as new) and when it holds no mapping; until then it loses its texts
+            # only. Older epochs have no reader of either, so their rows just go.
             result = await db.execute(
                 "DELETE FROM peer_collected WHERE state IN ('replied','no_reply','failed') "
-                "AND finished_at<?",
+                "AND finished_at<? AND (epoch IS NOT (SELECT p.epoch FROM peers p "
+                "WHERE p.peer_id=peer_collected.peer_id) OR (acked_at IS NOT NULL "
+                "AND rowid NOT IN (SELECT min(rowid) FROM peer_collected "
+                "WHERE local_context_id IS NOT NULL GROUP BY peer_id, epoch, remote_context_id)))",
                 (cutoff,),
             )
             deleted = result.rowcount
+            await db.execute(
+                "UPDATE peer_collected SET in_text=NULL, out_text=NULL WHERE state IN "
+                "('replied','no_reply','failed') AND finished_at<? "
+                "AND (in_text IS NOT NULL OR out_text IS NOT NULL)",
+                (cutoff,),
+            )
         _retention_day[0] = day  # only once the delete is durable
         if deleted:
             logger.info("Peer collection retention removed %d finished row(s)", deleted)
@@ -690,6 +765,14 @@ class Collector:
         return status, data if isinstance(data, dict) else None
 
     async def remote(self, remote: dict) -> None:
+        # Read again here: the owner may have disabled or removed it, or switched
+        # peer mode off, since the tick listed its remotes.
+        remote = await self._one(
+            "SELECT * FROM peer_remotes WHERE peer_id=? AND enabled=1", (remote["peer_id"],)
+        )
+        mode = await self._one("SELECT mode FROM peer_settings WHERE id=1")
+        if remote is None or not mode or mode["mode"] == "disabled":
+            return
         peer = await self._peer(remote["peer_id"])
         if peer is None:
             if _once("ineligible", remote["peer_id"], _day(self.now)):
@@ -735,17 +818,17 @@ class Collector:
         for _ in range(MAX_PAGES):
             params = {"pageSize": PAGE_SIZE, **({"pageToken": token} if token else {})}
             status, data = await self._call(client, "GET", "/outbox", params=params)
-            if status is None:
+            outcome = _outcome(status, data, _page)
+            if outcome == "silent":
                 self._poll_failed(peer, "poll")
                 return
-            if status in (401, 403):
+            if outcome == "denied":
                 await self._denied(peer, status, "poll")
                 return
-            if status != 200 or not isinstance(data, dict):
+            if outcome != "ok":
                 self._poll_failed(peer, f"poll_{status}")
                 return
-            items = data.get("messages")
-            for item in (items if isinstance(items, list) else [])[:PAGE_SIZE]:
+            for item in data["messages"][:PAGE_SIZE]:
                 try:
                     if not await self._take(client, peer, item, busy):
                         return
@@ -824,26 +907,44 @@ class Collector:
             "in_text": text,
             "attempt": 1,
         }
-        context = await self._mapping(peer, rctx)
-        admitted_before = await self._admitted_before(peer, mid)
-        if not admitted_before and await self._one(
-            "SELECT 1 FROM peer_collected WHERE peer_id=? AND epoch=? AND remote_context_id=? "
-            "AND state='limited' AND detail IN ('daily','interrupted')",
-            (peer["peer_id"], peer["epoch"], rctx),
-        ):
-            # A kept older message in this context runs first (next UTC day, or the
-            # owner's release); this one waits on the remote rather than overtake it.
-            busy.add(rctx)
-            return True
-        if not admitted_before:
+        session = await self._receipt_session(peer, mid)
+        if session is None:
+            if await self._one(
+                "SELECT 1 FROM peer_collected WHERE peer_id=? AND epoch=? AND remote_context_id=? "
+                "AND state='limited' AND detail IN ('daily','interrupted')",
+                (peer["peer_id"], peer["epoch"], rctx),
+            ):
+                # A kept older message in this context runs first (next UTC day, or the
+                # owner's release); this one waits on the remote rather than overtake it.
+                busy.add(rctx)
+                return True
             limit = await self._over_limit(peer, rctx, mid)
             if limit:
                 await self._insert(
                     row, "limited", limit, alert=self._limit_alert(peer, limit, rctx)
                 )
                 return await self._ack(client, peer, mid)
+            session = await self._admit_new(client, peer, row, busy)
+            if not isinstance(session, dict):
+                return session
+        from genesis.cc.managed_session import metadata
+
+        await self._insert(
+            row,
+            "admitted",
+            None,
+            local_session_id=session["id"],
+            local_context_id=metadata(session).get("context_id"),
+            admitted_at=self.now.isoformat(),
+        )
+        return await self._ack(client, peer, mid)
+
+    async def _admit_new(self, client, peer: dict, row: dict, busy: set) -> dict | bool:
+        """Admit a newly listed message: its session, or what _take returns instead."""
+        mid, rctx = row["remote_message_id"], row["remote_context_id"]
+        context = await self._mapping(peer, rctx)
         try:
-            session = await self._admit(peer, mid, text, context)
+            return await self._admit(peer, mid, row["in_text"], context)
         except _Refused as exc:
             if exc.status == 429:
                 return False
@@ -869,17 +970,6 @@ class Collector:
                 ),
             )
             return await self._ack(client, peer, mid)
-        from genesis.cc.managed_session import metadata
-
-        await self._insert(
-            row,
-            "admitted",
-            None,
-            local_session_id=session["id"],
-            local_context_id=metadata(session).get("context_id"),
-            admitted_at=self.now.isoformat(),
-        )
-        return await self._ack(client, peer, mid)
 
     async def _insert(
         self, row: dict, state: str, detail: str | None, *, finished=False, alert=None, **fields
@@ -901,18 +991,29 @@ class Collector:
         )
 
     async def _ack(self, client, peer: dict, mid: str) -> bool:
-        """False when the remote did not answer, so this tick stops calling it."""
-        status, _ = await self._call(client, "POST", f"/outbox/{mid}:ack", {})
-        if status in (200, 404):  # 404: already gone on the remote, which is done too
+        """False when this tick should stop calling the remote.
+
+        Only a real ACK, or a 404 (already gone there, which is done too), sets
+        ``acked_at``; any other answer leaves the message listed for the next tick.
+        """
+        status, data = await self._call(client, "POST", f"/outbox/{mid}:ack", {})
+        outcome = _outcome(status, data, _acked)
+        if outcome in ("ok", "gone"):
             await self._write(
                 "UPDATE peer_collected SET acked_at=coalesce(acked_at,?) WHERE peer_id=? "
                 "AND epoch=? AND remote_message_id=?",
                 (self.now.isoformat(), peer["peer_id"], peer["epoch"], mid),
             )
-        if status is None:
-            self._poll_failed(peer, "ack")  # unanswered counts like a failed poll
+            return True
+        if outcome == "denied":
+            await self._denied(peer, status, "ack")
             return False
-        return True
+        if outcome == "pause":
+            return False
+        # No answer, a 5xx, a refusal or a body that is not an ACK: each counts like
+        # a failed poll; only no answer at all also ends this remote's tick.
+        self._poll_failed(peer, "ack" if status is None else f"ack_{status}")
+        return outcome != "silent"
 
     # ── replying (spec D4) ───────────────────────────────────────────────
 
@@ -978,6 +1079,9 @@ class Collector:
             form = "fresh" if row["detail"] == "fresh" else "reply"
         _, body = self._request(row, form)
         size = len(_wire(body))
+        # Each owner release that ends held again gets its own alert, not one
+        # suppressed as a repeat of the alert that held it the first time.
+        again = f":released:{self.now.isoformat()}" if held and form == "fresh" else ""
         if form != "notice" and size > MAX_BODY:
             await self._update(
                 row,
@@ -985,7 +1089,7 @@ class Collector:
                 detail="too_large",
                 owner_action=None,
                 alert=(
-                    f"too_large:{row['peer_id']}:{row['remote_message_id']}",
+                    f"too_large:{row['peer_id']}:{row['remote_message_id']}{again}",
                     f"Peer {row['peer_id']}: the reply to {row['remote_message_id']} is "
                     f"{-(-size // 1024)} KiB, over the 256 KiB limit; it is held, never cut. Read "
                     f"it with `python -m genesis peers collected show {row['peer_id']} --message "
@@ -993,28 +1097,36 @@ class Collector:
                 ),
             )
             return "next"
-        if not held and not row["reply_first_attempt_at"]:
+        if held and row["owner_action"] == "release" and row["detail"] != "released":
+            # The owner's release starts a new delivery window: it ends replied, or
+            # held again with an alert, or with the 24-hour alert below (spec D4).
+            await self._update(
+                row,
+                detail="released",
+                reply_first_attempt_at=self.now.isoformat(),
+                reply_alerted_at=None,
+            )
+        elif not held and not row["reply_first_attempt_at"]:
             await self._update(row, reply_first_attempt_at=self.now.isoformat())
         status, data = await self._call(client, "POST", "/message:send", body)
         reason = (data or {}).get("reason")
-        if (
-            status is not None
-            and 200 <= status < 300
-            or (status == 409 and reason == "reply_already_received")
-        ):
+        outcome = _outcome(status, data, _task)
+        if outcome == "ok" or (status == 409 and reason == "reply_already_received"):
             if form == "notice":
                 await self._update(row, detail="too_large_notified")
             else:
                 await self._finish(row, "replied", None)
             return "next"
-        if status in (401, 403):
+        if outcome == "denied":
             await self._denied(peer, status, "reply")
             return "denied"
-        if status is None or status == 429 or status >= 500 or reason == "context_busy":
+        if outcome in ("silent", "pause", "retry") or reason == "context_busy":
+            # A 2xx without a task is retried with the same message id: the remote
+            # may have taken it, and a repeat is answered reply_already_received.
             await self._late_alert(row)
             # No answer at all: skip the rest of this remote this tick, so a hung
             # remote costs one timeout per tick, not one per pending reply.
-            return "silent" if status is None else "pause" if status == 429 else "next"
+            return "silent" if outcome == "silent" else "pause" if outcome == "pause" else "next"
         if form == "notice":
             await self._update(row, detail="too_large_unnotified")
             return "next"
@@ -1028,7 +1140,7 @@ class Collector:
             detail=detail,
             owner_action=None,
             alert=(
-                f"held:{row['peer_id']}:{row['remote_message_id']}:{detail}:{form}",
+                f"held:{row['peer_id']}:{row['remote_message_id']}:{detail}:{form}{again}",
                 f"Peer {row['peer_id']}: the reply to {row['remote_message_id']} could not be "
                 f"delivered ({status}); it is held. Read it with `python -m genesis peers "
                 f"collected show {row['peer_id']} --message {row['remote_message_id']}`.",
@@ -1038,7 +1150,10 @@ class Collector:
 
     async def _late_alert(self, row: dict) -> None:
         first = row["reply_first_attempt_at"]
-        if row["state"] != "reply_pending" or not first or row["reply_alerted_at"]:
+        released = row["state"] == "reply_held" and row["owner_action"] == "release"
+        if not (row["state"] == "reply_pending" or released):
+            return  # a held reply waiting for the owner is not being delivered
+        if not first or row["reply_alerted_at"]:
             return
         if self.now - datetime.fromisoformat(first) < REPLY_ALERT_AFTER:
             return
@@ -1046,9 +1161,12 @@ class Collector:
             row,
             reply_alerted_at=self.now.isoformat(),
             alert=(
-                f"late:{row['peer_id']}:{row['remote_message_id']}",
+                f"late:{row['peer_id']}:{row['remote_message_id']}"
+                + (f":released:{first}" if released else ""),
                 f"Peer {row['peer_id']}: the reply to {row['remote_message_id']} has not been "
-                "accepted for 24 hours; still retrying.",
+                "accepted for 24 hours"
+                + (" since your release" if released else "")
+                + "; still retrying.",
             ),
         )
 

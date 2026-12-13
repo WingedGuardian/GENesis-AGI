@@ -56,6 +56,7 @@ class Remote:
         self.ack_status = 200
         self.fail = None  # an exception raised for every request
         self.ack_fail = None  # an exception raised for ACKs only
+        self.ack_body = None  # a 200 body that is not an ACK (a proxy's page)
 
     def queue(self, text="What is the status?", context=None, mid=None):
         message = {
@@ -100,6 +101,8 @@ class Remote:
                 raise self.ack_fail
             if self.ack_status != 200:
                 return httpx.Response(self.ack_status, json={})
+            if self.ack_body is not None:
+                return httpx.Response(200, json=self.ack_body)
             mid = path.removeprefix("/outbox/").removesuffix(":ack")
             self.acked.append(mid)
             return httpx.Response(200, json={"messageId": mid, "acknowledged": True})
@@ -786,14 +789,20 @@ async def test_the_bearer_never_reaches_a_log_alert_or_row(a, caplog):
 
 
 async def test_finished_rows_are_retired_after_30_days(a, monkeypatch):
-    a.remote.queue()
+    first = a.remote.queue("one")
+    await tick(a)
+    a.remote.queue("two", context=first["contextId"])
     await tick(a)
     await tick(a)
-    assert (await rows(a))[0]["state"] == "replied"
+    assert [r["state"] for r in await rows(a)] == ["replied", "replied"]
     later = datetime.now(UTC) + timedelta(days=31)
     monkeypatch.setattr(collector, "_now", lambda: later)
     await tick(a)
-    assert await rows(a) == []
+    # The conversation's first row holds its context mapping: kept, texts gone.
+    (kept,) = await rows(a)
+    assert kept["remote_message_id"] == first["messageId"]
+    assert (kept["in_text"], kept["out_text"]) == (None, None)
+    assert kept["local_context_id"]
 
 
 async def test_a_drop_written_mid_tick_survives_the_collectors_write(a, limits, monkeypatch):
@@ -1380,3 +1389,252 @@ async def test_a_failing_ack_after_a_good_poll_still_reaches_job_health(a):
     a.remote.queue()
     seen = [await tick(a) for _ in range(3)]
     assert "ack" not in seen[0] and "ack" in seen[2]
+
+
+# ── review round 2 ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("status", [500, 503])
+async def test_an_ack_error_leaves_it_unacked_and_reaches_job_health(a, status):
+    a.remote.ack_status = status
+    a.remote.queue()
+    seen = [await tick(a) for _ in range(3)]
+    (row,) = await rows(a)
+    assert row["acked_at"] is None
+    assert f"ack_{status}" not in seen[0] and f"ack_{status}" in seen[2]
+
+
+async def test_an_ack_answered_without_an_ack_body_is_not_counted(a):
+    a.remote.ack_body = {}
+    a.remote.queue()
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["acked_at"] is None
+
+
+async def test_an_ack_refused_401_alerts_as_denied(a):
+    a.remote.ack_status = 401
+    a.remote.queue()
+    assert "ack_401" in await tick(a)
+    assert any("(401) on ack" in r["message"] for r in await alerts(a))
+
+
+async def test_a_dropped_message_whose_ack_never_landed_is_not_taken_again(a, limits, monkeypatch):
+    from genesis.peers import remotes
+
+    limits(daily=1)
+    a.remote.ack_status = 503
+    a.remote.queue("first")
+    second = a.remote.queue("second")
+    await tick(a)  # first admitted, second kept; neither ACK lands
+    await remotes.mark(a.registry, PEER, "drop", second["messageId"])
+    await tick(a)
+    later = datetime.now(UTC) + timedelta(days=31)
+    monkeypatch.setattr(collector, "_now", lambda: later)
+    await tick(a)
+    by_id = {r["remote_message_id"]: r for r in await rows(a)}
+    kept = by_id[second["messageId"]]
+    assert (kept["state"], kept["detail"], kept["in_text"]) == ("failed", "dropped", None)
+    assert a.invoker.run_streaming.await_count == 1  # only "first" ever ran
+
+
+async def test_a_crash_after_admission_adopts_the_turn_even_if_the_mapping_changed(a):
+    from genesis.peers.protocol import parse_send
+
+    first = a.remote.queue("one")
+    await tick(a)
+    await tick(a)  # replied; its row maps the conversation
+    (row,) = await rows(a)
+    second = a.remote.queue("two", context=first["contextId"])
+    body = {
+        "message": {
+            "messageId": second["messageId"],
+            "contextId": row["local_context_id"],
+            "role": "ROLE_USER",
+            "parts": [{"text": "two"}],
+        },
+        "configuration": {"returnImmediately": True},
+    }
+    peer = await a.registry.get(PEER)
+    session = await ConversationService(a.registry, a.runtime).send(
+        PeerIdentity("", peer), parse_send(json.dumps(body).encode())
+    )
+    await settle(a)  # admitted, then the collector died before its row
+    async with a.registry.transaction() as db:  # and the mapping changed meanwhile
+        await db.execute("UPDATE peer_collected SET local_context_id=NULL")
+    await tick(a)
+    (new,) = [r for r in await rows(a) if r["remote_message_id"] == second["messageId"]]
+    assert (new["state"], new["local_session_id"]) == ("admitted", session["id"])
+    assert await alerts(a) == []
+
+
+async def test_a_successful_retry_records_its_context(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("Second try")]
+    a.remote.queue()
+    await tick(a)  # admitted, fails
+    async with a.registry.transaction() as db:  # as after a context 404
+        await db.execute("UPDATE peer_collected SET local_context_id=NULL")
+    await tick(a)  # retried without a context: the turn gets a new one
+    (row,) = await rows(a)
+    assert row["attempt"] == 2 and row["local_context_id"]
+
+
+async def test_a_retry_whose_context_is_gone_forgets_the_whole_mapping(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("Second try")]
+    a.remote.queue()
+    await tick(a)  # admitted, fails
+    gone = str(uuid4())
+    async with a.registry.transaction() as db:
+        await db.execute("UPDATE peer_collected SET local_context_id=?", (gone,))
+        await db.execute(
+            "INSERT INTO peer_collected(peer_id,epoch,remote_message_id,remote_context_id,"
+            "state,attempt,collected_at,local_context_id) SELECT peer_id,epoch,?,"
+            "remote_context_id,'replied',1,collected_at,? FROM peer_collected",
+            (str(uuid4()), gone),
+        )
+    await tick(a)
+    assert {r["local_context_id"] for r in await rows(a)} == {None}
+
+
+async def test_a_retry_for_a_revoked_peer_waits_instead_of_failing_twice(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("later")]
+    a.remote.queue()
+    await tick(a)
+    await a.registry.grant(PEER, "conversation", "deny")
+    await tick(a)
+    (row,) = await rows(a)
+    assert (row["state"], row["attempt"]) == ("admitted", 1)
+    assert await alerts(a) == []
+
+
+async def test_a_reply_answered_without_a_task_is_retried_not_counted(a):
+    a.remote.queue()
+    await tick(a)
+    a.remote.replies = [(200, {})]
+    await tick(a)
+    (row,) = await rows(a)
+    assert row["state"] == "reply_pending" and row["out_text"]
+    await tick(a)
+    assert (await rows(a))[0]["state"] == "replied"
+    sent = [p["message"]["messageId"] for p in a.remote.posts]
+    assert sent[-1] == sent[-2]  # the same message id: a repeat is idempotent there
+
+
+async def test_a_released_reply_still_failing_after_24_hours_alerts(a, monkeypatch):
+    from genesis.peers import remotes
+
+    a.remote.queue()
+    await tick(a)
+    a.remote.replies = [(400, {})]
+    await tick(a)  # held
+    await remotes.mark(a.registry, PEER, "release")
+    a.remote.replies = [(503, {})] * 3
+    await tick(a)  # released, refused for now
+    before = len(await alerts(a))
+    later = datetime.now(UTC) + timedelta(hours=25)
+    monkeypatch.setattr(collector, "_now", lambda: later)
+    await tick(a)
+    new = (await alerts(a))[before:]
+    assert len(new) == 1 and "since your release" in new[0]["message"]
+
+
+@pytest.mark.parametrize("change", ["remote disabled", "peer mode off"])
+async def test_a_remote_switched_off_after_the_tick_listed_it_is_not_called(a, change):
+    a.remote.queue()
+    listed = {"peer_id": PEER, "url": URL, "token_name": REMOTE_TOKEN, "enabled": 1}
+    async with a.registry.transaction() as db:
+        if change == "remote disabled":
+            await db.execute("UPDATE peer_remotes SET enabled=0")
+        else:
+            await db.execute("UPDATE peer_settings SET mode='disabled'")
+    await collector.Collector(a.runtime, a.registry, transport=a.transport).remote(listed)
+    assert a.remote.requests == []
+
+
+async def test_a_daily_kept_message_waits_for_a_later_day_even_if_the_cap_rises(
+    a, limits, monkeypatch
+):
+    limits(daily=1)
+    a.remote.queue("first")
+    a.remote.queue("second")
+    await tick(a)
+    limits(daily=5)
+    await tick(a)
+    assert [r["state"] for r in await rows(a)][1] == "limited"
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
+    monkeypatch.setattr(collector, "_now", lambda: tomorrow)
+    await tick(a)
+    assert [r["state"] for r in await rows(a)][1] == "admitted"
+
+
+async def test_a_message_id_in_two_epochs_needs_the_epoch(a):
+    from genesis.peers import remotes
+
+    mid = str(uuid4())
+    async with a.registry.transaction() as db:
+        for epoch in ("old-epoch", "new-epoch"):
+            await db.execute(
+                "INSERT INTO peer_collected(peer_id,epoch,remote_message_id,remote_context_id,"
+                "state,detail,attempt,collected_at) VALUES(?,?,?,?,'limited','daily',1,?)",
+                (PEER, epoch, mid, str(uuid4()), datetime.now(UTC).isoformat()),
+            )
+    with pytest.raises(remotes.Refusal, match="more than one epoch"):
+        await remotes.mark(a.registry, PEER, "drop", mid)
+    assert await remotes.mark(a.registry, PEER, "drop", mid, "old-epoch") == 1
+
+
+def test_with_no_app_a_bearer_equal_to_the_loaded_signing_key_conflicts(monkeypatch):
+    from genesis.dashboard import auth as dashboard_auth
+    from genesis.peers.auth import credential_conflicts
+
+    key = secrets.token_hex(32)
+    monkeypatch.setattr(dashboard_auth, "_secret_key_cache", key)
+    monkeypatch.setenv("GENESIS_REMOTE_PROBE_TOKEN", key)
+    assert credential_conflicts(("GENESIS_REMOTE_PROBE_TOKEN",))
+    monkeypatch.setenv("GENESIS_REMOTE_PROBE_TOKEN", secrets.token_hex(32))
+    assert not credential_conflicts(("GENESIS_REMOTE_PROBE_TOKEN",))
+
+
+async def test_a_retry_after_a_re_registration_holds_the_could_not_reply(a):
+    a.invoker.run_streaming.side_effect = [RuntimeError("synthetic"), _output("later")]
+    a.remote.queue()
+    await tick(a)  # admitted, fails
+    async with a.registry.transaction() as db:
+        await db.execute("UPDATE peers SET epoch='rotated-epoch' WHERE peer_id=?", (PEER,))
+    await tick(a)
+    await tick(a)
+    (row,) = await rows(a)
+    # AM-9: the old-epoch turn settles locally; its reply is held for the owner.
+    assert (row["state"], row["detail"]) == ("reply_held", "epoch_rotated")
+    assert row["out_text"].startswith("I could not process")
+
+
+async def test_a_release_that_is_held_again_alerts_again(a):
+    from genesis.peers import remotes
+
+    a.remote.queue()
+    await tick(a)
+    a.remote.replies = [(400, {})]
+    await tick(a)  # held
+    for _ in range(2):
+        before = len(await alerts(a))
+        await remotes.mark(a.registry, PEER, "release")
+        a.remote.replies = [(400, {})]
+        await tick(a)
+        assert (await rows(a))[0]["state"] == "reply_held"
+        assert len(await alerts(a)) == before + 1
+
+
+async def test_retention_drops_finished_rows_of_an_old_epoch(a, monkeypatch):
+    a.remote.ack_status = 503
+    a.remote.queue()
+    await tick(a)
+    await tick(a)  # replied; its ACK never landed
+    assert (await rows(a))[0]["acked_at"] is None
+    async with a.registry.transaction() as db:
+        await db.execute("UPDATE peers SET epoch='rotated-epoch' WHERE peer_id=?", (PEER,))
+        await db.execute("UPDATE peer_remotes SET enabled=0")  # nothing re-listed
+    later = datetime.now(UTC) + timedelta(days=31)
+    monkeypatch.setattr(collector, "_now", lambda: later)
+    await tick(a)
+    assert await rows(a) == []

@@ -121,9 +121,12 @@ Collected messages are listed and steered with:
 ```bash
 python -m genesis peers collected list genesis-b [--state limited]   # ids, states, sizes; never text
 python -m genesis peers collected show genesis-b --message <id>       # prints the texts locally
-python -m genesis peers collected release genesis-b (--message <id> | --all)
-python -m genesis peers collected drop genesis-b (--message <id> | --all)
+python -m genesis peers collected release genesis-b (--message <id> [--epoch <e>] | --all)
+python -m genesis peers collected drop genesis-b (--message <id> [--epoch <e>] | --all)
 ```
+
+A message id the remote reused after a re-registration can be held under two
+epochs; `--message` then refuses until `--epoch` (as `show` lists it) picks one.
 
 These commands only mark rows; the collector carries the action out on its next
 tick inside the runtime, so they need neither the runtime nor a bearer. A
