@@ -19,12 +19,6 @@ below, so re-applying it replaced the current upstream skill with an outdated
 one. An install that customises its `codex` skill maintains that customisation
 locally.
 
-### Patch Scripts
-
-| Script | What It Does |
-|--------|-------------|
-| `safety-frontmatter.patch` | Adds `disable-model-invocation: true` to ship and land-and-deploy SKILL.md files. |
-
 ## Baseline
 
 These patches were captured against gstack commit:
