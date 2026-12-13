@@ -1,0 +1,198 @@
+"""Every bootstrap step must have a verifiable postcondition (issue #1782).
+
+Before this guard, 11 of the bootstrap steps had no ``_INIT_CHECKS`` entry,
+so ``_run_init_step`` recorded ``"ok"`` whenever no exception escaped the
+init function -- including when the init function swallowed its own failure
+or returned early because an optional dependency was absent. The bootstrap
+manifest and ``capabilities.json`` therefore published those subsystems as
+ok/active unconditionally.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from genesis.runtime import GenesisRuntime
+from genesis.runtime.init import alert_drain, cred_integrity, infra_profile, secrets
+
+
+def _bootstrap_step_names() -> list[str]:
+    """Step names as passed to ``_run_init_step``/``_run_init_step_async``."""
+    core = (
+        Path(__file__).resolve().parents[2]
+        / "src/genesis/runtime/_core.py"
+    ).read_text()
+    bootstrap = core.split("async def bootstrap(")[1].split("async def stop_outbound_senders")[0]
+    return re.findall(r'_run_init_step(?:_async)?\(\s*"([^"]+)"', bootstrap)
+
+
+class TestInitChecksCoverage:
+    def test_every_bootstrap_step_has_a_checked_attribute(self):
+        steps = _bootstrap_step_names()
+        assert steps, "no bootstrap steps parsed -- source layout changed?"
+        missing = [s for s in steps if s not in GenesisRuntime._INIT_CHECKS]
+        assert missing == []
+        # An explicit None entry has the same unconditional-"ok" effect as a
+        # missing one, so no entry may map to None.
+        unchecked = [s for s in steps if not GenesisRuntime._INIT_CHECKS.get(s)]
+        assert unchecked == []
+
+    @pytest.mark.asyncio
+    async def test_noop_step_records_degraded_not_ok(self):
+        """A step whose init sets nothing must not record "ok".
+
+        This is the exact failure mode of #1782: most init modules catch
+        their own exceptions, so 'ran without raising' is not evidence the
+        subsystem came up. On a fresh runtime every checked attribute is
+        None, so every step must land on "degraded".
+        """
+        rt = GenesisRuntime()
+        for name in _bootstrap_step_names():
+            rt._run_init_step(name, lambda: None)
+            assert rt._bootstrap_manifest[name] == "degraded", name
+
+        async def _noop() -> None:
+            return None
+
+        for name in _bootstrap_step_names():
+            await rt._run_init_step_async(name, _noop)
+            assert rt._bootstrap_manifest[name] == "degraded", name
+
+    def test_checked_attributes_start_as_none(self):
+        rt = GenesisRuntime()
+        for step, attr in GenesisRuntime._INIT_CHECKS.items():
+            if attr:
+                assert getattr(rt, attr, None) is None, (step, attr)
+
+
+class TestWireMarkers:
+    def test_alert_drain_wire_sets_marker_only_with_loop(self):
+        rt = GenesisRuntime()
+        alert_drain.wire(rt)  # no awareness loop -> degraded, not wired
+        assert rt._alert_drain_wired is None
+
+        rt._awareness_loop = MagicMock()
+        alert_drain.wire(rt)
+        assert rt._alert_drain_wired is True
+        rt._awareness_loop.set_alert_queue_drainer.assert_called_once()
+
+    def test_cred_integrity_wire_sets_marker_only_with_loop(self):
+        rt = GenesisRuntime()
+        cred_integrity.wire(rt)
+        assert rt._cred_integrity_wired is None
+
+        rt._awareness_loop = MagicMock()
+        cred_integrity.wire(rt)
+        assert rt._cred_integrity_wired is True
+        rt._awareness_loop.set_cred_integrity_fn.assert_called_once()
+
+    def test_cred_startup_marker_requires_both_legs(self):
+        rt = GenesisRuntime()
+        with (
+            patch.object(cred_integrity, "check_and_selfheal"),
+            patch("genesis.cc.invoker.reconcile_gh_seal"),
+        ):
+            cred_integrity.selfheal_startup(rt)
+        assert rt._cred_integrity_startup_ok is True
+
+        rt2 = GenesisRuntime()
+        with (
+            patch.object(
+                cred_integrity,
+                "check_and_selfheal",
+                side_effect=RuntimeError("heal failed"),
+            ),
+            patch("genesis.cc.invoker.reconcile_gh_seal"),
+        ):
+            cred_integrity.selfheal_startup(rt2)  # still must not raise
+        assert rt2._cred_integrity_startup_ok is None
+
+    def test_secrets_marker_only_when_file_loaded(self, tmp_path, monkeypatch):
+        rt = GenesisRuntime()
+        missing = tmp_path / "nope.env"
+        monkeypatch.setattr("genesis.env.secrets_path", lambda: missing)
+        with patch("genesis.guardian.alert.queue.enqueue_alert"):
+            secrets.load(rt)
+        assert rt._secrets_loaded is None
+
+        present = tmp_path / ".env"
+        present.write_text("GENESIS_TEST_SECRET=1\n")
+        monkeypatch.setattr("genesis.env.secrets_path", lambda: present)
+        secrets.load(rt)
+        assert rt._secrets_loaded is True
+
+
+class TestGuardianProbeMarker:
+    def _write_heartbeat(self, tmp_path, **kw) -> None:
+        hb = tmp_path / ".genesis" / "guardian_heartbeat.json"
+        hb.parent.mkdir(parents=True, exist_ok=True)
+        hb.write_text(json.dumps(kw))
+
+    def test_fresh_heartbeat_sets_marker(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._write_heartbeat(tmp_path, timestamp=datetime.now(UTC).isoformat())
+        rt = GenesisRuntime()
+        rt._probe_guardian_status()
+        assert rt._guardian_heartbeat_fresh is True
+
+    def test_stale_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        stale = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        self._write_heartbeat(tmp_path, timestamp=stale)
+        rt = GenesisRuntime()
+        rt._probe_guardian_status()
+        assert rt._guardian_heartbeat_fresh is None
+
+    def test_missing_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        rt = GenesisRuntime()
+        rt._probe_guardian_status()
+        assert rt._guardian_heartbeat_fresh is None
+
+    def test_standdown_heartbeat_leaves_marker_unset(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        self._write_heartbeat(
+            tmp_path,
+            timestamp=datetime.now(UTC).isoformat(),
+            standdown="maintenance",
+        )
+        rt = GenesisRuntime()
+        rt._probe_guardian_status()
+        assert rt._guardian_heartbeat_fresh is None
+
+
+@pytest.mark.asyncio
+async def test_infra_profile_marker_set_after_scheduling():
+    rt = GenesisRuntime()
+
+    def fake_tracked_task(coro, *, name=""):
+        coro.close()
+        return MagicMock()
+
+    with patch("genesis.util.tasks.tracked_task", fake_tracked_task):
+        await infra_profile.init_infra_profile(rt)
+    assert rt._infra_profile_scheduled is True
+
+
+@pytest.mark.asyncio
+async def test_async_noop_records_degraded_for_newly_checked_steps():
+    # Spot-check the steps whose init sets a pre-existing runtime object
+    # rather than a completion marker (covered exhaustively above for the
+    # sync runner; here the async runner on a representative subset).
+    rt = GenesisRuntime()
+
+    async def _noop() -> None:
+        return None
+
+    for name in ("direct_session", "ego", "tasks", "reflex", "sentinel", "guardian_monitoring"):
+        await rt._run_init_step_async(name, _noop)
+        assert rt._bootstrap_manifest[name] == "degraded", name
+    # asyncio import kept for parity with callers that await the helper.
+    assert asyncio.iscoroutinefunction(_noop)

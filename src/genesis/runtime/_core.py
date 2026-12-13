@@ -259,6 +259,24 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._direct_session_runner: object | None = None
         self._direct_session_poll: asyncio.Task | None = None
         self._direct_session_resend: asyncio.Task | None = None
+        self._sentinel: object | None = None
+        self._guardian_remote: object | None = None
+        # Init-completion markers checked by _INIT_CHECKS (issue #1782). Each
+        # stays None until its init step has verifiably completed its wiring,
+        # so a step whose init function swallows its own exception (or
+        # returns early because an optional dependency is absent) records
+        # "degraded" instead of an unconditional "ok". Set to True only at
+        # the end of the success path, never on a failure/skip path.
+        self._cred_integrity_startup_ok: bool | None = None
+        self._secrets_loaded: bool | None = None
+        self._tool_registry_ready: bool | None = None
+        self._cred_integrity_wired: bool | None = None
+        self._alert_drain_wired: bool | None = None
+        self._direct_session_ready: bool | None = None
+        self._ego_ready: bool | None = None
+        self._tasks_ready: bool | None = None
+        self._infra_profile_scheduled: bool | None = None
+        self._guardian_heartbeat_fresh: bool | None = None
         self._ego_session: object | None = None  # User ego (primary)
         self._ego_cadence_manager: object | None = None  # User ego cadence
         self._ego_proposal_workflow: object | None = None
@@ -797,16 +815,27 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         self._bootstrapped = False
         logger.info("GenesisRuntime shutdown complete")
 
+    # Every bootstrap() step MUST have an entry here naming the runtime
+    # attribute its init sets only on success (issue #1782): a step with no
+    # entry (or a None value) recorded "ok" whenever no exception escaped,
+    # even when the init function swallowed its own failure or returned
+    # early because an optional dependency was absent. With an entry, those
+    # cases record "degraded" instead. The attribute must be initialised to
+    # None in __init__ (or be a completion marker in the block above).
     _INIT_CHECKS: dict[str, str | None] = {
-        "secrets": None,
+        "cred_integrity_startup": "_cred_integrity_startup_ok",
+        "secrets": "_secrets_loaded",
         "db": "_db",
-        "tool_registry": None,
+        "tool_registry": "_tool_registry_ready",
         "observability": "_event_bus",
         "providers": "_provider_registry",
         "awareness": "_awareness_loop",
+        "cred_integrity": "_cred_integrity_wired",
+        "alert_drain": "_alert_drain_wired",
         "router": "_router",
         "perception": "_reflection_engine",
         "cc_relay": "_cc_invoker",
+        "direct_session": "_direct_session_ready",
         "memory": "_memory_store",
         "surplus": "_surplus_scheduler",
         "learning": "_learning_scheduler",
@@ -817,6 +846,13 @@ class GenesisRuntime(_RuntimeProperties, _PauseStateMixin, _InitDelegatesMixin):
         "outreach": "_outreach_scheduler",
         "user_jobs": "_user_job_scheduler",
         "autonomy": "_autonomy_manager",
+        "ego": "_ego_ready",
+        "tasks": "_tasks_ready",
+        "reflex": "_reflex_ingestor",
+        "guardian": "_guardian_heartbeat_fresh",
+        "guardian_monitoring": "_guardian_remote",
+        "infra_profile": "_infra_profile_scheduled",
+        "sentinel": "_sentinel",
         "modules": "_module_registry",
         "pipeline": "_pipeline_orchestrator",
         "campaigns": "_campaign_runner",

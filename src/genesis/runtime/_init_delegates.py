@@ -202,13 +202,19 @@ class _InitDelegatesMixin:
 
         The Guardian runs on the host VM, not inside the container.
         It writes ~/.genesis/guardian_heartbeat.json every check cycle.
-        This probe always succeeds — Guardian is optional infrastructure.
-        Actual staleness monitoring is handled by probe_guardian() in the
-        health data infrastructure snapshot.
+        Guardian is optional infrastructure, so this probe never raises:
+        it sets ``_guardian_heartbeat_fresh`` (the ``guardian`` entry in
+        ``_INIT_CHECKS``) only for a heartbeat ``probe_guardian`` would
+        call HEALTHY (younger than 120s, no stand-down marker), so a
+        missing/stale/stand-down Guardian records ``degraded`` in the
+        bootstrap manifest instead of ``ok`` (issue #1782). Actual
+        staleness monitoring is handled by probe_guardian() in the health
+        data infrastructure snapshot.
         """
         import json
         from datetime import UTC, datetime
 
+        self._guardian_heartbeat_fresh = None
         heartbeat_path = Path.home() / ".genesis" / "guardian_heartbeat.json"
         try:
             data = json.loads(heartbeat_path.read_text())
@@ -216,11 +222,13 @@ class _InitDelegatesMixin:
             if ts_str:
                 staleness = (datetime.now(UTC) - datetime.fromisoformat(ts_str)).total_seconds()
                 logger.info("Guardian heartbeat: %.0fs ago", staleness)
+                if staleness < 120 and not data.get("standdown"):
+                    self._guardian_heartbeat_fresh = True
             else:
                 logger.info("Guardian heartbeat file exists but missing timestamp")
         except FileNotFoundError:
             logger.info("Guardian heartbeat not found (Guardian may not be installed)")
-        except (json.JSONDecodeError, ValueError, OSError) as exc:
+        except (json.JSONDecodeError, ValueError, OSError, TypeError) as exc:
             logger.info("Guardian heartbeat unreadable: %s", exc)
 
     def _init_office_deliverables(self) -> None:
