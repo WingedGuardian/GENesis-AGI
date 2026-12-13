@@ -25,6 +25,7 @@ fields the parser reads.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
 import stat
@@ -182,6 +183,66 @@ async def test_a_version_that_recovers_is_used_after_the_cooldown(tmp_path):
 async def test_a_missing_binary_is_unknown(tmp_path):
     inv = CCInvoker(claude_path=str(tmp_path / "absent"))
     assert await inv._cc_version() is None
+
+
+def _fake_claude_slow_first(tmp_path: Path) -> Path:
+    """A fake CLI whose FIRST `--version` sleeps, so callers pile up behind
+    the owner; later calls answer at once."""
+    counter = tmp_path / "calls"
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"echo x >> \"{counter}\"\n"
+        f"if [ \"$(grep -c x \"{counter}\")\" -eq 1 ]; then sleep 1; fi\n"
+        "echo '2.1.280 (Claude Code)'\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
+
+async def test_concurrent_version_reads_run_one_subprocess(tmp_path):
+    """Single-flight: concurrent callers for one file share the owner's read."""
+    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
+    results = await asyncio.wait_for(
+        asyncio.gather(*(inv._cc_version() for _ in range(5))), timeout=10
+    )
+    assert results == [(2, 1, 280)] * 5
+    assert _calls(tmp_path) == 1
+    assert not inv._cc_version_in_flight
+
+
+async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
+    """Cancelling the owner at ``asyncio.to_thread`` must not strand the
+    in-flight event: the awakened waiter re-acquires ownership and retries
+    instead of waiting forever, and later callers are not hung either."""
+    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
+    owner = asyncio.create_task(inv._cc_version())
+    await asyncio.sleep(0.2)  # owner is inside the slow subprocess
+    waiter = asyncio.create_task(inv._cc_version())
+    await asyncio.sleep(0.1)  # waiter is parked on the owner's event
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert await asyncio.wait_for(waiter, timeout=10) == (2, 1, 280)
+    assert _calls(tmp_path) == 2  # the waiter became owner and retried
+    assert not inv._cc_version_in_flight
+    assert await asyncio.wait_for(inv._cc_version(), timeout=10) == (2, 1, 280)
+    await asyncio.sleep(1)  # let the cancelled owner's orphaned subprocess finish
+
+
+async def test_a_cancelled_version_waiter_does_not_disturb_the_owner(tmp_path):
+    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
+    owner = asyncio.create_task(inv._cc_version())
+    await asyncio.sleep(0.2)
+    waiter = asyncio.create_task(inv._cc_version())
+    await asyncio.sleep(0.1)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert await asyncio.wait_for(owner, timeout=10) == (2, 1, 280)
+    assert _calls(tmp_path) == 1
+    assert not inv._cc_version_in_flight
 
 
 # ── both run paths stamp the flag (the measured model switch) ─────────────

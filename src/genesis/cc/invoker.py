@@ -2198,53 +2198,63 @@ class CCInvoker:
             self._warn_version_once(real, f"stat failed: {exc}")
             return None
         key = (real, st.st_ino, st.st_mtime_ns)
-        cached = self._cc_versions.get(key)
-        if cached is not None:
-            return cached
-        ev = self._cc_version_in_flight.get(key)
-        if ev is not None:
-            await ev.wait()
+        # Single-flight per file identity: one caller (the owner) runs the
+        # subprocess; concurrent callers wait on its event, then loop to
+        # re-check the cache / re-acquire ownership. Re-acquiring matters
+        # when the owner failed or was cancelled: falling through on the
+        # old (already-set) event would let several awakened callers run
+        # the subprocess at once.
+        while True:
             cached = self._cc_versions.get(key)
             if cached is not None:
                 return cached
-        else:
+            ev = self._cc_version_in_flight.get(key)
+            if ev is not None:
+                await ev.wait()
+                continue
             ev = asyncio.Event()
             self._cc_version_in_flight[key] = ev
-
-        failed_at = self._cc_version_failed_at.get(key)
-        if failed_at is not None and self._clock() - failed_at < _CC_VERSION_RETRY_S:
-            self._cc_version_in_flight.pop(key, None)
-            ev.set()
-            return None
+            break
 
         try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [resolved, "--version"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            self._cc_version_failed_at[key] = self._clock()
-            self._warn_version_once(key, f"{type(exc).__name__}: {exc}")
-            self._cc_version_in_flight.pop(key, None)
+            failed_at = self._cc_version_failed_at.get(key)
+            if failed_at is not None and self._clock() - failed_at < _CC_VERSION_RETRY_S:
+                return None
+
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [resolved, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._cc_version_failed_at[key] = self._clock()
+                self._warn_version_once(key, f"{type(exc).__name__}: {exc}")
+                return None
+            version = parse_cc_version(proc.stdout) if proc.returncode == 0 else None
+            if version is None:
+                self._cc_version_failed_at[key] = self._clock()
+                self._warn_version_once(
+                    key, f"exit {proc.returncode}, stdout {proc.stdout.strip()[:80]!r}"
+                )
+                return None
+            self._cc_versions[key] = version
+            return version
+        finally:
+            # Unconditional owner cleanup: cancellation reaching
+            # ``asyncio.to_thread`` raises CancelledError past every return
+            # path above, so popping/signalling only there would leave the
+            # event registered and unset forever — every later caller for
+            # this file would wait on it indefinitely. Pop (only if still
+            # ours) before signalling so awakened callers loop into cache /
+            # ownership re-acquisition instead of seeing this stale event;
+            # cancellation still propagates to the owner.
+            if self._cc_version_in_flight.get(key) is ev:
+                self._cc_version_in_flight.pop(key, None)
             ev.set()
-            return None
-        version = parse_cc_version(proc.stdout) if proc.returncode == 0 else None
-        if version is None:
-            self._cc_version_failed_at[key] = self._clock()
-            self._warn_version_once(
-                key, f"exit {proc.returncode}, stdout {proc.stdout.strip()[:80]!r}"
-            )
-            self._cc_version_in_flight.pop(key, None)
-            ev.set()
-            return None
-        self._cc_versions[key] = version
-        self._cc_version_in_flight.pop(key, None)
-        ev.set()
-        return version
 
     def _warn_version_once(self, key: tuple[str, int, int] | str, why: str) -> None:
         if key in self._cc_version_warned:
