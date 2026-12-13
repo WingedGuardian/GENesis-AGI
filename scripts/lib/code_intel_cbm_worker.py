@@ -59,8 +59,12 @@ def worker_request(config: dict, args: argparse.Namespace) -> str:
     return json.dumps(request)
 
 
-def verify_scope(env: dict[str, str]) -> int:
-    """Reuse destination-scope admission; never accept a caller-only cap."""
+def verify_scope(env: dict[str, str], *, headroom: bool = True) -> int:
+    """Reuse destination-scope admission; never accept a caller-only cap.
+
+    The queued path checks scope identity before registration and capacity
+    (``headroom``) after it, so a capacity refusal defers instead of holding.
+    """
     admission = globals().get("_CAPTURED_ADMISSION")
     if admission is None:
         admission = runpy.run_path(str(Path(__file__).with_name("code_intel_cbm_admission.py")))
@@ -74,6 +78,7 @@ def verify_scope(env: dict[str, str]) -> int:
             cache_reserve=number(
                 env.get("CODE_INTEL_FILE_CACHE_RESERVE_BYTES", "2147483648"), "cache reserve"
             ),
+            headroom=headroom,
         )
         adjustment = int(Path("/proc/self/oom_score_adj").read_text().strip())
         if not -1000 <= adjustment < 1000:
@@ -108,7 +113,7 @@ def load_managed() -> dict:
 
 
 def _execute_stock_worker(path: Path, args: argparse.Namespace, cap: int, *, queued_factory=None,
-                          queued_native_environment=None) -> int:
+                          queued_native_environment=None, admit=None) -> int:
     if queued_native_environment is not None and queued_factory is None:
         raise ValueError("frozen native environment requires the queued factory")
     with ExitStack() as resources:
@@ -138,6 +143,11 @@ def _execute_stock_worker(path: Path, args: argparse.Namespace, cap: int, *, que
                         raise ValueError("frozen native environment paths differ from current settings")
                 queued = queued_factory(config, args, cap, settings[0], environment)
                 queued.register()
+                if admit is not None:
+                    # Capacity after registration: a refusal becomes a recorded
+                    # preparation refusal (pending, uncharged, no hold), not
+                    # startup uncertainty (#5498).
+                    admit()
                 if queued_native_environment is not None:
                     environment = queued_native_environment.resolve(
                         queued.registration["invocation_id"], dict(os.environ))
@@ -234,15 +244,17 @@ def main(argv: list[str] | None = None, *, queued_factory=None, queued_native_en
     try:
         if not Path(args.repo_path).is_absolute():
             raise ValueError("repository path must be absolute")
-        cap = verify_scope(dict(os.environ))
+        cap = verify_scope(dict(os.environ), headroom=queued_factory is None)
+        admit = None if queued_factory is None else (lambda: verify_scope(dict(os.environ)))
         if queued_native_environment is not None:
             return _execute_stock_worker(Path(args.managed_config), args, cap,
                                          queued_factory=queued_factory,
-                                         queued_native_environment=queued_native_environment)
+                                         queued_native_environment=queued_native_environment,
+                                         admit=admit)
         if queued_factory is None:
             return _execute_stock_worker(Path(args.managed_config), args, cap)
         return _execute_stock_worker(Path(args.managed_config), args, cap,
-                                     queued_factory=queued_factory)
+                                     queued_factory=queued_factory, admit=admit)
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if queued_native_environment is not None:
             # The private captured reporter owns class-only error diagnostics.
