@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -97,6 +98,26 @@ def _local_path_for(path: Path) -> Path:
     return path.with_name(f"{path.stem}.local.yaml")
 
 
+def _overlay_is_file(local_path: Path) -> bool:
+    """Whether an overlay is present as a regular file, via ``stat()``.
+
+    ``Path.is_file()`` cannot be used for this on Python 3.14: it returns
+    ``False`` for permission and other ``OSError``s instead of raising them,
+    so a symlinked overlay under an unsearchable directory would look absent
+    and the base would load with every restriction in it lifted. ``stat()``
+    does not suppress exceptions on any supported version.
+
+    Absence (including a broken symlink and a non-regular entry such as a
+    directory, which ``is_file()`` also answered ``False`` for) is ``False``;
+    every other inspection error propagates for the caller to refuse on.
+    """
+    try:
+        mode = local_path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(mode)
+
+
 def _load_local_overlay(path: Path) -> object:
     """Read the .local.yaml overlay for a config path. Returns {} if none.
 
@@ -107,7 +128,7 @@ def _load_local_overlay(path: Path) -> object:
     over a file it could not read.
     """
     local = _local_path_for(path)
-    if not local.is_file():
+    if not _overlay_is_file(local):
         return {}
     loaded = _yaml_load(local.read_text())
     return {} if loaded is None else loaded
@@ -434,14 +455,16 @@ def _load_effective(
     base_raw = _yaml_load(_expand_env_vars(path.read_text()))
     local_path = _local_path_for(path)
     try:
-        if not local_path.is_file():
+        if not _overlay_is_file(local_path):
             return _parse(base_raw, check_api_keys=check_api_keys), base_raw
     except OSError as exc:
         # Existence/type inspection failed (e.g. permission denied on a
         # symlinked overlay). Nothing in the file can be read, so the base alone
         # would lift every restriction it makes: report through the same
         # refusal boundary as an unreadable overlay, then keep the load refused.
-        # An ABSENT overlay is not this case: `is_file()` answers False for it.
+        # An ABSENT overlay is not this case: `_overlay_is_file` answers False
+        # for it (`stat()` raising FileNotFoundError/NotADirectoryError, or a
+        # non-regular entry), on every supported Python version.
         _report_overlay_rejected(local_path, exc, [_OVERLAY_REFUSED])
         raise
     local_raw: object = _UNREADABLE
