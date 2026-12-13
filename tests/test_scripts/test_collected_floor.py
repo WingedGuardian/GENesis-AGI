@@ -1137,7 +1137,9 @@ class TestWorkflowContract:
         assert "schedule" not in cond and "workflow_dispatch" not in cond
 
     def test_the_hand_maintained_floor_is_gone(self):
-        guard = self._jobs()["test"]["steps"][-1]
-        assert guard["name"] == "Suite dormancy guard"
-        assert "--min-collected" not in guard["run"]
-        assert "--ceiling" in guard["run"]
+        # Both hand-kept numbers are gone from the test job: the collected
+        # floor (#2743) and the skip ceiling (#5025, now the skip-floor job).
+        jobs = self._jobs()
+        assert jobs["skip-floor"]["needs"] == "test"
+        runs = "\n".join(s.get("run", "") for s in jobs["test"]["steps"])
+        assert "--min-collected" not in runs and "--ceiling" not in runs
