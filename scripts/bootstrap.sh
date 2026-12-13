@@ -1895,8 +1895,14 @@ if [[ -d "$SYSTEMD_TEMPLATE_DIR" ]]; then
         if [[ "${GENESIS_QDRANT_MIGRATED:-0}" = "1" ]]; then
             SERVICES_UPDATED=1
             genesis_mu_summary "updated qdrant.service: legacy MemoryMax/OOMScoreAdjust defaults migrated; try-restart after daemon-reload"
-        elif [[ "$_qd_rc" = "2" ]]; then
-            genesis_mu_summary "WARNING qdrant.service: legacy-default migration could not be written; left unchanged"
+        fi
+        # rc=2 means a rewrite failed, and that can happen with a PARTIAL
+        # migration too (one directive written, the next failed) — record it
+        # independently of GENESIS_QDRANT_MIGRATED, exactly as install.sh does
+        # through setup_warn, so the deploy summary never reports a clean
+        # migration for a unit that still carries a legacy default.
+        if [[ "$_qd_rc" = "2" ]]; then
+            genesis_mu_summary "WARNING qdrant.service: legacy-default migration could not be fully written (see above); any directive migrated before the failure stays migrated"
         fi
     fi
     if [[ "$GENESIS_MU_CHANGED" = "1" ]]; then SERVICES_UPDATED=1; fi

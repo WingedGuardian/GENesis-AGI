@@ -58,24 +58,34 @@ def _bootstrap_qdrant_block() -> str:
     return block
 
 
-def _run_bootstrap_block(tmp_path: Path, unit_text: str | None, *, runs: int = 1):
+def _run_bootstrap_block(
+    tmp_path: Path, unit_text: str | None, *, runs: int = 1, lib_text: str | None = None
+):
     """Run the bootstrap block `runs` times against an owned unit dir.
 
-    systemctl is a recording stub: no service is touched. Returns
-    (CompletedProcess, recorded calls, unit path, summary path).
+    systemctl is a recording stub: no service is touched. `lib_text` swaps in
+    a stub shared lib (for the partial-migration case, which a real
+    filesystem cannot produce deterministically), mirroring
+    `_run_install_block`. Returns (CompletedProcess, recorded calls, unit
+    path, summary path).
     """
     units = tmp_path / "units"
     units.mkdir()
     unit = units / "qdrant.service"
     if unit_text is not None:
         unit.write_text(unit_text)
+    scripts_dir = SCRIPTS
+    if lib_text is not None:
+        scripts_dir = tmp_path / "scripts"
+        (scripts_dir / "lib").mkdir(parents=True)
+        (scripts_dir / "lib" / "qdrant_unit.sh").write_text(lib_text)
     calls = tmp_path / "systemctl.calls"
     summary = tmp_path / "summary"
     block = _bootstrap_qdrant_block()
     script = (
         "set -euo pipefail\n"
         f"SYSTEMD_USER_DIR={str(units)!r}\n"
-        f"SCRIPT_DIR={str(SCRIPTS)!r}\n"
+        f"SCRIPT_DIR={str(scripts_dir)!r}\n"
         "SERVICES_UPDATED=0\n"
         "GENESIS_MU_CHANGED=0\n"
         f"GENESIS_DEPLOY_SUMMARY={str(summary)!r}\n"
@@ -229,6 +239,49 @@ def test_bootstrap_qdrant_migration_is_idempotent_on_repeat_run(tmp_path):
     # not ask for another.
     assert calls.count("--user try-restart qdrant.service") == 1
     assert calls.count("--user daemon-reload") == 2
+
+
+def _fake_lib(*, migrated: int, rc: int) -> str:
+    return (
+        "GENESIS_QDRANT_MIGRATED=0\n"
+        "genesis_qdrant_unit_migrate() {\n"
+        f"    GENESIS_QDRANT_MIGRATED={migrated}\n"
+        '    echo "  WARNING: could not migrate qdrant.service; left unchanged"\n'
+        f"    return {rc}\n"
+        "}\n"
+    )
+
+
+def test_bootstrap_records_a_partial_migration_failure_even_when_migrated(tmp_path):
+    """The bootstrap twin of the install.sh regression: one directive written,
+    the next failed -> rc=2 with GENESIS_QDRANT_MIGRATED=1. The deploy summary
+    must carry BOTH the update and the WARNING (an elif on migrated used to
+    swallow the warning), and the restart still runs."""
+    result, calls, _unit, summary = _run_bootstrap_block(
+        tmp_path,
+        UNIT_TEMPLATE.format(memory="4G", oom="-500"),
+        lib_text=_fake_lib(migrated=1, rc=2),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = summary.read_text() if summary.exists() else ""
+    assert "updated qdrant.service:" in text
+    assert "WARNING qdrant.service:" in text
+    assert calls == ["--user daemon-reload", "--user try-restart qdrant.service"]
+
+
+def test_bootstrap_records_rc2_failure_with_nothing_migrated(tmp_path):
+    """rc=2 with nothing migrated: the WARNING reaches the deploy summary and
+    no restart is requested."""
+    result, calls, _unit, summary = _run_bootstrap_block(
+        tmp_path,
+        UNIT_TEMPLATE.format(memory="4G", oom="-500"),
+        lib_text=_fake_lib(migrated=0, rc=2),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = summary.read_text() if summary.exists() else ""
+    assert "WARNING qdrant.service:" in text
+    assert "updated qdrant.service:" not in text
+    assert calls == ["--user daemon-reload"]
 
 
 def test_bootstrap_leaves_a_unit_without_the_directives_alone(tmp_path):
