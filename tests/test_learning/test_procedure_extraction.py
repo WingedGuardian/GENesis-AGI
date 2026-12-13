@@ -86,18 +86,17 @@ class TestBuildActionSpine:
             },
         }
 
-    def _tool_result_entry(self, tool_id: str, content: str, is_error: bool = False) -> dict:
-        return {
-            "type": "user",
-            "message": {
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": tool_id,
-                    "content": content,
-                    "is_error": is_error,
-                }],
-            },
+    def _tool_result_entry(
+        self, tool_id: str, content: str, is_error: bool | None = False
+    ) -> dict:
+        block = {
+            "type": "tool_result",
+            "tool_use_id": tool_id,
+            "content": content,
         }
+        if is_error is not None:  # None leaves the flag ABSENT, as CC often does
+            block["is_error"] = is_error
+        return {"type": "user", "message": {"content": [block]}}
 
     def _user_text_entry(self, text: str) -> dict:
         return {
@@ -133,6 +132,78 @@ class TestBuildActionSpine:
         assert len(spine) == 1
         assert spine[0]["outcome"] == "error"
         assert "No such file" in spine[0]["error_text"]
+
+    def test_absent_is_error_flag_with_json_error_body_is_a_failure(self):
+        """#2849: CC omits is_error; an MCP tool returning a JSON error object
+        as its whole result is a failure even unflagged."""
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        path = self._write_jsonl([
+            self._tool_use_entry("mcp__ledger__query", {}, "t1"),
+            self._tool_result_entry("t1", '{"error":"No ledger found"}', is_error=None),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "error"
+        assert "No ledger found" in spine[0]["error_text"]
+        assert spine[0]["failure_class"] == "mcp_error"
+
+    def test_absent_is_error_flag_with_oversize_result_is_a_failure(self):
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        text = (
+            "Error: result (135,207 characters) exceeds maximum allowed tokens. "
+            "Output has been saved to /tmp/result.txt"
+        )
+        path = self._write_jsonl([
+            self._tool_use_entry("Read", {"file_path": "/big.log"}, "t1"),
+            self._tool_result_entry("t1", text, is_error=None),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "error"
+        assert spine[0]["failure_class"] == "oversize_result"
+
+    def test_explicit_false_with_json_error_body_is_a_failure(self):
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        path = self._write_jsonl([
+            self._tool_use_entry("mcp__browser__click", {}, "t1"),
+            self._tool_result_entry("t1", '{"error":"Click failed"}', is_error=False),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "error"
+
+    def test_json_null_error_is_not_a_failure(self):
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        path = self._write_jsonl([
+            self._tool_use_entry("mcp__x__list", {}, "t1"),
+            self._tool_result_entry("t1", '{"error": null}', is_error=None),
+            self._tool_use_entry("mcp__x__list", {}, "t2"),
+            self._tool_result_entry("t2", '{"error": null}', is_error=False),
+        ])
+        spine = build_action_spine(path)
+        assert all(e["outcome"] == "ok" for e in spine if e["type"] == "tool")
+
+    def test_absent_flag_generic_error_prefix_is_not_a_failure(self):
+        # A successful Read of a log file can start this way.
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        path = self._write_jsonl([
+            self._tool_use_entry("Read", {"file_path": "/app.log"}, "t1"),
+            self._tool_result_entry("t1", "Error: connection refused\nTraceback ...", is_error=None),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "ok"
+
+    def test_absent_flag_success_stays_ok(self):
+        from genesis.learning.procedural.struggle_detector import build_action_spine
+
+        path = self._write_jsonl([
+            self._tool_use_entry("Edit", {"file_path": "/a.py"}, "t1"),
+            self._tool_result_entry("t1", "The file has been updated.", is_error=None),
+        ])
+        spine = build_action_spine(path)
+        assert spine[0]["outcome"] == "ok"
 
     def test_captures_user_messages(self):
         from genesis.learning.procedural.struggle_detector import build_action_spine

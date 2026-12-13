@@ -265,7 +265,10 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
 
                     elif block_type == "tool_result":
                         tool_id = block.get("tool_use_id", "")
-                        is_error = block.get("is_error", False)
+                        # Tri-state, never a False default: CC omits is_error on
+                        # ~31% of results and some of those are failures (#2849).
+                        flag = block.get("is_error")
+                        is_error = flag if isinstance(flag, bool) else None
                         raw_content = block.get("content", "")
                         result_content = raw_content
                         if isinstance(result_content, list):
@@ -281,6 +284,12 @@ def build_spine_and_haystack(transcript_path: Path) -> tuple[list[dict], str]:
                                 entry_ref["outcome"] = "error"
                                 entry_ref["error_text"] = str(result_content)[:400]
                             _record_result(entry_ref, block, raw_content, entry)
+                            if entry_ref["failure_class"] is not None and not is_error:
+                                # An unflagged failure (strong text signature,
+                                # denial or JSON error object) counts in the
+                                # struggle score, not only for the writer.
+                                entry_ref["outcome"] = "error"
+                                entry_ref["error_text"] = _content_text(raw_content)[:400]
 
                     elif block_type == "text" and msg_type == "user":
                         text = block.get("text", "")

@@ -133,6 +133,19 @@ def test_unflagged_json_without_error_message_is_not_an_error(text, flag):
     assert classify(text, is_error=flag, denial_kind=None) == (None, None)
 
 
+def test_explicit_false_with_json_error_object_is_still_a_failure():
+    # Measured: 2 results carried is_error=False with a {"error": "..."} body.
+    assert classify('{"error":"Invalid domain"}', is_error=False, denial_kind=None) == (
+        "mcp_error",
+        "text",
+    )
+
+
+@pytest.mark.parametrize("text", ['{"error":null,"results":[1]}', '{"error": false}', '{"errors":[]}'])
+def test_explicit_false_json_without_error_message_is_not_an_error(text):
+    assert classify(text, is_error=False, denial_kind=None) == (None, None)
+
+
 def test_flagged_classification_ignores_the_toolUseResult_prefix_form():
     # CC's toolUseResult is usually "Error: " + content; callers classify the
     # CONTENT block. This pins that the content form classifies correctly and

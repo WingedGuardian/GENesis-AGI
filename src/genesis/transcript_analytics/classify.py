@@ -9,7 +9,9 @@ Three regimes, because ``is_error`` is absent on ~31% of tool results and absent
 does not mean success (plan §14):
 
 * flagged (``is_error`` is True): every rule applies; no match -> ``other``.
-* explicit success (``False``): never a failure.
+* explicit success (``False``): a failure only for a whole-result JSON object
+  whose ``error`` is a string (2 measured results, 2026-10-04, carried
+  ``is_error: false`` and such a body); otherwise never a failure.
 * unflagged (``None``): only STRONG, start-anchored patterns that a
   successful result does not produce, plus explicit denial kinds. A generic
   ``Error``/``Exit code``/``Traceback`` prefix is NOT enough here: a successful
@@ -204,6 +206,7 @@ def classify(
     except (ValueError, RecursionError):
         error_object = None
     structural_error = isinstance(error_object, dict) and _is_error_value(error_object.get("error"))
+    string_error = isinstance(error_object, dict) and isinstance(error_object.get("error"), str)
     if is_error is True:
         if is_hook:
             return "hook_block", "flag"
@@ -218,6 +221,13 @@ def classify(
             return f"denied_{denial_kind}", "flag"
         return "other", "flag"
     if is_error is False:
+        # The flag is usually authoritative, but not always: 2 results in the
+        # 2026-10-04 corpus carried is_error=False with a whole-result
+        # string-valued {"error": ...} body. Only that signature overrides a
+        # success; a JSON-RPC error OBJECT under an explicit False stays a
+        # success (pinned in tests/test_transcript_analytics).
+        if string_error:
+            return "mcp_error", "text"
         return None, None
     if structural_error:
         return "mcp_error", "text"
