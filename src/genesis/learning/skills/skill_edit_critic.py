@@ -47,30 +47,18 @@ _KNOWN_PATHOLOGIES = frozenset(
     }
 )
 
-# Per-document char budget sent to the judge. SkillValidator caps a MINOR
-# proposal at 300 lines, but current_content may be a larger legacy skill, so
-# cap defensively (head+tail with an elision marker). The REMOVED-lines
-# highlight is computed from the FULL documents before this cap, so a large
-# constraint-strip can never hide in an elided tail.
-_DOC_CHAR_BUDGET = 8000
+# The documents go to the judge whole, so a middle edit in a long skill is
+# never elided from its view (#4049). Only the REMOVED-lines highlight is
+# capped: it duplicates lines the judge already sees in the documents.
 _REMOVED_CHAR_BUDGET = 6000
-
-
-def _cap(text: str, limit: int = _DOC_CHAR_BUDGET) -> str:
-    """Head+tail slice with an elision marker when over budget."""
-    if len(text) <= limit:
-        return text
-    head = limit * 2 // 3
-    tail = limit - head
-    elided = len(text) - head - tail
-    return f"{text[:head]}\n...[{elided} chars elided]...\n{text[-tail:]}"
 
 
 def _removed_lines(current_content: str, proposed_content: str) -> str:
     """Lines the edit REMOVED (present in current, absent in proposed).
 
-    Computed from the FULL documents (before any doc cap) so the deletion
-    signal — the primary constraint-strip evidence — is never truncated away.
+    The primary constraint-strip evidence, computed over the whole documents;
+    the caller caps only this highlight (``_REMOVED_CHAR_BUDGET``), never the
+    documents themselves.
     """
     diff = difflib.unified_diff(
         current_content.splitlines(),
