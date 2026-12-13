@@ -1531,6 +1531,16 @@ async def test_identical_retry_after_a_trust_change_is_not_a_content_conflict(br
     assert await _refused(bridge, payload) == ("state_conflict", None)
 
 
+@pytest.mark.parametrize(("level", "expected"), [(3, "interact"), (2, "observe")])
+async def test_an_omitted_profile_takes_the_same_owner_default(bridge, level, expected):
+    """D6/A13: the generic client now omits `profile`, so this default decides it."""
+    bridge.runtime._autonomy_manager.effective_level = AsyncMock(return_value=level)
+    done = await settle(
+        bridge, await bridge.service.send(bridge.identities["alpha"], incoming(message()))
+    )
+    assert json.loads(done["metadata"])["profile"] == expected
+
+
 async def test_inbound_409_reason_follows_the_state_it_found(bridge):
     from genesis.peers.outbox import Outbox
 
