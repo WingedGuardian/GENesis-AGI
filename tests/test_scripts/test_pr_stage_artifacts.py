@@ -66,6 +66,17 @@ def test_assert_changed_count_line_counts_both_sides():
     assert mod.detect(bare)["artifacts"]["failing_then_passing_test"] is True
 
 
+def test_single_run_summary_is_not_failing_then_passing():
+    # One run's summary must not set both sides, and 0 failed is no failure.
+    for body in ["1 failed, 42 passed in 0.9s", "0 failed, 42 passed",
+                 "before: 1 failed, 42 passed", "after the fix: 1 failed, 42 passed"]:
+        row = mod.detect(_pr(body))
+        assert row["artifacts"]["failing_then_passing_test"] is False, body
+    row = mod.detect(_pr("1 failed, 42 passed in 0.9s"))
+    assert row["evidence"]["failing_then_passing_test"]["fail_before"] is False
+    assert row["evidence"]["failing_then_passing_test"]["pass_after"] is False
+
+
 # --- red_cause ----------------------------------------------------------------
 
 def test_red_cause_strict_but_root_cause_is_evidence_only():
@@ -121,12 +132,27 @@ def test_verification_line_variants():
     assert mod.detect(_pr("touched the test helper"))["artifacts"]["verification_line"] is False
 
 
+def test_verification_matching_stops_at_testing_section_boundary():
+    body = "## Testing\nNot run.\n## Changes\nClean up unused imports."
+    assert mod.detect(_pr(body))["artifacts"]["verification_line"] is False
+    assert mod.detect(_pr("## Testing\n- clean\n## Changes\nnothing"))["artifacts"]["verification_line"] is True
+
+
+def test_standalone_checkmarks_are_verification_results():
+    assert mod.detect(_pr("## Testing\n- pytest: ✓"))["artifacts"]["verification_line"] is True
+    assert mod.detect(_pr("## Testing\n- pytest: ✗"))["artifacts"]["verification_line"] is True
+    assert mod.detect(_pr("## Testing\n- pytest:"))["artifacts"]["verification_line"] is False
+
+
 # --- eligibility / paths -----------------------------------------------------
 
 @pytest.mark.parametrize("path,code,test", [
     ("src/a.py", True, False), ("scripts/x.sh", True, False),
     ("tests/test_a.py", False, True), ("src/test_a.py", False, True),
     ("docs/guide.md", False, False), ("changelog.d/x.md", False, False),
+    # Documentation living under src/ or scripts/ is not a code change.
+    ("src/genesis/guardian/DEPLOYMENT.md", False, False),
+    ("scripts/notes.md", False, False), ("src/README.rst", False, False),
 ])
 def test_path_classification(path, code, test):
     assert (mod._is_code_path(path), mod._is_test_path(path)) == (code, test)
@@ -164,3 +190,68 @@ def test_summarize_empty_window_has_none_rates_not_division_errors():
     assert report["window"]["prs_fetched"] == 0
     assert report["artifacts"]["red_cause"]["rate"] is None
     assert report["artifacts"]["failing_then_passing_test"]["code_changing"]["rate"] is None
+
+
+# --- fetch_prs: selection by merge time, stable pagination --------------------
+
+def _fake_gh(pool):
+    """Stand-in for mod._sh over `gh search prs` + `gh pr view`."""
+    import json as _json
+    from datetime import datetime as _dt
+
+    def fake(*args):
+        if args[1] == "search":
+            assert args[args.index("--sort") + 1] == "created"
+            assert args[args.index("--order") + 1] == "desc"
+            limit = int(args[args.index("--limit") + 1])
+            ranged = next(a for a in args if a.startswith("merged:"))
+            start_s, end_s = ranged[len("merged:"):].split("..")
+            start = _dt.fromisoformat(start_s.replace("Z", "+00:00"))
+            end = _dt.fromisoformat(end_s.replace("Z", "+00:00"))
+            cursor = next((a[len("created:<"):] for a in args if a.startswith("created:<")), None)
+            rows = [p for p in pool
+                    if start <= _dt.fromisoformat(p["closedAt"].replace("Z", "+00:00")) <= end
+                    and (cursor is None or p["createdAt"] < cursor)]
+            rows.sort(key=lambda p: p["createdAt"], reverse=True)
+            return _json.dumps(rows[:limit])
+        if args[1] == "pr":  # gh pr view <n> ...
+            num = int(args[3])
+            src = next(p for p in pool if p["number"] == num)
+            return _json.dumps({**src, "mergedAt": src["closedAt"],
+                                "files": [{"path": "src/a.py"}], "comments": [], "reviews": []})
+        raise AssertionError(args)
+
+    return fake
+
+
+def test_fetch_selects_by_merge_time_not_creation_time(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pool = [
+        # Created long ago, merged today: must win a limit-1 sample.
+        {"number": 1, "title": "old", "body": "", "author": {"login": "o"},
+         "createdAt": iso(today - timedelta(days=300)), "closedAt": iso(today)},
+        # Created yesterday, merged yesterday: newer creation, older merge.
+        {"number": 2, "title": "new", "body": "", "author": {"login": "o"},
+         "createdAt": iso(today - timedelta(days=1)), "closedAt": iso(today - timedelta(days=1))},
+    ]
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
+    got = mod.fetch_prs("o/r", "main", 1)
+    assert [p["number"] for p in got] == [1]
+
+
+def test_fetch_paginates_window_without_discarding(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    today = datetime.now(timezone.utc)
+    def iso(dt):
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # 60 PRs merged this week with distinct creation seconds > one batch.
+    pool = [{"number": i, "title": "t", "body": "", "author": {"login": "o"},
+             "createdAt": iso(today - timedelta(hours=i)),
+             "closedAt": iso(today - timedelta(minutes=i))}
+            for i in range(1, 61)]
+    monkeypatch.setattr(mod, "_sh", _fake_gh(pool))
+    got = mod.fetch_prs("o/r", "main", 60)
+    assert sorted(p["number"] for p in got) == list(range(1, 61))

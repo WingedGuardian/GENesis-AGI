@@ -11,7 +11,9 @@ through the orchestrator. It reads merged PRs only; it writes nothing
 to GitHub and enforces nothing.
 
 Window: the ``--limit`` most recently merged PRs into ``--base``
-(default 200 into ``main``), fetched with ``gh pr list``. Every count
+(default 200 into ``main``). Selection is by merge time, not creation
+time: merged-date windows are fetched completely (walking backward),
+then sorted by ``mergedAt`` and sliced. Every count
 is reported with its denominator. Most artifacts use all fetched PRs
 as the denominator; the failing-then-passing test also reports over
 code-changing PRs only, because a docs-only PR has no test that could
@@ -51,6 +53,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import date, datetime, timedelta, timezone
 
 ARTIFACTS = (
     "spec_or_plan_reference",
@@ -62,6 +65,7 @@ ARTIFACTS = (
 _BOT_LOGINS = {"coderabbitai", "chatgpt-codex-connector", "devin-ai-integration"}
 _REVIEW_STATES = {"COMMENTED", "APPROVED", "CHANGES_REQUESTED"}
 _CODE_EXTS = {".py", ".sh", ".js", ".ts", ".tsx", ".rb", ".go", ".rs", ".java", ".c", ".cc", ".cpp", ".h"}
+_DOC_EXTS = {".md", ".markdown", ".rst", ".adoc", ".txt"}
 _DOC_PREFIXES = ("docs/", "changelog.d/")
 _FLAGS = re.IGNORECASE
 
@@ -74,15 +78,21 @@ _PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     ],
     "failing_then_passing_test": [
         ("explicit", re.compile(r"assert[- ]changed|red[- ]green|failing[- ]then[- ]passing", _FLAGS)),
+        # Require *distinct* runs: a positive fail count tied to a
+        # before/base context, and a pass count tied to an after/this-branch
+        # context. A bare "1 failed, 42 passed" summary (or "0 failed, ...")
+        # is one run and satisfies neither side on its own.
         ("fail_before", re.compile(
             r"\bfail(?:s|ed|ing)?\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b"
             r"|\b(?:before|pre[- ]fix)\b[^.\n]{0,80}\bfail"
             r"|\bon (?:unchanged )?(?:main|base)\b[^.\n]{0,80}\bfail"
-            r"|\b\d+\s+fail\w*\b[^\n]{0,120}\b\d+\s+passed\b", _FLAGS)),
+            r"|\b(?:before|pre[- ]fix|base run|on (?:unchanged )?(?:main|base)|base)\b[^.\n]{0,80}\b[1-9]\d*\s+fail\w*\b"
+            r"|\b[1-9]\d*\s+fail\w*\b[^.\n]{0,80}\b(?:before|pre[- ]fix|on (?:unchanged )?(?:main|base))\b", _FLAGS)),
         ("pass_after", re.compile(
             r"\bpass(?:es|ed)?\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b"
             r"|\bafter (?:the )?(?:fix|change)\b[^.\n]{0,80}\bpass"
-            r"|\b\d+\s+fail\w*\b[^\n]{0,120}\b\d+\s+passed\b", _FLAGS)),
+            r"|\b(?:after|post[- ]fix|with the fix|this branch|current branch)\b[^.\n]{0,120}\b\d+\s+passed\b"
+            r"|\b\d+\s+passed\b[^.\n]{0,80}\b(?:after|post[- ]fix|with the fix)\b", _FLAGS)),
     ],
     "red_cause": [
         ("explicit", re.compile(r"\bred[_ ](?:cause|reason)\b", _FLAGS)),
@@ -96,7 +106,10 @@ _PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     ],
 }
 _TEST_HEADING = re.compile(r"^#{1,6}\s+.*\b(?:testing|verification|verified|checks?)\b.*$", _FLAGS | re.MULTILINE)
-_RESULT_WORD = re.compile(r"\b(?:passed|failed|ok|success|✓|✗|clean)\b", _FLAGS)
+_NEXT_HEADING = re.compile(r"^#{1,6}\s+\S", _FLAGS | re.MULTILINE)
+# Symbols get no word boundaries: ✓/✗ are non-word characters, so \b can
+# never match next to whitespace ("- pytest: ✓").
+_RESULT_WORD = re.compile(r"\b(?:passed|failed|ok|success|clean)\b|[✓✗✔✘]", _FLAGS)
 
 
 def _author_text(pr: dict) -> str:
@@ -128,7 +141,13 @@ def _is_code_path(path: str) -> bool:
     low = path.lower()
     if low.startswith(_DOC_PREFIXES) or _is_test_path(path):
         return False
-    return low.split(".")[-1] in {e[1:] for e in _CODE_EXTS} or low.startswith(("src/", "scripts/"))
+    base = low.rsplit("/", 1)[-1]
+    ext = "." + base.rsplit(".", 1)[-1] if "." in base else ""
+    # Documentation under src/ or scripts/ (e.g. src/.../DEPLOYMENT.md) has
+    # no executable change; exclude it before the directory fallback.
+    if ext in _DOC_EXTS:
+        return False
+    return ext[1:] in {e[1:] for e in _CODE_EXTS} or low.startswith(("src/", "scripts/"))
 
 
 def _independent_reviews(pr: dict) -> tuple[bool, bool, bool]:
@@ -160,7 +179,11 @@ def detect(pr: dict) -> dict:
         evidence[artifact] = _mask(pats, text)
     heading_ok = False
     for match in _TEST_HEADING.finditer(text):
-        if _RESULT_WORD.search(text[match.end():match.end() + 2000]):
+        # Bound the search to this heading's own section: a result word in
+        # a later section ("## Changes\nClean up ...") is not verification.
+        nxt = _NEXT_HEADING.search(text, match.end())
+        boundary = nxt.start() if nxt else len(text)
+        if _RESULT_WORD.search(text[match.end():boundary]):
             heading_ok = True
             break
     evidence["verification_line"]["testing_heading"] = heading_ok
@@ -237,30 +260,89 @@ def _sh(*args: str) -> str:
     raise subprocess.CalledProcessError(run.returncode, list(args), stderr=run.stderr)
 
 
-def fetch_prs(repo: str, base: str, limit: int) -> list[dict]:
-    """Merged PRs into ``base``; gh hits its GraphQL node limit on one heavy
-    200-PR query, so fetch in 50-PR chunks walking back by creation date."""
-    fields = "number,title,body,author,comments,reviews,files,mergedAt,createdAt"
+_SEARCH_BATCH = 50
+_MERGE_WINDOW_DAYS = 7
+_MAX_MERGE_WINDOWS = 520  # ~10 years of weekly windows, then stop
+
+
+def _fetch_merged_window(repo: str, base: str, start_iso: str, end_iso: str) -> list[dict]:
+    """Every merged PR into ``base`` whose merge time is in [start, end].
+
+    Pagination is stable: ``gh search prs --sort created --order desc``
+    (never the default best-match ranking, which may omit newer matches
+    from a batch), walking ``created:<cursor`` with dedupe by number, so
+    no unreturned match in the window is discarded between batches.
+    """
+    fields = "number,title,body,author,createdAt,closedAt"
     out: list[dict] = []
     seen: set[int] = set()
     cursor = None
-    while len(out) < limit:
-        batch_n = min(50, limit - len(out))
-        args = ["gh", "pr", "list", "-R", repo, "--state", "merged", "--base", base,
-                "--limit", str(batch_n), "--json", fields]
+    while True:
+        args = ["gh", "search", "prs", "--repo", repo, "--merged", "--base", base,
+                "--sort", "created", "--order", "desc",
+                "--limit", str(_SEARCH_BATCH), "--json", fields,
+                f"merged:{start_iso}..{end_iso}"]
         if cursor:
-            args += ["--search", f"created:<{cursor}"]
+            args.append(f"created:<{cursor}")
         batch = json.loads(_sh(*args))
         if not batch:
             break
+        new = 0
         for pr in batch:
             if pr.get("number") not in seen:
                 seen.add(pr.get("number"))
                 out.append(pr)
-        cursor = min(p["createdAt"] for p in batch if p.get("createdAt"))
-        if len(batch) < batch_n:
+                new += 1
+        created = [p["createdAt"] for p in batch if p.get("createdAt")]
+        if len(batch) < _SEARCH_BATCH or new == 0 or not created:
             break
-    return out[:limit]
+        cursor = min(created)
+    return out
+
+
+def fetch_prs(repo: str, base: str, limit: int) -> list[dict]:
+    """The ``limit`` most recently *merged* PRs into ``base``.
+
+    Selection is by merge time, before the limit is applied: walk
+    merged-date windows backward from today, fetch each window
+    completely, and only once a whole window is in hand (and the
+    collected set reaches ``limit``) sort by merge time descending and
+    slice. A PR created long ago but merged today is therefore in the
+    most recent window and cannot be crowded out by newer-created PRs.
+    The heavy per-PR fields (comments/reviews/files) are fetched with
+    ``gh pr view`` only for the selected PRs.
+    """
+    if limit <= 0:
+        return []
+    fields = "number,title,body,author,comments,reviews,files,mergedAt,createdAt"
+    collected: list[dict] = []
+    seen: set[int] = set()
+    window_end: date = datetime.now(timezone.utc).date()
+    for _ in range(_MAX_MERGE_WINDOWS):
+        if len(collected) >= limit:
+            break
+        window_start = window_end - timedelta(days=_MERGE_WINDOW_DAYS - 1)
+        window = _fetch_merged_window(
+            repo, base,
+            f"{window_start.isoformat()}T00:00:00Z",
+            f"{window_end.isoformat()}T23:59:59Z",
+        )
+        for pr in window:
+            if pr.get("number") not in seen:
+                seen.add(pr.get("number"))
+                collected.append(pr)
+        window_end = window_start - timedelta(days=1)
+    # For a merged PR, closedAt is its merge time.
+    selected = sorted(
+        collected,
+        key=lambda p: p.get("closedAt") or p.get("mergedAt") or "",
+        reverse=True,
+    )[:limit]
+    out: list[dict] = []
+    for pr in selected:
+        out.append(json.loads(_sh(
+            "gh", "pr", "view", str(pr["number"]), "-R", repo, "--json", fields)))
+    return out
 
 
 def render_markdown(report: dict) -> str:
