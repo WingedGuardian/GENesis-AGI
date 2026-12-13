@@ -60,16 +60,20 @@ jobs:
         # Packages with `strict = true` in pyproject.toml are type-checked strictly.
         # All other packages use the permissive baseline (ignore_missing_imports).
         run: |
-          # Collect per-package error counts
+          # Collect per-package error counts. mypy takes filesystem paths,
+          # not dotted names: `mypy src.genesis.calibration` fails with
+          # "can't read file", so pass the src/genesis/... directories.
+          # Each invocation's output is captured in mypy-results/ (and
+          # echoed to the log via tee) for the upload step below.
+          mkdir -p mypy-results
           PACKAGES=(
-            "src.genesis.calibration"
-            "src.genesis.cc"
-            "src.genesis.knowledge"
+            "src/genesis/calibration"
+            "src/genesis/cc"
+            "src/genesis/knowledge"
           )
           for pkg in "${PACKAGES[@]}"; do
             echo "=== mypy: $pkg ==="
-            mypy "$pkg" 2>&1 || true
-            echo ""
+            { mypy "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
           done
       - name: Publish mypy results
         # Upload mypy output as an artifact for review; the job exits 0
@@ -78,8 +82,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: mypy-results
-          path: /dev/null
-          if-no-files-found: skip
+          path: mypy-results/
+          if-no-files-found: ignore
 
   dependency-audit:
     # REPORTS known-vulnerable dependencies in the resolved runtime tree. The audit

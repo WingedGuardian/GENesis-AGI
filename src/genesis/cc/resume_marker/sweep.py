@@ -22,6 +22,8 @@ marked sessions that are no longer live, as a backstop for a missed SessionEnd.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -29,7 +31,7 @@ import logging
 import mmap
 import os
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
@@ -303,6 +305,49 @@ def _is_one_title_line(added: bytes) -> bool:
     return isinstance(entry, dict) and entry.get("type") == "custom-title"
 
 
+@contextlib.contextmanager
+def _transcript_lock(path: Path) -> Iterator[None]:
+    """Exclusive advisory lock on ``path`` itself, for one :func:`keeping_times` call.
+
+    ``flock`` on the transcript's own inode: no sidecar residue in the project
+    folder, and a second sweep process (a manual run overlapping the morning
+    job, say) blocks in ``flock`` until the holder's stat/write/restore sequence
+    finishes, then stats the file the holder left — so two processes can never
+    interleave ``stat()`` -> append -> read-back -> repair on one transcript.
+    This covers both callers: the title append in :func:`write_mark` and the
+    strip check in :func:`run_sweep` go through :func:`keeping_times`.
+
+    Writers that never take the lock (Claude Code itself) are unaffected —
+    ``flock`` is advisory — and are still handled by the title-only check in
+    :func:`keeping_times`. Degrades open when the file cannot be opened or
+    ``flock`` is unsupported here: proceeding unserialized matches the pre-lock
+    behaviour rather than failing a write that would otherwise have landed.
+    """
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(path, os.O_RDWR)
+    except OSError:
+        logger.warning(
+            "resume marker: could not lock %s; proceeding unserialized", path.name, exc_info=True
+        )
+    if descriptor is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError:
+            logger.debug(
+                "resume marker: flock unavailable for %s; proceeding unserialized",
+                path.name,
+                exc_info=True,
+            )
+    try:
+        yield
+    finally:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
+
 def keeping_times(path: Path, write: Callable[..., Any], *args: Any) -> Any:
     """Run ``write(*args)`` (an append), then put back the file's access and modify times.
 
@@ -312,23 +357,29 @@ def keeping_times(path: Path, write: Callable[..., Any], *args: Any) -> Any:
     line: a write that added nothing, or Claude Code writing alongside us, leaves the
     mtime as it is, and an append that lands during the restore sets it to now.
     The restore is best effort and never fails the write.
+    The whole stat -> write -> repair sequence runs under :func:`_transcript_lock`,
+    so overlapping sweep processes serialize on this transcript rather than
+    interleaving their restores.
     Cost: the backup re-encrypts a transcript only when its mtime moves, so a title
     added this way reaches the backup with the session's next real activity."""
-    before = path.stat()
-    result = write(*args)
-    if result is False:  # strip wrote nothing; any title added since is someone else's
+    with _transcript_lock(path):
+        before = path.stat()
+        result = write(*args)
+        if result is False:  # strip wrote nothing; any title added since is someone else's
+            return result
+        try:
+            with path.open("rb") as handle:
+                handle.seek(before.st_size)
+                added = handle.read(_MAX_TITLE_LINE + 1)
+            if _is_one_title_line(added):
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                if path.stat().st_size != before.st_size + len(added):
+                    os.utime(path)  # a writer appended after the read; its activity is now
+        except OSError:
+            logger.warning(
+                "resume marker: could not restore the mtime of %s", path.name, exc_info=True
+            )
         return result
-    try:
-        with path.open("rb") as handle:
-            handle.seek(before.st_size)
-            added = handle.read(_MAX_TITLE_LINE + 1)
-        if _is_one_title_line(added):
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-            if path.stat().st_size != before.st_size + len(added):
-                os.utime(path)  # a writer appended after the read; its activity is now
-    except OSError:
-        logger.warning("resume marker: could not restore the mtime of %s", path.name, exc_info=True)
-    return result
 
 
 async def write_mark(db: Any, path: Path, session_id: str, judged: dict, *, now: datetime) -> str:

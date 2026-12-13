@@ -251,13 +251,16 @@ quote-style = "double"
 ignore_missing_imports = true
 strict = false
 
-[tool.mypy.packages."src.genesis.calibration"]
+[[tool.mypy.overrides]]
+module = ["genesis.calibration", "genesis.calibration.*"]
 strict = true
 
-[tool.mypy.packages."src.genesis.cc"]
+[[tool.mypy.overrides]]
+module = ["genesis.cc", "genesis.cc.*"]
 strict = true
 
-[tool.mypy.packages."src.genesis.knowledge"]
+[[tool.mypy.overrides]]
+module = ["genesis.knowledge", "genesis.knowledge.*"]
 strict = true
 
 [tool.pytest.ini_options]

@@ -3,6 +3,7 @@ modes, the writer and the strip backstop. Every transcript here is synthetic."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -308,6 +309,40 @@ def test_a_failed_restore_does_not_fail_the_write(folder, monkeypatch):
     title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "26")
     sweep.keeping_times(path, sweep.append_line, path, title)
     assert path.read_text().endswith(title)
+
+
+def test_keeping_times_holds_the_transcript_lock_during_the_write(folder):
+    # A second process's keeping_times must block until the stat/write/restore
+    # sequence finishes; a non-blocking flock from another fd proves the lock
+    # is held on the transcript itself while the write runs, and free after.
+    path = write(folder, SID + "29", entries())
+    set_times(path, OLD_NS)
+    title = sweep.strip_hook().title_line("✓ Flaky test fix", SID + "29")
+    seen = {}
+
+    def write_and_probe():
+        probe = os.open(path, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                seen["locked_during_write"] = True
+            else:
+                seen["locked_during_write"] = False
+                fcntl.flock(probe, fcntl.LOCK_UN)
+        finally:
+            os.close(probe)
+        sweep.append_line(path, title)
+
+    sweep.keeping_times(path, write_and_probe)
+    assert seen["locked_during_write"] is True
+    assert path.stat().st_mtime_ns == OLD_NS
+    probe = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released: must not raise
+    finally:
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        os.close(probe)
 
 
 async def test_writer_skips_a_transcript_that_changed_after_judging(db, folder):
