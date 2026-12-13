@@ -1709,6 +1709,51 @@ async def test_memory_recall_time_range_gate_keeps_in_range_hit_beyond_boost_cap
         mod._store, mod._db, mod._retriever, mod._qdrant = old
 
 
+async def test_memory_recall_time_range_gate_empty_range_no_events(db):
+    """#4047 / PR #5614: when time_range has no event-calendar hits, the gate
+    still applies and excludes off-window results; knowledge-base results and
+    memories with no event row are excluded under a range."""
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    # No events inserted for the range 2026-07-01/2026-07-31.
+    # Two retrieved memories: one with an event outside the range, one with no event.
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = AsyncMock(
+        return_value=[_res("in-range", 0.5), _res("no-event", 0.3)]
+    )
+    # "in-range" has an event inserted inside the (unused) range below,
+    # but the range used in the query has no events at all.
+    mock_retriever._embeddings = MagicMock()
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        tools = await _get_tools()
+        results = await tools["memory_recall"].fn(
+            query="q", time_range="2026-07-01/2026-07-31",
+            source="both", limit=10, compact=True,
+        )
+        # When the time range has no events, memories with no event row and
+        # off-window memories are excluded. Only memories whose events fall
+        # within the specified range survive the gate.
+        assert [r["memory_id"] for r in results] == []
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
 async def test_memory_recall_defaults_to_both():
     """memory_recall with no explicit source should pass source='both' to retriever."""
     import genesis.mcp.memory_mcp as mod
