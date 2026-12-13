@@ -46,8 +46,19 @@ class TriageClassifier:
 
     # ── public ────────────────────────────────────────────────────────────
 
-    async def classify(self, summary: InteractionSummary) -> TriageResult:
-        calibration = self._load_calibration()
+    async def classify(
+        self,
+        summary: InteractionSummary,
+        *,
+        calibration_text: str | None = None,
+    ) -> TriageResult:
+        # calibration_text lets the calibration cycle replay one input through
+        # an old and a candidate calibration without writing either to disk.
+        calibration = (
+            calibration_text
+            if calibration_text is not None
+            else self._load_calibration()
+        )
         prompt = self._build_prompt(summary, calibration)
         messages = [{"role": "user", "content": prompt}]
 
