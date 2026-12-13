@@ -153,7 +153,60 @@ def _guard_bare_deps() -> tuple[str, ...]:
 # ── corpus ───────────────────────────────────────────────────────────────────
 
 
-def _extract_commands() -> list[tuple[str, str]]:
+class ExtractedCommands(list):
+    """The rows `_extract_commands` extracted, plus what the walk could not read.
+
+    A plain `list` subclass so existing callers and test doubles that compare
+    the result against a list keep working, while `load_corpus` can tell a
+    complete walk from a partial one. A partial result must never be published
+    as the cache: later runs would read it as the whole corpus and report zero
+    drift for files they never saw.
+    """
+
+    def __init__(
+        self,
+        rows: object = (),
+        *,
+        skipped_files: int = 0,
+        skipped_dirs: int = 0,
+    ) -> None:
+        super().__init__(rows)  # type: ignore[arg-type]
+        self.skipped_files = skipped_files
+        self.skipped_dirs = skipped_dirs
+
+    @property
+    def unreadable_files(self) -> int:
+        return self.skipped_files
+
+    @property
+    def unreadable_dirs(self) -> int:
+        return self.skipped_dirs
+
+    @property
+    def skipped(self) -> int:
+        return self.skipped_files + self.skipped_dirs
+
+    @property
+    def incomplete(self) -> bool:
+        return bool(self.skipped_files or self.skipped_dirs)
+
+    @property
+    def complete(self) -> bool:
+        return not self.incomplete
+
+
+def _skip_summary(skipped_files: int, skipped_dirs: int) -> str:
+    """`1 unreadable file skipped and 2 unreadable directories skipped`."""
+    parts: list[str] = []
+    if skipped_files:
+        parts.append(f"{skipped_files} unreadable file{'' if skipped_files == 1 else 's'} skipped")
+    if skipped_dirs:
+        noun = "directory" if skipped_dirs == 1 else "directories"
+        parts.append(f"{skipped_dirs} unreadable {noun} skipped")
+    return " and ".join(parts)
+
+
+def _extract_commands() -> ExtractedCommands:
     """Every Bash `input.command` in this install's transcripts, deduped.
 
     Streams line by line: the transcript tree is multi-gigabyte and grows without
@@ -163,49 +216,121 @@ def _extract_commands() -> list[tuple[str, str]]:
     days earlier, so any absolute number written here is stale on arrival. What
     the design depends on is the SHAPE (unbounded growth, a host that may be
     swapless), not the magnitude.
+
+    Files that cannot be opened (or fail mid-read) and directories the walk
+    cannot list are COUNTED, not silently skipped, and reported on stderr.
+    The walk is `os.walk` with an `onerror` hook rather than `Path.rglob` for
+    the reason `_cache_provenance` already records: `rglob` swallows a scandir
+    failure and yields a short list and nothing else. `load_corpus` refuses to
+    publish a result whose `incomplete` is set.
     """
     seen: set[tuple[str, str]] = set()
-    files = sorted(_TRANSCRIPTS.rglob("*.jsonl"))
+    skipped_files = 0
+    skipped_dirs = 0
+
+    def _unreadable_dir(_exc: OSError) -> None:
+        nonlocal skipped_dirs
+        skipped_dirs += 1
+
+    files: list[Path] = []
+    for root, _dirs, names in os.walk(_TRANSCRIPTS, onerror=_unreadable_dir, followlinks=False):
+        for name in names:
+            if name.endswith(".jsonl"):
+                files.append(Path(root, name))
+    files.sort()
     for n, path in enumerate(files, 1):
         if n % 200 == 0:
             print(f"  … {n}/{len(files)} files, {len(seen)} unique commands", file=sys.stderr)
         try:
             handle = path.open(errors="replace")
         except OSError:
+            skipped_files += 1
             continue
-        with handle:
-            for line in handle:
-                if '"Bash"' not in line:  # cheap pre-filter; correctness is below
-                    continue
-                try:
-                    rec = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(rec, dict):
-                    # A JSON line containing "Bash" but shaped as, say, ['Bash'].
-                    # Every other malformed record here is skipped; this one
-                    # raised AttributeError and killed a multi-gigabyte walk outright.
-                    continue
-                msg = rec.get("message")
-                if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
-                    continue
-                for block in msg["content"]:
-                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+        try:
+            with handle:
+                for line in handle:
+                    if '"Bash"' not in line:  # cheap pre-filter; correctness is below
                         continue
-                    if block.get("name") != "Bash":
+                    try:
+                        rec = json.loads(line)
+                    except (ValueError, TypeError):
                         continue
-                    inp = block.get("input")
-                    if not isinstance(inp, dict):
-                        continue  # a schema change could make this a str or list
-                    cmd = inp.get("command")
-                    if isinstance(cmd, str) and cmd.strip():
-                        # The cwd the command was actually typed in. Guards that
-                        # ask "am I in a worktree?" answer differently here than
-                        # at the repo root, so replaying without it measures a
-                        # situation that never happened.
-                        cwd = rec.get("cwd")
-                        seen.add((cmd, cwd if isinstance(cwd, str) else ""))
-    return sorted(seen)
+                    if not isinstance(rec, dict):
+                        # A JSON line containing "Bash" but shaped as, say, ['Bash'].
+                        # Every other malformed record here is skipped; this one
+                        # raised AttributeError and killed a multi-gigabyte walk outright.
+                        continue
+                    msg = rec.get("message")
+                    if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                        continue
+                    for block in msg["content"]:
+                        if not isinstance(block, dict) or block.get("type") != "tool_use":
+                            continue
+                        if block.get("name") != "Bash":
+                            continue
+                        inp = block.get("input")
+                        if not isinstance(inp, dict):
+                            continue  # a schema change could make this a str or list
+                        cmd = inp.get("command")
+                        if isinstance(cmd, str) and cmd.strip():
+                            # The cwd the command was actually typed in. Guards that
+                            # ask "am I in a worktree?" answer differently here than
+                            # at the repo root, so replaying without it measures a
+                            # situation that never happened.
+                            cwd = rec.get("cwd")
+                            seen.add((cmd, cwd if isinstance(cwd, str) else ""))
+        except OSError:
+            # A read failure part-way through a file (rotation, I/O error):
+            # commands already taken from it stay, but the file counts as
+            # skipped so the walk is marked incomplete rather than partial-silent.
+            skipped_files += 1
+            continue
+    result = ExtractedCommands(sorted(seen), skipped_files=skipped_files, skipped_dirs=skipped_dirs)
+    if result.incomplete:
+        print(
+            f"WARNING: corpus extraction is incomplete: "
+            f"{_skip_summary(skipped_files, skipped_dirs)} "
+            f"({len(files)} transcript files listed, {len(seen)} unique commands "
+            "extracted) — the partial result will not be published as a complete cache",
+            file=sys.stderr,
+        )
+    return result
+
+
+def _normalise_extracted(extracted: object) -> ExtractedCommands:
+    """Coerce an `_extract_commands` result to `ExtractedCommands`.
+
+    The real function returns one. Test doubles historically returned a plain
+    list (complete, no skips) and some may return `(rows, skipped_files)` or
+    `(rows, skipped_files, skipped_dirs)`; accepting those shapes keeps a
+    double from being unpacked as if it were rows. An unrecognised shape is
+    treated as complete rows only when it is a plain list.
+    """
+    if isinstance(extracted, ExtractedCommands):
+        return extracted
+    if isinstance(extracted, tuple):
+        if len(extracted) == 2:
+            rows, skipped_files = extracted
+            return ExtractedCommands(
+                rows,
+                skipped_files=int(skipped_files),
+                skipped_dirs=0,  # type: ignore[arg-type]
+            )
+        if len(extracted) >= 3:
+            rows, skipped_files, skipped_dirs = extracted[:3]
+            return ExtractedCommands(
+                rows,  # type: ignore[arg-type]
+                skipped_files=int(skipped_files),
+                skipped_dirs=int(skipped_dirs),
+            )
+        return ExtractedCommands(extracted)  # type: ignore[arg-type]
+    skipped_files = int(getattr(extracted, "skipped_files", 0) or 0)
+    skipped_dirs = int(getattr(extracted, "skipped_dirs", 0) or 0)
+    return ExtractedCommands(
+        list(extracted),  # type: ignore[arg-type]
+        skipped_files=skipped_files,
+        skipped_dirs=skipped_dirs,
+    )
 
 
 def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
@@ -288,7 +413,22 @@ def load_corpus(*, rebuild: bool = False) -> list[tuple[str, str]]:
     # Stamping the START errs the other way — anything touched during the build
     # is reported as drift — and over-reporting drift is the honest direction.
     walk_started = time.time()
-    cmds = _extract_commands()
+    cmds = _normalise_extracted(_extract_commands())
+    if cmds.incomplete:
+        # Refuse to publish a partial walk as the cache. `_extract_commands`
+        # already printed the shortfall; repeat it here with the consequence
+        # attached, because this is the branch that decides what later runs
+        # will read as complete. Returning the rows keeps the current run
+        # usable as a disclosed partial measurement; leaving any previous
+        # cache untouched keeps the last complete one intact.
+        print(
+            f"WARNING: corpus build is incomplete "
+            f"({_skip_summary(cmds.skipped_files, cmds.skipped_dirs)}) — "
+            f"refusing to publish {_CACHE} as a complete cache; "
+            "no cache is marked complete for this build",
+            file=sys.stderr,
+        )
+        return cmds
     _CACHE.parent.mkdir(parents=True, exist_ok=True)
     # Create it 0600 BEFORE writing, not after: the corpus is verbatim command
     # lines from real sessions and demonstrably contains secrets passed in argv
@@ -1879,7 +2019,15 @@ def main() -> int:
         # gets pasted from. Pre-existing, fixed here because it is the same
         # invariant the new provenance line asserts, in the same file — leaving
         # it would ship a contradiction of this change's own rule.
-        print(f"corpus rebuilt: {len(rows)} rows -> {_CACHE}", file=sys.stderr)
+        if getattr(rows, "incomplete", False):
+            print(
+                f"corpus rebuild incomplete: {len(rows)} rows extracted but NOT "
+                f"cached as complete ({_skip_summary(rows.skipped_files, rows.skipped_dirs)}) "
+                f"-> {_CACHE}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"corpus rebuilt: {len(rows)} rows -> {_CACHE}", file=sys.stderr)
         return 0
     if not args.guard and not args.all:
         ap.error("pass --guard <name>, --all, --list, or --rebuild")
@@ -1919,6 +2067,11 @@ def main() -> int:
 
     corpus = load_corpus(rebuild=args.rebuild)
     available = len(corpus)
+    corpus_incomplete = bool(getattr(corpus, "incomplete", False))
+    corpus_skip = _skip_summary(
+        int(getattr(corpus, "skipped_files", 0) or 0),
+        int(getattr(corpus, "skipped_dirs", 0) or 0),
+    )
     if args.limit is not None:
         corpus = corpus[: args.limit]
     if not corpus:
@@ -1953,6 +2106,14 @@ def main() -> int:
             f"the first {len(corpus)} in SORT ORDER rather than a sample: "
             f"_extract_commands returns sorted(seen), so a limited run is "
             f"biased toward whatever sorts lowest, not a random slice"
+        )
+    if corpus_incomplete:
+        # On stdout, beside the count, for the same reason the provenance line
+        # is here: the number is what gets pasted into a PR body, and a stderr
+        # warning does not travel with it. No path: stdout is a public surface.
+        print(
+            f"    WARNING: INCOMPLETE corpus — {corpus_skip}; "
+            "this build was not published as a complete cache"
         )
     provenance = _cache_provenance()
     if provenance:

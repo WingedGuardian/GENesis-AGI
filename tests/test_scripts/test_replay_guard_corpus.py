@@ -1128,6 +1128,124 @@ def test_one_malformed_transcript_record_does_not_abort_the_whole_walk(rgc, monk
     assert rgc._extract_commands() == [("echo ok", "/tmp")]
 
 
+def _bash_line(command="echo ok", cwd="/tmp"):
+    return json.dumps(
+        {
+            "cwd": cwd,
+            "message": {
+                "content": [{"type": "tool_use", "name": "Bash", "input": {"command": command}}]
+            },
+        }
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
+def test_an_unreadable_transcript_file_is_reported_and_not_published(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """Issue #3824: a file the walk cannot open must not vanish silently.
+
+    The partial rows are still returned for the current run, but no cache is
+    published for them, so a later run cannot read a short corpus as complete
+    and report zero drift for a file it never saw.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    bad = tree / "bad.jsonl"
+    bad.write_text(_bash_line("echo bad") + "\n")
+    bad.chmod(0o000)
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    try:
+        rows = rgc.load_corpus(rebuild=True)
+    finally:
+        bad.chmod(0o644)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "skipped_files", None) == 1
+    assert getattr(rows, "incomplete", None) is True
+    err = capsys.readouterr().err
+    assert "1 unreadable file" in err
+    assert "skipped" in err
+    assert "incomplete" in err
+    assert not cache_path.exists(), "a partial corpus was published as a complete cache"
+
+
+def test_a_transcript_that_cannot_be_opened_counts_as_skipped(rgc, monkeypatch, tmp_path, capsys):
+    """The root-proof spelling of the same case: a dangling symlink.
+
+    `os.walk` lists it as a `.jsonl` file and `open` raises, whatever the uid,
+    so this pins the counting where a `chmod 000` test would be skipped.
+    """
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "gone.jsonl").symlink_to(tree / "rotated-away.jsonl")
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+
+    rows = rgc._extract_commands()
+
+    assert rows == [("echo ok", "/tmp")]
+    assert rows.skipped_files == 1
+    assert rows.incomplete is True
+    err = capsys.readouterr().err
+    assert "1 unreadable file" in err and "incomplete" in err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores the mode bits this test sets")
+def test_an_unreadable_subdirectory_is_reported_and_not_published(
+    rgc, monkeypatch, tmp_path, capsys
+):
+    """A directory the walk cannot list is the same shortfall as a bad file.
+
+    `rglob` swallowed this and shrank the denominator silently; the `os.walk`
+    `onerror` count makes the build incomplete instead.
+    """
+    tree = tmp_path / "projects"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    (tree / "sub" / "hidden.jsonl").write_text(_bash_line("echo hidden") + "\n")
+    (tree / "sub").chmod(0o000)
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    try:
+        rows = rgc.load_corpus(rebuild=True)
+    finally:
+        (tree / "sub").chmod(0o755)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert getattr(rows, "skipped_dirs", None) == 1
+    assert getattr(rows, "incomplete", None) is True
+    err = capsys.readouterr().err
+    assert "1 unreadable directory" in err
+    assert "incomplete" in err
+    assert not cache_path.exists(), "a partial corpus was published as a complete cache"
+
+
+def test_a_complete_walk_still_publishes_the_cache(rgc, monkeypatch, tmp_path, capsys):
+    """The other side: with nothing skipped, the cache is written as before."""
+    tree = tmp_path / "projects"
+    tree.mkdir()
+    (tree / "good.jsonl").write_text(_bash_line() + "\n")
+    cache_path = tmp_path / "guard-corpus.jsonl"
+    monkeypatch.setattr(rgc, "_TRANSCRIPTS", tree)
+    monkeypatch.setattr(rgc, "_CACHE", cache_path)
+
+    rows = rgc.load_corpus(rebuild=True)
+
+    assert rows == [("echo ok", "/tmp")]
+    assert cache_path.exists()
+    assert cache_path.read_text() == '["echo ok", "/tmp"]\n'
+    err = capsys.readouterr().err
+    assert "incomplete" not in err
+    assert "unreadable" not in err
+
+
 def test_a_run_with_no_valid_measurement_exits_2(rgc, monkeypatch, capsys):
     """A guard that crashed on every row still prints a number, and main()
     discarded replay()'s result and returned 0 — so a wrapper saw success while
@@ -2310,9 +2428,9 @@ def test_the_provenance_population_matches_the_corpus_BUILD_population(
 ):
     """One parity test for two independent walks over the same tree.
 
-    `_extract_commands` uses `sorted(_TRANSCRIPTS.rglob("*.jsonl"))`;
-    `_cache_provenance` uses `os.walk` with an `endswith(".jsonl")` filter. Two
-    APIs, two filter spellings, two symlink policies — and a denominator that
+    `_extract_commands` and `_cache_provenance` both use `os.walk` with an
+    `endswith(".jsonl")` filter (the build walk switched from `rglob` so an
+    unreadable directory is counted, not swallowed). A denominator that
     means nothing unless they agree. Without this, dropping the `.jsonl` filter
     or flipping `followlinks` both keep the suite green while the reported total
     diverges from the corpus source (MEASURED on the real tree: 12,055 `.jsonl`
