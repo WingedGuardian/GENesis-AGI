@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
 
-from genesis.inbox.config import load_inbox_config_from_string
+from genesis.inbox.config import load_inbox_config, load_inbox_config_from_string
 
 
 def test_full_config():
@@ -185,3 +186,50 @@ def test_integral_float_is_accepted_as_an_int():
         'inbox_monitor:\n  watch_path: "/tmp/x"\n  max_retries: 4.0\n'
     )
     assert cfg.max_retries == 4 and isinstance(cfg.max_retries, int)
+
+
+def test_malformed_base_yaml_falls_back_to_defaults(tmp_path, monkeypatch, caplog):
+    """#2414: an unparseable base file warns and yields defaults, with no overlay.
+
+    ``InboxConfig.watch_path`` has no dataclass default, so the fallback must
+    supply it explicitly: ``~/inbox``, mirroring the shipped
+    ``config/inbox_monitor.yaml``. Every other field is the dataclass default.
+    This fails if the ``YAMLError`` handler in ``load_inbox_config`` is removed
+    (the loader used to raise ``ValueError`` from ``_parse`` here).
+    """
+    from genesis.inbox.types import InboxConfig
+
+    # Isolate the user overlay dir so a local overlay cannot change the result.
+    monkeypatch.setattr(
+        "genesis._config_overlay._user_config_dir", lambda: tmp_path / "user-config"
+    )
+    monkeypatch.delenv("GENESIS_INBOX_PATH", raising=False)
+    p = tmp_path / "inbox_monitor.yaml"
+    p.write_text("inbox_monitor: [")
+    with caplog.at_level(logging.WARNING, logger="genesis.inbox.config"):
+        cfg = load_inbox_config(p)
+    assert cfg == InboxConfig(watch_path=Path.home() / "inbox")
+    assert any(
+        "Failed to parse inbox config" in r.getMessage() for r in caplog.records
+    ), "a malformed base file must warn, not degrade in silence"
+
+
+def test_malformed_base_yaml_still_honours_overlay_watch_path(
+    tmp_path, monkeypatch, caplog
+):
+    """The fallback watch_path is a floor, not an override: a local overlay
+    merged after the fallback can still replace it."""
+    user_dir = tmp_path / "user-config"
+    user_dir.mkdir()
+    (user_dir / "inbox_monitor.local.yaml").write_text(
+        'inbox_monitor:\n  watch_path: "/tmp/overlay-inbox"\n'
+    )
+    monkeypatch.setattr(
+        "genesis._config_overlay._user_config_dir", lambda: user_dir
+    )
+    monkeypatch.delenv("GENESIS_INBOX_PATH", raising=False)
+    p = tmp_path / "inbox_monitor.yaml"
+    p.write_text("inbox_monitor: [")
+    with caplog.at_level(logging.WARNING, logger="genesis.inbox.config"):
+        cfg = load_inbox_config(p)
+    assert cfg.watch_path == Path("/tmp/overlay-inbox")

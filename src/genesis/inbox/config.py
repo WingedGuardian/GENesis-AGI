@@ -13,6 +13,14 @@ from genesis.inbox.types import InboxConfig
 
 logger = logging.getLogger(__name__)
 
+# Fallback watch_path for an unparseable base file (#2414): ``InboxConfig`` has
+# no dataclass default for watch_path, so an empty raw mapping cannot parse and
+# inbox startup would never start the monitor. ``~/inbox`` mirrors the shipped
+# ``config/inbox_monitor.yaml``; every other field falls through to the
+# dataclass defaults in ``_parse``, ``GENESIS_INBOX_PATH`` still overrides in
+# ``_parse``, and a local overlay merged afterwards can still replace it.
+_FALLBACK_WATCH_PATH = "~/inbox"
+
 
 def load_inbox_config(path: str | Path, *, strict: bool = False) -> InboxConfig:
     """Load inbox config from a YAML file path.
@@ -24,6 +32,12 @@ def load_inbox_config(path: str | Path, *, strict: bool = False) -> InboxConfig:
     overlay instead of warning and ignoring it. The inbox sync needs that: its
     remote lives only in the overlay, so a lenient read of a broken overlay
     would turn the sync off without a word.
+
+    An unparseable BASE file warns and falls back to defaults (#2414) instead
+    of raising: the fallback raw mapping carries ``_FALLBACK_WATCH_PATH``
+    because ``watch_path`` has no dataclass default, and ``_parse`` fills the
+    rest from ``InboxConfig`` defaults. ``_parse`` validation itself is
+    unchanged for ordinary inputs (see ``load_inbox_config_from_string``).
     """
     from genesis._config_overlay import merge_local_overlay
 
@@ -36,7 +50,7 @@ def load_inbox_config(path: str | Path, *, strict: bool = False) -> InboxConfig:
             base_path,
             exc,
         )
-        raw = {}
+        raw = {"inbox_monitor": {"watch_path": _FALLBACK_WATCH_PATH}}
     raw = merge_local_overlay(raw, base_path, strict=strict)
     return _parse(raw)
 
