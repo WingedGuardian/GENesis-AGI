@@ -991,6 +991,11 @@ _TRANSCRIPT_TREE_GREP_BLOCKED = [
     "grep --dereference-recursive x ~/.claude/projects/",
     "grep -d recurse x ~/.claude/projects/",
     "grep --directories=recurse x ~/.claude/projects/",
+    "grep --directories recurse x ~/.claude/projects/",
+    # GNU grep accepts an unambiguous abbreviation of a long option.
+    "grep --rec x ~/.claude/projects/",
+    "grep --dereference-r x ~/.claude/projects/",
+    "grep --dir=recurse x ~/.claude/projects/",
     "grep -r -e x ~/.claude/projects/",
     "grep -r x ~/.claude/proj*/",
     # $HOME forms resolve like operands, and a bare recursive grep searches ".".
@@ -1013,6 +1018,12 @@ _TRANSCRIPT_TREE_GREP_ALLOWED = [
     # -e-r supplies the pattern "-r": not recursive, whatever the letters say.
     "grep -e-r x ~/.claude/projects/",
     "grep -d skip x ~/.claude/projects/",
+    # --re is ambiguous (--recursive/--regexp), so grep exits with an error
+    # rather than searching; -d=recurse is likewise rejected by GNU grep.
+    "grep --re x ~/.claude/projects/",
+    "grep -d=recurse x ~/.claude/projects/",
+    # A transcript path after ``--`` in pattern position is still only a pattern.
+    "grep -r -- ~/.claude/projects/ src/",
     # A transcript path used only as the pattern (by -e or positionally) or as a
     # pattern file is not a searched directory; only the real operand counts.
     "grep -r -e '~/.claude/projects/' src/",
@@ -1049,6 +1060,25 @@ def test_the_registered_pre_path_is_silent_for_grep_mentions_in_data(home, comma
     out, rows = _run(home, "pre", _pre("Bash", {"command": command}))
     assert out.strip() == "", command
     assert rows == [], command
+
+
+def test_the_writer_transcript_grep_is_logged_without_the_command(home):
+    """A writer's transcript grep is logged by kind only, never by command text.
+
+    The ``allowed`` row names only the holdout directory because a writer's
+    command can carry scenario text; the transcript-grep row must not undo
+    that by recording the whole command.
+    """
+    heredoc = (
+        f"cat >> ~/.genesis/holdout/HOLDOUT.md <<'X'\n{EXPECT_LINE}\nX\n"
+        "grep -r x ~/.claude/projects/"
+    )
+    out, rows = _run(home, "pre", _pre("Bash", {"command": heredoc}, agent_type="holdout-writer"))
+    assert "TRANSCRIPT-TREE GREP" in _note(out)
+    assert "HOLDOUT FENCE" not in _note(out)
+    assert [r["kind"] for r in rows] == ["allowed", "transcript-grep"]
+    assert EXPECT_LINE not in json.dumps(rows)
+    assert rows[1]["detail"] == "transcript tree"
 
 
 def test_transcript_grep_is_noted_even_when_the_command_also_mentions_holdout(home):

@@ -399,7 +399,9 @@ def _pre(payload: dict, holdout: str, has_holdout: bool = True) -> str | None:
     command = ti.get("command") if isinstance(ti.get("command"), str) else ""
     transcript_grep = bool(command) and _is_transcript_tree_grep(command, cwd)
     if transcript_grep:
-        _log(payload, "pre", "transcript-grep", command)
+        # A writer's command can carry scenario text, so — like the ``allowed``
+        # row below — it is logged by kind only, never by its command text.
+        _log(payload, "pre", "transcript-grep", "transcript tree" if allowed else command)
 
     found = _classify(tool, ti, cwd, roots, holdout) if has_holdout else None
     if not found:
@@ -650,6 +652,27 @@ def _home_relative(path: str) -> str:
     return "~" + path[len(home) :] if path.startswith(home + os.sep) else path
 
 
+#: Every long option GNU grep accepts (``grep --help``), so an abbreviated
+#: spelling (``--rec``, ``--dir=recurse``) resolves the way getopt_long resolves
+#: it: an exact name wins, else a prefix naming exactly one option. An
+#: ambiguous prefix (``--re``: --recursive/--regexp) makes grep exit with an
+#: error, so it resolves to nothing and reckons nothing.
+_GREP_LONG_OPTIONS = frozenset(
+    {
+        "--after-context", "--basic-regexp", "--before-context", "--binary",
+        "--binary-files", "--byte-offset", "--color", "--colour", "--context",
+        "--count", "--dereference-recursive", "--devices", "--directories",
+        "--exclude", "--exclude-dir", "--exclude-from", "--extended-regexp",
+        "--file", "--files-with-matches", "--files-without-match",
+        "--fixed-strings", "--group-separator", "--help", "--ignore-case",
+        "--include", "--initial-tab", "--invert-match", "--label",
+        "--line-buffered", "--line-number", "--line-regexp", "--max-count",
+        "--no-filename", "--no-group-separator", "--no-ignore-case",
+        "--no-messages", "--null", "--null-data", "--only-matching",
+        "--perl-regexp", "--quiet", "--recursive", "--regexp", "--silent",
+        "--text", "--version", "--with-filename", "--word-regexp",
+    }
+)  # fmt: skip
 #: grep long options that take the next word as their value (``--color`` is
 #: excluded: its value is optional and only attached, ``--color=WHEN``).
 _GREP_LONG_VALUE_OPTIONS = frozenset(
@@ -669,14 +692,23 @@ TRANSCRIPT_TREE_DIRS = (
 )
 
 
+def _resolve_grep_long(name: str) -> str | None:
+    """The long option ``name`` spells, abbreviations included (see above)."""
+    if name in _GREP_LONG_OPTIONS:
+        return name
+    candidates = [opt for opt in _GREP_LONG_OPTIONS if opt.startswith(name)]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _grep_recursion_and_operands(args: list[str]) -> tuple[bool, list[str]]:
     """``(recursive, searched operands)`` for one grep/egrep/fgrep argv.
 
     Option-aware, unlike scanning option letters: ``-r``/``-R`` count only as
-    flags, ``--recursive``/``--dereference-recursive`` and a ``recurse``
-    directories action (``-d recurse``, ``--directories=recurse``) reckon it
-    recursive, option values are consumed with their option (``-e-r`` supplies
-    the pattern ``-r`` and is not recursive), and ``--`` ends option parsing.
+    flags, ``--recursive``/``--dereference-recursive`` (or an unambiguous
+    abbreviation of either) and a ``recurse`` directories action (``-d recurse``,
+    ``--directories=recurse``) reckon it recursive, option values are consumed
+    with their option (``-e-r`` supplies the pattern ``-r`` and is not
+    recursive), and ``--`` ends option parsing.
 
     Patterns and pattern files are not searched operands: with no ``-e``/``-f``
     the first positional is the pattern, with one every positional is a file to
@@ -695,20 +727,21 @@ def _grep_recursion_and_operands(args: list[str]) -> tuple[bool, list[str]]:
             end_of_options = True
         elif arg.startswith("--"):
             name, eq, attached = arg.partition("=")
-            if name in ("--recursive", "--dereference-recursive"):
+            opt = _resolve_grep_long(name)
+            if opt in ("--recursive", "--dereference-recursive"):
                 recursive = True
-            elif name == "--directories":
+            elif opt == "--directories":
                 value = attached if eq else None
                 if value is None and i + 1 < len(args):
                     i += 1
                     value = args[i]
                 if value == "recurse":
                     recursive = True
-            elif name in ("--regexp", "--file"):
+            elif opt in ("--regexp", "--file"):
                 pattern_given = True
                 if not eq and i + 1 < len(args):
                     i += 1
-            elif name in _GREP_LONG_VALUE_OPTIONS and not eq and i + 1 < len(args):
+            elif opt in _GREP_LONG_VALUE_OPTIONS and not eq and i + 1 < len(args):
                 i += 1
         elif arg.startswith("-") and arg != "-":
             if arg[1:2].isdigit():
@@ -723,7 +756,9 @@ def _grep_recursion_and_operands(args: list[str]) -> tuple[bool, list[str]]:
                         continue
                     if letter in _GREP_SHORT_VALUE_OPTIONS:
                         if letter == "d":
-                            value = arg[j + 1 :].lstrip("=") or None
+                            # ``-d=recurse`` is not ``recurse``: GNU grep takes
+                            # the rest of the word literally and rejects it.
+                            value = arg[j + 1 :] or None
                             if value is None and i + 1 < len(args):
                                 i += 1
                                 value = args[i]
