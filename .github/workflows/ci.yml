@@ -63,6 +63,10 @@ jobs:
           # Collect per-package error counts. mypy takes filesystem paths,
           # not dotted names: `mypy src.genesis.calibration` fails with
           # "can't read file", so pass the src/genesis/... directories.
+          # --follow-imports=silent keeps imported packages' types for the
+          # analysis but suppresses their diagnostics, so each package's
+          # file counts only errors under that package (measured on cc:
+          # 450 in-package vs 7,315 imported, same in-package set).
           # Each invocation's output is captured in mypy-results/ (and
           # echoed to the log via tee) for the upload step below.
           mkdir -p mypy-results
@@ -73,7 +77,7 @@ jobs:
           )
           for pkg in "${PACKAGES[@]}"; do
             echo "=== mypy: $pkg ==="
-            { mypy "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
+            { mypy --follow-imports=silent "$pkg" 2>&1 || true; echo ""; } | tee "mypy-results/$(basename "$pkg").txt"
           done
       - name: Publish mypy results
         # Upload mypy output as an artifact for review; the job exits 0
