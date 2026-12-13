@@ -1236,3 +1236,21 @@ async def test_capacity_codex_jsonl_line_is_skipped(monkeypatch):
     with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
         result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
     assert result == '{"verdict":"pass"}'
+
+
+@pytest.mark.asyncio
+async def test_capacity_codex_jsonl_line_after_message_invalidates_it(monkeypatch):
+    # The unreadable record may be the FINAL verdict: an earlier pass must not
+    # survive it, or verification would be accepted on a review nobody could read.
+    _patch_capacity_decoder(monkeypatch)
+    monkeypatch.setattr("genesis.util.codex_cli.shutil.which", lambda name: "/usr/bin/codex")
+    capacity_line = (
+        b'{"type":"item.completed","item":{"type":"agent_message",'
+        b'"text":"' + _CAPACITY_MARKER.encode() + b'"}}\n'
+    )
+    payload = _codex_jsonl_output('{"verdict":"pass"}') + capacity_line
+    proc = AsyncMock(returncode=0)
+    proc.communicate = AsyncMock(return_value=(payload, b""))
+    with patch("genesis.autonomy.executor.review.asyncio.create_subprocess_exec", return_value=proc):
+        result = await TaskReviewer(router=AsyncMock())._verify_via_codex("deliverable", "requirements")
+    assert result == ""

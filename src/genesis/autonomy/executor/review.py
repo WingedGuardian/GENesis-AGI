@@ -579,7 +579,14 @@ class TaskReviewer:
                 continue
             try:
                 obj = json.loads(line)
-            except (RecursionError, json.JSONDecodeError):
+            except RecursionError:
+                # A capacity error means the record may be the FINAL verdict
+                # (valid JSON, nested past the stack limit), just unreadable.
+                # Drop any earlier agent message so a stale pass cached before
+                # it cannot be accepted as the verdict.
+                output = ""
+                continue
+            except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict) and obj.get("type") == "item.completed":
                 item = obj.get("item")
