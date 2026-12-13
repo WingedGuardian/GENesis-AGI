@@ -165,11 +165,13 @@ cc_tmp_volume_apply() {
 
         # Perform read-only filesystem classification on the already-attached path
         # (issue #2681: report ext4 fixed-inode warning without detaching/recreating)
-        local vol="$(_cctmpvol_volume_name "$c")"
-        local pool="$(_cctmpvol_pool "$c")"
+        # vol/pool were declared local above; assign without `local` so a
+        # command-substitution failure is not masked by the `local` builtin.
+        vol="$(_cctmpvol_volume_name "$c")" || vol=""
+        pool="$(_cctmpvol_pool "$c")" || pool=""
         if [[ -n "$pool" ]]; then
             local driver
-            driver="$(incus storage show "$pool" 2>/dev/null | awk -F': *' '/^driver:/ {print $2; exit}')"
+            driver="$(incus storage show "$pool" 2>/dev/null | awk -F': *' '/^driver:/ {print $2; exit}')" || driver=""
             if [[ "$driver" == "lvm" ]]; then
                 local vol_fs
                 vol_fs="$(incus storage volume get "$pool" "$vol" block.filesystem 2>/dev/null)" || vol_fs=""
@@ -237,7 +239,11 @@ cc_tmp_volume_apply() {
     if ! incus storage volume show "$pool" "$vol" >/dev/null 2>&1; then
         local create_args=("size=${size}GiB")
         if [[ "$driver" == "lvm" ]]; then
-            create_args=(--property block.filesystem=xfs "${create_args[@]}")
+            # Positional key=value: `volume create` accepts only
+            # --target/--type/--description flags (no --property — that
+            # flag belongs to get/set/unset), so --property would be
+            # rejected outright and every LVM install would fail here.
+            create_args=(block.filesystem=xfs "${create_args[@]}")
         fi
         if ! incus storage volume create "$pool" "$vol" "${create_args[@]}" >/dev/null 2>&1; then
             _cctmpvol_result="volume-create-failed"

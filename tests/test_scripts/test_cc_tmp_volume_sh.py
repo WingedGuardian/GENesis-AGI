@@ -65,7 +65,19 @@ case "$1" in
     if [ "$2 $3" = "volume get" ]; then
       if [ "$6" = "block.filesystem" ]; then echo "${INCUS_VOLUME_FS:-}"; fi
       exit 0; fi
-    if [ "$2 $3" = "volume create" ]; then exit "${INCUS_CREATE_RC:-0}"; fi
+    if [ "$2 $3" = "volume create" ]; then
+      # Faithful to real `incus storage volume create --help`: the only flags
+      # are --target/--type/--description; configuration is positional
+      # key=value. Reject any other --flag (e.g. --property, which belongs to
+      # get/set/unset) the way cobra would, so a regression here fails tests
+      # instead of silently passing an accepting-anything stub.
+      for _a in "$@"; do
+        case "$_a" in
+          --target|--target=*|--type|--type=*|-t|--description|--description=*) ;;
+          --*) echo "unknown flag: $_a" >&2; exit 1 ;;
+        esac
+      done
+      exit "${INCUS_CREATE_RC:-0}"; fi
     exit 0 ;;
   exec)
     inner=""; seen=0
@@ -252,8 +264,36 @@ def test_volume_already_exists_skips_create_but_attaches(tmp_path):
 
 def test_lvm_pool_create_asks_for_xfs(tmp_path):
     env = _sandbox(tmp_path)  # driver defaults to lvm
-    assert _run(env).returncode == 0
-    assert "--property block.filesystem=xfs" in _log(tmp_path)
+    rc, res, _ = _result(env)
+    # "applied" (not volume-create-failed) proves the stub — which now rejects
+    # unknown create flags like real cobra — accepted the create call.
+    assert rc == 0 and res == "applied"
+    log = _log(tmp_path)
+    # Real `incus storage volume create` takes config as positional key=value
+    # (only --target/--type/--description are flags; there is no --property
+    # flag on create), so block.filesystem=xfs must arrive positionally.
+    assert "--property" not in log
+    assert "storage volume create default genesis-cc-tmp block.filesystem=xfs size=2GiB" in log
+
+
+def test_stub_incus_rejects_property_flag_on_volume_create(tmp_path):
+    # The stub must mirror `incus storage volume create --help` closely
+    # enough to catch a regression: --property is not a create flag.
+    env = _sandbox(tmp_path)
+    bad = subprocess.run(
+        ["incus", "storage", "volume", "create", "default", "v", "--property", "block.filesystem=xfs"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    good = subprocess.run(
+        ["incus", "storage", "volume", "create", "default", "v", "block.filesystem=xfs", "size=2GiB"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert good.returncode == 0
 
 
 def test_non_lvm_pool_create_is_unchanged(tmp_path):
