@@ -78,9 +78,71 @@ async def test_list_lessons_is_unbounded_and_skips_deprecated(db):
     assert every == ids | {"held"}
 
 
+async def test_list_promotion_candidates_matches_the_old_union(db):
+    """Same population as list_active(lessons=False, limit=None) + list_lessons.
+
+    The promoter read this union unbounded; the narrow replacement must not
+    drop or add a candidate (#4960 acceptance: preserve the population).
+    """
+    for i in range(3):
+        await procedural.create(db, id=f"earned-{i}", **_COMMON)
+    for i in range(2):
+        await procedural.create(db, id=f"lesson-cand-{i}", lesson=_LESSON, **_COMMON)
+    await procedural.create(db, id="retired-earned", **_COMMON)
+    await procedural.update(db, "retired-earned", deprecated=1)
+    await procedural.create(db, id="retired-lesson", lesson=_LESSON, **_COMMON)
+    await procedural.update(db, "retired-lesson", deprecated=1)
+    await procedural.create(db, id="held-earned", **_COMMON)
+    await procedural.quarantine(db, "held-earned")
+    await procedural.create(db, id="held-lesson", lesson=_LESSON, **_COMMON)
+    await procedural.quarantine(db, "held-lesson")
+
+    expected = {
+        row["id"]
+        for row in await procedural.list_active(db, lessons=False, limit=None)
+    } | {row["id"] for row in await procedural.list_lessons(db)}
+    got = {row["id"] for row in await procedural.list_promotion_candidates(db)}
+    assert got == expected == {
+        "earned-0", "earned-1", "earned-2", "lesson-cand-0", "lesson-cand-1",
+    }
+
+
+async def test_list_promotion_candidates_projects_only_promoter_columns(db):
+    """No embedding blob, no steps/principle: hauling those was the #4960 cost."""
+    await procedural.create(db, id="blobbed", principle_embedding=b"\x00" * 4096, **_COMMON)
+    (row,) = await procedural.list_promotion_candidates(db)
+    assert set(row) == {
+        "confidence", "id", "task_type", "activation_tier", "success_count",
+        "failure_count", "failure_modes", "promotion_history", "draft",
+        "invocation_count", "tool_trigger", "lesson",
+    }
+    assert "principle_embedding" not in row
+    assert "steps" not in row
+
+
+async def test_list_promotion_candidates_uses_the_covering_index(db):
+    """The read must stay index-only; a plan regression to SCAN re-opens #4960."""
+    sql = (
+        "SELECT confidence, id, task_type, activation_tier, success_count, "
+        "failure_count, failure_modes, promotion_history, draft, "
+        "invocation_count, tool_trigger, lesson FROM procedural_memory "
+        "WHERE deprecated = 0 AND quarantined = 0 ORDER BY confidence DESC"
+    )
+    cursor = await db.execute(f"EXPLAIN QUERY PLAN {sql}")
+    details = [row[3] for row in await cursor.fetchall()]
+    assert any(
+        "USING COVERING INDEX idx_procedural_promotion_candidates" in detail
+        for detail in details
+    ), details
+
+
 async def test_the_migration_adds_the_columns_to_an_older_table(db):
     from genesis.db.schema._migrations import _migrate_add_columns
 
+    # An older table predates the promotion-candidate index too: SQLite
+    # refuses to drop a column an index references, and that index (#4960)
+    # covers lesson, so drop it first to simulate the pre-lesson schema.
+    await db.execute("DROP INDEX IF EXISTS idx_procedural_promotion_candidates")
     await db.execute("ALTER TABLE procedural_memory DROP COLUMN trigger_spec")
     await db.execute("ALTER TABLE procedural_memory DROP COLUMN lesson")
     assert not {"trigger_spec", "lesson"} & await _columns(db)

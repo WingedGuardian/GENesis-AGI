@@ -295,6 +295,39 @@ async def test_promote_and_demote_quarantines_row_past_default_limit(db):
 
 
 @pytest.mark.asyncio
+async def test_promote_and_demote_quarantines_bad_lesson_only(db):
+    """Lessons ride the same candidate read (#4960): a low-confidence lesson
+    is quarantined, a healthy lesson is untouched, and a deprecated row is
+    not a candidate at all."""
+    lesson = {"authored_via": "mcp", "reviewed": False}
+    await _insert(
+        db, id="bad-lesson", task_type="t",
+        success_count=0, failure_count=3, confidence=0.1,
+        draft=0, activation_tier="DORMANT", lesson=json.dumps(lesson),
+    )
+    await _insert(
+        db, id="good-lesson", task_type="t",
+        success_count=0, failure_count=0, confidence=0.9,
+        draft=0, activation_tier="DORMANT", lesson=json.dumps(lesson),
+    )
+    await _insert(
+        db, id="retired-bad", task_type="t",
+        success_count=0, failure_count=5, confidence=0.1,
+        draft=0, activation_tier="DORMANT", deprecated=1,
+    )
+    result = await promote_and_demote(db)
+    assert result["quarantined"] == 1
+    cursor = await db.execute(
+        "SELECT id, quarantined, activation_tier FROM procedural_memory "
+        "WHERE id IN ('bad-lesson', 'good-lesson', 'retired-bad') ORDER BY id",
+    )
+    rows = {row[0]: (row[1], row[2]) for row in await cursor.fetchall()}
+    assert rows["bad-lesson"] == (1, "DORMANT")
+    assert rows["good-lesson"] == (0, "DORMANT")
+    assert rows["retired-bad"] == (0, "DORMANT")
+
+
+@pytest.mark.asyncio
 async def test_promote_and_demote_does_not_metric_demote_core(db):
     """A CORE procedure with confidence drift below the CORE threshold
     must NOT be demoted to ADVISORY — only `_check_demotion` can demote."""

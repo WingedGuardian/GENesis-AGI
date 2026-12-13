@@ -2814,6 +2814,12 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_procedural_task_type ON procedural_memory(task_type)",
     "CREATE INDEX IF NOT EXISTS idx_procedural_draft ON procedural_memory(draft)",
     "CREATE INDEX IF NOT EXISTS idx_procedural_activation_tier ON procedural_memory(activation_tier)",
+    # Covering partial index for the hourly promotion-candidate read (#4960):
+    # column order and predicate mirror procedural._PROMOTION_CANDIDATE_COLUMNS
+    # and list_promotion_candidates exactly, so the planner serves that read
+    # index-only in confidence order. Mirrored in migration
+    # 20261212191139_procedural_promotion_candidates_index.
+    "CREATE INDEX IF NOT EXISTS idx_procedural_promotion_candidates ON procedural_memory(confidence DESC, id, task_type, activation_tier, success_count, failure_count, failure_modes, promotion_history, draft, invocation_count, tool_trigger, lesson) WHERE deprecated = 0 AND quarantined = 0",
     "CREATE INDEX IF NOT EXISTS idx_observations_source ON observations(source)",
     "CREATE INDEX IF NOT EXISTS idx_observations_type ON observations(type)",
     "CREATE INDEX IF NOT EXISTS idx_observations_resolved ON observations(resolved)",

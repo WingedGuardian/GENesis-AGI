@@ -461,6 +461,7 @@ async def test_key_indexes_exist(db):
     indexes = {row[0] for row in await cursor.fetchall()}
     expected = {
         "idx_procedural_task_type",
+        "idx_procedural_promotion_candidates",
         "idx_observations_source",
         "idx_observations_priority",
         "idx_traces_outcome",
