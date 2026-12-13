@@ -19,6 +19,14 @@ below, so re-applying it replaced the current upstream skill with an outdated
 one. An install that customises its `codex` skill maintains that customisation
 locally.
 
+### Inline Safety Frontmatter Step
+
+The `disable-model-invocation: true` frontmatter entry is injected inline into
+`SKILL.md` files during patch application via `scripts/apply_gstack_patches.sh`.
+This is not a patch file — the `apply_safety_frontmatter` function inserts the
+directive at skill registration time. No `safety-frontmatter.patch` file exists
+in this directory.
+
 ## Baseline
 
 These patches were captured against gstack commit:

@@ -148,22 +148,6 @@ apply_safety_frontmatter() {
 apply_safety_frontmatter "$GSTACK_DIR/ship/SKILL.md" "ship"
 apply_safety_frontmatter "$GSTACK_DIR/land-and-deploy/SKILL.md" "land-and-deploy"
 
-# 3. Description trim patches (applied via sed)
-if [[ -f "$PATCHES_DIR/descriptions.sh" ]]; then
-    echo ""
-    echo "Applying description trims..."
-    if bash "$PATCHES_DIR/descriptions.sh" "$GSTACK_DIR"; then
-        log_ok "Description trims applied"
-        inc_applied
-    else
-        log_err "Description trims failed"
-        inc_failed
-    fi
-else
-    echo ""
-    log_warn "Patch $PATCHES_DIR/descriptions.sh is missing"
-fi
-
 # --- Record state ---
 
 echo "$CURRENT_HASH" > "$HASH_FILE"
