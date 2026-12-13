@@ -21,6 +21,18 @@
 
 set -euo pipefail
 
+# ── CPU feature probe ──────────────────────────────────────────────
+# Prebuilt release binaries (e.g. Node-related tools) may require x86-64-v3 (AVX2).
+# Probe before install so the operator sees a clear message rather than a
+# silent SIGILL.  SIGILL is never the error message.
+check_avx2() {
+    if ! grep -qw avx2 /proc/cpuinfo; then
+        echo "ERROR: needs AVX2 (x86-64-v3); this CPU lacks it" >&2
+        return 1
+    fi
+    return 0
+}
+
 # Clear re-exec guard from parent environment (prevents sudo -E leak)
 unset _GENESIS_REEXEC 2>/dev/null || true
 
@@ -1310,6 +1322,10 @@ if command -v node &>/dev/null; then
 fi
 
 if [ "$_host_node_ok" = "0" ]; then
+    # Probe CPU capability before fetching Node.js prebuilt binary
+    if ! check_avx2; then
+        echo "  WARNING: host CPU lacks AVX2 (x86-64-v3) — Node.js may fail with SIGILL" >&2
+    fi
     echo "  Installing Node.js ${NODE_MAJOR}.x on host (required by Claude Code)..."
     if command -v apt-get &>/dev/null; then
         if curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -; then

@@ -9,6 +9,17 @@
 
 set -euo pipefail
 
+# ── CPU feature probe ──────────────────────────────────────────────
+# Prebuilt release binaries (e.g. OfficeCLI) may require x86-64-v3 (AVX2).
+# Probe before install so the operator sees a clear message rather than a
+# silent SIGILL.  SIGILL is never the error message.
+check_avx2() {
+    if ! grep -qw avx2 /proc/cpuinfo; then
+        echo "ERROR: needs AVX2 (x86-64-v3); this CPU lacks it" >&2
+        return 1
+    fi
+    return 0
+}
 # A relative entrypoint puts CDPATH in play, and CDPATH is not merely noise here:
 # `cd` SEARCHES it, so this capture could both collect an extra echoed line and
 # resolve into a DIFFERENT checkout entirely. Clear CDPATH inside the
@@ -1009,6 +1020,11 @@ OCLI_SHA256_arm64="c50298e4698fcd1b15fe1a0f096405ad260b5c84d4440882582d0bba1e57b
 if [[ -z "$OCLI_ARCH" ]]; then
     echo "  OfficeCLI: unsupported arch $(uname -m) — skipping (deliverable-builder uses pandoc/CSV)"
 else
+    # Probe CPU capability before fetching prebuilt binary
+    if ! check_avx2; then
+        echo "  OfficeCLI: aborted — needs AVX2 (x86-64-v3); this CPU lacks it" >&2
+        exit 1
+    fi
     OCLI_BIN="$OCLI_DIR/officecli-linux-$OCLI_ARCH"
     _ocli_sha_var="OCLI_SHA256_$OCLI_ARCH"; OCLI_SHA256="${!_ocli_sha_var}"
     # Trust the on-disk binary ONLY if it matches the committed literal hash.
@@ -1044,6 +1060,10 @@ else
         fi
     fi
     if [[ -x "$OCLI_BIN" ]]; then
+        if ! "$OCLI_BIN" --version >/dev/null 2>&1; then
+            echo "  OfficeCLI: --version check failed — binary may be corrupted or incompatible" >&2
+            exit 1
+        fi
         echo "  OfficeCLI: installed at $OCLI_BIN ($OCLI_VERSION)"
     fi
 fi
