@@ -1640,11 +1640,54 @@ def test_at_ref_masks_a_step_script_echo_too(repo, tmp_path, capsys):
     assert "steps.sh" not in line and STEP_MARKER not in line
 
 
-def test_an_escaped_copy_of_a_step_line_is_not_masked_as_documented():
-    """The documented limit: the mask matches a verbatim line only."""
+def test_an_escaped_copy_of_a_step_line_is_masked():
+    """A JSON-escaped copy (``\\"x\\"``) of a step line must not reach ``observed``."""
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc; print(calc.f(\\"x\\"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert described == f"exit=1, stdout={json.dumps(hr.MASKED_STEP_LINE)}"
+    assert "import calc" not in described
+
+
+def test_a_json_encoded_copy_of_a_step_line_is_masked():
+    """``json.dumps`` of a record holding a step line holds its exact escaped form."""
     steps = '"$HOLDOUT_PYTHON" -c "import calc"'
     arm = hr.Arm(False, 1, json.dumps({"f": steps}) + "\n", False)
-    assert hr.MASKED_STEP_LINE not in hr.describe_failed_arm(arm, steps)
+    described = hr.describe_failed_arm(arm, steps)
+    assert described == f"exit=1, stdout={json.dumps(hr.MASKED_STEP_LINE)}"
+    assert "import calc" not in described
+
+
+def test_json_output_without_a_step_line_is_not_masked():
+    """Exact escaped matching, not quote-stripping: ordinary JSON stays visible.
+
+    The dequoted record below is what the reverted strip-quotes-and-backslashes
+    normalisation would have masked; it holds no whole step line verbatim or
+    in exact escaped form, so it is shown as ordinary JSON output is.
+    """
+    steps = '"$HOLDOUT_PYTHON" -c "import calc; print(calc.f())"'
+    for stdout in (
+        json.dumps({"result": "beta-two"}),
+        json.dumps({"cmd": "$HOLDOUT_PYTHON -c import calc; print(calc.f())"}),
+    ):
+        arm = hr.Arm(False, 1, stdout + "\n", False)
+        assert hr.describe_failed_arm(arm, steps) == f"exit=1, stdout={json.dumps(stdout)}"
+
+
+def test_a_step_line_wrapped_across_output_lines_is_masked():
+    """Neither wrapped line holds the whole step line; both are masked."""
+    steps = "import calc; print(calc.f())"
+    arm = hr.Arm(False, 1, "import calc;\nprint(calc.f())\n", False)
+    shown = f"{hr.MASKED_STEP_LINE}\n{hr.MASKED_STEP_LINE}"
+    assert hr.describe_failed_arm(arm, steps) == f"exit=1, stdout={json.dumps(shown)}"
+
+
+def test_an_escaped_step_line_wrapped_across_output_lines_is_masked():
+    steps = 'import calc; print(calc.f("x"))'
+    arm = hr.Arm(False, 1, 'import calc;\nprint(calc.f(\\"x\\"))\n', False)
+    described = hr.describe_failed_arm(arm, steps)
+    assert "import calc" not in described and "calc.f" not in described
+    assert described.count(hr.MASKED_STEP_LINE) == 2
 
 
 def _locked_worktrees(root) -> int:

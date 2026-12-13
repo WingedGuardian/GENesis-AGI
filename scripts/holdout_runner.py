@@ -513,11 +513,53 @@ def _kill_marked(marker: str) -> None:
             return
 
 
-def _strip_special_chars(s: str) -> str:
-    """Normalise a string by removing backslashes, quotes and collapsing whitespace."""
-    s = s.replace("\\", "")
-    s = s.replace('"', "").replace("'", "")
-    return " ".join(s.split())
+def _escaped_variants(piece: str) -> set[str]:
+    """Exact escaped spellings of one step line: its JSON/repr inner forms.
+
+    Matching these (and undoing escapes on the output side) masks a copy that
+    really is the step line escaped, without stripping quotes or backslashes
+    from both sides. JSON output that does not contain a whole step line
+    verbatim or in one of these exact escaped forms stays visible.
+    """
+    variants = {
+        piece,
+        json.dumps(piece, ensure_ascii=False)[1:-1],
+        json.dumps(piece)[1:-1],
+        piece.replace("\\", "\\\\").replace('"', '\\"'),
+        piece.replace("\\", "\\\\").replace("'", "\\'"),
+        repr(piece)[1:-1],
+    }
+    collapsed = {" ".join(v.split()) for v in variants}
+    return {v for v in collapsed if len(v) >= STEP_LINE_MIN}
+
+
+def _unescape_output(s: str) -> str:
+    """Undo ``\\"``, ``\\'``, ``\\\\`` and ``\\uXXXX`` escapes, keeping the chars.
+
+    A quote that was in the step line stays a quote after unescaping, so a
+    dequoted JSON record does not turn into a step-line match the way
+    stripping all quotes and backslashes from both sides would.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            nxt = s[i + 1]
+            if nxt == "u" and i + 6 <= len(s):
+                try:
+                    out.append(chr(int(s[i + 2 : i + 6], 16)))
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+                    continue
+                i += 6
+                continue
+            out.append(" " if nxt in "ntr" else nxt)
+            i += 2
+            continue
+        out.append(s[i])
+        i += 1
+    return " ".join("".join(out).split())
 
 
 def _mask_steps(text: str, steps: str | None) -> str:
@@ -527,23 +569,54 @@ def _mask_steps(text: str, steps: str | None) -> str:
     under test can read it and print it; this line is then shown to validators
     where the fence does not scan. An output line is masked when it holds a
     whole step line of ``STEP_LINE_MIN`` characters or more, whitespace
-    collapsed. The mask matches verbatim whole-line echoes of the script;
-    escaped (JSON, repr), encoded, wrapped or partial copies pass through
-    unmasked and the script stays readable.
+    collapsed, whether the copy is verbatim, an exact escaped (JSON/repr)
+    copy, or wrapped across output lines (every line carrying the wrapped
+    copy is masked). Encoded copies, partial fragments (steps print their
+    own labels and values, so those stay visible), and the read of the
+    script itself are not closed by this mask.
     """
     pieces = [" ".join(ln.split()) for ln in (steps or "").splitlines()]
     pieces = [p for p in pieces if len(p) >= STEP_LINE_MIN]
     if not pieces:
         return text
-    lines = []
-    for line in text.split("\n"):
-        flat = " ".join(line.split())
-        if len(flat) < STEP_LINE_MIN:
-            lines.append(line)
+    variants: set[str] = set()
+    for piece in pieces:
+        variants |= _escaped_variants(piece)
+    lines = text.split("\n")
+    flats = [" ".join(ln.split()) for ln in lines]
+    unescaped = [_unescape_output(flat) for flat in flats]
+    masked: list[bool] = []
+    for idx, flat in enumerate(flats):
+        if len(flat) < STEP_LINE_MIN and len(unescaped[idx]) < STEP_LINE_MIN:
+            masked.append(False)
             continue
-        echoed = any(p in flat for p in pieces)
-        lines.append(MASKED_STEP_LINE if echoed else line)
-    return "\n".join(lines)
+        masked.append(any(v in flat for v in variants) or any(p in unescaped[idx] for p in pieces))
+    # A copy wrapped across lines holds no whole step line on any one line:
+    # search the lines rejoined (with a space, and with nothing between them
+    # for a break inside a word) and mask every line the match overlaps.
+    for hay_flats, needles in ((flats, variants), (unescaped, pieces)):
+        if all(masked):
+            break
+        for sep in (" ", ""):
+            segments: list[tuple[int, int, int]] = []
+            pos = 0
+            for idx, flat in enumerate(hay_flats):
+                segments.append((pos, pos + len(flat), idx))
+                pos += len(flat) + len(sep)
+            haystack = sep.join(hay_flats)
+            for needle in needles:
+                start = haystack.find(needle)
+                while start != -1:
+                    end = start + len(needle)
+                    for seg_start, seg_end, idx in segments:
+                        if seg_start < end and start < seg_end:
+                            masked[idx] = True
+                    if all(masked):
+                        break
+                    start = haystack.find(needle, end)
+                if all(masked):
+                    break
+    return "\n".join(MASKED_STEP_LINE if m else ln for ln, m in zip(lines, masked, strict=True))
 
 
 def describe_failed_arm(arm: Arm, steps: str | None = None) -> str:
