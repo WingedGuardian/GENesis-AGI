@@ -1,6 +1,6 @@
 """Calibration status MCP tool — the WS-2 unified calibration table, per cell.
 
-Read-only surface over ``calibration_cells`` + ``calibration_cell_history``
+Read surface over ``calibration_cells`` + ``calibration_cell_history``
 (the mechanically-graded ledger record — distinct from ``ego_calibration_status``,
 which reads the ego's snapshot ECE). Cold-start honesty is enforced at the
 rendering layer: ``thin``/``unknown`` cells NEVER show a bare percentage — they
@@ -165,9 +165,12 @@ async def _impl_calibration_status(domain: str = "", include_history: bool = Fal
         "underconfident_domains": underconfident,
         "earnback": await _earnback_evidence(db),
         "note": (
-            "Read-only. thin/unknown cells carry escalation phrasing by design "
-            "— never treat them as a usable percentage. Rankings use the "
-            "stated lane's shrunk estimates on ok cells only."
+            "Cells are read-only; thin/unknown cells carry escalation phrasing "
+            "by design — never treat them as a usable percentage. Rankings use "
+            "the stated lane's shrunk estimates on ok cells only. One disclosed "
+            "write: when the ledger is mature and the stated share is below "
+            "20%, this read upserts the stated-share standing advisory "
+            "observation (idempotent per cohort)."
         ),
     }
     if include_history:
@@ -200,6 +203,15 @@ async def _raise_stated_share_observation(
     evidence and must raise afresh; the identical cohort re-read days later
     keeps the same fingerprint and stays idempotent.
 
+    ``origin_class="first_party"`` is stated explicitly: the derivation
+    prefers the calling session's env origin over the source allowlist, so a
+    read from an external-origin session would otherwise downgrade (and, via
+    upsert, overwrite) this fixed ledger-derived advisory's origin and drop
+    it from the trusted-only reflection feed. ``refresh_created_at=True``
+    re-stamps an unresolved advisory on each re-read while the breach holds,
+    so age-guarded ego readers (48h at deep depth) keep surfacing a standing
+    falsifier nobody has acknowledged; a resolved row keeps its stamp.
+
     Advisory only: a failed write is logged and must never break the read.
     """
     cohort_suffix = cohort_fingerprint[:16]
@@ -220,6 +232,8 @@ async def _raise_stated_share_observation(
             priority="medium",
             created_at=canonical_iso(now.isoformat()),
             category="calibration_status",
+            origin_class="first_party",
+            refresh_created_at=True,
         )
     except Exception:  # noqa: BLE001 — advisory write, never breaks the status read
         logger.debug("stated-share observation write failed", exc_info=True)

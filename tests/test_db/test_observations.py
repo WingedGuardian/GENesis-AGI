@@ -74,6 +74,31 @@ async def test_upsert_stamps_origin_from_source(db, monkeypatch):
     assert (await observations.get_by_id(db, "ou_null"))["origin_class"] is None
 
 
+async def test_upsert_refresh_created_at_only_while_unresolved(db):
+    """refresh_created_at re-stamps an unresolved row on conflict; the default
+    preserves the stamp, and a resolved row keeps its stamp either way."""
+    t0 = "2026-01-01T00:00:00+00:00"
+    t1 = "2026-01-05T00:00:00+00:00"
+    t2 = "2026-01-09T00:00:00+00:00"
+    await observations.upsert(db, id="ou_refresh", **{**_COMMON, "created_at": t0})
+    # Default: conflict updates content but preserves created_at.
+    await observations.upsert(db, id="ou_refresh", **{**_COMMON, "created_at": t1})
+    assert (await observations.get_by_id(db, "ou_refresh"))["created_at"] == t0
+    # Opt-in refresh re-stamps while unresolved.
+    await observations.upsert(
+        db, id="ou_refresh", refresh_created_at=True, **{**_COMMON, "created_at": t1}
+    )
+    assert (await observations.get_by_id(db, "ou_refresh"))["created_at"] == t1
+    # Resolved rows keep their stamp and stay resolved.
+    await observations.resolve(db, "ou_refresh", resolved_at=t1, resolution_notes="")
+    await observations.upsert(
+        db, id="ou_refresh", refresh_created_at=True, **{**_COMMON, "created_at": t2}
+    )
+    row = await observations.get_by_id(db, "ou_refresh")
+    assert row["created_at"] == t1
+    assert row["resolved"] == 1
+
+
 async def test_query_no_filters(db):
     await observations.create(db, id="o2", **_COMMON)
     rows = await observations.query(db)

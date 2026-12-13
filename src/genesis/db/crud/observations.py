@@ -588,15 +588,30 @@ async def upsert(
     speculative: int = 0,
     expires_at: str | None = None,
     origin_class: str | None = None,
+    refresh_created_at: bool = False,
 ) -> str:
-    """Idempotent write: insert or update on conflict."""
+    """Idempotent write: insert or update on conflict.
+
+    ``refresh_created_at`` re-stamps ``created_at`` on conflict ONLY while the
+    existing row is unresolved: a standing advisory re-read while its condition
+    still holds stays inside age-guarded readers' windows, and a resolved row
+    keeps its original stamp (and stays resolved — ``resolved`` is never in the
+    UPDATE set either way). Default False preserves the original stamp.
+    """
     origin_class = _resolve_origin(origin_class, source)
+    created_at_clause = (
+        "created_at = CASE WHEN observations.resolved = 0"
+        " THEN excluded.created_at ELSE observations.created_at END,"
+        if refresh_created_at
+        else ""
+    )
     await db.execute(
-        """INSERT INTO observations
+        f"""INSERT INTO observations
            (id, person_id, source, type, category, content, priority,
             speculative, created_at, expires_at, origin_class)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
+             {created_at_clause}
              person_id = excluded.person_id,
              source = excluded.source, type = excluded.type, category = excluded.category,
              content = excluded.content, priority = excluded.priority,

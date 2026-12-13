@@ -289,6 +289,11 @@ async def test_stated_share_observation_requires_four_weeks_of_data(db):
     (row,) = await _stated_share_observations(db, 1, 0)
     assert row["resolved"] == 0
     assert row["type"] == "standing_falsifier"
+    # Stated explicitly at the write: a read from an external-origin session
+    # must not downgrade this fixed ledger-derived advisory's origin.
+    assert row["origin_class"] == "first_party"
+    # The populated response discloses the one advisory write it can perform.
+    assert "standing advisory" in result["note"]
     # the cohort fingerprint surfaces in both the result and the advisory id
     assert result["stated_cohort_fingerprint"]
     assert row["id"].endswith(result["stated_cohort_fingerprint"][:16])
@@ -308,6 +313,37 @@ async def test_stated_share_observation_is_idempotent_and_stays_resolved(db):
     await db.commit()
     await _run(db)
     (row,) = await _stated_share_observations(db, 1, 0)
+    assert row["resolved"] == 1
+
+
+@pytest.mark.asyncio
+async def test_stated_share_advisory_created_at_refreshes_while_unresolved(db):
+    """A still-true, unacknowledged advisory must outlive the 48h ego age guard.
+
+    Re-reads refresh ``created_at`` while the row is unresolved; once resolved,
+    the stamp is left alone (the row stays resolved and ages out normally).
+    """
+    await cc_crud.replace_cells(db, [_cell()], now=NOW)
+    await _seed_prediction(db, "p-old", days_ago=29)
+    await _seed_prediction(db, "p1")
+    await _run(db)
+    (row,) = await _stated_share_observations(db, 1, 0)
+
+    stale = _ago(3)  # three days ago: outside the deep-depth 48h age guard
+    await db.execute("UPDATE observations SET created_at = ? WHERE id = ?", (stale, row["id"]))
+    await db.commit()
+    await _run(db)
+    (row,) = await _stated_share_observations(db, 1, 0)
+    assert row["created_at"] > stale  # refreshed by the re-read
+    assert row["resolved"] == 0
+
+    await db.execute("UPDATE observations SET resolved = 1 WHERE id = ?", (row["id"],))
+    await db.commit()
+    await db.execute("UPDATE observations SET created_at = ? WHERE id = ?", (stale, row["id"]))
+    await db.commit()
+    await _run(db)
+    (row,) = await _stated_share_observations(db, 1, 0)
+    assert row["created_at"] == stale  # resolved rows are not refreshed
     assert row["resolved"] == 1
 
 
