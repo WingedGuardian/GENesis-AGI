@@ -89,6 +89,112 @@ def _run_bootstrap_block(tmp_path: Path, unit_text: str | None, *, runs: int = 1
     return result, recorded, unit, summary
 
 
+def _install_qdrant_migration_block() -> str:
+    """The shipped install.sh migration block, verbatim, anchors included."""
+    text = INSTALL.read_text()
+    start = text.index("    # shellcheck source=lib/qdrant_unit.sh\n")
+    end = text.index('else\n    echo "    - Qdrant binary not found', start)
+    block = text[start:end]
+    assert "genesis_qdrant_unit_migrate" in block
+    assert "setup_warn" in block
+    return block
+
+
+def _run_install_block(
+    tmp_path: Path,
+    unit_text: str | None,
+    *,
+    lib_text: str | None = None,
+    dir_mode: int | None = None,
+):
+    """Run the shipped install.sh migration block against an owned unit dir.
+
+    The shared lib is sourced through SCRIPT_DIR exactly as install.sh does;
+    `lib_text` swaps in a stub (for the partial-migration case, which a real
+    filesystem cannot produce deterministically), `dir_mode` makes the unit
+    dir unwritable. setup_warn and systemctl are recording stubs. Returns
+    (CompletedProcess, recorded systemctl calls, recorded setup warnings,
+    unit path).
+    """
+    units = tmp_path / "units"
+    units.mkdir()
+    unit = units / "qdrant.service"
+    if unit_text is not None:
+        unit.write_text(unit_text)
+    scripts = tmp_path / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    lib = scripts / "lib" / "qdrant_unit.sh"
+    if lib_text is None:
+        lib.symlink_to(LIB)
+    else:
+        lib.write_text(lib_text)
+    calls = tmp_path / "systemctl.calls"
+    warnings = tmp_path / "warnings"
+    script = (
+        "set -euo pipefail\n"
+        f"SYSTEMD_USER_DIR={str(units)!r}\n"
+        f"SCRIPT_DIR={str(scripts)!r}\n"
+        f"systemctl() {{ printf '%s\\n' \"$*\" >> {str(calls)!r}; }}\n"
+        f"setup_warn() {{ printf '%s\\n' \"$1\" >> {str(warnings)!r}; }}\n"
+        + _install_qdrant_migration_block()
+    )
+    if dir_mode is not None:
+        units.chmod(dir_mode)
+    try:
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    finally:
+        if dir_mode is not None:
+            units.chmod(0o700)
+    recorded = calls.read_text().splitlines() if calls.exists() else []
+    warned = warnings.read_text().splitlines() if warnings.exists() else []
+    return result, recorded, warned, unit
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory write permission")
+def test_install_records_rc2_failure_as_a_setup_warning(tmp_path):
+    """A readable unit in an unwritable dir fails the rewrite (rc=2, nothing
+    migrated). Strict-mode validation must see that through setup_warn."""
+    original = UNIT_TEMPLATE.format(memory="4G", oom="-500")
+    result, calls, warned, unit = _run_install_block(tmp_path, original, dir_mode=0o500)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert warned == ["qdrant.service legacy-default migration failed (see above)"]
+    assert calls == []
+    assert "already exists" not in result.stdout
+    assert unit.read_text() == original
+
+
+def test_install_records_a_partial_migration_failure_even_when_migrated(tmp_path):
+    """The regression: one directive written, the next failed -> rc=2 with
+    GENESIS_QDRANT_MIGRATED=1. The restart still runs (something WAS
+    rewritten), and the failure is still recorded as a setup warning."""
+    fake_lib = (
+        "GENESIS_QDRANT_MIGRATED=0\n"
+        "genesis_qdrant_unit_migrate() {\n"
+        "    GENESIS_QDRANT_MIGRATED=1\n"
+        '    echo "    ~ qdrant.service MemoryMax 4G -> 25% (portable)"\n'
+        '    echo "    WARNING: could not migrate qdrant.service '
+        'OOMScoreAdjust -500 -> 100; left unchanged"\n'
+        "    return 2\n"
+        "}\n"
+    )
+    result, calls, warned, _unit = _run_install_block(
+        tmp_path, UNIT_TEMPLATE.format(memory="4G", oom="-500"), lib_text=fake_lib
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert warned == ["qdrant.service legacy-default migration failed (see above)"]
+    assert calls == ["--user daemon-reload", "--user try-restart qdrant.service"]
+
+
+def test_install_records_no_setup_warning_when_the_unit_needs_no_migration(tmp_path):
+    result, calls, warned, _unit = _run_install_block(
+        tmp_path, UNIT_TEMPLATE.format(memory="25%", oom="100")
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert warned == []
+    assert calls == []
+    assert "already exists" in result.stdout
+
+
 @pytest.mark.parametrize("memory", list(MEMORY_CASES))
 @pytest.mark.parametrize("oom", list(OOM_CASES))
 def test_bootstrap_migrates_only_the_exact_legacy_defaults(tmp_path, memory, oom):

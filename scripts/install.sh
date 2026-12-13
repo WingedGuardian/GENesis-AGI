@@ -1401,10 +1401,15 @@ elif [ -f "$SYSTEMD_USER_DIR/qdrant.service" ]; then
         # new value take effect.
         systemctl --user daemon-reload 2>/dev/null || true
         systemctl --user try-restart qdrant.service 2>/dev/null || true
-    elif [ "$_qd_rc" = "2" ]; then
-        echo "    WARNING: qdrant.service legacy-default migration failed (see above); continuing"
-    else
+    elif [ "$_qd_rc" != "2" ]; then
         echo "    . qdrant.service already exists"
+    fi
+    # rc=2 means a rewrite failed, and that can happen with a PARTIAL migration
+    # too (one directive written, the next failed) — so it is recorded
+    # independently of GENESIS_QDRANT_MIGRATED. Strict-mode validation in CI
+    # must fail on a failed migration, not only on one that changed nothing.
+    if [ "$_qd_rc" = "2" ]; then
+        setup_warn "qdrant.service legacy-default migration failed (see above)"
     fi
 else
     echo "    - Qdrant binary not found — skipping service"
