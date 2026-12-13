@@ -52,7 +52,20 @@ def _resolve_session_id_from_trailer(trailer_text: str) -> str | None:
 def _db_connect_ro(db_path: Path):
     """Open a read-only SQLite connection to the Genesis database.
 
-    Returns the connection or None on any failure."""
+    Returns the connection or None on any failure. A fenced (quarantined)
+    database is never opened: the fail-closed degrade is None, which every
+    caller already treats as "no heartbeat readable"."""
+    # Admission fence (lazy, fail-closed — this script stays stdlib-only at
+    # import time): a fenced database cannot be read.
+    _hooks = str(Path(__file__).resolve().parent / "hooks")
+    if _hooks not in sys.path:
+        sys.path.insert(0, _hooks)
+    try:
+        from db_admission_check import database_is_fenced
+    except Exception:
+        database_is_fenced = None  # type: ignore[assignment]
+    if database_is_fenced is None or database_is_fenced(db_path):
+        return None
     try:
         import sqlite3
         from urllib.request import pathname2url

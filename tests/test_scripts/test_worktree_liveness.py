@@ -418,6 +418,26 @@ def test_origin_main_range_avoids_merge(bare_worktree: Path, tmp_path: Path, mon
     assert exit_code in (0, 1)
 
 
+# ---------------------------------------------------------------------------
+# Test: fenced (quarantined) Genesis DB is never opened
+# ---------------------------------------------------------------------------
+
+def test_db_connect_ro_refuses_fenced_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fenced (quarantined) Genesis DB is never opened (fail-closed)."""
+    import importlib.util
+    import types
+
+    spec = importlib.util.spec_from_file_location("worktree_liveness_under_test", _SCRIPT)
+    wl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wl)
+
+    fake = types.ModuleType("db_admission_check")
+    fake.database_is_fenced = lambda path: True
+    monkeypatch.setitem(sys.modules, "db_admission_check", fake)
+
+    assert wl._db_connect_ro(Path("/nonexistent/genesis.db")) is None
+
+
 # Clean-up after tests that modify the DB
 def teardown_module(module):
     """Clean up any DB artifacts created by the tests."""
