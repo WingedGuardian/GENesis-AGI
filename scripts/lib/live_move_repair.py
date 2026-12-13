@@ -1160,6 +1160,21 @@ class Repair:
         self._page("mixed", "critical", verdict, reason, raw, body=body)
         return 0 if self.boot else 3
 
+    def _attempts_at_same_state(self, non_lock_names: list[str], raw: bytes) -> int:
+        """Count how many non-lock -live-move-repair folders have a REPAIR.json
+        whose state hash matches ``raw``, so that only attempts at the same
+        update state are counted and lock-retirement artifacts at other states
+        are not conflated as failed attempts."""
+        state_sha = hashlib.sha256(raw).hexdigest()
+        attempts = 0
+        for n in non_lock_names:
+            repair_json_path = os.path.join(self.backups, n, "REPAIR.json")
+            report = self._report(repair_json_path)
+            if report is not None and isinstance(report, dict):
+                if report.get("state_sha") == state_sha:
+                    attempts += 1
+        return attempts
+
     def _repeats(self, raw: bytes, judged: str) -> bool:
         """F4: the newest repair of these state bytes ended unresolved and the
         checkout is as it left it, so a new heal would end the same way, with
@@ -1189,12 +1204,10 @@ class Repair:
                 if len(reports) == 8:
                     break
         if not reports:
-            # No readable REPAIR.json found. Check if there are repair folders
-            # (with -live-move-repair suffix) that were created but have no
-            # REPAIR.json (e.g., due to ENOSPC during initial write). Count them
-            # as attempts only if there are no other reports to compare against,
-            # to avoid counting lock-retirement folders or other report-less
-            # directories that legitimately leave no report.
+            # No readable REPAIR.json found. Count repair folders (with
+            # -live-move-repair suffix) that lack REPAIR.json as attempts,
+            # but only those at the same update state so that lock-retirement
+            # folders from successful repairs are not conflated.
             repair_names = [n for n in os.listdir(self.backups) if n.endswith(SUFFIX)]
             if repair_names:
                 # Exclude lock-only backups (folders with git/ subdir from
@@ -1210,10 +1223,10 @@ class Repair:
                     # All remaining folders are lock-only from _retire_locks;
                     # do not count them as failed repair attempts.
                     return False
-                # All non-lock repair folders lack REPAIR.json. This could be due
-                # to initial write failures. Count them as attempts to prevent
-                # folder-per-start loops, working alongside any existing reports.
-                attempts = min(len(non_lock_names), 2)
+                # Count only attempts at the same update state, so that
+                # -live-move-repair folders from successful repairs at
+                # different states are not conflated as failed attempts.
+                attempts = self._attempts_at_same_state(non_lock_names, raw)
                 if attempts >= 2:
                     self._say(
                         "two failed repair attempts detected (no reports); refusing healing"
@@ -1229,6 +1242,38 @@ class Repair:
                     return True
                 # attempts < 2: allow one retry, then refuse
                 return False
+            return False
+        else:
+            # There are readable REPAIR.json reports. The -live-move-repair
+            # folders are considered alongside existing reports: only count
+            # folders at the same update state as the newest report, so that
+            # lock-retirement artifacts from prior successful repairs do not
+            # block healing on installs with older reports.
+            repair_names = [n for n in os.listdir(self.backups) if n.endswith(SUFFIX)]
+            if repair_names:
+                non_lock_names = []
+                for n in repair_names:
+                    backup_path = os.path.join(self.backups, n)
+                    git_dir = os.path.join(backup_path, "git")
+                    if os.path.isdir(git_dir):
+                        continue
+                    non_lock_names.append(n)
+                if non_lock_names:
+                    attempts = self._attempts_at_same_state(non_lock_names, raw)
+                    if attempts >= 2:
+                        self._say(
+                            "two failed repair attempts detected (no reports); refusing healing"
+                        )
+                        key = f"live_move_repair:two_failed_attempts:{os.path.basename(self.state_path)}"
+                        _queue(
+                            "critical",
+                            _TITLES["unresolved"],
+                            "two failed repair attempts detected (no reports); refusing healing",
+                            key,
+                            os.path.join(self.backups, non_lock_names[0]),
+                        )
+                        return True
+            # Existing reports take precedence; allow healing.
             return False
         name, report = reports[0]
         state_sha = hashlib.sha256(raw).hexdigest()
