@@ -35,6 +35,14 @@ def _git(cwd, *args):
     )
 
 
+
+@pytest.fixture(autouse=True)
+def _no_session_markers(monkeypatch):
+    """The hook reads its own environment, which pytest inherits from the session
+    running it: a Genesis session would otherwise change these verdicts."""
+    for var in ("GENESIS_CC_SESSION", "GENESIS_SESSION_SUPERVISED", "GENESIS_BUILDER_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
 @pytest.fixture
 def box(tmp_path):
     """A main checkout, a linked worktree on feat/x, and an empty session."""
@@ -103,6 +111,7 @@ def _run(
     dispatched=False,
     transcript="default",
     extra_env=None,
+    session_id="s1",
 ):
     env = {
         **os.environ,
@@ -118,7 +127,7 @@ def _run(
         "tool_name": "Bash",
         "tool_input": {"command": cmd},
         "cwd": str(cwd if cwd is not None else box.wt),
-        "session_id": "s1",
+        "session_id": session_id,
     }
     if transcript == "default":
         payload["transcript_path"] = str(box.transcript)
@@ -388,6 +397,31 @@ class TestOverride:
         done = _run(box, f"{CREATE} {SIGIL}", dispatched=True)
         assert done.returncode == 2 and "dispatched" in done.stderr
         assert _rows(box) == []
+
+    def test_a_detached_builder_cannot_use_it(self, box):
+        """A builder carries GENESIS_BUILDER_KEY and no GENESIS_CC_SESSION (so it can
+        push), and nobody attends it: no owner was there to say yes."""
+        done = _run(box, f"{CREATE} {SIGIL}", extra_env={"GENESIS_BUILDER_KEY": "b1"})
+        assert done.returncode == 2 and "detached builder" in done.stderr
+        assert _rows(box) == []
+
+    def test_an_owner_attended_conversation_can_use_it(self, box):
+        """A channel chat the owner is in (owner ruling 8aaa436e): same rule as merge."""
+        done = _run(
+            box,
+            f"{CREATE} {SIGIL}",
+            dispatched=True,
+            extra_env={"GENESIS_SESSION_SUPERVISED": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+        assert [r["session"] for r in _rows(box)] == ["attended"]
+
+    def test_the_row_carries_the_payload_session_id(self, box, monkeypatch):
+        for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            monkeypatch.delenv(var, raising=False)
+        sid = "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"
+        assert _run(box, f"{CREATE} {SIGIL}", session_id=sid).returncode == 0
+        assert [r["session_id"] for r in _rows(box)] == [sid]
 
     def test_a_dispatched_session_with_a_review_passes(self, box):
         _agent(box)
@@ -1617,6 +1651,26 @@ class TestSpecCheck:
     def test_the_marker_is_refused_in_a_dispatched_session(self, box):
         _agent(box, prompt=NAMED, text=CONTRA)
         assert _srun(box, f"{CREATE} {DEPART}", dispatched=True).returncode == 2
+
+    def test_the_marker_is_refused_for_a_detached_builder(self, box):
+        _agent(box, prompt=NAMED, text=CONTRA)
+        done = _srun(box, f"{CREATE} {DEPART}", extra_env={"GENESIS_BUILDER_KEY": "b1"})
+        assert done.returncode == 2 and "detached builder" in done.stderr
+
+    def test_the_marker_is_allowed_in_an_owner_attended_conversation(self, box, monkeypatch):
+        for var in ("GENESIS_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            monkeypatch.delenv(var, raising=False)
+        sid = "5f1c2e3a-0b4d-4c5e-9f60-7a8b9c0d1e2f"
+        _agent(box, prompt=NAMED, text=CONTRA)
+        done = _srun(
+            box,
+            f"{CREATE} {DEPART}",
+            dispatched=True,
+            extra_env={"GENESIS_SESSION_SUPERVISED": "1"},
+            session_id=sid,
+        )
+        assert done.returncode == 0, done.stderr
+        assert [(r["session"], r["session_id"]) for r in _rows(box)] == [("attended", sid)]
 
     def test_the_marker_without_a_departure_logs_nothing(self, box):
         _agent(box, prompt=NAMED, text="Spec check: CLEAN x-design.md")
