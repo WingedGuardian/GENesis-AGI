@@ -46,7 +46,6 @@ from genesis.channels.telegram.transport.update_dedupe import TelegramUpdateDedu
 if TYPE_CHECKING:
     from genesis.cc.conversation import ConversationLoop
     from genesis.channels.tts_config import TTSConfigLoader
-    from genesis.providers.tts import TTSProvider
 
 log = logging.getLogger(__name__)
 

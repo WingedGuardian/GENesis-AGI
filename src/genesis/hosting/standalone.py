@@ -946,7 +946,7 @@ class StandaloneAdapter:
                 ordered = preferred + remaining
                 if ordered:
                     tts_ordered_providers = ordered
-                    log.info(
+                    logger.info(
                         "TTS provider (config=%s): %s",
                         configured_name or "first-available",
                         ordered[0].name,
