@@ -8355,12 +8355,12 @@ def _codex_clean_signal_at_head(
             and any(r < cand[2] for r in asked)
         ]
         if not candidates:
+            note["ready_at"] = ready_at
+            # Short on purpose: the report caps a line at _GATE_TEXT_MAX_CHARS by
+            # cutting its middle, so the time goes on its own line (ready_at).
             note["reason"] = (
-                "this PR's base changed, so Codex's clean word counts only when it "
-                "answers a '@codex review' requested at or after "
-                f"{ready_at.strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                f"({int(_CODEX_BASE_CHANGE_COOLDOWN.total_seconds() // 60)} minutes after "
-                "the newest base change, past the slowest Codex review measured)"
+                "the base changed; only an answer to a later '@codex review' counts "
+                "(time below)"
             )
             return None
     reviews = _codex_reviews(pr_num, repo=repo)
@@ -9981,6 +9981,13 @@ def _check_codex_reviewed_head_core(
                 "can: '# substitute-review' with the owner's approval, "
                 "'# stale-review-override', or a Codex review that posts a review object "
                 "at the head (only a review WITH findings does)."
+            )
+        if refused.get("ready_at"):
+            # Its own short line: the report caps each line at _GATE_TEXT_MAX_CHARS
+            # by cutting the middle, which is where the time sits in the reason.
+            clean_note += (
+                "\nEarliest '@codex review' that can count: "
+                f"{refused['ready_at'].strftime('%Y-%m-%d %H:%M:%S UTC')}"
             )
     if not reviewed:
         return (

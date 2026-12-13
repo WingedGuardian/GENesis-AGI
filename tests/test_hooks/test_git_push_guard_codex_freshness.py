@@ -3321,11 +3321,20 @@ class TestCleanSignalAtHead:
         assert block is True
         assert "2026-12-12 22:42:02 UTC" in msg
         assert "cannot clear this block" not in msg
+        # The time survives the report's per-line cap on a short line of its own.
+        rendered = _mod._sanitize_gate_text(msg).split("\n")
+        assert any(
+            "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in line
+            for line in rendered
+        )
+        reason_line = next(line for line in rendered if "the base changed" in line)
+        assert "omitted" not in reason_line and "(time below)" in reason_line
+        assert len(reason_line) <= _mod._GATE_TEXT_MAX_CHARS
 
     def _assert_base_change_refusal(self):
         block, msg, _ = _mod._check_codex_reviewed_head("1")
         assert block is True
-        assert "this PR's base changed" in msg
+        assert "the base changed; only an answer to a later" in msg
         assert "cannot clear this block" not in msg
 
     def test_a_clean_comment_before_the_request_does_not_count(self, monkeypatch):
