@@ -150,7 +150,11 @@ def build_triage_pipeline(
         # user request and never exercise low-depth decisions. DB-only
         # (``triage_replay`` is in the writer's skip-embed set) and stamped
         # with the analyzed conversation's origin, like the other
-        # retrospective writes about this session.
+        # retrospective writes about this session. The persisted texts are
+        # the summary's already capped/elided texts (``build_summary``), not
+        # the raw full response, and ``triage_replay`` rows expire after
+        # 30 days (``observations._TTL_PREFIX``) — comfortably past the
+        # calibration replay's 7-day window.
         await observation_writer.write(
             db,
             source="retrospective",

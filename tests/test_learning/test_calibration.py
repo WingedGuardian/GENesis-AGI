@@ -469,7 +469,7 @@ class TestTriageCalibrationMeasurement:
         assert kwargs["decision"] == "accept"
 
     @pytest.mark.asyncio
-    async def test_rejects_high_flip_rate_without_labels(
+    async def test_rejects_high_flip_rate(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
@@ -496,9 +496,12 @@ class TestTriageCalibrationMeasurement:
         assert kwargs["decision"] == "reject"
 
     @pytest.mark.asyncio
-    async def test_rejects_labelled_score_below_best_minus_band(
+    async def test_accepts_capped_change_when_no_measurements_available(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """No replay rows yet (new install / replay writer off / every replay
+        classification failed): the capped change is accepted and logged
+        instead of rejecting every candidate."""
         cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
         cal_path.write_text(OLD_CALIBRATION)
         router = _make_router(VALID_LLM_OUTPUT)
@@ -509,77 +512,39 @@ class TestTriageCalibrationMeasurement:
         cal = TriageCalibrator(
             router=router, db=db, calibration_path=cal_path, event_bus=event_bus
         )
-        cal._save_state({"best_score": 1.0})
 
-        async def _flip(_old: str, _new: str) -> float:
-            return 0.0
-
-        async def _cases() -> list[tuple[str, int]]:
-            return [("some input", 2)]
-
-        async def _score(_text: str, _cases_arg: list[tuple[str, int]]) -> float:
-            return 0.2
+        async def _flip(_old: str, _new: str) -> float | None:
+            return None
 
         monkeypatch.setattr(cal, "_replay_flip_rate", _flip)
-        monkeypatch.setattr(cal, "_query_labelled_cases", _cases)
-        monkeypatch.setattr(cal, "_score_labelled_cases", _score)
-        result = await cal.run_daily_calibration()
-
-        assert result is None
-        assert cal_path.read_text() == OLD_CALIBRATION
-        kwargs = event_bus.emit.call_args.kwargs
-        assert kwargs["event_type"] == "calibration.rejected"
-        assert kwargs["labelled_score"] == 0.2
-        assert kwargs["best_score"] == 1.0
-
-    @pytest.mark.asyncio
-    async def test_accept_updates_best_score(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
-        cal_path.write_text(OLD_CALIBRATION)
-        router = _make_router(VALID_LLM_OUTPUT)
-        db = _make_db_with_observations([
-            {"content": "triage depth=2", "created_at": "2026-03-09T00:00:00"},
-        ])
-        cal = TriageCalibrator(router=router, db=db, calibration_path=cal_path)
-        cal._save_state({"best_score": 0.5})
-
-        async def _flip(_old: str, _new: str) -> float:
-            return 0.0
-
-        async def _cases() -> list[tuple[str, int]]:
-            return [("some input", 2)]
-
-        async def _score(_text: str, _cases_arg: list[tuple[str, int]]) -> float:
-            return 0.9
-
-        monkeypatch.setattr(cal, "_replay_flip_rate", _flip)
-        monkeypatch.setattr(cal, "_query_labelled_cases", _cases)
-        monkeypatch.setattr(cal, "_score_labelled_cases", _score)
         result = await cal.run_daily_calibration()
 
         assert result is not None
-        assert cal._best_score() == 0.9
+        assert cal_path.read_text() != OLD_CALIBRATION
+        kwargs = event_bus.emit.call_args.kwargs
+        assert kwargs["event_type"] == "calibration.completed"
+        assert kwargs["decision"] == "accept"
+        assert kwargs["flip_rate"] is None
+        assert "no replay measurements" in kwargs["reason"]
+        state = cal._load_state()
+        assert state["last_decision"] == "accept"
+        assert "no replay measurements" in state["last_reason"]
 
-    @pytest.mark.asyncio
-    async def test_labelled_cases_require_input_and_expected_depth(self) -> None:
-        import json
+    def test_decide_without_measurements_accepts_capped_change(self) -> None:
+        cal = TriageCalibrator(
+            router=MagicMock(), db=MagicMock(), calibration_path=Path("/tmp/x.md")
+        )
 
-        cursor = AsyncMock()
-        cursor.fetchall = AsyncMock(return_value=[
-            (json.dumps({"triage_input": "x", "expected_depth": 3}),),
-            ("not json",),
-            (json.dumps({"triage_input": "y"}),),
-            (json.dumps({"triage_input": "z", "corrected_depth": 1}),),
-        ])
-        db = AsyncMock()
-        db.execute = AsyncMock(return_value=cursor)
-        cal = TriageCalibrator(router=MagicMock(), db=db, calibration_path=Path("/tmp/x.md"))
-
-        cases = await cal._query_labelled_cases()
-
-        assert cases == [("x", 3), ("z", 1)]
+        assert cal._decide(flip_rate=None, first_write=False) == (
+            True,
+            "no replay measurements available; accepting capped change",
+        )
+        assert cal._decide(flip_rate=0.1, first_write=False)[0] is True
+        assert cal._decide(flip_rate=0.9, first_write=False)[0] is False
+        assert cal._decide(flip_rate=None, first_write=True) == (
+            True,
+            "first calibration write",
+        )
 
     def test_parses_examples_back_out_of_rendered_file(self) -> None:
         cal = TriageCalibrator(
@@ -706,49 +671,8 @@ class TestCalibrationRoundTrip:
         assert parsed == examples
 
 
-class TestCalibrationBootstrapAndFailures:
-    """Labelled-baseline bootstrap, parse-failure exclusion, replay pagination."""
-
-    @pytest.mark.asyncio
-    async def test_first_labelled_run_scores_current_before_replacing(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        cal_path = tmp_path / "TRIAGE_CALIBRATION.md"
-        cal_path.write_text(OLD_CALIBRATION)
-        router = _make_router(VALID_LLM_OUTPUT)
-        db = _make_db_with_observations([
-            {"content": "triage depth=2", "created_at": "2026-03-09T00:00:00"},
-        ])
-        event_bus = AsyncMock()
-        cal = TriageCalibrator(
-            router=router, db=db, calibration_path=cal_path, event_bus=event_bus,
-        )
-        scored_texts: list[str] = []
-
-        async def _flip(_old: str, _new: str) -> float:
-            return 0.0
-
-        async def _cases() -> list[tuple[str, int]]:
-            return [("some input", 2)]
-
-        async def _score(text: str, _cases_arg: list[tuple[str, int]]) -> float:
-            scored_texts.append(text)
-            # The CURRENT calibration is perfect; the candidate scores 0.
-            return 1.0 if text == OLD_CALIBRATION else 0.0
-
-        monkeypatch.setattr(cal, "_replay_flip_rate", _flip)
-        monkeypatch.setattr(cal, "_query_labelled_cases", _cases)
-        monkeypatch.setattr(cal, "_score_labelled_cases", _score)
-
-        result = await cal.run_daily_calibration()
-
-        assert result is None
-        assert cal_path.read_text() == OLD_CALIBRATION
-        assert OLD_CALIBRATION in scored_texts
-        kwargs = event_bus.emit.call_args.kwargs
-        assert kwargs["event_type"] == "calibration.rejected"
-        assert kwargs["best_score"] == 1.0
-        assert cal._best_score() == 1.0
+class TestCalibrationFailures:
+    """Parse-failure exclusion from replay."""
 
     @pytest.mark.asyncio
     async def test_parse_failures_excluded_from_replay(self) -> None:
@@ -767,54 +691,6 @@ class TestCalibrationBootstrapAndFailures:
         # Both calibrations "answer" QUICK_NOTE via the parse fallback: that
         # is no comparable measurement, not a stable 0.0 flip rate.
         assert await cal._replay_flip_rate("OLD-MARK", "NEW-MARK") is None
-
-    @pytest.mark.asyncio
-    async def test_parse_failures_excluded_from_labelled_scoring(self) -> None:
-        responses = iter([
-            '{"depth": 2, "rationale": "ok"}',
-            "not json",
-        ])
-
-        async def _route_call(_site: str, _messages: list[dict]):
-            return FakeRoutingResult(content=next(responses))
-
-        router = MagicMock()
-        router.route_call = _route_call
-        cal = TriageCalibrator(router=router, db=MagicMock(), calibration_path=Path("/tmp/x.md"))
-
-        # The parse failure must not be scored (it would wrongly count the
-        # depth-1 fallback as correct); only the valid case is scored.
-        assert await cal._score_labelled_cases("X", [("a", 2), ("b", 1)]) == 1.0
-
-    @pytest.mark.asyncio
-    async def test_all_parse_failures_score_none_not_perfect(self) -> None:
-        async def _route_call(_site: str, _messages: list[dict]):
-            return FakeRoutingResult(content="not json")
-
-        router = MagicMock()
-        router.route_call = _route_call
-        cal = TriageCalibrator(router=router, db=MagicMock(), calibration_path=Path("/tmp/x.md"))
-
-        assert await cal._score_labelled_cases("X", [("a", 1), ("b", 1)]) is None
-
-    @pytest.mark.asyncio
-    async def test_labelled_limit_applies_after_filtering(self) -> None:
-        import json
-
-        def _cursor(rows: list[tuple[str]]):
-            cursor = AsyncMock()
-            cursor.fetchall = AsyncMock(return_value=rows)
-            return cursor
-
-        unlabelled = [(json.dumps({"cycle_id": "c1"}),)] * 50
-        valid = [(json.dumps({"triage_input": "corrected", "expected_depth": 2}),)]
-        db = AsyncMock()
-        db.execute = AsyncMock(side_effect=[_cursor(unlabelled), _cursor(valid)])
-        cal = TriageCalibrator(router=MagicMock(), db=db, calibration_path=Path("/tmp/x.md"))
-
-        # A full first page of unlabelled metadata rows must not crowd the
-        # valid correction out of the labelled budget.
-        assert await cal._query_labelled_cases() == [("corrected", 2)]
 
     @pytest.mark.asyncio
     async def test_replay_uses_original_interaction_not_rationale(self) -> None:
