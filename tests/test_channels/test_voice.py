@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from genesis.channels.base import ChannelMessageSkippedError
 from genesis.channels.voice.adapter import VoiceChannelAdapter
 from genesis.channels.voice.handler import VoiceConversationHandler
 from genesis.channels.voice.sessions import VoiceSessionManager
@@ -350,6 +351,35 @@ class TestVoiceChannelAdapter:
         assert len(payloads) == 1
         message = payloads[0][1]["message"]
         assert message == "Cost 3.15 dollars, latency less than 5s, pick a or b"
+
+    @pytest.mark.asyncio
+    async def test_send_message_nothing_speakable_raises_skipped(self):
+        """Fenced-code-only text shapes to empty: the adapter must raise the
+        distinct skipped signal (not return "" as a delivery id, which the
+        pipeline recorded as DELIVERED) and must make no HA call."""
+        adapter = VoiceChannelAdapter(
+            ha_url="http://ha.local:8123",
+            ha_token="test-token",
+            media_player_entity="media_player.test",
+        )
+        posted = []
+
+        async def mock_post_fn(url, **kwargs):
+            posted.append(url)
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        with patch("genesis.channels.voice.adapter.httpx.AsyncClient") as mock_client:
+            mock_client.return_value.__aenter__ = AsyncMock(
+                return_value=MagicMock(post=AsyncMock(side_effect=mock_post_fn)),
+            )
+            mock_client.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            with pytest.raises(ChannelMessageSkippedError, match="Nothing speakable"):
+                await adapter.send_message("ch-1", "```python\ncode\n```")
+
+        assert posted == []
 
     @pytest.mark.asyncio
     async def test_send_message_chime_failure_still_speaks(self):

@@ -244,6 +244,62 @@ _DOLLAR_AMOUNT_RE = re.compile(
     r"(?:[kKmMbBtT](?![A-Za-z])|[ \t]*(?:thousand|million|billion|trillion)\b)?)",
     re.IGNORECASE,
 )
+# Comparison compounds, with an optional sign glued to them ("-<=5"). The
+# sign is spoken with the operator so the rendered text ("minus less than
+# or equal to 5") cannot be read as a markdown list item ("- ...") and
+# lose the sign on a second sanitize pass (the adapter sanitizes again).
+# Arrows ("->", "=>") keep their plain "to" rendering below: a sign before
+# one is part of an arrow variant ("-->"), not a unary sign.
+_COMPARISON_OPERATORS = {
+    "<=": "less than or equal to",
+    ">=": "greater than or equal to",
+}
+_COMPARISON_OPERATOR_RE = re.compile(r"([-+*]+)?(<=|>=)")
+# Currency-prefixed amounts must be recognized before the bare-dollar
+# expansion, or "R$100" (Brazilian reals) is announced as "R100 dollars".
+# Known prefixes get their currency word; an unknown prefix is named as a
+# sign ("Z dollar sign 100") rather than misassigned to dollars.
+_CURRENCY_AMOUNT_WORDS = {
+    "US": "US dollars",
+    "CA": "Canadian dollars",
+    "A": "Australian dollars",
+    "AU": "Australian dollars",
+    "NZ": "New Zealand dollars",
+    "HK": "Hong Kong dollars",
+    "S": "Singapore dollars",
+    "SG": "Singapore dollars",
+    "MX": "Mexican pesos",
+}
+_CURRENCY_PREFIX_RE = re.compile(
+    # Optional attached +/- sign ("-R$5"): spoken with the amount, or the
+    # sign would sit before a space and read as a list marker next pass.
+    r"(?<![A-Za-z])([-+]+)?([A-Za-z]+)\$[ \t]*"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?"
+    r"(?:[kKmMbBtT](?![A-Za-z])|[ \t]*(?:thousand|million|billion|trillion)\b)?)",
+    re.IGNORECASE,
+)
+
+
+def _currency_prefix_replacement(m: re.Match[str]) -> str:
+    sign, prefix, amount = m.group(1) or "", m.group(2), m.group(3)
+    sign_words = " ".join(_SIGN_WORDS[c] for c in sign)
+    prefix_text = f"{sign_words} " if sign_words else ""
+    key = prefix.upper()
+    if key == "R":
+        word = "reais"
+        core = re.match(r"\d+(?:,\d{3})*(?:\.\d+)?", amount)
+        if core is not None and core.end() == len(amount):
+            try:
+                if float(core.group().replace(",", "")) == 1.0:
+                    word = "real"
+            except ValueError:
+                pass
+        return f" {prefix_text}{amount} {word} "
+    word = _CURRENCY_AMOUNT_WORDS.get(key)
+    if word is not None:
+        return f" {prefix_text}{amount} {word} "
+    return f" {prefix_text}{prefix} dollar sign {amount} "
+
 
 # Truncation marker appended (within budget) when speech is cut, so ending
 # mid-text is announced instead of silent. The bare-ellipsis fallback covers
@@ -255,9 +311,18 @@ _ELLIPSIS_SUFFIX = " ..."
 def _render_symbols_for_speech(text: str) -> str:
     """Replace meaning-bearing symbols with their spoken words."""
     # Compound operators first, so their halves are not read separately.
-    text = text.replace("<=", " less than or equal to ")
-    text = text.replace(">=", " greater than or equal to ")
+    # A sign glued to a comparison ("-<=5") is spoken with it (see
+    # _COMPARISON_OPERATOR_RE); arrows keep the plain "to" rendering.
+    def _comparison_replacement(m: re.Match[str]) -> str:
+        parts = [_SIGN_WORDS[c] for c in m.group(1) or ""]
+        parts.append(_COMPARISON_OPERATORS[m.group(2)])
+        return " " + " ".join(parts) + " "
+
+    text = _COMPARISON_OPERATOR_RE.sub(_comparison_replacement, text)
     text = text.replace("->", " to ").replace("=>", " to ")
+    # Currency-prefixed amounts ("R$100", "US$ 5") before bare dollars, so
+    # a prefix is never stranded in front of a misassigned "dollars".
+    text = _CURRENCY_PREFIX_RE.sub(_currency_prefix_replacement, text)
     # "$3.15" reads as an amount, not "dollars 3.15". The trailing space
     # keeps adjacent amounts ("$5$6") from fusing into "dollars6"; the
     # caller's whitespace collapse and space-before-punctuation pass
@@ -302,23 +367,24 @@ def sanitize_for_speech(text: str, settings: SanitizationSettings | None = None)
     if settings is None:
         settings = SanitizationSettings()
 
-    if not settings.strip_markdown:
-        # Still truncate (marked) even if markdown stripping is off
-        return _truncate_for_speech(text, settings.max_chars)
-
-    # Remove code blocks entirely (not useful as speech)
-    result = _MD_CODE_BLOCK.sub("", text)
-    # Strip markdown formatting
-    result = _MD_BOLD.sub(r"\1", result)
-    result = _MD_ITALIC.sub(r"\1", result)
-    result = _MD_INLINE_CODE.sub(r"\1", result)
-    result = _MD_LINK.sub(r"\1", result)
-    result = _MD_HEADING.sub("", result)
-    result = _MD_BLOCKQUOTE.sub("", result)
-    result = _MD_HR.sub("", result)
-    result = _MD_LIST_MARKER.sub("", result)
-    result = _MD_NUMBERED_LIST.sub("", result)
-    # Render symbols as spoken words ("$" -> "dollars", "<" -> "less than")
+    result = text
+    if settings.strip_markdown:
+        # Remove code blocks entirely (not useful as speech)
+        result = _MD_CODE_BLOCK.sub("", result)
+        # Strip markdown formatting
+        result = _MD_BOLD.sub(r"\1", result)
+        result = _MD_ITALIC.sub(r"\1", result)
+        result = _MD_INLINE_CODE.sub(r"\1", result)
+        result = _MD_LINK.sub(r"\1", result)
+        result = _MD_HEADING.sub("", result)
+        result = _MD_BLOCKQUOTE.sub("", result)
+        result = _MD_HR.sub("", result)
+        result = _MD_LIST_MARKER.sub("", result)
+        result = _MD_NUMBERED_LIST.sub("", result)
+    # Symbol rendering and spacing cleanup run regardless of strip_markdown:
+    # that setting only preserves markdown, it must not send "$3.15", "<5s"
+    # or "a|b" to synthesis unspoken (issue #4055). Reached through
+    # VoiceDeliveryHelper with a strip_markdown=False config.
     result = _render_symbols_for_speech(result)
     # Collapse whitespace (symbol padding can leave runs of spaces)
     result = re.sub(r"[ \t]{2,}", " ", result)

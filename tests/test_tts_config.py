@@ -197,6 +197,45 @@ class TestSanitizeForSpeech:
         # A real markdown list item is still stripped.
         assert sanitize_for_speech("- [1, 2]") == "open bracket 1, 2 close bracket"
 
+    def test_signed_compound_operator_survives_double_sanitization(self):
+        # "-<=5": the compound rendering must speak the attached sign with
+        # the operator, or the first pass ("- less than or equal to 5")
+        # reads as a markdown list item on the adapter's second pass and
+        # the sign is deleted.
+        once = sanitize_for_speech("-<=5")
+        assert once == "minus less than or equal to 5"
+        assert sanitize_for_speech(once) == once
+        assert sanitize_for_speech("+>=5") == "plus greater than or equal to 5"
+        # Arrow handling and ordinary list stripping are unchanged.
+        assert sanitize_for_speech("a->b") == "a to b"
+        assert sanitize_for_speech("- item") == "item"
+
+    def test_currency_prefixed_amounts_are_not_announced_as_dollars(self):
+        # A prefix before "$" names the currency: R$ is Brazilian reals,
+        # never "R100 dollars" / "R dollars 100".
+        assert sanitize_for_speech("Price R$100") == "Price 100 reais"
+        assert sanitize_for_speech("R$ 100") == "100 reais"
+        assert sanitize_for_speech("R$1") == "1 real"
+        assert sanitize_for_speech("It cost R$3.15 total.") == "It cost 3.15 reais total."
+        assert sanitize_for_speech("US$5") == "5 US dollars"
+        assert sanitize_for_speech("CA$21.50") == "21.50 Canadian dollars"
+        # An unsupported prefix is named as a sign, not misassigned.
+        assert sanitize_for_speech("Z$100") == "Z dollar sign 100"
+        # Bare amounts keep the existing dollars rendering.
+        assert sanitize_for_speech("$3.15") == "3.15 dollars"
+
+    def test_symbols_rendered_when_strip_markdown_disabled(self):
+        # strip_markdown=False preserves markdown only; symbols are still
+        # rendered as spoken words (VoiceDeliveryHelper reaches synthesis
+        # with this setting).
+        settings = SanitizationSettings(strip_markdown=False, max_chars=5000)
+        assert sanitize_for_speech("$3.15 <5s a|b", settings) == (
+            "3.15 dollars less than 5s a or b"
+        )
+        assert sanitize_for_speech("**bold** $5", settings) == "**bold** 5 dollars"
+        once = sanitize_for_speech("$3.15 <5s a|b", settings)
+        assert sanitize_for_speech(once, settings) == once
+
     def test_less_than_survives_with_meaning(self):
         assert sanitize_for_speech("<5s") == "less than 5s"
         assert sanitize_for_speech("latency <5s") == "latency less than 5s"
