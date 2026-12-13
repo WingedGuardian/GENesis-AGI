@@ -797,12 +797,18 @@ def _run_detect_secrets(parsed: _ParsedDiff) -> tuple[bool, list[Finding]]:
             # fail-closed BLOCK. Binding the value with `=` makes argparse take
             # it literally even when it starts with a dash; scan semantics are
             # identical for every other input.
+            # Pin PYTHONHASHSEED to make detect-secrets verdicts deterministic;
+            # without this, the same text can pass or block at random depending on
+            # the child process's Python hash seed (issue #4327).
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = "0"
             proc = subprocess.run(
                 [ds_bin, "scan", f"--string={text}"],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                env=env,
             )
         except Exception as exc:  # noqa: BLE001 — REQUIRED fail-closed floor: ANY scan failure BLOCKs
             # Fail CLOSED: the REQUIRED secret-scan floor could not run on this
