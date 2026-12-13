@@ -33,6 +33,7 @@ import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 
+import yaml
 from fastmcp import Context
 
 from genesis.browser import chromium, engine, packages, profile_backup
@@ -1590,24 +1591,15 @@ _INTERACTIVE_TAGS = frozenset({"button", "a"})
 
 def _is_interactive_element(element: dict) -> bool:
     """Check whether a parsed aria-snapshot element is interactive."""
-    role = element.get("role", "")
-    tag = element.get("name", "").split()[0] if element.get("name") else ""
-    # Check by role
-    if role.lower() in _INTERACTIVE_ROLES:
+    if (element.get("role") or "").lower() in _INTERACTIVE_ROLES:
         return True
-    # Check by tag name in the name field (e.g. "button Submit" where name starts with "button")
-    # or by checking if the element has no role but is a known tag
-    # Actually, let's check the element's original structure more carefully
-    # The element dict may have different keys depending on Playwright version.
-    # A simpler approach: check if role is set and interactive, or if name starts with a known tag.
-    name = element.get("name", "")
+    # Some snapshot shapes carry the tag/role as the first word of the name
+    # (e.g. "button Submit") rather than in a role field.
+    name = element.get("name") or ""
     if name:
         first_word = name.split()[0].lower().rstrip(".:,") if name.split() else ""
         if first_word in _INTERACTIVE_ROLES or first_word in _INTERACTIVE_TAGS:
             return True
-    # Check if role is a known interactive role
-    if role and role.lower() in _INTERACTIVE_ROLES:
-        return True
     return False
 
 
@@ -1641,11 +1633,18 @@ def _add_refs_to_snapshot(snapshot_yaml: str, url_hash: str = "") -> tuple[str, 
     # Combine the provided URL hash with the element count for the token
     token = {"url_hash": url_hash or str(interactive_count), "element_count": interactive_count}
 
-    # Convert back to YAML
+    if not interactive_count:
+        # Nothing to annotate: return the snapshot verbatim rather than a
+        # YAML round-trip, which would reformat it (quoting, trailing \n).
+        return snapshot_yaml, token
+
+    # Convert back to YAML, preserving the original trailing-newline shape
     modified_yaml = yaml.dump(elements, default_flow_style=False, sort_keys=False)
-    # yaml.dump may add a trailing newline; ensure consistency
-    if modified_yaml and not modified_yaml.endswith("\n"):
-        modified_yaml += "\n"
+    if snapshot_yaml.endswith("\n"):
+        if not modified_yaml.endswith("\n"):
+            modified_yaml += "\n"
+    else:
+        modified_yaml = modified_yaml.rstrip("\n")
 
     return modified_yaml, token
 
@@ -1655,11 +1654,11 @@ def _parse_ref_selector(selector: str) -> int | None:
 
     Returns the element index N if selector is '[eN]', or None if not a ref.
     """
-    if not selector.startswith("[e]"):
+    if not selector.startswith("[e"):
         return None
     try:
         # Extract the number between [e and ]
-        n_str = selector[3:].split("]")[0]
+        n_str = selector[2:].split("]")[0]
         n = int(n_str)
         if n < 1:
             return None
@@ -1701,7 +1700,7 @@ async def _snapshot_page(page) -> str:
         logger.warning("Snapshot timed out (15s) — page accessibility tree stuck")
         return _SNAPSHOT_PLACEHOLDERS[0] + " after 15s)"
     except Exception as e:
-        return f"{_SNAPSHOT_PLACEHOLDERS[1]}: {e})"
+        return f"{_SNAPSHOT_PLACEHOLDERS[1]}: {e}"
 
     # Compute URL hash for staleness checking
     url_hash = hash(page.url) % (2**31) if hasattr(page, "url") else ""
@@ -5865,42 +5864,39 @@ async def browser_click(selector: str, ctx: Context | None = None) -> dict:
 
     Examples: '#submit-btn', 'text=Sign In', '[data-testid="login"]'
 
+    Or use a snapshot ref: '[eN]' clicks the Nth interactive element from the
+    last browser_snapshot; a ref stale after navigation returns
+    "stale ref, re-snapshot".
+
     For form controls (radios, checkboxes): prefer specific selectors like
-    'input[name="sponsorship"][value="no"]' over ambiguous 'text=No'.
-    If a text= selector matches multiple elements, the click fails with
-    an ambiguity error listing the matches.
+    'input[name="sponsorship"][value="no"]' over ambiguous 'text=No'. If a
+    text= selector matches multiple elements, the click fails with an
+    ambiguity error listing them.
 
-    The target is scrolled into view and hit-tested before the click. If
-    another element covers it (cookie banner, modal, sticky header), the
-    click fails with "Click blocked: an element covers '<selector>'", naming
-    the covering element's markup: dismiss that element and click again.
+    The target is scrolled into view and hit-tested. If another element
+    covers it (banner, modal, sticky header), the click fails with "Click
+    blocked: an element covers '<selector>'", naming that element: dismiss
+    it and click again. On Camoufox, a styled checkbox/radio whose <input>
+    is hidden is clicked through its <label>.
 
-    On the default Camoufox browser, a styled checkbox or radio whose <input>
-    is hidden or covered by its own decoration is clicked through its <label>.
-
-    Keyboard fallback (Camoufox only): if the click fails for another reason
-    before any click was sent, the tool tries keyboard activation (focus + Space/Enter). A
-    click Playwright may have sent is not repeated by a fallback; the keyboard
-    and script fallbacks are not hit-tested, so verify what they did.
-    For manual keyboard navigation, use browser_press_key with Tab/Space.
+    Keyboard fallback (Camoufox only): if the click fails before any click
+    was sent, the tool tries keyboard activation (focus + Space/Enter). A
+    click Playwright may have sent is not repeated; fallbacks are not
+    hit-tested, so verify what they did. For manual keyboard navigation,
+    use browser_press_key with Tab/Space.
 
     New tab or popup (target=_blank, window.open): the tools switch to it;
-    url and snapshot are its own, "new_page" names it, and the original stays
-    open. If it closes itself, the tools go back. It must open within 10 s
-    (a declared target) or 1 s, or it is not followed. Several: the first
+    url and snapshot are its own, "new_page" names it, and the original
+    stays open (go back if it closes itself). It must open within 10 s (a
+    declared target) or 1 s, or it is not followed. Several: the first
     still open is followed, "new_page.also_opened" lists the rest. A
-    "warning" holds an error raised after the click had opened its tab.
+    "warning" holds an error raised after the click opened its tab.
 
-    Ref indexed element refs: prepend [eN] to click the Nth interactive element
-    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
-    Refs are scoped to the snapshot that issued them; after navigation a stale
-    ref returns "stale ref, re-snapshot" error.
-
-    Returns the updated page snapshot after clicking. "clicked" means the
-    click was sent; confirm the page changed. An error that says the click
-    may already have taken effect is not a failed click: call browser_snapshot
-    and check before clicking again. A timeout also resets the page: do not
-    click again until the effect is confirmed where it persists.
+    Returns the updated snapshot after clicking. "clicked" means the click
+    was sent; confirm the page changed. An error saying the click may
+    already have taken effect is not a failed click: call browser_snapshot
+    and check before clicking again. A timeout also resets the page: do
+    not click again until the effect is confirmed where it persists.
 
     Relayed session: a purchase waits for the owner's Telegram tap (10 min a call).
     """
@@ -5968,10 +5964,9 @@ async def browser_fill(selector: str, value: str, ctx: Context | None = None) ->
     A value containing a payment card number is refused; card entry is handed
     to the user.
 
-    Ref indexed element refs: prepend [eN] to fill the Nth interactive element
-    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
-    Refs are scoped to the snapshot that issued them; after navigation a stale
-    ref returns "stale ref, re-snapshot" error.
+    Or use a snapshot ref: '[eN]' fills the Nth interactive element from
+    the last browser_snapshot; a ref stale after navigation returns
+    "stale ref, re-snapshot".
     """
     # Handle indexed element refs [eN]
     n = _parse_ref_selector(selector)
@@ -6130,10 +6125,9 @@ async def browser_press_key(key: str, count: int = 1, ctx: Context | None = None
     Examples: browser_press_key('Tab', 3), browser_press_key('Space'),
               browser_press_key('ArrowDown'), browser_press_key('Shift+Tab')
 
-    Ref indexed element refs: prepend [eN] to press the Nth interactive element
-    from the last browser_snapshot (e.g. [e1], [e2]). Selectors work as before.
-    Refs are scoped to the snapshot that issued them; after navigation a stale
-    ref returns "stale ref, re-snapshot" error.
+    Or use a snapshot ref: '[eN]' as the key presses on the Nth interactive
+    element from the last browser_snapshot; a stale ref returns
+    "stale ref, re-snapshot".
 
     In a relayed session, a press that would submit a purchase asks the owner's
     tap, as browser_click does; after the approval only the presses not yet
