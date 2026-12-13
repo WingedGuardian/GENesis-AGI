@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Fail when Genesis's litellm surface reaches the proxy server, or when a CI
+advisory exemption stops being accounted for.
+
+WHY. ``pyproject.toml`` pins litellm, and the dependency audit in
+``.github/workflows/ci.yml`` carries triaged ``--ignore-vuln`` IDs whose
+unreachability argument is that Genesis never imports litellm's proxy server:
+the exempted advisories include proxy-route path traversal, an OIDC file read,
+guardrails code execution, an MCP OAuth2 auth bypass, and an SSTI-to-OS-command
+issue whose sink is ``litellm/proxy/prompts/prompt_endpoints.py``. That
+argument used to be a hand-written comment and a grep somebody ran once, so
+nothing failed if it stopped being true -- and every exemption would silently
+become wrong at once. This is the premise as a check.
+
+WHAT IT CHECKS.
+
+1. Every ``.py`` under ``src/`` and ``scripts/``: each litellm import and each
+   attribute chain rooted at the name ``litellm`` must be on the allowlist
+   below. It is an ALLOWLIST, not a denylist: a module nobody thought to
+   forbid fails because it is not on the list, not because it matched a
+   forbidden spelling.
+2. The ``--ignore-vuln`` IDs in ``ci.yml`` must be exactly the keys of
+   ``CI_EXEMPTIONS``. Adding, removing or re-triaging an exemption without
+   updating the registry here fails. ``LITELLM_PROXY_EXEMPTIONS`` names the IDs
+   whose unreachability argument is the invariant above; each must be
+   registered and still present in ``ci.yml``, so the exemption list and this
+   check cannot drift apart.
+
+BOUNDS, STATED RATHER THAN IMPLIED.
+
+* Static AST only. ``importlib.import_module("litellm.proxy")``,
+  ``__import__``, ``exec``, ``getattr(litellm, "proxy")``, and attribute access
+  through an alias not named ``litellm`` are invisible to this check.
+* Only ``.py`` files under ``src/`` and ``scripts/``. ``tests/``,
+  ``plugins/``, ``az_plugins/``, ``config/`` and non-Python files are not
+  scanned.
+* It checks the import surface, not litellm's internal reachability: an
+  allowed symbol could still import proxy code inside litellm. The advisory
+  argument is about what GENESIS imports and runs.
+
+Exit: 0 clean / 1 violation / 2 refused to measure (missing tree, unreadable
+or unparseable file, unreadable ci.yml).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import re
+import sys
+from pathlib import Path
+
+TAG = "LITELLM-PROXY-FREE"
+
+OK, VIOLATION, REFUSED = 0, 1, 2
+
+#: The complete litellm import surface Genesis may use. Any other litellm
+#: module fails, so the next proxy/MCP/JWT/UI spelling does not need to be
+#: foreseen here. An entry is added deliberately, in review, with the reason it
+#: is not proxy surface.
+ALLOWED_MODULES = frozenset(
+    {
+        "litellm",
+        "litellm._logging",
+        "litellm._version",
+        "litellm.llms.custom_httpx.http_handler",
+    }
+)
+
+#: The first attribute after ``litellm.`` that Genesis may touch. Same
+#: polarity: ``litellm.proxy`` fails because ``proxy`` is absent, whatever
+#: module the proxy grows next. The exception types are listed because the
+#: delegate maps them to Genesis errors; the rest is the call, pricing and
+#: process-global state it reads before dispatch.
+ALLOWED_ATTRIBUTE_ROOTS = frozenset(
+    {
+        "acompletion",
+        "completion_cost",
+        "get_llm_provider",
+        "model_alias_map",
+        "model_cost",
+        "model_fallbacks",
+        "set_verbose",
+        "suppress_debug_info",
+        "APIConnectionError",
+        "AuthenticationError",
+        "BadRequestError",
+        "NotFoundError",
+        "RateLimitError",
+        "ServiceUnavailableError",
+        "Timeout",
+        "UnprocessableEntityError",
+    }
+)
+
+#: Every ``--ignore-vuln`` ID in the dependency-audit step of ci.yml, with what
+#: its unreachability argument rests on. The audit is advisory (it does not
+#: block), but the exemptions are the written record of what was examined, and
+#: the record is only worth keeping while it matches the workflow.
+CI_EXEMPTIONS: dict[str, str] = {
+    "CVE-2025-69872": (
+        "diskcache pickle-by-default RCE; the only use is a JSON-only _SafeDisk subclass"
+    ),
+    "PYSEC-2026-2475": (
+        "fastmcp Windows-only command injection via `fastmcp install`; never called"
+    ),
+    "PYSEC-2026-2476": (
+        "fastmcp OAuthProxy confused deputy; Genesis uses no OAuth flow"
+    ),
+}
+
+#: Exemption IDs whose argument is the litellm proxy-free invariant checked
+#: here. Empty today (the 1.100.4 pin carries no litellm ignores). When one is
+#: added it goes here AND in CI_EXEMPTIONS, so this check is what keeps it
+#: honest: weakening the allowlist above must confront every ID listed here.
+LITELLM_PROXY_EXEMPTIONS: frozenset[str] = frozenset()
+
+
+class Refusal(Exception):
+    """Could not measure. Never shares an exit code with a measured violation."""
+
+
+def _say(message: str) -> None:
+    print(f"{TAG}: {message}")
+
+
+def _refuse(message: str) -> int:
+    print(f"{TAG}: REFUSING: {message}", file=sys.stderr)
+    return REFUSED
+
+
+def _attribute_chain(node: ast.Attribute) -> str | None:
+    """``litellm.proxy.proxy_server`` for the outermost Attribute, else None."""
+    parts: list[str] = []
+    current: ast.expr = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if not isinstance(current, ast.Name):
+        return None
+    parts.append(current.id)
+    return ".".join(reversed(parts))
+
+
+def _litellm_uses(tree: ast.AST) -> set[tuple[int, str]]:
+    """Every (line, dotted name) litellm import or ``litellm.<attr>`` chain."""
+    uses: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "litellm" or alias.name.startswith("litellm."):
+                    uses.add((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module == "litellm":
+                for alias in node.names:
+                    uses.add((node.lineno, f"litellm.{alias.name}"))
+            elif module.startswith("litellm."):
+                uses.add((node.lineno, module))
+        elif isinstance(node, ast.Attribute):
+            chain = _attribute_chain(node)
+            if chain is not None and chain.startswith("litellm."):
+                uses.add((node.lineno, "litellm." + chain.split(".")[1]))
+    return uses
+
+
+def _allowed(dotted: str) -> bool:
+    if dotted in ALLOWED_MODULES:
+        return True
+    parts = dotted.split(".")
+    return len(parts) > 1 and parts[1] in ALLOWED_ATTRIBUTE_ROOTS
+
+
+def check_sources(root: Path) -> list[str]:
+    """Every litellm use under ``root/src`` and ``root/scripts`` must be allowed."""
+    problems: list[str] = []
+    for base_name in ("src", "scripts"):
+        base = root / base_name
+        if not base.is_dir():
+            raise Refusal(f"{base} is missing")
+        for path in sorted(base.rglob("*.py")):
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+                raise Refusal(f"cannot parse {path}: {exc}") from exc
+            for lineno, dotted in sorted(_litellm_uses(tree)):
+                if not _allowed(dotted):
+                    problems.append(
+                        f"{path.relative_to(root)}:{lineno}: {dotted} is not on the "
+                        "allowed litellm surface"
+                    )
+    return problems
+
+
+# One flag per line, as the pip-audit invocation writes them. Anchoring the
+# whole line keeps prose that merely mentions `--ignore-vuln` out of the set.
+_IGNORE_VULN = re.compile(
+    r"^\s*--ignore-vuln\s+([A-Za-z0-9][A-Za-z0-9._-]*)\s*\\?\s*$", re.MULTILINE
+)
+
+
+def check_exemptions(ci_text: str) -> list[str]:
+    """ci.yml's ignore list and the registry here must name the same IDs."""
+    found = set(_IGNORE_VULN.findall(ci_text))
+    problems: list[str] = []
+    for advisory in sorted(found - CI_EXEMPTIONS.keys()):
+        problems.append(
+            f"ci.yml exempts {advisory} with --ignore-vuln but CI_EXEMPTIONS here "
+            "does not register it; add it with its unreachability argument (and to "
+            "LITELLM_PROXY_EXEMPTIONS if that argument is the proxy-free invariant)"
+        )
+    for advisory in sorted(CI_EXEMPTIONS.keys() - found):
+        problems.append(
+            f"CI_EXEMPTIONS here registers {advisory} but ci.yml no longer exempts "
+            "it; remove the stale registration (or restore the exemption)"
+        )
+    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - found):
+        problems.append(
+            f"{advisory} rests on the litellm proxy-free invariant but is not "
+            "exempted in ci.yml; the registry and the workflow have drifted"
+        )
+    for advisory in sorted(LITELLM_PROXY_EXEMPTIONS - CI_EXEMPTIONS.keys()):
+        problems.append(
+            f"{advisory} rests on the litellm proxy-free invariant but has no "
+            "CI_EXEMPTIONS rationale; register it there too"
+        )
+    return problems
+
+
+def check(root: Path) -> list[str]:
+    problems = check_sources(root)
+    ci = root / ".github" / "workflows" / "ci.yml"
+    try:
+        ci_text = ci.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Refusal(f"cannot read {ci}: {exc}") from exc
+    return problems + check_exemptions(ci_text)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Enforce the litellm proxy-free invariant and bind the CI advisory "
+            "exemptions to it."
+        )
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parents[2],
+        help="repository root (default: this script's checkout)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        problems = check(args.root)
+    except Refusal as exc:
+        return _refuse(str(exc))
+    if problems:
+        for problem in problems:
+            _say(problem)
+        _say(f"{len(problems)} violation(s)")
+        return VIOLATION
+    _say("ok: litellm surface is proxy-free; every CI exemption is registered")
+    return OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
