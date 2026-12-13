@@ -7,9 +7,9 @@ recommendation, and the shadow Critic verdict all ride the staged proposal (with
 the full proposed content) so a reviewer can decide.
 
 SHADOW BY CONSTRUCTION (WS1): :func:`run_critic` only *computes* a verdict; the
-caller (``applicator.apply``) logs it as an observation AFTER the edit has
-already been staged, and never blocks on it. Never raises — a judge problem
-must never disturb the skill-evolution pass. This mirrors the battle-tested
+caller (``applicator.apply``) logs it as an observation BEFORE the proposal
+is staged, and never gates it. Never raises — a judge problem must never
+disturb the skill-evolution pass. This mirrors the battle-tested
 ``surplus.quality_judge.run_quality_judge`` wrapper.
 
 Levers: env ``GENESIS_SKILL_EVOLUTION_GATE_OFF`` (hard kill, checked first) and
@@ -48,9 +48,8 @@ _KNOWN_PATHOLOGIES = frozenset(
 )
 
 # The documents go to the judge whole, so a middle edit in a long skill is
-# never elided from its view (#4049). Only the REMOVED-lines highlight is
-# capped: it duplicates lines the judge already sees in the documents.
-_REMOVED_CHAR_BUDGET = 6000
+# never elided from its view (#4049). The full removed-lines highlight is
+# always sent to the judge; no cap is applied.
 
 
 def _removed_lines(current_content: str, proposed_content: str) -> str:
@@ -142,7 +141,7 @@ async def run_critic(
             expected=current_content,
             config={
                 "rubric_name": _RUBRIC_NAME,
-                "removed_content": removed[:_REMOVED_CHAR_BUDGET] or "(no lines removed)",
+                "removed_content": removed or "(no lines removed)",
                 "change_size": change_size,
                 "edit_rationale": (proposal.rationale or "")[:1000],
             },
