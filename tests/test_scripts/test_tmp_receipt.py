@@ -178,3 +178,24 @@ def test_session_start_delivers_and_consumes_the_receipt(tmp_path, monkeypatch, 
     assert "abcdef12" in out
     assert "big.bin" in out
     assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_corrupt_snapshot_yields_no_receipt_and_no_error(tmp_path, monkeypatch):
+    """A snapshot that is not a name->info object is treated as no snapshot."""
+    tmp, _genesis, _sessions, sdir, sid = _env(tmp_path, monkeypatch)
+    _sparse(tmp / "big.bin", 101 * _MB)
+    (sdir / "tmp_snapshot.json").write_text(json.dumps(["not", "a", "dict"]))
+
+    _end._emit_end_of_session_receipt(sid, _NOW)
+    assert not (sdir / "tmp_receipt.json").exists()
+
+
+def test_unwritable_state_dir_never_raises(tmp_path, monkeypatch):
+    """#2651: the advisory hook must never exit nonzero on a filesystem error."""
+    tmp, _genesis, _sessions, _sdir, sid = _env(tmp_path, monkeypatch)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    monkeypatch.setattr(_end, "_GENESIS_DIR", blocker / "genesis")
+    _sparse(tmp / "big.bin", 101 * _MB)
+
+    _end._emit_end_of_session_receipt(sid, _NOW)  # must not raise

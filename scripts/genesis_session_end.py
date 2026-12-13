@@ -299,7 +299,10 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
     (``hooks/genesis_tmp_snapshot.py``) shows it through the bounded writer --
     SessionStart stdout is a channel the model reads.
     """
-    _GENESIS_DIR.mkdir(parents=True, exist_ok=True)
+    # Advisory only: the hook must never exit nonzero (#2651), so an unwritable
+    # state dir is a silent no-op, not a failure.
+    with contextlib.suppress(OSError):
+        _GENESIS_DIR.mkdir(parents=True, exist_ok=True)
 
     # Read prior snapshot from session state
     session_dir = session_path(_GENESIS_DIR / "sessions", session_id)
@@ -312,13 +315,15 @@ def _emit_end_of_session_receipt(session_id: str, ended_at: str) -> None:
     prior: dict[str, int] = {}  # name -> size in bytes
     try:
         data = json.loads(snap_file.read_text())
-        prior = {
-            name: info["size"]
-            for name, info in data.items()
-            if isinstance(info, dict) and "size" in info
-        }
-    except (json.JSONDecodeError, OSError, KeyError):
+    except (json.JSONDecodeError, OSError):
         return  # corrupt/invalid snapshot — treat as no snapshot
+    if not isinstance(data, dict):
+        return  # corrupt/invalid snapshot — treat as no snapshot
+    prior = {
+        name: info["size"]
+        for name, info in data.items()
+        if isinstance(info, dict) and isinstance(info.get("size"), int)
+    }
 
     # Record current snapshot of ~/tmp for future sessions
     current: dict[str, int] = {}  # name -> size in bytes
