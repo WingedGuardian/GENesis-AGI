@@ -456,8 +456,15 @@ class SessionManager:
         task.add_done_callback(self._on_pending_bookmark_done)
 
     def _on_pending_bookmark_done(self, _task: asyncio.Task) -> None:
-        """Drain a trigger preserved while the finished task was in flight."""
-        if not self._pending_bookmark_retry:
-            return
-        self._pending_bookmark_retry = False
-        self._schedule_pending_bookmark()
+        """Drain work queued while the finished task was in flight.
+
+        A follow-up pass runs when a schedule landed during the task
+        (``_pending_bookmark_retry``) or when a bookmark file is again
+        present: a SessionEnd that wrote during extraction with no
+        foreground creation in between sets no trigger, and that file
+        would otherwise sit until the next SessionEnd overwrote it
+        (#5679 review). The follow-up pass consumes the file before its
+        first await, so this cannot spin on the same bookmark.
+        """
+        if self._pending_bookmark_retry or self._PENDING_BOOKMARK_FILE.exists():
+            self._schedule_pending_bookmark()
