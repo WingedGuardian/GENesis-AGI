@@ -81,9 +81,19 @@ async def main(args: argparse.Namespace) -> None:
     async with aiosqlite.connect(str(db_path)) as db:
         db.row_factory = aiosqlite.Row
 
-        from genesis.db.schema import create_all_tables
+        # Schema preparation is for the run's WRITES, and it is committed
+        # before history mining: create_all_tables runs DML that leaves a
+        # write transaction open, which would hold the sole writer lock
+        # through dependency setup and the first LLM request. A dry run skips
+        # it entirely: the base migration path rewrites operator-tuned rows
+        # (e.g. signal_weights) and commits internally, so previewing would
+        # mutate the source database irreversibly. A preview reads the
+        # schema as it already is.
+        if not args.dry_run:
+            from genesis.db.schema import create_all_tables
 
-        await create_all_tables(db)
+            await create_all_tables(db)
+            await db.commit()
 
         sessions = await _find_extractable_sessions(db)
 
