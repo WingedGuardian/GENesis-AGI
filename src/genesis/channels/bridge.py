@@ -59,8 +59,6 @@ def _load_bridge_config() -> dict | None:
     # malformed value still raises here exactly as before (adapter stays stopped).
     return build_bridge_config(parse_secrets_env_text(text), log=log)
 
-
-
 # _load_channel_defaults is imported from genesis.channels.config above
 # and re-exported for backwards compatibility with standalone.py.
 

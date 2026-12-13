@@ -406,7 +406,8 @@ class TelegramAdapterV2(ChannelAdapter):
                 return {"signal": "neutral", "details": {}}
             outcome = row.get("engagement_outcome")
             if outcome in ("useful",):
-                return {"signal": "engaged", "details": {"outcome": outcome, "response": row.get("user_response")}}
+                return {"signal": "engaged", "details": {"outcome": outcome,
+                        "response": row.get("user_response")}}
             if outcome == "ignored":
                 return {"signal": "ignored", "details": {"outcome": outcome}}
             if outcome == "ambivalent":
