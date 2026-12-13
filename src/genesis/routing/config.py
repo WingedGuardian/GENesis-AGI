@@ -163,6 +163,37 @@ _RENAMED_PROVIDERS: dict[str, str] = {
     "openai-gpt5": "openai-gpt",
 }
 
+#: Call-site IDs renamed upstream, mapped legacy -> current.
+#:
+#: A rename is a BREAKING UPGRADE for any install carrying a
+#: `model_routing.local.yaml`, because the overlay is the one reference set the
+#: renaming diff cannot see. Without this map a call-site override deep-merges
+#: onto nothing and the operator's deliberate pin is silently discarded — the
+#: warning tells them the site was "removed upstream" rather than renamed.
+#:
+#: ADD AN ENTRY HERE IN THE SAME PR THAT RENAMES A CALL SITE. Entries stay
+#: indefinitely: an install can upgrade from any older version, so removing one
+#: re-opens the hole for exactly the installs that upgrade least often.
+_RENAMED_CALL_SITES: dict[str, str] = {
+    # Placeholder — entries will be filled in when a call site is renamed.
+}
+
+#: Model profile names renamed upstream, mapped legacy -> current.
+#:
+#: Profile names in `config/model_profiles.yaml` carry version suffixes (e.g.
+#: `gpt-5.4`). A rename is a BREAKING UPGRADE for any install carrying a
+#: `model_routing.local.yaml` that references a profile by name in a call
+#: site's ``retry_profile`` field. Without this map an overlay profile reference
+#: silently resolves to the wrong profile or is dropped entirely.
+#:
+#: ADD AN ENTRY HERE IN THE SAME PR THAT RENAMES A PROFILE. Entries stay
+#: indefinitely: an install can upgrade from any older version, so removing one
+#: re-opens the hole for exactly the installs that upgrade least often.
+_RENAMED_PROFILES: dict[str, str] = {
+    # Placeholder — entries will be filled in when a profile is renamed.
+    # Example: "gpt-5.4": "gpt-5.5",
+}
+
 
 def _rename_depth(name: str) -> int:
     """How many hops from *name* to its current name. 0 if it is current.
@@ -218,6 +249,58 @@ def _resolve_provider_alias(name: str, known: set[str] | dict) -> str:
     if name in known:
         return name
     current = _current_provider_name(name)
+    return current if current in known else name
+
+
+def _rename_depth(name: str, rename_map: dict[str, str]) -> int:
+    """How many hops from *name* to its current name given a rename map. 0 if it is current."""
+    seen: set[str] = set()
+    hops = 0
+    while name in rename_map and name not in seen:
+        seen.add(name)
+        name = rename_map[name]
+        hops += 1
+    return hops
+
+
+def _current_name(name: str, rename_map: dict[str, str]) -> str:
+    """Resolve a name through CHAINED renames given a rename map, with a cycle guard.
+
+    The map is append-only by contract, so a second rename of an already-renamed
+    name leaves two hops. A single `.get()` would stop at the first rename, which
+    no longer exists in base — and the override would then be dropped as stale,
+    reproducing the original bug one upgrade later. Resolving transitively is what
+    makes "entries stay indefinitely" actually safe.
+    """
+    seen: set[str] = set()
+    while name in rename_map and name not in seen:
+        seen.add(name)
+        name = rename_map[name]
+    return name
+
+
+def _resolve_alias(name: str, known: set[str] | dict, rename_map: dict[str, str]) -> str:
+    """The name to USE for ``name`` against a known set, aliasing only when it helps.
+
+    ONE rule, and every boundary that accepts a name from outside the config needs it:
+
+      * ``name`` present in ``known`` -> return it unchanged. An exact key is a
+        live name, never a retired one, whatever the alias map says. A
+        non-shipped config is free to define a key the shipped one renamed.
+      * otherwise, if the resolved current name is present -> return that. This
+        is the upgrade path the alias map exists for.
+      * otherwise -> return ``name`` unchanged, and let the caller's own
+        unknown-name handling report it. Substituting a name that is ALSO
+        absent just changes which name appears in the error.
+
+    Applying the alias unconditionally is what two reviewers found independently:
+    it rewrites a working override onto a key the base does not have, the entry is
+    then dropped as unknown, and the operator's customization is silently
+    replaced by the base default with only a warning to show for it.
+    """
+    if name in known:
+        return name
+    current = _current_name(name, rename_map)
     return current if current in known else name
 
 
@@ -298,6 +381,91 @@ def _migrate_renamed_providers(result: dict, base_providers: set[str]) -> None:
         )
 
 
+def _migrate_renamed_call_sites(result: dict, base_call_sites: set[str]) -> None:
+    """Rewrite legacy call site IDs in an overlay's ``call_sites`` section, in place.
+
+    Collision rule: if the overlay carries BOTH a legacy ID and its replacement,
+    the replacement is the operator's current intent — it wins, and the legacy
+    entry is dropped with a warning. The walk order is shallowest-first, matching
+    the provider migration pattern.
+    """
+    local_sites = result.get("call_sites")
+    if not isinstance(local_sites, dict):
+        return
+
+    for legacy in sorted(_RENAMED_CALL_SITES, key=lambda name: _rename_depth(name, _RENAMED_CALL_SITES)):
+        if legacy not in local_sites:
+            continue
+        # THE ALIAS ONLY APPLIES TO A KEY THE BASE HAS ACTUALLY RETIRED.
+        if legacy in base_call_sites:
+            continue
+        current = _current_name(legacy, _RENAMED_CALL_SITES)
+        entry = local_sites.pop(legacy)
+        if not isinstance(entry, dict):
+            logger.warning(
+                "Local overlay call site '%s' is not a mapping (%s) — dropping it "
+                "rather than migrating an unusable value onto '%s'",
+                legacy, type(entry).__name__, current,
+            )
+            continue
+        if current in local_sites:
+            logger.warning(
+                "Local overlay has both '%s' and its replacement '%s' — keeping "
+                "'%s' and dropping the legacy entry",
+                legacy, current, current,
+            )
+            continue
+        if current not in base_call_sites:
+            logger.warning(
+                "Local overlay call site '%s' migrates to '%s', which the base "
+                "config does not define — dropping it",
+                legacy, current,
+            )
+            continue
+        local_sites[current] = entry
+        logger.info(
+            "Migrated local overlay call site '%s' -> '%s' (renamed upstream)",
+            legacy, current,
+        )
+
+
+def _migrate_renamed_profiles(result: dict, base_retry: set[str]) -> None:
+    """Rewrite legacy profile names in overlay call sites' ``retry_profile`` fields.
+
+    Walks `_RENAMED_PROFILES` and renames profile references in call site
+    ``retry_profile`` entries, in place. Same collision rule as the provider
+    and call-site migrations: if the overlay carries both the legacy and
+    replacement profile names, the replacement wins and the legacy is dropped.
+
+    The ``base_retry`` set determines which profile names are legitimate —
+    only profiles defined in the base ``retry`` section are allowed through.
+    """
+    local_sites = result.get("call_sites")
+    if not isinstance(local_sites, dict):
+        return
+
+    for legacy in sorted(_RENAMED_PROFILES, key=lambda name: _rename_depth(name, _RENAMED_PROFILES)):
+        for cs_name, cs in local_sites.items():
+            if not isinstance(cs, dict):
+                continue
+            retry_profile = cs.get("retry_profile")
+            if retry_profile is None or retry_profile != legacy:
+                continue
+            current = _current_name(legacy, _RENAMED_PROFILES)
+            cs["retry_profile"] = current
+            if current not in base_retry:
+                logger.warning(
+                    "Local overlay profile '%s' migrates to '%s', which the base "
+                    "retry profiles do not define — dropping it",
+                    legacy, current,
+                )
+                del cs["retry_profile"]
+            logger.info(
+                "Migrated local overlay profile '%s' -> '%s' (renamed upstream)",
+                legacy, current,
+            )
+
+
 def _sanitize_local_overlay(base_raw: dict, local_raw: dict) -> dict:
     """Filter stale references from a local overlay before merging.
 
@@ -311,10 +479,13 @@ def _sanitize_local_overlay(base_raw: dict, local_raw: dict) -> dict:
     result = copy.deepcopy(local_raw)
     base_providers = set((base_raw.get("providers") or {}).keys())
     base_call_sites = set((base_raw.get("call_sites") or {}).keys())
+    base_retry = set((base_raw.get("retry") or {}).keys())
 
     # Before anything reads the overlay's names, bring them up to date. Doing this
     # FIRST is what lets the stale-reference filter below stay a pure filter.
     _migrate_renamed_providers(result, base_providers)
+    _migrate_renamed_call_sites(result, base_call_sites)
+    _migrate_renamed_profiles(result, base_retry)
 
     local_call_sites = (result.get("call_sites") or {})
 
