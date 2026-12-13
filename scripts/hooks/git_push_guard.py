@@ -8759,10 +8759,11 @@ def _note_override(
     pr: str = "",
     repo: str | None = None,
     head: str | None = None,
-    session_id: str | None = None,
+    session_id: str | None,
     **_ignored: object,
 ) -> None:
-    """Note that an override sigil was invoked. METADATA ONLY; never raises.
+    """Note that an override sigil was invoked. METADATA ONLY; never raises once called
+    correctly (a call without ``session_id`` is a TypeError, by design).
 
     The gate's own messages promise the operator that an override is "(logged)".
     Until this existed that claim was false on every surface — no writer anywhere
@@ -8795,6 +8796,10 @@ def _note_override(
     looks like a sha, and ``repo`` only if it looks like ``owner/name``. Anything else
     becomes empty: an unattributed row is a small loss, an arbitrary string written
     durably to a file beside secrets is not.
+
+    ``session_id`` has NO default: every caller passes the hook payload's
+    ``session_id`` (or None when it has none), so a new writer cannot drop the
+    session attribution silently. A contract test checks every call site.
     """
     if sigil not in _KNOWN_SIGILS:
         return
@@ -15214,7 +15219,9 @@ _SESSION_ID_RE = re.compile(r"[0-9a-f][0-9a-f-]{7,63}")
 
 def _owner_absent() -> bool:
     """True when nobody in this session could have given the owner's yes that an
-    owner-only override sigil records (``_OWNER_ONLY_MERGE_SIGILS``).
+    owner-only override sigil records (``_OWNER_ONLY_MERGE_SIGILS`` and
+    ``_OWNER_ONLY_PR_OPEN_SIGILS``). Every refusal of an owner-only sigil goes
+    through this one test.
 
     Narrower than :func:`_is_dispatched`, which also covers the owner-attended
     channel conversations that carry ``GENESIS_CC_SESSION=1``: the owner is
@@ -15239,6 +15246,11 @@ _OWNER_ONLY_MERGE_SIGILS = (
     "rework-override",
     "floor-accept",
 )
+
+#: The PR-open sigils that record the owner's yes (``pr_open_review_gate.py``):
+#: opening a PR unreviewed, and opening it with a spec departure. Refused there
+#: through :func:`_owner_absent`, like the merge list.
+_OWNER_ONLY_PR_OPEN_SIGILS = ("pr-review-waived", "departure-approved")
 
 
 def _is_subagent(payload) -> bool:
@@ -19774,6 +19786,8 @@ def _run_merge_and_push_gates() -> int:
                     # gate announces the stand-in and marks the log row rather than
                     # asking again. A dispatched session has nobody present who could
                     # have approved it, so there the sigil cannot mean a yes: refused.
+                    # BACKSTOP: the up-front owner-only refusal in the merge arm
+                    # returns first; this stays in case that block is ever moved.
                     _who = " and ".join(substitute_used[0]["reviewers"])
                     bind_source = f"{_who}-verified"
                     if _owner_absent():
