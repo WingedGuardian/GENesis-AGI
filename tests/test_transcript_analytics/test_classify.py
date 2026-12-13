@@ -146,6 +146,13 @@ def test_explicit_false_json_without_error_message_is_not_an_error(text):
     assert classify(text, is_error=False, denial_kind=None) == (None, None)
 
 
+@pytest.mark.parametrize("text", ['{"ok":true,"error":""}', '{"ok":true,"error":"   "}'])
+def test_explicit_false_with_empty_json_error_is_not_an_error(text):
+    # A successful provision_grow result is {"ok": true, "error": ""}; an
+    # empty error slot must not override the explicit success.
+    assert classify(text, is_error=False, denial_kind=None) == (None, None)
+
+
 def test_flagged_classification_ignores_the_toolUseResult_prefix_form():
     # CC's toolUseResult is usually "Error: " + content; callers classify the
     # CONTENT block. This pins that the content form classifies correctly and

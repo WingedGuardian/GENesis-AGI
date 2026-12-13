@@ -225,8 +225,10 @@ def classify(
         # 2026-10-04 corpus carried is_error=False with a whole-result
         # string-valued {"error": ...} body. Only that signature overrides a
         # success; a JSON-RPC error OBJECT under an explicit False stays a
-        # success (pinned in tests/test_transcript_analytics).
-        if string_error:
+        # success (pinned in tests/test_transcript_analytics). The message must
+        # be nonempty: successful MCP responses such as provision_grow return
+        # {"ok": true, "error": ""} (the empty slot is included on success).
+        if string_error and error_object["error"].strip():
             return "mcp_error", "text"
         return None, None
     if structural_error:
