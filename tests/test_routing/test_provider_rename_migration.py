@@ -1067,3 +1067,127 @@ def test_a_legacy_model_profile_pin_migrates_on_the_provider_profile_field(
     assert config.call_sites["31_outcome_classification"].retry_profile == "default", (
         "a retry profile was rewritten by the model-profile migration"
     )
+
+
+def test_restrictive_fallback_migrates_legacy_call_site_and_keeps_restrictions(
+    tmp_path, monkeypatch
+):
+    """Non-strict fallback must still enforce restrictions under a legacy call-site ID."""
+    from genesis.routing import config as C
+
+    monkeypatch.setitem(
+        C._RENAMED_CALL_SITES, "legacy_outcome_site", "31_outcome_classification"
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        retry:
+          default:
+            max_total_s: -5
+        call_sites:
+          legacy_outcome_site:
+            never_pays: true
+            dispatch: api
+            chain: [mistral-large-free]
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    site = config.call_sites["31_outcome_classification"]
+    assert site.never_pays is True
+    assert site.dispatch == "api"
+    assert site.chain == ["mistral-large-free"]
+
+
+def test_restrictive_fallback_migrates_legacy_profile_preserving_restrictiveness(
+    tmp_path, monkeypatch
+):
+    """Fallback migrates legacy profiles: matching base stays enabled, changed profile disables."""
+    from genesis.routing import config as C
+
+    monkeypatch.setattr(
+        C,
+        "_RENAMED_PROFILES",
+        {
+            "old-glm-profile": "new-glm-profile",
+            "old-mistral-profile": "new-mistral-profile",
+        },
+    )
+    base = textwrap.dedent(
+        """
+        providers:
+          glm:
+            type: zenmux
+            model: z-ai/glm-5.3
+            free: false
+            profile: new-glm-profile
+          mistral-large-free:
+            type: mistral
+            model: mistral-large-latest
+            free: true
+            profile: new-mistral-profile
+        call_sites:
+          31_outcome_classification:
+            description: test site
+            chain: [glm, mistral-large-free]
+        """
+    ).strip()
+    cfg = _write(
+        tmp_path,
+        base,
+        """
+        retry:
+          default:
+            max_total_s: -5
+        providers:
+          glm:
+            profile: old-glm-profile
+          mistral-large-free:
+            profile: old-glm-profile
+        """,
+    )
+
+    config = load_config(cfg, check_api_keys=False)
+
+    assert "glm" in config.providers and config.providers["glm"].enabled is True, (
+        "a legacy profile alias resolving to the base profile should not disable the provider"
+    )
+    assert "mistral-large-free" not in config.providers, (
+        "a legacy profile alias resolving to a different profile must still exclude the provider"
+    )
+
+
+def test_update_call_site_in_yaml_repairs_malformed_chain_under_legacy_id(
+    tmp_path, monkeypatch
+):
+    """Dashboard chain repair must work when the overlay still uses a retired call-site ID."""
+    import yaml
+
+    from genesis.routing import config as C
+
+    monkeypatch.setitem(
+        C._RENAMED_CALL_SITES, "legacy_outcome_site", "31_outcome_classification"
+    )
+    cfg = _write(
+        tmp_path,
+        _BASE,
+        """
+        call_sites:
+          legacy_outcome_site:
+            chain: "broken-not-a-list"
+            never_pays: true
+        """,
+    )
+
+    updated = C.update_call_site_in_yaml(
+        cfg, "31_outcome_classification", chain=["mistral-large-free"]
+    )
+
+    site = updated.call_sites["31_outcome_classification"]
+    assert site.chain == ["mistral-large-free"]
+    assert site.never_pays is True
+    saved = yaml.safe_load((tmp_path / "model_routing.local.yaml").read_text())
+    assert "legacy_outcome_site" not in saved["call_sites"]
+    assert saved["call_sites"]["31_outcome_classification"]["chain"] == ["mistral-large-free"]

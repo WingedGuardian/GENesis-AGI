@@ -878,8 +878,11 @@ def _restrict_base(base_raw: dict, local_raw: object) -> tuple[dict, list[str]]:
     unreadable `max_total_s` narrows nothing). A null ENTRY holds nothing and restricts
     nothing; a null FIELD is read the way the accepted path reads it.
 
-    Provider names go through the same rename resolution as the accepted path,
-    so an overlay that restricts a provider under its old name still restricts it.
+    Provider names, call-site IDs, and model profile aliases go through the
+    same rename resolution as the accepted path, so an overlay that restricts a
+    provider or call site under its old name still restricts it, and a legacy
+    profile alias matching the base's current profile does not disable its
+    provider.
 
     A file that is not YAML never reaches here: ``_load_effective`` refuses it.
     An overlay that parses but in which no name can be read (not a mapping, a
@@ -915,12 +918,17 @@ def _restrict_base(base_raw: dict, local_raw: object) -> tuple[dict, list[str]]:
         # settles them (the replacement wins), not by applying both.
         migrated = {"providers": copy.deepcopy(local_providers)}
         _migrate_renamed_providers(migrated, known)
+        _migrate_renamed_profiles(migrated, _base_model_profiles(base_raw))
         _restrict_providers(base_providers, migrated["providers"], kept)
 
     base_sites = fallback.get("call_sites")
     local_sites = local_raw.get("call_sites")
     if isinstance(base_sites, dict) and isinstance(local_sites, dict):
-        _restrict_call_sites(base_sites, local_sites, known, fallback, base_raw, local_retry, kept)
+        migrated_sites = {"call_sites": copy.deepcopy(local_sites)}
+        _migrate_renamed_call_sites(migrated_sites, set(base_sites))
+        _restrict_call_sites(
+            base_sites, migrated_sites["call_sites"], known, fallback, base_raw, local_retry, kept
+        )
     return fallback, kept
 
 
@@ -1781,6 +1789,11 @@ def update_call_site_in_yaml(
     if not isinstance(local_raw["call_sites"], dict):
         msg = f"Local overlay {local_path.name}: call_sites is not a mapping; fix it first"
         raise ValueError(msg)
+    # Migrate legacy call-site IDs before stripping the replaced chain so a
+    # dashboard repair targeting the current ID also repairs a malformed chain
+    # stored under a retired key.
+    base_call_sites = set((base_raw.get("call_sites") or {}).keys())
+    _migrate_renamed_call_sites(local_raw, base_call_sites)
     # A chain this save replaces is never read, so a malformed one must not stop
     # the save that repairs it.
     target = local_raw["call_sites"].get(call_site_id)
