@@ -85,6 +85,12 @@ EXPECTED_TABLES = [
     "ego_continuous_windows",
     "ego_continuous_turns",
     "marketing_prospects",  # marketing cold-send substrate: owner-curated cold-outreach target inventory
+    "topics",  # topic store: one row per thing a name can mean
+    "topic_names",  # topic store: normalised name -> topic, one row per sense
+    "topic_members",  # topic store: entity -> topic, one live topic per entity
+    "topic_lines",  # topic store: card lines (what / fact) with their source class
+    "topic_rejections",  # topic store: senses rejected in a session
+    "topic_meta",  # topic store: the one version row
 ]
 
 
