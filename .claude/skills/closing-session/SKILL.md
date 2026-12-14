@@ -646,7 +646,7 @@ GitHub failure by retargeting a PR that was fine.
 | `ci` | `red` | Classify `introduced \| inherited \| environment` WITH evidence. Do §0 first — an inherited red is very often already fixed on main. |
 | `ci` | `pending` | Still running. Wait and re-read; never propose a merge on pending. |
 | `ci` | `absent` / `incomplete` | The suite never ran, or a required workflow is missing from the rollup. Usually a conflicting branch or a dropped trigger — check `mergeable` before anything else. **Counts as a failure ONLY in the canonical public repo** (`check_pr_report` increments on these two states only where `_scheduled_gate_applies(repo)` holds): a private fork, the voice repo and the backups repo run no such workflow, so `absent` there is the normal state and not a block. Read the repo before treating it as one. |
-| `base-branch` | `BLOCK` — *"targets base 'X', not the default branch 'Y'"* | The base really is wrong. Retarget — or append `# stale-review-override` for a deliberate stacked PR. |
+| `base-branch` | `BLOCK` — *"targets base 'X', not the default branch 'Y'"* | The base really is wrong. Retarget — or, for a deliberate stacked PR and on the owner's yes, append `# stale-review-override`. |
 | `base-branch` | `BLOCK` — *"could not confirm … (base=?, default=?)"* | **Not a base problem: the query failed.** Fail-closed, so it wears the same label. RETRY the read. Retargeting here changes a base that was never shown to be wrong. |
 | `pin-receipts` | `BLOCK` | Moves the CC pin without its receipts. The detail lines name what is missing. |
 | `codex-at-head` | `BLOCK` | Covers BOTH "no Codex review found" and "review is stale" — they are different situations with the same remedy shape. The detail lines say which, and carry the `git log <reviewed>..<head>` command. Push any pending fix, comment `@codex review`, wait. |
@@ -657,7 +657,7 @@ GitHub failure by retargeting a PR that was fine.
 | `codex-at-head` | `ok (<gate pass reason>); verified at <sha>, the current head could not be re-read` | The gate passed for the shown head, but the report could not check whether it moved afterward. Re-run before treating the current head as established. |
 | `codex-at-head` | `ok (clean signal at head: comment\|summary)` | A **PASS**: the clean signal's abbreviated id resolves repo-wide through `commits/{short}` to exactly the head; a 422 for an ambiguous or unknown id refuses it. A matching head is the PR's commit. No Codex review object at head or Codex findings comment may contradict it, and any non-Codex edit or deleted edit revision on any Codex Bot comment permanently refuses the signal (the editor is named when available). Edit-history completeness is required for Codex Bot comments (an incomplete history refuses the signal); unrelated comments' edit data is ignored. The history veto (permanent) covers head force-push and head-branch delete or restore. A base change is not permanent: the signal names the head, not the base Codex reviewed against, so after a retarget only a clean Codex COMMENT that answers a `@codex review` requested at least 30 minutes after the newest base change counts (on the measured bound every review of the old base has posted by then: none of 164 took over 15 minutes, and a slower one is the stated residual; the block names the earliest time). The summary row never counts after a base change. A base force-push is retired: merging requires the default base, whose ruleset forbids force-push and deletion, so a force-pushed non-default base can reach a merge only through a base change. The 541 commits dropped by 191 force-pushes still resolve repo-wide by 7-hex id, so dropped head commits are not the binding risk. A branch/tag named exactly after the short id can shadow GitHub lookup, but creating one needs base-repo push rights (held only by the owner), and no hex-named ref exists. A deleted comment leaves no API trace. The report uses the gate's own pass record, and merge-with stays bound to the verified head. |
 | `codex-at-head` | `BLOCK` with a `NOTE: Codex's clean <comment\|summary> naming commit … was read but not accepted` line | Codex's clean signal was seen but did not qualify; the note says why. If it also says a finding-free re-review **cannot clear this block** (the PR's history moved, or a Codex findings comment sits on it), do not re-request Codex expecting a clean pass. Either way: if another reviewer's review exists at the exact head, ask the owner and merge with `# substitute-review`. |
-| `codex-at-head` | `BLOCK — … — substitute available: <reviewer> reviewed this head` | Codex has not covered the head, but another reviewer has (any GitHub App reviewer except the PR's own workflow bot and CodeQL). Ask the owner in conversation first; with their yes, merge with `# substitute-review`, which records it. The gate keeps the base check and the head binding and refuses in a dispatched session. Asking is not optional, and the gate cannot check that you did, so the obligation is yours. |
+| `codex-at-head` | `BLOCK — … — substitute available: <reviewer> reviewed this head` | Codex has not covered the head, but another reviewer has (any GitHub App reviewer except the PR's own workflow bot and CodeQL). Ask the owner in conversation first; with their yes, merge with `# substitute-review`, which records it. The gate keeps the base check and the head binding and refuses it with no owner present (a dispatched session or a detached builder). Asking is not optional, and the gate cannot check that you did, so the obligation is yours. |
 | `scheduled-claude` | `BLOCK` | The scheduled review never ran, or ran on an older head. Read the detail lines — they name WHICH cause, and the summary's `present: none` clause has been misread as "nothing was posted" when the marker was in the thread all along. If no `leaks` marker covers the current head and carried-forward relief does not apply, see "When the scheduled leaks review has not run" below. |
 | `scheduled-claude` | `n/a (scoped to the public repo only)` | Neither pass nor block — the gate does not apply to this repo. |
 | `scheduled-claude` | `ok (<kind> carried from <anc>, <check> green at head)` | A pass on a CARRIED-FORWARD review. It is not a review made at head; do not describe it as one. |
@@ -974,10 +974,24 @@ it** (owner ruling, 2026-10-19):
   and the exact merge command the report printed. Then stop.
 
 **Always the owner's call, per PR, whatever the closing request said:**
-- any override sigil (`# review-override`, `# ci-override`,
-  `# stale-review-override`, `# scheduled-review-override`,
-  `# substitute-review`, `# rework-override`), including
-  `# depth-ack review-override` on a CONFLICTED merge of main into a PR branch:
+- any override sigil. The gate's messages name the decision in words ("get the
+  owner's CI override", or with no owner present "leave the PR for the owner; it
+  needs their CI override") and never print the syntax; this list gives it:
+  `# ci-override` (CI override): merge on red, pending or missing CI;
+  `# stale-review-override` (stale-review override): merge without a current
+  Codex review, or onto a non-default base;
+  `# review-override` (findings override): merge over open review findings the
+  floor does not hold, including review-body findings and a scan that could not
+  be read;
+  `# scheduled-review-override` (scheduled-review override): merge without the
+  scheduled reviews at head;
+  `# substitute-review` (substitute-review approval): another reviewer's review
+  at the exact head stands in for Codex;
+  `# rework-override` (rework override): merge a rebuild whose rework contract
+  is unmet;
+  `# floor-accept=<id>[,<id>]` (floor-finding acceptance): accept named floor
+  findings;
+- `# depth-ack review-override` on a CONFLICTED merge of main into a PR branch:
   show the owner the conflict files and the resolution, then commit on their
   yes for that merge;
 - adding a `Collected-drop: <reason>` line (or any other line that lets a
@@ -2500,8 +2514,9 @@ findings below, a gated `gh pr merge`:
   about the owner's routine and never silences that note; an owner's block in ANY state
   (accepted elsewhere, refused, dismissed, stale draft, malformed) is, and does.
   Why an inventory and not a diagnosis: `.claude/skills/genesis-development/references/merge-gate-findings.md`, "Scheduled-review inventory".
-  Or append `# scheduled-review-override` to merge anyway (the conscious "merge without
-  the scheduled reviews" case). Head match is EXACT for the LLM marker — no delta
+  The owner's scheduled-review override (`# scheduled-review-override`) merges anyway (the
+  conscious "merge without the scheduled reviews" case); the gate names that decision, not
+  the syntax. Head match is EXACT for the LLM marker — no delta
   tolerance, unlike the Codex freshness gate, which grants relief on a provably trivial
   delta. That asymmetry is deliberate: the Codex classifier judges code-review
   substantiality by file type and size, and an inferential leak lands in exactly the small
@@ -2561,7 +2576,8 @@ findings below, a gated `gh pr merge`:
   silently disarm an unrelated gate", and listed this sigil as waiving "ONLY"
   the review-context gates. Both were false of this one sigil.
 - **`# substitute-review` is the NARROW Codex stand-in** (owner standing order,
-  2026-09-24; who qualifies, the owner's yes and the dispatched-session refusal
+  2026-09-24; who qualifies, the owner's yes and the refusal with no owner present
+  (a dispatched session or a detached builder)
   are in the `codex-at-head` rows, step 2). The stand-in review must be
   NON-dismissed and NON-pending with `commit_id` EXACTLY the head, and only a
   record with a BODY counts: an empty-body record at head is the wrapper GitHub
@@ -2613,7 +2629,8 @@ The review-findings gate specifically:
      fixed" clears nothing.
    - The owner's `# floor-accept=<id>[,<id>]` on the merge command, for a fix in another
      file or a finding the owner accepts. **Ask the owner first, every time**; the sigil
-     records that yes, is logged, and is refused in a dispatched session.
+     records that yes, is logged, and is refused with no owner present (a dispatched
+     session or a detached builder).
      `--check-pr <N> --floor-accept <ids>` previews it and prints the merge-with line.
 
    The gate prints each open finding's id and why it is still open.

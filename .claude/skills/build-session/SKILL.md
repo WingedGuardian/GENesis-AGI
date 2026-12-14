@@ -2119,8 +2119,8 @@ default branch does, since its record cannot say which branch the worktree held.
 stopped by a usage limit, a general-purpose builder, a Kimi or GLM run, and a review
 from another session do not count.
 
-The override is `# pr-review-waived` on the create command, and it records the owner's
-yes given in conversation: ask first, every time. It is logged, and refused in a session with no owner present (a dispatched session or
+The override is `# pr-review-waived` (the PR-review waiver) on the create command, and it
+records the owner's yes given in conversation: ask first, every time. It is logged, and refused in a session with no owner present (a dispatched session or
 a detached builder). A create on that repo it cannot judge says "could not verify": an option it
 does not know, an unreadable selector, an earlier git step that may change the branch (name
 the branch with `--head`), a directory the command has yet to create, or subagent records it
@@ -2133,8 +2133,10 @@ text that mentions a create goes through the Write tool.
 **A spec-named review is read too.** When a finished, tied `genesis-architect` run's last
 line is `Spec check: CONTRADICTS <spec>.md`, the create is refused with that run's
 `Contradicts:` lines until the owner answers ("Building from a spec") and either a new
-review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` on the
-create (logged; refused in a dispatched session). A run whose prompt names a spec in the
+review ends `CLEAN`, or the owner's yes is recorded as `# departure-approved` (the
+spec-departure approval) on the create (logged; refused with no owner present: a
+dispatched session or a detached builder). The gate's refusals name these two decisions
+in words and leave the syntax to this passage. A run whose prompt names a spec in the
 install's spec folder and whose last line is no verdict is "could not verify" until a newer
 run's verdict names that spec, or a newer run whose prompt names it prints any verdict. A body whose `Spec:` line names a spec (a `.md` name, or one in the spec folder; a
 `Spec: <slug> T-<n>` slice line is not read) needs a `CLEAN` or

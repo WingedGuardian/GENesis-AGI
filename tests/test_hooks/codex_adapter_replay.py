@@ -166,7 +166,11 @@ PUBLISHING_GUARD_FUNCTIONS = (
 # Re-pinned for the owner-only sigil refusal: the merge arm refuses owner-only
 # sigils when no owner is present and passes the payload session id to the
 # override log; both run only on merge segments, so the allowances are unchanged.
-PUBLISHING_GUARD_DIGEST = "b30f9c94f6845a80a4dcd8b4f8b919ee476790689de20d63cb272a102e8cac8b"
+# Re-pinned for the owner-decision remedies: three CI remedy lines in
+# _run_merge_and_push_gates now call _owner_decision_line (which pulls in
+# _OWNER_DECISIONS); they print only on merge segments, so the allowances are
+# unchanged.
+PUBLISHING_GUARD_DIGEST = "97d9129edd20e198180d229954edee0afac9217fed043357bc0db58fdf2d6563"
 
 
 def direct_publishing_allowance(request, guard):

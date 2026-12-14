@@ -431,13 +431,13 @@ def test_the_check_pr_row_names_an_unknown_format_stand_in(guard, monkeypatch):
     _reviews(monkeypatch, _rec(DEVIN), _rec("acme-review[bot]"))
     assert guard._substitute_available_note("1") == (
         f" — substitute available: {DEVIN} and acme-review[bot]{_UNKNOWN_NOTE} reviewed "
-        f"this head (with the owner's yes in conversation, merge with "
-        f"'# substitute-review')"
+        f"this head (merging on that review needs the owner's substitute-review approval; "
+        f"closing-session skill)"
     )
     _reviews(monkeypatch, _rec(DEVIN))
     assert guard._substitute_available_note("1") == (
-        f" — substitute available: {DEVIN} reviewed this head (with the owner's yes in "
-        f"conversation, merge with '# substitute-review')"
+        f" — substitute available: {DEVIN} reviewed this head (merging on that review "
+        f"needs the owner's substitute-review approval; closing-session skill)"
     )
 
 
