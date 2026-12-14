@@ -259,43 +259,79 @@ except ValueError:
         # reset (the EXIT trap starts it again, only if this run stopped it: a
         # timer someone stopped on purpose stays stopped), then refuse while a
         # check is still running: a running oneshot reads "activating".
+        # A systemd answer that cannot be read refuses (a plain failure, which
+        # the watchdog escalates): an error is never taken to mean "not running".
         _TIMER_STOPPED=0
-        trap '[ "$_TIMER_STOPPED" = 1 ] && systemctl --user start genesis-guardian.timer 2>/dev/null; true' EXIT
-        if systemctl --user is-active --quiet genesis-guardian.timer 2>/dev/null; then
-            if ! systemctl --user stop genesis-guardian.timer 2>/dev/null; then
-                echo '{"ok": false, "busy": true, "error": "could not stop the Guardian timer; try again"}' >&2
+        trap 'if [ "$_TIMER_STOPPED" = 1 ]; then systemctl --user start genesis-guardian.timer 2>/dev/null || echo "reset-state: could not restart genesis-guardian.timer" >&2; fi' EXIT
+        _TIMER_RC=0
+        systemctl --user is-active --quiet genesis-guardian.timer 2>/dev/null || _TIMER_RC=$?
+        case "$_TIMER_RC" in
+            0)
+                if ! systemctl --user stop genesis-guardian.timer 2>/dev/null; then
+                    echo '{"ok": false, "busy": true, "error": "could not stop the Guardian timer; try again"}' >&2
+                    exit 1
+                fi
+                _TIMER_STOPPED=1
+                ;;
+            3|4) ;;  # inactive, or no such unit: nothing to stop
+            *)
+                echo '{"ok": false, "error": "could not read the Guardian timer state"}' >&2
                 exit 1
-            fi
-            _TIMER_STOPPED=1
-        fi
-        _GUARDIAN_UNIT_STATE=$(systemctl --user show -p ActiveState --value genesis-guardian.service 2>/dev/null || true)
-        case "$_GUARDIAN_UNIT_STATE" in
-            activating|active|reloading|deactivating)
+                ;;
+        esac
+        _GUARDIAN_UNIT_RC=0
+        _GUARDIAN_UNIT_STATE=$(systemctl --user show -p ActiveState --value genesis-guardian.service 2>/dev/null) || _GUARDIAN_UNIT_RC=$?
+        case "$_GUARDIAN_UNIT_RC:$_GUARDIAN_UNIT_STATE" in
+            0:inactive|0:failed) ;;
+            0:activating|0:active|0:reloading|0:deactivating)
                 echo '{"ok": false, "busy": true, "error": "a Guardian check is running; try again when it ends"}' >&2
+                exit 1
+                ;;
+            *)
+                echo '{"ok": false, "error": "could not read the Guardian check state"}' >&2
                 exit 1
                 ;;
         esac
         # An owner approval question open, or the owner's Deny for this outage,
         # keeps the Guardian in confirmed_dead on purpose. Judged here, with no
         # check able to run, so a question opened after the caller read the
-        # status is never wiped.
-        if python3 -c 'import json, sys
+        # status is never wiped (the writer below re-checks the same predicate:
+        # keep the two in step). Exit 10 = held, 0 = not held; any other exit
+        # (an exception, a kill, no interpreter) is unreadable, never "not held".
+        _HELD_RC=0
+        python3 -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 den = d.get("denied_incident")
-sys.exit(0 if d.get("open_gate") or (den and den == d.get("first_failure_at")) else 1)' "$STATE_FILE" 2>/dev/null; then
-            echo '{"ok": false, "held": true, "error": "an owner approval question or Deny holds this outage"}' >&2
-            exit 1
-        fi
+sys.exit(10 if d.get("open_gate") or (den and den == d.get("first_failure_at")) else 0)' "$STATE_FILE" 2>/dev/null || _HELD_RC=$?
+        case "$_HELD_RC" in
+            0) ;;
+            10)
+                echo '{"ok": false, "held": true, "error": "an owner approval question or Deny holds this outage"}' >&2
+                exit 1
+                ;;
+            *)
+                echo '{"ok": false, "error": "could not read the Guardian state file"}' >&2
+                exit 1
+                ;;
+        esac
         CURRENT=$(python3 -c "import json; print(json.load(open('$STATE_FILE')).get('current_state','unknown'))" 2>/dev/null || echo "unknown")
         case "$CURRENT" in
             confirmed_dead|recovering|recovered)
                 # Read-modify-write with atomic rename (matches state_machine.py save_state)
                 python3 << PYEOF
-import json, os, tempfile
+import json, os, sys, tempfile
 from datetime import datetime, timezone
 sf = "$STATE_FILE"
 with open(sf) as f:
     d = json.load(f)
+den = d.get("denied_incident")
+if d.get("open_gate") or (den and den == d.get("first_failure_at")):
+    # Judged again from the data this process rewrites: never write over a hold
+    # (same predicate as the hold check above).
+    print(json.dumps({"ok": False, "held": True,
+                      "error": "an owner approval question or Deny holds this outage"}),
+          file=sys.stderr)
+    sys.exit(10)
 prev = d.get("current_state", "unknown")
 now = datetime.now(timezone.utc).isoformat()
 d.update(current_state="healthy", consecutive_failures=0, recheck_count=0,
