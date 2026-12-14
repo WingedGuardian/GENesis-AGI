@@ -81,7 +81,7 @@ SIGIL_RX = re.compile(
 #: glued to the value (`PR #{n}`, an issue number) is not one.
 SLOT_RX = re.compile(r"(?:[`'\"]#\s*|#\s)$")
 #: The same slot filled by `%` or `.format` instead of an f-string.
-FORMAT_SLOT_RX = re.compile(r"(?:[`'\"]#\s*|#\s)(?:%[sr]|\{[0-9]*\})")
+FORMAT_SLOT_RX = re.compile(r"(?:[`'\"]#\s*|#\s)(?:%(?:\([^)]*\))?[sr]|\{[^{}]*\})")
 #: A left side ending in a quote or backtick, before a right side starting with `#`.
 QUOTE_END_RX = re.compile(r"[`'\"]$")
 
@@ -295,6 +295,9 @@ def test_no_remedy_literal_spells_an_owner_only_sigil():
         # The parser splits on any whitespace after `#`, so two spaces still work.
         "x = \"or append '#  ci-override' to merge\"",
         "x = f\"or append '#  {s}' to merge\"",
+        # Named slots filled by keyword.
+        "x = \"or append '# {kind}' to merge\".format(kind=s)",
+        "x = \"or append '# %(kind)s' to merge\" % {\"kind\": s}",
     ],
     ids=[
         "literal",
@@ -310,6 +313,8 @@ def test_no_remedy_literal_spells_an_owner_only_sigil():
         "percent-slot-joined-to-fstring",
         "two-space-literal",
         "two-space-slot",
+        "named-format-slot",
+        "named-percent-slot",
     ],
 )
 def test_the_scanner_sees_every_shape(source):
