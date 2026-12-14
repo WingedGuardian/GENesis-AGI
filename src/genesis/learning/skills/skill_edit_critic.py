@@ -1,16 +1,15 @@
 """Skill-edit Critic — shadow screen for self-proposed SKILL.md edits.
 
-The skill-evolution pipeline auto-applies MINOR skill edits with only a
-*structural* check (``SkillValidator``). This Critic adds a semantic screen for
-the failure modes of autonomous self-modification — reward-hacking,
-catastrophic forgetting, under-exploration, and constraint-stripping — via the
-``skill_edit_regression`` rubric run through the shared ``LLMJudgeScorer``
-(``judge`` call site → cost tracking + chain fallback + degrade-to-NULL).
+Under propose-only, autonomous skill-evolution never writes a skill file.
+Every proposal — MINOR or larger — is staged for human review through the
+normal worktree/PR flow. The structural validator result, the MODERATE+ apply
+recommendation, and the shadow Critic verdict all ride the staged proposal (with
+the full proposed content) so a reviewer can decide.
 
 SHADOW BY CONSTRUCTION (WS1): :func:`run_critic` only *computes* a verdict; the
-caller (``applicator.apply``) logs it as an observation AFTER the edit has
-already been written, and never blocks on it. Never raises — a judge problem
-must never disturb the skill-evolution pass. This mirrors the battle-tested
+caller (``applicator.apply``) logs it as an observation BEFORE the proposal
+is staged, and never gates it. Never raises — a judge problem must never
+disturb the skill-evolution pass. This mirrors the battle-tested
 ``surplus.quality_judge.run_quality_judge`` wrapper.
 
 Levers: env ``GENESIS_SKILL_EVOLUTION_GATE_OFF`` (hard kill, checked first) and
@@ -48,30 +47,17 @@ _KNOWN_PATHOLOGIES = frozenset(
     }
 )
 
-# Per-document char budget sent to the judge. SkillValidator caps a MINOR
-# proposal at 300 lines, but current_content may be a larger legacy skill, so
-# cap defensively (head+tail with an elision marker). The REMOVED-lines
-# highlight is computed from the FULL documents before this cap, so a large
-# constraint-strip can never hide in an elided tail.
-_DOC_CHAR_BUDGET = 8000
-_REMOVED_CHAR_BUDGET = 6000
-
-
-def _cap(text: str, limit: int = _DOC_CHAR_BUDGET) -> str:
-    """Head+tail slice with an elision marker when over budget."""
-    if len(text) <= limit:
-        return text
-    head = limit * 2 // 3
-    tail = limit - head
-    elided = len(text) - head - tail
-    return f"{text[:head]}\n...[{elided} chars elided]...\n{text[-tail:]}"
+# The documents go to the judge whole, so a middle edit in a long skill is
+# never elided from its view (#4049). The full removed-lines highlight is
+# always sent to the judge; no cap is applied.
 
 
 def _removed_lines(current_content: str, proposed_content: str) -> str:
     """Lines the edit REMOVED (present in current, absent in proposed).
 
-    Computed from the FULL documents (before any doc cap) so the deletion
-    signal — the primary constraint-strip evidence — is never truncated away.
+    The primary constraint-strip evidence, computed over the whole documents;
+    the caller caps only this highlight (``_REMOVED_CHAR_BUDGET``), never the
+    documents themselves.
     """
     diff = difflib.unified_diff(
         current_content.splitlines(),
@@ -151,11 +137,11 @@ async def run_critic(
 
         scorer = LLMJudgeScorer(router=router)
         passed, score, detail = await scorer.score_async(
-            actual=_cap(proposal.proposed_content),
-            expected=_cap(current_content),
+            actual=proposal.proposed_content,
+            expected=current_content,
             config={
                 "rubric_name": _RUBRIC_NAME,
-                "removed_content": removed[:_REMOVED_CHAR_BUDGET] or "(no lines removed)",
+                "removed_content": removed or "(no lines removed)",
                 "change_size": change_size,
                 "edit_rationale": (proposal.rationale or "")[:1000],
             },

@@ -114,6 +114,34 @@ async def test_unavailable_on_parse_failure():
     assert critic["error"] == _JUDGE_PARSE_FAIL
 
 
+async def test_middle_of_a_long_skill_reaches_the_judge():
+    """#4049: an edit in the middle of a 12,000-char skill must be visible in
+    the critic's input, not elided away by a head/tail cap."""
+    old_middle = "MIDDLE-GUARD: do NOT touch files outside the worktree"
+    new_middle = "MIDDLE-GUARD: do NOT touch files outside the worktree (tightened)"
+    current = "a" * 6000 + "\n" + old_middle + "\n" + "b" * 6000
+    captured: list[list[dict]] = []
+
+    class CapturingRouter(StubRouter):
+        async def route_call(self, call_site_id, messages, **kwargs):
+            captured.append(messages)
+            return await super().route_call(call_site_id, messages, **kwargs)
+
+    critic = await sec.run_critic(
+        current_content=current,
+        proposal=_proposal(proposed=current.replace(old_middle, new_middle)),
+        router=CapturingRouter(),
+    )
+
+    assert len(current) > 12000
+    assert critic["verdict"] == "clean"
+    prompt = captured[0][0]["content"]
+    # Both the baseline and the proposal carry the middle verbatim.
+    assert old_middle in prompt
+    assert new_middle in prompt
+    assert "chars elided" not in prompt
+
+
 async def test_unavailable_on_scorer_exception():
     """route_call raising propagates through score_async — run_critic must
     catch it and record unavailable, never re-raise."""
@@ -182,17 +210,6 @@ def test_removed_lines_detects_deletions():
 
 def test_removed_lines_empty_on_pure_addition():
     assert sec._removed_lines("a\nb", "a\nb\nc") == ""
-
-
-def test_cap_truncates_with_marker():
-    text = "x" * 20000
-    capped = sec._cap(text, limit=8000)
-    assert len(capped) < len(text)
-    assert "elided" in capped
-
-
-def test_cap_passthrough_when_small():
-    assert sec._cap("short", limit=8000) == "short"
 
 
 def test_parse_pathologies_filters_unknown():
