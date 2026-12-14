@@ -1182,8 +1182,9 @@ async def outreach_preferences(
     if errors:
         return {"error": "validation failed", "validation_errors": errors}
 
-    # Load current config, merge incoming preferences
-    current = _config or load_outreach_config()
+    # Merge into the file as it is now, not the startup snapshot in _config:
+    # a hand edit made since init must survive a save of unrelated fields.
+    current = load_outreach_config()
 
     # Build merged values
     qh = preferences.get("quiet_hours", {})
