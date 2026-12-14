@@ -30,7 +30,9 @@ normalises to nothing (``2026``, ``!!``) gets no topic (AM-7).
 A concept entity whose normalised name equals a configured model's name joins
 that model's topic unless it is already a live member elsewhere (AM-5); a run
 whose roster is unreadable attaches nothing. Peer and agent-peer names, and
-``names:`` phrases, attach nothing.
+``names:`` phrases, attach nothing. ``configured_model_names()`` gives a caller
+(the topic seed) those model names as read now, or ``None`` when the roster
+cannot be read.
 
 One run is one transaction on a connection the caller owns: the files are read
 first, then ``BEGIN IMMEDIATE``, every database read, every write, one commit;
@@ -140,6 +142,17 @@ def _models() -> Wanted | None:
     except Exception:
         logger.warning("configuration topics: roster models skipped this run", exc_info=True)
     return None
+
+
+def configured_model_names() -> frozenset[str] | None:
+    """The configured models' names, read now and normalised as the reconciler attaches by.
+
+    ``None`` when the roster cannot be read: then which concepts belong to a
+    model is not known, and must not be decided (an empty set would mean "no
+    models", which an unreadable roster does not say).
+    """
+    got = _models()
+    return None if got is None else frozenset(n for e in got.values() for n in e.names)
 
 
 def _model_entries(models: object) -> Wanted | None:

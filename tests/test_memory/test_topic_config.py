@@ -478,6 +478,18 @@ def _break_peers_overlay_yaml(ctx):
     ctx["overlay"]("peers.local.yaml", "peers: [unclosed\n")
 
 
+def _break_peers_overlay_list(ctx):
+    ctx["overlay"]("peers.local.yaml", "peers: []\n")
+
+
+def _break_peers_overlay_null(ctx):
+    ctx["overlay"]("peers.local.yaml", "peers: null\n")
+
+
+def _break_peers_overlay_zero(ctx):
+    ctx["overlay"]("peers.local.yaml", "peers: 0\n")
+
+
 def _break_names_malformed(ctx):
     ctx["overlay"]("peers.local.yaml", _peers_yaml('"twin"', extra=True))
 
@@ -525,6 +537,9 @@ UNREADABLE = {
     "peers-file-raises": ("peer:", True, _break_peers_file_raises),
     "peers-overlay-undecodable": ("peer:", True, _break_peers_overlay_undecodable),
     "peers-overlay-yaml-error": ("peer:", True, _break_peers_overlay_yaml),
+    "peers-overlay-empty-list": ("peer:", True, _break_peers_overlay_list),
+    "peers-overlay-null": ("peer:", True, _break_peers_overlay_null),
+    "peers-overlay-zero": ("peer:", True, _break_peers_overlay_zero),
     "peers-overlay-names-malformed": ("peer:twin", False, _break_names_malformed),
     "peers-overlay-names-null": ("peer:twin", False, _break_names_null),
     "roster-undecodable": ("model:", True, _break_roster_undecodable),
@@ -577,6 +592,14 @@ async def test_what_cannot_be_read_keeps_its_rows_and_the_rest_reconciles(
         else:
             assert ref in live, f"{source} must still reconcile"
     assert not db.in_transaction
+
+
+def test_configured_model_names_are_read_now_and_none_when_unreadable(overlay):
+    overlay("cc_roster.local.yaml", "models:\n  claude: null\n  Model-X:\n    model_id: m\n")
+    names = topic_config.configured_model_names()
+    assert "model-x" in names and "claude" not in names
+    overlay("cc_roster.local.yaml", "models: [unclosed\n")
+    assert topic_config.configured_model_names() is None
 
 
 async def test_an_incomplete_entry_keeps_its_own_name_config_protected(db, overlay):

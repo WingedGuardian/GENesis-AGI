@@ -10,6 +10,7 @@ to the configuration reconciler.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -379,4 +380,139 @@ def test_verify_waits_for_a_model_name_concept_the_seed_left_to_the_reconciler(d
     assert "claude" not in _topics(dbpath)
     assert mig.verify() is False
     assert asyncio.run(reconcile())["concepts_attached"] == 1
+    assert mig.verify() is True
+
+
+# ── Concepts are decided only from the roster as this run reads it ──────────
+#
+# A fresh database, so no stored model topic exists to decide from. Each way the
+# first seed can fail to establish `model:claude` leaves the model-named concept
+# a member of no topic and verify() False; once the roster reads, a reconcile
+# attaches it to the model's topic and the replayed seed verifies.
+
+
+def _overlay(tmp_path, name: str, text: str):
+    user_dir = tmp_path / "user-config-isolated"
+    user_dir.mkdir(exist_ok=True)
+    (user_dir / name).write_text(text)
+    return lambda: (user_dir / name).unlink()
+
+
+def _reconcile(dbpath) -> dict:
+    async def run():
+        async with aiosqlite.connect(dbpath) as db:
+            return await mig.topic_config.ensure_config_topics(db)
+
+    return asyncio.run(run())
+
+
+def _member_of(dbpath, entity_id: str) -> str | None:
+    """The config_ref (or else the kind) of the entity's live topic, if it has one."""
+    with _con(dbpath) as con:
+        row = con.execute(
+            "SELECT coalesce(t.config_ref, t.kind) FROM topic_members m"
+            " JOIN topics t ON t.id = m.topic_id"
+            " WHERE m.entity_id = ? AND m.retired_at IS NULL",
+            (entity_id,),
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+def _roster_unparseable(tmp_path, monkeypatch):
+    return _overlay(tmp_path, "cc_roster.local.yaml", "models: [unclosed\n")
+
+
+def _reconcile_raises(tmp_path, monkeypatch):
+    real = mig.topic_config.ensure_config_topics
+
+    async def locked(_db):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(mig.topic_config, "ensure_config_topics", locked)
+    return lambda: monkeypatch.setattr(mig.topic_config, "ensure_config_topics", real)
+
+
+def _model_entry_skipped(tmp_path, monkeypatch):
+    from genesis.db.crud import topics
+
+    real = topics.add_topic
+
+    async def add_topic(db, **kw):
+        if kw.get("config_ref") == "model:claude":
+            raise ValueError("model topic write refused")
+        return await real(db, **kw)
+
+    monkeypatch.setattr(topics, "add_topic", add_topic)
+    return lambda: monkeypatch.setattr(topics, "add_topic", real)
+
+
+# case: (how the first seed fails to establish model:claude, roster read this run?)
+FIRST_SEED_FAILS = {
+    "roster-unparseable": (_roster_unparseable, False),
+    "reconcile-raises": (_reconcile_raises, True),
+    "model-entry-skipped": (_model_entry_skipped, True),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FIRST_SEED_FAILS))
+def test_a_first_seed_that_cannot_place_a_model_concept_leaves_it_for_a_replay(
+    dbpath, tmp_path, monkeypatch, case, caplog
+):
+    break_, roster_read = FIRST_SEED_FAILS[case]
+    with _con(dbpath) as con:
+        _entity(con, "p1", "Genesis", etype="product")
+        _qualifying(con, "claude", "Claude")  # the shipped roster model `claude`
+        _qualifying(con, "c1", "memory recall")
+        con.commit()
+    repair = break_(tmp_path, monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger=mig.__name__):
+        out = mig.migrate()
+    held_back = [r for r in caplog.records if "concepts held back" in r.getMessage()]
+    assert _member_of(dbpath, "claude") is None
+    assert _member_of(dbpath, "p1") == "named"  # named things still seed
+    if roster_read:
+        assert out["left_for_configuration"] == 1 and out["deferred_roster_unread"] == 0
+        assert _member_of(dbpath, "c1") == "concept"
+    else:
+        assert out["deferred_roster_unread"] == 2 and out["left_for_configuration"] == 0
+        assert _member_of(dbpath, "c1") is None
+    # the warning names the cause exactly when concepts were held back
+    assert [r.getMessage() for r in held_back] == (
+        []
+        if roster_read
+        else ["seed_topics: model roster unreadable; 2 concepts held back until a run can read it"]
+    )
+    assert mig.verify() is False
+
+    repair()
+    assert _reconcile(dbpath)["concepts_attached"] == 1
+    mig.migrate()
+    assert _member_of(dbpath, "claude") == "model:claude"
+    assert _member_of(dbpath, "c1") == "concept"
+    assert mig.verify() is True
+
+
+def test_model_names_are_read_after_the_seeds_own_reconcile(dbpath, tmp_path, monkeypatch):
+    """A roster edit landing after the reconcile read its files can only leave the
+    concept for a later run; names read before the reconcile would seed it apart."""
+    remove_null = _overlay(tmp_path, "cc_roster.local.yaml", "models:\n  claude: null\n")
+    real = mig.topic_config.ensure_config_topics
+
+    async def edit_lands_after(db):
+        counts = await real(db)
+        remove_null()  # `claude` is configured from here on
+        return counts
+
+    monkeypatch.setattr(mig.topic_config, "ensure_config_topics", edit_lands_after)
+    with _con(dbpath) as con:
+        _qualifying(con, "claude", "Claude")
+        con.commit()
+    out = mig.migrate()
+    assert out["left_for_configuration"] == 1 and out["topics_created"] == 0
+    assert _member_of(dbpath, "claude") is None
+    assert mig.verify() is False
+    monkeypatch.setattr(mig.topic_config, "ensure_config_topics", real)
+    assert _reconcile(dbpath)["concepts_attached"] == 1
+    assert _member_of(dbpath, "claude") == "model:claude"
     assert mig.verify() is True

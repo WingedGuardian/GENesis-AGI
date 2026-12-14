@@ -13,12 +13,17 @@ its name as an ``inferred`` name. Entities of one type whose names are identical
 after Unicode normalisation (NFKC, casefold, whitespace) share one topic (AM-5);
 names that differ only by edge punctuation (``main`` and ``main()``) stay two
 topics that share the stored name, two senses of it. A name that is only digits
-once normalised (``#1379``) is skipped and counted (AM-7). A concept spelled like
-a configured model's name is left to the configuration reconciler, which this
-seed runs first (``memory/topic_config``) and which attaches it to that model's
-topic (AM-5); a failed reconcile is logged and the seed goes on. ``verify()``
-counts those concepts too, so until a reconcile has attached them the seed does
-not verify, and the runner replays it (idempotently) on later starts.
+once normalised (``#1379``) is skipped and counted (AM-7).
+
+Whether a concept is a configured model's is decided only from the roster as
+this run reads it (``topic_config.configured_model_names``, read after this
+seed's own reconcile), never from stored topics. A concept spelled like one of
+those names is left to the configuration reconciler, which attaches it to that
+model's topic (AM-5); when the roster cannot be read, every concept is deferred
+(named things still seed). A failed reconcile is logged and the seed goes on.
+``verify()`` counts left and deferred concepts too, so until a later run has
+attached or seeded them the seed does not verify, and the runner replays it
+(idempotently) on later starts.
 
 Concepts that qualify after the seed get topics from the drafting job (PR 7),
 not from here. Reads first, then writes on its own connection, committing every
@@ -92,28 +97,28 @@ HAVING COUNT(*) >= {MIN_MENTIONS} AND COUNT(DISTINCT date(m.created_at)) >= {MIN
 ORDER BY 3, 2, 1
 """  # noqa: S608 (constants only)
 
-# The names the reconciler attaches concepts to: live configured models only (AM-5).
-_LIVE_MODEL_NAMES = """
-SELECT n.name FROM topic_names n JOIN topics t ON t.id = n.topic_id
-WHERE t.config_ref LIKE 'model:%' AND t.retired_at IS NULL
-  AND n.source_class = 'config' AND n.retired_at IS NULL
-"""
-
 
 def _same_name(name: str) -> str:
     """The merge key: Unicode-identical names only, before any edge stripping."""
     return " ".join(unicodedata.normalize("NFKC", name).casefold().split())
 
 
-def _plan(con: sqlite3.Connection, cutoff: str) -> tuple[list[list[tuple]], Counter]:
-    """Group the entities that qualify by ``cutoff`` into the topics they need."""
-    model_names = {name for (name,) in con.execute(_LIVE_MODEL_NAMES)}
+def _plan(
+    con: sqlite3.Connection, cutoff: str, model_names: frozenset[str] | None
+) -> tuple[list[list[tuple]], Counter]:
+    """Group the entities that qualify by ``cutoff`` into the topics they need.
+
+    ``model_names`` are the configured models' names read this run, or ``None``
+    when the roster could not be read: then no concept is planned.
+    """
     counts: Counter = Counter()
     groups: dict[tuple[str, str], list[tuple]] = {}
     for entity_id, name, entity_type in con.execute(_QUALIFIED, {"cutoff": cutoff}):
         norm = normalize(name)
         if not norm:
             counts["skipped_digits_only"] += 1
+        elif entity_type == "concept" and model_names is None:
+            counts["deferred_roster_unread"] += 1
         elif entity_type == "concept" and norm in model_names:
             counts["left_for_configuration"] += 1
         else:
@@ -170,9 +175,12 @@ async def _amigrate(path: str) -> dict:
             configuration = {"error": type(exc).__name__}
             if db.in_transaction:  # never commit the reconciler's half-done writes
                 await db.rollback()
+        # Read after the reconcile: a configuration edit landing between the two
+        # can then only leave a concept for a later run, never seed it apart.
+        model_names = topic_config.configured_model_names()
 
         with closing(sqlite3.connect(ro_uri(path), uri=True)) as ro:
-            groups, counts = _plan(ro, cutoff)
+            groups, counts = _plan(ro, cutoff, model_names)
             held = _held(ro)
             members = _live_members(ro)
 
@@ -218,6 +226,7 @@ async def _amigrate(path: str) -> dict:
         "merged_groups",
         "skipped_digits_only",
         "left_for_configuration",
+        "deferred_roster_unread",
     ):
         counts.setdefault(key, 0)
     result = {
@@ -227,6 +236,12 @@ async def _amigrate(path: str) -> dict:
         "seconds": round(time.monotonic() - started, 3),
         "configuration": configuration,
     }
+    if counts["deferred_roster_unread"]:
+        # verify() stays False until a run can read the roster; name the cause here.
+        logger.warning(
+            "seed_topics: model roster unreadable; %d concepts held back until a run can read it",
+            counts["deferred_roster_unread"],
+        )
     logger.info("seed_topics: %s", result)
     return result
 
@@ -239,12 +254,14 @@ def migrate() -> dict:
 def verify() -> bool:
     """Done when every entity that qualified by the seed's cutoff is a live member.
 
-    That includes a concept spelled like a configured model's name, which the
-    seed leaves to the configuration reconciler: while no reconcile has attached
-    it (a reconcile that fails, or a roster that cannot be read), this returns
-    False, the runner marks the seed failed, and it is replayed (idempotently,
-    writing nothing it already wrote) on the next start until the reconciler has
-    attached it. Digits-only names are skipped by the seed and not counted.
+    That includes the concepts the seed did not place itself: one spelled like a
+    configured model's name, left to the configuration reconciler, and every
+    concept of a run whose roster could not be read, deferred. Until a later run
+    has attached or seeded them this returns False, the runner marks the seed
+    failed, and it is replayed (idempotently, writing nothing it already wrote)
+    on the next start. It reads members only, never which topics exist, so a
+    stored model topic cannot make it True early. Digits-only names are skipped
+    by the seed and not counted.
 
     The cutoff is read from state: this migration's ledger ``started_at``, set
     when the runner claimed it, which is before ``migrate()`` took its own. So a
