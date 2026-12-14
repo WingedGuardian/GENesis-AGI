@@ -1,0 +1,1 @@
+- A session started by a message from an enrolled peer agent has a narrower set of tools than your own sessions: it can no longer change your stored work or system state, and it records a ruling only when you granted that peer `owner_relay`. Your own and the ego's sessions keep every tool (#5502).
