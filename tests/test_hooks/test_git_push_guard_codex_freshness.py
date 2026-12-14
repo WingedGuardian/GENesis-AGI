@@ -3118,12 +3118,13 @@ def _findings_node(sha):
     return _node(body)
 
 
-def _signal(*nodes, moves=(), timeline_total=37):
+def _signal(*nodes, moves=(), base_changes=(), timeline_total=37):
     """The GraphQL response shape, as GitHub really sends it: on a filtered
     ``timelineItems`` connection ``totalCount`` counts the WHOLE timeline, while
     ``filteredCount`` and the (first: 1) ``nodes`` reflect the type filter (MEASURED
     2026-09-30, #2619: 7 vs 0). The default total is deliberately non-zero so a
-    reader of the wrong field fails. ``moves`` names the history-moving events."""
+    reader of the wrong field fails. ``moves`` names the head-history events;
+    ``base_changes`` the base changes' ``createdAt`` times."""
     return json.dumps(
         {
             "data": {
@@ -3134,6 +3135,11 @@ def _signal(*nodes, moves=(), timeline_total=37):
                             "totalCount": timeline_total,
                             "filteredCount": len(moves),
                             "nodes": [{"__typename": m} for m in moves[:1]],
+                        },
+                        "baseChanges": {
+                            "totalCount": timeline_total,
+                            "filteredCount": len(base_changes),
+                            "nodes": [{"createdAt": t} for t in base_changes],
                         },
                     }
                 }
@@ -3154,10 +3160,14 @@ class TestCleanSignalAtHead:
         yield
         _mod._FRESHNESS_PASS.clear()
 
-    def _setup(self, monkeypatch, *nodes, reviews="", resolves=(STALE, HEAD), moves=()):
+    def _setup(
+        self, monkeypatch, *nodes, reviews="", resolves=(STALE, HEAD), moves=(), base_changes=()
+    ):
         monkeypatch.setenv("_TEST_GH_HEAD_SHA", HEAD)
         monkeypatch.setenv("_TEST_GH_CODEX_REVIEWS", reviews)
-        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", _signal(*nodes, moves=moves))
+        monkeypatch.setenv(
+            "_TEST_GH_CODEX_SIGNAL", _signal(*nodes, moves=moves, base_changes=base_changes)
+        )
         _lookup(monkeypatch, _resolving(*resolves))
 
     def test_commit_at_prefix_reads_the_mapping_seam(self, monkeypatch):
@@ -3260,17 +3270,17 @@ class TestCleanSignalAtHead:
             "HeadRefForcePushedEvent",
             "HeadRefDeletedEvent",
             "HeadRefRestoredEvent",
-            "BaseRefChangedEvent",
         ],
     )
-    def test_any_history_move_voids_the_signal(self, monkeypatch, event):
-        """Each event can invalidate the head or diff reviewed by a clean signal."""
+    def test_any_head_history_move_voids_the_signal_for_good(self, monkeypatch, event):
+        """Each event can replace the head history a clean signal reviewed."""
         self._setup(monkeypatch, _clean_node(HEAD[:10]), moves=(event,))
-        assert _mod._check_codex_reviewed_head("1")[0] is True
+        block, msg, _ = _mod._check_codex_reviewed_head("1")
+        assert block is True and "cannot clear this block" in msg
         self._setup(monkeypatch, _summary_node(HEAD[:7]), moves=(event, event, event))
         assert _mod._check_codex_reviewed_head("1")[0] is True
 
-    def test_the_query_asks_for_head_history_and_base_change(self):
+    def test_the_query_asks_for_head_history_and_base_change_times(self):
         for event in (
             "HEAD_REF_FORCE_PUSHED_EVENT",
             "HEAD_REF_DELETED_EVENT",
@@ -3279,6 +3289,135 @@ class TestCleanSignalAtHead:
         ):
             assert event in _mod._CODEX_SIGNAL_QUERY
         assert "BASE_REF_FORCE_PUSHED_EVENT" not in _mod._CODEX_SIGNAL_QUERY
+        assert "BaseRefChangedEvent { createdAt }" in _mod._CODEX_SIGNAL_QUERY
+        assert "nodes { createdAt body" in _mod._CODEX_SIGNAL_QUERY
+
+    # A base change at T: Codex's clean comment counts only when it answers a
+    # `@codex review` made at or after T + 30 min (#5553's shape).
+    _T = "2026-12-12T22:12:02Z"
+
+    def _request(self, at):
+        return _node("@codex review", login="WingedGuardian", kind="User", created=at)
+
+    def test_a_clean_answer_to_a_request_after_the_cooldown_counts(self, monkeypatch):
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:42:02Z"),
+            _clean_node(HEAD[:10], created="2026-12-12T22:44:00Z"),
+            base_changes=("2026-12-12T04:54:24Z", self._T),
+        )
+        block, _, head = _mod._check_codex_reviewed_head("1")
+        assert block is False and head == HEAD
+
+    def test_a_request_inside_the_cooldown_refuses_and_says_when(self, monkeypatch):
+        """#5553 as it stands: the request came 37 s after the retarget."""
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:12:39Z"),
+            _clean_node(HEAD[:10], created="2026-12-12T22:14:16Z"),
+            base_changes=("2026-12-12T04:54:24Z", self._T),
+        )
+        block, msg, _ = _mod._check_codex_reviewed_head("1")
+        assert block is True
+        assert "2026-12-12 22:42:02 UTC" in msg
+        assert "cannot clear this block" not in msg
+        # The time survives the report's per-line cap on a short line of its own.
+        rendered = _mod._sanitize_gate_text(msg).split("\n")
+        assert any(
+            "Earliest '@codex review' that can count: 2026-12-12 22:42:02 UTC" in line
+            for line in rendered
+        )
+        reason_line = next(line for line in rendered if "the base changed" in line)
+        assert "omitted" not in reason_line and "(time below)" in reason_line
+        assert len(reason_line) <= _mod._GATE_TEXT_MAX_CHARS
+
+    def _assert_base_change_refusal(self):
+        block, msg, _ = _mod._check_codex_reviewed_head("1")
+        assert block is True
+        assert "the base changed; only an answer to a later" in msg
+        assert "cannot clear this block" not in msg
+
+    def test_a_clean_comment_before_the_request_does_not_count(self, monkeypatch):
+        self._setup(
+            monkeypatch,
+            _clean_node(HEAD[:10], created="2026-12-12T22:50:00Z"),
+            self._request("2026-12-12T22:55:00Z"),
+            base_changes=(self._T,),
+        )
+        self._assert_base_change_refusal()
+
+    def test_a_request_exactly_at_the_cooldown_end_counts(self, monkeypatch):
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:42:02Z"),
+            _clean_node(HEAD[:10], created="2026-12-12T22:42:03Z"),
+            base_changes=(self._T,),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is False
+
+    def test_a_clean_comment_without_a_time_does_not_count(self, monkeypatch):
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:50:00Z"),
+            _clean_node(HEAD[:10], created=None),
+            base_changes=(self._T,),
+        )
+        self._assert_base_change_refusal()
+
+    def test_the_newest_base_change_decides(self, monkeypatch):
+        """A request after an OLD retarget's cool-down, but inside the newest one's."""
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:20:00Z"),
+            _clean_node(HEAD[:10], created="2026-12-12T22:25:00Z"),
+            base_changes=("2026-12-12T04:54:24Z", self._T),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    def test_a_request_at_the_same_second_as_the_clean_comment_fails_closed(self, monkeypatch):
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:50:00Z"),
+            _clean_node(HEAD[:10], created="2026-12-12T22:50:00Z"),
+            base_changes=(self._T,),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    def test_the_summary_row_never_counts_after_a_base_change(self, monkeypatch):
+        """Codex edits the summary in place, so its time proves nothing."""
+        self._setup(
+            monkeypatch,
+            self._request("2026-12-12T22:50:00Z"),
+            _summary_node(HEAD[:7], created="2026-12-12T23:00:00Z"),
+            base_changes=(self._T,),
+        )
+        self._assert_base_change_refusal()
+
+    def test_codex_itself_cannot_be_the_request(self, monkeypatch):
+        codex_request = _node("@codex review", created="2026-12-12T22:50:00Z")
+        self._setup(
+            monkeypatch,
+            codex_request,
+            _clean_node(HEAD[:10], created="2026-12-12T22:55:00Z"),
+            base_changes=(self._T,),
+        )
+        assert _mod._check_codex_reviewed_head("1")[0] is True
+
+    @pytest.mark.parametrize(
+        "based",
+        [
+            {"filteredCount": 2, "nodes": [{"createdAt": "2026-12-12T22:12:02Z"}]},
+            {"filteredCount": 1, "nodes": [{"createdAt": "not a time"}]},
+            {"filteredCount": 1, "nodes": [{}]},
+            {"filteredCount": None, "nodes": []},
+        ],
+    )
+    def test_an_unreadable_base_change_read_blocks(self, monkeypatch, based):
+        self._setup(monkeypatch, _clean_node(HEAD[:10]))
+        raw = json.loads(_signal(_clean_node(HEAD[:10])))
+        raw["data"]["repository"]["pullRequest"]["baseChanges"] = based
+        monkeypatch.setenv("_TEST_GH_CODEX_SIGNAL", json.dumps(raw))
+        assert _mod._check_codex_reviewed_head("1")[0] is True
 
     def test_the_whole_timeline_total_is_not_a_force_push_count(self, monkeypatch):
         """Regression: the first version read ``totalCount``, which counts the WHOLE
