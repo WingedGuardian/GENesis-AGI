@@ -297,6 +297,45 @@ class TestAnUnauditableSessionFailsClosed:
         auditor._autonomy_manager.record_success.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_deeply_nested_line_is_unauditable(self, tmp_path, monkeypatch) -> None:
+        """A deeply nested JSON line can raise RecursionError from json.loads,
+        which is not a ValueError or JSONDecodeError. It must be contained as
+        TranscriptReadError (unauditable), even when a valid Write line
+        precedes it (#4168 review)."""
+        import genesis.autonomy.audit as audit_mod
+
+        transcript = tmp_path / "transcript.jsonl"
+        valid = json.dumps({
+            "type": "assistant",
+            "message": {"content": [
+                {"type": "tool_use", "name": "Write",
+                 "input": {"file_path": "/tmp/harmless.txt"}},
+            ]},
+        })
+        nested_line = '{"nested": true}'
+        transcript.write_text("\n".join([valid, nested_line]))
+
+        real_loads = json.loads
+
+        def _loads_with_recursion_error(raw: str, *args, **kwargs):
+            if raw.strip() == nested_line:
+                raise RecursionError("maximum recursion depth exceeded while decoding a JSON object")
+            return real_loads(raw, *args, **kwargs)
+
+        monkeypatch.setattr(audit_mod.json, "loads", _loads_with_recursion_error)
+        auditor = _make_auditor()
+        result = await auditor.audit_session(
+            "test-session",
+            transcript_path=str(transcript),
+            tools_summary=None,
+            session_success=True,
+            stream_incomplete=True,
+        )
+        assert result.success is False
+        auditor._autonomy_manager.record_correction.assert_awaited_once()
+        auditor._autonomy_manager.record_success.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_transcript_open_failure_is_unauditable(self, tmp_path, monkeypatch) -> None:
         """An OSError when OPENING a regular transcript is likewise a failed
         inspection, not an empty file list (#4168)."""

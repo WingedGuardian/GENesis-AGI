@@ -196,15 +196,16 @@ class PostExecutionAuditor:
                         entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    except ValueError as err:
+                    except (ValueError, RecursionError) as err:
                         # A plain ValueError here is Python's integer-string
-                        # digit limit (default 4,300 digits), NOT a
-                        # JSONDecodeError: it must not escape `_parse_transcript`
-                        # (the caller in direct_session only logs and
-                        # suppresses it, silently disabling the whole audit —
-                        # including any valid Write already collected above).
-                        # Convert it to TranscriptReadError so
-                        # `audit_session` records the session unauditable
+                        # digit limit (default 4,300 digits), and a
+                        # RecursionError is a deeply nested JSON line: neither
+                        # is a JSONDecodeError, and neither may escape
+                        # `_parse_transcript` (the caller in direct_session
+                        # only logs and suppresses it, silently disabling the
+                        # whole audit, including any valid Write already
+                        # collected above). Convert both to TranscriptReadError
+                        # so `audit_session` records the session unauditable
                         # rather than passing it clean.
                         logger.error(
                             "Failed to decode transcript line: %s", path, exc_info=True
