@@ -391,6 +391,31 @@ class TestMemoryEventsCRUD:
         ) == set()
 
     @pytest.mark.asyncio
+    async def test_range_queries_include_timestamped_event_on_end_day(self, memory_db):
+        """A bare YYYY-MM-DD end bound must include timestamped events on that
+        same day (e.g. 2026-05-03T10:00:00Z) while excluding the next day."""
+        from genesis.db.crud import memory_events
+
+        await memory_events.insert(
+            memory_db, memory_id="last-day-ts", subject="user",
+            verb="deployed", event_date="2026-05-03T10:00:00Z",
+        )
+        await memory_events.insert(
+            memory_db, memory_id="next-day-ts", subject="user",
+            verb="deployed", event_date="2026-05-04T00:00:00Z",
+        )
+
+        got = await memory_events.get_memory_ids_in_range(
+            memory_db, "2026-05-01", "2026-05-03",
+        )
+        assert set(got) == {"last-day-ts"}
+
+        filtered = await memory_events.filter_memory_ids_in_range(
+            memory_db, ["last-day-ts", "next-day-ts"], "2026-05-01", "2026-05-03",
+        )
+        assert filtered == {"last-day-ts"}
+
+    @pytest.mark.asyncio
     async def test_empty_range_returns_empty(self, memory_db):
         from genesis.db.crud import memory_events
 

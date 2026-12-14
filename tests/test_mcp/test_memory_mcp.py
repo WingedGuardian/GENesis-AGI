@@ -1817,6 +1817,70 @@ async def test_memory_recall_time_range_gate_empty_range_no_events(db):
         mod._store, mod._db, mod._retriever, mod._qdrant = old
 
 
+async def test_memory_recall_time_range_reapplies_gate_after_corrective_recall(db):
+    """With compact=False and corrective=True, if corrective retrieval injects
+    an off-window memory, the time_range gate must filter it back out."""
+    import genesis.mcp.memory_mcp as mod
+    from genesis.db.crud import memory_events
+    from genesis.memory.types import RetrievalResult
+
+    def _res(mid: str, score: float) -> RetrievalResult:
+        return RetrievalResult(
+            memory_id=mid, content=f"c-{mid}", source="test",
+            memory_type="episodic", score=score, vector_rank=1, fts_rank=1,
+            activation_score=0.3, payload={}, source_pipeline="hybrid",
+            collection="episodic_memory",
+        )
+
+    await memory_events.insert(
+        db, memory_id="in-window", subject="user", verb="deployed",
+        event_date="2026-05-03T10:00:00Z",
+    )
+    await memory_events.insert(
+        db, memory_id="off-window", subject="user", verb="deployed",
+        event_date="2026-06-15T10:00:00Z",
+    )
+
+    mock_retriever = AsyncMock()
+    mock_retriever.recall = AsyncMock(return_value=[_res("in-window", 0.5)])
+    mock_retriever._embeddings = MagicMock()
+
+    async def _fake_corrective(*, results, **kwargs):
+        return [
+            *results,
+            {
+                "memory_id": "off-window",
+                "content": "off-window corrective injection",
+                "collection": "episodic_memory",
+                "score": 0.99,
+            },
+        ]
+
+    old = (mod._store, mod._db, mod._retriever, mod._qdrant)
+    try:
+        mod._store = MagicMock()
+        mod._db = db
+        mod._retriever = mock_retriever
+        mod._qdrant = MagicMock()
+        tools = await _get_tools()
+        with patch(
+            "genesis.memory.corrective.maybe_correct_recall",
+            new=AsyncMock(side_effect=_fake_corrective),
+        ):
+            results = await tools["memory_recall"].fn(
+                query="q",
+                time_range="2026-05-01/2026-05-03",
+                source="both",
+                limit=10,
+                compact=False,
+                include_graph=False,
+                corrective=True,
+            )
+        assert [r["memory_id"] for r in results] == ["in-window"]
+    finally:
+        mod._store, mod._db, mod._retriever, mod._qdrant = old
+
+
 async def test_memory_recall_defaults_to_both():
     """memory_recall with no explicit source should pass source='both' to retriever."""
     import genesis.mcp.memory_mcp as mod

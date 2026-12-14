@@ -3,8 +3,26 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date, timedelta
 
 import aiosqlite
+
+
+def _end_date_clause(end: str) -> tuple[str, str]:
+    """Return ``(sql_predicate, bound_value)`` for an upper date bound.
+
+    When ``end`` is a bare ``YYYY-MM-DD`` date, use an exclusive next-day
+    bound (``event_date < next_day``) so timestamped events on the last day
+    (for example ``2026-05-03T10:00:00Z``) are included rather than dropped
+    by lexicographic ``<= '2026-05-03'``.
+    """
+    if len(end) == 10:
+        try:
+            next_day = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
+            return ("event_date < ?", next_day)
+        except ValueError:
+            pass
+    return ("event_date <= ?", end)
 
 
 async def insert(
@@ -146,11 +164,12 @@ async def get_memory_ids_in_range(
 
     Used by the retrieval pipeline to boost temporally relevant memories.
     """
+    end_clause, end_bound = _end_date_clause(end)
     cursor = await db.execute(
-        "SELECT DISTINCT memory_id FROM memory_events "
-        "WHERE event_date >= ? AND event_date <= ? "
+        "SELECT DISTINCT memory_id FROM memory_events "  # noqa: S608
+        f"WHERE event_date >= ? AND {end_clause} "
         "ORDER BY event_date DESC LIMIT ?",
-        (start, end, limit),
+        (start, end_bound, limit),
     )
     return [row[0] for row in await cursor.fetchall()]
 
@@ -171,6 +190,7 @@ async def filter_memory_ids_in_range(
     unique_ids = list(dict.fromkeys(memory_ids))
     if not unique_ids:
         return set()
+    end_clause, end_bound = _end_date_clause(end)
     in_range: set[str] = set()
     # Chunk IN lists: SQLite caps bound variables (999 on older builds, and
     # runaway lists are wasteful anyway); retrieved result sets are small.
@@ -179,8 +199,8 @@ async def filter_memory_ids_in_range(
         placeholders = ", ".join("?" for _ in chunk)
         cursor = await db.execute(
             "SELECT DISTINCT memory_id FROM memory_events "  # noqa: S608
-            f"WHERE event_date >= ? AND event_date <= ? AND memory_id IN ({placeholders})",
-            (start, end, *chunk),
+            f"WHERE event_date >= ? AND {end_clause} AND memory_id IN ({placeholders})",
+            (start, end_bound, *chunk),
         )
         in_range.update(row[0] for row in await cursor.fetchall())
     return in_range
