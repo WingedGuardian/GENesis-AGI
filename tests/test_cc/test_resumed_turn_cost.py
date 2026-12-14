@@ -185,28 +185,47 @@ async def test_a_missing_binary_is_unknown(tmp_path):
     assert await inv._cc_version() is None
 
 
-def _fake_claude_slow_first(tmp_path: Path) -> Path:
-    """A fake CLI whose FIRST `--version` sleeps, so callers pile up behind
-    the owner; later calls answer at once."""
+def _fake_claude_slow_first(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """A fake CLI whose FIRST `--version` signals ``started`` and waits for
+    ``release`` to appear, so callers deterministically pile up behind the
+    owner; later calls answer at once."""
     counter = tmp_path / "calls"
+    started = tmp_path / "started"
+    release = tmp_path / "release"
     script = tmp_path / "claude"
     script.write_text(
         "#!/bin/sh\n"
         f"echo x >> \"{counter}\"\n"
-        f"if [ \"$(grep -c x \"{counter}\")\" -eq 1 ]; then sleep 1; fi\n"
+        f"if [ \"$(grep -c x \"{counter}\")\" -eq 1 ]; then\n"
+        f"  touch \"{started}\"\n"
+        f"  while [ ! -f \"{release}\" ]; do sleep 0.01; done\n"
+        "fi\n"
         "echo '2.1.280 (Claude Code)'\n",
         encoding="utf-8",
     )
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return script
+    return script, started, release
+
+
+async def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not path.exists():
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError(f"timed out waiting for {path}")
+        await asyncio.sleep(0.01)
 
 
 async def test_concurrent_version_reads_run_one_subprocess(tmp_path):
     """Single-flight: concurrent callers for one file share the owner's read."""
-    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
-    results = await asyncio.wait_for(
-        asyncio.gather(*(inv._cc_version() for _ in range(5))), timeout=10
-    )
+    script, started, release = _fake_claude_slow_first(tmp_path)
+    inv = CCInvoker(claude_path=str(script))
+    tasks = [asyncio.create_task(inv._cc_version()) for _ in range(5)]
+    try:
+        await _wait_for_file(started)
+        await asyncio.sleep(0)
+    finally:
+        release.touch()
+    results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=10)
     assert results == [(2, 1, 280)] * 5
     assert _calls(tmp_path) == 1
     assert not inv._cc_version_in_flight
@@ -216,13 +235,18 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
     """Cancelling the owner at ``asyncio.to_thread`` must not strand the
     in-flight event: the awakened waiter re-acquires ownership and retries
     instead of waiting forever, and later callers are not hung either."""
-    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
+    script, started, release = _fake_claude_slow_first(tmp_path)
+    inv = CCInvoker(claude_path=str(script))
     owner = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0)
-    waiter = asyncio.create_task(inv._cc_version())
-    owner.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await owner
+    try:
+        await _wait_for_file(started)
+        waiter = asyncio.create_task(inv._cc_version())
+        await asyncio.sleep(0)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+    finally:
+        release.touch()
     assert await asyncio.wait_for(waiter, timeout=10) == (2, 1, 280)
     assert _calls(tmp_path) == 2  # the waiter became owner and retried
     assert not inv._cc_version_in_flight
@@ -230,13 +254,18 @@ async def test_a_cancelled_version_owner_releases_its_waiters(tmp_path):
 
 
 async def test_a_cancelled_version_waiter_does_not_disturb_the_owner(tmp_path):
-    inv = CCInvoker(claude_path=str(_fake_claude_slow_first(tmp_path)))
+    script, started, release = _fake_claude_slow_first(tmp_path)
+    inv = CCInvoker(claude_path=str(script))
     owner = asyncio.create_task(inv._cc_version())
-    await asyncio.sleep(0)
-    waiter = asyncio.create_task(inv._cc_version())
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
+    try:
+        await _wait_for_file(started)
+        waiter = asyncio.create_task(inv._cc_version())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+    finally:
+        release.touch()
     assert await asyncio.wait_for(owner, timeout=10) == (2, 1, 280)
     assert _calls(tmp_path) == 1
     assert not inv._cc_version_in_flight
@@ -284,10 +313,12 @@ async def test_concurrent_version_reads_run_one_subprocess_and_no_cold_bursts_af
     # Still only the original 1 subprocess was counted; no new ones during cooldown.
     assert _calls(tmp_path) == 1
 
-    # Fast-forward past the cooldown.
-    now = [1000.0]
+    # Fast-forward past the cooldown relative to the clock reading captured
+    # during the initial failure.
+    base = inv._clock()
+    now = [base]
     inv._clock = lambda: now[0]
-    now[0] += _CC_VERSION_RETRY_S + 1
+    now[0] = base + _CC_VERSION_RETRY_S + 1
     # After cooldown, the retry subprocess runs and succeeds (2nd call to CLI succeeds).
     result = await asyncio.wait_for(inv._cc_version(), timeout=10)
     assert result == (2, 1, 280)
@@ -432,7 +463,7 @@ async def test_a_fresh_cc_session_on_the_same_row_restarts_the_cursor(db, row):
 
 
 async def test_a_cumulative_report_from_another_cc_session_is_not_diffed_against_it(db, row):
-    """The cursor still names CC session A when B's first reported report
+    """The cursor still names CC session A when B's first recorded report
     arrives. Diffing B against A's larger total would clamp B's turn to zero."""
     await _record(db, row, 0.05, sid="cc-A")
     await _record(db, row, 0.02, sid="cc-B")
@@ -566,9 +597,3 @@ def test_both_turn_paths_pass_the_invokers_flag_and_session_id():
         assert kw.get("cumulative") == "output.cost_is_cumulative", (call.lineno, kw)
         assert kw.get("cc_session_id", "").startswith("output.session_id"), (call.lineno, kw)
         assert kw.get("reported_cost_usd", "").startswith("output.cost_usd"), (call.lineno, kw)
-
-
-# ── verification ────────────────────────────────────────────────────────
-
-
-# Verified with: python3 -m pytest tests/test_cc/test_resumed_turn_cost.py::test_concurrent_version_reads_run_one_subprocess tests/test_cc/test_resumed_turn_cost.py::test_concurrent_version_reads_run_one_subprocess_and_no_cold_bursts_after_cooldown tests/test_cc/test_resumed_turn_cost.py::test_a_cancelled_version_owner_releases_its_waiters tests/test_cc/test_resumed_turn_cost.py::test_a_cancelled_version_waiter_does_not_disturb_the_owner -v; 4 passed
